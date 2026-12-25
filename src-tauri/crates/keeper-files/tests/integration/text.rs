@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
-use keeper_files::module::{answer, FilesBinding, FilesModule};
+use keeper_files::module::{answer, FilesBinding, FilesModule, TextAccess};
 use keeper_files::{Files, Layout};
-use keeper_files_api::catalogue::{FileTextState, TextAnswer, READ_AS_OUTSIDE};
+use keeper_files_api::catalogue::{FileTextState, TextAnswer, TextInput, READ_AS_OUTSIDE};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
@@ -145,6 +145,29 @@ impl Device {
                 own
             }));
         }
+        let info = AppInfo {
+            version: "0".into(),
+            build: "test".into(),
+            snapshot_digest: "d".into(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let built = Runtime::build(info, vec![Arc::new(module)]);
+        built.expect("starts").1
+    }
+
+    fn keeper_access(&self, access: TextAccess) -> LocalDispatcher {
+        let (replica, transfer) = (Arc::clone(&self.replica), self.transfer.clone());
+        let state = self.state.path().to_path_buf();
+        let module = FilesModule::new(vec![FilesBinding {
+            server: SERVER.to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: Arc::new(move || Ok(files(&replica, transfer.as_ref(), &state))),
+        }])
+        .text_access(Arc::new(move |server, source| {
+            assert_eq!((server, source.database.as_str()), (SERVER, DOMAIN));
+            access
+        }));
         let info = AppInfo {
             version: "0".into(),
             build: "test".into(),
@@ -497,4 +520,161 @@ async fn what_a_connection_brings_is_outside_content_unless_it_is_trusted() {
         let outside = told.map(|told| told.outside_content);
         assert_eq!(outside, [papers, wiki], "{text}");
     }
+}
+
+/// D-103: `GroupInboxOnly` answers only for live files below `inbox/` or
+/// `00-inbox/` (by their real place in the synced tree), always as outside
+/// content whoever wrote them; outside-inbox files, look-alike folders, a
+/// root file named `inbox`, and a file moved out between pages are refused
+/// `not_your_own`; no input field can widen it.
+#[tokio::test(flavor = "multi_thread")]
+async fn group_inbox_text_reads_only_live_inbox_files_as_outside_content() {
+    let world = World::new();
+    let from_ben = world.put("inbox/from-ben.md", b"From Ben.");
+    world.saves("ben", &from_ben, b"Ben wrote this.");
+    let mine = world.put("inbox/mine.md", b"Ana wrote this.");
+    world.written(&mine);
+    let legacy = world.put("00-inbox/nested/item.md", b"Legacy inbox item.");
+    let multi = world.put("inbox/multi.md", TIDES.as_bytes());
+    let outside_wiki = world.put("wiki/secret.md", b"Group wiki.");
+    let outside_bin = world.put("wiki/pic.jpg", b"not text");
+    let lookalike_dash = world.put("inbox-old/old.md", b"Old inbox.");
+    let lookalike_legacy = world.put("00-inbox-old/old.md", b"Old legacy.");
+    let lookalike_nested = world.put("sub/inbox/deep.md", b"Nested inbox.");
+    let lookalike_nested_legacy = world.put("sub/00-inbox/deep.md", b"Nested legacy.");
+    let root_file_inbox = world.put("inbox-file", b"Not a folder.");
+    let dev = world.device();
+    async fn ask(keeper: &LocalDispatcher, input: Value) -> Result<TextAnswer, OpError> {
+        let value = keeper.call("files.text", of(input)).await?;
+        Ok(serde_json::from_value(value).expect("shape"))
+    }
+
+    // Off = refused for everything, inbox included.
+    let off = dev.keeper_access(TextAccess::Refused);
+    for input in [
+        json!({"entry": from_ben}),
+        json!({"drive": DRIVE, "path": "inbox/from-ben.md"}),
+        json!({"entry": outside_wiki}),
+    ] {
+        let (code, why) = reason(ask(&off, input.clone()).await);
+        assert_eq!(
+            (code, why.as_str()),
+            (ErrorCode::Refused, "not_your_own"),
+            "{input}"
+        );
+    }
+    assert_eq!(world.store.store_gets(), 0);
+
+    // On = text and outside_content: true for both another member's file and
+    // one's own written note, under both `inbox/` and `00-inbox/`, by entry id
+    // and by path.
+    let on = dev.keeper_access(TextAccess::GroupInboxOnly);
+    for (input, expected_text) in [
+        (json!({"entry": from_ben}), "Ben wrote this."),
+        (
+            json!({"drive": DRIVE, "path": "inbox/from-ben.md"}),
+            "Ben wrote this.",
+        ),
+        (json!({"entry": mine}), "Ana wrote this."),
+        (
+            json!({"drive": DRIVE, "path": "inbox/mine.md"}),
+            "Ana wrote this.",
+        ),
+        (json!({"entry": legacy}), "Legacy inbox item."),
+        (
+            json!({"drive": DRIVE, "path": "00-inbox/nested/item.md"}),
+            "Legacy inbox item.",
+        ),
+    ] {
+        let told = ask(&on, input.clone()).await.expect("allowed inbox file");
+        assert_eq!(told.state, FileTextState::Text, "{input}");
+        assert_eq!(told.text.as_deref(), Some(expected_text), "{input}");
+        assert!(told.outside_content, "{input}");
+        assert_eq!(told.read_as.as_deref(), Some(READ_AS_OUTSIDE), "{input}");
+    }
+
+    // Outside inbox and look-alike folders are refused `not_your_own` without
+    // fetching their bytes, in both entry id and path forms.
+    let gets_before = world.store.store_gets();
+    for input in [
+        json!({"entry": outside_wiki}),
+        json!({"drive": DRIVE, "path": "wiki/secret.md"}),
+        json!({"entry": outside_bin}),
+        json!({"drive": DRIVE, "path": "wiki/pic.jpg"}),
+        json!({"entry": lookalike_dash}),
+        json!({"drive": DRIVE, "path": "inbox-old/old.md"}),
+        json!({"entry": lookalike_legacy}),
+        json!({"drive": DRIVE, "path": "00-inbox-old/old.md"}),
+        json!({"entry": lookalike_nested}),
+        json!({"drive": DRIVE, "path": "sub/inbox/deep.md"}),
+        json!({"entry": lookalike_nested_legacy}),
+        json!({"drive": DRIVE, "path": "sub/00-inbox/deep.md"}),
+        json!({"entry": root_file_inbox}),
+    ] {
+        let (code, why) = reason(ask(&on, input.clone()).await);
+        assert_eq!(
+            (code, why.as_str()),
+            (ErrorCode::Refused, "not_your_own"),
+            "{input}"
+        );
+    }
+    assert_eq!(
+        world.store.store_gets(),
+        gets_before,
+        "non-inbox files are never fetched"
+    );
+
+    // A file moved out of the inbox between two pages is refused `not_your_own`
+    // on the next page, decided on its real place in the synced tree.
+    let page1 = ask(&on, json!({"entry": multi, "chars": 10}))
+        .await
+        .expect("page 1 in inbox");
+    assert_eq!(page1.state, FileTextState::Text);
+    assert!(page1.outside_content);
+    let next = page1.next.expect("has next page");
+    let wiki_dir = world.folder("wiki");
+    world
+        .server
+        .move_entry("ana", &multi, &wiki_dir, "multi.md");
+    dev.replica.pull();
+    let (code, why) = reason(ask(&on, json!({"entry": multi, "chars": 10, "after": next})).await);
+    assert_eq!((code, why.as_str()), (ErrorCode::Refused, "not_your_own"));
+
+    // Wire/MCP callers cannot pass a field to enable or widen group inbox text.
+    let extra = of(json!({"entry": outside_wiki, "group_inbox_text": true}));
+    assert!(serde_json::from_value::<TextInput>(extra.clone()).is_err());
+    let err = off
+        .call("files.text", extra)
+        .await
+        .expect_err("unknown field");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+    // The person's own drive is unchanged.
+    let own = dev.keeper_access(TextAccess::Own);
+    let own_mine = ask(&own, json!({"entry": mine})).await.expect("own mine");
+    assert!(!own_mine.outside_content);
+    let own_wiki = ask(&own, json!({"entry": outside_wiki}))
+        .await
+        .expect("own wiki");
+    assert!(!own_wiki.outside_content);
+
+    // A root-level file literally named `inbox` is not below an inbox folder;
+    // a case-folded top-level folder `Inbox/` is.
+    let root_world = World::new();
+    let file_named_inbox = root_world.put("inbox", b"A file, not a folder.");
+    let root_dev = root_world.device();
+    let root_on = root_dev.keeper_access(TextAccess::GroupInboxOnly);
+    let (code, why) = reason(ask(&root_on, json!({"entry": file_named_inbox})).await);
+    assert_eq!((code, why.as_str()), (ErrorCode::Refused, "not_your_own"));
+
+    let folded_world = World::new();
+    let folded_item = folded_world.put("Inbox/Case.md", b"Folded inbox.");
+    let folded_dev = folded_world.device();
+    let folded_on = folded_dev.keeper_access(TextAccess::GroupInboxOnly);
+    let told = ask(&folded_on, json!({"entry": folded_item}))
+        .await
+        .expect("case-folded inbox");
+    assert_eq!(told.text.as_deref(), Some("Folded inbox."));
+    assert!(told.outside_content);
+    assert_eq!(told.read_as.as_deref(), Some(READ_AS_OUTSIDE));
 }

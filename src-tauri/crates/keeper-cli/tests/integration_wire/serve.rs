@@ -2281,4 +2281,497 @@ mod fresh_state_standin {
         let refused = read(verb("team", &[&alone[..], &["--json"]].concat()));
         assert_eq!(refused["code"], "not_your_own", "{refused}");
     }
+
+    /// Seed `domain`'s drive `main` with folders and files `(id, parent_id, name, author, text)`
+    /// (`text: None` = folder, `Some(body)` = file).
+    fn seed_drive(
+        standin: &StandInServer,
+        domain: &str,
+        store: &keeper_testkit::store::StandIn,
+        entries: &[(&str, &str, &str, &str, Option<&str>)],
+    ) {
+        let put = |table: &str, author: &str, mut row: Value| {
+            row["author_actor"] = json!(author);
+            row["author_client"] = json!("c1");
+            standin.put_row(domain, table, row.as_object().expect("a row"));
+        };
+        let drives = json!([{"name": "main", "root_id": "root1"}]);
+        put(
+            "files_head",
+            "a1",
+            json!({"id": domain, "domain": domain, "seq": "1", "event_id": "e1",
+                   "digest": "d", "drives": drives}),
+        );
+        put(
+            "files_entries",
+            "a1",
+            json!({
+                "id": "root1", "domain": domain, "drive_key": format!("{domain}/main"),
+                "parent_id": "root1", "name": "main", "name_fold": "main", "kind": "dir",
+                "content_id": null, "size": null, "media_type": null, "mtime_ms": 1,
+                "mode": "normal", "revision": "1", "lifecycle": "live",
+                "created_event_id": "e1", "updated_event_id": "e1", "updated_seq": "1",
+            }),
+        );
+        for (id, parent_id, name, author, text) in entries {
+            let (kind, content, size, media_type) = match text {
+                Some(body) => {
+                    store.seed(body.as_bytes());
+                    (
+                        "file",
+                        Some(keeper_testkit::blob_id(body.as_bytes())),
+                        Some(body.len()),
+                        Some("text/markdown"),
+                    )
+                }
+                None => ("dir", None, None, None),
+            };
+            put(
+                "files_entries",
+                author,
+                json!({
+                    "id": id, "domain": domain, "drive_key": format!("{domain}/main"),
+                    "parent_id": parent_id, "name": name, "name_fold": name.to_ascii_lowercase(),
+                    "kind": kind, "content_id": content, "size": size,
+                    "media_type": media_type, "mtime_ms": 1,
+                    "mode": "normal", "revision": "1", "lifecycle": "live",
+                    "created_event_id": "e1", "updated_event_id": "e1", "updated_seq": "1",
+                }),
+            );
+        }
+    }
+
+    /// D-103: `--group-inbox-text` validates exact domain names, refuses the
+    /// general domain at start (by contract name, `--home`, or discovered kind),
+    /// and warns cleanly without crashing when naming a domain not held here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_inbox_text_flag_validation_warnings_and_general_refusal() {
+        let standin =
+            StandInServer::start(&[("alpha", "personal", &["a1"]), ("org", "general", &["a1"])]);
+        let url = standin.url();
+
+        // Invalid domain names and contract general domain fail config validation (exit 2).
+        for bad in [
+            "*",
+            "",
+            "Alpha",
+            "ab",
+            "beta/inbox",
+            keeper_accounts_api::grant::GENERAL_DOMAIN,
+        ] {
+            let dir = fresh_state_dir();
+            let mut cmd = serve_against(dir.path(), &url, &["alpha"], &["alpha"]);
+            cmd.args(["--group-inbox-text", bad]);
+            let mut child = Reaped(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn serve"),
+            );
+            let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+            assert!(line.contains("invalid_group_inbox_text"), "{bad:?}: {line}");
+            assert_eq!(
+                wait_exit(&mut child, WAIT_EXIT_TIMEOUT).code(),
+                Some(2),
+                "{bad:?}"
+            );
+            assert!(!dir.path().join("wire/wire.sock").exists());
+        }
+
+        // `--home` domain passed to `--group-inbox-text` is refused at config check (exit 2).
+        {
+            let dir = fresh_state_dir();
+            let mut cmd = serve_against(dir.path(), &url, &["alpha", "org"], &["alpha"]);
+            cmd.args(["--home", "org", "--group-inbox-text", "org"]);
+            let mut child = Reaped(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn serve"),
+            );
+            let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+            assert!(line.contains("invalid_group_inbox_text"), "{line}");
+            assert_eq!(wait_exit(&mut child, WAIT_EXIT_TIMEOUT).code(), Some(2));
+            assert!(!dir.path().join("wire/wire.sock").exists());
+        }
+
+        // A discovered general domain (even without `--home` and under another name)
+        // is refused before serving (exit 3).
+        {
+            let dir = fresh_state_dir();
+            let mut cmd = serve_against(dir.path(), &url, &["alpha", "org"], &["alpha"]);
+            cmd.args(["--group-inbox-text", "org"]);
+            let mut child = Reaped(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn serve"),
+            );
+            let line = read_first_line(&mut child, WAIT_SERVING_TIMEOUT);
+            assert!(line.contains("group_inbox_text_refused"), "{line}");
+            assert_eq!(wait_exit(&mut child, WAIT_EXIT_TIMEOUT).code(), Some(3));
+            assert!(!dir.path().join("wire/wire.sock").exists());
+        }
+
+        // Naming a domain the node does not hold prints a clear warning and serves normally.
+        {
+            let dir = fresh_state_dir();
+            let mut cmd = serve_against(dir.path(), &url, &["alpha"], &["alpha"]);
+            cmd.args(["--group-inbox-text", "ghost"]);
+            let mut child = Reaped(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn serve"),
+            );
+            wait_serving(&mut child);
+            let client = Client::connect(dir.path(), "test").await.expect("connects");
+            let domains = client
+                .call("app.domains", json!({}), Default::default())
+                .await
+                .expect("app.domains");
+            assert_eq!(domains["domains"][0]["domain"], "alpha");
+            drop(client);
+            assert_eq!(stop(&mut child).code(), Some(0));
+            let mut stderr = String::new();
+            std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+            assert!(
+                stderr.contains("warning:") && stderr.contains("ghost"),
+                "expected clear warning naming ghost on stderr, got: {stderr:?}"
+            );
+        }
+    }
+
+    /// D-103 end-to-end through real `keeper-cli serve` and real `keeper-cli mcp`:
+    /// off = refused; on = inbox files in the named group domain (`beta`) answer with
+    /// `outside_content: true` (for another member's and one's own files, under `inbox/`
+    /// and `00-inbox/`, by entry id and path); non-inbox and look-alike folders in `beta`
+    /// and inbox files in another group domain (`gamma`) stay refused `not_your_own`;
+    /// personal domain (`alpha`) is unchanged; MCP cannot pass an extra field to widen it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_inbox_text_on_serve_and_mcp_answers_only_named_group_inbox() {
+        use crate::mcp_common::{is_error, structured, text as mcp_text, McpDoor, Mode};
+        use keeper_files_api::catalogue::READ_AS_OUTSIDE;
+        use keeper_wire_api::{client::CallOptions, Door};
+
+        let standin = StandInServer::start(&[
+            ("alpha", "personal", &["a1"]),
+            ("beta", "group", &["a1", "a2"]),
+            ("gamma", "group", &["a1", "a2"]),
+        ]);
+        let url = standin.url();
+        standin.take_sockets();
+        let server = url.as_str();
+
+        let store_alpha = keeper_testkit::store::StandIn::start("alpha");
+        let store_beta = keeper_testkit::store::StandIn::start("beta");
+        let store_gamma = keeper_testkit::store::StandIn::start("gamma");
+        standin.keep_files("alpha", &store_alpha);
+        standin.keep_files("beta", &store_beta);
+        standin.keep_files("gamma", &store_gamma);
+
+        seed_drive(
+            &standin,
+            "alpha",
+            &store_alpha,
+            &[
+                ("a_wiki", "root1", "wiki", "a1", None),
+                ("a_own", "a_wiki", "own.md", "a1", Some("Alpha own note.")),
+            ],
+        );
+        seed_drive(
+            &standin,
+            "beta",
+            &store_beta,
+            &[
+                ("b_inbox", "root1", "inbox", "a1", None),
+                (
+                    "b_other",
+                    "b_inbox",
+                    "from-other.md",
+                    "a2",
+                    Some("Beta inbox from a2."),
+                ),
+                (
+                    "b_mine",
+                    "b_inbox",
+                    "from-me.md",
+                    "a1",
+                    Some("Beta inbox from a1."),
+                ),
+                ("b_legacy_dir", "root1", "00-inbox", "a1", None),
+                (
+                    "b_legacy",
+                    "b_legacy_dir",
+                    "legacy.md",
+                    "a2",
+                    Some("Beta 00-inbox item."),
+                ),
+                ("b_wiki", "root1", "wiki", "a1", None),
+                (
+                    "b_wiki_doc",
+                    "b_wiki",
+                    "doc.md",
+                    "a1",
+                    Some("Beta wiki doc."),
+                ),
+                ("b_old_dir", "root1", "inbox-old", "a1", None),
+                (
+                    "b_old",
+                    "b_old_dir",
+                    "trap.md",
+                    "a2",
+                    Some("Lookalike dash."),
+                ),
+                ("b_sub", "root1", "sub", "a1", None),
+                ("b_sub_inbox", "b_sub", "inbox", "a1", None),
+                (
+                    "b_nested",
+                    "b_sub_inbox",
+                    "trap.md",
+                    "a2",
+                    Some("Lookalike nested."),
+                ),
+            ],
+        );
+        seed_drive(
+            &standin,
+            "gamma",
+            &store_gamma,
+            &[
+                ("g_inbox", "root1", "inbox", "a1", None),
+                (
+                    "g_item",
+                    "g_inbox",
+                    "item.md",
+                    "a2",
+                    Some("Gamma inbox item."),
+                ),
+            ],
+        );
+
+        let not_your_own_msg = keeper_wire_api::sentence(Code::Refused, "not_your_own");
+
+        // 1) Off: without `--group-inbox-text`, `beta`'s inbox file is refused `not_your_own`.
+        {
+            let dir = fresh_state_dir();
+            let mut cmd = serve_against(dir.path(), &url, &["alpha", "beta"], &["alpha"]);
+            cmd.args(["--group-domain", "beta", "--writes", "refuse"]);
+            let mut node = Reaped(
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn serve"),
+            );
+            wait_serving(&mut node);
+            let client = Client::connect(dir.path(), "test").await.expect("connects");
+            let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+            let err = loop {
+                let target = json!({"server": server, "domain": "beta"});
+                match client
+                    .call(
+                        "files.text",
+                        json!({"target": target, "entry": "b_other"}),
+                        Default::default(),
+                    )
+                    .await
+                {
+                    Err(e) if e.code == Code::NotFound => {
+                        assert!(Instant::now() < deadline, "beta never synced");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(e) => break e,
+                    Ok(v) => panic!("expected refusal when flag is off, got {v}"),
+                }
+            };
+            assert_eq!(err.code, Code::Refused);
+            assert_eq!(err.message, not_your_own_msg);
+            drop(client);
+            assert_eq!(stop(&mut node).code(), Some(0));
+        }
+
+        // 2) On for `beta` alone (not `gamma`): test wire + real `keeper-cli mcp`.
+        let dir = fresh_state_dir();
+        let mut cmd = serve_against(dir.path(), &url, &["alpha", "beta", "gamma"], &["alpha"]);
+        cmd.args([
+            "--group-domain",
+            "beta",
+            "--group-domain",
+            "gamma",
+            "--group-inbox-text",
+            "beta",
+            "--writes",
+            "refuse",
+        ]);
+        let mut node = Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn serve"),
+        );
+        wait_serving(&mut node);
+        let client = Client::connect(dir.path(), "test").await.expect("connects");
+        let ask = |domain: &str, mut body: Value, door: Door| {
+            body["target"] = json!({"server": server, "domain": domain});
+            let options = CallOptions {
+                door: Some(door),
+                ..CallOptions::default()
+            };
+            client.call("files.text", body, options)
+        };
+
+        // Wait until all three domains' directories and file entries are synced.
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        loop {
+            let alpha_ok = matches!(
+                ask("alpha", json!({"entry": "a_own"}), Door::Cli).await,
+                Ok(v) if v["outside_content"] == false
+            );
+            let beta_ok = matches!(
+                ask("beta", json!({"entry": "b_other"}), Door::Cli).await,
+                Ok(v) if v["state"] == "text"
+            );
+            let gamma_ok = matches!(
+                ask("gamma", json!({"entry": "g_item"}), Door::Cli).await,
+                Err(e) if e.code == Code::Refused
+            );
+            if alpha_ok && beta_ok && gamma_ok {
+                break;
+            }
+            assert!(Instant::now() < deadline, "domains never synced");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Allowed inbox files in `beta` (other member, own, 00-inbox; entry & path; Cli & Mcp).
+        for door in [Door::Cli, Door::Mcp] {
+            for (body, expected) in [
+                (json!({"entry": "b_other"}), "Beta inbox from a2."),
+                (
+                    json!({"drive": "main", "path": "inbox/from-other.md"}),
+                    "Beta inbox from a2.",
+                ),
+                (json!({"entry": "b_mine"}), "Beta inbox from a1."),
+                (json!({"entry": "b_legacy"}), "Beta 00-inbox item."),
+                (
+                    json!({"drive": "main", "path": "00-inbox/legacy.md"}),
+                    "Beta 00-inbox item.",
+                ),
+            ] {
+                let page = ask("beta", body.clone(), door)
+                    .await
+                    .unwrap_or_else(|e| panic!("{door:?} {body}: {e:?}"));
+                assert_eq!(page["text"], expected, "{body}");
+                assert_eq!(page["outside_content"], true, "{body}");
+                assert_eq!(page["read_as"], READ_AS_OUTSIDE, "{body}");
+            }
+
+            // Outside inbox and look-alike folders in `beta` stay refused `not_your_own`.
+            for body in [
+                json!({"entry": "b_wiki_doc"}),
+                json!({"drive": "main", "path": "wiki/doc.md"}),
+                json!({"entry": "b_old"}),
+                json!({"drive": "main", "path": "inbox-old/trap.md"}),
+                json!({"entry": "b_nested"}),
+                json!({"drive": "main", "path": "sub/inbox/trap.md"}),
+            ] {
+                let err = ask("beta", body.clone(), door)
+                    .await
+                    .expect_err("non-inbox refused");
+                assert_eq!(err.code, Code::Refused, "{body}");
+                assert_eq!(err.message, not_your_own_msg, "{body}");
+            }
+
+            // Another group domain (`gamma`) not named in `--group-inbox-text` stays refused.
+            let err = ask("gamma", json!({"entry": "g_item"}), door)
+                .await
+                .expect_err("unnamed group refused");
+            assert_eq!(err.code, Code::Refused);
+            assert_eq!(err.message, not_your_own_msg);
+
+            // Personal domain (`alpha`) is unchanged.
+            let own = ask("alpha", json!({"entry": "a_own"}), door)
+                .await
+                .expect("alpha own");
+            assert_eq!(own["text"], "Alpha own note.");
+            assert_eq!(own["outside_content"], false);
+        }
+
+        // Through real `keeper-cli mcp --state <dir>` over stdio.
+        let door = McpDoor::start(dir.path(), Mode::Discover).await;
+        let allowed = door
+            .call(
+                "call_operation",
+                json!({
+                    "operation": "files.text",
+                    "arguments": {
+                        "target": {"server": server, "domain": "beta"},
+                        "entry": "b_other"
+                    }
+                }),
+            )
+            .await;
+        assert!(!is_error(&allowed), "{}", mcp_text(&allowed));
+        let body = structured(&allowed);
+        assert_eq!(body["result"]["text"], "Beta inbox from a2.", "{body}");
+        assert_eq!(body["result"]["outside_content"], true, "{body}");
+        assert_eq!(body["result"]["read_as"], READ_AS_OUTSIDE, "{body}");
+
+        let refused_wiki = door
+            .call(
+                "call_operation",
+                json!({
+                    "operation": "files.text",
+                    "arguments": {
+                        "target": {"server": server, "domain": "beta"},
+                        "entry": "b_wiki_doc"
+                    }
+                }),
+            )
+            .await;
+        assert!(is_error(&refused_wiki), "{}", mcp_text(&refused_wiki));
+        assert!(
+            mcp_text(&refused_wiki).contains("REFUSED"),
+            "{}",
+            mcp_text(&refused_wiki)
+        );
+
+        let refused_gamma = door
+            .call(
+                "call_operation",
+                json!({
+                    "operation": "files.text",
+                    "arguments": {
+                        "target": {"server": server, "domain": "gamma"},
+                        "entry": "g_item"
+                    }
+                }),
+            )
+            .await;
+        assert!(is_error(&refused_gamma), "{}", mcp_text(&refused_gamma));
+        assert!(
+            mcp_text(&refused_gamma).contains("REFUSED"),
+            "{}",
+            mcp_text(&refused_gamma)
+        );
+
+        // MCP caller cannot pass an extra field to enable/widen group inbox text.
+        let forged = door
+            .call(
+                "call_operation",
+                json!({
+                    "operation": "files.text",
+                    "arguments": {
+                        "target": {"server": server, "domain": "gamma"},
+                        "entry": "g_item",
+                        "group_inbox_text": true
+                    }
+                }),
+            )
+            .await;
+        assert!(is_error(&forged), "{}", mcp_text(&forged));
+
+        door.close().await;
+        drop(client);
+        assert_eq!(stop(&mut node).code(), Some(0));
+    }
 }

@@ -156,8 +156,8 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
         </div>
       </div>
       <p className="text-muted-foreground">
-        Open keeper full screen on desktops. Press F11 or use Exit full screen in the menu to leave
-        full screen.
+        Open keeper full screen on desktops. On Linux it opens maximized, so your desktop's bar
+        stays in view. Press F11 to enter or leave full screen.
       </p>
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor="open-files-in-window">Open files in a separate window</Label>
