@@ -110,23 +110,16 @@ impl Files {
             if draft.actor != self.source.actor || self.live_here(&draft.entry_id).is_some() {
                 continue;
             }
-            let mut arrived = !draft.commits.is_empty();
             let mut on_the_way = false;
             for commit in &draft.commits {
-                match self.source.replica.delivery(commit)? {
-                    Delivery::Applied => {}
-                    Delivery::Pending => on_the_way = true,
-                    Delivery::Refused(_) | Delivery::Unknown => arrived = false,
-                }
+                on_the_way |= self.source.replica.delivery(commit)? == Delivery::Pending;
             }
             if on_the_way {
                 waiting += 1;
                 continue;
             }
-            if arrived {
-                drafts.remove(&draft.entry_id);
-                continue;
-            }
+            // Also what the server took: another opening of the file may have, and then it is not
+            // in it. In its own opening a draft that arrived changes nothing, and goes.
             let (_, session) = self.join_live(&draft.entry_id, None, Duration::ZERO);
             if let Some(session) = session {
                 self.leave_live(&draft.entry_id, &session);
