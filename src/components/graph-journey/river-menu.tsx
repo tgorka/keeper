@@ -190,6 +190,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                   </span>
                 )}
               </span>
+              {entry.end !== undefined && <span className="journey-context-end">{entry.end}</span>}
               {entry.shortcut !== undefined && (
                 <span className="journey-context-shortcut">{entry.shortcut}</span>
               )}

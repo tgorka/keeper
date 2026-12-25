@@ -88,6 +88,9 @@ export const RIVER_MENU = pressedPart("the menu", () =>
   import("./river-menu").then((module) => module.RiverContextMenu),
 );
 
+/** What Back and Forward unfold into, and the kept history: it comes by itself, once the map stands. */
+export const WAYS_BACK = pressedPart("the lists", () => import("./places/ways-back"));
+
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
 export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));
 

@@ -45,6 +45,9 @@ import type {
 import { PlaceGlyph } from "./icons";
 import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } from "./place-row";
 
+/** What the stone `History` lists comes with the stone, not with the map. */
+export { historyRows } from "./history-rows";
+
 interface FromPlace {
   onTarget(target: PlaceTarget): void;
   /** The listed drive a row names, for its mark. */

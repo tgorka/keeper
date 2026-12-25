@@ -61,13 +61,16 @@ export interface WalkView {
 }
 
 /** One stone, though a drive may have come to it or gone from it since. */
-const sameFocus = (a: string | null, b: string | null): boolean =>
+export const sameFocus = (a: string | null, b: string | null): boolean =>
   a === b || (a !== null && b !== null && a.split("+").some((id) => b.split("+").includes(id)));
 
 export interface Standing {
   id: string;
   onlyFresh: boolean;
 }
+
+/** Somewhere new, or back or forward to where they were. */
+export type Came = "going" | "step";
 
 export interface Walk {
   /** The feature whose own stone stands in the river, unless an answer does. */
@@ -94,6 +97,14 @@ export interface Walk {
   setOnlyFresh(only: boolean): void;
   goBack(): void;
   goForward(): void;
+  /** Straight to one of the visits that way. One that is not there any more leads nowhere. */
+  goStraight(way: "goBack" | "goForward", visit: Visit): void;
+  /** Everything behind and ahead. */
+  visited(): Visits;
+  /** The visit a step is on its way to. */
+  landing: RefObject<Visit | null>;
+  /** How the person came to what stands now, until whoever writes it down has read it. */
+  came: RefObject<Came | null>;
   /** Something was deleted: no step leads there any more. */
   forget(gone: (visit: Visit) => boolean): void;
   /** They chose something else: nothing is marked as come back to. */
@@ -144,6 +155,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   /** The place's stone goes with the next frame. */
   const leavingPlace = useRef(false);
   const turn = useRef(0);
+  // A map opened at something is a going there; one that is put back is none.
+  const came = useRef<Came | null>(resume ? null : "going");
 
   const capture = useCallback((through: string | null = null, under = false): Visit | null => {
     const { view, standing } = now.current;
@@ -218,6 +231,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   const go = useCallback(
     async (visit: Visit, resumed = false) => {
       turn.current += 1;
+      came.current = "step";
       const mine = turn.current;
       const { view } = now.current;
       const { shown } = view.river;
@@ -227,6 +241,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         now.current.view.say(sentence);
         const next = now.current.visits.passOver(visit);
         if (next !== null) void go(next);
+        // They stay: what stands next was not stepped to.
+        else came.current = null;
       };
       // One just mounted has not heard its features yet: they are waited for on their stone.
       if (stand.at === "place" && !resumed && !view.placeIsHere(stand.id)) {
@@ -296,22 +312,24 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       const from = capture(through);
       landing.current = null;
       turn.current += 1;
+      came.current = "going";
       setReturnedTo(null);
       if (from !== null) now.current.visits.leave(from);
     };
-    const step = (way: "goBack" | "goForward") => () => {
+    const step = (way: "goBack" | "goForward", chosen?: Visit) => {
       const from = capture();
       if (from === null) return;
       turn.current += 1;
-      const to = now.current.visits[way](from);
+      const to = now.current.visits[way](from, chosen);
       if (to !== null) void go(to);
     };
-    const back = step("goBack");
+    const back = () => step("goBack");
     return {
       leave,
       leaveUnder: () => {
         const from = capture(null, true);
         turn.current += 1;
+        came.current = "going";
         setReturnedTo(null);
         if (from !== null) now.current.visits.leave(from);
       },
@@ -325,6 +343,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
         }
         // Reached from another feature: the way they came stays behind them, and this is no visit.
         turn.current += 1;
+        came.current = null;
         setStanding(null);
         view.focusRiver("map");
       },
@@ -353,7 +372,11 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       setOnlyFresh: (onlyFresh: boolean) =>
         setStanding((held) => (held === null ? held : { ...held, onlyFresh })),
       goBack: back,
-      goForward: step("goForward"),
+      goForward: () => step("goForward"),
+      goStraight: step,
+      visited: () => now.current.visits.all(),
+      landing,
+      came,
       forget: (gone: (visit: Visit) => boolean) => {
         const here = capture();
         if (here !== null) now.current.visits.drop(gone, here);

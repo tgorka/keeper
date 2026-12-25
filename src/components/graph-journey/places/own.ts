@@ -50,7 +50,7 @@ export interface SearchesPlaceInput {
 }
 
 /** How `question` is narrowed: its one drive as the row's mark, the rest in words. */
-function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words: string[] } {
+export function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words: string[] } {
   const [key, ...others] = question.drives ?? [];
   const one = key !== undefined && others.length === 0;
   const at = key?.lastIndexOf(" ") ?? -1;
