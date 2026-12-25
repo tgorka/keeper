@@ -28,8 +28,8 @@ struct Run {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("keeper-cli-offline-{}-{name}", std::process::id()));
+    // Short: a socket lies under it, and macOS' temporary folder is long already.
+    let dir = std::env::temp_dir().join(format!("kc-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
     dir

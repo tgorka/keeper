@@ -6,7 +6,7 @@ use super::common;
 use std::time::Duration;
 
 use common::{id, limits, serve, Raw};
-use keeper_wire::Hooks;
+use keeper_wire::{Hooks, Limits};
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -58,7 +58,13 @@ async fn a_call_past_its_deadline_answers_deadline_exceeded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seventeenth_connection_is_refused() {
-    let served = serve(limits(), Hooks::default());
+    let served = serve(
+        Limits {
+            connections: 16,
+            ..limits()
+        },
+        Hooks::default(),
+    );
     let mut held = Vec::new();
     for _ in 0..16 {
         held.push(served.raw().await);

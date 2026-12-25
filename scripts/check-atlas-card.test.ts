@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  cpSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -60,6 +68,9 @@ describe("check:atlas-card", () => {
   it("passes the committed page, wherever its source is built", () => {
     expect(check(ATLAS_CARD_SOURCE)).toMatchObject({ status: 0 });
     expect(check(copy())).toMatchObject({ status: 0 });
+    const linked = path.join(temporary(), "linked");
+    symlinkSync(copy(), linked);
+    expect(check(linked)).toMatchObject({ status: 0 });
   });
 
   // Its markup, its script and a style of it: whatever files the page is made of, these two exist.

@@ -29,7 +29,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::{CheckedPeer, Counter, Dispatch, Mode, Shared};
+use crate::{CheckedPeer, Counter, Dispatch, Mode, Shared, STANDING};
 
 /// A call's place: one on its connection and one on the listener, given back
 /// when the last holder drops it (the written terminal frame and, for a
@@ -514,6 +514,15 @@ impl Conn {
     }
 }
 
+/// A connection's place among the listener's, given back at its end.
+struct ConnectionPlace(Arc<Counter>);
+
+impl Drop for ConnectionPlace {
+    fn drop(&mut self) {
+        self.0.give_back();
+    }
+}
+
 /// Serve one checked connection to its end.
 pub(crate) async fn serve(peer: CheckedPeer, shared: Arc<Shared>, shutdown: watch::Receiver<bool>) {
     let (read, write) = peer.stream.into_split();
@@ -534,12 +543,6 @@ pub(crate) async fn serve_halves(
         let bytes = close_frame(WireError::fixed(Code::ResourceExhausted, "connections"));
         let _ = tokio::time::timeout(shared.limits.stall, write.write_all(&bytes)).await;
         return;
-    }
-    struct ConnectionPlace(Arc<Counter>);
-    impl Drop for ConnectionPlace {
-        fn drop(&mut self) {
-            self.0.give_back();
-        }
     }
     let _connection = ConnectionPlace(Arc::clone(&shared.connections));
     // The mode this connection serves for its whole life: a change closes it.
@@ -572,6 +575,7 @@ pub(crate) async fn serve_halves(
         conn: Arc::clone(&conn),
         read: BufReader::with_capacity(64 * 1024, read),
         hello: false,
+        standing: None,
     };
     // A drain runs beside the reader, which keeps answering new frames
     // `stopping` until the calls in flight are answered.
@@ -675,6 +679,8 @@ struct Reader {
     conn: Arc<Conn>,
     read: BufReader<ReadHalf>,
     hello: bool,
+    /// Its place among those that stay, once its `hello` named it one.
+    standing: Option<ConnectionPlace>,
 }
 
 /// What a line was, framing-wise.
@@ -1036,6 +1042,13 @@ impl Reader {
         }
         if let Some(client) = frame.get("client").and_then(Value::as_str) {
             tracing::info!(client, "keeper's socket: hello");
+            if client.starts_with(STANDING) && self.standing.is_none() {
+                let standing = &self.conn.shared.standing;
+                if !standing.try_take() {
+                    return Next::Close(WireError::fixed(Code::ResourceExhausted, "connections"));
+                }
+                self.standing = Some(ConnectionPlace(Arc::clone(standing)));
+            }
         }
         self.hello = true;
         // The launcher alone names no catalogue and no module (KD/AD-16).
