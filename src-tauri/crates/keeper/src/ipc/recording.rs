@@ -68,9 +68,9 @@ use keeper_recorder::status::{
     QUIT_FINALIZE_TIMEOUT, QUIT_KILL_JOIN_TIMEOUT,
 };
 use keeper_recorder::PauseControl;
+#[cfg(desktop)]
 use keeper_recordings::archive_recordings::recordings::relative_session_path;
 use keeper_recordings::archive_recordings::recordings::DurabilityProbe;
-#[cfg(desktop)]
 use keeper_recordings::archive_recordings::RecordingsArchiveExt as _;
 use keeper_recordings::recording::path_template::PathTemplate;
 use keeper_recordings::recording::{

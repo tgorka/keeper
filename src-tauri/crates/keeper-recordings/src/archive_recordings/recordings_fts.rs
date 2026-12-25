@@ -10,7 +10,7 @@
 //! and profile.
 //!
 //! **It behaves exactly like the message archive's search, deliberately.**
-//! [`super::fts`] solved this once for `events`, and a user who has learned how
+//! [`keeper_core::archive::fts`] solved this once for `events`, and a user who has learned how
 //! search works in one surface has learned it in both. So: the same trigram
 //! tokenizer, the same sub-trigram [`LIKE`](escape_like) fallback below
 //! [`TRIGRAM_MIN_CHARS`] Unicode scalar values, the same rule that the query is
@@ -123,7 +123,7 @@ const INDEX_JOIN: &str = " JOIN recordings_fts_docs \
 /// literal, whose one element is `NULL` and matches nothing.
 ///
 /// Case-insensitive through `LOWER` on both sides, which is ASCII-range only —
-/// exactly what [`super::fts`]'s fallback promises, and the same promise here.
+/// exactly what [`keeper_core::archive::fts`]'s fallback promises, and the same promise here.
 const TAG_PREDICATE_SQL: &str = "EXISTS (\
         SELECT 1 FROM json_each(\
             CASE WHEN json_valid(recordings.tags_json) THEN recordings.tags_json \
@@ -160,7 +160,7 @@ const HIT_COLUMNS: &str = "recordings.session_id, recordings.relative_path, \
 
 /// What a caller is looking for (Story 42.2). A plain keeper-core struct — Story
 /// 42.3's IPC input VM maps INTO this, so the engine stays tauri-free, exactly
-/// as [`super::fts::SearchFilter`] does.
+/// as [`keeper_core::archive::fts::SearchFilter`] does.
 ///
 /// Every field is optional in the sense that matters: an empty `query` is no
 /// text predicate, an empty `tags` list is unrestricted, and every `Option` is
@@ -202,7 +202,7 @@ pub struct RecordingFilter {
 
 impl From<RecordingFilterVm> for RecordingFilter {
     /// Map Story 42.3's IPC input VM onto this tauri-free engine filter,
-    /// mirroring [`super::fts::SearchFilter`]'s seam field for field. A pure
+    /// mirroring [`keeper_core::archive::fts::SearchFilter`]'s seam field for field. A pure
     /// move: the shell decides nothing here, and the engine stays callable from
     /// a test with no shell at all.
     fn from(vm: RecordingFilterVm) -> Self {
@@ -267,7 +267,7 @@ pub struct RecordingHit {
 /// Create the recordings search index if it does not exist, and index every
 /// session row that has no entry yet (Story 42.2).
 ///
-/// Called from [`super::db::open_archive_db`] immediately after
+/// Called from [`super::ensure_recordings_tables`] immediately after
 /// [`super::recordings::ensure_recordings_schema`] — which is a REQUIREMENT,
 /// not a preference: the backfill below reads `recordings`, so the table has to
 /// exist first. Every connection the writer task owns therefore has this index,
@@ -393,7 +393,7 @@ fn index_unindexed_sessions(conn: &Connection) -> Result<usize, ArchiveError> {
 /// leaves neither half.
 ///
 /// A session with no metadata at all is indexed with empty text rather than
-/// skipped — [`super::fts::index_body`] skips a text-less body, but that index
+/// skipped — [`keeper_core::archive::fts::index_body`] skips a text-less body, but that index
 /// only ever inserts, where this one replaces. An entry that exists is an entry
 /// a later edit can replace in place, and an empty one matches no free text
 /// anyway (the matrix's "no metadata at all" row).
@@ -454,7 +454,7 @@ fn index_text(conn: &Connection, session_id: &str, text: &str) -> Result<(), Arc
 /// `recordings_fts` holds its own content (it is not an external-content
 /// table), so a plain `DELETE … WHERE rowid` is the correct removal — there
 /// is no `'delete'` command to issue and no content to hand back, unlike
-/// `events_fts` in [`super::db::delete_account_archive`].
+/// `events_fts` in [`keeper_core::archive::db::delete_account_archive`].
 pub(super) fn unindex_recording(conn: &Connection, session_id: &str) -> Result<(), ArchiveError> {
     let doc_id: Option<i64> = conn
         .query_row(
@@ -612,7 +612,7 @@ fn custom_field_values(raw: &str) -> Vec<String> {
 
 /// Search the recordings archive (Story 42.2, FR-140).
 ///
-/// **The free-text dispatch is [`super::fts::search`]'s, to the scalar value.**
+/// **The free-text dispatch is [`keeper_core::archive::fts::search`]'s, to the scalar value.**
 /// A `filter.query` of at least [`TRIGRAM_MIN_CHARS`] Unicode scalars runs
 /// `recordings_fts MATCH`, bound as ONE double-quoted parameter so `AND`, `OR`
 /// and `*` are matched as text and never parsed as FTS operators (an embedded
@@ -1204,7 +1204,7 @@ fn path_string(path: &Path) -> String {
 /// them literally. Paired with `ESCAPE '\'` in every `LIKE` clause here: the
 /// backslash escapes itself and the two wildcards, and nothing else is special.
 ///
-/// [`super::fts`] carries these same nine lines. They are deliberately not
+/// [`keeper_core::archive::fts`] carries these same nine lines. They are deliberately not
 /// shared: it is the whole of what one module owes the other, and a `recordings`
 /// → `events` search dependency edge to save nine lines of a rule that cannot
 /// change (SQL's `LIKE` metacharacters are fixed) would cost more than the

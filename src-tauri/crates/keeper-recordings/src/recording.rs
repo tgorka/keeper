@@ -9,7 +9,7 @@
 //! **Platform-free invariant (load-bearing).** Nothing here touches the Tauri shell,
 //! an Apple framework, the Objective-C runtime, a child process, or a `keeper-rec`
 //! process handle — the shell port
-//! ([`crate::platform`]'s sibling `keeper/src/recorder.rs`, `#[cfg(desktop)]`)
+//! ([`keeper_core::platform`]'s sibling `keeper/src/recorder.rs`, `#[cfg(desktop)]`)
 //! spawns `keeper-rec` and parses its stdout NDJSON, then feeds the resulting
 //! [`RecordingEvent`]s in here. The [`RecordingSession`] NEVER holds a process
 //! handle; it advances only on events the port reports. A unit-test source guard

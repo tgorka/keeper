@@ -1724,6 +1724,7 @@ fn rows(replica: &Arc<dyn Replica>, sql: &str) -> Vec<serde_json::Map<String, Va
 
 /// R1082-01: the heard mark goes through syncular's own mutation into the
 /// `messages.metadata` json column, and reads back as the mark.
+#[cfg(feature = "spoken")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_heard_mark_is_stored_as_the_mark_the_runtime_reads() {
     let world = World::new();
@@ -1769,6 +1770,7 @@ async fn a_heard_mark_is_stored_as_the_mark_the_runtime_reads() {
 /// R1082-02: an agent shared by two databases, with no conversation and no
 /// database chosen for it, is not given one by name: nothing is written and
 /// the person is told where to choose.
+#[cfg(feature = "spoken")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spoken_question_to_an_agent_of_two_databases_waits_for_a_choice() {
     let world = World::new();
@@ -1809,6 +1811,7 @@ async fn a_spoken_question_to_an_agent_of_two_databases_waits_for_a_choice() {
 }
 
 /// The only database that names the agent needs no choice.
+#[cfg(feature = "spoken")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spoken_question_to_an_agent_of_one_database_opens_its_conversation_there() {
     let world = World::new();
@@ -1831,6 +1834,7 @@ async fn a_spoken_question_to_an_agent_of_one_database_opens_its_conversation_th
 /// listed. A spoken turn meanwhile is told keeper is still opening them —
 /// retriable — never that its agent is gone (choose again) nor written
 /// anywhere; once open, the same question goes.
+#[cfg(feature = "spoken")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spoken_question_while_the_replicas_open_is_arriving_then_goes() {
     let world = World::new();

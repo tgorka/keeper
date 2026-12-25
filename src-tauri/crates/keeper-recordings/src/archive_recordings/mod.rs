@@ -488,4 +488,33 @@ mod tests {
         drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn init_recordings_on_writer_creates_schema_without_pre_open() {
+        let session_id = "01DEVICE-01INIT";
+        let dir = temp_dir();
+        let handle = ArchiveWriter::spawn(&dir).expect("spawn");
+        init_recordings_on_writer(&handle);
+        let row = recording_row(session_id);
+        handle.recording_started(row.clone());
+        assert!(handle.settled().await.expect("settled"));
+        drop(handle);
+
+        let conn = keeper_core::archive::db::open_readonly_archive_db(&dir).expect("readonly");
+        assert_eq!(read_recording(&conn, session_id), Some(row));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexed_tags_returns_empty_before_recordings_tables_exist() {
+        let dir = temp_dir();
+        let conn = keeper_core::archive::db::open_archive_db(&dir).expect("open chat archive only");
+        assert_eq!(
+            recordings::indexed_tags(&conn).expect("graceful empty"),
+            Vec::new()
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

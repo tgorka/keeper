@@ -147,7 +147,7 @@ pub struct RecordingSegmentRow {
 /// already-created table by the archive's additive-migration helper.
 ///
 /// Every column here also appears in the `CREATE TABLE` below, exactly as the
-/// `events` table's [`super::db`] columns do: on a fresh database the helper
+/// `events` table's [`keeper_core::archive::db`] columns do: on a fresh database the helper
 /// finds them all present and does nothing, and on a database created by an
 /// earlier build it adds only what is missing. The `NOT NULL` columns are absent
 /// from this list because `ALTER TABLE … ADD COLUMN` cannot add one without a
@@ -181,7 +181,7 @@ const RECORDING_SEGMENTS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
 /// Create the two recording tables and their indexes, and additively migrate an
 /// existing pair (Story 42.1).
 ///
-/// Called from [`super::db::open_archive_db`], so every connection the writer
+/// Called from [`super::ensure_recordings_tables`], so every connection the writer
 /// task ever owns has them. Idempotent in the strict sense the AC asks for: the
 /// first open creates, and the second and third change nothing —
 /// `CREATE TABLE IF NOT EXISTS` never alters an existing table, and the additive
@@ -537,7 +537,7 @@ pub fn set_durability(
 /// Run `write` as one transaction on the writer's connection: `BEGIN
 /// IMMEDIATE`, then `COMMIT` on success or `ROLLBACK` on any error.
 ///
-/// The shape [`super::db::delete_account_archive`] already uses, lifted here for
+/// The shape [`keeper_core::archive::db::delete_account_archive`] already uses, lifted here for
 /// this module's multi-statement writes. Two of them exist — rebuilding one
 /// session, and moving one — and both issue a delete followed by inserts or a
 /// pair of updates. Left in autocommit, each statement is its own transaction,
@@ -771,7 +771,7 @@ impl RecordingRow {
     /// every row it rewrites without rewriting a single manifest.
     ///
     /// The `archive` → `notes::tags` dependency edge is taken deliberately, where
-    /// the date arithmetic and [`super::recordings_fts::TAG_PREDICATE_SQL`]
+    /// the date arithmetic and `TAG_PREDICATE_SQL` in `recordings_fts`
     /// decline theirs. Those duplicate a closed-form identity and a two-arm
     /// prefix test — things that cannot drift because they are fixed for all
     /// time. A tag vocabulary is the opposite: it is user-facing, it will change,
@@ -869,6 +869,9 @@ fn decode_tags(tags_json: Option<&str>) -> Vec<String> {
 /// Sessions with no tags are omitted — they contribute nothing and a caller
 /// replacing its whole recording posting set should not carry them.
 pub fn indexed_tags(conn: &Connection) -> Result<Vec<(String, Vec<String>)>, ArchiveError> {
+    if !super::recordings_fts::recordings_indexed(conn)? {
+        return Ok(Vec::new());
+    }
     let mut statement = conn
         .prepare("SELECT session_id, tags_json FROM recordings WHERE tags_json IS NOT NULL")
         .map_err(|e| ArchiveError::Sqlite(format!("could not read the recording tags: {e}")))?;
@@ -929,7 +932,7 @@ impl RecordingSegmentRow {
 /// `local` is simply the truth.
 pub type DurabilityProbeFn = Box<dyn Fn(&Path) -> Option<RecordingDurabilityState> + Send + Sync>;
 
-/// A [`DurabilityProbeFn`] that can ride an [`super::ArchiveMsg`]: the message
+/// A [`DurabilityProbeFn`] that can ride an [`keeper_core::archive::ArchiveMsg`]: the message
 /// derives `Debug`, and a boxed closure has none of its own.
 pub struct DurabilityProbe(pub DurabilityProbeFn);
 
@@ -973,7 +976,7 @@ impl KnownRoot {
 }
 
 /// Everything one rebuild of one root needs to know (the archive follows every
-/// recordings root). The plain shape of [`super::ArchiveMsg::RebuildRecordings`].
+/// recordings root). The plain shape of [`super::RecordingsArchiveExt::rebuild_recordings`].
 #[derive(Debug)]
 pub struct RebuildRequest {
     /// The recordings root to walk. Every path derived under it is stored
