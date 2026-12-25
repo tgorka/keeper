@@ -123,8 +123,12 @@ export function PageSurface(
   }, [model]);
 
   useLayoutEffect(() => {
+    const { penOnly } = firstInput.current.tools;
     firstInput.current = input;
     stage.current?.setInput(input);
+    if (input.tools.penOnly && !penOnly) {
+      pointers.current?.restTouches();
+    }
   });
 
   useLayoutEffect(() => forgetForeignClip(model, clipboard), [model, clipboard]);

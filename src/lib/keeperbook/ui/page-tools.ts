@@ -19,7 +19,9 @@ export interface PageToolsState {
   /** Changes the pen in use; the slot keeps it. */
   editPen(change: Partial<PenPreset>): void;
   prefer(change: Partial<PagePreferences>): void;
+  /** A finger draws, or does nothing at all: one switches the other off. */
   setFingerDraws(on: boolean): void;
+  setPenOnly(on: boolean): void;
 }
 
 export type PageTools = StoreApi<PageToolsState>;
@@ -52,20 +54,31 @@ export function createPageTools(account: string): PageTools {
         prefer({ pens: [next[0], next[1], next[2]] });
       },
       prefer,
-      setFingerDraws: (fingerDraws) => set({ fingerDraws }),
+      setFingerDraws: (fingerDraws) => {
+        set({ fingerDraws });
+        if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
+      },
+      setPenOnly: (penOnly) => {
+        if (penOnly) set({ fingerDraws: false });
+        prefer({ penOnly });
+        // The rail has no "Move page" any more, and a finger moves the page again.
+        const { tool, before } = get();
+        if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
+      },
     };
   });
 }
 
 /** What the surface needs to know of the tools. */
 export function toolStateOf(state: PageToolsState): ToolState {
-  const { pens, pen, eraser, shapeHold, follow } = state.preferences;
+  const { pens, pen, eraser, shapeHold, penOnly, follow } = state.preferences;
   return {
     tool: state.tool,
     pen: pens[pen],
     marker: MARKER_PRESET,
     eraser: { mode: eraser, width: 20 },
     fingerDraws: state.fingerDraws,
+    penOnly,
     shapeHold,
     follow,
   };

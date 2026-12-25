@@ -37,6 +37,7 @@ import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
 import { cn } from "@/lib/utils";
 import { PageSurface } from "../canvas/page-surface";
 import type { PeerSign } from "../canvas/peer-mark";
+import { isIdleTouch } from "../canvas/pointer-input";
 import { WetInkHolesContext } from "../canvas/wet-ink-context";
 import { ChromeButton } from "./chrome-button";
 import { ChromePopover } from "./chrome-popover";
@@ -75,7 +76,7 @@ import {
   pictureBox,
   TroubleBox,
 } from "./pictures";
-import { Rail, TOOL_NAMES } from "./rail";
+import { PEN_ONLY, Rail, TOOL_NAMES } from "./rail";
 import { RenamePanel } from "./rename-panel";
 import {
   continuedTitle,
@@ -90,6 +91,7 @@ import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useCalmLabel } from "./use-calm-label";
 import { useFold } from "./use-fold";
+import { useHandSeen } from "./use-hand-seen";
 import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
 import { PressingProvider, usePress } from "./use-press";
@@ -223,6 +225,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [spoken, setSpoken] = useState("");
 
   const room = headerRoom(width);
+  const hands = useHandSeen() || preferences.penOnly;
   const railSide = preferences.leftHanded ? "right" : "left";
   const otherSide = preferences.leftHanded ? "left" : "right";
   const { pressed, onDown } = usePress();
@@ -454,6 +457,14 @@ function OpenPage(props: KeeperbookPageProps) {
     setMenu((present) => (present === next ? null : next));
   }, []);
   const closeMenu = useCallback(() => setMenu(null), []);
+
+  const switchPenOnly = useCallback(
+    (on: boolean) => {
+      tools.getState().setPenOnly(on);
+      tell(on ? `${PEN_ONLY} on` : `${PEN_ONLY} off`);
+    },
+    [tools, tell],
+  );
 
   const chooseTool = useCallback(
     (next: ToolId, button: HTMLElement | null) => {
@@ -870,6 +881,9 @@ function OpenPage(props: KeeperbookPageProps) {
             const { target } = event;
             if (!(target instanceof Element)) return;
             if (!editing || !root?.contains(target)) return;
+            const onPaper = target.closest('[aria-label="Writing area"]') !== null;
+            // The palm beside a pen that writes words.
+            if (preferences.penOnly && onPaper && isIdleTouch(event.pointerType, target)) return;
             const own = target.closest(
               '[data-text-bar], [data-keeperbook-stays], [role="textbox"]',
             );
@@ -930,6 +944,8 @@ function OpenPage(props: KeeperbookPageProps) {
             canRedo={writable && model.canRedo}
             onTool={chooseTool}
             onPen={choosePen}
+            hands={hands}
+            onPenOnly={switchPenOnly}
             onUndo={() => undo(true)}
             onRedo={() => undo(false)}
             onLeaveBoard={leaveBoard}
@@ -1197,6 +1213,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   writable={writable}
                   canRedo={writable && model.canRedo}
                   fingerDraws={fingerDraws}
+                  hands={hands}
                   preferences={preferences}
                   onBoard={enterBoard}
                   onPeople={() => openMenu("people", null)}
@@ -1217,6 +1234,10 @@ function OpenPage(props: KeeperbookPageProps) {
                     tools.getState().setFingerDraws(on);
                     closeMenu();
                     tell(on ? "Finger drawing on" : "Finger drawing off");
+                  }}
+                  onPenOnly={(on) => {
+                    closeMenu();
+                    switchPenOnly(on);
                   }}
                   onPrefer={(change) => {
                     tools.getState().prefer(change);

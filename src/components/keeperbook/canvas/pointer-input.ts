@@ -48,6 +48,12 @@ const isEraser = (e: PointerEvent) =>
 
 const INTERACTIVE = "a,button,input,select,textarea,[contenteditable]:not([contenteditable=false])";
 
+/** "Pen only": a finger or a palm does nothing on the paper, whatever lies there, but a button on it is still one. */
+export function isIdleTouch(pointerType: string, onPaper: Element | null): boolean {
+  const button = onPaper?.closest("button");
+  return pointerType === "touch" && (!button || button.hasAttribute(ROOM_HANDLE));
+}
+
 /**
  * What each pointer on the page means (KB/AD-8): the pen writes, fingers move the page, a mouse uses the tool in hand.
  * Events are taken as they come and none waits for a frame, so a slow frame costs no ink. What is held, and by whom, only the
@@ -61,6 +67,8 @@ export class PointerInput {
   private readonly palms = new Set<number>();
   private penSeen = false;
   private hovering = false;
+  /** What went down last was a finger that does nothing here. */
+  private idle = false;
   private lastPen = Number.NEGATIVE_INFINITY;
 
   constructor(private readonly stage: Stage) {
@@ -122,6 +130,12 @@ export class PointerInput {
 
   down(e: PointerEvent): void {
     const target = e.target instanceof Element ? e.target : null;
+    this.idle = this.stage.input.tools.penOnly && isIdleTouch(e.pointerType, target);
+    if (this.idle) {
+      e.preventDefault();
+      this.palms.add(e.pointerId);
+      return;
+    }
     if (e.pointerType === "pen") {
       this.sawPen();
     }
@@ -158,6 +172,22 @@ export class PointerInput {
       return;
     }
     this.startWork(e, reading, isEraser(e));
+  }
+
+  /** The browser's own part of a touch follows its pointer: without it no tap opens a box or moves a caret. */
+  touchStart(e: TouchEvent): void {
+    if (this.idle) {
+      e.preventDefault();
+    }
+  }
+
+  /** From now on fingers do nothing: what they hold ends where it is. */
+  restTouches(): void {
+    const holder = this.stage.gesture?.holder;
+    if (holder?.by === "touches" || (holder?.by === "pointer" && holder.type === "touch")) {
+      this.stage.endGesture("overtaken");
+    }
+    this.letTouchesRest();
   }
 
   private contactOf(e: PointerEvent, erasing: boolean): Contact {

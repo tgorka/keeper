@@ -127,6 +127,7 @@ function Study() {
     marker: { ink: "mark", width: 32 },
     eraser: { mode: query.get("eraser") === "part" ? "part" : "stroke", width: 20 },
     fingerDraws: false,
+    penOnly: false,
     shapeHold: true,
     follow: true,
   });

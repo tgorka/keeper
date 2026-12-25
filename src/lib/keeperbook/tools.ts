@@ -27,6 +27,8 @@ export interface ToolState {
   readonly eraser: { readonly mode: "stroke" | "part" | "mark"; readonly width: number };
   /** A finger draws. Off from the first pen event of the device on, until the person says so (KB/AD-8). */
   readonly fingerDraws: boolean;
+  /** Fingers and the palm do nothing on the paper; the pen and a mouse work as ever. Never together with `fingerDraws`. */
+  readonly penOnly: boolean;
   /** Holding still at the end of a stroke makes a straight line, box, ellipse or arrow of it. */
   readonly shapeHold: boolean;
   /** Off: the view never moves by itself when one writes at the bottom. */
