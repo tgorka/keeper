@@ -28,8 +28,10 @@ export interface Orphan extends KeptJournal {
   release(): void;
 }
 
-export type JournalStart = Omit<JournalHead, "id" | "owner" | "handed" | "strays" | "changedMs"> &
-  Partial<Pick<JournalHead, "handed" | "strays">>;
+export type JournalStart = Omit<
+  JournalHead,
+  "id" | "owner" | "handed" | "live" | "strays" | "changedMs"
+>;
 
 export class Journal {
   private now: JournalHead;
@@ -59,6 +61,7 @@ export class Journal {
     const owner = ownerOf(start.principal, start.server, start.domain, start.entryId);
     this.now = {
       handed: [],
+      live: 0,
       strays: [],
       ...start,
       owner,
@@ -241,6 +244,17 @@ export class Journal {
     return this.writeHead();
   }
 
+  /** The page is live: every act from here on is given to the live file, until {@link leftLive}. */
+  isLive(): void {
+    this.now = { ...this.now, live: Number.MAX_SAFE_INTEGER };
+    void this.writeHead();
+  }
+
+  leftLive(): void {
+    this.now = { ...this.now, live: this.last };
+    void this.writeHead();
+  }
+
   /** What the drive answered about the bytes of `g`; `null`: it did not take them. */
   handed(g: number, answer: Pick<Handed, "contentId" | "how"> | null): void {
     // Bytes given earlier, of the same acts too, are still out there.
@@ -310,9 +324,11 @@ export class Journal {
       for (const { g, act } of orphan.acts) this.acts.push({ g: shift + g, act });
       this.last = shift + most;
       taken.set(orphan, shift);
-      const { handed, strays } = orphan.head;
+      const { handed, strays, live } = orphan.head;
+      const given = live === 0 ? 0 : shift + Math.min(live, most);
       this.now = {
         ...this.now,
+        live: Math.max(this.now.live, given),
         handed: [
           ...this.now.handed,
           ...handed.map((one) => ({ ...one, g: shift + one.g, since: shift + one.since })),
@@ -339,9 +355,9 @@ export class Journal {
   }
 }
 
-/** Whether act `g` of a journal was in bytes that were given away. */
-export const wasGiven = ({ handed }: JournalHead, g: number): boolean =>
-  handed.some((one) => g > one.since && g <= one.g);
+/** Whether act `g` of a journal was given away: to a live file, or in bytes. */
+export const wasGiven = ({ handed, live }: JournalHead, g: number): boolean =>
+  g <= live || handed.some((one) => g > one.since && g <= one.g);
 
 /** Whether a journal holds anything the drive may lack. */
 export const holdsWork = ({ head, acts }: KeptJournal): boolean =>

@@ -586,7 +586,11 @@ export class LiveFileSession {
             : null),
       closed,
       roleLost,
-      baseRevision: ev.base_revision ?? this.state.baseRevision,
+      // The file's version counts with the text that has it in: the last word of a closed file brings none.
+      baseRevision:
+        ev.kind === "closed" || ev.doc_version > this.collab.shadowVersion
+          ? this.state.baseRevision
+          : (ev.base_revision ?? this.state.baseRevision),
       status:
         ev.link_state === "offline"
           ? "offline"

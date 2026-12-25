@@ -43,6 +43,8 @@ export interface JournalHead {
   /** The first row the page was made with: how its own file is known, whoever wrote in it since. */
   readonly mark: string | null;
   readonly handed: readonly Handed[];
+  /** Acts up to this one were given to a live file: they may be in any text that comes from now on. */
+  readonly live: number;
   /** Contents that came back as a conflict copy, or may yet: known by exactly these bytes. */
   readonly strays: readonly string[];
   readonly changedMs: number;

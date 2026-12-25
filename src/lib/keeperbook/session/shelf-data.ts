@@ -498,6 +498,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       gone: false,
       mark: parsePage(text).bands[0].id,
       handed: [],
+      live: 0,
       strays: [],
       changedMs,
     };

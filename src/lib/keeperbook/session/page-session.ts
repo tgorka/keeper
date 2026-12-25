@@ -319,8 +319,7 @@ export class Page {
       unsent.map(({ act }) => act),
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
-        mayBeThere: (index) =>
-          this.ahead || this.live !== null || this.journal.mayBeThere(unsent[index].g),
+        mayBeThere: (index) => this.journal.mayBeThere(unsent[index].g),
       },
     );
   }
@@ -564,10 +563,10 @@ export class Page {
     const base = answer.base_revision ?? null;
     // It has not taken in yet what the file has, or nobody says: what it lacks is not erased.
     const behind = this.revision !== null && (base === null || isLater(this.revision, base));
-    const under = behind ? together(theirs, this.inner.text, this.erased) : theirs;
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
-    const next = acts ? this.again(under) : under;
+    const known = this.again(theirs);
+    const next = behind ? together(known, this.inner.text, this.erased) : known;
     let live: Live | null = null;
     const attached = Session.attach(
       this.client,
@@ -593,6 +592,7 @@ export class Page {
     if (attached.session === null) return;
     live = { session: attached.session, view: attached.session.viewText(), state: attached.state };
     this.live = live;
+    this.journal.isLive();
     this.trouble = null;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;
@@ -712,6 +712,7 @@ export class Page {
     this.settleTimer = null;
     this.revision = revision;
     this.ahead = true;
+    this.journal.leftLive();
     if (live.state.closed) await live.session.abandon();
     else await live.session.leave(true);
   }
@@ -774,7 +775,8 @@ export class Page {
    * would reach the live text a second time, as somebody else's words.
    */
   private get goesLive(): boolean {
-    return this.ahead && this.liveHere && !this.overLive;
+    const given = this.ahead || this.isQueued;
+    return given && this.liveHere && !this.overLive && !this.journal.head.unborn;
   }
 
   /** Whether bytes given to the drive may still come to its file, so that the page waits for them before it is live. */
@@ -999,9 +1001,10 @@ export class Page {
     for (const { how, contentId } of journal.head.handed) {
       if (how === "waiting" && contentId !== null) journal.stray(contentId);
     }
-    const under = this.ahead ? together(text, this.inner.text, this.erased) : text;
-    const next = journal.unsent.length > 0 ? this.again(under) : under;
-    if (under === text) this.ahead = false;
+    const known = this.again(text);
+    const next = this.ahead ? together(known, this.inner.text, this.erased) : known;
+    // The file and the unsent acts are all the page has: it is not ahead any more.
+    if (next === known) this.ahead = false;
     this.revision = now.revision;
     this.unheard = 0;
     this.accept(next);
@@ -1074,6 +1077,8 @@ export class Page {
     }
     const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));
     const text = replay(this.inner.text, acts);
+    // Done on a live page it may stand in the live text already, whatever the file has.
+    if (orphans.some((one) => one.text?.ahead === true)) this.ahead = true;
     void this.journal.adopt(orphans, this.stand(text));
     this.accept(text);
     if (!this.writable) this.aside.push(...acts);
