@@ -69,6 +69,8 @@ async function run(seed: number): Promise<void> {
   const small = chance(0.3);
   for (const { drive } of devices) {
     drive.knowsLive = knowsLive;
+    // Every third run with a core from before, which cannot say which acts its text holds.
+    drive.knowsHolds = seed % 3 !== 0;
     if (small) drive.liveMax = page([]).length + 900;
   }
   const seats: Seat[] = devices.flatMap((device) =>

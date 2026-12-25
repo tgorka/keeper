@@ -1,0 +1,359 @@
+/**
+ * What the review of the journal found (KB/AD-9, KB/AD-19; INV-1): where keeper can know what arrived it does not guess, and
+ * what it says is so. The numbers are the review's.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parsePage } from "../format";
+import type { FakeDrive } from "./fake-drive";
+import { RUN } from "./journal";
+import { band, page, pid, stroke, words } from "./page-fixture";
+import { type OpenedPage, TIMES } from "./page-session";
+import { lampWords } from "./sentences";
+import { Device, pass, type Window, write } from "./windows";
+
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
+const FOLDER = "wiki/notebooks/Work";
+const PATH = `${FOLDER}/One.page.html`;
+const saying = (html: string, ...ids: string[]) =>
+  page([band("b1", words("t1", html), ...ids.map((id) => stroke(id))), band("b2")]);
+
+let device: Device;
+let drive: FakeDrive;
+let window: Window;
+const onDrive = () => drive.files.get("p1")?.text ?? "";
+const liveText = () => drive.live.get("p1")?.text ?? "";
+const said = (text: string): string => {
+  const box = parsePage(text).elements.get(pid("t1"));
+  return box?.type === "text" ? box.html : "";
+};
+const type = (session: OpenedPage, html: string) =>
+  session.model.apply({ kind: "text", id: pid("t1"), html });
+const lost = () => {
+  throw { code: "UNAVAILABLE", reason: "unanswered", message: "", retryable: true };
+};
+const reopened = async (): Promise<OpenedPage> => (await device.window()).open();
+
+beforeEach(async () => {
+  vi.useFakeTimers();
+  device = new Device();
+  ({ drive } = device);
+  for (const at of ["wiki", "wiki/notebooks", FOLDER]) drive.folders.add(at);
+  drive.file("p1", PATH, saying("red"));
+  window = await device.window();
+});
+afterEach(() => {
+  device.kill();
+  vi.useRealTimers();
+});
+
+describe("words", () => {
+  it("F2: typed after a full disk, and said to be on this device, are there after a crash", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    drive.offline = true;
+    drive.follow("p1");
+    device.disk.broken = true;
+    type(session, "red pen");
+    await pass(200);
+    expect(session.state.notice).toBe("device_failed");
+    device.disk.broken = false;
+    type(session, "red pen green");
+    await pass(200);
+    expect(session.state.save).toBe("offline");
+    device.kill();
+    expect(said((await reopened()).model.text)).toBe("red pen green");
+  });
+
+  it.each([
+    ["put a full stop behind them", "red ink."],
+    ["wrote on in the last one", "red inks"],
+    ["wrote before them", "dark red ink"],
+  ])("F3: a put that landed though its answer was lost is not done again when somebody %s", async (_, theirs) => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    drive.onAnswer = (operation) => {
+      if (operation !== "files.put") return;
+      drive.onAnswer = null;
+      lost();
+    };
+    type(session, "red ink");
+    await pass(TIMES.quiet + 100);
+    expect(said(onDrive())).toBe("red ink");
+    drive.outside("p1", saying(theirs));
+    await pass(TIMES.look * 3);
+    expect(said(onDrive())).toBe(theirs);
+    expect(session.state.save).toBe("saved");
+  });
+
+  it("F3: what was written after such a put is added to what others made of it", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    drive.onAnswer = (operation) => {
+      if (operation === "files.put") lost();
+    };
+    type(session, "red ink");
+    await pass(TIMES.quiet + 100);
+    type(session, "red ink pen");
+    await pass(50);
+    device.kill();
+    drive.onAnswer = null;
+    drive.outside("p1", saying("red ink."));
+    await reopened();
+    await pass(TIMES.look * 3);
+    expect(said(onDrive()).match(/ink/g)).toHaveLength(1);
+    expect(said(onDrive())).toContain("pen");
+  });
+
+  it("F3: a page left live and opened again has its words once, whatever stands behind them", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    type(session, "red ink");
+    await pass(2_000);
+    expect(session.state.save).toBe("saved");
+    drive.liveEdit("p1", saying("red ink."));
+    device.kill();
+    // The server closes the page and saves it: the new opening knows of nobody's acts.
+    drive.checkpoint("p1");
+    drive.live.delete("p1");
+    const again = await reopened();
+    await pass(TIMES.look * 3);
+    expect(said(again.model.text)).toBe("red ink.");
+    expect(said(liveText())).toBe("red ink.");
+  });
+
+  it.each([
+    true,
+    false,
+  ])("F3: killed before the answer, the core says at the next opening whether they came (%s)", async (came) => {
+    const session = await window.open();
+    await pass(1_000);
+    if (came) drive.onAnswer = (operation) => operation === "files.live_edit" && lost();
+    else drive.onCall = (operation) => operation === "files.live_edit" && lost();
+    type(session, "red one");
+    await pass(TIMES.together + 5);
+    device.kill();
+    drive.onAnswer = null;
+    drive.onCall = null;
+    // Somebody types inside the word, or where it would be.
+    drive.liveEdit("p1", saying(came ? "red oxne" : "red x"));
+    const again = await reopened();
+    await pass(2_000);
+    expect(said(again.model.text)).toBe(came ? "red oxne" : said(again.model.text));
+    expect(said(liveText()).match(/o(x?)ne/g)).toHaveLength(1);
+  });
+
+  it("F3: a live text that names a stroke it does not have is not believed, and gets it once", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "mine");
+    await pass(TIMES.together + 5);
+    const text = liveText();
+    expect(text).toContain(stroke("mine"));
+    device.kill();
+    const row = drive.live.get("p1");
+    if (row === undefined) throw new Error("not live");
+    row.text = text.replace(`${stroke("mine")}\n`, "").replace(stroke("mine"), "");
+    expect([...row.holds.values()]).toEqual([1]);
+    await reopened();
+    await pass(2_000);
+    expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
+  });
+});
+
+describe("what is said", () => {
+  it("F5: that this device has the changes, only once it has them", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    device.disk.slowMs = 300;
+    write(session, "mine");
+    drive.role = "reader";
+    drive.follow("p1", { role: "reader" });
+    await pass(10);
+    expect(session.state.notice).toBe("role_lost");
+    expect(session.state.message).not.toContain("on this device");
+    await pass(1_000);
+    expect(session.state.message).toContain("Your changes are on this device.");
+  });
+
+  it("moves for nobody who writes a stroke each second", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    let [since, slow, saving] = [0, 0, 0];
+    session.subscribe(({ save }) => {
+      const now = performance.now();
+      if (save === "saving") since = now;
+      else if (since > 0) {
+        saving += now - since;
+        slow += Math.max(0, now - since - 400);
+        since = 0;
+      }
+    });
+    for (let second = 0; second < 60; second += 1) {
+      write(session, `m${second}x`);
+      // The server has the edit 120 ms after it was sent.
+      drive.outboxLag = 1;
+      await pass(TIMES.together + 120);
+      drive.outboxLag = 0;
+      drive.follow("p1");
+      await pass(1_000 - TIMES.together - 120);
+    }
+    // What the lamp shows, after its 400 ms; and what somebody who leaves is told.
+    expect(slow).toBe(0);
+    expect(saving).toBeLessThan(60 * 250);
+    expect(session.state.save).toBe("saved");
+  });
+
+  it("that others' strokes come later, where the server has no live place left", async () => {
+    drive.liveStatus = "too_many_open";
+    const session = await window.open();
+    await pass(1_000);
+    expect(lampWords(session.state)).toBe("Saved · others’ changes come a little later");
+    expect(session.state.notice).toBeNull();
+    drive.liveStatus = null;
+    await pass(TIMES.look + 100);
+    expect(lampWords(session.state)).toBe("Saved");
+  });
+});
+
+describe("windows and disks", () => {
+  it("F9: what a window had beside its strokes is taken over with them", async () => {
+    const early = await window.open();
+    await pass(1_000);
+    // In the live text, and not in the file this device has.
+    drive.liveEdit("p1", saying("red", "early"));
+    await pass(100);
+    drive.offline = true;
+    drive.follow("p1");
+    write(early, "late");
+    await pass(100);
+    const other = await device.window();
+    const session = await other.open();
+    await pass(100);
+    expect(session.model.text).not.toContain(stroke("early"));
+    window.kill();
+    await pass(TIMES.look + 100);
+    expect(session.model.text).toContain(stroke("early"));
+    expect(session.model.text).toContain(stroke("late"));
+    device.kill();
+    expect((await reopened()).model.text).toContain(stroke("early"));
+  });
+
+  it("F12: a core that does not answer keeps nobody from the page", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    drive.hold("files.live_edit");
+    write(session, "mine");
+    let left = false;
+    void session.close().then(() => {
+      left = true;
+    });
+    await pass(30_000);
+    expect(left).toBe(true);
+    drive.hold("files.live_edit")();
+    const again = await window.open();
+    await pass(2_000);
+    expect(again.model.text).toContain(stroke("mine"));
+    expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
+  });
+
+  it("F13: a join that comes after the page was left is given back", async () => {
+    const release = drive.hold("files.live_join");
+    const session = await window.open();
+    await pass(10);
+    void session.close();
+    await pass(5_000);
+    release();
+    await pass(100);
+    expect(drive.count("files.live_join")).toBe(1);
+    expect(drive.count("files.live_leave")).toBe(1);
+  });
+
+  it("F14: a journal that cannot be read is said, stays, and is taken up when it can", async () => {
+    drive.offline = true;
+    write(await window.open(), "mine");
+    await pass(100);
+    device.kill();
+    const next = await device.window();
+    let readable = false;
+    const { store } = next;
+    const read = (id: string) => (readable ? store.read(id) : Promise.reject(new Error("busy")));
+    const session = await next.open("p1", { store: { ...store, read } });
+    await pass(100);
+    expect(session.state).toMatchObject({ save: "failed", notice: "device_unread" });
+    readable = true;
+    await pass(TIMES.look + 100);
+    expect(session.model.text).toContain(stroke("mine"));
+    expect(session.state).toMatchObject({ save: "offline", notice: null });
+  });
+
+  it("F17: what arrived and could not be taken from the disk does not undo a later removal", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    write(session, "mine");
+    await pass(100);
+    drive.onAnswer = (operation) => {
+      if (operation === "files.put") device.disk.broken = true;
+    };
+    await pass(TIMES.quiet + 200);
+    expect(onDrive()).toContain(stroke("mine"));
+    device.kill();
+    drive.onAnswer = null;
+    device.disk.broken = false;
+    expect(device.disk.work).toBe(1);
+    drive.outside("p1", saying("red"));
+    const again = await reopened();
+    await pass(TIMES.look * 2);
+    expect(again.model.text).not.toContain(stroke("mine"));
+    expect(onDrive()).not.toContain(stroke("mine"));
+  });
+});
+
+describe("a long time without a connection", () => {
+  it("F16: keeps few acts of one run of typing, each letter once", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    drive.offline = true;
+    drive.follow("p1");
+    let html = "red ";
+    for (let letter = 0; letter < 400; letter += 1) {
+      html += "abcdefghij"[letter % 10];
+      type(session, html);
+      await pass(50);
+    }
+    await pass(1_000);
+    const acts = device.disk.kept.flatMap((one) => one.acts);
+    expect(acts.length).toBeLessThanOrEqual(RUN + 4);
+    device.kill();
+    const again = await reopened();
+    expect(said(again.model.text)).toBe(html);
+    drive.back();
+    await pass(TIMES.look * 2);
+    expect(said(liveText())).toBe(html);
+  });
+
+  it("F16: a clock that is set back holds nothing up, and turns no order round", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "one");
+    vi.setSystemTime(Date.now() - 86_400_000);
+    await pass(TIMES.file + TIMES.look * 2);
+    expect(onDrive()).toContain(stroke("one"));
+    expect(device.disk.work).toBe(0);
+
+    drive.offline = true;
+    drive.follow("p1");
+    type(session, "red print");
+    await pass(100);
+    device.kill();
+    vi.setSystemTime(Date.now() - 86_400_000);
+    const second = await reopened();
+    type(second, "red print book");
+    await pass(100);
+    device.kill();
+    expect(said((await reopened()).model.text)).toBe("red print book");
+  });
+});

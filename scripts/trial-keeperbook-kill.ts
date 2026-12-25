@@ -2,7 +2,7 @@
  * What Keeperbook says is saved on this device is there after the process was killed (INV-1, K1-REQ-05): in a real
  * Chromium with its own IndexedDB and locks, killed with SIGKILL the moment the lamp says so. Measures the pen as well.
  *
- *   bun scripts/check-keeperbook-kill.ts [--rounds 10] [--chromium <path>]
+ *   bun scripts/trial-keeperbook-kill.ts [--rounds 10] [--chromium <path>]
  *
  * Chromium is Playwright's (`npx playwright install chromium`); nothing of Playwright is needed to drive it.
  */

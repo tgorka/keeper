@@ -7,6 +7,7 @@ import {
   assemble,
   type Line,
   newElementId,
+  parsePage,
   readLine,
   readLines,
   splitLines,
@@ -27,7 +28,7 @@ import {
   type Touched,
   touch,
 } from "./ops";
-import { htmlTokens } from "./sanitize";
+import { htmlTokens, sanitizeHtml } from "./sanitize";
 import type {
   Band,
   PageChange,
@@ -38,7 +39,7 @@ import type {
   PageOp,
   TextSplice,
 } from "./types";
-import { carryOver } from "./words";
+import { diffTokens, type TokenEdit } from "./words";
 
 export { newElementId } from "./format";
 
@@ -69,9 +70,17 @@ interface Act {
 interface OthersWork {
   /** Place, shape, look, or that the element is there at all. */
   readonly element: Map<string, number>;
-  /** Words of a text box: they are merged letter by letter and count for themselves. */
+  /** Any word of a text box. */
   readonly words: Map<string, number>;
-  readonly meta: Map<keyof PageMeta, number>;
+  /** Which letters of it, for the boxes others have written in. */
+  readonly letters: Map<string, Touches>;
+  readonly meta: Map<"template" | "width", number>;
+}
+
+/** When others last touched each letter of a box, and each place between two letters, the ends included. */
+interface Touches {
+  readonly letters: readonly number[];
+  readonly gaps: readonly number[];
 }
 
 export interface PageModelOptions {
@@ -171,9 +180,151 @@ function actBetween(
   };
 }
 
-/** The words with what I did to them taken back; letters of others stay where they are. */
-function wordsBack(before: string, after: string, now: string): string {
-  return carryOver(htmlTokens(after), htmlTokens(before), htmlTokens(now)).join("");
+/**
+ * All places an edit may have been made at: where the same letter stands several times in a row, nobody can tell from the
+ * texts which of them came or went. In places of the text the edit is counted in.
+ */
+function reach(
+  text: readonly string[],
+  { from, to, insert }: TokenEdit,
+): readonly [number, number] {
+  if (from < to && insert.length > 0) return [from, to];
+  // What moves along: the letters taken out, or those put in.
+  const chunk = from < to ? text.slice(from, to) : insert;
+  let [low, high] = [from, to];
+  while (low > 0 && text[low - 1] === chunk[chunk.length - 1 - ((from - low) % chunk.length)]) {
+    low -= 1;
+  }
+  while (high < text.length && text[high] === chunk[(high - to) % chunk.length]) high += 1;
+  return [low, high];
+}
+
+/** The marks after somebody changed the words; `at` for others, `null` for this person. */
+function touchedBy(
+  old: string,
+  now: string,
+  marks: Touches | undefined,
+  at: number | null,
+): Touches {
+  const text = htmlTokens(old);
+  const known = marks !== undefined && marks.letters.length === text.length;
+  const letters = known ? [...marks.letters] : text.map(() => 0);
+  const gaps = known ? [...marks.gaps] : [0, ...letters];
+  const edits = diffTokens(text, htmlTokens(now));
+  if (at !== null) {
+    for (const edit of edits) {
+      // What is put in touches no letter, and as long as it stands there the text itself shows it.
+      if (edit.from === edit.to) continue;
+      const [low, high] = reach(text, edit);
+      for (let i = low; i < high; i += 1) letters[i] = at;
+      for (let i = low; i <= high; i += 1) gaps[i] = at;
+    }
+  }
+  const [nextLetters, nextGaps]: [number[], number[]] = [[], []];
+  let next = 0;
+  for (const { from, to, insert } of edits) {
+    for (; next < from; next += 1) {
+      nextGaps.push(gaps[next]);
+      nextLetters.push(letters[next]);
+    }
+    // What somebody did at this place is not forgotten when I write or delete there.
+    let here = gaps[from];
+    for (let i = from; i < to; i += 1) here = Math.max(here, letters[i], gaps[i + 1]);
+    if (insert.length > 0) nextGaps.push(here);
+    // Put in the place of something, it is known whose it is. Put in between, the text shows it, unless something went from
+    // that place before: then it may be the same letter again, and somebody else's now.
+    const mark = from < to && at !== null ? at : here;
+    insert.forEach((_, i) => {
+      nextLetters.push(mark);
+      if (i > 0) nextGaps.push(mark);
+    });
+    gaps[to] = here;
+    next = to;
+  }
+  for (; next < text.length; next += 1) {
+    nextGaps.push(gaps[next]);
+    nextLetters.push(letters[next]);
+  }
+  nextGaps.push(gaps[text.length]);
+  return { letters: nextLetters, gaps: nextGaps };
+}
+
+/**
+ * The words with exactly my change taken back, or `null` when somebody has changed or touched one of its letters since: there
+ * is no telling then what the words would be without me, and a mixture is what nobody wrote.
+ */
+function wordsBack(
+  before: string,
+  after: string,
+  now: string,
+  isTouched: (from: number, to: number, inside: boolean) => boolean,
+): string | null {
+  const text = htmlTokens(after);
+  const since = diffTokens(text, htmlTokens(now)).map((edit) => ({
+    edit,
+    zone: reach(text, edit),
+  }));
+  const out = htmlTokens(now);
+  for (const mine of diffTokens(text, htmlTokens(before)).reverse()) {
+    // Letters I only put in go without a trace, whatever stands beside them. Where a letter has to come back, the place
+    // itself must be as I left it.
+    const only = mine.insert.length === 0;
+    const [low, high] = reach(text, mine);
+    let shift = 0;
+    for (const { edit, zone } of since) {
+      const grown = edit.insert.length - (edit.to - edit.from);
+      if (only && edit.from === edit.to) {
+        // What was put in beside mine, as far as the texts can tell: "us " and "two " have a space each, whosever it is.
+        if (zone[0] <= mine.from) shift += grown;
+        else if (zone[1] < mine.to) return null;
+      } else if (only ? zone[0] < high && zone[1] > low : zone[0] <= high && zone[1] >= low) {
+        return null;
+      } else if (edit.to <= mine.from) {
+        shift += grown;
+      }
+    }
+    const [from, to] = [mine.from + shift, mine.to + shift];
+    if (isTouched(from, to, only)) return null;
+    if (out.slice(from, to).join("") !== text.slice(mine.from, mine.to).join("")) return null;
+    out.splice(mine.from + shift, mine.to - mine.from, ...mine.insert);
+  }
+  const words = out.join("");
+  // A tag of mine around something of theirs, or the other way round: no part can go without the other.
+  return sanitizeHtml(words) === words ? words : null;
+}
+
+/**
+ * Whether the box says `html` after the splices. One that several people moved at once stands on more than one line, and its
+ * words are read from all of them; then what was asked for is not always what is read.
+ */
+function saysExactly(
+  state: PageState,
+  splices: readonly TextSplice[],
+  id: string,
+  html: string,
+): boolean {
+  let lines = 0;
+  for (const { tokens } of state.lines) {
+    for (const token of tokens) {
+      if ((token.t === "element" || token.t === "husk") && token.id === id) lines += 1;
+    }
+  }
+  if (lines < 2) return true;
+  let text = "";
+  let at = 0;
+  for (const { from, to, insert } of splices) {
+    text += state.text.slice(at, from) + insert;
+    at = to;
+  }
+  return wordsOf(parsePage(text + state.text.slice(at)).elements.get(id)) === html;
+}
+
+function isEmpty({ elements, addedBands, removedBands, metaBefore, metaAfter }: Act): boolean {
+  return (
+    elements.size + addedBands.size + removedBands.size === 0 &&
+    metaBefore.template === metaAfter.template &&
+    metaBefore.width === metaAfter.width
+  );
 }
 
 type Listener = (change: PageChange) => void;
@@ -182,7 +333,12 @@ class Model implements PageModel {
   private state: PageState;
   /** Counts the changes of others. */
   private clock = 0;
-  private readonly others: OthersWork = { element: new Map(), words: new Map(), meta: new Map() };
+  private readonly others: OthersWork = {
+    element: new Map(),
+    words: new Map(),
+    letters: new Map(),
+    meta: new Map(),
+  };
   private undoActs: Act[] = [];
   private redoActs: Act[] = [];
   private readonly listeners = new Set<Listener>();
@@ -223,6 +379,8 @@ class Model implements PageModel {
       ops.map((it) => (state: PageState) => opSplices(state, it, this.context)),
       "local",
       (act) => {
+        // A new title is a new name of the file: it has a dialog of its own and is no part of this history.
+        if (isEmpty(act)) return;
         this.undoActs.push(act);
         if (this.undoActs.length > MAX_UNDO) this.undoActs.shift();
         this.redoActs = [];
@@ -333,6 +491,8 @@ class Model implements PageModel {
   private reverse(from: Act[], to: Act[]): readonly TextSplice[] {
     const act = from.pop();
     if (act === undefined) return [];
+    /** What was put back where it had been. */
+    const back: PageElement[] = [];
     return this.run(
       [
         (state) => restoreBands(state, act.removedBands, act.bandsBefore, this.context),
@@ -342,23 +502,28 @@ class Model implements PageModel {
             const now = state.doc.elements.get(id);
             if (before === undefined || after === undefined || now === undefined) continue;
             if (before.rev === after.rev || !this.isMine(id, act, "element")) continue;
-            const words = before.type === "text" && now.type === "text" ? { html: now.html } : {};
-            elements.push({ ...before, ...words });
+            const [was, is] = [wordsOf(before), wordsOf(now)];
+            if (was !== null && was !== wordsOf(after)) continue;
+            elements.push(is === null ? before : ({ ...before, html: is } as PageElement));
+            back.push(before);
           }
           return opSplices(state, { kind: "replace", elements }, this.context);
         },
-        // Words for themselves: a box somebody else has put elsewhere stays there while my letters go.
-        ...[...act.elements].flatMap(([id, { before, after }]) => {
-          if (before?.type !== "text" || after?.type !== "text") return [];
-          if (before.html === after.html) return [];
-          return [
-            (state: PageState) => {
-              const now = wordsOf(state.doc.elements.get(id));
-              if (now === null) return [];
-              const html = wordsBack(before.html, after.html, now);
-              return opSplices(state, { kind: "text", id, html }, this.context);
-            },
-          ];
+        ...[...act.elements].map(([id, { before, after }]) => (state: PageState) => {
+          const now = state.doc.elements.get(id);
+          if (before?.type !== "text" || after?.type !== "text" || now?.type !== "text") return [];
+          const html = this.wordsWithout(id, act, before.html, after.html, now.html);
+          if (html === null) return [];
+          // Look and words of one act go back together or not at all. Words alone leave the box where somebody put it.
+          const looks = before.rev !== after.rev;
+          if (looks && !this.isMine(id, act, "element")) return [];
+          const op: PageOp = looks
+            ? { kind: "replace", elements: [{ ...before, html }] }
+            : { kind: "text", id, html };
+          const splices = opSplices(state, op, this.context);
+          if (!saysExactly(state, splices, id, html)) return [];
+          if (looks) back.push(before);
+          return splices;
         }),
         (state) => {
           const elements: PageElement[] = [];
@@ -367,6 +532,7 @@ class Model implements PageModel {
             // Removed here, and changed or removed by somebody else as well: that is not mine to bring back.
             if (this.isMine(id, act, "element")) elements.push(withRev(before, before.rev + 1));
           }
+          back.push(...elements);
           return opSplices(state, { kind: "add", elements }, this.context);
         },
         (state) => {
@@ -380,42 +546,80 @@ class Model implements PageModel {
         },
         (state) => opSplices(state, { kind: "close", bands: [...act.addedBands] }, this.context),
         (state) =>
-          opSplices(state, { kind: "meta", meta: this.metaBack(act, state.doc) }, this.context),
+          opSplices(
+            state,
+            { kind: "meta", meta: this.metaBack(act, state.doc, back) },
+            this.context,
+          ),
       ],
       "undo",
       (done) => to.push(done),
     );
   }
 
-  /** Title, template and width as they were, each only if nobody changed it since and nothing on the page needs it. */
-  private metaBack(act: Act, doc: PageDoc): Partial<PageMeta> {
+  /** The words of a box without what the act did to them; `null` when it did nothing, or when that cannot be told any more. */
+  private wordsWithout(
+    id: string,
+    act: Act,
+    before: string,
+    after: string,
+    now: string,
+  ): string | null {
+    if (before === after) return null;
+    return wordsBack(before, after, now, (low, high, inside) =>
+      this.isTouched(id, act, low, high, inside),
+    );
+  }
+
+  /** Whether somebody else has touched these letters of a box since the act, or, but for `inside`, a place beside them. */
+  private isTouched(id: string, act: Act, low: number, high: number, inside: boolean): boolean {
+    const marks = this.others.letters.get(id);
+    if (marks === undefined) return false;
+    return (
+      marks.gaps
+        .slice(inside ? low + 1 : low, inside ? high : high + 1)
+        .some((at) => at > act.at) || marks.letters.slice(low, high).some((at) => at > act.at)
+    );
+  }
+
+  /**
+   * Template and width as they were, each only if nobody changed it since, and the width only if nothing on the page needs the
+   * present one. If what came `back` needs the wide page it stood on, the page is wide again, whoever made it narrow.
+   */
+  private metaBack(act: Act, doc: PageDoc, back: readonly PageElement[]): Partial<PageMeta> {
     const { metaBefore, metaAfter } = act;
-    const mine = (key: keyof PageMeta) =>
+    const mine = (key: "template" | "width") =>
       metaBefore[key] !== metaAfter[key] && (this.others.meta.get(key) ?? 0) <= act.at;
     const { width } = metaBefore;
+    const present = doc.meta.width;
     const needed =
-      width < doc.meta.width &&
+      width < present &&
       [...doc.elements.values()].some((element) => {
         if (!isOver(element, width)) return false;
         const old = act.over.get(element.id);
         return old === undefined || !sameLook(old, element, width);
       });
+    const wanted = present < width && back.some((element) => isOver(element, present));
     return {
-      ...(mine("title") ? { title: metaBefore.title } : {}),
       ...(mine("template") ? { template: metaBefore.template } : {}),
-      ...(mine("width") && !needed ? { width } : {}),
+      ...((mine("width") && !needed) || wanted ? { width } : {}),
     };
   }
 
   /** Notes what somebody else did, so that no undo of this person takes it away. */
   private noteOthers(before: PageDoc, after: PageDoc, changed: ReadonlySet<string>): void {
     this.clock += 1;
-    const { element, words, meta } = this.others;
+    const { element, words, letters, meta } = this.others;
     const width = Math.min(before.meta.width, after.meta.width);
     const here = new Set(after.bands.map((band) => band.id));
     for (const id of changed) {
       const [old, now] = [before.elements.get(id), after.elements.get(id)];
-      if (wordsOf(old) !== wordsOf(now)) words.set(id, this.clock);
+      const [was, is] = [wordsOf(old), wordsOf(now)];
+      if (was !== is) words.set(id, this.clock);
+      if (is !== null && was !== is) {
+        // A box that comes from others is theirs to the last letter.
+        letters.set(id, touchedBy(was ?? "", is, letters.get(id), this.clock));
+      }
       const same =
         old !== undefined &&
         now !== undefined &&
@@ -425,7 +629,7 @@ class Model implements PageModel {
         sameLook(old, now, width);
       if (!same) element.set(id, this.clock);
     }
-    for (const key of ["title", "template", "width"] as const) {
+    for (const key of ["template", "width"] as const) {
       if (before.meta[key] !== after.meta[key]) meta.set(key, this.clock);
     }
   }
@@ -451,7 +655,14 @@ class Model implements PageModel {
     const local = !bandsChanged && doc.meta.width === next.doc.meta.width;
     const changed = changedIds(doc, next.doc, local ? touched : null);
     if (record === null) this.noteOthers(doc, next.doc, changed);
-    else record(actBetween(doc, next.doc, changed, this.clock));
+    else {
+      for (const [id, marks] of this.others.letters) {
+        const [was, is] = [wordsOf(doc.elements.get(id)), wordsOf(next.doc.elements.get(id))];
+        if (was === null || is === null || was === is || !changed.has(id)) continue;
+        this.others.letters.set(id, touchedBy(was, is, marks, null));
+      }
+      record(actBetween(doc, next.doc, changed, this.clock));
+    }
     if (this.listeners.size === 0) return;
     const change = { doc: next.doc, touched: changed, bandsChanged, origin };
     this.untold.push({ change, to: [...this.listeners] });

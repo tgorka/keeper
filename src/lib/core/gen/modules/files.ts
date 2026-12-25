@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/files.json` these types were generated from. */
-export const MODULE_DIGEST = "eeef8e10a797beed020145f9badc7433995591e6d069606395fd4b8602989468";
+export const MODULE_DIGEST = "a46a155d062c03ec7648cde805173e35ba59b8c42ab1201a6c174d4a924a983b";
 
 /**
  * `files.acknowledge`' answer.
@@ -938,6 +938,14 @@ export type LiveEditInput = {
    * 250 ms coalesce window.
    */
   flush?: boolean;
+  /**
+   * The page's own acts that the text holds with this edit: for each window that did
+   * some, the number of its last one, which only grows. 0 takes a window away nobody
+   * will ask for again. Written into the document in one step with `splices`; an edit
+   * without any only takes away. At most 256, each named by a token of at most 64
+   * characters.
+   */
+  holds?: Record<string, number>;
   splices: Array<LiveTextSplice>;
   target: FilesDomainTarget;
   /**
@@ -1003,10 +1011,22 @@ export type LiveJoinAnswer = {
   can_undo: boolean;
   dirty: boolean;
   doc_version: number;
+  /**
+   * What the edits said of themselves ([`LiveEditInput::holds`]), as the text above has
+   * it: kept in the document with the letters, so it outlives this core, and whoever
+   * joins the same `opening` later reads it. Left out by a core that keeps none.
+   */
+  holds?: Record<string, number> | null;
   link_state: string;
   live_key?: string | null;
   message?: string | null;
   no_eligible_writer: boolean;
+  /**
+   * Which opening of the file this is. The server closes a file nobody has open, and
+   * opens it anew from its text alone: what `holds` does not name was then perhaps in an
+   * earlier one. In the same opening it was never there.
+   */
+  opening?: string | null;
   peers: Array<LivePeerVm>;
   role: LiveRole;
   status: LiveJoinStatus;

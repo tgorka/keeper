@@ -2824,6 +2824,15 @@
             "description": "When true (blur, close, save), push coalesced edits immediately without waiting for the\n250 ms coalesce window.",
             "type": "boolean"
           },
+          "holds": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "The page's own acts that the text holds with this edit: for each window that did\nsome, the number of its last one, which only grows. 0 takes a window away nobody\nwill ask for again. Written into the document in one step with `splices`; an edit\nwithout any only takes away. At most 256, each named by a token of at most 64\ncharacters.",
+            "type": "object"
+          },
           "splices": {
             "items": {
               "$ref": "#/$defs/LiveTextSplice"
@@ -3388,6 +3397,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "holds": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "What the edits said of themselves ([`LiveEditInput::holds`]), as the text above has\nit: kept in the document with the letters, so it outlives this core, and whoever\njoins the same `opening` later reads it. Left out by a core that keeps none.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "link_state": {
             "type": "string"
           },
@@ -3405,6 +3426,13 @@
           },
           "no_eligible_writer": {
             "type": "boolean"
+          },
+          "opening": {
+            "description": "Which opening of the file this is. The server closes a file nobody has open, and\nopens it anew from its text alone: what `holds` does not name was then perhaps in an\nearlier one. In the same opening it was never there.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "peers": {
             "items": {

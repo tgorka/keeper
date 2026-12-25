@@ -104,16 +104,21 @@ function ofBand(element: PageElement, band: string): PageElement {
 
 const SPACE = /^(?:\s|&nbsp;)$/;
 
+/** What stands by itself behind a word or before it: a full stop somebody puts there makes no other word of it. */
+const MARK = /^[.,;:!?…()[\]"„“”«»]$/;
+
 /** Tokens put together to whole words, each with the space before it; the first one is given one ({@link fromWords}). */
 function wordTokens(html: string): string[] {
   const words: string[] = [];
   let open = false;
   for (const token of htmlTokens(` ${html}`)) {
     const tag = token.startsWith("<");
-    const space = SPACE.test(token);
-    if (tag || space || !open) words.push(token);
+    const mark = MARK.test(token);
+    // The space before a mark is the mark's.
+    const bare = open && SPACE.test(words[words.length - 1]);
+    if (tag || SPACE.test(token) || !open || (mark && !bare)) words.push(token);
     else words[words.length - 1] += token;
-    open = !tag;
+    open = !tag && !mark;
   }
   return words;
 }
@@ -337,6 +342,43 @@ function arrivedWords(
   return best.acts;
 }
 
+/** Whether every word these acts put into the box is in `html`, written on in or not. */
+function standsIn(acts: readonly Typed[], html: string): boolean {
+  const had = counted(wordTokens(acts[0].before.join("")));
+  const words = wordTokens(acts[acts.length - 1].after.join(""));
+  return words
+    .map((word) => word.trim())
+    .every((word) => word === "" || (had.get(word) ?? 0) > 0 || html.includes(word));
+}
+
+/**
+ * How many of the acts the box has by its plain words: `"exactly"` where it says what it said after one of them, `"with more"`
+ * where others only added to that. `null` where neither is so.
+ */
+function plainlyArrived(
+  acts: readonly Typed[],
+  now: readonly string[],
+): { readonly acts: number; readonly how: "exactly" | "with more" } | null {
+  const words = (letters: readonly string[]) => wordTokens(letters.join(""));
+  const said = now.join("");
+  // Between two acts stands what others wrote meanwhile: the box may be from before that or from after it.
+  const states = acts.flatMap(({ before, after }, index) => [
+    { acts: index, text: before },
+    { acts: index + 1, text: after },
+  ]);
+  const same = states.filter(({ text }) => text.join("") === said).pop();
+  if (same !== undefined) return { acts: same.acts, how: "exactly" };
+  const box = words(now);
+  let best: { acts: number; far: number } | null = null;
+  for (const { acts: count, text } of states) {
+    const edits = diffTokens(words(text), box);
+    if (edits.some(({ from, to }) => to > from)) continue;
+    const far = edits.reduce((sum, { insert }) => sum + insert.join("").length, 0);
+    if (best === null || far <= best.far) best = { acts: count, far };
+  }
+  return best === null ? null : { acts: best.acts, how: "with more" };
+}
+
 /** How many of the letters `counts` names the edits take out. */
 const taken = (edits: readonly TokenEdit[], counts: (at: number) => boolean): number =>
   edits.reduce((sum, { from, to }) => {
@@ -384,6 +426,8 @@ export interface Replay {
   readonly mayBeThere?: (index: number) => boolean;
   /** The text is known to have the act: its words are not looked for, and not typed again. */
   readonly isThere?: (index: number) => boolean;
+  /** The act was in the live text at the server: a word of it that others wrote on in is not typed again. */
+  readonly isSure?: (index: number) => boolean;
   /** Whose act it is: one writer's acts arrive in their order, those of two in any. */
   readonly writer?: (index: number) => string;
 }
@@ -427,16 +471,34 @@ function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set
           ? [token.element.html]
           : [],
       );
+    const plainly =
+      strayed === "" && lines.length < 2 ? plainlyArrived(typed, htmlTokens(now.html)) : null;
+    if (plainly?.how === "exactly") {
+      for (const index of at.slice(0, plainly.acts)) found.add(`${index} ${id}`);
+      continue;
+    }
     const arrived = Math.max(
+      plainly?.acts ?? 0,
       // As it is shown: what others typed where the box had stood is in the acts' own words by now.
       arrivedWords(typed, htmlTokens(now.html), ""),
       ...[...new Set([inPlace, ...lines])].map((html) =>
         arrivedWords(typed, htmlTokens(html), strayed),
       ),
     );
-    for (const index of at.slice(0, arrived)) found.add(`${index} ${id}`);
+    const sure = at.filter((index) => how.isSure?.(index) === true).length;
+    const loosely = sure > arrived && standsIn(typed.slice(0, sure), now.html) ? sure : arrived;
+    for (const index of at.slice(0, loosely)) found.add(`${index} ${id}`);
   }
   return found;
+}
+
+/** `act` without what was on the page and is seen to be gone: it is not put there again. */
+export function withoutErased(act: PageAct, erased: Erased): PageAct {
+  const back = ({ id, after }: PageAct["elements"][number]) =>
+    after !== null && erased[id] !== undefined && revisionOf(after.line) <= erased[id];
+  return act.elements.some(back)
+    ? { ...act, elements: act.elements.filter((one) => !back(one)) }
+    : act;
 }
 
 /** Does `acts` again on the page `text`, one after another. */

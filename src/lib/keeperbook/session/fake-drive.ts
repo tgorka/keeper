@@ -36,6 +36,9 @@ interface LiveRow {
   text: string;
   /** The version of the file it has taken in. */
   base: Known;
+  /** Which of the pages' own acts it holds, kept with it; a new opening of the file knows of none. */
+  readonly holds: Map<string, number>;
+  readonly opening: string;
 }
 
 /** A live text on one device: with what is written here and not sent yet. */
@@ -47,6 +50,8 @@ interface LocalLive {
   version: number;
   history: ChangeSet[];
   applied: Map<string, number>;
+  /** {@link LiveRow.holds}, with what was not sent yet. */
+  holds: Map<string, number>;
   watchers: Set<(event: unknown) => void>;
   /** Who is on it, as it was told last: every event says it again. */
   peers: unknown;
@@ -122,6 +127,9 @@ export class FakeDrive {
   /** Whether the core takes `expected_revision` and `create`, and a `writer`. */
   relies = true;
   knowsWriters = true;
+  /** Whether this device's core keeps with a live text which acts it holds. */
+  knowsHolds = true;
+  private openings = 0;
   /** It names no writer any more: others came after them. */
   forgetsWriters = false;
   liveStatus: string | null = null;
@@ -248,6 +256,8 @@ export class FakeDrive {
     if (local.synced === row.text) return;
     const next = both(local.synced, local.text, row.text);
     local.synced = row.text;
+    for (const [by, last] of row.holds)
+      local.holds.set(by, Math.max(last, local.holds.get(by) ?? 0));
     this.turn(id, local, next, more);
   }
 
@@ -266,6 +276,7 @@ export class FakeDrive {
     if (local === undefined || this.offline || local.row !== this.live.get(id)) return;
     if (local.text === local.synced) return;
     const { row } = local;
+    for (const [by, last] of local.holds) row.holds.set(by, Math.max(last, row.holds.get(by) ?? 0));
     row.text = both(local.synced, local.text, row.text);
     local.synced = row.text;
     this.turn(id, local, row.text);
@@ -700,7 +711,13 @@ export class FakeDrive {
     }
     let row = this.live.get(id);
     if (row === undefined) {
-      row = { text: file.text, base: { text: file.text, revision: file.revision } };
+      this.openings += 1;
+      row = {
+        text: file.text,
+        base: { text: file.text, revision: file.revision },
+        holds: new Map(),
+        opening: `${this.name}:${this.openings}:${file.revision}`,
+      };
       this.live.set(id, row);
     }
     let local = this.local.get(id);
@@ -710,6 +727,7 @@ export class FakeDrive {
         version: 1,
         history: [],
         applied: new Map(),
+        holds: new Map(row.holds),
         watchers: new Set<never>(),
         peers: [],
       };
@@ -726,6 +744,9 @@ export class FakeDrive {
       no_eligible_writer: this.noWriter,
       link_state: "connected",
       peers: [],
+      ...(this.knowsHolds && this.knowsWriters
+        ? { holds: Object.fromEntries(local.holds), opening: row.opening }
+        : {}),
     };
   }
 
@@ -733,8 +754,21 @@ export class FakeDrive {
     if (input.writer !== undefined && !this.knowsWriters) {
       throw refusal("INVALID_ARGUMENT", "invalid_argument", "writer");
     }
+    // A core from before does not have the word: it would be refused, but no such core knew of writers.
+    const named = this.knowsHolds
+      ? Object.entries((input.holds ?? {}) as Record<string, number>)
+      : [];
+    const news = named.filter(([, last]) => last > 0);
     const splices = input.splices as { from: number; to: number; insert: string }[];
     const editId = Number(input.client_edit_id);
+    if (
+      splices.length > 0 &&
+      news.length > 0 &&
+      news.every(([by, last]) => (local.holds.get(by) ?? 0) >= last)
+    ) {
+      const { text } = local;
+      return { ...this.liveState(id, local), accepted: true, text, flushed: true };
+    }
     if (splices.length > 0 && Number(input.base_version) < 1) {
       const refused_code = "files_live.resync";
       const { text } = local;
@@ -768,12 +802,18 @@ export class FakeDrive {
       local.history.push(change);
       local.text = next;
       local.version += 1;
+      for (const [by, last] of news) local.holds.set(by, Math.max(last, local.holds.get(by) ?? 0));
       if (input.writer !== undefined) {
         const writer = String(input.writer);
         local.applied.delete(writer);
         local.applied.set(writer, editId);
         for (const old of [...local.applied.keys()].slice(0, -32)) local.applied.delete(old);
       }
+    }
+    for (const [by, last] of named) {
+      if (last > 0) continue;
+      local.holds.delete(by);
+      local.row.holds.delete(by);
     }
     if (input.flush === true || !this.knowsWriters) this.push(id);
     // Only a text that is the sender's own with this edit in it goes without saying.
@@ -815,6 +855,7 @@ export class FakeDrive {
 
   get reads(): CacheReads {
     return {
+      digest: async (bytes) => contentOf(new TextDecoder().decode(bytes)),
       get: async (_domain, id) => {
         if (!this.held) throw refusal("NOT_FOUND", "not_held");
         this.need(id);

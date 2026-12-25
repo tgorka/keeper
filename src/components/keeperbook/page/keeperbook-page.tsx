@@ -88,6 +88,7 @@ import {
 import { TextBox } from "./text-boxes";
 import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
+import { useCalmLabel } from "./use-calm-label";
 import { useFold } from "./use-fold";
 import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
@@ -194,7 +195,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const { model } = session;
   const doc = usePageDoc(model);
   const state = useSessionState(session);
-  const save = saveLabel(state);
+  const save = useCalmLabel(saveLabel(state));
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
   const held = useStore(tools);

@@ -19,8 +19,17 @@ export interface Handed {
   readonly since: number;
   /** What the drive calls them; `null` while its answer is out, or was lost. */
   readonly contentId: string | null;
+  /** What this device reckoned from the bytes before they went: it is found by that though the answer was lost. */
+  readonly digest?: string | null;
   /** `sending`: no answer. `waiting`: this device or a person still has to let them go. */
   readonly how: "sending" | "waiting";
+}
+
+export interface Given {
+  /** `null` stands for one nobody could name. */
+  readonly opening: string | null;
+  readonly since: number;
+  readonly g: number;
 }
 
 /** One window's journal of one page of one account. */
@@ -45,6 +54,10 @@ export interface JournalHead {
   readonly handed: readonly Handed[];
   /** Acts up to this one were given to a live file: they may be in any text that comes from now on. */
   readonly live: number;
+  /** Which opening of the live file acts were given to: those after `since`, up to and with `g`. */
+  readonly openings?: readonly Given[];
+  /** Acts up to this one were seen to be with the server: whatever it makes of the live text has them. */
+  readonly sure?: number;
   /** Acts up to this one are in the kept page itself. */
   readonly within: number;
   /** What went from the page since its kept text was written, by whoever: that text does not bring it back. */
@@ -52,6 +65,8 @@ export interface JournalHead {
   /** Contents that came back as a conflict copy, or may yet: known by exactly these bytes. */
   readonly strays: readonly string[];
   readonly changedMs: number;
+  /** Which journal of the page this one is: a later one has a higher number, whatever the clock says. */
+  readonly order?: number;
 }
 
 export interface JournalAct {
@@ -60,6 +75,10 @@ export interface JournalAct {
   readonly g: number;
   /** The writer that did it, whose journal it was at first. */
   readonly by: string;
+  /** Its number with that writer: `by` and this name the act for good, whoever takes it over. */
+  readonly n?: number;
+  /** How often it was said anew because a live text that claimed it did not have it; each time under another name. */
+  readonly said?: number;
   readonly act: PageAct;
 }
 

@@ -97,3 +97,31 @@ and somebody who removes the first at the same moment takes letters out of the s
 - Both sides may put in the same line; it can then stand in the file twice, and the reader counts it once.
 
 `src/lib/keeperbook/testdata/page-diff.vectors.json` holds the cases for every implementation.
+
+## What is kept until the file has it
+
+A page's unsent work is a journal on the device (`session/journal.ts`): what the person did, element by element, one
+journal for each window. An act leaves it only when the page's file is known to hold it. "Saved" on the lamp means less:
+the server has it in the live file.
+
+A page is found again from its file, or from its live text, and the acts that are missing there are done again. Whether an
+act is missing is a fact wherever somebody knows it:
+
+- **The same opening of the live file.** With each edit the page names the last act of each window that its text then
+  holds. The core writes these numbers into the live file's Yjs document, in a map called `holds` beside the text, in one
+  step with the letters. So they are on the disk, in the outbox and at the server exactly when the letters are, also when
+  the app was killed before any answer came, or the device lost its copy. `files.live_join` answers them with the
+  `opening`. An edit whose acts are all there already changes nothing. The map is no part of the text or the file.
+- **A file that was put.** The device knows the digest of the bytes it gave away and looks for it in the file's versions.
+
+It is a guess in two cases, and then the text is asked, word by word:
+
+- **Another opening.** The server closes a live file nobody has open for five minutes, and makes the next one from the
+  file's text alone: its map is empty. This device's draft carries the numbers over if it kept one.
+- **An older core or server** that keeps no such map or no versions.
+
+A guess goes for keeping: a word may then stand twice, where somebody else wrote inside it meanwhile, but none is dropped.
+A stroke that somebody erased while a killed or disconnected window still had it to bring may be drawn again. And where the
+live text names a stroke that it does not have, nothing it names is believed, and everything is said once more.
+
+One run of typing keeps at most 32 acts, and those on their way to the core, however long the connection is away.

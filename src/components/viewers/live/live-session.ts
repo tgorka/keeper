@@ -90,6 +90,10 @@ export interface RawLiveJoinAnswer {
   link_state: string;
   peers: RawLivePeer[];
   doc_version: number;
+  /** For each window that named its acts the last one the text holds; absent where the core keeps none. */
+  holds?: Readonly<Record<string, number>>;
+  /** Which opening of the file this is. */
+  opening?: string;
   message?: string | null;
 }
 
@@ -113,6 +117,7 @@ interface RawLiveUndoAnswer {
   text: string;
   doc_version: number;
   last_applied_edit_id?: number;
+  applied?: Readonly<Record<string, number>>;
   dirty: boolean;
   can_undo: boolean;
   can_redo: boolean;
@@ -126,6 +131,7 @@ interface RawLiveCheckpointAnswer {
   text: string;
   doc_version: number;
   last_applied_edit_id?: number;
+  applied?: Readonly<Record<string, number>>;
   dirty: boolean;
   no_eligible_writer: boolean;
   message?: string | null;
@@ -217,6 +223,25 @@ export interface LiveAttachOptions {
    * host joins again and brings its work itself.
    */
   readonly writer?: string;
+  /** What `currentViewText` holds of the host's own acts ({@link LiveFileSession.holding}). */
+  readonly holds?: Readonly<Record<string, number>>;
+}
+
+/** So long a host's edit may be without an answer: then the host joins anew, and hears there whether it arrived. */
+export const EDIT_PATIENCE_MS = 10_000;
+/** The most events kept while an edit is out. More of them, and the text is asked for instead. */
+const EVENTS_HELD = 64;
+
+async function patiently<T>(asked: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("the live file did not answer")), EDIT_PATIENCE_MS);
+  });
+  try {
+    return await Promise.race([asked, late]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** What is known when the core did not answer. */
@@ -254,7 +279,12 @@ export class LiveFileSession {
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSentCursor: string | null = null;
   private nextEditId = 0;
-  private readonly writer: string | null;
+  /** Its own name among the windows over the core's one session, whose edits are counted by it. */
+  private readonly writer: string;
+  /** The host keeps its own work and joins anew ({@link LiveAttachOptions.writer}). */
+  private readonly hosted: boolean;
+  private holds: Readonly<Record<string, number>>;
+  private heldByCore: Readonly<Record<string, number>> = {};
   /** The core took an edit and did not say that it let it go. */
   private unflushed = false;
   /** What waited for the server when the core was asked last; `null` when it did not answer. */
@@ -278,6 +308,7 @@ export class LiveFileSession {
     callbacks: LiveFileSessionCallbacks,
     coalesceMs: number,
     writer: string | null,
+    holds: Readonly<Record<string, number>>,
   ) {
     this.client = client;
     this.target = target;
@@ -287,7 +318,9 @@ export class LiveFileSession {
     this.state = initial;
     this.callbacks = callbacks;
     this.coalesceMs = coalesceMs;
-    this.writer = writer;
+    this.writer = writer ?? crypto.randomUUID();
+    this.hosted = writer !== null;
+    this.holds = holds;
     collab.onShadowChange = (change) => this.movePeers(change);
   }
 
@@ -385,6 +418,7 @@ export class LiveFileSession {
       callbacks,
       options.coalesceMs ?? LIVE_COALESCE_MS,
       options.writer ?? null,
+      options.holds ?? {},
     );
     session.takePeers(raw.peers);
     session.startFollow();
@@ -542,10 +576,8 @@ export class LiveFileSession {
       {
         onEvent: (ev) => {
           if (this.disposed) return;
-          if (this.writer !== null && this.calling) {
-            // Whether it has the edit that is out, only the edit's answer tells.
-            // One by one: the text of one is not the text of the next one's version.
-            this.heldEvents.push(ev);
+          if (this.hosted && this.calling) {
+            this.holdEvent(ev);
             return;
           }
           this.takeEvent(ev);
@@ -561,14 +593,34 @@ export class LiveFileSession {
     this.stopWatch = () => handle.stop();
   }
 
+  /**
+   * While an edit is out: whether an event's text has it, only the edit's answer tells. They are kept one by one, since the
+   * text of one is not the text of the next one's version. That nobody may write here any more does not wait.
+   */
+  private holdEvent(ev: RawLiveFollowEvent): void {
+    if (this.heldEvents.length >= EVENTS_HELD) this.heldEvents = [{ ...ev, text: null }];
+    else this.heldEvents.push(ev);
+    if (ev.kind === "role_lost" && !this.state.roleLost) {
+      this.emit({ ...this.state, role: "none", roleLost: true, message: LIVE_MESSAGES.roleLost });
+    }
+  }
+
+  /** The last edit of this window that is in a text the core sent; of an older core, the last of all windows. */
+  private ownApplied(from: {
+    last_applied_edit_id?: number;
+    applied?: Readonly<Record<string, number>>;
+  }): number | undefined {
+    if (withoutWriters.has(this.client)) return from.last_applied_edit_id;
+    return from.applied === undefined ? undefined : (from.applied[this.writer] ?? 0);
+  }
+
   private takeEvent(ev: RawLiveFollowEvent): void {
     let viewChange: ChangeSet | null = null;
     if (typeof ev.text === "string") {
       viewChange = this.collab.receiveFromCore(
         ev.doc_version,
         ev.text,
-        // Counted over all windows: it says nothing of this one's edits.
-        this.writer === null ? (ev.last_applied_edit_id ?? 0) : 0,
+        this.hosted ? 0 : (this.ownApplied(ev) ?? 0),
       );
     } else if (ev.doc_version > this.collab.shadowVersion && !this.collab.hasInFlight) {
       // Left out because the page wrote it itself, and it did not: another text belongs to that version.
@@ -674,22 +726,51 @@ export class LiveFileSession {
       !this.collab.hasLocalPending &&
       !this.unflushed &&
       this.outbox === 0 &&
+      // Told since: an edit still waits, or the server did not take one.
+      this.state.outboxPending === 0 &&
+      this.state.refusedCode === null &&
       (this.applied === null || this.applied >= this.nextEditId)
     );
   }
 
+  /**
+   * What the text holds of the host's acts from its next change on. It goes with that change in one step, so that whoever
+   * joins later hears from the core which acts are there. 0 takes one away that nobody asks for any more.
+   */
+  holding(holds: Readonly<Record<string, number>>): void {
+    this.holds = holds;
+  }
+
+  /** Of the host's acts those that the core has in its text for good. */
+  get held(): Readonly<Record<string, number>> {
+    return this.heldByCore;
+  }
+
   /** One edit, with the writer's name where the core knows of writers. */
   private async edit(input: object): Promise<RawLiveEditAnswer> {
-    const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    const callCore = this.client.call as (op: string, input: unknown) => Promise<unknown>;
+    const callRaw = (op: string, asked: unknown) =>
+      this.hosted ? patiently(callCore(op, asked)) : callCore(op, asked);
     const asked = { target: this.target, entry_id: this.entryId, ...input };
     // Until its answer was worked in ({@link takeHeldEvents}), not only until it came.
     this.calling = true;
-    if (this.writer !== null && !withoutWriters.has(this.client)) {
+    if (!withoutWriters.has(this.client)) {
+      const { holds } = this;
       try {
-        return (await callRaw("files.live_edit", {
+        const answer = (await callRaw("files.live_edit", {
           ...asked,
           writer: this.writer,
+          ...(Object.keys(holds).length === 0 ? {} : { holds }),
         })) as RawLiveEditAnswer;
+        // On the core's disk, with the letters: whatever becomes of this window, or of the core, it is there.
+        const taken = answer.accepted !== false && answer.flushed;
+        if (taken && (asked as { splices?: readonly unknown[] }).splices?.length !== 0) {
+          this.heldByCore = holds;
+        }
+        if (this.holds === holds) {
+          this.holds = Object.fromEntries(Object.entries(holds).filter(([, last]) => last > 0));
+        }
+        return answer;
       } catch (error: unknown) {
         if (!isCoreError(error) || error.code !== "INVALID_ARGUMENT") throw error;
         // An older core: it was not applied, and is asked again as it knows it.
@@ -720,7 +801,7 @@ export class LiveFileSession {
     if (typeof res.text !== "string") {
       this.calling = false;
       // A host that keeps its own work joins anew; any other asks again with its next edit.
-      if (this.writer !== null) this.emit({ ...this.state, closed: true });
+      if (this.hosted) this.emit({ ...this.state, closed: true });
       return false;
     }
     this.missesText = false;
@@ -748,12 +829,15 @@ export class LiveFileSession {
   }
 
   private noteAnswer(res: RawLiveEditAnswer, edited: boolean): void {
+    if (res.accepted === false || res.refused_code != null) {
+      this.unflushed = true;
+      this.outbox = null;
+      return;
+    }
     if (edited) this.unflushed = !res.flushed;
     else if (res.flushed) this.unflushed = false;
     this.outbox = res.outbox_pending;
-    if (this.writer !== null) {
-      this.applied = res.applied === undefined ? null : (res.applied[this.writer] ?? 0);
-    }
+    this.applied = res.applied === undefined ? null : (res.applied[this.writer] ?? 0);
   }
 
   private triggerPump(forceFlush: boolean): Promise<void> {
@@ -776,7 +860,7 @@ export class LiveFileSession {
 
     while (!this.disposed && this.state.role === "editor" && !this.state.roleLost) {
       // Ended by an edit without an answer: nothing goes after it.
-      if (this.writer !== null && this.state.closed) break;
+      if (this.hosted && this.state.closed) break;
       if (this.missesText && !(await this.askText())) break;
       const flushFlag = this.wantImmediateFlush;
       const batch = this.collab.takeNextInFlight(this.nextEditId + 1);
@@ -793,13 +877,15 @@ export class LiveFileSession {
               flush: true,
             });
             this.noteAnswer(res, false);
+            this.emit({ ...this.state, outboxPending: res.outbox_pending });
           } catch (error) {
+            this.unflushed = true;
             // The follow stream tells the person; the letters stay in the core.
             logFailure("files.live_flush")(error);
           }
           this.takeHeldEvents();
           // Written, or asked to be flushed, while that answer was out: nobody else would send it.
-          if (this.collab.hasUnsent || this.wantImmediateFlush) continue;
+          if (this.collab.hasUnsent || this.wantImmediateFlush || this.missesText) continue;
         }
         break;
       }
@@ -812,10 +898,10 @@ export class LiveFileSession {
           base_version: batch.baseVersion,
           client_edit_id: batch.editId,
           splices: batch.splices,
-          flush: flushFlag || this.wantImmediateFlush || this.writer !== null,
+          flush: flushFlag || this.wantImmediateFlush || this.hosted,
         });
       } catch (error: unknown) {
-        if (this.writer !== null) {
+        if (this.hosted) {
           // Taken or not, nobody knows: sent again it might stand there twice. The host joins anew.
           logFailure("files.live_edit")(error);
           this.unflushed = true;
@@ -837,8 +923,7 @@ export class LiveFileSession {
 
       const accepted =
         res.accepted ?? (res.refused_code === null || res.refused_code === undefined);
-      // The one count of all windows would take another window's edit for this one.
-      const own = this.writer === null ? res.last_applied_edit_id : 0;
+      const own = this.hosted ? 0 : this.ownApplied(res);
       if (accepted) {
         resyncRetries = 0;
         this.noteAnswer(res, true);
@@ -965,7 +1050,7 @@ export class LiveFileSession {
       const viewChange = this.collab.receiveFromCore(
         res.doc_version,
         res.text,
-        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+        this.ownApplied(res) ?? this.collab.lastAppliedEditId,
       );
       this.emit({
         ...this.state,
@@ -995,7 +1080,7 @@ export class LiveFileSession {
       const viewChange = this.collab.receiveFromCore(
         res.doc_version,
         res.text,
-        res.last_applied_edit_id ?? this.collab.lastAppliedEditId,
+        this.ownApplied(res) ?? this.collab.lastAppliedEditId,
       );
       this.emit({
         ...this.state,
@@ -1028,11 +1113,11 @@ export class LiveFileSession {
     if (!this.disposed) {
       // Whether this text has an edit that went out meanwhile, only that edit's answer tells a writer. What else is new
       // in it comes with the events.
-      if (this.writer === null || !this.calling) {
+      if (!this.hosted || !this.calling) {
         viewChange = this.collab.receiveFromCore(
           res.doc_version,
           res.text,
-          this.writer === null ? (res.last_applied_edit_id ?? this.collab.lastAppliedEditId) : 0,
+          this.hosted ? 0 : (this.ownApplied(res) ?? this.collab.lastAppliedEditId),
         );
       }
       const stillDirty = res.dirty || this.collab.hasLocalPending;

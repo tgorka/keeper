@@ -1,5 +1,5 @@
 /**
- * The page `scripts/check-keeperbook-kill.ts` opens in a real Chromium: Keeperbook's session with the browser's own
+ * The page `scripts/trial-keeperbook-kill.ts` opens in a real Chromium: Keeperbook's session with the browser's own
  * IndexedDB and locks, over the fake drive, which begins anew with every start as a drive nobody reaches would.
  */
 
