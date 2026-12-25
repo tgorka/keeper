@@ -29,6 +29,7 @@
  * imports it, through `React.lazy` (INV-15).
  */
 import "./river.css";
+import "./writing-stone.css";
 import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
@@ -231,15 +232,22 @@ import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-ri
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
+import { writingBounds, writingLayout } from "./writing-layout";
+import { LaterWritingPreview } from "./writing-preview-later";
+import { WritingStone } from "./writing-stone";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
 /** The opened stone's face, where its rows and controls are: `.journey-face`'s inset (`river.css`). */
-const faceRect = ({ left, top, width, height }: Rect): Rect => ({
+const faceRect = (
+  { left, top, width, height }: Rect,
+  writing: boolean,
+  inspecting: boolean,
+): Rect => ({
   left: left + width * 0.14,
-  top: top + height * 0.15,
-  width: width * 0.765,
-  height: height * 0.72,
+  top: top + height * (writing ? (inspecting ? 0.12 : 0.135) : 0.15),
+  width: width * (writing ? 0.76 : 0.765),
+  height: height * (writing ? (inspecting ? 0.78 : 0.755) : 0.72),
 });
 
 /** The stone's own filter field, wherever it is mounted. */
@@ -449,6 +457,7 @@ function JourneyMap(
       onToggleDrive(drive: DomainVm): void;
       agentResolver?: NodeRefResolver;
       windowsOpen: "desktop" | "mobile" | false;
+      onInspectHit(hit: FinderHit): void;
       onPickHit(hit: FinderHit): void;
       onNewFile(stone: GraphRiverStoneVm): void;
       onNewFolder(stone: GraphRiverStoneVm): void;
@@ -503,14 +512,15 @@ function JourneyMap(
   const id = landscapeFor(depth);
   const landscape = LANDSCAPES[id];
   const stage = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ width: STAGE.width, height: STAGE.height });
+  const [measured, setSize] = useState<{ width: number; height: number } | null>(null);
+  const size = measured ?? STAGE;
   useLayoutEffect(() => {
     const el = stage.current;
     if (el === null) return;
     const resize = () => {
       const { clientWidth: width, clientHeight: height } = el;
       if (width && height)
-        setSize((old) => (old.width === width && old.height === height ? old : { width, height }));
+        setSize((old) => (old?.width === width && old.height === height ? old : { width, height }));
     };
     resize();
     if (typeof ResizeObserver === "undefined") return;
@@ -527,26 +537,43 @@ function JourneyMap(
     found === null && place === null && frame.stones.some(({ role }) => role === "source");
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
+  const writing = useMemo(
+    () =>
+      measured &&
+      writingLayout(
+        measured,
+        id,
+        bottomReserve,
+        filled.split(",").map((up) => up === "true"),
+      ),
+    [measured, id, bottomReserve, filled],
+  );
+  const browsing = writing !== null && found === null && place === null;
   const { flags: flagBoxes, room } = useMemo(
     () =>
-      placesLayout({
-        ...size,
-        filled: filled.split(",").map((up) => up === "true"),
-        rightSlots,
-        sources,
-        bottomReserve,
-      }),
-    [size, filled, rightSlots, sources, bottomReserve],
+      writing
+        ? { flags: writing.flags, room: null }
+        : placesLayout({
+            ...size,
+            filled: filled.split(",").map((up) => up === "true"),
+            rightSlots,
+            sources,
+            bottomReserve,
+          }),
+    [size, filled, rightSlots, sources, bottomReserve, writing],
   );
-  const slotCount = Math.min(rightSlots, room?.right.slots ?? rightSlots);
+  const slotCount = browsing ? 1 : Math.min(rightSlots, room?.right.slots ?? rightSlots);
   useLayoutEffect(() => onBankShown(slotCount), [onBankShown, slotCount]);
   const wheelAccum = useRef(0);
   const [filterOffset, setFilterOffset] = useState(0);
   const filterKey = finder.results.key;
+  // undefined follows the selection, null is a turn of the collections pager.
+  const [pointed, point] = useState<string | null>();
   const [lastFilterKey, setLastFilterKey] = useState(filterKey);
   if (lastFilterKey !== filterKey) {
     setLastFilterKey(filterKey);
     setFilterOffset(0);
+    point(undefined);
   }
 
   const ownBank = bankOf(frame, frame.focus);
@@ -627,167 +654,112 @@ function JourneyMap(
   const filteredDirectIds = activeFilter?.directIds ?? null;
 
   // Effective placement & right-bank window (supports both smooth 1-by-1 scrolling and filtering).
-  const { placed, effectiveBank, effectiveEdges, maxScrollOffset, currentScrollOffset } =
-    useMemo(() => {
-      const under = frame.stones.find((stone) => stone.node.id === frame.focus);
-      // Off a feature or an answer the left bank is Back itself: the stone, the feature or the
-      // answer they came from.
-      const here =
-        riverId !== frame.focus && cameFrom !== null
-          ? {
+  const {
+    placed: bankStones,
+    effectiveBank,
+    effectiveEdges,
+    maxScrollOffset,
+    currentScrollOffset,
+  } = useMemo(() => {
+    const under = frame.stones.find((stone) => stone.node.id === frame.focus);
+    // Off a feature or an answer the left bank is Back itself: the stone, the feature or the
+    // answer they came from.
+    const here =
+      riverId !== frame.focus && cameFrom !== null
+        ? {
+            ...PLACE_STONE_VM,
+            node: { ...PLACE_STONE_VM.node, id: CAME_FROM, title: cameFrom },
+          }
+        : under;
+    /** The stone the person is on, where its parent stood. */
+    const waiting =
+      here === undefined
+        ? []
+        : [
+            {
+              stone: { ...here, role: "parent" as const, bank: null },
+              place: "parent" as const,
+              slot: landscape.parent,
+            },
+          ];
+    if (riverId === PLACE_STONE) {
+      // A feature in the river; what it is connected to has the bank, and its own edges.
+      return {
+        placed: [
+          { stone: PLACE_STONE_VM, place: "river" as const, slot: landscape.river },
+          ...waiting,
+          ...Array.from({ length: Math.min(neighbours, slotCount) }, (_, i) => ({
+            stone: {
               ...PLACE_STONE_VM,
-              node: { ...PLACE_STONE_VM.node, id: CAME_FROM, title: cameFrom },
-            }
-          : under;
-      /** The stone the person is on, where its parent stood. */
-      const waiting =
-        here === undefined
-          ? []
-          : [
-              {
-                stone: { ...here, role: "parent" as const, bank: null },
-                place: "parent" as const,
-                slot: landscape.parent,
-              },
-            ];
-      if (riverId === PLACE_STONE) {
-        // A feature in the river; what it is connected to has the bank, and its own edges.
-        return {
-          placed: [
-            { stone: PLACE_STONE_VM, place: "river" as const, slot: landscape.river },
-            ...waiting,
-            ...Array.from({ length: Math.min(neighbours, slotCount) }, (_, i) => ({
-              stone: {
-                ...PLACE_STONE_VM,
-                node: { ...PLACE_STONE_VM.node, id: neighbourId(i) },
-                role: "child" as const,
-                bank: PLACE_STONE,
-              },
-              place: "right" as const,
-              slot: landscape.right[i],
-            })),
-          ],
-          effectiveBank: undefined,
-          effectiveEdges: [],
-          maxScrollOffset: 0,
-          currentScrollOffset: 0,
-        };
-      }
-      if (riverId === SEARCH_STONE) {
-        // The answer in the river, and where most of it was found on the other bank.
-        const banked = holding.slice(0, slotCount);
-        return {
-          placed: [
-            { stone: SEARCH_STONE_VM, place: "river" as const, slot: landscape.river },
-            ...waiting,
-            ...banked.map(({ node }, i) => ({
-              stone: { ...SEARCH_STONE_VM, node, role: "child" as const, bank: SEARCH_STONE },
-              place: "right" as const,
-              slot: landscape.right[i],
-            })),
-          ],
-          effectiveBank: undefined,
-          effectiveEdges: banked.map(({ node }) => ({
-            id: `${FOUND_IN}:${node.id}`,
-            relation: FOUND_IN,
-            from: SEARCH_STONE,
-            to: node.id,
-            from_stone: SEARCH_STONE,
-            to_stone: node.id,
+              node: { ...PLACE_STONE_VM.node, id: neighbourId(i) },
+              role: "child" as const,
+              bank: PLACE_STONE,
+            },
+            place: "right" as const,
+            slot: landscape.right[i],
           })),
-          maxScrollOffset: 0,
-          currentScrollOffset: 0,
-        };
-      }
-      const basePlaced = journeyPlacement(frame, landscape);
-      const nonRight = basePlaced.filter((p) => p.place !== "right");
-      const nonChildEdges = frame.edges.filter(
-        (e) => !(e.relation === "contains" && e.from_stone === frame.focus),
-      );
+        ],
+        effectiveBank: undefined,
+        effectiveEdges: [],
+        maxScrollOffset: 0,
+        currentScrollOffset: 0,
+      };
+    }
+    if (riverId === SEARCH_STONE) {
+      // The answer in the river, and where most of it was found on the other bank.
+      const banked = holding.slice(0, slotCount);
+      return {
+        placed: [
+          { stone: SEARCH_STONE_VM, place: "river" as const, slot: landscape.river },
+          ...waiting,
+          ...banked.map(({ node }, i) => ({
+            stone: { ...SEARCH_STONE_VM, node, role: "child" as const, bank: SEARCH_STONE },
+            place: "right" as const,
+            slot: landscape.right[i],
+          })),
+        ],
+        effectiveBank: undefined,
+        effectiveEdges: banked.map(({ node }) => ({
+          id: `${FOUND_IN}:${node.id}`,
+          relation: FOUND_IN,
+          from: SEARCH_STONE,
+          to: node.id,
+          from_stone: SEARCH_STONE,
+          to_stone: node.id,
+        })),
+        maxScrollOffset: 0,
+        currentScrollOffset: 0,
+      };
+    }
+    const basePlaced = journeyPlacement(frame, landscape);
+    const nonRight = basePlaced.filter((p) => p.place !== "right");
+    const nonChildEdges = frame.edges.filter(
+      (e) => !(e.relation === "contains" && e.from_stone === frame.focus),
+    );
 
-      if (filteredCollections !== null) {
-        const total = filteredCollections.length;
-        const maxOff = Math.max(0, total - slotCount);
-        const clamped = Math.max(0, Math.min(maxOff, filterOffset));
-        const visible = filteredCollections.slice(clamped, clamped + slotCount);
-        const rightPlaced: PlacedStone[] = visible.flatMap((stone, i) => {
-          const slot = landscape.right[i];
-          return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
-        });
-        const childEdges = visible
-          .filter(
-            ({ node, tagged }) =>
-              !tagged && (filteredDirectIds === null || filteredDirectIds.has(node.id)),
-          )
-          .map(({ node }) => containsEdge(frame.focus, node.id));
-        const bank: GraphRiverBankVm = {
-          owner: frame.focus,
-          stones: visible.map((s) => s.node.id),
-          total,
-          first: clamped,
-          hidden_nodes: Math.max(0, total - visible.length),
-          below_priority: 0,
-          hidden_edges: 0,
-        };
-        return {
-          placed: [...nonRight, ...rightPlaced],
-          effectiveBank: bank,
-          effectiveEdges: [...nonChildEdges, ...childEdges],
-          maxScrollOffset: maxOff,
-          currentScrollOffset: clamped,
-        };
-      }
-
-      if (ownBank === undefined || ownBank.total === 0) {
-        return {
-          placed: basePlaced,
-          effectiveBank: ownBank,
-          effectiveEdges: frame.edges,
-          maxScrollOffset: 0,
-          currentScrollOffset: 0,
-        };
-      }
-
-      const reachable = Math.max(0, ownBank.total - ownBank.below_priority);
-      const maxOff = Math.max(0, reachable - slotCount);
-      // Flags beside the bank leave room for fewer than the frame's page of it.
-      if (bankOffset === ownBank.first && ownBank.stones.length <= slotCount) {
-        return {
-          placed: basePlaced,
-          effectiveBank: ownBank,
-          effectiveEdges: frame.edges,
-          maxScrollOffset: maxOff,
-          currentScrollOffset: ownBank.first,
-        };
-      }
-      const clamped = Math.max(0, Math.min(maxOff, bankOffset));
-
-      // Build sliding window from `bankCache` (falling back to current frame if a slot is still loading).
-      const windowStones: GraphRiverStoneVm[] = [];
-      for (let i = 0; i < slotCount && clamped + i < reachable; i += 1) {
-        const stone = bankCache.get(clamped + i);
-        if (stone !== undefined) windowStones.push(stone);
-      }
-      if (windowStones.length === 0) {
-        return {
-          placed: basePlaced,
-          effectiveBank: ownBank,
-          effectiveEdges: frame.edges,
-          maxScrollOffset: maxOff,
-          currentScrollOffset: ownBank.first,
-        };
-      }
-      const rightPlaced: PlacedStone[] = windowStones.flatMap((stone, i) => {
+    if (filteredCollections !== null) {
+      const total = filteredCollections.length;
+      const maxOff = Math.max(0, total - slotCount);
+      const clamped = Math.max(0, Math.min(maxOff, filterOffset));
+      const visible = filteredCollections.slice(clamped, clamped + slotCount);
+      const rightPlaced: PlacedStone[] = visible.flatMap((stone, i) => {
         const slot = landscape.right[i];
         return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
       });
-      const childEdges = windowStones
-        .filter(({ tagged }) => !tagged)
+      const childEdges = visible
+        .filter(
+          ({ node, tagged }) =>
+            !tagged && (filteredDirectIds === null || filteredDirectIds.has(node.id)),
+        )
         .map(({ node }) => containsEdge(frame.focus, node.id));
       const bank: GraphRiverBankVm = {
-        ...ownBank,
-        stones: windowStones.map((s) => s.node.id),
+        owner: frame.focus,
+        stones: visible.map((s) => s.node.id),
+        total,
         first: clamped,
+        hidden_nodes: Math.max(0, total - visible.length),
+        below_priority: 0,
+        hidden_edges: 0,
       };
       return {
         placed: [...nonRight, ...rightPlaced],
@@ -796,22 +768,113 @@ function JourneyMap(
         maxScrollOffset: maxOff,
         currentScrollOffset: clamped,
       };
-    }, [
-      riverId,
-      cameFrom,
-      neighbours,
-      holding,
-      frame,
-      landscape,
-      filteredCollections,
-      filteredDirectIds,
-      filterOffset,
-      ownBank,
-      bankOffset,
-      bankCache,
-      slotCount,
-    ]);
+    }
 
+    if (ownBank === undefined || ownBank.total === 0) {
+      return {
+        placed: basePlaced,
+        effectiveBank: ownBank,
+        effectiveEdges: frame.edges,
+        maxScrollOffset: 0,
+        currentScrollOffset: 0,
+      };
+    }
+
+    const reachable = Math.max(0, ownBank.total - ownBank.below_priority);
+    const maxOff = Math.max(0, reachable - slotCount);
+    // Flags beside the bank leave room for fewer than the frame's page of it.
+    if (bankOffset === ownBank.first && ownBank.stones.length <= slotCount) {
+      return {
+        placed: basePlaced,
+        effectiveBank: ownBank,
+        effectiveEdges: frame.edges,
+        maxScrollOffset: maxOff,
+        currentScrollOffset: ownBank.first,
+      };
+    }
+    const clamped = Math.max(0, Math.min(maxOff, bankOffset));
+
+    // Build sliding window from `bankCache` (falling back to current frame if a slot is still loading).
+    const windowStones: GraphRiverStoneVm[] = [];
+    for (let i = 0; i < slotCount && clamped + i < reachable; i += 1) {
+      const stone = bankCache.get(clamped + i);
+      if (stone !== undefined) windowStones.push(stone);
+    }
+    if (windowStones.length === 0) {
+      return {
+        placed: basePlaced,
+        effectiveBank: ownBank,
+        effectiveEdges: frame.edges,
+        maxScrollOffset: maxOff,
+        currentScrollOffset: ownBank.first,
+      };
+    }
+    const rightPlaced: PlacedStone[] = windowStones.flatMap((stone, i) => {
+      const slot = landscape.right[i];
+      return slot === undefined ? [] : [{ stone, place: "right" as const, slot }];
+    });
+    const childEdges = windowStones
+      .filter(({ tagged }) => !tagged)
+      .map(({ node }) => containsEdge(frame.focus, node.id));
+    const bank: GraphRiverBankVm = {
+      ...ownBank,
+      stones: windowStones.map((s) => s.node.id),
+      first: clamped,
+    };
+    return {
+      placed: [...nonRight, ...rightPlaced],
+      effectiveBank: bank,
+      effectiveEdges: [...nonChildEdges, ...childEdges],
+      maxScrollOffset: maxOff,
+      currentScrollOffset: clamped,
+    };
+  }, [
+    riverId,
+    cameFrom,
+    neighbours,
+    holding,
+    frame,
+    landscape,
+    filteredCollections,
+    filteredDirectIds,
+    filterOffset,
+    ownBank,
+    bankOffset,
+    bankCache,
+    slotCount,
+  ]);
+
+  // On a wide map only an explicit page turn takes the preview away from the
+  // focused row. The smaller map continues to show the whole page on the bank.
+  const placed = useMemo(
+    () => (browsing ? bankStones.filter((p) => p.place !== "right") : bankStones),
+    [browsing, bankStones],
+  );
+  const pageStone = bankStones.find((p) => p.place === "right")?.stone;
+  const pageChosen = pointed === null || (pointed === undefined && bankOffset > 0 && !selectedRow);
+  const previewId = pageChosen ? pageStone?.node.id : (pointed ?? selectedRow);
+  const previewHit =
+    browsing && !sources
+      ? (finder.results.hits.find((hit) => hit.node.id === previewId) ??
+        (pageChosen ? undefined : finder.results.hits[0]))
+      : undefined;
+  const previewNode = previewHit?.node ?? (browsing && !sources ? pageStone?.node : undefined);
+  const previewStone = previewNode && knownChildren.get(previewNode.id);
+  // A file, or a collection outside the pages read so far, has no known position
+  // among the collections. Next starts at the first one in that case.
+  const previewIndex = useMemo(() => {
+    if (!browsing || !previewNode) return undefined;
+    if (filteredCollections)
+      return filteredCollections.findIndex((s) => s.node.id === previewNode.id);
+    for (const [index, stone] of bankCache) if (stone.node.id === previewNode.id) return index;
+    return -1;
+  }, [browsing, filteredCollections, bankCache, previewNode]);
+  const pointRow = (target: EventTarget) => {
+    if (!browsing || !(target instanceof Element)) return;
+    const row = rowAt(target);
+    const id = row?.dataset.row;
+    if (id && row?.dataset.rowOf === frame.focus && id !== pointed) point(id);
+  };
   const rowLayout = useMemo(
     () => [frame, finder.results.hits, currentScrollOffset, hits],
     [frame, finder.results.hits, currentScrollOffset, hits],
@@ -821,6 +884,7 @@ function JourneyMap(
   const hasChildren = rightPlaced.length > 0;
   const currentRiverStone = placed.find((p) => p.place === "river")?.stone;
   const expanded =
+    browsing ||
     found !== null ||
     place !== null ||
     // A feature that lives in an empty folder is said and used on it all the same.
@@ -849,11 +913,12 @@ function JourneyMap(
     size.width <= 630 && found !== null && search.unfolded && search.question.how !== "cypher",
   );
   const bounds = useMemo(() => {
+    if (writing) return writingBounds(writing, placed);
     const all = journeyBounds(placed, size.width, size.height, expanded, bottomReserve, room);
     const answer = barRoom === 0 ? undefined : all.get(SEARCH_STONE);
     if (answer !== undefined) all.set(SEARCH_STONE, aboveBar(answer, size.height, barRoom));
     return all;
-  }, [placed, size, expanded, bottomReserve, barRoom, room]);
+  }, [placed, size, expanded, bottomReserve, barRoom, room, writing]);
   const riverBounds = bounds.get(riverId);
   const leftId =
     riverId === frame.focus ? frame.parent : cameFrom !== null ? CAME_FROM : frame.focus;
@@ -892,7 +957,8 @@ function JourneyMap(
     const names: NameRoom | undefined =
       expanded && river !== undefined
         ? {
-            taken: inStage(faceRect(river)),
+            taken: inStage(faceRect(river, !!writing, !!bottomReserve)),
+            writing: !!writing,
             width: (name) => (name.length * type * 0.58 + type + 8) * stage.x,
             height: 26 * stage.y,
           }
@@ -915,6 +981,8 @@ function JourneyMap(
   }, [
     effectiveEdges,
     bounds,
+    writing,
+    bottomReserve,
     placed,
     size,
     rows,
@@ -980,7 +1048,7 @@ function JourneyMap(
     if (el === null) return;
     const onWheel = (event: globalThis.WheelEvent) => {
       const { maxScrollOffset: maxOff, width: w, scrollBankBy: scroll } = wheelRef.current;
-      if (maxOff <= 0 || w <= 630) return;
+      if (maxOff <= 0 || w <= 630 || el.hasAttribute("data-writing")) return;
       const target = event.target instanceof Element ? event.target : null;
       const overRight =
         target?.closest('[data-place="right"], .journey-bank-track, .journey-bank-pager') !== null;
@@ -1022,10 +1090,139 @@ function JourneyMap(
       ? ((bankMetrics.height - trackThumbHeight) * clampedThumbOffset) / maxScrollOffset
       : 0;
 
+  const renderStone = ({ stone, place: at, slot }: PlacedStone) =>
+    at === "river" && found !== null && answerStone !== null ? (
+      <answerStone.SearchStone
+        key={stone.node.id}
+        answer={found}
+        waiting={search.waiting}
+        order={search.order}
+        onOrder={search.setOrder}
+        drives={props.mapDrives}
+        several={atlas?.several ?? false}
+        bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+        measure={measure}
+        cutout={landscape.recordsCutout}
+        mixed={hasChildren}
+        selected={props.picked}
+        windowsOpen={windowsOpen}
+        canOpen={props.canOpenFound}
+        onPick={props.onPickFound}
+        onOpen={props.onOpenFound}
+        onMenu={props.onFoundMenu}
+        onButtonMenu={props.onButtonMenu}
+        menuOpen={props.menuOpen}
+        onMore={search.loadMore}
+        onRetry={search.retry}
+        onLeaveTop={props.onLeaveFound}
+        reveal={props.revealFound}
+        onRevealed={props.onRevealedFound}
+        onAsk={props.onAsk}
+        keep={props.pin}
+        news={props.news}
+        fresh={props.freshLinks}
+      />
+    ) : at === "river" && place !== null && feature !== null ? (
+      <feature.PlaceStone
+        key={place.id}
+        place={place}
+        bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+        cutout={landscape.recordsCutout}
+        onlyFresh={props.onlyFresh}
+        onOnlyFresh={props.onOnlyFresh}
+        kept={props.placeKept}
+        onKept={props.onPlaceKept}
+        pin={props.pin}
+        returnedTo={props.returnedTo}
+        onRow={props.onPlaceRow}
+        onTarget={props.onTarget}
+        driveOf={driveOf}
+      />
+    ) : at === "right" && place !== null ? null : at === "river" && expanded ? (
+      <RiverStoneFace
+        key={stone.node.id}
+        atlas={atlas}
+        stone={stone}
+        overviews={frame.overviews}
+        bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+        measure={measure}
+        cutout={landscape.recordsCutout}
+        root={depth === 1}
+        reading={browsing}
+        previewRow={previewNode?.id}
+        hasChildren={hasChildren}
+        selectedRow={selectedRow}
+        finder={finder}
+        filterOpen={filterOpen}
+        tops={tops}
+        pin={props.pin}
+        strip={props.strip}
+        returnedTo={props.returnedTo}
+        reveal={props.reveal}
+        onRevealed={props.onRevealed}
+        onToggleFilter={onToggleFilter}
+        onToggleDrive={onToggleDrive}
+        agentResolver={agentResolver}
+        windowsOpen={windowsOpen}
+        onInspectStone={(s) => onActivate(s.node.id, "river")}
+        onOpenRow={onOpenRow}
+        onPickHit={onPickHit}
+        onNewFile={onNewFile}
+        onNewFolder={onNewFolder}
+        onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
+        onRowContextMenu={(event, hit) =>
+          onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
+        }
+        onVariants={onVariants}
+      />
+    ) : (
+      <Stone
+        key={stone.node.id}
+        stone={stone}
+        place={at}
+        x={slot.x}
+        y={slot.y}
+        scale={slot.scale}
+        bounds={bounds.get(stone.node.id)}
+        cutout={slot.cutout}
+        floor={slot.floor}
+        scrim={slot.scrim}
+        root={depth === 1}
+        selectedRow={selectedRow}
+        {...(riverId === frame.focus
+          ? {}
+          : at === "parent"
+            ? {
+                eyebrow: "Back to",
+                ...(stone.node.id === CAME_FROM ? { note: "" } : { here: true }),
+              }
+            : found === null
+              ? {}
+              : {
+                  note: foundNote(holding, stone.node.id, found.rest || found.cut !== null),
+                })}
+        onActivate={(s, p) => {
+          if (s.node.id === CAME_FROM) props.onCameFrom();
+          else if (found === null || p !== "right") onActivate(s.node.id, p);
+          // Where it was found: the answer is narrowed to it, and nobody travels.
+          else {
+            const { id, title } = s.node;
+            props.onAsk({ ...found.question, under: { id, title } });
+          }
+        }}
+        onSelectRow={onSelectRow}
+        onOpenRow={onOpenRow}
+        onStoneContextMenu={stone.node.id === CAME_FROM ? undefined : onStoneContextMenu}
+        onRowContextMenu={onRowContextMenu}
+        onAllEntries={onAllEntries}
+        onPreview={at === "right" ? () => preloadArt(LANDSCAPES[next].art) : undefined}
+      />
+    );
   return (
     <>
       <div
         ref={ambience.backdropRef}
+        style={writing ? { left: `calc(50% + ${writing.shift}px)` } : undefined}
         className="journey-stage journey-backdrop"
         data-landscape={id}
         aria-hidden
@@ -1041,162 +1238,116 @@ function JourneyMap(
         ref={stage}
         className="journey-stage journey-plane"
         data-landscape={id}
+        data-writing={writing ? "" : undefined}
+        data-inspecting={writing && bottomReserve ? "" : undefined}
+        onFocusCapture={(event) => pointRow(event.target)}
+        onPointerOver={(event) => {
+          // WebKit can leave :has(:hover) lit after the pointer has gone.
+          if (writing && event.target instanceof Element)
+            event.currentTarget.toggleAttribute(
+              "data-show-parent",
+              !!event.target.closest('[data-place="parent"], [data-parent-edge]'),
+            );
+        }}
+        onPointerLeave={(event) => event.currentTarget.removeAttribute("data-show-parent")}
+        onPointerMove={(event) => {
+          if (event.pointerType === "mouse") pointRow(event.target);
+        }}
         data-sunk={props.sunk ? "" : undefined}
         data-found={found === null && place === null ? undefined : ""}
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
-        <ul className="journey-stones" aria-label="Stones">
-          {placed.map(({ stone, place: at, slot }) =>
-            at === "river" && found !== null && answerStone !== null ? (
-              <answerStone.SearchStone
-                key={stone.node.id}
-                answer={found}
-                waiting={search.waiting}
-                order={search.order}
-                onOrder={search.setOrder}
-                drives={props.mapDrives}
-                several={atlas?.several ?? false}
-                bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
-                measure={measure}
-                cutout={landscape.recordsCutout}
-                mixed={hasChildren}
-                selected={props.picked}
-                windowsOpen={windowsOpen}
-                canOpen={props.canOpenFound}
-                onPick={props.onPickFound}
-                onOpen={props.onOpenFound}
-                onMenu={props.onFoundMenu}
-                onButtonMenu={props.onButtonMenu}
-                menuOpen={props.menuOpen}
-                onMore={search.loadMore}
-                onRetry={search.retry}
-                onLeaveTop={props.onLeaveFound}
-                reveal={props.revealFound}
-                onRevealed={props.onRevealedFound}
-                onAsk={props.onAsk}
-                keep={props.pin}
-                news={props.news}
-                fresh={props.freshLinks}
-              />
-            ) : at === "river" && place !== null && feature !== null ? (
-              <feature.PlaceStone
-                key={place.id}
-                place={place}
-                bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
-                cutout={landscape.recordsCutout}
-                onlyFresh={props.onlyFresh}
-                onOnlyFresh={props.onOnlyFresh}
-                kept={props.placeKept}
-                onKept={props.onPlaceKept}
-                pin={props.pin}
-                returnedTo={props.returnedTo}
-                onRow={props.onPlaceRow}
-                onTarget={props.onTarget}
-                driveOf={driveOf}
-              />
-            ) : at === "right" && place !== null ? null : at === "river" && expanded ? (
-              <RiverStoneFace
-                key={stone.node.id}
-                atlas={atlas}
-                stone={stone}
-                overviews={frame.overviews}
-                bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
-                measure={measure}
-                cutout={landscape.recordsCutout}
-                root={depth === 1}
-                hasChildren={hasChildren}
-                selectedRow={selectedRow}
-                finder={finder}
-                filterOpen={filterOpen}
-                tops={tops}
-                pin={props.pin}
-                strip={props.strip}
-                returnedTo={props.returnedTo}
-                reveal={props.reveal}
-                onRevealed={props.onRevealed}
-                onToggleFilter={onToggleFilter}
-                onToggleDrive={onToggleDrive}
-                agentResolver={agentResolver}
-                windowsOpen={windowsOpen}
-                onInspectStone={(s) => onActivate(s.node.id, "river")}
-                onOpenRow={onOpenRow}
-                onPickHit={onPickHit}
-                onNewFile={onNewFile}
-                onNewFolder={onNewFolder}
-                onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
-                onRowContextMenu={(event, hit) =>
-                  onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
-                }
-                onVariants={onVariants}
-              />
-            ) : (
-              <Stone
-                key={stone.node.id}
-                stone={stone}
-                place={at}
-                x={slot.x}
-                y={slot.y}
-                scale={slot.scale}
-                bounds={bounds.get(stone.node.id)}
-                cutout={slot.cutout}
-                floor={slot.floor}
-                scrim={slot.scrim}
-                root={depth === 1}
-                selectedRow={selectedRow}
-                {...(riverId === frame.focus
-                  ? {}
-                  : at === "parent"
-                    ? {
-                        eyebrow: "Back to",
-                        ...(stone.node.id === CAME_FROM ? { note: "" } : { here: true }),
-                      }
-                    : found === null
-                      ? {}
-                      : {
-                          note: foundNote(holding, stone.node.id, found.rest || found.cut !== null),
-                        })}
-                onActivate={(s, p) => {
-                  if (s.node.id === CAME_FROM) props.onCameFrom();
-                  else if (found === null || p !== "right") onActivate(s.node.id, p);
-                  // Where it was found: the answer is narrowed to it, and nobody travels.
-                  else {
-                    const { id, title } = s.node;
-                    props.onAsk({ ...found.question, under: { id, title } });
+        <WritingStone
+          face={placed.filter((p) => p.place === "river").map(renderStone)}
+          upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
+          side={
+            <>
+              {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
+              {writing && previewNode && (
+                <LaterWritingPreview
+                  key={previewNode.id}
+                  node={previewNode}
+                  hit={previewHit}
+                  stone={previewStone}
+                  bounds={writing.side}
+                  canOpen={
+                    previewNode.kind === "Collection" ||
+                    previewNode.source !== undefined ||
+                    windowsOpen !== false
                   }
-                }}
-                onSelectRow={onSelectRow}
-                onOpenRow={onOpenRow}
-                onStoneContextMenu={stone.node.id === CAME_FROM ? undefined : onStoneContextMenu}
-                onRowContextMenu={onRowContextMenu}
-                onAllEntries={onAllEntries}
-                onPreview={at === "right" ? () => preloadArt(LANDSCAPES[next].art) : undefined}
-              />
-            ),
-          )}
-          {place !== null && feature !== null && (
-            <feature.PlaceBank
-              links={place.face.links}
-              boxes={placeBoxes}
-              onTarget={props.onNeighbour}
-              driveOf={driveOf}
+                  onOpen={() => {
+                    if (!previewHit) onActivate(previewNode.id, "right");
+                    else if (previewNode.kind === "Collection") onPickHit(previewHit);
+                    else onOpenRow(previewNode, previewHit.path);
+                  }}
+                  onMenu={(event) => {
+                    if (previewNode.kind === "Collection") {
+                      const card = previewStone ?? pageStone;
+                      if (previewHit)
+                        onStoneContextMenu(
+                          event,
+                          syntheticChildStone(previewHit, frame.focus, previewStone),
+                          "right",
+                        );
+                      else if (card) onStoneContextMenu(event, card, "right");
+                    } else
+                      onRowContextMenu(
+                        event,
+                        previewNode,
+                        previewHit?.collection?.id ?? frame.focus,
+                        previewHit,
+                      );
+                  }}
+                  onInspect={() => {
+                    if (previewHit) props.onInspectHit(previewHit);
+                  }}
+                />
+              )}
+              {place !== null && feature !== null && (
+                <feature.PlaceBank
+                  links={place.face.links}
+                  boxes={placeBoxes}
+                  onTarget={props.onNeighbour}
+                  driveOf={driveOf}
+                />
+              )}
+            </>
+          }
+          askBounds={writing?.ask}
+          edges={
+            <RiverEdges
+              key={riverId}
+              edges={edges}
+              onName={props.onEdgeName}
+              titleOf={props.edgeTitle}
             />
-          )}
-        </ul>
-        {/* After the stones: a name is reached once what it joins was. */}
-        <RiverEdges
-          key={riverId}
-          edges={edges}
-          onName={props.onEdgeName}
-          titleOf={props.edgeTitle}
-        />
-        <PlaceFlags
-          flags={flags}
-          boxes={flagBoxes}
-          motion={ambience.motion}
-          onGo={props.onFlag}
-          onReading={props.onFlagReading}
-          onMenu={props.onFlagMenu}
+          }
+          bank={
+            <>
+              {writing && (
+                <button
+                  type="button"
+                  className="writing-light"
+                  style={writing.house}
+                  onClick={ambience.cycleLight}
+                  aria-label={`Change light at the house, now ${LIGHT_LABEL[ambience.light]}`}
+                  title="Change light (L)"
+                >
+                  <Sun size={15} aria-hidden />
+                  {LIGHT_LABEL[ambience.light]}
+                </button>
+              )}
+              <PlaceFlags
+                flags={flags}
+                boxes={flagBoxes}
+                motion={ambience.motion}
+                onGo={props.onFlag}
+                onReading={props.onFlagReading}
+                onMenu={props.onFlagMenu}
+              />
+            </>
+          }
         />
         {showBankTrack && bankMetrics !== null && (
           <div
@@ -1241,24 +1392,36 @@ function JourneyMap(
             />
           </div>
         )}
-        {effectiveBank !== undefined &&
+        {(!sources || !writing) &&
+          effectiveBank !== undefined &&
           effectiveBank.total > 0 &&
           (effectiveBank.total > slotCount || effectiveBank.below_priority > 0) && (
             <div
               className="journey-bank-pager"
               style={
-                bankMetrics !== null && size.width > 630
+                writing
                   ? {
-                      top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
-                      left: (bankMetrics.left + bankMetrics.right) / 2,
+                      left: writing.side.left + writing.side.width / 2,
+                      top: writing.side.top + writing.side.height + 6,
                     }
-                  : undefined
+                  : bankMetrics !== null && size.width > 630
+                    ? {
+                        top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
+                        left: (bankMetrics.left + bankMetrics.right) / 2,
+                      }
+                    : undefined
               }
             >
               <Pager
                 bank={effectiveBank}
+                previewIndex={previewIndex}
                 revealed={revealed}
                 onTurn={(delta) => {
+                  if (previewIndex !== undefined) {
+                    point(null);
+                    jumpBankTo(previewIndex + delta);
+                    return;
+                  }
                   // A page of what is drawn, when flags leave room for less than the frame's.
                   if (filteredCollections !== null || slotCount < rightSlots) {
                     scrollBankBy(delta * slotCount);
@@ -1271,6 +1434,7 @@ function JourneyMap(
             </div>
           )}
         {riverId === frame.focus &&
+          !writing &&
           filteredCollections !== null &&
           filteredCollections.length === 0 &&
           ownBank !== undefined &&
@@ -1602,6 +1766,18 @@ export default function RiverView({
   const current =
     frame === null ? null : (frame.stones.find((stone) => stone.node.id === frame.focus) ?? null);
   const finder = useFinder(atlas, current, shown.hidden, river.tick);
+  // A preview may be beyond the current graph.river page. Keep the same drop and
+  // paste destinations as each folder had on the old bank, including filtered hits.
+  const dropStones = useMemo(() => {
+    if (!frame) return [];
+    const stones = new Map(frame.stones.map((stone) => [stone.node.id, stone]));
+    for (const stone of river.bankCache.values()) stones.set(stone.node.id, stone);
+    for (const hit of finder.results.hits) {
+      if (hit.node.kind === "Collection" && !stones.has(hit.node.id))
+        stones.set(hit.node.id, syntheticChildStone(hit, frame.focus, undefined));
+    }
+    return [...stones.values()];
+  }, [frame, river.bankCache, finder.results.hits]);
   /** The drives this frame was read from: another when one has come to this device. */
   const readFrom = Object.keys(frame?.revisions ?? {})
     .sort()
@@ -3313,6 +3489,7 @@ export default function RiverView({
     if (action.type === "open") {
       const stone = target?.dataset.stoneButton;
       const row = target?.dataset.row;
+      if (target?.closest("[data-preview]")) return; // The preview's Open and Inspect are buttons.
       if (target !== null && stone !== undefined) {
         event.preventDefault();
         activate(stone, placeOf(target));
@@ -3354,13 +3531,17 @@ export default function RiverView({
         return;
       case "first-child": {
         const firstRight = map.querySelector<HTMLElement>(
-          '[data-place="right"] [data-stone-button]',
+          '[data-place="right"] [data-stone-button], [data-preview] button',
         );
         if (firstRight !== null) {
           firstRight.focus();
           return;
         }
-        focusStone(bankOf(frame, frame.focus)?.stones[0]);
+        const firstFolder = map.querySelector<HTMLElement>(
+          '[data-writing] .journey-face-row[data-tone="collection"] [data-row]',
+        );
+        if (firstFolder) firstFolder.focus();
+        else focusStone(bankOf(frame, frame.focus)?.stones[0]);
         return;
       }
       case "move": {
@@ -4558,6 +4739,10 @@ export default function RiverView({
                         ? "desktop"
                         : "mobile"
                   }
+                  onInspectHit={(hit) => {
+                    selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path);
+                    setInspector(true);
+                  }}
                   onPickHit={(hit) =>
                     hit.node.kind === "Collection"
                       ? pick(hit)
@@ -4697,7 +4882,7 @@ export default function RiverView({
           client={client}
           atlas={atlas}
           hiddenDrives={shown.hidden}
-          stones={frame?.stones ?? []}
+          stones={dropStones}
           current={current}
           standing={standing}
           placeHere={placeHere}

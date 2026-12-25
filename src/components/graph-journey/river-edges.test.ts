@@ -1,7 +1,7 @@
 /** Where an edge's name stands: on its curve, and over no control of the opened stone. */
 import { describe, expect, it } from "vitest";
 import { edgeMiddle } from "./layout";
-import { edgePoint, type NameRoom, namePoint } from "./river-edges";
+import { drawnEdges, edgePoint, LINKS_TO, type NameRoom, namePoint } from "./river-edges";
 
 const room: NameRoom = {
   taken: { left: 600, top: 200, width: 500, height: 500 },
@@ -40,4 +40,33 @@ describe("an edge's name", () => {
     ];
     expect(namePoint(from, to, "Links to", room)).toEqual(edgeMiddle(from, to));
   });
+});
+
+it("lands each incoming arrow on the full row and keeps the names by their own sources", () => {
+  const edges = ["bottom", "top", "middle"].map((id) => ({
+    id,
+    from: id,
+    from_stone: id,
+    to: "row",
+    to_stone: "folder",
+    relation: LINKS_TO,
+  }));
+  const boxes = new Map([
+    ["folder", { x: 50, y: 50, width: 40 }],
+    ["top", { x: 88, y: 20, width: 14 }],
+    ["middle", { x: 88, y: 46, width: 14 }],
+    ["bottom", { x: 88, y: 72, width: 14 }],
+  ]);
+  const rows = new Map([["row", { left: 620, right: 1090, y: 320 }]]);
+  const links = drawnEdges(edges, boxes, rows, { ...room, writing: true });
+  const ends = links.map((link) => Number(link.path.split(" ").pop()));
+  expect(ends[1]).toBeLessThan(ends[2]);
+  expect(ends[2]).toBeLessThan(ends[0]);
+  for (const link of links) {
+    expect(link.over).toBe(true);
+    expect(link.path).toMatch(/, 1090 [\d.]+$/);
+    expect(over(link.middle, link.name)).toBe(false);
+    expect(link.middle.x).toBeGreaterThan(1250);
+  }
+  expect(drawnEdges(edges, boxes, rows, room).some((link) => link.over)).toBe(false);
 });

@@ -12,13 +12,21 @@ const BAR_BUTTON =
 export interface PagerProps {
   bank: GraphRiverBankVm;
   revealed: boolean;
+  /** One collection at a time on the writing stone. -1 when a file has the preview. */
+  previewIndex?: number;
   onTurn(delta: 1 | -1): void;
   onReveal(): void;
 }
 
 /** "1–4 of 11 collections" / "7 hidden by priority", previous and next, and Reveal. */
-export function Pager({ bank, revealed, onTurn, onReveal }: PagerProps) {
+export function Pager({ bank, previewIndex, revealed, onTurn, onReveal }: PagerProps) {
   const copy = pagerCopy(bank);
+  if (previewIndex !== undefined) {
+    const at = previewIndex < 0 ? "" : `${previewIndex + 1} of `;
+    copy.range = `${at}${bank.total} ${bank.total === 1 ? "collection" : "collections"}`;
+    copy.canPrevious = previewIndex > 0;
+    copy.canNext = previewIndex + 1 < bank.total - bank.below_priority;
+  }
   return (
     <div className="journey-bank-pager-inner flex items-center gap-2" data-testid="journey-pager">
       <button
