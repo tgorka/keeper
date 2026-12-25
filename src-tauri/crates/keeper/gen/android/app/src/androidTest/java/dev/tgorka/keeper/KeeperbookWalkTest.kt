@@ -6,6 +6,8 @@ import android.graphics.PointF
 import android.graphics.RectF
 import android.net.Uri
 import android.os.SystemClock
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
@@ -38,6 +40,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("the first start's question") { says("Encrypt your Matrix stores at rest") }
     touch("Continue")
     until("the question whether to pair") { has(PAIR) }
+    SystemClock.sleep(1_000)
     assertTrue("no setup in front of it", !says("Welcome to keeper"))
     picture("walk-0-cold-link")
     touch("Not now")
@@ -65,6 +68,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("the welcome") { says("Welcome to keeper") }
     scan()
     until("the question whether to pair") { has(PAIR) }
+    SystemClock.sleep(1_000)
     picture("walk-1-pair")
     touch(PAIR)
     until("a paired device", 60_000) {
@@ -189,6 +193,21 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     picture("walk-10-text-tap")
     assertEquals("a tap opens one box", "1", js("boxes"))
     assertEquals("and it stays", "1", js("document.querySelectorAll('$BOX').length"))
+    // The tap was in the lower part of the page, where the keyboard comes.
+    var keys = 0
+    var bottom = 0
+    until("the keyboard", 5_000) {
+      instrumentation.runOnMainSync {
+        val window = front!!.window.decorView
+        keys = ViewCompat.getRootWindowInsets(window)!!.getInsets(WindowInsetsCompat.Type.ime()).bottom
+        bottom = window.height
+      }
+      keys > 0
+    }
+    SystemClock.sleep(1_000)
+    val box = of("document.querySelector('$BOX')")
+    assertTrue("the box $box ends above the keys at ${bottom - keys}", box.bottom < bottom - keys)
+    picture("walk-11-above-the-keys")
   }
 
   /** What a camera app sends for the code it read. */

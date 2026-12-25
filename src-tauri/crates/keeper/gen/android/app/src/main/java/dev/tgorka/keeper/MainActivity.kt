@@ -9,6 +9,8 @@ import android.system.Os
 import android.view.MotionEvent
 import android.webkit.CookieManager
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
   private val penButton = PenButton()
@@ -45,6 +47,20 @@ class MainActivity : TauriActivity() {
     }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    makeRoomForTheKeyboard()
+  }
+
+  /**
+   * An app that draws to the screen's edges is told where the keyboard is, and its window stays
+   * as high as it was. The page ends above the keys, as in a browser, so that what a person writes
+   * in is never behind them; what is left of the system's bars then is told to the page as before.
+   */
+  private fun makeRoomForTheKeyboard() {
+    ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { content, insets ->
+      val keys = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+      content.setPadding(0, 0, 0, keys)
+      insets.inset(0, 0, 0, keys)
+    }
   }
 
   override fun onNewIntent(intent: Intent) {

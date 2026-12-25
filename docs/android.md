@@ -160,6 +160,12 @@ keeper's data, so it runs on an emulator only. A server on this computer is with
 at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
 the same way.
 
+## The keyboard
+
+keeper draws to the screen's edges, so Android tells it where the on-screen keyboard is and
+leaves its window as high as it was. `MainActivity` ends the page above the keys, whichever
+WebView the device has, and the page sees its window grow and shrink as in a browser.
+
 ## Keeperbook
 
 Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.2).
