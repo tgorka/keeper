@@ -10,6 +10,7 @@
  * guard so Escape always works even during loading/refusal, restores focus on close, and never
  * auto-focuses the destructive Delete button.
  */
+
 import {
   CopyPlus,
   FilePlus,
@@ -25,6 +26,7 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { splitEnding } from "@/lib/keeperbook/page-name";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
@@ -218,8 +220,7 @@ export function JourneyActionDialog({
           setBeside(main.name);
           if (typed()) return;
           // It begins as the file's own name: what tells this one apart is written behind it.
-          const dot = copied.name.lastIndexOf(".");
-          const stem = dot > 0 ? dot : copied.name.length;
+          const stem = splitEnding(copied.name)[0].length;
           filled.current = `${copied.name.slice(0, stem)} ${copied.name.slice(stem)}`;
           setName(filled.current);
           requestAnimationFrame(() => {
@@ -243,9 +244,10 @@ export function JourneyActionDialog({
           const el = inputRef.current;
           if (el === null) return;
           el.focus();
-          const dot = shown.lastIndexOf(".");
-          if (dot > 0 && request.node.kind !== "Collection") el.setSelectionRange(0, dot);
-          else el.select();
+          const [stem, ending] = splitEnding(shown);
+          if (ending !== "" && request.node.kind !== "Collection") {
+            el.setSelectionRange(0, stem.length);
+          } else el.select();
         });
       };
       const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;

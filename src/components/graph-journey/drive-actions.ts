@@ -20,6 +20,7 @@
  * Pure over `CoreClient` and optional `JourneyFilesShell` — imports no Tauri shell command so the
  * web extension chunk stays clean (`check:web-extension`).
  */
+
 import { type CoreClient, isCoreError } from "@/lib/core";
 import type {
   DomainVm,
@@ -29,6 +30,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { isPageName, pageTitle, renamedPage } from "@/lib/keeperbook/page-name";
 import { programScheme } from "@/lib/sources/program";
 import type { JourneyFilesShell } from "./shell-port";
 import { PROPOSED_SENTENCE, verdictOf } from "./use-inspector";
@@ -317,6 +319,7 @@ const AFTER_SYNC =
  * folder's without its order number (`10-notes` is `notes`), any other file's as it is.
  */
 function mapTitle(name: string, isDir: boolean): string {
+  if (!isDir && isPageName(name)) return pageTitle(name);
   if (isDir) return /^\d{1,3}-(.*\S.*)$/.exec(name)?.[1] ?? name;
   const stem = /^(.+)\.md$/i.exec(name)?.[1];
   // A document with no title of its own is its name, dashes and underscores read as spaces.
@@ -330,9 +333,11 @@ function extensionOf(name: string): string | null {
 
 /**
  * `typed` with the extension `current` has, unless one was typed: renaming a document to `test` never
- * makes it a file keeper cannot read.
+ * makes it a file keeper cannot read. A page of Keeperbook stays a page whatever was typed.
  */
 export function withKeptExtension(typed: string, current: string): string {
+  const page = renamedPage(typed, current);
+  if (page !== null) return page;
   const kept = extensionOf(current);
   return kept === null || extensionOf(typed) !== null ? typed : `${typed}${kept}`;
 }

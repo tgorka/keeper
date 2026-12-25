@@ -18,10 +18,12 @@
  * `keeper_core::vault_link` and pinned to it by a shared vector table — so the
  * webview is consulting Rust's decision rather than making its own.
  */
+
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useSettingsPublication } from "@/hooks/use-settings-publication";
 import type { EditedFile } from "@/lib/ipc/client";
+import { saysPage } from "@/lib/keeperbook/page-name";
 import { followExternalUrl, resolveWikilink } from "@/lib/notes/follow-link";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { ensureNotesVaultsHydrated, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
@@ -29,6 +31,7 @@ import { panelsStore } from "@/lib/stores/panels";
 import { cn } from "@/lib/utils";
 import { notePathForFile, OPEN_IN_NOTES_LABEL, openNoteForFile } from "@/lib/vault-link";
 import type { ViewerProps } from "@/lib/viewers";
+import { PageByItsText } from "./page-by-its-text";
 import { TextFileFrame } from "./text-file-frame";
 import { useTextFile } from "./use-text-file";
 
@@ -272,6 +275,10 @@ export function TextFileViewer({ file, entry, frame = null }: ViewerProps): Reac
       )}
     </>
   );
+
+  if (entry.format === "html" && saysPage(state.content)) {
+    return <PageByItsText file={file} frame={frame} />;
+  }
 
   // No wrapper of this surface's own: with the bands inside the frame there is
   // nothing left here to stack, and the frame's own root is already the full-height
