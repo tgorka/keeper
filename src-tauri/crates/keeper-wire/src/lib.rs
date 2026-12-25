@@ -101,6 +101,26 @@ impl Default for Limits {
     }
 }
 
+/// Calls and streams in flight on the pair of keeper's own window.
+const WINDOW_PLACES: usize = 256;
+
+impl Limits {
+    /// These limits for the pair of keeper's window ([`serve_channel`]).
+    ///
+    /// A program has one connection for what it asks. The window has one for
+    /// all of its views: the streams that stand as long as it is open take
+    /// places too, and at its start every view asks at once. What finds no
+    /// place is refused, never queued, so with a program's 64 some views
+    /// started on an error. The embedded core, whose window calls it without
+    /// a wire, has no such limit at all; this one stops only a runaway.
+    #[must_use]
+    pub fn of_the_window(mut self) -> Self {
+        self.per_connection = self.per_connection.max(WINDOW_PLACES);
+        self.listener_calls = self.listener_calls.max(WINDOW_PLACES);
+        self
+    }
+}
+
 /// What only a test composition sets. A composition root passes
 /// `Hooks::default()`.
 #[derive(Clone, Default)]

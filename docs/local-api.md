@@ -93,7 +93,7 @@ The webview's client is `CoreClient` (`src/lib/core/`), typed from `catalogue/mo
 | Limit | Value |
 | --- | --- |
 | A line, its `\n` included | 4 MiB |
-| Calls and streams in flight per connection | 64 |
+| Calls and streams in flight per connection | 64; 256 on the pair of keeper's own window, one connection for all its views |
 | Connections per listener | 16 |
 | Calls in flight per listener | 128 |
 | Events waiting to be written, per stream | 256, or 4 MiB |
