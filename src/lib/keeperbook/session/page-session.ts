@@ -676,6 +676,7 @@ export class Page {
     if (this.live !== null || !this.writable || (!this.dirty && this.birth === null)) {
       return Promise.resolve();
     }
+    const unborn = this.birth !== null;
     this.saving = this.saveNow()
       .catch((error: unknown) => this.refused(refusalOf(error)))
       .finally(() => {
@@ -685,6 +686,8 @@ export class Page {
         this.tell();
         const blocked = this.trouble !== null || this.offline || this.tooLarge;
         if (this.dirty && !blocked && this.queued === null) this.saveSoon();
+        // Its file is there now: others can be on it from here on.
+        if (unborn && this.birth === null) void this.join();
       });
     this.tell();
     return this.saving;

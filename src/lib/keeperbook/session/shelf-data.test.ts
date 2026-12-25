@@ -139,6 +139,17 @@ describe("a new page", () => {
     expect(drafts.kept.size).toBe(0);
   });
 
+  it("is live as soon as its file is there, and sends what was written meanwhile", async () => {
+    const shelf = shelfOf();
+    const made = await shelf.createPage(PLACE, await book(shelf, "Work"));
+    const session = await shelf.open(made);
+    session.model.apply({ kind: "add", elements: [strokeElement("early", `n${pagesMade}`)] });
+    await pass(1_000);
+    expect(session.state).toMatchObject({ live: true, save: "saved" });
+    expect([...drive.live.values()][0].text).toContain(stroke("early"));
+    void session.close();
+  });
+
   it("takes the lowest free number, counting pages that wait on this device", async () => {
     const shelf = shelfOf();
     drive.file("a", `${BOOKS}/Work/untitled 1.page.html`, page([band("x")]));
