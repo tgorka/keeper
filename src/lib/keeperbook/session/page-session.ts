@@ -18,7 +18,7 @@ import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
-import { foldName, isConflictCopy, safeName } from "../page-name";
+import { foldName, isConflictCopy, pageTitle, safeName } from "../page-name";
 import type { PageNames } from "../shelf";
 import {
   PAGE_ROOMY_BYTES,
@@ -35,6 +35,7 @@ import {
 } from "../types";
 import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
+import { pageMap } from "./on-the-map";
 import {
   type CacheReads,
   type DomainTarget,
@@ -1284,6 +1285,10 @@ export class Page {
 
   private isBorn(): void {
     this.joinLater = true;
+    // However it came to its drive: at once, as a copy, or long after it was written offline.
+    if (this.journal.head.unborn && this.at !== null) {
+      void pageMap(this.client).made(this.target, this.entryId, pageTitle(nameOf(this.at.path)));
+    }
     this.journal.update({ unborn: false });
     this.settleMade(this.entryId);
   }
@@ -1577,6 +1582,10 @@ export class Page {
     }
     if (titleNow() !== title) this.model.apply({ kind: "meta", meta: { title } });
     await this.journal.settled();
+    // A page still on its way is put on the map by its name of then.
+    if (this.at !== null && !this.journal.head.unborn) {
+      void pageMap(this.client).named(this.files, this.target, this.entryId, this.at);
+    }
     return null;
   }
 
