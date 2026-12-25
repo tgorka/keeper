@@ -455,7 +455,7 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
     store.mark_left()?;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
-    remove_tree(&crate::live_draft::dir_of(layout))?;
+    remove_tree(&layout.live_drafts_dir())?;
     remove_file(&layout.queue_file)?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
