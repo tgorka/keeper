@@ -9,6 +9,7 @@
 import { newElementId, newPageText, parsePage } from "@/lib/keeperbook/format";
 import { createPageModel } from "@/lib/keeperbook/page-model";
 import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
+import { lineOfElement } from "@/lib/keeperbook/session/page-lines";
 import type { InkName, PageDoc, PageTemplate, StrokeElement } from "@/lib/keeperbook/types";
 import { MOCK_OWN_NAME } from "./recording-fixture";
 
@@ -116,8 +117,9 @@ function adaWrites(id: string): void {
     model.apply({ kind: "add", elements: [stroke] });
     row.text = model.text;
     row.version += 1;
-    const at = model.text.indexOf(stroke.id);
-    drive.follow(id, { text: model.text, peers: [{ ...ADA, anchor: at, head: at }] });
+    const at = lineOfElement(model.text, stroke.id);
+    const place = { anchor: at?.from, head: at?.to, updated_at_ms: Date.now() };
+    drive.follow(id, { text: model.text, peers: [{ ...ADA, ...place }] });
   }, 2_500);
   writers.set(id, timer);
 }

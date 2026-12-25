@@ -7,7 +7,7 @@ import type { PageSessionState } from "../types";
 import { draftKey } from "./drafts";
 import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
 import { isPageOpen, LINGER_MS, openPageSession } from "./open-page";
-import { band, page, pid, stroke, strokeElement } from "./page-fixture";
+import { band, page, pid, stroke, strokeElement, words } from "./page-fixture";
 import type { OpenedPage } from "./page-session";
 import { TIMES } from "./page-session";
 
@@ -164,7 +164,75 @@ describe("live", () => {
     session.touch(pid("s1"));
     await pass(100);
     const [told] = drive.calls.filter((call) => call.operation === "files.live_presence").slice(-1);
-    expect(told?.input.head).toBe(liveText().indexOf(stroke("s1")));
+    expect(told?.input.anchor).toBe(liveText().indexOf(stroke("s1")));
+  });
+});
+
+describe("where the others are", () => {
+  /** Another length than a stroke of these tests has: that is what a line is told by. */
+  const ADAS = words("adas", "Written by Ada");
+  const ada = (anchor: number, head = anchor, updated_at_ms = 1) => ({
+    peers: [{ actor_id: "a", client_id: "c", display_name: "Ada", anchor, head, updated_at_ms }],
+  });
+  const adaAt = (session: OpenedPage) => session.state.peers[0]?.elementId;
+  /** Ada writes one stroke in the second band; answers where its line begins. */
+  const adaWrites = (): number => {
+    const from = liveText().indexOf("</section>", liveText().indexOf(pid("b2")));
+    drive.liveEdit("p1", `${liveText().slice(0, from)}${ADAS}\n${liveText().slice(from)}`);
+    return from;
+  };
+
+  it("a mark stays with its element when lines are written before it, and after they were taken", async () => {
+    const session = await open();
+    await pass(0);
+    const at = adaWrites();
+    for (const inside of [0, 30, ADAS.length]) {
+      drive.follow("p1", ada(at + inside, at + inside, inside + 1));
+      expect(adaAt(session), `offset ${inside}`).toBe(pid("adas"));
+    }
+    drive.follow("p1", ada(at, at, 99));
+    write(session, "mine1");
+    expect(adaAt(session)).toBe(pid("adas"));
+    write(session, "mine2");
+    await pass(1_000);
+    expect(liveText()).toContain(stroke("mine2"));
+    expect(adaAt(session)).toBe(pid("adas"));
+    // The core tells the same place again with every event: the number is still that of Ada's text.
+    drive.follow("p1", ada(at, at, 99));
+    expect(adaAt(session)).toBe(pid("adas"));
+    // Somebody else's line before it moves it as well.
+    const row = drive.live.get("p1");
+    if (row === undefined) throw new Error("not live");
+    row.text = liveText().replace("</section>", `${stroke("third")}\n</section>`);
+    row.version += 1;
+    drive.follow("p1", { text: row.text, ...ada(at, at, 99) });
+    expect(session.model.text).toContain(stroke("third"));
+    expect(adaAt(session)).toBe(pid("adas"));
+    // A new place is taken as it is told.
+    const s1 = liveText().indexOf(stroke("s1"));
+    drive.follow("p1", ada(s1, s1, 100));
+    expect(adaAt(session)).toBe(pid("s1"));
+  });
+
+  it("a place told from a text without the last lines finds its element by the line it spans", async () => {
+    const session = await open();
+    await pass(0);
+    const at = adaWrites();
+    write(session, "mine");
+    await pass(1_000);
+    // Ada touched it before my stroke reached her: her numbers know nothing of it.
+    drive.follow("p1", ada(at, at + ADAS.length));
+    expect(adaAt(session)).toBe(pid("adas"));
+  });
+
+  it("tells the whole line of what it touches", async () => {
+    const session = await open();
+    await pass(0);
+    session.touch(pid("s1"));
+    await pass(100);
+    const told = drive.calls.filter(({ operation }) => operation === "files.live_presence").pop();
+    const at = liveText().indexOf(stroke("s1"));
+    expect(told?.input).toMatchObject({ anchor: at, head: at + stroke("s1").length });
   });
 });
 

@@ -74,6 +74,7 @@ interface RawLivePeer {
   display_name: string;
   anchor?: number | null;
   head?: number | null;
+  updated_at_ms?: number;
 }
 
 export interface RawLiveJoinAnswer {
@@ -226,7 +227,10 @@ export class LiveFileSession {
   private readonly callbacks: LiveFileSessionCallbacks;
   private readonly coalesceMs: number;
   private readonly collab: CollabDocState;
+  /** Where the others are in `shadow` as it is now. */
   private rawPeers: LivePeerCursor[];
+  /** The place each of them told last, as told: the core repeats it with every event. */
+  private toldPlaces = new Map<string, string>();
   private state: LiveFileState;
   private stopWatch: (() => void) | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -259,6 +263,7 @@ export class LiveFileSession {
     this.callbacks = callbacks;
     this.coalesceMs = coalesceMs;
     this.numberAfter = numberAfter;
+    collab.onShadowChange = (change) => this.movePeers(change);
   }
 
   /**
@@ -354,6 +359,7 @@ export class LiveFileSession {
       options.coalesceMs ?? LIVE_COALESCE_MS,
       options.nextEditId ?? ((last) => last + 1),
     );
+    session.takePeers(raw.peers);
     session.startFollow();
     // If the user typed letters while `files.live_join` was in flight, push them immediately!
     if (collab.hasUnsent && raw.role === "editor") {
@@ -447,6 +453,35 @@ export class LiveFileSession {
     };
   }
 
+  /**
+   * A place is a bare number in the text its teller had then, and the core tells the same number again
+   * with every event, however the text has changed since. So one that was not told anew is kept as it
+   * moved along with the text here ({@link movePeers}).
+   */
+  private takePeers(raw: readonly RawLivePeer[] | undefined): void {
+    const held = new Map(this.rawPeers.map((peer) => [peer.clientId, peer]));
+    const told = new Map<string, string>();
+    this.rawPeers = mapPeers(raw).map((peer, at) => {
+      const place = `${peer.anchor}:${peer.head}:${raw?.[at].updated_at_ms ?? ""}`;
+      told.set(peer.clientId, place);
+      const known = held.get(peer.clientId);
+      if (known === undefined || this.toldPlaces.get(peer.clientId) !== place) return peer;
+      return { ...peer, anchor: known.anchor, head: known.head };
+    });
+    this.toldPlaces = told;
+  }
+
+  private movePeers(change: ChangeSet): void {
+    // What stands at a place moves with it when something is put in right before.
+    const moved = (at: number | null) =>
+      at === null ? null : change.mapPos(Math.max(0, Math.min(change.length, at)), 1);
+    this.rawPeers = this.rawPeers.map((peer) => ({
+      ...peer,
+      anchor: moved(peer.anchor),
+      head: moved(peer.head),
+    }));
+  }
+
   private emit(next: LiveFileState): void {
     this.state = next;
     if (!this.disposed) {
@@ -480,7 +515,6 @@ export class LiveFileSession {
       {
         onEvent: (ev) => {
           if (this.disposed) return;
-          this.rawPeers = mapPeers(ev.peers);
           let viewChange: ChangeSet | null = null;
           if (typeof ev.text === "string") {
             viewChange = this.collab.receiveFromCore(
@@ -489,6 +523,8 @@ export class LiveFileSession {
               ev.last_applied_edit_id ?? 0,
             );
           }
+
+          this.takePeers(ev.peers);
 
           const closed = ev.kind === "closed" || this.state.closed;
           const roleLost = ev.kind === "role_lost" || this.state.roleLost;

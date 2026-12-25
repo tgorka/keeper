@@ -39,8 +39,8 @@ import {
 import {
   changeOf,
   elementAt,
+  lineOfElement,
   mergePages,
-  offsetOfElement,
   pageChangeSet,
   splicesOf,
 } from "./page-lines";
@@ -317,7 +317,8 @@ export class Page {
       actorId: peer.actorId,
       clientId: peer.clientId,
       name: peer.displayName,
-      elementId: peer.head === null ? null : elementAt(live.view, peer.head),
+      elementId:
+        peer.head === null ? null : elementAt(live.view, peer.anchor ?? peer.head, peer.head),
     }));
   }
 
@@ -908,8 +909,9 @@ export class Page {
   touch(elementId: string | null): void {
     const live = this.live;
     if (live === null) return;
-    const at = elementId === null ? null : offsetOfElement(live.view, elementId);
-    live.session.bridge().onCursor(at, at);
+    // The whole line: whoever has other lines before it still knows it by its length.
+    const at = elementId === null ? null : lineOfElement(live.view, elementId);
+    live.session.bridge().onCursor(at?.from ?? null, at?.to ?? null);
   }
 
   imageUrl(src: string): Promise<string | null> {
