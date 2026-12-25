@@ -186,9 +186,14 @@ pub struct ReplicaState {
     pub outbox: usize,
     /// Bumped whenever the replica's `clients` rows change.
     pub directory: u64,
-    /// Bumped whenever any row or window of the replica changes, locally or
-    /// from the server: what a view over its rows reads again on.
+    /// Bumped whenever any row (other than a `claims`-only heartbeat) or
+    /// window of the replica changes, locally or from the server: what a view
+    /// over its rows reads again on.
     pub rows: u64,
+    /// Bumped whenever `claims` rows change (including routine lease renewals
+    /// that touch no other table). Routed to open session views without waking
+    /// file, graph, search or job scans.
+    pub claims: u64,
     /// Bumped on every socket text frame, a presence fanout among them. A
     /// closing socket changes `link` instead, which is published anyway.
     pub presence: u64,

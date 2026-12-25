@@ -103,8 +103,11 @@ pub(crate) mod linked {
     use super::{failure, WireSettingsChange};
     use crate::core_ipc::CoreError;
 
-    /// How often the open list is read again while Settings shows it.
+    /// How often the open list is read again while proposals exist.
     const LIST_EVERY: Duration = Duration::from_secs(2);
+    /// How often an empty list is read again while idle: the map keeps one
+    /// subscription open permanently.
+    const IDLE_LIST_EVERY: Duration = Duration::from_secs(5);
 
     static STREAMS: LazyLock<Mutex<HashMap<String, JoinHandle<()>>>> =
         LazyLock::new(Mutex::default);
@@ -430,6 +433,11 @@ pub(crate) mod linked {
     /// in daemon mode).
     async fn list() -> Result<WireProposalsVm, IpcError> {
         let records = records().await?;
+        if records.is_empty() {
+            return Ok(WireProposalsVm {
+                entries: Vec::new(),
+            });
+        }
         // Daemon mode (story E05 S2): the statuses are read from keeperd's
         // replicas; this window holds none.
         if crate::shell_mode::is_shell() {
@@ -453,7 +461,9 @@ pub(crate) mod linked {
         let task = tauri::async_runtime::spawn(async move {
             let mut last: Option<WireProposalsVm> = None;
             loop {
+                let mut idle = false;
                 if let Ok(current) = list().await {
+                    idle = current.entries.is_empty();
                     if last.as_ref() != Some(&current) {
                         if channel.send(current.clone()).is_err() {
                             return;
@@ -461,7 +471,8 @@ pub(crate) mod linked {
                         last = Some(current);
                     }
                 }
-                tokio::time::sleep(LIST_EVERY).await;
+                let wait = if idle { IDLE_LIST_EVERY } else { LIST_EVERY };
+                tokio::time::sleep(wait).await;
             }
         });
         STREAMS

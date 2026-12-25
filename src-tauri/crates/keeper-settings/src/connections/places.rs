@@ -59,6 +59,8 @@ pub(super) struct Places<'a> {
     folders: RefCell<BTreeMap<String, bool>>,
     /// The texts from outside right in each folder that was asked about.
     besides: RefCell<BTreeMap<String, Vec<Beside>>>,
+    /// The drive root that connections write into, resolved at most once.
+    root: RefCell<Option<Option<Map<String, Value>>>>,
 }
 
 impl<'a> Places<'a> {
@@ -68,6 +70,7 @@ impl<'a> Places<'a> {
             seen: RefCell::default(),
             folders: RefCell::default(),
             besides: RefCell::default(),
+            root: RefCell::default(),
         }
     }
 
@@ -82,13 +85,68 @@ impl<'a> Places<'a> {
         missing
     }
 
-    /// The root of the drive that connections write into.
+    /// The root of the drive that connections write into, cached for this
+    /// pass. Prefers `files_head` primary-key lookups so large replicas do not
+    /// full-scan `files_entries`, falling back to `id = parent_id` when
+    /// `files_head` has no row for this domain.
     fn root(&self) -> Option<Map<String, Value>> {
-        let roots = self.rows(
-            "SELECT id, parent_id, name, kind, drive_key, lifecycle FROM files_entries \
-             WHERE id = parent_id",
-            &[],
+        if let Some(cached) = self.root.borrow().as_ref() {
+            return cached.clone();
+        }
+        let resolved = self.resolve_root();
+        *self.root.borrow_mut() = Some(resolved.clone());
+        resolved
+    }
+
+    fn resolve_root(&self) -> Option<Map<String, Value>> {
+        let head = self.rows(
+            "SELECT id, drives FROM files_head WHERE id = ?1",
+            &[json!(self.source.database)],
         );
+        let domain_head = head
+            .iter()
+            .find(|row| text(row, "id") == self.source.database);
+        let roots = if let Some(head_row) = domain_head {
+            let ids: Vec<String> = head_row
+                .get("drives")
+                .and_then(|value| match value {
+                    Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+                    other => Some(other.clone()),
+                })
+                .and_then(|value| value.as_array().cloned())
+                .into_iter()
+                .flatten()
+                .filter_map(|drive| {
+                    let name = drive.get("name")?.as_str()?;
+                    (name != RESERVED_DRIVE)
+                        .then(|| drive.get("root_id")?.as_str().map(str::to_owned))
+                        .flatten()
+                })
+                .collect();
+            if ids.is_empty() {
+                Vec::new()
+            } else {
+                let placeholders = (1..=ids.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT id, parent_id, name, kind, drive_key, lifecycle FROM files_entries \
+                     WHERE id IN ({placeholders})"
+                );
+                let params: Vec<Value> = ids.iter().cloned().map(Value::String).collect();
+                self.rows(&sql, &params)
+                    .into_iter()
+                    .filter(|row| ids.iter().any(|id| id == text(row, "id")))
+                    .collect()
+            }
+        } else {
+            self.rows(
+                "SELECT id, parent_id, name, kind, drive_key, lifecycle FROM files_entries \
+                 WHERE id = parent_id",
+                &[],
+            )
+        };
         let drives: Vec<(&str, &Map<String, Value>)> = roots
             .iter()
             .filter(|row| text(row, "id") == text(row, "parent_id") && is_live(row))
@@ -250,4 +308,197 @@ fn is_live(row: &Map<String, Value>) -> bool {
 
 fn text<'a>(row: &'a Map<String, Value>, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use keeper_ports::Unit;
+    use keeper_testkit::hub::Hub;
+    use serde_json::{json, Map, Value};
+
+    use super::{ConnectionFileVm, Places};
+
+    fn obj(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => unreachable!("object"),
+        }
+    }
+
+    fn seed_entries(hub: &Hub) {
+        hub.put(
+            "files_entries",
+            obj(json!({
+                "id": "r-main", "parent_id": "r-main", "name": "main",
+                "kind": "dir", "drive_key": "own/main", "lifecycle": "live",
+            })),
+        );
+        hub.put(
+            "files_entries",
+            obj(json!({
+                "id": "d-code", "parent_id": "r-main", "name": "code",
+                "kind": "dir", "drive_key": "own/main", "lifecycle": "live",
+            })),
+        );
+    }
+
+    #[test]
+    fn root_uses_files_head_and_caches_without_scanning_files_entries() {
+        let hub = Hub::new();
+        hub.put(
+            "files_head",
+            obj(json!({
+                "id": "own",
+                "drives": json!([
+                    {"name": ".keeper-logs", "root_id": "r-logs"},
+                    {"name": "main", "root_id": "r-main"},
+                ]).to_string(),
+            })),
+        );
+        seed_entries(&hub);
+        let (source, replica) = hub.source("own", "ana", "ana.1");
+        source
+            .replica
+            .subscribe(Unit::of("files_drive", "own/main"))
+            .expect("subscribe");
+        source.replica.sync_now();
+        let places = Places::of(&source);
+
+        assert!(!places.is_missing("code"));
+        assert!(places.is_missing("missing-a"));
+        assert!(places.is_missing("missing-b"));
+        assert!(places.is_followed(&ConnectionFileVm {
+            drive: "main".to_owned(),
+            folder: "code".to_owned(),
+            name: "a.rs".to_owned(),
+            entry_id: "f1".to_owned(),
+            node: None,
+        }));
+
+        let sqls = replica.recorded_queries();
+        assert_eq!(
+            sqls.iter()
+                .filter(|s| s.contains("WHERE id = parent_id"))
+                .count(),
+            0,
+            "must never full-scan files_entries when files_head is present: {sqls:?}"
+        );
+        assert_eq!(
+            sqls.iter()
+                .filter(|s| s.contains("FROM files_head"))
+                .count(),
+            1,
+            "files_head root lookup must be cached per Places: {sqls:?}"
+        );
+        assert_eq!(
+            sqls.iter().filter(|s| s.contains("WHERE id IN")).count(),
+            1,
+            "primary-key root lookup must run only once: {sqls:?}"
+        );
+    }
+
+    #[test]
+    fn root_falls_back_when_files_head_absent_and_caches() {
+        let hub = Hub::new();
+        seed_entries(&hub);
+        let (source, replica) = hub.source("own", "ana", "ana.1");
+        source
+            .replica
+            .subscribe(Unit::of("files_drive", "own/main"))
+            .expect("subscribe");
+        source.replica.sync_now();
+        let places = Places::of(&source);
+
+        assert!(!places.is_missing("code"));
+        assert!(places.is_missing("missing"));
+        assert!(places.is_followed(&ConnectionFileVm {
+            drive: "main".to_owned(),
+            folder: "code".to_owned(),
+            name: "a.rs".to_owned(),
+            entry_id: "f1".to_owned(),
+            node: None,
+        }));
+
+        let sqls = replica.recorded_queries();
+        assert_eq!(
+            sqls.iter()
+                .filter(|s| s.contains("WHERE id = parent_id"))
+                .count(),
+            1,
+            "fallback scan must be cached across multiple calls: {sqls:?}"
+        );
+    }
+
+    #[test]
+    fn root_with_real_sqlite_files_head_handles_empty_unsynced_and_present_roots() {
+        use std::sync::Arc;
+
+        use keeper_ports::{Replica as _, ReplicaSpec, Source};
+        use keeper_replica::SyncularReplica;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("own.sqlite");
+        let replica = Arc::new(
+            SyncularReplica::open(ReplicaSpec {
+                database: "own".to_owned(),
+                path: path.clone(),
+                client_id: None,
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("opens real sqlite replica"),
+        );
+        let source = Source {
+            database: "own".to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn keeper_ports::Replica>,
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        };
+        let conn = rusqlite::Connection::open(&path).expect("opens sqlite");
+
+        // 1. Empty `files_head.drives` -> `root()` returns `None` without error.
+        conn.execute(
+            "INSERT OR REPLACE INTO files_head \
+             (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version) \
+             VALUES (?1, ?1, '1', 'e0', 'sha256:00', ?2, 'ana', 'ana.1', 1)",
+            rusqlite::params!["own", "[]"],
+        )
+        .expect("empty head");
+        assert!(Places::of(&source).root().is_none());
+
+        // 2. `files_head` lists a drive whose `files_entries` root has not synced yet -> `None`.
+        let drives_json = json!([
+            {"name": ".keeper-logs", "root_id": "r-logs"},
+            {"name": "main", "root_id": "r-main"},
+        ])
+        .to_string();
+        conn.execute(
+            "UPDATE files_head SET seq = '2', drives = ?1, _syncular_version = 2 WHERE id = 'own'",
+            rusqlite::params![drives_json],
+        )
+        .expect("head with drives");
+        assert!(Places::of(&source).root().is_none());
+
+        // 3. Once the root entry lands, `WHERE id IN (?1)` against real SQLite resolves it.
+        conn.execute(
+            "INSERT INTO files_entries \
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, \
+              media_type, mtime_ms, mode, revision, lifecycle, created_event_id, \
+              updated_event_id, updated_seq, author_actor, author_client, _syncular_version) \
+             VALUES ('r-main', 'own', 'own/main', 'r-main', 'main', 'main', 'dir', NULL, NULL, \
+              NULL, NULL, 'normal', '1', 'live', 'e1', 'e1', '1', 'ana', 'ana.1', 1)",
+            [],
+        )
+        .expect("root entry");
+        let places = Places::of(&source);
+        let root = places.root().expect("resolved root from real sqlite");
+        assert_eq!(super::text(&root, "id"), "r-main");
+        assert_eq!(super::text(&root, "name"), "main");
+        drop(conn);
+        replica.close();
+        replica.join();
+    }
 }
