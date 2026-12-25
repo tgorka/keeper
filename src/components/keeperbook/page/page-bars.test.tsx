@@ -169,6 +169,30 @@ describe("the page's bars", () => {
       expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: false });
     });
 
+    it("the bar lies at the foot, the paper ends above it, and zoom stays clear of both", () => {
+      device(true);
+      atWidth(430);
+      open();
+      expect(screen.getByRole("toolbar", { name: "Writing tools" })).toHaveAttribute(
+        "aria-orientation",
+        "horizontal",
+      );
+      expect(screen.getByTestId("surface").parentElement).toHaveClass(
+        "bottom-[calc(60px+var(--safe-bottom))]",
+      );
+      const zoom = () => screen.getByRole("toolbar", { name: "Zoom" });
+      expect(zoom()).toHaveClass("bottom-[calc(68px+var(--safe-bottom))]");
+    });
+
+    it("held sideways zoom stands beside the bar", () => {
+      device(true);
+      atWidth(932);
+      open();
+      expect(screen.getByRole("toolbar", { name: "Zoom" })).toHaveClass(
+        "bottom-[calc(4px+var(--safe-bottom))]",
+      );
+    });
+
     it("a tablet keeps its fingers for moving the page", () => {
       device(true, true);
       open();

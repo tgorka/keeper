@@ -37,8 +37,8 @@ const TICK =
   "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
 
 /**
- * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand. `rock`: beside the page,
- * in a place the frame leaves for it.
+ * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand, and on a phone. `rock`:
+ * beside the page, in a place the frame leaves for it.
  */
 export type RailPlace = "page" | "along" | "rock";
 
@@ -118,7 +118,13 @@ export function Rail(props: RailProps) {
     "z-10 flex rounded-xl border border-border bg-card p-[3px] text-foreground transition-opacity duration-[120ms] ease-out [scrollbar-width:none] motion-reduce:transition-none",
     night && "dark",
     along
-      ? "absolute inset-x-1 bottom-1 mx-auto h-[52px] w-fit max-w-[calc(100%-8px)] overflow-x-auto"
+      ? [
+          // The buttons give up a little width, so that a phone shows them all.
+          "absolute mx-auto h-[52px] w-fit overflow-x-auto [&>button]:min-w-10 [&>button]:shrink",
+          night
+            ? "inset-x-1 bottom-1 max-w-[calc(100%-8px)]"
+            : "right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
+        ]
       : "w-[52px] flex-col overflow-y-auto",
     place === "rock" && "relative max-h-full",
     place === "page" && [
