@@ -35,12 +35,12 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::sessions::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
-use crate::sessions::offer::{
+use crate::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
+use crate::offer::{
     self, ArtifactOfferVm, ChoiceVm, DestinationVm, PanelIntentVm, ReadState, UnlistedVm,
     VaultCopyVm,
 };
-use crate::sessions::plan::sha256_hex;
+use crate::plan::sha256_hex;
 use keeper_agents::knowledge;
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::okf;
@@ -1480,7 +1480,7 @@ mod tests {
     fn a_renamed_artifact_keeps_its_row() {
         let readme =
             format!("{TEMPLATE_TAIL}| workspace/draft.md | artifacts/report.md | weekly |\n");
-        let rewritten = crate::sessions::refs::rewrite_pointers(
+        let rewritten = crate::refs::rewrite_pointers(
             &readme,
             "README.md",
             "workspace/draft.md",
@@ -1508,9 +1508,8 @@ mod tests {
         let readme = format!(
             "{TEMPLATE_TAIL}| artifacts/knowledge/t/n.md | 10-notes/knowledge/n.md | knowledge | {copied} |\n"
         );
-        let rewrite = |from: &str, to: &str| {
-            crate::sessions::refs::rewrite_pointers(&readme, "README.md", from, to)
-        };
+        let rewrite =
+            |from: &str, to: &str| crate::refs::rewrite_pointers(&readme, "README.md", from, to);
         assert_eq!(
             rewrite("10-notes/knowledge/n.md", "10-notes/knowledge/m.md"),
             None

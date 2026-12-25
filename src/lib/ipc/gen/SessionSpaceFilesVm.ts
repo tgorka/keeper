@@ -48,13 +48,13 @@ poolTruncated: boolean,
  * one to offer, and when the refusal is nothing a person needs told.
  *
  * Two refusals reach this field, and the wording of both is Rust's
- * ([`crate::sessions::spaces::create_refused`]). THIS SESSION's contract
+ * ([`crate::spaces::create_refused`]). THIS SESSION's contract
  * keeping nowhere to put the kind is
- * [`crate::sessions::shape::KindHasNoHome`]'s sentence, projected rather
+ * [`crate::shape::KindHasNoHome`]'s sentence, projected rather
  * than restated: [`SessionSpaceVm::new_file_kind`] answers what a create
  * here would write and is built for the ZONE, so it cannot know a shape,
  * and this payload is per session. The QUERY asking for more than one
- * thing is [`crate::sessions::spaces::Refusal::ManyTerms`]'s — the field
+ * thing is [`crate::spaces::Refusal::ManyTerms`]'s — the field
  * used to be silent for it, because it was only computed when the query
  * HAD produced a creatable kind, which is why the About space rendered
  * neither a button nor a reason (Story 51.7).
@@ -73,9 +73,9 @@ noHome: string | null,
  * `None` when there is no repair to offer (Story 53.4, FR-319).
  *
  * Set exactly where `no_home` above is
- * [`crate::sessions::spaces::Refusal::ManyTerms`]' sentence AND the space
+ * [`crate::spaces::Refusal::ManyTerms`]' sentence AND the space
  * claims a default that asks for a single `tag:` term —
- * [`crate::sessions::spaces::CreateRefused::narrow_to`] is the one reader of
+ * [`crate::spaces::CreateRefused::narrow_to`] is the one reader of
  * that pairing, so the control and the sentence cannot come apart.
  *
  * **A whole query, composed in Rust.** The surface presses a verb with an id

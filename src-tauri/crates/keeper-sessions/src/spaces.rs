@@ -16,7 +16,7 @@
 //! - Not built-in-only. AD-79's rule is that a space is a *file* you can rename,
 //!   reorder, retitle and throw away. A hard-coded five would be the fixed rail
 //!   Story 44.3 spent a whole story deleting, rebuilt one layer down.
-//! - `_`-prefixed, so [`crate::sessions::model::skipped`] already hides it from
+//! - `_`-prefixed, so [`crate::model::skipped`] already hides it from
 //!   the session walk. That function's doc comment named `_spaces/` before this
 //!   module existed; no new rule was needed, which is the point of having had a
 //!   rule rather than a list.
@@ -39,9 +39,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::sessions::plan::{Plan, PlanStep};
-use crate::sessions::pool::{as_index_entry, PoolEntry};
-use crate::sessions::shape::{kind_dir, KindHasNoHome, KindTag, Shape};
+use crate::plan::{Plan, PlanStep};
+use crate::pool::{as_index_entry, PoolEntry};
+use crate::shape::{kind_dir, KindHasNoHome, KindTag, Shape};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::index::IndexEntry;
 use keeper_notes::naming;
@@ -52,7 +52,7 @@ use keeper_notes::sort;
 ///
 /// Named here because the shell must not compose a second spelling of it, and
 /// because the leading underscore is load-bearing: it is what
-/// [`crate::sessions::model::skipped`] keys on, so this directory is invisible
+/// [`crate::model::skipped`] keys on, so this directory is invisible
 /// to the session walk without a rule of its own.
 pub const SPACES_DIR: &str = "_spaces";
 
@@ -94,8 +94,8 @@ pub struct DefaultSessionSpace {
     /// session reads its root plus exactly `refs/` and `prompts/`, so the
     /// contract's own directory wins there and this is ignored. That is why
     /// `refs` and `prompts` here are not a collision with
-    /// [`crate::sessions::shape::REFS_DIR`] and
-    /// [`crate::sessions::shape::PROMPTS_DIR`]: under Folder the constants
+    /// [`crate::shape::REFS_DIR`] and
+    /// [`crate::shape::PROMPTS_DIR`]: under Folder the constants
     /// already decide, and under Flat there is nothing to collide with.
     pub create_dir: &'static str,
 }
@@ -125,9 +125,9 @@ pub struct DefaultSessionSpace {
 ///
 /// **The sixth asks for the residue**, and it is the same grammar read the other
 /// way round: `-tag:about -tag:log -tag:prompt -tag:ref -tag:task` is every kind
-/// in [`crate::sessions::shape::KINDS`], negated. A file declaring none of them
+/// in [`crate::shape::KINDS`], negated. A file declaring none of them
 /// used to reach the operator as a badge list the detail drew from
-/// [`crate::sessions::pool::Pool::unfiled`] — no count, no fold, no row verbs —
+/// [`crate::pool::Pool::unfiled`] — no count, no fold, no row verbs —
 /// and it is one ordinary space now, folding and counting like its five
 /// siblings. Deriving the string from `KINDS` was the alternative and a `const`
 /// cannot format one, so `the_untagged_query_negates_every_kind` zips the two
@@ -314,15 +314,15 @@ pub struct SessionSpace {
     ///
     /// **A destination for writes, and never a source for reads.** AD-120 says a
     /// file's kind is the tag it carries, and this key does not soften that by a
-    /// millimetre: [`crate::sessions::pool::read_one`] still derives the kind
+    /// millimetre: [`crate::pool::read_one`] still derives the kind
     /// from tags alone, so a file sitting in `logs/` tagged `ref` is a reference,
     /// and this space lists what it lists because its QUERY matched a tag. What
     /// the key changes is one thing — where
-    /// [`crate::sessions::shape::kind_dir`] puts the next file.
+    /// [`crate::shape::kind_dir`] puts the next file.
     ///
     /// Stored as the file spells it, trimmed: a directory whose name ends in a
     /// space is a trap, and the path itself is validated where it is used, by
-    /// the one guard [`crate::sessions::files::check_dir`], rather than by a
+    /// the one guard [`crate::files::check_dir`], rather than by a
     /// second rule here that would have to agree with it forever.
     pub create_dir: Option<String>,
     /// What keeper could not read and worked around, already worded. Empty for
@@ -407,7 +407,7 @@ pub fn read_one(rel: &str, text: &str) -> SessionSpace {
                 // therefore not be a key that does nothing — it would be a key
                 // that silently files the operator's next file somewhere they
                 // never named. Whatever the value spells is read as the path it
-                // spells, and [`crate::sessions::files::check_dir`] is what
+                // spells, and [`crate::files::check_dir`] is what
                 // judges it — under a sentence, when the value was not one path
                 // ([`read_create_dir`]), which is the warning the three
                 // flattened keys above have always carried and this one did not.
@@ -449,9 +449,9 @@ pub fn read_one(rel: &str, text: &str) -> SessionSpace {
 /// a default into one would be keeper writing where nobody pressed anything.
 ///
 /// **Not a validator.** The answer still goes to
-/// [`crate::sessions::shape::kind_dir`], which honours it under
+/// [`crate::shape::kind_dir`], which honours it under
 /// [`Shape::Flat`] only, and then to
-/// [`crate::sessions::files::check_dir`], which is what refuses a path that
+/// [`crate::files::check_dir`], which is what refuses a path that
 /// escapes the session, names `workspace/` or starts with a dot — the three
 /// refusals Story 52.5 wrote, now met by an inherited value on exactly the same
 /// terms as a typed one, because there is one guard and this composes no second
@@ -469,7 +469,7 @@ pub fn destination(space: &SessionSpace) -> &str {
 /// Split out of [`destination`] because the editor needs it on its own: the
 /// field shows this as its PLACEHOLDER, so an empty box reads as what it now
 /// means rather than as the session root it used to mean. The shell projects it
-/// beside the file's own value ([`crate::sessions::vm::SessionSpaceVm`]) instead
+/// beside the file's own value ([`crate::vm::SessionSpaceVm`]) instead
 /// of resolving the two into one string, for the reason `folded` crosses
 /// nullable: a resolved field could not tell the operator which of the two
 /// answers they are looking at.
@@ -845,7 +845,7 @@ pub fn select(space: &SessionSpace, candidates: &[Candidate<'_>], now_ms: i64) -
 /// takes a kind and a title, and there is no remainder it could hold.
 ///
 /// **`about` is refused**, matching `sessions_file_new_kind`: a session has one
-/// record, and a second would give [`crate::sessions::shape::shape`] two
+/// record, and a second would give [`crate::shape::shape`] two
 /// answers.
 ///
 /// **The parse gate is the same one [`select`] runs**, and it is not
@@ -1339,7 +1339,7 @@ fn keeper_pairs(edit: &SpaceEdit) -> Vec<(String, FieldValue)> {
 ///
 /// **The filename never moves.** A note space renames its file, because a
 /// vault's filenames are derived from titles and the index re-resolves the id.
-/// Here the path *is* the id ([`crate::sessions::vm::SessionSpaceVm::id`]): there
+/// Here the path *is* the id ([`crate::vm::SessionSpaceVm::id`]): there
 /// is no index to re-resolve it, so renaming the file would silently break every
 /// reference the surface is holding — and the operator gains nothing, since
 /// `_spaces/` is five files they navigate by their titles anyway.
@@ -1546,9 +1546,9 @@ pub fn compile_seed(defaults: &[&'static DefaultSessionSpace], ids: &[String], n
 /// **No fresh `id` is stamped into the copy**, which is the one thing this
 /// deliberately does not borrow from [`compile_seed`]. Nothing in the sessions
 /// domain reads a space's `id` — [`read_one`] does not even look at it, and a
-/// space's identity is its path ([`crate::sessions::vm::SessionSpaceVm::id`])
+/// space's identity is its path ([`crate::vm::SessionSpaceVm::id`])
 /// — while stamping identity into a file keeper did not author is the rule
-/// [`crate::sessions::template::compile_file_new`] states from the other side.
+/// [`crate::template::compile_file_new`] states from the other side.
 /// The rejected alternative was `Frontmatter::set_in(text, "id", …)` per seed:
 /// it costs the plan the whole file's bytes, needs a ULID per candidate from
 /// the shell, and buys an identity no reader asks for.
@@ -1582,7 +1582,7 @@ pub struct TemplateSpacesPlan {
 ///
 /// `pattern_root` is the template's zone-relative directory and `candidates` is
 /// `(template-relative path, bytes)` for each entry
-/// [`crate::sessions::pattern::PatternOutcome::seeds`] found — the shell reads
+/// [`crate::pattern::PatternOutcome::seeds`] found — the shell reads
 /// them, this decides (AD-108). The join happens here so no caller composes a
 /// zone path (AD-65).
 ///
@@ -1688,8 +1688,8 @@ pub fn template_seed_steps(seeds: &[TemplateSpace]) -> Vec<PlanStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::pool::{read_one as read_pool_one, PoolFile};
-    use crate::sessions::shape::KINDS;
+    use crate::pool::{read_one as read_pool_one, PoolFile};
+    use crate::shape::KINDS;
 
     const NOW: i64 = 1_760_000_000_000;
 
@@ -2957,7 +2957,7 @@ mod tests {
     /// than no destination at all.
     #[test]
     fn a_task_create_lands_in_the_inherited_directory_and_the_space_still_lists_it() {
-        use crate::sessions::files::{compile_new, new_stamped, render_new, NewFileKind};
+        use crate::files::{compile_new, new_stamped, render_new, NewFileKind};
 
         // His file, byte for byte: seeded before any default named a directory.
         let space = read_one(

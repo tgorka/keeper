@@ -22,7 +22,7 @@ id: string,
  */
 relPath: string, title: string, 
 /**
- * The column, as [`crate::sessions::shape::TaskStatus::as_str`] spells it.
+ * The column, as [`crate::shape::TaskStatus::as_str`] spells it.
  * `null` when the file states a status nothing can read — the card renders
  * as unplaced rather than silently landing in "to do".
  */

@@ -1,7 +1,7 @@
 //! The lifecycle executor: plans run with a journal beside them (AD-111,
 //! NFR-38, AD-368).
 //!
-//! `keeper_core::sessions::plan` compiles; this runs. One plan at a time per
+//! `keeper_sessions::plan` compiles; this runs. One plan at a time per
 //! zone ([`ZoneLock`]: a process-wide mutex keyed by the zone's canonical root
 //! and a file lock a second process waits on), each step idempotent, and the
 //! journal row in `<zone>/.keeper/sessions-journal.json` written BEFORE the
@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use keeper_core::sessions::plan::{Emptying, Plan, PlanStep};
+use keeper_sessions::plan::{Emptying, Plan, PlanStep};
 
 use super::lock::ZoneLock;
 
@@ -514,7 +514,7 @@ impl Folder {
 }
 
 /// What the folder at `path` is on the disk, for an emptying to be bound
-/// to ([`keeper_core::sessions::plan::Emptying::root`]): a real folder's
+/// to ([`keeper_sessions::plan::Emptying::root`]): a real folder's
 /// identity — `<device>:<inode>` where the platform tells one — or `None`
 /// when no real folder is there (absent, a link, a file).
 pub fn identity(path: &Path) -> Option<String> {
@@ -609,7 +609,7 @@ fn run_step(zone: &Path, step: &PlanStep) -> Result<(), ExecError> {
             let changed = current.len() != *expect_len
                 || expect_sha256
                     .as_ref()
-                    .is_some_and(|sha| *sha != keeper_core::sessions::plan::sha256_hex(&current));
+                    .is_some_and(|sha| *sha != keeper_sessions::plan::sha256_hex(&current));
             if changed {
                 // Idempotency first: a resume re-running a completed guarded
                 // write sees its own output. Then the real guard.
@@ -972,7 +972,7 @@ fn drive_of(zone: &Path, inside: &str) -> Option<PathBuf> {
 
 /// Whether the file `rel` of `base` says `said`: `sha256:<hex>`, its bytes
 /// hash to that; anything else, it is that target fact
-/// ([`keeper_core::sessions::offer::target_fact`]) as the panel reads it.
+/// ([`keeper_sessions::offer::target_fact`]) as the panel reads it.
 fn still_says(base: &Path, rel: &str, said: &str) -> bool {
     let found = keeper_paths::resolve_known(base, rel)
         .map(|known| known.landed().map(keeper_paths::Landing::into_path));
@@ -984,20 +984,17 @@ fn still_says(base: &Path, rel: &str, said: &str) -> bool {
         Err(refusal) => Some(Err(refusal.to_string())),
         Ok(Some(path)) => Some(target_fact_at(rel, &path)),
     };
-    keeper_core::sessions::offer::target_fact(fact.as_ref()) == said
+    keeper_sessions::offer::target_fact(fact.as_ref()) == said
 }
 
 /// What the file `rel` at `path` says, as the panel's row facts read it.
-fn target_fact_at(
-    rel: &str,
-    path: &Path,
-) -> Result<keeper_core::sessions::promote::FileFact, String> {
+fn target_fact_at(rel: &str, path: &Path) -> Result<keeper_sessions::promote::FileFact, String> {
     let unread = |error: std::io::Error| format!("{rel} could not be read: {error}");
     if !std::fs::metadata(path).map_err(unread)?.is_file() {
         return Err(format!("{rel} is not a file"));
     }
     let file = std::fs::File::open(path).map_err(unread)?;
-    keeper_core::sessions::promote::fact_of(rel, file, None).map_err(unread)
+    keeper_sessions::promote::fact_of(rel, file, None).map_err(unread)
 }
 
 /// A test's hold on the moment between an emptying's last check and its
@@ -1294,7 +1291,7 @@ fn copy_checked(source: &Path, target: &Path, sha256: &str) -> std::io::Result<b
         .and_then(|mut from| std::io::copy(&mut from, &mut staged))
         .and_then(|_| staged.sync_all())
         .and_then(|()| staged.rewind())
-        .and_then(|()| keeper_core::sessions::plan::sha256_hex_of(&staged))
+        .and_then(|()| keeper_sessions::plan::sha256_hex_of(&staged))
         .and_then(|held| {
             if held != sha256 {
                 return Ok(false);
@@ -1467,10 +1464,8 @@ fn write_journal(journal: &Path, row: &JournalRow) -> Result<(), ExecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keeper_core::sessions::files::compile_dir_new;
-    use keeper_core::sessions::plan::{
-        compile_archive, compile_create, compile_delete, ArchiveDecision,
-    };
+    use keeper_sessions::files::compile_dir_new;
+    use keeper_sessions::plan::{compile_archive, compile_create, compile_delete, ArchiveDecision};
 
     fn zone() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1622,8 +1617,8 @@ mod tests {
     /// so no pass commits half a move.
     #[test]
     fn a_card_move_cut_short_is_finished_by_the_sweep_before_a_pass() {
-        use keeper_core::sessions::shape::TaskStatus;
-        use keeper_core::sessions::tasks::{compile_move, TaskFile};
+        use keeper_sessions::shape::TaskStatus;
+        use keeper_sessions::tasks::{compile_move, TaskFile};
 
         let zone = zone();
         let session = zone.path().join("active/s");
@@ -1686,7 +1681,7 @@ mod tests {
     /// as a crash leaves it.
     fn crashed_archive(zone: &Path, done: usize) -> PathBuf {
         let session = zone.join("active/2026-08-10-keeper");
-        let draft = keeper_core::sessions::plan::sha256_hex("the draft");
+        let draft = keeper_sessions::plan::sha256_hex("the draft");
         let mut problems = Vec::new();
         let emptying = Emptying {
             entries: inventory(&session, "workspace", &mut problems),

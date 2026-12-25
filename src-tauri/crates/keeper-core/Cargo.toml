@@ -1,6 +1,6 @@
 [package]
 name = "keeper-core"
-description = "Keeper hexagon core — IPC view models, platform ports, archive, agents, and sessions (tauri-free, matrix-free)"
+description = "Keeper hexagon core — IPC view models, platform ports, archive, registry, and local agent glue (tauri-free, matrix-free)"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -25,7 +25,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 # The knowledge graph's shared contract, for tag normalisation and graph
-# vocabulary (`archive`, `sessions`, `agents`). Safe and lean; nothing native.
+# vocabulary (`archive`, `agents`). Safe and lean; nothing native.
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The drive-file rules and the not-instructions sentence (117.1).
 keeper-files-api = { path = "../keeper-files-api" }
@@ -55,17 +55,13 @@ semver = "1"
 toml = { workspace = true }
 # Byte-preserving TOML edits in `org_account::layout`.
 toml_edit = { workspace = true }
-# Base64 encoding for `sessions::plan` binary journal entries,
-# `org_account::descriptor` tokens, and `agents::push` APNs pushkeys.
+# Base64 encoding for `org_account::descriptor` tokens and `agents::push` APNs pushkeys.
 base64 = { workspace = true }
-# Upstream code rewritten in Rust (Epic 89, AD-396): the memlog name feeds
-# `sessions::files`. A pure path crate — no network, no runtime, no tauri.
-keeper-ported = { path = "../keeper-ported" }
 # OpenAI-compatible streaming, the provider quirks and the tool loop (AD-431),
 # re-exported at `providers::*` and `bots::*`. An open crate with no keeper
 # dependency (`bun run check:llm-lean`).
 keeper-llm = { path = "../keeper-llm" }
-# Content digests for `sessions::plan`, `org_account`, and `agents::index`.
+# Content digests for `org_account`.
 sha2 = { workspace = true }
 hex = { workspace = true }
 # Secret/pattern redaction in `org_account::log_upload`.

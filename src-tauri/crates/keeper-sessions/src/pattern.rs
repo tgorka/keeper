@@ -100,7 +100,7 @@ pub struct PatternOutcome {
     /// Neither a copy nor a skip, because it is neither: these files do not
     /// travel into the new session at all, and they are not left behind
     /// either — they are candidates the create offers the **zone's**
-    /// `_spaces/`. [`crate::sessions::spaces::plan_template_spaces`] decides
+    /// `_spaces/`. [`crate::spaces::plan_template_spaces`] decides
     /// which of them the zone actually gains.
     pub seeds: Vec<String>,
 }

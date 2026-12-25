@@ -21,7 +21,7 @@ import type { PanelTargetVm } from "./PanelTargetVm";
 export type SessionReferenceVm = { 
 /**
  * `"note"`, `"recording"`, `"file"`, `"session"`, `"external"` or
- * `"missing"` — [`crate::sessions::refs::RefKind::as_str`]. A string
+ * `"missing"` — [`crate::refs::RefKind::as_str`]. A string
  * rather than a union because the set grows the way the index's `flags`
  * grow, and `missing` is the product's existing word for the last one.
  */

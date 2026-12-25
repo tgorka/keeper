@@ -17,6 +17,7 @@
   "keeper-core": "legacy",
   "keeper-notes": "legacy",
   "keeper-recordings": "legacy",
+  "keeper-sessions": "legacy",
   "keeper-document": "legacy",
   "keeper-oidc": "legacy",
   "keeper-telemetry": "legacy",

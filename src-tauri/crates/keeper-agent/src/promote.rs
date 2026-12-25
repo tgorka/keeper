@@ -29,10 +29,10 @@ use keeper_agents::log::reader::read_session;
 use keeper_agents::log::{LineBody, LOG_DIR};
 use keeper_agents::mount::pin_matches;
 use keeper_agents::session::{self as agent_session, parse_session_agent_toml};
-use keeper_core::sessions::model::{ARTIFACTS_DIR, README, WORKSPACE_DIR};
-use keeper_core::sessions::offer as offers;
-use keeper_core::sessions::plan::{sha256_hex, Plan, PlanStep};
-use keeper_core::sessions::promote::{self, KnowledgeFile, PanelFacts, SessionPromoteVm};
+use keeper_sessions::model::{ARTIFACTS_DIR, README, WORKSPACE_DIR};
+use keeper_sessions::offer as offers;
+use keeper_sessions::plan::{sha256_hex, Plan, PlanStep};
+use keeper_sessions::promote::{self, KnowledgeFile, PanelFacts, SessionPromoteVm};
 
 use keeper_folder::files_write::collides;
 use keeper_folder::stability::{read_verified, verify_while_reading, FileSample};

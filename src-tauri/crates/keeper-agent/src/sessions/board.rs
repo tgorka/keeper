@@ -9,13 +9,13 @@
 
 use std::path::Path;
 
-use keeper_core::sessions::model::{lineage, README};
-use keeper_core::sessions::pool::{self, Pool, PoolFile};
-use keeper_core::sessions::shape::Shape;
-use keeper_core::sessions::vm::{
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_sessions::model::{lineage, README};
+use keeper_sessions::pool::{self, Pool, PoolFile};
+use keeper_sessions::shape::Shape;
+use keeper_sessions::vm::{
     SessionDetailVm, SessionLogEntryVm, SessionPropertyVm, SessionRowVm, SessionTaskVm,
 };
-use keeper_notes::frontmatter::Frontmatter;
 
 use super::scan::{read_ref_sources, section_snippet, RefSource, DETAIL_SCAN_BUDGET};
 
@@ -131,7 +131,7 @@ pub fn detail(zone: &Path, row: SessionRowVm) -> SessionDetailVm {
                 text: &source.text,
             })
             .collect();
-        keeper_core::agents::index::Index::open(zone)
+        keeper_sessions::index::Index::open(zone)
             .and_then(|mut index| index.refresh_session(&row.path, Some(&read)))
             .unwrap_or_else(|error| {
                 tracing::warn!(session = %row.path, %error, "sessions: the agents index could not say where a card runs");
@@ -143,7 +143,7 @@ pub fn detail(zone: &Path, row: SessionRowVm) -> SessionDetailVm {
     let running_on = place.as_ref().and_then(|place| place.claim_host.as_deref());
     let waiting = place
         .as_ref()
-        .and_then(keeper_core::agents::index::SessionRow::waiting);
+        .and_then(keeper_sessions::index::SessionRow::waiting);
 
     let tasks: Vec<SessionTaskVm> = pool
         .tasks

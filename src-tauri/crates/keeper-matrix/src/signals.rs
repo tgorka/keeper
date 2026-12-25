@@ -326,6 +326,7 @@ mod tests {
             "keeper-notes",
             "keeper-agents",
             "keeper-recordings",
+            "keeper-sessions",
             "keeper-oidc",
             "keeper-telemetry",
             "keeper-document",

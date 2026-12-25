@@ -14,7 +14,7 @@ agents agents_cleanup archive asset_url bots
 capture chat config container demo device_name disclosure
 egress error failure file_asset file_properties forges git_retirement graph
 org_account palette panels platform providers
-registry release_check sessions sign_in_link
+registry release_check sign_in_link
 update vault_link vm
 """.split())
 

@@ -42,13 +42,13 @@ use crate::order::NoteOrderSource;
 use crate::search;
 
 /// The frontmatter key a board reads a card's column from — the same key the
-/// session board writes (`keeper_core::sessions::tasks::TASK_STATUS_KEY`), because
+/// session board writes (`keeper_sessions::tasks::TASK_STATUS_KEY`), because
 /// a task dragged in a note and a task dragged in a session are the same file.
 pub const WIDGET_STATUS_KEY: &str = "status";
 
 /// The three views a callout can name.
 ///
-/// Closed, like `IS_FLAGS` and `keeper_core::sessions::shape::TaskStatus`: an
+/// Closed, like `IS_FLAGS` and `keeper_sessions::shape::TaskStatus`: an
 /// unknown marker is not a widget, and `> [!warning]` must keep rendering as
 /// Obsidian's own callout rather than as a broken keeper block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

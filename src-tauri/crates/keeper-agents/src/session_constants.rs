@@ -1,5 +1,5 @@
 //! Pure session layout constants and kind tag shared between `keeper-agents`,
-//! `keeper-core::sessions`, and `keeper-hq/agent`.
+//! `keeper-sessions`, and `keeper-hq/agent`.
 
 /// The zone subfolder that holds running sessions.
 pub const ACTIVE_DIR: &str = "active";
