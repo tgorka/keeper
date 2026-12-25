@@ -2,10 +2,10 @@
  * A page as it is with everything this device kept of it (KB/AD-9, KB/AD-11): the drive's file, the pages the
  * journals stood on where the file may lack something of them, and the unsent acts done again on that.
  */
-import { type Erased, replay, together, without } from "../acts";
+import { type Erased, erasedBetween, replay, together, without } from "../acts";
 import { wasGiven } from "./journal";
-import type { KeptJournal } from "./journal-store";
-import { isLater } from "./page-files";
+import type { KeptJournal, Stand } from "./journal-store";
+import { isLater, type PageFiles } from "./page-files";
 
 /** The drive's file as it was read. */
 export interface FileText {
@@ -24,13 +24,43 @@ export interface Recovered {
   readonly erased: Erased;
 }
 
+/**
+ * What was taken out of the file since the versions that pages which ran ahead of it stood on. Without it nobody can tell a
+ * stroke that is not saved yet from one that was erased, and it stays.
+ */
+export async function goneSince(
+  files: PageFiles,
+  entryId: string,
+  file: FileText,
+  stands: readonly (Pick<Stand, "revision" | "ahead"> | null)[],
+): Promise<Erased> {
+  const from = new Set(
+    stands.flatMap((stand) =>
+      stand?.ahead === true && stand.revision !== null && isLater(file.revision, stand.revision)
+        ? [stand.revision]
+        : [],
+    ),
+  );
+  const gone: Erased[] = [];
+  for (const revision of from) {
+    const was = await files.textAt(entryId, revision);
+    if (was !== null) gone.push(erasedBetween(was, file.text));
+  }
+  return Object.assign({}, ...gone);
+}
+
 /** `null` where neither the drive nor this device has anything of the page. */
-export function recovered(file: FileText | null, kept: readonly KeptJournal[]): Recovered | null {
+export function recovered(
+  file: FileText | null,
+  kept: readonly KeptJournal[],
+  /** What the file lost since the versions the kept pages stood on ({@link goneSince}). */
+  gone: Erased = {},
+): Recovered | null {
   let now: Recovered | null =
     file === null ? null : { text: file.text, revision: file.revision, ahead: false, erased: {} };
   // What any of the windows saw going does not come back out of the page another one had.
   const erased: Erased = Object.assign(
-    {},
+    { ...gone },
     ...kept.map(({ head, text }) => ({ ...text?.erased, ...head.erased })),
   );
   for (const { text: page } of kept) {

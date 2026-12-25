@@ -180,14 +180,15 @@ function putResult(answer: unknown): PutResult {
 /** The shell's reads of the device cache; a test gives its own. */
 export interface CacheReads {
   get(domain: string, entryId: string): Promise<unknown>;
-  text(domain: string, entryId: string): Promise<{ text: string }>;
+  /** The newest version this device has, or the one with content `contentId`. */
+  text(domain: string, entryId: string, contentId?: string): Promise<{ text: string }>;
   /** What the cache holds; rejects for what is not in it, and fetches nothing. */
   bytes(domain: string, entryId: string): Promise<ArrayBuffer>;
 }
 
 const SHELL_READS: CacheReads = {
   get: (domain, entryId) => filesReadonlyGet(domain, entryId),
-  text: (domain, entryId) => filesReadonlyText(domain, entryId),
+  text: (domain, entryId, contentId) => filesReadonlyText(domain, entryId, contentId),
   bytes: (domain, entryId) => filesReadonlyBytes(domain, entryId),
 };
 
@@ -195,6 +196,8 @@ export interface PageFiles {
   /** The entry as this device knows it, its body brought here. */
   stat(entryId: string): Promise<FileEntry>;
   text(entryId: string): Promise<string>;
+  /** The file as it was at `revision`; `null` where nobody can tell any more, or not now. */
+  textAt(entryId: string, revision: string): Promise<string | null>;
   /** The body as it is on this device; `gone` or another refusal where it is not. Never fetches. */
   bytes(entryId: string): Promise<ArrayBuffer>;
   /** Brings a file's body to this device. */
@@ -297,6 +300,23 @@ export function pageFiles(
     },
     async text(entryId) {
       return (await told(reads.text(target.domain, entryId))).text;
+    },
+    async textAt(entryId, revision) {
+      try {
+        const answer = await told(call("files.versions", { target, entry: entryId, limit: 100 }));
+        const versions = isBag(answer) && Array.isArray(answer.versions) ? answer.versions : [];
+        // The newest first, each named by the revision that gave the file its content.
+        const one = versions.filter(isBag).find((version) => {
+          const its = textIn(version, "revision");
+          return its !== null && !isLater(its, revision);
+        });
+        const contentId = one === undefined ? null : textIn(one, "content_id");
+        if (contentId === null) return null;
+        return (await told(reads.text(target.domain, entryId, contentId))).text;
+      } catch (error: unknown) {
+        logFailure("keeperbook.versions")(error);
+        return null;
+      }
     },
     bytes: (entryId) => told(reads.bytes(target.domain, entryId)),
     async bring(entryId) {

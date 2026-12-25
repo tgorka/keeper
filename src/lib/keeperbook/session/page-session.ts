@@ -45,7 +45,7 @@ import {
 } from "./page-files";
 import { changeOf, elementAt, lineOfElement, pageChangeSet, splicesOf } from "./page-lines";
 import { type PagePictures, type PictureTools, pagePictures } from "./pictures";
-import type { FileText } from "./recover";
+import { type FileText, goneSince } from "./recover";
 import { NOTICE_SENTENCE } from "./sentences";
 import { watchedModel } from "./watched-model";
 
@@ -1191,6 +1191,8 @@ export class Page {
     this.lies(now);
     if (!this.isNews(now.revision)) return false;
     const text = await this.files.text(this.entryId);
+    const file = { revision: now.revision, contentId: now.contentId, text };
+    const gone = await goneSince(this.files, this.entryId, file, [this.stand("")]);
     // Live meanwhile: the live file has it, or will.
     if (this.live !== null || this.closed) return false;
     this.busy = this.overLive && this.journal.unsent.length > 0;
@@ -1202,7 +1204,8 @@ export class Page {
     }
     const { doc } = this.inner;
     const known = this.again(text);
-    const next = this.ahead ? together(known, this.inner.text, this.erased) : known;
+    const erased = { ...this.erased, ...gone };
+    const next = this.ahead ? together(known, this.inner.text, erased) : known;
     // The file and the unsent acts are all the page has: it is not ahead any more.
     if (next === known) this.ahead = false;
     this.revision = now.revision;

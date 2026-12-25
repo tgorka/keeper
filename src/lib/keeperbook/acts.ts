@@ -505,6 +505,16 @@ function bothWords(theirs: string, mine: string): string {
   return sanitizeHtml(fromWords(all));
 }
 
+/** What an earlier version of a page had and a later one does not: somebody took it out. */
+export function erasedBetween(earlier: string, later: string): Erased {
+  const { elements } = assemble(readLines(later), null);
+  const gone: Record<string, number> = {};
+  for (const { id, rev } of assemble(readLines(earlier), null).elements.values()) {
+    if (!elements.has(id)) gone[id] = rev;
+  }
+  return gone;
+}
+
 /** The page `text` without what was seen to go from it since. */
 export function without(text: string, erased: Erased): string {
   const lines = readLines(text);

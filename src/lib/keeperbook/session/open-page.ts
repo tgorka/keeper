@@ -19,7 +19,7 @@ import {
   type Trouble,
 } from "./page-session";
 import { onPrincipal, principalNow } from "./principal";
-import { type FileText, recovered } from "./recover";
+import { type FileText, goneSince, recovered } from "./recover";
 import { type OpenFailureKind, PageOpenFailure } from "./sentences";
 
 /** A page is closed this long after its last user left: one that comes right back finds it open. */
@@ -122,7 +122,16 @@ async function openPage(
       }
     }
     const kind = refusal?.kind ?? "other";
-    const now = recovered(file, orphans);
+    const gone =
+      file === null
+        ? {}
+        : await goneSince(
+            files,
+            entryId,
+            file,
+            orphans.map(({ text }) => text),
+          );
+    const now = recovered(file, orphans, gone);
     // What was written here is shown whatever became of the file.
     if (now === null) throw new PageOpenFailure(OPEN_FAILURE[kind]);
     const unborn = begun !== undefined && file === null;

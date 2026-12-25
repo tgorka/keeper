@@ -312,6 +312,8 @@ export class FakeDrive {
     }
     if (row.text !== file.text) this.write(id, row.text);
     row.base = { text: file.text, revision: file.revision };
+    // Everybody on it hears which version of the file it is at now.
+    for (const device of this.server.devices) if (!device.offline) device.follow(id);
   }
 
   /** A live text takes in what was written to its file by other ways. */
@@ -818,7 +820,12 @@ export class FakeDrive {
         this.need(id);
         if (this.offline && !this.copy.has(id)) throw refusal("UNAVAILABLE", "offline");
       },
-      text: async (_domain, id) => ({ text: this.known(id).text }),
+      text: async (_domain, id, contentId) => {
+        if (contentId === undefined) return { text: this.known(id).text };
+        const version = this.need(id).versions.find(({ text }) => contentOf(text) === contentId);
+        if (this.offline || version === undefined) throw refusal("UNAVAILABLE", "offline");
+        return { text: version.text };
+      },
       bytes: async (_domain, id) => {
         this.need(id);
         const known = this.copy.get(id);
