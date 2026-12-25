@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { coreClient, resetCoreClientForTest } from "@/lib/core";
 import type { Cypher } from "@/lib/core/gen/operations";
@@ -9,8 +9,9 @@ import { Atlas, type FinderHit } from "./atlas";
 import { rowCounts } from "./connection-counts";
 import { Connections, connectionsOf } from "./connections";
 import RiverView from "./river-view";
-import { FIND_PAGE } from "./use-finder";
+import { FIND_PAGE, type Finder } from "./use-finder";
 import { writingLayout } from "./writing-layout";
+import { PREVIEW, useRowLinks } from "./writing-preview-later";
 
 beforeEach(() => {
   vi.stubGlobal("localStorage", undefined);
@@ -46,9 +47,46 @@ async function open() {
   await waitFor(() => expect(count(RIVER_IDS.harborWalk)).toBeInTheDocument());
 }
 
+it("lets the page paint before counting, even when the preview is cached", async () => {
+  const queries: Cypher[] = [];
+  rig({
+    linkedFiles: true,
+    answer(op, input) {
+      if (op === "graph.cypher") queries.push(input as Cypher);
+    },
+  });
+  const atlas = new Atlas(coreClient(), [RIVER_DOMAIN]);
+  const { node } = riverViewNode({ target: RIVER_DOMAIN, node: RIVER_IDS.harborWalk });
+  atlas.idOf(RIVER_DOMAIN, node.id);
+  const hits = [{ node, incoming: 0, collection: null, path: [] }];
+  const page: Finder["results"] = {
+    status: "ready",
+    hits,
+    count: 1,
+    next: null,
+    error: null,
+    partial: null,
+    slow: [],
+    key: "file",
+    first: { hits, count: 1, next: null, failed: [] },
+  };
+  await PREVIEW.load();
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => frames.push(run));
+  const { result } = renderHook(() => useRowLinks(atlas, page));
+  expect(queries).toHaveLength(0);
+  vi.unstubAllGlobals();
+  for (const frame of frames) frame(performance.now());
+  await waitFor(() => expect(result.current?.button(hits[0], vi.fn())).toBeTruthy());
+  expect(queries).toHaveLength(1);
+  expect(queries[0].query).not.toContain(node.id);
+  expect(JSON.parse(queries[0].params ?? "")).toEqual({ ids: [node.id] });
+});
+
 it("counts physical files once per drive and page, preserving duplicate IDs on different drives", async () => {
   const reads: Cypher[] = [];
   rig({
+    linkedFiles: true,
     answer(op, arg) {
       if (op === "graph.cypher") reads.push(arg as Cypher);
     },
@@ -77,12 +115,13 @@ it("continues truncated answers by edge, including unknown names, and refuses a 
   const offsets: number[] = [];
   let changed = false;
   rig({
+    linkedFiles: true,
     answer(op, arg) {
       if (op !== "graph.cypher") return;
       const input = arg as Cypher;
       const offset = Number(/SKIP (\d+)/.exec(input.query)?.[1]);
       offsets.push(offset);
-      const result = runCypher({ ...input, limit: 2 });
+      const result = runCypher({ ...input, limit: 2 }, true);
       return changed && offset ? { ...result, revision: "new" } : result;
     },
   });
@@ -102,7 +141,7 @@ it("continues truncated answers by edge, including unknown names, and refuses a 
 });
 
 it("walks from the filtered list through links to a sibling, and back through the same group and filter", async () => {
-  rig({ domains: [RIVER_DOMAIN] });
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
   await open();
   fireEvent.click(river().querySelector("[data-filter-toggle]") as HTMLElement);
   const filter = await screen.findByRole("textbox", { name: "Filter 2026" });
@@ -131,7 +170,7 @@ it("walks from the filtered list through links to a sibling, and back through th
 });
 
 it("opens the preview's links, visits every page and shows just the drawn members", async () => {
-  rig({ domains: [RIVER_DOMAIN] });
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
   await open();
   fireEvent.click(row(RIVER_IDS.winterLight) as HTMLElement);
   const preview = await screen.findByText("Links", { selector: "button.writing-links" });
@@ -153,10 +192,11 @@ it("opens the preview's links, visits every page and shows just the drawn member
 it("distinguishes unreadable counts and failed details from no connections, and retries", async () => {
   let refuse = true;
   rig({
+    linkedFiles: true,
     domains: [RIVER_DOMAIN],
     answer(op, arg) {
       if (op === "graph.cypher" && refuse)
-        return { ...runCypher(arg as Cypher), ok: false, rows: [] };
+        return { ...runCypher(arg as Cypher, true), ok: false, rows: [] };
     },
   });
   await open();
@@ -170,7 +210,7 @@ it("distinguishes unreadable counts and failed details from no connections, and 
 });
 
 it("keeps the original list offset on return, with the pressed row in view", async () => {
-  rig({ domains: [RIVER_DOMAIN] });
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
   await open();
   const list = screen.getByTestId("journey-map-leaf-list");
   list.scrollTop = 108;
@@ -185,7 +225,7 @@ it("keeps the original list offset on return, with the pressed row in view", asy
 });
 
 it("keeps the conversation beside the file and makes every member a name on the face", async () => {
-  rig({ domains: [RIVER_DOMAIN] });
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
   const atlas = new Atlas(coreClient(), [RIVER_DOMAIN]);
   const file = riverViewNode({ target: RIVER_DOMAIN, node: RIVER_IDS.winterLight }).node;
   atlas.idOf(RIVER_DOMAIN, file.id);

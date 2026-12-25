@@ -109,7 +109,7 @@ const tagged = (text: string): Thing => ({
   has: { text },
 });
 
-function build(target: Vocabulary["target"]): Graph {
+function build(target: Vocabulary["target"], linkedFiles: boolean): Graph {
   const placed = everything(target);
   const things = new Map<string, Thing>();
   const tags = new Map<string, Thing>();
@@ -173,7 +173,7 @@ function build(target: Vocabulary["target"]): Graph {
   });
   const walk = things.get(RIVER_IDS.harborWalk);
   const winter = things.get(RIVER_IDS.winterLight);
-  if (walk && winter) {
+  if (linkedFiles && walk && winter) {
     const add = (type: string, id: string) => {
       const other = things.get(id);
       if (other) join(type, walk, other);
@@ -284,18 +284,19 @@ function count(graph: Graph, input: Vocabulary): GraphVocabularyOutput {
   };
 }
 
-function graphOf(input: Vocabulary) {
+function graphOf(input: Vocabulary, linkedFiles: boolean) {
+  const key = `${input.target.domain}:${linkedFiles}`;
   const revision = riverRevision();
-  const kept = graphs.get(input.target.domain);
+  const kept = graphs.get(key);
   if (kept?.revision === revision) return kept;
-  const graph = build(input.target);
+  const graph = build(input.target, linkedFiles);
   const made = { revision, graph, names: count(graph, input) };
-  graphs.set(input.target.domain, made);
+  graphs.set(key, made);
   return made;
 }
 
-export function readVocabulary(input: Vocabulary): GraphVocabularyOutput {
-  return graphOf(input).names;
+export function readVocabulary(input: Vocabulary, linkedFiles = false): GraphVocabularyOutput {
+  return graphOf(input, linkedFiles).names;
 }
 
 // ── graph.cypher ────────────────────────────────────────────────────────────────────────────
@@ -860,8 +861,8 @@ function connections(graph: Graph, input: Cypher): Table | null {
   return null;
 }
 
-export function runCypher(input: Cypher): GraphCypherOutput {
-  const { graph, names, revision } = graphOf(input);
+export function runCypher(input: Cypher, linkedFiles = false): GraphCypherOutput {
+  const { graph, names, revision } = graphOf(input, linkedFiles);
   const connected = connections(graph, input);
   const problem = connected ? null : problemWith(input.query, names);
   let table: Table = { columns: [], rows: [] };
