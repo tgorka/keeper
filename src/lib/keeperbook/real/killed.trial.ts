@@ -74,18 +74,23 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
 
     /** The old commits then reach a document that is another one, made of the file's text. */
     it.concurrent.each([
-      "offline",
-      "offline, and the app goes on",
-    ])("%s, while the other closes the page and opens it again", async (how) => {
+      { what: "a stroke and a letter", how: "offline" },
+      { what: "a stroke and a letter", how: "offline, and the app goes on" },
+      { what: "letters alone", how: "offline" },
+      { what: "letters alone", how: "offline, and the app goes on" },
+    ])("$what, $how, while the other closes the page and opens it again", async ({ what, how }) => {
       const trial = await begin(["ann", "ben"]);
       const [ann, ben] = trial.people;
       const id = ann.box("words");
       await together(trial.people);
       ann.core.offline();
       await until("ann's page knows it", () => ann.isAway);
-      ann.write();
-      ann.type(id, trial.ledger.fresh(1));
-      await sleep(2_000);
+      if (what !== "letters alone") ann.write();
+      for (let i = 0; i < 3; i += 1) {
+        ann.type(id, trial.ledger.fresh(1), i);
+        await sleep(300);
+      }
+      await sleep(1_500);
       if (how === "offline") {
         ann.drop();
         await ann.core.kill();
@@ -108,7 +113,7 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
         await ann.join();
       }
       await prove(trial);
-      expect(ann.doc.elements.size).toBe(3);
+      expect(ann.doc.elements.size).toBe(what === "letters alone" ? 2 : 3);
     }, 90_000);
   },
 );
