@@ -33,21 +33,22 @@ class WetInkLook(
   val alpha: Int,
   /** At a pressure factor of 1. */
   val width: Float,
+  /** Whether pressure changes the width; the highlighter's line is even. */
+  val pressed: Boolean,
   val area: Rect,
   /** Bars and menus over the page: no stroke begins there and none shows there. */
   val holes: List<Rect>,
   /** The screen's pixels for one of the page's (CSS). */
   val ratio: Float,
 ) {
-  /** Only the highlighter is translucent, and it alone keeps one width. */
-  val marker: Boolean
+  val translucent: Boolean
     get() = alpha < 255
 
-  fun widthAt(pressure: Float): Float = if (marker) width else width * pressureFactor(pressure)
+  fun widthAt(pressure: Float): Float = if (pressed) width * pressureFactor(pressure) else width
 
   /** Whether marks of [other] melt into this one's. */
   fun joins(other: WetInkLook): Boolean =
-    marker && other.color == color && other.alpha == alpha
+    translucent && other.color == color && other.alpha == alpha
 }
 
 /**
@@ -590,7 +591,7 @@ private fun draw(canvas: Canvas, frame: Frame) {
       canvas.restore()
       layer = null
     }
-    if (look.marker && layer == null) {
+    if (look.translucent && layer == null) {
       canvas.saveLayerAlpha(null, look.alpha)
       layer = look
     }

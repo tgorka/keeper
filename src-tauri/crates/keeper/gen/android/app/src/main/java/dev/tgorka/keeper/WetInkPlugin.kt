@@ -27,6 +27,7 @@ class WetInkPenArgs {
   var color: String = ""
   var width: Double = 0.0
   var opacity: Double = 1.0
+  var pressed: Boolean = true
 }
 
 @InvokeArg
@@ -110,6 +111,7 @@ class WetInkPlugin(private val activity: Activity) : Plugin(activity) {
       color = Color.parseColor(pen.color),
       alpha = (pen.opacity.coerceIn(0.0, 1.0) * 255).toInt(),
       width = (pen.width * ratio).toFloat(),
+      pressed = pen.pressed,
       // The area shrinks and a hole grows to whole pixels: no ink on their edge.
       area =
         Rect(

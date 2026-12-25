@@ -13,6 +13,10 @@ color: string,
  */
 width: number, 
 /**
- * Below 1 it is the highlighter: one width, whatever the pressure.
+ * Below 1 all marks of one look lie in one flat layer.
  */
-opacity: number, };
+opacity: number, 
+/**
+ * Whether pressure changes the width; `false` for the highlighter.
+ */
+pressed: boolean, };

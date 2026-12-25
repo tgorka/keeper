@@ -11,7 +11,7 @@ import { nativeWetInk } from "./native-wet-ink";
 import { pressureFactor, type WetInkStyle } from "./wet-ink";
 
 const STYLE: WetInkStyle = {
-  pen: { color: "#1a1f1c", width: 2.4, opacity: 1 },
+  pen: { color: "#1a1f1c", width: 2.4, opacity: 1, pressed: true },
   area: { x: 0, y: 52, width: 1280, height: 748 },
   holes: [{ x: 12, y: 64, width: 52, height: 520 }],
 };

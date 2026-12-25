@@ -254,7 +254,7 @@ class KeeperbookDeviceTest {
     assertEquals("true", ask("wet_ink", "{step:{kind:'start'}}"))
     ask(
       "wet_ink",
-      """{step:{kind:'look',look:{pen:{color:'#d00000',width:$width,opacity:$opacity},
+      """{step:{kind:'look',look:{pen:{color:'#d00000',width:$width,opacity:$opacity,pressed:${opacity == 1.0}},
         area:{x:0,y:0,width:innerWidth,height:innerHeight},
         holes:[{x:100/devicePixelRatio,y:100/devicePixelRatio,
           width:200/devicePixelRatio,height:200/devicePixelRatio}],

@@ -30,8 +30,10 @@ pub struct WetInkPenVm {
     pub color: String,
     /// In CSS pixels, at a pressure factor of 1.
     pub width: f64,
-    /// Below 1 it is the highlighter: one width, whatever the pressure.
+    /// Below 1 all marks of one look lie in one flat layer.
     pub opacity: f64,
+    /// Whether pressure changes the width; `false` for the highlighter.
+    pub pressed: bool,
 }
 
 /// How the next strokes look and where they may show.
@@ -87,7 +89,7 @@ mod tests {
     #[test]
     fn the_pages_steps_are_read() {
         let look = json!({ "kind": "look", "look": {
-            "pen": { "color": "black", "width": 2.4, "opacity": 1 },
+            "pen": { "color": "black", "width": 2.4, "opacity": 1, "pressed": true },
             "area": { "x": 0, "y": 52, "width": 1280, "height": 748 },
             "holes": [{ "x": 12, "y": 64, "width": 52, "height": 520.5 }],
             "ratio": 2,
@@ -96,7 +98,10 @@ mod tests {
         let WetInkStepVm::Look { look } = step else {
             panic!("not a look: {step:?}");
         };
-        assert_eq!(look.pen.map(|pen| pen.width), Some(2.4));
+        assert_eq!(
+            look.pen.map(|pen| (pen.width, pen.pressed)),
+            Some((2.4, true))
+        );
         assert_eq!(look.holes[0].height, 520.5);
         for (kind, step) in [
             ("start", WetInkStepVm::Start),
