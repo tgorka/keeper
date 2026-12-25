@@ -1,4 +1,4 @@
-//! Core API door, shell registry, deep links, journey windows and places, companion opener, messages window lifecycle, desktop facts, and graph view commands.
+//! Core API door, shell registry, deep links, journey windows and places, companion opener, messages window lifecycle, desktop facts, graph view, and wet ink commands.
 
 command_domain! {
     shared: [
@@ -43,6 +43,7 @@ command_domain! {
         journey_places::journey_places_watch,
         source_ipc::source_open,
         source_ipc::source_ask_again,
+        wet_ink_ipc::wet_ink,
     ],
     desktop: [
         graph_ipc::graph_domains,

@@ -1047,6 +1047,7 @@ import type { VoiceEventVm } from "./gen/VoiceEventVm";
 import type { VoiceStateVm } from "./gen/VoiceStateVm";
 import type { VoiceUnavailableVm } from "./gen/VoiceUnavailableVm";
 import type { VoiceWakeVm } from "./gen/VoiceWakeVm";
+import type { WetInkStepVm } from "./gen/WetInkStepVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
 import type { WireDecisionVm } from "./gen/WireDecisionVm";
@@ -8262,4 +8263,13 @@ export function graphSyncLine(domain: string): Promise<GraphSyncLineVm> {
 /** Let go of a resolved edit once its outcome was read. */
 export function graphIntentDismiss(domain: string, requestId: string): Promise<GraphPendingVm> {
   return invoke("graph_intent_dismiss", { domain, requestId });
+}
+
+/**
+ * One word to the layer that draws a Keeperbook page's wet stroke in front of it (KB/AD-16);
+ * answers whether there is one, which is only ever so on Android. Ask it through
+ * `nativeWetInk` in `@/lib/keeperbook/native-wet-ink`, which keeps the words in order.
+ */
+export async function wetInk(step: WetInkStepVm): Promise<boolean> {
+  return await invoke<boolean>("wet_ink", { step });
 }
