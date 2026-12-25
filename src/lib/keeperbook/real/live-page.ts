@@ -125,6 +125,35 @@ export abstract class Someone {
     protected readonly ledger: Ledger,
   ) {}
 
+  /** The core as one window has it: a killed one asks nothing more and hears nothing more. */
+  protected through(window: { readonly alive: boolean }): CoreClient {
+    const never = <T>() => new Promise<T>(() => {});
+    const { client } = this.core;
+    const call = client.call as (operation: string, input: unknown) => Promise<unknown>;
+    return {
+      ...client,
+      call: async (operation: string, input: unknown) => {
+        if (!window.alive) return never();
+        if (operation === "files.put") {
+          // Into a page that others may have live, the server merges it by letters (KB/AD-18).
+          this.ledger.acts.put = (this.ledger.acts.put ?? 0) + 1;
+        }
+        try {
+          return await call(operation, input);
+        } finally {
+          if (!window.alive) await never();
+        }
+      },
+      watch: ((operation, input, handlers) =>
+        client.watch(operation, input, {
+          ...handlers,
+          onEvent: (event) => {
+            if (window.alive) handlers.onEvent(event);
+          },
+        })) as CoreClient["watch"],
+    } as CoreClient;
+  }
+
   /** Opens the page, for the first time or again. */
   abstract join(): Promise<void>;
   /** Leaves as a window does that was closed. */
@@ -196,6 +225,7 @@ export abstract class Someone {
 export class LivePage extends Someone {
   private session: LiveFileSession | null = null;
   private state: LiveFileState | null = null;
+  private window = { alive: true };
 
   async join(): Promise<void> {
     const { text } = await this.core.reads.text(this.core.target.domain, this.entryId);
@@ -213,7 +243,7 @@ export class LivePage extends Someone {
       state,
       text: joined,
     } = await LiveFileSession.join(
-      this.core.client,
+      this.through(this.window),
       this.core.target,
       this.entryId,
       null,
@@ -263,7 +293,8 @@ export class LivePage extends Someone {
   }
 
   drop(): void {
-    void this.session?.abandon();
+    this.window.alive = false;
+    this.window = { alive: true };
     this.session = null;
   }
 }
@@ -281,32 +312,10 @@ export class SessionPage extends Someone {
     this.window = window;
     vi.resetModules();
     const { openPageSession } = await import("../session/open-page");
-    const never = <T>() => new Promise<T>(() => {});
-    const { client, target, reads } = this.core;
-    const call = client.call as (operation: string, input: unknown) => Promise<unknown>;
-    const mine = {
-      ...client,
-      call: async (operation: string, input: unknown) => {
-        if (!window.alive) return never();
-        if (operation === "files.put") {
-          // Into a page that others may have live, the server merges it by letters (KB/AD-18).
-          this.ledger.acts.put = (this.ledger.acts.put ?? 0) + 1;
-        }
-        try {
-          return await call(operation, input);
-        } finally {
-          if (!window.alive) await never();
-        }
-      },
-      watch: ((operation, input, handlers) =>
-        client.watch(operation, input, {
-          ...handlers,
-          onEvent: (event) => {
-            if (window.alive) handlers.onEvent(event);
-          },
-        })) as CoreClient["watch"],
-    } as CoreClient;
+    const { target, reads } = this.core;
+    const mine = this.through(window);
     const { disk } = this;
+    const never = <T>() => new Promise<T>(() => {});
     const store: JournalStore = {
       write: (change) => disk.write(change, () => window.alive),
       heads: (principal) => (window.alive ? disk.heads(principal) : never()),

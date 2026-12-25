@@ -154,6 +154,7 @@ class Process {
     this.child = spawn(BINARY, args, { stdio: "pipe" });
     this.child.stderr.on("data", (part) => {
       this.said += String(part);
+      if (process.env.KEEPERBOOK_TRACE) console.log(String(part));
     });
     // Whoever was killed is written to no more.
     this.child.stdin.on("error", () => {});
@@ -223,6 +224,14 @@ export async function endAll(): Promise<void> {
   await Promise.all([...toEnd].map((core) => core.end()));
 }
 
+/** What went between a page and its core, for whoever looks into a failure; `KEEPERBOOK_TRACE=<directory>` keeps it. */
+export interface Said {
+  readonly ms: number;
+  readonly who: string;
+  readonly what: string;
+  readonly body: unknown;
+}
+
 /** A device of a person: it can lose its network, be killed, and start again over what it left. */
 export class RealCore {
   readonly client: CoreClient;
@@ -238,8 +247,17 @@ export class RealCore {
     this.target = { server: relay.url, domain: DOMAIN };
     this.process = this.spawn();
     const transport: CoreTransport = {
-      call: (call, input) => this.process.ask({ call, input }),
-      watch: async (operation, input, onFrame) => this.process.watch(operation, input, onFrame),
+      call: async (call, input) => {
+        this.note(`ask ${call}`, input);
+        const answer = await this.process.ask({ call, input });
+        this.note(`answer ${call}`, answer);
+        return answer;
+      },
+      watch: async (operation, input, onFrame) =>
+        this.process.watch(operation, input, (frame) => {
+          this.note(`event ${operation}`, frame);
+          onFrame(frame);
+        }),
       cancel: async (id) => this.process.cancel(id),
       describe: () => Promise.reject(new Error("not asked here")),
     };
@@ -259,6 +277,14 @@ export class RealCore {
     await core.process.ready;
     await core.connected();
     return core;
+  }
+
+  /** Everything said here so far; empty unless it is kept. */
+  readonly trace: Said[] = [];
+
+  note(what: string, body: unknown): void {
+    if (!process.env.KEEPERBOOK_TRACE) return;
+    this.trace.push({ ms: Math.round(performance.now()), who: this.actor, what, body });
   }
 
   private spawn(): Process {
@@ -294,6 +320,7 @@ export class RealCore {
 
   /** The process is gone as when the system kills it. */
   kill(): Promise<void> {
+    this.note("killed", null);
     return this.process.end("SIGKILL");
   }
 

@@ -1,4 +1,5 @@
 /** Test only: what every trial begins and ends with: a new page several people open, and the proof at its end. */
+import { writeFileSync } from "node:fs";
 import { expect } from "vitest";
 import { newPageText, parsePage } from "../format";
 import type { PageTemplate } from "../types";
@@ -64,6 +65,19 @@ export async function together(people: readonly Someone[], withinMs = 45_000): P
  * all that somebody wrote and nobody removed, once.
  */
 export async function prove(trial: Trial, people = trial.people): Promise<void> {
+  try {
+    await proveNow(trial, people);
+  } catch (error) {
+    const dir = process.env.KEEPERBOOK_TRACE;
+    if (dir) {
+      const all = trial.people.flatMap(({ core }) => core.trace).sort((a, b) => a.ms - b.ms);
+      writeFileSync(`${dir}/${trial.entryId}.json`, JSON.stringify(all));
+    }
+    throw error;
+  }
+}
+
+async function proveNow(trial: Trial, people: readonly Someone[]): Promise<void> {
   await together(people);
   const { text } = people[0];
   expect(trial.ledger.losses(text)).toEqual([]);
