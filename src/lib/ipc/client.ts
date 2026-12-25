@@ -30,6 +30,7 @@ import type { DaemonServiceVm } from "./gen/DaemonServiceVm";
 import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DeviceFactsVm } from "./gen/DeviceFactsVm";
+import type { DeviceSourceAnswerVm } from "./gen/DeviceSourceAnswerVm";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
@@ -7482,6 +7483,21 @@ export async function sourceAskAgain(scheme: string): Promise<void> {
 /** What this device and keeper's own processes use now. keeper's app window only. */
 export async function deviceFacts(): Promise<DeviceFactsVm> {
   return await invoke<DeviceFactsVm>("device_facts");
+}
+
+/** The recording device another program serves on this computer, if one is set up. keeper's app window only. */
+export async function deviceSource(): Promise<DeviceSourceAnswerVm> {
+  return await invoke<DeviceSourceAnswerVm>("device_source");
+}
+
+/** Bring what that device has now: why it does not go, or `null` once it does. */
+export async function deviceSourceSync(): Promise<string | null> {
+  return await invoke<string | null>("device_source_sync");
+}
+
+/** Whether that device is synced by itself: why the switch was not kept, or `null`. */
+export async function deviceSourceAutomatic(on: boolean): Promise<string | null> {
+  return await invoke<string | null>("device_source_automatic", { on });
 }
 
 /**

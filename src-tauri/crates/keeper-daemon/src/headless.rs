@@ -1719,6 +1719,11 @@ fn follow_hq(
     tasks.push(tokio::spawn(
         Arc::clone(inner).share_figures(ports, quit.clone()),
     ));
+    // The recording device another program serves on this computer, if a file names one.
+    tasks.push(tokio::spawn(crate::device_source::follow(
+        data_dir.to_path_buf(),
+        quit.clone(),
+    )));
     let (mut bindings, mut quit) = (inner.registry_changes(), quit);
     let (dir, hq) = (data_dir.to_path_buf(), hq.hq());
     tasks.push(tokio::spawn(async move {

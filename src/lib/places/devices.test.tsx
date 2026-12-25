@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   deviceFacts: vi.fn(),
+  deviceSource: vi.fn(async () => ({ device: null, problem: null })),
   deviceNameGet: vi.fn(),
   hqStatusSubscribe: vi.fn(),
   hqStatusUnsubscribe: vi.fn(async () => undefined),

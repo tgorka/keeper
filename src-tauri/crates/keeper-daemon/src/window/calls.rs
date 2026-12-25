@@ -154,6 +154,9 @@ pub const COMMANDS: &[&str] = &[
     "connection_sync_now",
     "connection_keep",
     "connection_origin",
+    "device_source",
+    "device_source_sync",
+    "device_source_automatic",
     "old_versions_setting",
     "old_versions_keep",
     "hq_blob",
@@ -495,6 +498,7 @@ args!(SyncConnection {
     domain: String,
     name: String,
 });
+args!(Automatic { on: bool });
 args!(KeepSide {
     domain: String,
     name: String,
@@ -1516,6 +1520,13 @@ async fn drive_reads(
                 Ok(hq.connection_origin(&domain, &entry_id, text.as_deref()))
             })
             .await
+        }
+        // The recording device another program serves on this computer.
+        "device_source" => output(crate::device_source::answer().await),
+        "device_source_sync" => output(crate::device_source::sync_now().await),
+        "device_source_automatic" => {
+            let Automatic { on } = read_args(args)?;
+            output(crate::device_source::set_automatic(on).await)
         }
         // How long a drive keeps old versions, and the person's change of it:
         // `keeper_hq_client::old_versions`' answers. The removal itself is an

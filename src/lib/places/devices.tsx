@@ -15,6 +15,7 @@ import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
 import type { HqSharing } from "@/lib/ipc/gen/HqSharing";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { ago } from "./ago";
+import { deviceSourceSignal, type SourceRead, sourceRows, withSource } from "./device-source";
 import { type MyDevices, myDevicesSignal, useOwnNodes } from "./devices-signal";
 import { DEVICES_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
@@ -225,6 +226,8 @@ export interface DevicesState {
   /** `null` where keeper cannot ask: a phone does not say what it uses. */
   device: DeviceRead | null;
   mine: Heard<MyDevices>;
+  /** The recording device a program serves on this computer. */
+  source?: SourceRead | null;
   /** Its nodes on the person's own drives. */
   at?: readonly NodeAt[];
   settings?: SettingsHere | null;
@@ -234,6 +237,7 @@ export interface DevicesState {
 export function devicesVm({
   device,
   mine,
+  source = null,
   at = [],
   settings = null,
 }: DevicesState): PlaceVm | null {
@@ -254,6 +258,7 @@ export function devicesVm({
       rows: [
         thisRow(mine.value),
         ...(device === null ? [] : ownRows(device)),
+        ...(source === null ? [] : sourceRows(source)),
         ...more.flatMap(otherRows),
       ],
       empty: "",
@@ -267,7 +272,7 @@ export function devicesVm({
     // It is no drive's: it stands where the person's own has the node, and is named beside no other.
     within: (domains) =>
       at.some(({ domain }) => domains.includes(domain))
-        ? { reading: place.reading, face: settingsIn(place.face, domains) }
+        ? { reading: place.reading, face: withSource(settingsIn(place.face, domains), source) }
         : null,
   };
 }
@@ -279,8 +284,12 @@ export function DevicesPlace({ at: all }: Pick<NodeSlotProps, "at">) {
   const mine = useSignal(myDevicesSignal);
   const desktop = usePlatformStore((state) => state.disclosure === null);
   const device = useSignal<DeviceRead | null>(desktop ? deviceSignal : NO_DEVICE);
+  const source = useSignal<SourceRead | null>(desktop ? deviceSourceSignal : NO_DEVICE);
   const settings = useSettingsHere(ID);
-  const vm = useMemo(() => devicesVm({ device, mine, at, settings }), [device, mine, at, settings]);
+  const vm = useMemo(
+    () => devicesVm({ device, mine, source, at, settings }),
+    [device, mine, source, at, settings],
+  );
   useEffect(() => publishPlace(ID, vm), [vm]);
   useEffect(() => () => publishPlace(ID, null), []);
   return null;
