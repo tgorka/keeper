@@ -35,6 +35,8 @@ const count = (id: string) =>
   document.querySelector<HTMLButtonElement>(`[data-row="${id}"] ~ .writing-links`);
 const stones = () =>
   Array.from(document.querySelectorAll<HTMLButtonElement>(".connections-stone button"));
+const names = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".connections-name"));
+const drawn = () => names().filter((name) => name.hasAttribute("data-drawn"));
 const lines = () => Array.from(document.querySelectorAll<SVGPathElement>(".connections-line"));
 const button = async (name: RegExp) => screen.findByRole("button", { name });
 
@@ -150,43 +152,92 @@ it("walks from the filtered list through links to a sibling, and back through th
   await waitFor(() => expect(count(RIVER_IDS.harborWalk)).toHaveTextContent("9"));
   fireEvent.click(row(RIVER_IDS.harborWalk) as HTMLElement);
   fireEvent.click(count(RIVER_IDS.harborWalk) as HTMLElement);
-  await button(/^Incoming Links to\. Drawn 3 of 3/);
+  await button(/^Incoming Links to\. 3/);
   expect(stones()).toHaveLength(3);
   expect(lines()).toHaveLength(3);
   const incoming = lines()[0].getAttribute("d");
   expect(lines()[0]).toHaveAttribute("marker-end");
-  fireEvent.click(await button(/^Outgoing Sources\. Drawn 0 of 2/));
+  fireEvent.click(await button(/^Outgoing Sources\. 2/));
   expect(lines()).toHaveLength(2);
   expect(lines()[0].getAttribute("d")).not.toEqual(incoming);
-  fireEvent.click(await button(/Pilot station/));
+  expect(names()).toHaveLength(2);
+  fireEvent.click(stones()[0]);
   await waitFor(() => expect(row("f-2026-2")).toHaveAttribute("aria-current", "true"));
   fireEvent.click(back());
-  await button(/^Outgoing Sources\. Drawn 2 of 2/);
+  await waitFor(() => expect(names()[0]).toHaveFocus());
+  expect(await button(/^Outgoing Sources\. 2/)).toHaveAttribute("aria-expanded", "true");
   fireEvent.click(back());
   expect(await screen.findByRole("textbox", { name: "Filter 2026" })).toHaveValue("Harbor walk");
   await waitFor(() => expect(row(RIVER_IDS.harborWalk)).toHaveFocus());
   fireEvent.click(forward());
-  await button(/^Outgoing Sources\. Drawn 2 of 2/);
+  await waitFor(() => expect(names()[0]).toHaveFocus());
+  expect(await button(/^Outgoing Sources\. 2/)).toHaveAttribute("aria-expanded", "true");
 });
 
-it("opens the preview's links, visits every page and shows just the drawn members", async () => {
+it("scrolls a long group independently and moves the bank in threes by pointer or keyboard", async () => {
   rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
   await open();
   fireEvent.click(row(RIVER_IDS.winterLight) as HTMLElement);
-  const preview = await screen.findByText("Links", { selector: "button.writing-links" });
-  fireEvent.click(preview);
-  await button(/^Incoming Links to\. Drawn 3 of 15/);
-  const members = new Set<string>();
-  const next = await button(/^Next connections$/);
-  for (let page = 0; page < 5; page++) {
-    expect(lines()).toHaveLength(stones().length);
-    for (const stone of stones()) members.add(stone.title);
-    if (page < 4) fireEvent.click(next);
-  }
-  expect(next).toBeDisabled();
-  expect(members.size).toBe(15);
-  fireEvent.keyDown(next, { key: "Escape" });
+  fireEvent.click(await screen.findByText("Links", { selector: "button.writing-links" }));
+  const group = await button(/^Incoming Links to\. 60/);
+  expect(names()).toHaveLength(60);
+  expect(screen.queryByRole("button", { name: "Next connections" })).toBeNull();
+  expect(drawn()).toEqual(names().slice(0, 3));
+  expect(names()[0]).toHaveFocus();
+  const first = stones();
+  fireEvent.keyDown(names()[0], { key: "ArrowDown" });
+  fireEvent.keyDown(names()[1], { key: "ArrowDown" });
+  expect(names()[2]).toHaveFocus();
+  expect(stones()).toEqual(first);
+  fireEvent.keyDown(names()[2], { key: "ArrowDown" });
+  expect(drawn()).toEqual(names().slice(3, 6));
+  fireEvent.keyDown(names()[3], { key: "ArrowUp" });
+  expect(drawn()).toEqual(names().slice(0, 3));
+  fireEvent.pointerMove(names()[59]);
+  expect(drawn()).toEqual(names().slice(57));
+  expect(stones().map((s) => s.title)).toEqual(drawn().map((n) => n.title));
+  expect(lines()).toHaveLength(3);
+  fireEvent.click(await button(/^Incoming Replaced by\. 1/));
+  expect(group).toHaveAttribute("aria-expanded", "false");
+  expect(names()).toHaveLength(1);
+  expect(stones()).toHaveLength(1);
+  fireEvent.keyDown(group, { key: "Escape" });
   await waitFor(() => expect(row(RIVER_IDS.winterLight)).toHaveFocus());
+});
+
+it("follows the focused name and restores the member, scroll and matching bank on Back", async () => {
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
+  await open();
+  fireEvent.click(count(RIVER_IDS.winterLight) as HTMLElement);
+  await button(/^Incoming Links to\. 60/);
+  const pane = document.querySelector(".connections-members") as HTMLElement;
+  pane.scrollTop = 340;
+  fireEvent.scroll(pane);
+  for (let i = 0; i < 12; i++) fireEvent.keyDown(names()[i], { key: "ArrowDown" });
+  expect(names()[12]).toHaveFocus();
+  fireEvent.click(names()[12]);
+  await waitFor(() => expect(row("f-2026-14")).toHaveAttribute("aria-current", "true"));
+  fireEvent.click(back());
+  await waitFor(() => expect(names()[12]).toHaveFocus());
+  expect(document.querySelector(".connections-members")?.scrollTop).toBe(340);
+  expect(drawn()).toEqual(names().slice(12, 15));
+  fireEvent.click(back());
+  await waitFor(() => expect(row(RIVER_IDS.winterLight)).toHaveFocus());
+});
+
+it("tracks a stationary pointer during wheel scrolling and reveals a distant file in another folder", async () => {
+  rig({ linkedFiles: true, domains: [RIVER_DOMAIN] });
+  await open();
+  fireEvent.click(count(RIVER_IDS.winterLight) as HTMLElement);
+  await button(/^Incoming Links to\. 60/);
+  fireEvent.wheel(names()[0]);
+  fireEvent.pointerEnter(names()[58]);
+  expect(drawn()).toEqual(names().slice(57));
+  fireEvent.click(stones()[1]);
+  await waitFor(() => expect(row("f-2023-28")).toHaveFocus());
+  fireEvent.click(back());
+  await waitFor(() => expect(names()[58]).toHaveFocus());
+  expect(drawn()).toEqual(names().slice(57));
 });
 
 it("distinguishes unreadable counts and failed details from no connections, and retries", async () => {
@@ -206,7 +257,7 @@ it("distinguishes unreadable counts and failed details from no connections, and 
   expect(alert).toHaveTextContent("Could not read");
   refuse = false;
   fireEvent.click(within(alert).getByText("Retry"));
-  await button(/^Incoming Links to\. Drawn 3 of 3/);
+  await button(/^Incoming Links to\. 3/);
 });
 
 it("keeps the original list offset on return, with the pressed row in view", async () => {
@@ -257,12 +308,12 @@ it("keeps the conversation beside the file and makes every member a name on the 
       )}
     </Connections>,
   );
-  await button(/^Incoming Links to\. Drawn 0 of 15/);
+  await button(/^Incoming Links to\. 60/);
   expect(stones()).toHaveLength(0);
   expect(lines()).toHaveLength(0);
-  const names = document.querySelectorAll(".connections-name");
-  expect(names).toHaveLength(15);
-  fireEvent.click(names[14]);
+  expect(names()).toHaveLength(60);
+  expect(drawn()).toHaveLength(0);
+  fireEvent.click(names()[14]);
   expect(visit).toHaveBeenCalledWith(
     expect.objectContaining({ collection: expect.objectContaining({ id: RIVER_IDS.y2026 }) }),
   );

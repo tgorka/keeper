@@ -2,11 +2,21 @@ import {
   ArrowDownLeft,
   ArrowLeft,
   ArrowUpRight,
-  ChevronLeft,
+  ChevronDown,
   ChevronRight,
   FileText,
 } from "lucide-react";
-import { type MouseEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
+import {
+  Fragment,
+  type MouseEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
@@ -98,6 +108,9 @@ export async function connectionsOf(atlas: Atlas, file: string, signal: AbortSig
 export interface LinkPosition {
   group?: string;
   offset: number;
+  edge?: string;
+  top?: number;
+  groupsTop?: number;
 }
 interface Props {
   atlas: Atlas;
@@ -134,6 +147,11 @@ export function Connections({
   const [attempt, retry] = useState(0);
   const back = useRef<HTMLButtonElement>(null);
   const marker = useId();
+  const list = useRef<HTMLDivElement>(null);
+  const names = useRef<HTMLDivElement>(null);
+  const [hover, point] = useState<number>();
+  const pointing = useRef(false);
+  const activeRow = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
   }, []);
@@ -156,7 +174,53 @@ export function Connections({
   const members = active?.members ?? [];
   const available = ask.top - 82;
   const size = available >= 375 ? 3 : 2;
-  const start = position.offset >= members.length ? 0 : Math.floor(position.offset / size) * size;
+  // A link may move after a replica refresh. Follow its identity before its old row number.
+  const kept = members.findIndex((member) => member.id === position.edge);
+  const row = kept >= 0 ? kept : Math.min(position.offset, members.length - 1);
+  const around = hover !== undefined && hover < members.length ? hover : row;
+  const start = Math.max(0, Math.floor(around / size) * size);
+  // Restore once when the answer arrives. Moving between members must not reset either scroll.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: position is the saved visit at the time this group opens.
+  useLayoutEffect(() => {
+    const pane = names.current;
+    if (!pane || !list.current) return;
+    list.current.scrollTop = position.groupsTop ?? 0;
+    pane.scrollTop = position.top ?? 0;
+    if (document.activeElement === back.current) {
+      activeRow.current?.focus({ preventScroll: true });
+    }
+  }, [active]);
+
+  const remember = (index: number) => {
+    const edge = members[index]?.id;
+    const top = names.current?.scrollTop ?? 0;
+    const groupsTop = list.current?.scrollTop ?? 0;
+    if (edge === position.edge && top === position.top && groupsTop === position.groupsTop) return;
+    onPosition({ group: active.key, offset: index, edge, top, groupsTop });
+  };
+  const follow = (index: number) => {
+    // A bank stone, or a press in WebKit without focus, may skip the row's focus event.
+    // Capture its exact place before the walk takes its snapshot.
+    flushSync(() => remember(index));
+    onVisit(members[index].hit);
+  };
+  const move = (index: number) => {
+    const pane = names.current;
+    if (!pane) return;
+    if (index < 0) {
+      const header = pane.parentElement?.previousElementSibling;
+      if (header instanceof HTMLButtonElement) header.focus();
+      return;
+    }
+    const next = pane.children[index];
+    if (!(next instanceof HTMLButtonElement)) return;
+    // Reveal the entire set on the bank together, including the last, shorter set.
+    const first = Math.floor(index / size) * size;
+    const last = Math.min(first + size, members.length) - 1;
+    next.focus({ preventScroll: true });
+    pane.children[first]?.scrollIntoView?.({ block: "nearest" });
+    pane.children[last]?.scrollIntoView?.({ block: "nearest" });
+  };
   const visible = talking ? [] : members.slice(start, start + size);
   const step = Math.min(194, available / Math.max(1, visible.length));
   const width = Math.min(side.width, step * 1.95);
@@ -219,14 +283,14 @@ export function Connections({
         ) : !active ? (
           <p role="status">{answer ? "No connections." : "Reading connections…"}</p>
         ) : (
-          <div className="connections-list">
+          <div className="connections-list" ref={list} onScroll={() => remember(row)}>
             {[true, false].map((incoming) => {
               const section = groups.filter((g) => g.incoming === incoming);
               const direction = incoming ? "Incoming" : "Outgoing";
               const Arrow = incoming ? ArrowDownLeft : ArrowUpRight;
               return (
                 section.length > 0 && (
-                  <section key={direction}>
+                  <Fragment key={direction}>
                     <h4>
                       <Arrow size={17} aria-hidden />
                       {direction} <span>{section.reduce((n, g) => n + g.members.length, 0)}</span>
@@ -234,69 +298,98 @@ export function Connections({
                     {section.map((group) => {
                       const chosen = group === active;
                       const count = group.members.length;
-                      const drawn = `Drawn ${chosen ? visible.length : 0} of ${count}`;
+                      const Chevron = chosen ? ChevronDown : ChevronRight;
                       return (
-                        <div key={group.key}>
+                        <Fragment key={group.key}>
                           <button
                             type="button"
                             className="connections-group"
-                            aria-pressed={chosen}
-                            aria-label={`${direction} ${group.title}. ${drawn}`}
-                            onClick={() => onPosition({ group: group.key, offset: 0 })}
+                            aria-expanded={chosen}
+                            aria-label={`${direction} ${group.title}. ${count}`}
+                            onClick={() => {
+                              point(undefined);
+                              if (!chosen)
+                                onPosition({
+                                  group: group.key,
+                                  offset: 0,
+                                  groupsTop: list.current?.scrollTop,
+                                });
+                              else move(row);
+                            }}
+                            onKeyDown={(event) => {
+                              if (chosen && event.key === "ArrowDown") {
+                                event.preventDefault();
+                                move(row);
+                              }
+                            }}
                           >
+                            <Chevron size={16} aria-hidden />
                             {group.title}
-                            <span>{drawn}</span>
-                            {!talking && <ChevronRight size={16} aria-hidden />}
+                            <span>{count}</span>
                           </button>
-                          {chosen &&
-                            talking &&
-                            group.members.map(({ hit, id }) => (
-                              <button
-                                className="connections-name"
-                                key={id}
-                                type="button"
-                                onClick={() => onVisit(hit)}
+                          {chosen && (
+                            <div className="connections-window">
+                              <div
+                                className="connections-members"
+                                ref={names}
+                                onWheel={() => {
+                                  pointing.current = true;
+                                }}
+                                onScroll={() => remember(row)}
                               >
-                                {hit.node.title}
-                                <span>{hit.collection?.title}</span>
-                              </button>
-                            ))}
-                        </div>
+                                {group.members.map(({ hit, id }, i) => (
+                                  <button
+                                    className="connections-name"
+                                    key={id}
+                                    type="button"
+                                    ref={i === row ? activeRow : undefined}
+                                    tabIndex={i === row ? 0 : -1}
+                                    data-drawn={
+                                      i >= start && i < start + visible.length ? "" : undefined
+                                    }
+                                    title={hit.node.title}
+                                    onPointerMove={() => {
+                                      pointing.current = true;
+                                      if (!talking && (i < start || i >= start + size)) point(i);
+                                    }}
+                                    onPointerEnter={() => {
+                                      // A wheel can bring another row under a stationary pointer.
+                                      if (pointing.current && !talking) point(i);
+                                    }}
+                                    onFocus={() => {
+                                      pointing.current = false;
+                                      point(undefined);
+                                      remember(i);
+                                    }}
+                                    onKeyDown={(event) => {
+                                      if (event.altKey || event.metaKey || event.ctrlKey) return;
+                                      if (event.key !== "ArrowDown" && event.key !== "ArrowUp")
+                                        return;
+                                      event.preventDefault();
+                                      move(event.key === "ArrowDown" ? i + 1 : i - 1);
+                                    }}
+                                    onClick={() => follow(i)}
+                                  >
+                                    <span>{hit.node.title}</span>
+                                    <span>{hit.collection?.title}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </Fragment>
                       );
                     })}
-                  </section>
+                  </Fragment>
                 )
               );
             })}
           </div>
         )}
-        {!talking && active && members.length > size && (
-          <div className="connections-pager">
-            <button
-              type="button"
-              aria-label="Previous connections"
-              disabled={!start}
-              onClick={() => onPosition({ group: active.key, offset: start - size })}
-            >
-              <ChevronLeft size={16} aria-hidden />
-            </button>
-            <span aria-live="polite">
-              {start + 1}–{start + visible.length} of {members.length} · {active.title}
-            </span>
-            <button
-              type="button"
-              aria-label="Next connections"
-              disabled={start + size >= members.length}
-              onClick={() => onPosition({ group: active.key, offset: start + size })}
-            >
-              <ChevronRight size={16} aria-hidden />
-            </button>
-          </div>
-        )}
       </div>
     </li>
   );
-  const bank = stones.map(({ id, hit, bounds }) => (
+  const bank = stones.map(({ id, hit, bounds }, i) => (
     <li
       key={id}
       className="journey-stone writing-preview connections-stone"
@@ -306,7 +399,7 @@ export function Connections({
     >
       <Boulder cutout="rock-lichen" />
       <Boulder cutout="floor-fern" />
-      <button type="button" onClick={() => onVisit(hit)} title={hit.node.title}>
+      <button type="button" onClick={() => follow(start + i)} title={hit.node.title}>
         <span className="writing-caption">
           <span className="writing-kind">{hit.collection?.title}</span>
           <strong>

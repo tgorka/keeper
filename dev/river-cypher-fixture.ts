@@ -183,7 +183,8 @@ function build(target: Vocabulary["target"], linkedFiles: boolean): Graph {
     add("keeper:variant_of", RIVER_IDS.dawnSurvey);
     add("okf:superseded_by", RIVER_IDS.winterLight);
     add("harbor:survey", RIVER_IDS.pierSchedule);
-    for (let i = 2; i < 17; i++) link(things.get(`f-2026-${i}`), winter);
+    for (let i = 2; i < 32; i++) link(things.get(`f-2026-${i}`), winter);
+    for (let i = 0; i < 30; i++) link(things.get(`f-2023-${i}`), winter);
   }
   return { things: [...things.values(), ...tags.values()], edges };
 }

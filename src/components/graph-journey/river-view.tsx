@@ -4753,7 +4753,8 @@ export default function RiverView({
                   menuOpen={contextMenu?.label ?? null}
                   onAsk={askAgain}
                   onLeaveFound={() => searchRef.current?.focus()}
-                  reveal={reveal}
+                  // The previous folder must not finish the destination's reveal while it loads.
+                  reveal={shown.focus === river.asked.focus ? reveal : null}
                   onRevealed={onRevealed}
                   revealFound={barOpen ? null : revealFound}
                   onRevealedFound={onRevealedFound}
