@@ -2,10 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Notebook, Shelf } from "../shelf";
 import { FakeDrive, TARGET } from "./fake-drive";
+import { ownerOf } from "./journal-store";
 import { MemoryDisk, MemoryLocks } from "./memory-store";
 import { LINGER_MS } from "./open-page";
 import { band, page, pid, stroke, strokeElement } from "./page-fixture";
-import { createShelf } from "./shelf-data";
+import type { OpenedPage } from "./page-session";
+import { createShelf, SHELF_LOOK_MS } from "./shelf-data";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
@@ -351,5 +353,36 @@ describe("the shelf's acts", () => {
     await pass(1_000);
     const none = shelfOf({ roots: async () => [] });
     expect(await none.saveCopy(session, PLACE, "One")).toBeNull();
+  });
+
+  it("sends a picture its page left behind, and calls the page unsaved until then", async () => {
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x")]));
+    const shelf = shelfOf();
+    const [one] = await shelf.pages(PLACE, null);
+    const session = (await shelf.open(one)) as OpenedPage;
+    await pass(0);
+    drive.onCall = (operation) => {
+      if (operation === "files.put") throw { code: "UNAVAILABLE", reason: "offline", message: "" };
+    };
+    const blob = new Blob(["pixels"], { type: "image/png" });
+    const owner = ownerOf("me", TARGET.server, TARGET.domain, "a");
+    await disk.write({ pictures: [{ owner, src: "assets/p.png", blob }] });
+    void session.close();
+    await pass(1_000);
+    expect(disk.kept).toEqual([]);
+    expect((await shelf.pages(PLACE, null))[0].state).toBe("unsaved");
+    let told = 0;
+    const stop = shelf.subscribe(() => {
+      told += 1;
+    });
+    await pass(1_000);
+    drive.onCall = null;
+    told = 0;
+    await pass(SHELF_LOOK_MS + 1_000);
+    expect(paths()).toContain(`${BOOKS}/Work/assets/p.png`);
+    expect(disk.picturesKept.size).toBe(0);
+    expect(told).toBeGreaterThan(1);
+    expect((await shelf.pages(PLACE, null))[0].state).toBe("saved");
+    stop();
   });
 });
