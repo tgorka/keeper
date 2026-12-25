@@ -1,7 +1,7 @@
 /**
- * What two people did alike, one of them offline or dead, while the page was closed and opened anew: only the text can tell
- * then. The same letters in the same place may come out once (`docs/keeperbook.md`, "What is kept until the file has it").
- * That is the only thing: other letters, the same ones elsewhere, strokes and pictures stay both.
+ * What two people did alike, one of them offline or dead, while the page was closed and opened anew. The one
+ * who was away typed after the line was cut, so it is known that it had not arrived, and both stay: the same letters in the
+ * same place too (`docs/keeperbook.md`, "What is kept until the file has it").
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { newElementId } from "../page-model";
@@ -16,8 +16,8 @@ interface Case {
 
   readonly ann: (page: Someone, box: string) => void;
   readonly ben: (page: Someone, box: string) => void;
-  /** What has to stand there in the end, and how often: exactly, or at least and at most. */
-  readonly after?: Readonly<Record<string, number | readonly [number, number]>>;
+  /** What has to stand there in the end, and how often. */
+  readonly after?: Readonly<Record<string, number>>;
   readonly things?: number;
 }
 
@@ -35,15 +35,13 @@ const picture = (page: Someone) =>
   });
 
 const CASES: readonly Case[] = [
-  // Accepted: once or twice, never less.
-  { what: "the same letter in the same place", ann: put("x"), ben: put("x"), after: { x: [1, 2] } },
+  { what: "the same letter in the same place", ann: put("x"), ben: put("x"), after: { x: 2 } },
   {
     what: "the same word in the same place",
     ann: put(" cat"),
     ben: put(" cat"),
-    after: { cat: [1, 2] },
+    after: { cat: 2 },
   },
-  // Everything beyond that has to stay.
   { what: "other letters in the same place", ann: put("x"), ben: put("z"), after: { x: 1, z: 1 } },
   { what: "the same letter one place further", ann: put("x"), ben: put("x", 4), after: { x: 2 } },
   { what: "the same letter one place before", ann: put("x", 4), ben: put("x"), after: { x: 2 } },
@@ -112,9 +110,7 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
         for (const [word, times] of Object.entries(one.after ?? {})) {
           // "start" has none of the letters that are counted alone.
           const stands = words.split(word).length - 1;
-          const [least, most] = typeof times === "number" ? [times, times] : times;
-          expect(stands, `${word} in "${words}"`).toBeGreaterThanOrEqual(least);
-          expect(stands, `${word} in "${words}"`).toBeLessThanOrEqual(most);
+          expect(stands, `${word} in "${words}"`).toBe(times);
         }
       });
     }, 90_000);
