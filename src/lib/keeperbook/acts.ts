@@ -7,7 +7,7 @@
  * Doing an act twice does it once: an element that is there is not added again, words that are there are not typed
  * again. That is what makes it safe to send what may have arrived already.
  */
-import { assemble, joinWords, readLine, readLines, withRev, writeElement } from "./format";
+import { assemble, readLine, readLines, withRev, writeElement } from "./format";
 import {
   type OpContext,
   opSplices,
@@ -19,7 +19,7 @@ import {
   takeBack,
 } from "./ops";
 import { newElementId } from "./page-model";
-import { htmlTokens } from "./sanitize";
+import { htmlTokens, sanitizeHtml } from "./sanitize";
 import type { PageDoc, PageElement, PageMeta, PageOp, TextSplice } from "./types";
 import { carryOver, diffTokens } from "./words";
 
@@ -28,6 +28,9 @@ export interface Stood {
   readonly band: string;
   readonly line: string;
 }
+
+/** What went from a page while it was watched: the revision of each when it was there last, by id. */
+export type Erased = Readonly<Record<string, number>>;
 
 export interface PageAct {
   readonly elements: readonly {
@@ -83,6 +86,65 @@ function ofBand(element: PageElement, band: string): PageElement {
   return Object.assign(next, { band });
 }
 
+/** Tokens put together to whole words, each with the space before it. */
+function wordTokens(html: string): string[] {
+  const words: string[] = [];
+  let open = false;
+  for (const token of htmlTokens(html)) {
+    const tag = token.startsWith("<");
+    const space = /^(?:\s|&nbsp;)$/.test(token);
+    if (tag || space || !open) words.push(token);
+    else words[words.length - 1] += token;
+    open = !tag;
+  }
+  return words;
+}
+
+/** How often each word stands in `words`, whatever space is before it. */
+function counted(words: readonly string[]): Map<string, number> {
+  const all = new Map<string, number>();
+  for (const word of words.map((one) => one.trim())) all.set(word, (all.get(word) ?? 0) + 1);
+  return all;
+}
+
+/** Those of `added` that `there` does not have beyond what it had `before`; each that it has counts once. */
+function missingOf(
+  added: readonly string[],
+  before: ReadonlyMap<string, number>,
+  there: Map<string, number>,
+): string[] {
+  return added.filter((one) => {
+    const word = one.trim();
+    const left = there.get(word) ?? 0;
+    if (word === "" || word.startsWith("<") || left <= (before.get(word) ?? 0)) return true;
+    there.set(word, left - 1);
+    return false;
+  });
+}
+
+/**
+ * The words of `after`, but for those that `now` has already: whole words wherever they stand, since others write
+ * between them, and letters inside a word where they were typed.
+ */
+function untypedWords(before: string, after: string, now: string): string[] {
+  const was = wordTokens(before);
+  const [had, there] = [counted(was), counted(wordTokens(now))];
+  const left: string[] = [];
+  let at = 0;
+  for (const { from, to, insert } of diffTokens(was, wordTokens(after))) {
+    left.push(...was.slice(at, from));
+    const missing = missingOf(insert, had, there);
+    // A word that was typed on is there in its new form: the old one is not put back beside it.
+    if (missing.length < insert.length) left.push(...was.slice(from, to));
+    left.push(...missing);
+    at = to;
+  }
+  left.push(...was.slice(at));
+  return untyped(
+    ...([before, left.join(""), now].map(htmlTokens) as [string[], string[], string[]]),
+  );
+}
+
 /** The words of `after`, but for what of them `now` has already where it was typed. */
 function untyped(before: readonly string[], after: readonly string[], now: readonly string[]) {
   const theirs = diffTokens(before, now);
@@ -120,7 +182,7 @@ function again(
   if (from.type === "text" && to.type === "text" && now.type === "text") {
     const [was, mine, theirs] = [from.html, to.html, now.html].map(htmlTokens);
     // The words by themselves, the rest of the box as any other element.
-    const wanted = mayBeThere ? untyped(was, mine, theirs) : mine;
+    const wanted = mayBeThere ? untypedWords(from.html, to.html, now.html) : mine;
     const html = carryOver(was, wanted, theirs).join("");
     now = { ...now, html };
     from = { ...from, html };
@@ -212,12 +274,44 @@ function carriedMeta(before: PageMeta, after: PageMeta, now: PageMeta): PageMeta
   return same ? now : { title, template, width };
 }
 
+/** Whether every letter of `part` stands in `whole`, in this order. */
+function within(part: readonly string[], whole: readonly string[]): boolean {
+  let at = 0;
+  for (const letter of whole) if (at < part.length && part[at] === letter) at += 1;
+  return at === part.length;
+}
+
+/**
+ * The words of two texts of one box, neither known to be the newer. Where they differ the one that holds the other
+ * counts, else both stand, each as a word: letters of two people mixed into one word are nobody's.
+ */
+function bothWords(theirs: string, mine: string): string {
+  const own = wordTokens(theirs);
+  const [none, there] = [new Map<string, number>(), counted(own)];
+  const all: string[] = [];
+  let at = 0;
+  for (const { from, to, insert } of diffTokens(own, wordTokens(mine))) {
+    all.push(...own.slice(at, from));
+    const was = own.slice(from, to);
+    // Words both have stand once, though in another order.
+    const added = missingOf(insert, none, there);
+    const [a, b] = [was, added].map((words) => htmlTokens(words.join("")));
+    if (within(b, a)) all.push(...was);
+    else if (within(a, b)) all.push(...added);
+    else all.push(...was, /^\s/.test(added[0]) ? "" : " ", ...added);
+    at = to;
+  }
+  all.push(...own.slice(at));
+  return sanitizeHtml(all.join(""));
+}
+
 /**
  * The page `text` with everything `shown` has beside it, where nobody can tell which of the two is the
  * newer: a file while its live text ran ahead, or a live text that has not taken a file's change in yet.
- * What only one of them holds stays, since a stroke too many is erased and one too few is gone.
+ * What only one of them holds stays, since a stroke too many is erased and one too few is gone; but for what
+ * was seen to go from the page: `erased` has the revision each had then.
  */
-export function together(text: string, shown: string): string {
+export function together(text: string, shown: string, erased: Erased = {}): string {
   if (text === shown) return text;
   const lines = readLines(text);
   let state: PageState = { text, lines, doc: assemble(lines, null) };
@@ -234,13 +328,19 @@ export function together(text: string, shown: string): string {
     }
     const newer = mine.rev > theirs.rev ? mine : theirs;
     if (mine.type === "text" && theirs.type === "text" && mine.html !== theirs.html) {
-      const html = joinWords(theirs.html, [mine.html], []);
+      const html = bothWords(theirs.html, mine.html);
       changed.push(Object.assign(withRev(newer, newer.rev), { html }));
     } else if (newer === mine) changed.push(mine);
   }
   const step = (splices: TextSplice[]) => {
     state = patch(state, splices);
   };
+  const gone = [...state.doc.elements.values()].filter(
+    ({ id, rev }) => !other.elements.has(id) && rev <= (erased[id] ?? -1),
+  );
+  if (gone.length > 0) {
+    step(opSplices(state, { kind: "remove", ids: gone.map(({ id }) => id) }, context));
+  }
   step(restoreBands(state, new Set(rows), other.bands, context));
   if (changed.length > 0) {
     step(opSplices(state, { kind: "replace", elements: changed }, context));

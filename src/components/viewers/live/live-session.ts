@@ -660,29 +660,27 @@ export class LiveFileSession {
   private async edit(input: object): Promise<RawLiveEditAnswer> {
     const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
     const asked = { target: this.target, entry_id: this.entryId, ...input };
+    // Until its answer was worked in ({@link takeHeldEvent}), not only until it came.
     this.calling = true;
-    try {
-      if (this.writer !== null && !withoutWriters.has(this.client)) {
-        try {
-          return (await callRaw("files.live_edit", {
-            ...asked,
-            writer: this.writer,
-          })) as RawLiveEditAnswer;
-        } catch (error: unknown) {
-          if (!isCoreError(error) || error.code !== "INVALID_ARGUMENT") throw error;
-          // An older core: it was not applied, and is asked again as it knows it.
-          withoutWriters.add(this.client);
-        }
+    if (this.writer !== null && !withoutWriters.has(this.client)) {
+      try {
+        return (await callRaw("files.live_edit", {
+          ...asked,
+          writer: this.writer,
+        })) as RawLiveEditAnswer;
+      } catch (error: unknown) {
+        if (!isCoreError(error) || error.code !== "INVALID_ARGUMENT") throw error;
+        // An older core: it was not applied, and is asked again as it knows it.
+        withoutWriters.add(this.client);
       }
-      return (await callRaw("files.live_edit", asked)) as RawLiveEditAnswer;
-    } finally {
-      this.calling = false;
     }
+    return (await callRaw("files.live_edit", asked)) as RawLiveEditAnswer;
   }
 
   /** What the core told while an edit was out. */
   private takeHeldEvent(): void {
     const { heldEvent } = this;
+    this.calling = false;
     this.heldEvent = null;
     if (heldEvent !== null && !this.disposed) this.takeEvent(heldEvent);
   }
@@ -754,6 +752,7 @@ export class LiveFileSession {
           // Taken or not, nobody knows: sent again it might stand there twice. The host joins anew.
           logFailure("files.live_edit")(error);
           this.unflushed = true;
+          this.calling = false;
           this.emit({ ...this.state, closed: true });
           break;
         }

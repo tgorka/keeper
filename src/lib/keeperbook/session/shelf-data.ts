@@ -504,7 +504,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     // With its pictures in one step, and nobody's yet: the session that opens it below takes it over.
     await store.write({
       heads: [head],
-      texts: [{ id: head.id, text, revision: null, ahead: false }],
+      texts: [{ id: head.id, text, revision: null, ahead: false, erased: {} }],
       pictures: pictures.map((one) => ({ owner, ...one })),
     });
     usedIn(place, folder);

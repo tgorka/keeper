@@ -37,7 +37,6 @@ export class Journal {
   private last = 0;
   /** Every act up to this one is on the disk. */
   private durable = 0;
-  private arrived = 0;
   private broken = false;
   /** Raised when a write failed: what was under way then counts for nothing. */
   private round = 0;
@@ -91,9 +90,9 @@ export class Journal {
     return this.broken;
   }
 
-  /** The acts up to this one may have been taken by somebody already. */
-  get handedUpTo(): number {
-    return this.now.handed.reduce((most, one) => Math.max(most, one.g), 0);
+  /** Whether act `g` may have been taken by somebody already. */
+  mayBeThere(g: number): boolean {
+    return wasGiven(this.now, g);
   }
 
   /** Where pictures of the page wait: under its present name, and under the one it had until the move is written. */
@@ -237,7 +236,7 @@ export class Journal {
     const handed = this.now.handed.filter(({ contentId }) => contentId !== null);
     this.now = {
       ...this.now,
-      handed: [...handed, { g, contentId: null, how: "sending" } as Handed],
+      handed: [...handed, { g, since: 0, contentId: null, how: "sending" } as Handed],
     };
     return this.writeHead();
   }
@@ -248,7 +247,10 @@ export class Journal {
     const rest = this.now.handed.filter(
       ({ contentId }) => contentId !== null && contentId !== answer?.contentId,
     );
-    this.now = { ...this.now, handed: answer === null ? rest : [...rest, { g, ...answer }] };
+    this.now = {
+      ...this.now,
+      handed: answer === null ? rest : [...rest, { g, since: 0, ...answer }],
+    };
     void this.writeHead();
   }
 
@@ -265,14 +267,16 @@ export class Journal {
   }
 
   /**
-   * THE door for "it arrived": every act up to `g` is in the drive's file, which was read and holds it, or in
-   * the live file, which let it go to the server. Nobody else shortens a journal.
+   * THE door for "it arrived": every act after `since`, up to and with `g`, is in the drive's file, which was read
+   * and holds it, or in the live file, which let it go to the server. Nobody else shortens a journal.
    */
-  confirmed(g: number): void {
-    if (g <= this.arrived) return;
-    this.arrived = g;
-    this.acts = this.acts.filter((one) => one.g > g);
-    this.now = { ...this.now, handed: this.now.handed.filter((one) => one.g > g) };
+  confirmed(g: number, since = 0): void {
+    const left = (one: { g: number }) => one.g <= since || one.g > g;
+    const acts = this.acts.filter(left);
+    const handed = this.now.handed.filter((one) => one.g > g || one.since < since);
+    if (acts.length === this.acts.length && handed.length === this.now.handed.length) return;
+    this.acts = acts;
+    this.now = { ...this.now, handed };
     // The next act brings the page as it is then: one from before would hold what was erased since.
     this.textKept = false;
     // Failing, it leaves acts there that arrived: doing them again changes nothing.
@@ -280,7 +284,7 @@ export class Journal {
       this.broken = false;
       void this.whole(null);
     } else if (this.headKept || this.durable > 0) {
-      void this.commit({ heads: [this.now], arrived: { journal: this.now.id, g } }, null);
+      void this.commit({ heads: [this.now], arrived: { journal: this.now.id, since, g } }, null);
     }
     this.changed();
   }
@@ -309,7 +313,10 @@ export class Journal {
       const { handed, strays } = orphan.head;
       this.now = {
         ...this.now,
-        handed: [...this.now.handed, ...handed.map((one) => ({ ...one, g: shift + one.g }))],
+        handed: [
+          ...this.now.handed,
+          ...handed.map((one) => ({ ...one, g: shift + one.g, since: shift + one.since })),
+        ],
         strays: [...new Set([...this.now.strays, ...strays])],
       };
     }
@@ -331,6 +338,10 @@ export class Journal {
     return this.whole(null);
   }
 }
+
+/** Whether act `g` of a journal was in bytes that were given away. */
+export const wasGiven = ({ handed }: JournalHead, g: number): boolean =>
+  handed.some((one) => g > one.since && g <= one.g);
 
 /** Whether a journal holds anything the drive may lack. */
 export const holdsWork = ({ head, acts }: KeptJournal): boolean =>

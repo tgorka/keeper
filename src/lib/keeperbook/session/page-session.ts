@@ -15,7 +15,7 @@ import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { type PageAct, replay, together } from "../acts";
+import { type Erased, type PageAct, replay, together } from "../acts";
 import { parsePage } from "../format";
 import { foldName, isConflictCopy } from "../page-name";
 import {
@@ -130,6 +130,7 @@ export interface Opening {
   /** The version of the file that is in the model's text. */
   readonly revision: string | null;
   readonly ahead: boolean;
+  readonly erased: Erased;
   readonly unborn: boolean;
   readonly mark: string | null;
   readonly place: PageLies | null;
@@ -171,6 +172,8 @@ export class Page {
   private revision: string | null;
   /** The page holds what that version lacks though nobody wrote it here: its live text ran ahead of it. */
   private ahead: boolean;
+  /** What went from the page, whoever took it: it does not come back out of a text that is older. */
+  private readonly erased: Record<string, number>;
   /** What was begun while this person could still write: it stands on the page and goes to nobody. */
   private aside: PageAct[] = [];
   /** A person decides about the bytes of this generation: they are not asked twice. */
@@ -181,6 +184,8 @@ export class Page {
   private offline = false;
   private wasOffline = false;
   private overLive = false;
+  /** Whether the server has live files for this page, as far as it was asked. */
+  private liveHere = true;
   private tooLarge = false;
   private busy = false;
   private saving: Promise<void> | null = null;
@@ -215,6 +220,16 @@ export class Page {
     this.inner = opening.model;
     this.revision = opening.revision;
     this.ahead = opening.ahead;
+    this.erased = { ...opening.erased };
+    let { doc } = this.inner;
+    this.inner.subscribe((change) => {
+      for (const id of change.touched ?? doc.elements.keys()) {
+        const was = doc.elements.get(id);
+        if (change.doc.elements.has(id)) delete this.erased[id];
+        else if (was !== undefined) this.erased[id] = was.rev;
+      }
+      doc = change.doc;
+    });
     this.at = opening.place;
     this.trouble = opening.trouble;
     this.offline = opening.offline;
@@ -261,7 +276,8 @@ export class Page {
     // Theirs are this window's from here on, before anything is written on the page.
     if (opening.orphans.length > 0) {
       void this.journal.adopt(opening.orphans, this.stand(this.inner.text));
-      if (opening.file !== null) this.confirmFrom(opening.file.text, opening.file.contentId);
+      const { file } = opening;
+      if (file !== null) this.confirmFrom(file.text, file.contentId, this.ahead);
     }
     document.addEventListener("visibilitychange", this.onVisibility);
     window.addEventListener("pagehide", this.onHidden);
@@ -287,7 +303,8 @@ export class Page {
   private stand(text: string): Stand {
     const base = this.live?.state.baseRevision ?? null;
     const revision = base !== null && this.isNews(base) ? base : this.revision;
-    return { text, revision, ahead: this.ahead || this.live !== null };
+    const ahead = this.ahead || this.live !== null;
+    return { text, revision, ahead, erased: this.erased };
   }
 
   private isNews(revision: string): boolean {
@@ -296,13 +313,14 @@ export class Page {
 
   /** The unsent acts, done again on `text`. */
   private again(text: string): string {
-    const { unsent, handedUpTo } = this.journal;
+    const { unsent } = this.journal;
     return replay(
       text,
       unsent.map(({ act }) => act),
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
-        mayBeThere: (index) => this.ahead || this.live !== null || unsent[index].g <= handedUpTo,
+        mayBeThere: (index) =>
+          this.ahead || this.live !== null || this.journal.mayBeThere(unsent[index].g),
       },
     );
   }
@@ -448,14 +466,19 @@ export class Page {
   /**
    * What the drive's file says of the unsent work: it is the very bytes given to the drive, or every act is
    * in it, whoever brought it there. The other way out of the journal is {@link settle}'s.
+   *
+   * `mayBeOlder`: the text is perhaps from before what the acts were done on, as a file is that its live text ran ahead
+   * of. What was added and is there has arrived; that something is not there proves nothing of who took it away.
    */
-  private confirmFrom(text: string, contentId: string | null): void {
+  private confirmFrom(text: string, contentId: string | null, mayBeOlder: boolean): void {
     const { journal } = this;
     const landed = journal.head.handed.filter(
       (one) => one.contentId !== null && one.contentId === contentId,
     );
-    if (landed.length > 0) journal.confirmed(Math.max(...landed.map(({ g }) => g)));
-    if (journal.unsent.length > 0 && this.again(text) === text) journal.confirmed(journal.latest);
+    for (const { g, since } of landed) journal.confirmed(g, since);
+    const { unsent } = journal;
+    if (unsent.length === 0 || (mayBeOlder && !unsent.every(({ act }) => onlyAdds(act)))) return;
+    if (this.again(text) === text) journal.confirmed(journal.latest);
   }
 
   // ---- Live --------------------------------------------------------------
@@ -471,8 +494,8 @@ export class Page {
   private async join(): Promise<void> {
     // Any other trouble may be over by now: a device binds its domains a while after it starts.
     const over = this.trouble === "gone" || this.trouble === "lost";
-    // Bytes that wait would come to the live file as somebody else's.
-    const waits = this.journal.head.unborn || this.isQueued;
+    // Bytes that wait, or may have arrived, would come to the live file a second time as somebody else's.
+    const waits = this.journal.head.unborn || this.isOut;
     this.joinLater = waits;
     if (over || waits || this.live !== null || this.joining || this.closed) return;
     this.joining = true;
@@ -486,11 +509,11 @@ export class Page {
         if (this.saving !== null) await this.saving;
         if (this.closed) return void (await this.leaveUnused());
         // The answer is from before the file changed: what was erased since would come back with it.
-        if (this.revision === revision && !this.isQueued) {
+        if (this.revision === revision && !this.isOut) {
           return this.enter(answer, LiveFileSession);
         }
         await this.leaveUnused();
-        if (this.isQueued) return;
+        if (this.isOut) return;
       }
     } finally {
       this.joining = false;
@@ -510,12 +533,15 @@ export class Page {
     } catch (error: unknown) {
       const refusal = refusalOf(error);
       if (refusal.kind === "offline") this.offline = true;
+      if (refusal.kind === "not_held") this.liveHere = false;
       if (refusal.kind === "forbidden") this.role = "reader";
       logPage(error);
       return null;
     }
     this.overLive = answer.status === "too_large";
-    this.offline = answer.status === "offline";
+    // Neither has this device's core reached its server yet nor, for the last, held the drive.
+    this.liveHere = ["live", "read_only", "offline", "unavailable"].includes(answer.status);
+    this.offline = answer.status === "offline" || answer.status === "unavailable";
     // Said with or without a live file to read along in.
     if (answer.status === "read_only" || answer.role === "reader") this.role = "reader";
     else if (answer.role === "editor") this.role = "editor";
@@ -538,7 +564,7 @@ export class Page {
     const base = answer.base_revision ?? null;
     // It has not taken in yet what the file has, or nobody says: what it lacks is not erased.
     const behind = this.revision !== null && (base === null || isLater(this.revision, base));
-    const under = behind ? together(theirs, this.inner.text) : theirs;
+    const under = behind ? together(theirs, this.inner.text, this.erased) : theirs;
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
     const next = acts ? this.again(under) : under;
@@ -611,8 +637,8 @@ export class Page {
       this.isGone();
     } else if (state.refusedPending && state.refusedCode === "files_live.too_large") {
       // The stroke that crossed the limit stays, and is saved as an ordinary file.
+      if (!this.overLive) void this.leaveFull(live);
       this.overLive = true;
-      void this.dropLive(live).then(() => this.save());
     } else if (state.closed) {
       void this.dropLive(live).then(() => this.afterClosing());
     }
@@ -654,12 +680,24 @@ export class Page {
     }
   }
 
+  /**
+   * The page has grown over what the live file takes. That is saved first, so that this page is put over all it holds:
+   * over an older file, words that are in both would come to the live text once more.
+   */
+  private async leaveFull(live: Live): Promise<void> {
+    await this.saveLive(live);
+    await this.dropLive(live);
+    await this.save();
+  }
+
   /** Where the live file does not say that the work arrived: has it saved, and looks for it in the file. */
   private async saveLive(live: Live): Promise<void> {
     if (this.offline || !this.writable) return;
     try {
-      const { checkpointed, text } = await live.session.checkpoint();
-      if (checkpointed && this.live === live) this.confirmFrom(text, null);
+      const { checkpointed, text, baseRevision } = await live.session.checkpoint();
+      if (!checkpointed || this.live !== live) return;
+      if (this.isNews(baseRevision)) this.revision = baseRevision;
+      this.confirmFrom(text, null, false);
     } catch (error: unknown) {
       logPage(error);
     }
@@ -715,6 +753,7 @@ export class Page {
     this.saveTimer = null;
     if (this.saving !== null) return this.saving.then(() => this.saveSoon());
     if (this.live !== null || this.closed || (send && !this.toSend)) return Promise.resolve();
+    if (send && this.goesLive) return this.liveAgain();
     this.saving = this.saveNow(send)
       .catch((error: unknown) => this.refused(refusalOf(error)))
       .finally(() => {
@@ -728,6 +767,27 @@ export class Page {
       });
     this.tell();
     return this.saving;
+  }
+
+  /**
+   * What stands here and not in the file came by the live file, or goes there: put into the file as well it
+   * would reach the live text a second time, as somebody else's words.
+   */
+  private get goesLive(): boolean {
+    return this.ahead && this.liveHere && !this.overLive;
+  }
+
+  /** Whether bytes given to the drive may still come to its file, so that the page waits for them before it is live. */
+  private get isOut(): boolean {
+    return this.journal.head.handed.length > 0 && !this.goesLive;
+  }
+
+  private async liveAgain(): Promise<void> {
+    await this.join();
+    if (this.live !== null || this.closed || this.joining) return;
+    if (!this.goesLive) return this.save();
+    this.unheard += 1;
+    if (!this.offline && this.trouble === null) this.saveSoon();
   }
 
   /** Whether joining may give more than it gave last time. */
@@ -933,13 +993,13 @@ export class Page {
     // Live meanwhile: the live file has it, or will.
     if (this.live !== null || this.closed) return false;
     this.busy = this.overLive && this.journal.unsent.length > 0;
-    this.confirmFrom(text, now.contentId);
+    this.confirmFrom(text, now.contentId, this.ahead);
     const { journal } = this;
     // Bytes that waited and are not what is there now may come up beside the file yet.
     for (const { how, contentId } of journal.head.handed) {
       if (how === "waiting" && contentId !== null) journal.stray(contentId);
     }
-    const under = this.ahead ? together(text, this.inner.text) : text;
+    const under = this.ahead ? together(text, this.inner.text, this.erased) : text;
     const next = journal.unsent.length > 0 ? this.again(under) : under;
     if (under === text) this.ahead = false;
     this.revision = now.revision;
@@ -1061,9 +1121,13 @@ export class Page {
     return src;
   }
 
-  /** Cheap: the live file at once, a page alone in its own time. On this device it is already on its way. */
+  /**
+   * Settles when this device has all that was done, or could not take it, whatever the connection does: the state says
+   * which. The live file is asked at once to let it go, a page alone sends in its own time; neither is waited for.
+   */
   async flush(): Promise<void> {
-    await Promise.all([this.journal.settled(), this.settle()]);
+    void this.settle();
+    await this.journal.settled();
   }
 
   get place(): PageLies | null {
@@ -1127,7 +1191,7 @@ export class Page {
    */
   async close(): Promise<boolean> {
     if (this.closed) return true;
-    await this.flush();
+    await Promise.all([this.journal.settled(), this.settle()]);
     if (this.live !== null) {
       const { live } = this;
       // The last one out has it saved on the drive, not at the server's next round.
@@ -1170,5 +1234,11 @@ export class Page {
     void this.journal.settled().then(this.parts.release);
   }
 }
+
+/** Whether an act did nothing but put something new on the page. */
+const onlyAdds = ({ elements, rows, meta }: PageAct): boolean =>
+  meta === undefined &&
+  (rows?.removed.length ?? 0) === 0 &&
+  elements.every(({ before, after }) => before === null && after !== null);
 
 const folderOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));

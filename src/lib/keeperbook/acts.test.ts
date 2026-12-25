@@ -174,6 +174,20 @@ describe("two texts nobody can order", () => {
     expect(together(live, live)).toBe(live);
   });
 
+  it("join words as words: the one that holds the other, else both", () => {
+    const joined = (theirs: string, mine: string) => {
+      const box = parsePage(
+        together(page([band("b1", words("t1", theirs))]), page([band("b1", words("t1", mine))])),
+      ).elements.get(pid("t1"));
+      return box?.type === "text" ? box.html : "";
+    };
+    expect(joined("red pee", "red peer wine")).toBe("red peer wine");
+    expect(joined("red peer wine", "red pee")).toBe("red peer wine");
+    expect(joined("red cat sits", "red dog sits")).toBe("red cat dog sits");
+    expect(joined("cat", "dog")).toBe("cat dog");
+    expect(joined("a <b>bold</b> one", "a <b>bold</b> one more")).toBe("a <b>bold</b> one more");
+  });
+
   it("take the higher revision of an element and rows the other lacks", () => {
     const one = page([band("b1", stroke("s1")), band("b2")]);
     const redder = stroke("s1", 3).replace("blue", "red");

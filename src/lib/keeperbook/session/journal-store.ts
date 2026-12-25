@@ -4,7 +4,7 @@
  * transaction with strict durability: all of it is on the disk, or none.
  */
 import { logFailure } from "@/lib/failure";
-import type { PageAct } from "../acts";
+import type { Erased, PageAct } from "../acts";
 
 /** Where a page lies on its drive, or is to be made. */
 export interface PageLies {
@@ -12,9 +12,11 @@ export interface PageLies {
   readonly path: string;
 }
 
-/** Bytes given away that nobody has confirmed yet: every act up to `g` is in them. */
+/** Bytes given away that nobody has confirmed yet: the acts after `since`, up to and with `g`, are in them. */
 export interface Handed {
   readonly g: number;
+  /** Not 0 where a journal took over another one: what its window gave away held nothing of the others. */
+  readonly since: number;
   /** What the drive calls them; `null` while its answer is out, or was lost. */
   readonly contentId: string | null;
   /** `sending`: no answer. `waiting`: this device or a person still has to let them go. */
@@ -60,6 +62,8 @@ export interface Stand {
   readonly revision: string | null;
   /** It ran ahead of that version, as a live text does: what the file lacks of it nobody deleted. */
   readonly ahead: boolean;
+  /** What went from the page before the unsent acts: it does not come back out of an older text. */
+  readonly erased: Erased;
 }
 
 /** It may hold some of the unsent acts: they are done again on it. */
@@ -80,8 +84,8 @@ export interface JournalChange {
   readonly texts?: readonly JournalText[];
   readonly acts?: readonly JournalAct[];
   readonly pictures?: readonly JournalPicture[];
-  /** Acts up to and with `g` have arrived. */
-  readonly arrived?: { readonly journal: string; readonly g: number };
+  /** The acts after `since`, up to and with `g`, have arrived. */
+  readonly arrived?: { readonly journal: string; readonly since: number; readonly g: number };
   /** Journals that go, with all they hold. */
   readonly gone?: readonly string[];
   readonly picturesGone?: readonly { readonly owner: string; readonly src: string }[];
@@ -131,9 +135,9 @@ function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
   return settled(request);
 }
 
-/** All acts of a journal up to `g`. */
-const actsUpTo = (journal: string, g = Number.MAX_SAFE_INTEGER): IDBKeyRange =>
-  IDBKeyRange.bound([journal, 0], [journal, g]);
+/** The acts of a journal after `since`, up to and with `g`; without them, all. */
+const actsOf = (journal: string, since = 0, g = Number.MAX_SAFE_INTEGER): IDBKeyRange =>
+  IDBKeyRange.bound([journal, since], [journal, g], true);
 const picturesOf = (owner: string): IDBKeyRange =>
   IDBKeyRange.bound([owner, ""], [owner, "\uffff"]);
 
@@ -142,12 +146,15 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
   for (const id of what.gone ?? []) {
     heads.delete(id);
     texts.delete(id);
-    acts.delete(actsUpTo(id));
+    acts.delete(actsOf(id));
   }
   for (const head of what.heads ?? []) heads.put(head);
   for (const text of what.texts ?? []) texts.put(text);
   for (const act of what.acts ?? []) acts.put(act);
-  if (what.arrived !== undefined) acts.delete(actsUpTo(what.arrived.journal, what.arrived.g));
+  if (what.arrived !== undefined) {
+    const { journal, since, g } = what.arrived;
+    acts.delete(actsOf(journal, since, g));
+  }
   for (const picture of what.pictures ?? []) pictures.put(picture);
   for (const { owner, src } of what.picturesGone ?? []) pictures.delete([owner, src]);
   if (what.picturesMove !== undefined) {
@@ -215,7 +222,7 @@ export function indexedDbStore(factory: IDBFactory): JournalStore {
       const [head, text, all] = await Promise.all([
         settled(heads.get(id) as IDBRequest<JournalHead | undefined>),
         settled(texts.get(id) as IDBRequest<JournalText | undefined>),
-        settled(acts.getAll(actsUpTo(id)) as IDBRequest<JournalAct[]>),
+        settled(acts.getAll(actsOf(id)) as IDBRequest<JournalAct[]>),
       ]);
       return head === undefined ? null : { head, text: text ?? null, acts: all };
     },

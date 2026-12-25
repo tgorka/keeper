@@ -6,10 +6,12 @@
  * ahead of its file, and every refusal has its real code.
  */
 import type { ChangeSet } from "@codemirror/state";
+import { splicesToChangeSet } from "@/components/viewers/live/collab-state";
 import type { CoreClient } from "@/lib/core";
+import { pageSplices } from "../page-diff";
 import { foldName } from "../page-name";
 import type { CacheReads } from "./page-files";
-import { changeOf, pageChangeSet } from "./page-lines";
+import { changeOf, pageChangeSet, splicesOf } from "./page-lines";
 
 export const TARGET = { server: "https://hq.example", domain: "alpha" };
 
@@ -46,6 +48,8 @@ interface LocalLive {
   history: ChangeSet[];
   applied: Map<string, number>;
   watchers: Set<(event: unknown) => void>;
+  /** Who is on it, as it was told last: every event says it again. */
+  peers: unknown;
 }
 
 interface Waiting {
@@ -74,20 +78,30 @@ const changedThere = () => refusal("CONFLICT", "files.changed", "The file change
 const nameTaken = () => refusal("CONFLICT", "files.exists", "The name is taken.");
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
-/** Both changes of one text, as the server brings two people's together. */
+/**
+ * Both changes of one text, as the core brings two people's together: page lines are compared by their names, and
+ * what arrived on both sides, by an outbox and a put perhaps, is taken once.
+ */
 function both(base: string, mine: string, theirs: string): string {
   if (mine === base || mine === theirs) return theirs;
   if (theirs === base) return mine;
-  const change = pageChangeSet(base, mine).map(pageChangeSet(base, theirs));
-  let text = theirs;
-  const parts: { from: number; to: number; insert: string }[] = [];
-  change.iterChanges((from, to, _a, _b, insert) => {
-    parts.push({ from, to, insert: insert.toString() });
+  const others = pageSplices(base, theirs);
+  const [there, before] = [theirs, base].map((text) => new Set(text.match(/.*\n/g)));
+  const own = pageSplices(base, mine).flatMap(({ from, to, insert }) => {
+    const same = others.some(
+      (one) => one.from === from && one.to === to && one.insert.includes(insert),
+    );
+    if (same && !insert.includes("\n")) return [];
+    const left = insert.replace(/.*\n/g, (line) =>
+      line.includes(' id="') && there.has(line) && !before.has(line) ? "" : line,
+    );
+    return left === "" && from === to ? [] : [{ from, to, insert: left }];
   });
-  for (const { from, to, insert } of parts.reverse()) {
-    text = text.slice(0, from) + insert + text.slice(to);
-  }
-  return text;
+  const change = changeOf(own, base.length).map(changeOf(others, base.length));
+  return splicesOf(change).reduceRight(
+    (text, { from, to, insert }) => text.slice(0, from) + insert + text.slice(to),
+    theirs,
+  );
 }
 
 class FakeServer {
@@ -101,6 +115,8 @@ class FakeServer {
 }
 
 export class FakeDrive {
+  /** What windows threw when they were told something. */
+  readonly failures: unknown[] = [];
   readonly calls: { operation: string; input: Bag }[] = [];
   knowsLive = true;
   /** Whether the core takes `expected_revision` and `create`, and a `writer`. */
@@ -232,6 +248,11 @@ export class FakeDrive {
     if (local.synced === row.text) return;
     const next = both(local.synced, local.text, row.text);
     local.synced = row.text;
+    this.turn(id, local, next, more);
+  }
+
+  /** The live text on this device is `next` now, by what others did. */
+  private turn(id: string, local: LocalLive, next: string, more: Bag = {}): void {
     if (next === local.text) return;
     local.history.push(pageChangeSet(local.text, next));
     local.text = next;
@@ -246,8 +267,8 @@ export class FakeDrive {
     if (local.text === local.synced) return;
     const { row } = local;
     row.text = both(local.synced, local.text, row.text);
-    this.pull(id);
     local.synced = row.text;
+    this.turn(id, local, row.text);
     this.toldLive(id);
   }
 
@@ -255,17 +276,25 @@ export class FakeDrive {
   follow(id: string, more: Bag = {}): void {
     const local = this.local.get(id);
     if (local === undefined) return;
+    local.peers = more.peers ?? local.peers;
     const event = {
       kind: "sync",
       text: null,
       role: this.role,
       no_eligible_writer: this.noWriter,
       link_state: this.offline ? "offline" : "connected",
-      peers: [],
+      peers: local.peers,
       ...this.liveState(id, local),
       ...more,
     };
-    for (const emit of [...local.watchers]) emit(event);
+    for (const emit of [...local.watchers]) {
+      // What a window makes of it is not the core's: its failure would be another window's lost answer.
+      try {
+        emit(event);
+      } catch (error: unknown) {
+        this.failures.push(error);
+      }
+    }
   }
 
   watched(id: string): boolean {
@@ -291,7 +320,18 @@ export class FakeDrive {
     row.base = { text: file.text, revision: file.revision };
     if (next === row.text) return;
     row.text = next;
-    this.toldLive(id);
+    if (next.length > this.liveMax) this.closeLive(id);
+    else this.toldLive(id);
+  }
+
+  /** The server saves a live text, and has it no more. */
+  closeLive(id: string): void {
+    const row = this.live.get(id);
+    if (row === undefined) return;
+    const file = this.files.get(id);
+    this.live.delete(id);
+    if (file !== undefined && file.text !== row.text) this.write(id, row.text);
+    for (const device of this.server.devices) device.follow(id, { kind: "closed" });
   }
 
   /** The connection is there again: this device hears everything, and its queue goes. */
@@ -659,7 +699,13 @@ export class FakeDrive {
     let local = this.local.get(id);
     if (local === undefined || local.row !== row) {
       const { text } = row;
-      const none = { version: 1, history: [], applied: new Map(), watchers: new Set<never>() };
+      const none = {
+        version: 1,
+        history: [],
+        applied: new Map(),
+        watchers: new Set<never>(),
+        peers: [],
+      };
       local = { row, text, synced: text, ...none };
       this.local.set(id, local);
     }
@@ -682,13 +728,12 @@ export class FakeDrive {
     }
     const splices = input.splices as { from: number; to: number; insert: string }[];
     const editId = Number(input.client_edit_id);
-    let rebased = false;
     if (splices.length > 0) {
       const since = local.history.slice(Number(input.base_version) - 1);
       const length = since.length === 0 ? local.text.length : since[0].length;
-      let change = changeOf(splices, length);
+      // Counted one after another, each in the text the ones before it made.
+      let change = splicesToChangeSet(length, splices);
       for (const one of since) change = change.map(one);
-      rebased = since.length > 0;
       let next = local.text;
       const parts: typeof splices = [];
       change.iterChanges((from, to, _a, _b, insert) => {
@@ -719,6 +764,8 @@ export class FakeDrive {
       }
     }
     if (input.flush === true || !this.knowsWriters) this.push(id);
+    // Only a text that is the sender's own with this edit in it goes without saying.
+    const asSent = splices.length === 0 || local.version === Number(input.base_version) + 1;
     // Every window of this device hears it, the one that wrote it too.
     if (splices.length > 0) this.follow(id, { text: local.text });
     const state = this.liveState(id, local);
@@ -726,7 +773,7 @@ export class FakeDrive {
     return {
       ...state,
       accepted: true,
-      text: rebased ? local.text : null,
+      text: asSent ? null : local.text,
       flushed: input.flush === true,
       last_applied_edit_id: editId,
     };

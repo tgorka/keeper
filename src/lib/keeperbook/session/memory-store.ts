@@ -54,20 +54,23 @@ export class MemoryDisk implements JournalStore {
   }
 
   private apply(change: JournalChange): void {
-    const drop = (journal: string, g: number) => {
+    const drop = (journal: string, since: number, g: number) => {
       for (const [key, act] of this.acts) {
-        if (act.journal === journal && act.g <= g) this.acts.delete(key);
+        if (act.journal === journal && act.g > since && act.g <= g) this.acts.delete(key);
       }
     };
     for (const id of change.gone ?? []) {
       this.headsKept.delete(id);
       this.texts.delete(id);
-      drop(id, Number.MAX_SAFE_INTEGER);
+      drop(id, 0, Number.MAX_SAFE_INTEGER);
     }
     for (const head of change.heads ?? []) this.headsKept.set(head.id, head);
     for (const text of change.texts ?? []) this.texts.set(text.id, text);
     for (const act of change.acts ?? []) this.acts.set(`${act.journal}\n${act.g}`, act);
-    if (change.arrived !== undefined) drop(change.arrived.journal, change.arrived.g);
+    if (change.arrived !== undefined) {
+      const { journal, since, g } = change.arrived;
+      drop(journal, since, g);
+    }
     for (const one of change.pictures ?? []) this.picturesKept.set(`${one.owner}|${one.src}`, one);
     for (const { owner, src } of change.picturesGone ?? []) {
       this.picturesKept.delete(`${owner}|${src}`);

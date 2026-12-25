@@ -23,7 +23,7 @@ const OWNER = ownerOf("me", "s", "d", "p");
 const act = (id: string): PageAct => ({
   elements: [{ id, before: null, after: { band: "b", line: `<${id}>` } }],
 });
-const on = (text: string) => ({ text, revision: "1", ahead: false });
+const on = (text: string) => ({ text, revision: "1", ahead: false, erased: {} });
 let disk: MemoryDisk;
 let locks: MemoryLocks;
 const open = (more: Partial<JournalStart> = {}) =>
@@ -122,7 +122,7 @@ describe("the one door out", () => {
     journal.act(act("a"), on("text"));
     await journal.hand(1);
     expect([...disk.headsKept.values()][0].handed).toEqual([
-      { g: 1, contentId: null, how: "sending" },
+      { g: 1, since: 0, contentId: null, how: "sending" },
     ]);
   });
 });
@@ -162,6 +162,27 @@ describe("moving and taking over", () => {
     expect(mine.unsent.map(({ g }) => g)).toEqual([1, 2]);
     expect([...disk.headsKept.values()].map(({ writer }) => writer)).toEqual(["w2"]);
     expect(disk.elements.sort()).toEqual(["a", "b"]);
+  });
+
+  it("what one window gave away confirms nothing of another's, taken over by the same", async () => {
+    for (const [writer, id] of [
+      ["w1", "a"],
+      ["w2", "b"],
+    ]) {
+      const old = open({ writer });
+      old.act(act(id), on("text"));
+      await old.hand(1);
+      old.handed(1, { contentId: `sha256:${id}`, how: "waiting" });
+      await old.settled();
+    }
+    const mine = open({ writer: "w3" });
+    await mine.adopt(await found(), on("text a b"));
+    const second = mine.head.handed.find(({ contentId }) => contentId === "sha256:b");
+    expect(second).toMatchObject({ g: 2, since: 1 });
+    mine.confirmed(2, 1);
+    await mine.settled();
+    expect(disk.elements).toEqual(["a"]);
+    expect(mine.head.handed).toHaveLength(1);
   });
 
   it("a takeover that cannot be written leaves the old journal where it is", async () => {
