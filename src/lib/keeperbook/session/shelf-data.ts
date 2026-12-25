@@ -18,7 +18,14 @@ import {
 } from "../shelf";
 import { PAGE_SUFFIX, type PageModel, type PageSession, type PageTemplate } from "../types";
 import { draftKey, type PageDraft, type PageDrafts, pageDrafts, WINDOW_ID } from "./drafts";
-import { onPagesChanged, openedText, openPageSession, pagesChanged, presentId } from "./open-page";
+import {
+  editedHere,
+  onPagesChanged,
+  openedText,
+  openPageSession,
+  pagesChanged,
+  presentId,
+} from "./open-page";
 import {
   type CacheReads,
   type FileEntry,
@@ -227,7 +234,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         title: pageTitle(file.name),
         notebook: bookOf(file.path),
         path: file.path,
-        changedMs: Math.max(file.changedMs, draft?.changedMs ?? 0),
+        changedMs: Math.max(file.changedMs, draft?.changedMs ?? 0, editedHere(place, file.id)),
         revision: draft === undefined ? revision : `${revision}+${draft.changedMs}`,
         state: draft === undefined ? "saved" : "unsaved",
         conflictCopy: isConflictCopy(file.name),
