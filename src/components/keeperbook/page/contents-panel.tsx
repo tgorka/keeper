@@ -73,7 +73,8 @@ export interface ContentsPanelProps {
   onResize(ids: readonly string[], larger: boolean): void;
   onDuplicate(ids: readonly string[]): void;
   onDelete(ids: readonly string[]): void;
-  onDescribe(picture: ImageElement, alt: string): void;
+  /** Describes the picture if its words are still `over`; else answers what they are now and changes nothing. */
+  onDescribe(id: string, words: string, over: string): string | null;
   onEdit(id: string): void;
   onRows(rows: number): void;
 }
@@ -115,7 +116,7 @@ export function ContentsPanel(props: ContentsPanelProps) {
   /** Everything done here is done to what was chosen, and to nothing that joined it since. */
   const withChosen = (act: (ids: readonly string[]) => void) => {
     if (stale.current) lose.current();
-    else act(chosen.filter((id) => doc.elements.has(id)));
+    else act(chosen.filter((id) => model.doc.elements.has(id)));
   };
 
   const onKeyDown = (event: KeyboardEvent, item: ContentsItem) => {
@@ -197,10 +198,7 @@ export function ContentsPanel(props: ContentsPanelProps) {
                       key={first.id}
                       picture={first}
                       writing={describing}
-                      onDescribe={(picture, alt) => {
-                        stale.current = false;
-                        props.onDescribe(picture, alt);
-                      }}
+                      onDescribe={props.onDescribe}
                     />
                   )}
                 </div>
@@ -224,8 +222,9 @@ export function ContentsPanel(props: ContentsPanelProps) {
 }
 
 /**
- * The words for a picture. Until something is typed the field shows what the page says. What was typed over a
- * description that somebody else changed meanwhile is not sent at once: their words are shown, and sending again means it.
+ * The words for a picture. Until something is typed the field shows what the page says. Words typed over a description
+ * that somebody else changed meanwhile are a conflict, and while it stands nothing writes them but Enter or its button: no way
+ * of leaving the field or the menu does.
  */
 function Description({
   picture,
@@ -235,7 +234,7 @@ function Description({
   readonly picture: ImageElement;
   /** Told while there are words here that are not sent. */
   readonly writing: { current: boolean };
-  onDescribe(picture: ImageElement, alt: string): void;
+  onDescribe: ContentsPanelProps["onDescribe"];
 }) {
   const id = useId();
   const [draft, setDraft] = useState<{ readonly words: string; readonly over: string } | null>(
@@ -243,28 +242,26 @@ function Description({
   );
   const [theirs, setTheirs] = useState<string | null>(null);
   writing.current = draft !== null;
-  const live = useRef({ draft, picture, onDescribe });
-  live.current = { draft, picture, onDescribe };
-  const send = () => {
-    if (draft === null) return;
-    if (picture.alt !== draft.over) {
-      setTheirs(picture.alt);
-      setDraft({ ...draft, over: picture.alt });
-      return;
-    }
+  const live = useRef({ draft, theirs, id: picture.id, onDescribe });
+  live.current = { draft, theirs, id: picture.id, onDescribe };
+
+  const give = () => {
     setTheirs(null);
     setDraft(null);
-    const words = draft.words.trim();
-    if (words !== picture.alt) onDescribe(picture, words);
+  };
+  const send = (meant: boolean) => {
+    if (draft === null || (theirs !== null && !meant)) return;
+    const refused = onDescribe(picture.id, draft.words.trim(), theirs ?? draft.over);
+    if (refused === null) give();
+    else setTheirs(refused);
   };
   useEffect(
     () => () => {
-      // Closed over words that were not sent. Over somebody's newer ones they are not.
+      // Closed over words that were not sent. They are, unless somebody else has written there too.
       const last = live.current;
       writing.current = false;
-      if (last.draft === null || last.picture.alt !== last.draft.over) return;
-      const words = last.draft.words.trim();
-      if (words !== last.picture.alt) last.onDescribe(last.picture, words);
+      if (last.draft === null || last.theirs !== null) return;
+      last.onDescribe(last.id, last.draft.words.trim(), last.draft.over);
     },
     [writing],
   );
@@ -279,15 +276,27 @@ function Description({
         onChange={(event) =>
           setDraft({ words: event.target.value, over: draft?.over ?? picture.alt })
         }
-        onBlur={send}
+        onBlur={() => send(false)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") send();
+          if (event.key === "Enter") send(true);
         }}
       />
       {theirs !== null && (
-        <p id={id} role="alert" className="px-1 py-1 text-sm">
-          Somebody else described it as: {theirs}
-        </p>
+        <>
+          <p id={id} role="alert" className="px-1 py-1 text-sm">
+            {theirs === ""
+              ? "Somebody else took the description away."
+              : `Somebody else described it as: ${theirs}`}
+          </p>
+          <div className="flex flex-wrap gap-x-1">
+            <ChromeButton label="Replace it" onClick={() => send(true)}>
+              Replace it
+            </ChromeButton>
+            <ChromeButton label="Keep theirs" onClick={give}>
+              Keep theirs
+            </ChromeButton>
+          </div>
+        </>
       )}
     </div>
   );

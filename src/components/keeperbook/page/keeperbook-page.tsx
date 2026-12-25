@@ -90,6 +90,7 @@ import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool
 import { useFold } from "./use-fold";
 import { useHoles } from "./use-holes";
 import { useKeyboardRoom } from "./use-keyboard-room";
+import { PressingProvider, usePress, useSteady } from "./use-press";
 import { usePageDoc, useSessionState } from "./use-session";
 import { linksIn } from "./words";
 import { ZoomStrip, zoomBy } from "./zoom-strip";
@@ -215,6 +216,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const room = headerRoom(width);
   const railSide = preferences.leftHanded ? "right" : "left";
   const otherSide = preferences.leftHanded ? "left" : "right";
+  const { pressing, onDown } = usePress();
   const fold = useFold(preferences.hideWhileWriting && board === null);
 
   const say = useCallback((words: string) => {
@@ -493,9 +495,30 @@ function OpenPage(props: KeeperbookPageProps) {
     doc,
     onResized: () => tellLine.current?.(),
   });
+  const [noticeAtTop, setNoticeAtTop] = useState(false);
+  const strip = useRef<HTMLDivElement>(null);
+  /** Something is written at this height of the window: a notice that is near goes to the other edge. */
+  const clearNotice = useCallback(
+    (clientY: number) => {
+      if (root === null) return;
+      const y = clientY - root.getBoundingClientRect().y;
+      const least = NOTICE_REACH + Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
+      const low = y > root.clientHeight - least;
+      const high = y < least;
+      if (low && high) setNoticeAtTop(y > root.clientHeight / 2);
+      else if (low || high) setNoticeAtTop(low);
+    },
+    [root],
+  );
+  /** The pointer that came down on the paper last, and whether it does something there but move the page. */
+  const nib = useRef<{ readonly id: number; y: number } | null>(null);
+  const drawing = useRef(false);
+
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
+      drawing.current = gesture !== null && gesture !== "pan" && gesture !== "zoom";
+      if (drawing.current && nib.current !== null) clearNotice(nib.current.y);
       if (gesture !== null) closeMenu();
       if (gesture === "pan" || gesture === "zoom") keyboard.onMoved();
       else if (lastGesture.current !== "pan" && lastGesture.current !== "zoom") {
@@ -503,7 +526,7 @@ function OpenPage(props: KeeperbookPageProps) {
       }
       lastGesture.current = gesture;
     },
-    [closeMenu, keyboard.onMoved],
+    [closeMenu, keyboard.onMoved, clearNotice],
   );
 
   const changeRows = useCallback(
@@ -550,7 +573,7 @@ function OpenPage(props: KeeperbookPageProps) {
   // --- what the page says ----------------------------------------------------------------------------------------
 
   const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
   // What the session has to tell comes first; the page's own waits behind it.
   const told = pageNotice(state) ?? (doc.unread.size > 0 ? UNREAD_NOTICE : null);
@@ -570,43 +593,42 @@ function OpenPage(props: KeeperbookPageProps) {
   /** Runs what a button promises; when it fails, the page says so and stays as it is. */
   const attempt = async (work: () => void | Promise<void>) => {
     commitText.current?.();
-    setBusy(true);
     try {
       await work();
     } catch (error) {
       logFailure("keeperbook.page")(error);
       tell("That did not work. Your page is still open here.");
-    } finally {
-      setBusy(false);
     }
   };
-  const act = (action: NoticeAction) => {
+  /** `shown`: the notice the button stood in, which may not be the newest any more. */
+  const act = (action: NoticeAction, shown: Notice["kind"]) => {
     if (action === "keep" || action === "close") {
-      setDismissed(told?.kind ?? null);
+      setDismissed(shown);
       return;
     }
     const { template, title } = model.doc.meta;
+    setBusy((all) => new Set(all).add(action));
     void attempt(() => {
       if (action === "copy") return props.onSaveCopy?.();
       if (action === "retry") return session.retry();
       return onNewPage({ template, title: continuedTitle(title) });
-    });
+    }).then(() =>
+      setBusy((all) => {
+        const next = new Set(all);
+        next.delete(action);
+        return next;
+      }),
+    );
   };
 
   /** A notice that was there when the pen came down. */
   const stays = useRef<Notice["kind"] | null>(null);
   if (!fold.writing) stays.current = notice?.kind ?? null;
   // A fault in sight stays in sight; everything else waits until the pen is up.
-  const shownNotice =
-    !fold.writing || (notice?.tone === "fault" && stays.current === notice.kind) ? notice : null;
-  const [noticeAtTop, setNoticeAtTop] = useState(false);
-  /** The nib came down at this height of the window: a notice there goes to the other edge. */
-  const clearNotice = (clientY: number) => {
-    if (root === null) return;
-    const y = clientY - root.getBoundingClientRect().y;
-    if (y > root.clientHeight - NOTICE_REACH) setNoticeAtTop(true);
-    else if (y < NOTICE_REACH) setNoticeAtTop(false);
-  };
+  const shownNotice = useSteady(
+    !fold.writing || (notice?.tone === "fault" && stays.current === notice.kind) ? notice : null,
+    pressing,
+  );
 
   // --- keys ------------------------------------------------------------------------------------------------------
 
@@ -741,6 +763,13 @@ function OpenPage(props: KeeperbookPageProps) {
   const single = selection.length === 1 ? doc.elements.get(selection[0]) : undefined;
   const hidden = fold.folded;
   const boardOn = board !== null;
+  // What others change does not move a button away from under a press.
+  const steady = useSteady({ doc, save, people, known }, pressing);
+  // A menu whose button went away hangs from More.
+  useLayoutEffect(() => {
+    if (menu === null || menuAnchor.current?.isConnected) return;
+    menuAnchor.current = root?.querySelector<HTMLElement>('[data-menu="more"]') ?? null;
+  });
   const menuProps = { anchor: menuAnchor, onClose: closeMenu };
   const holes = useHoles(hidden, [
     menu,
@@ -755,414 +784,442 @@ function OpenPage(props: KeeperbookPageProps) {
 
   return (
     <PageLookProvider value={look}>
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: drops anywhere on the page end here */}
-      <div
-        ref={setRoot}
-        data-keeperbook-page=""
-        className={cn(
-          "relative isolate size-full min-w-0 flex-1 select-none overflow-clip bg-(--kb-desk) text-foreground",
-          className,
-        )}
-        style={look.style}
-        onFocusCapture={(event) => {
-          if (event.target.closest("[data-keeperbook-chrome]") !== null) fold.reveal();
-        }}
-        onPointerDownCapture={(event) => {
-          if (event.target instanceof Node && root?.contains(event.target))
-            clearNotice(event.clientY);
-          if (!editing || !(event.target instanceof Element)) return;
-          const own = event.target.closest('[data-text-bar], [role="textbox"]');
-          if (own === null) commitText.current?.();
-        }}
-        onPointerMove={(event) => {
-          if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
-            return;
-          const area = root.getBoundingClientRect();
-          const fromRail =
-            railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
-          if (event.clientY - area.y < 52 || fromRail < 68) fold.reveal();
-        }}
-        onDragOver={(event) => {
-          // An address dropped here would lead the window away. Words may be dropped where one writes.
-          if (event.dataTransfer.types.includes("Files") || !isTyping(event.target)) {
+      <PressingProvider value={pressing}>
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: drops anywhere on the page end here */}
+        <div
+          ref={setRoot}
+          data-keeperbook-page=""
+          className={cn(
+            "relative isolate size-full min-w-0 flex-1 select-none overflow-clip bg-(--kb-desk) text-foreground",
+            className,
+          )}
+          style={look.style}
+          onFocusCapture={(event) => {
+            if (event.target.closest("[data-keeperbook-chrome]") !== null) fold.reveal();
+          }}
+          onPointerDownCapture={(event) => {
+            // Also from a menu, which is drawn elsewhere.
+            onDown(event.target);
+            const { target } = event;
+            if (!(target instanceof Element)) return;
+            const paper = target.closest('[aria-label="Writing area"]') !== null;
+            if (paper && target.closest('button, [role="textbox"]') === null) {
+              nib.current = { id: event.pointerId, y: event.clientY };
+            }
+            if (!editing || !root?.contains(target)) return;
+            const own = target.closest(
+              '[data-text-bar], [data-keeperbook-stays], [role="textbox"]',
+            );
+            if (own === null) commitText.current?.();
+          }}
+          onPointerMoveCapture={(event) => {
+            if (nib.current?.id !== event.pointerId) return;
+            nib.current.y = event.clientY;
+            if (drawing.current) clearNotice(event.clientY);
+          }}
+          onPointerMove={(event) => {
+            if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
+              return;
+            const area = root.getBoundingClientRect();
+            const fromRail =
+              railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
+            if (event.clientY - area.y < 52 || fromRail < 68) fold.reveal();
+          }}
+          onDragOver={(event) => {
+            // An address dropped here would lead the window away. Words may be dropped where one writes.
+            if (event.dataTransfer.types.includes("Files") || !isTyping(event.target)) {
+              event.preventDefault();
+            }
+          }}
+          onDrop={(event) => {
+            const file = event.dataTransfer.files[0];
+            if (file === undefined && isTyping(event.target)) return;
             event.preventDefault();
-          }
-        }}
-        onDrop={(event) => {
-          const file = event.dataTransfer.files[0];
-          if (file === undefined && isTyping(event.target)) return;
-          event.preventDefault();
-          event.stopPropagation();
-          if (file !== undefined) void addPicture(file, { x: event.clientX, y: event.clientY });
-        }}
-        onWheelCapture={(event) => {
-          if (event.isTrusted) keyboard.onMoved();
-        }}
-      >
-        {!boardOn && (
-          <PageHeader
-            room={room}
+            event.stopPropagation();
+            if (file !== undefined) void addPicture(file, { x: event.clientX, y: event.clientY });
+          }}
+          onWheelCapture={(event) => {
+            if (event.isTrusted) keyboard.onMoved();
+          }}
+        >
+          {!boardOn && (
+            <PageHeader
+              room={room}
+              hidden={hidden}
+              title={steady.doc.meta.title}
+              notebookName={notebookName}
+              paper={TEMPLATES[steady.doc.meta.template].name}
+              dark={look.dark}
+              writable={writable}
+              canUndo={writable && model.canUndo}
+              canRedo={writable && model.canRedo}
+              save={steady.save}
+              people={steady.people}
+              menu={menu}
+              onShelf={onClose === undefined ? undefined : close}
+              onMenu={openMenu}
+              onUndo={() => undo(true)}
+              onRedo={() => undo(false)}
+              onTheme={toggleTheme}
+            />
+          )}
+          <Rail
+            tool={tool}
+            preferences={preferences}
+            side={railSide}
             hidden={hidden}
-            title={doc.meta.title}
-            notebookName={notebookName}
-            paper={TEMPLATES[doc.meta.template].name}
-            dark={look.dark}
             writable={writable}
+            board={board}
             canUndo={writable && model.canUndo}
             canRedo={writable && model.canRedo}
-            save={save}
-            people={people}
-            menu={menu}
-            onShelf={onClose === undefined ? undefined : close}
-            onMenu={openMenu}
+            onTool={chooseTool}
+            onPen={choosePen}
             onUndo={() => undo(true)}
             onRedo={() => undo(false)}
-            onTheme={toggleTheme}
+            onLeaveBoard={leaveBoard}
+            onUnfold={() => setBoard("open")}
           />
-        )}
-        <Rail
-          tool={tool}
-          preferences={preferences}
-          side={railSide}
-          hidden={hidden}
-          writable={writable}
-          board={board}
-          canUndo={writable && model.canUndo}
-          canRedo={writable && model.canRedo}
-          onTool={chooseTool}
-          onPen={choosePen}
-          onUndo={() => undo(true)}
-          onRedo={() => undo(false)}
-          onLeaveBoard={leaveBoard}
-          onUnfold={() => setBoard("open")}
-        />
-        <div className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}>
-          <WetInkHolesContext value={holes}>
-            <PageSurface
-              ref={surface}
-              model={model}
-              writable={writable}
-              tools={toolState}
-              peers={state.peers}
-              railSide={railSide}
-              onWriting={fold.onWriting}
-              onPenSeen={() => tools.getState().setFingerDraws(false)}
-              onSelection={(ids) => {
-                setSelection(ids);
-                if (ids.length > 0) {
-                  say(ids.length === 1 ? "1 item selected." : `${ids.length} items selected.`);
-                }
-              }}
-              onSelectionBounds={setSelectionBox}
-              onSelectionLost={() => tell("This selection changed. Select it again.")}
-              onSay={tell}
-              onGesture={onGesture}
-              onRoom={(rows) => say(rowsWords(rows))}
-              onView={setView}
-              onTouch={touch}
-              onPlaceText={placeText}
-              front={
-                <>
-                  {menu === "people" && (
-                    <PeoplePlaces people={people} doc={doc} view={view} width={width} />
-                  )}
-                  {[...troubles.values()].map((trouble) => {
-                    const element = doc.elements.get(trouble.id);
-                    if (element?.type !== "image") return null;
-                    return (
-                      <TroubleBox
-                        key={trouble.id}
-                        box={boxOf(doc, element, heights)}
-                        scale={view?.scale ?? 1}
-                        alt={element.alt}
-                        trouble={trouble}
-                      />
-                    );
-                  })}
-                  {edited !== null && root !== null && (
-                    <TextEditor
-                      key={edited.key}
-                      box={edited}
-                      model={model}
-                      history={steps}
-                      view={view}
-                      chrome={root}
-                      clearTop={boardOn ? 12 : 64}
-                      commit={commitText}
-                      onTouch={touch}
-                      onId={(id) =>
-                        setEdited((now) => now && { ...now, element: { ...now.element, id } })
-                      }
-                      onHeight={onHeight}
-                      tellLine={tellLine}
-                      onCaretLine={keyboard.onCaretLine}
-                      onDone={() => {
-                        const focused = document.activeElement;
-                        const own = focused?.closest('[data-text-bar], [role="textbox"]') ?? null;
-                        setEdited(null);
-                        // The keys go on to the page, unless somebody went elsewhere.
-                        if (own !== null) focusPage();
-                      }}
-                    />
-                  )}
-                </>
-              }
-            >
-              {images.map((element) => (
-                <Picture
-                  key={`${element.id} ${element.src}`}
-                  element={element}
-                  top={topOf(doc, element)}
-                  session={session}
-                  opened={opened.get(element.src)}
-                  asking={state.save}
-                  onTrouble={onTrouble}
-                />
-              ))}
-              {pending.map(({ key, box }) => (
-                <PendingPicture key={key} box={box} />
-              ))}
-              {texts.map((element) =>
-                element.id === edited?.element.id ? null : (
-                  <TextBox
-                    key={element.id}
-                    element={element}
-                    top={topOf(doc, element)}
-                    opens={tool === "text" && writable}
-                    onOpen={openBox}
-                    onHeight={onHeight}
-                  />
-                ),
-              )}
-            </PageSurface>
-          </WetInkHolesContext>
-        </div>
-        {!boardOn && (
-          <ZoomStrip
-            view={view}
-            hidden={hidden}
-            side={otherSide}
-            onZoom={(out) => zoomBy(surface.current, view, out)}
-            onFit={() => surface.current?.fitWidth()}
-          />
-        )}
-        {boardOn && people.length > 0 && (
-          <ul
-            aria-label="People"
-            data-keeperbook-chrome=""
-            className={cn(
-              "pointer-events-none absolute top-[calc(12px+var(--safe-top))] z-10 flex max-w-[calc(100%-100px)] flex-wrap gap-x-4 rounded-xl border border-border bg-card px-3 py-[5px] font-medium text-display leading-normal tracking-normal",
-              otherSide === "right"
-                ? "right-[calc(12px+var(--safe-right))]"
-                : "left-[calc(12px+var(--safe-left))]",
-            )}
-          >
-            {people.map((person) => (
-              <li
-                key={person.actorId}
-                className="flex items-center gap-1.5"
-                style={{ color: pageColor(person.sign.ink) }}
-              >
-                <PersonSign sign={person.sign} />
-                {person.short}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {selectionBox !== null && selection.length > 0 && !editing && writable && (
-          <FloatingBar label="Selection" target={selectionBox} clearTop={boardOn ? 12 : 64}>
-            {single?.type === "text" && linksIn(single.html).length > 0 && (
-              <ChromeButton
-                label="Links"
-                aria-haspopup="dialog"
-                aria-expanded={menu === "links"}
-                onClick={(event) => showLinks(single.id, event.currentTarget)}
-              >
-                Links
-              </ChromeButton>
-            )}
-            {single?.type === "text" && (
-              <ChromeButton label="Edit text" onClick={() => openBox(single.id, null)}>
-                Edit text
-              </ChromeButton>
-            )}
-            <ChromeButton label="Duplicate" onClick={() => surface.current?.duplicateSelection()}>
-              Duplicate
-            </ChromeButton>
-            <ChromeButton label="Delete" onClick={() => surface.current?.deleteSelection()}>
-              Delete
-            </ChromeButton>
-            <ChromeButton label="Close" onClick={() => surface.current?.select([])}>
-              <Icon name="close" />
-            </ChromeButton>
-          </FloatingBar>
-        )}
-
-        {shownNotice !== null && (
-          <NoticeStrip
-            notice={shownNotice}
-            writing={fold.writing}
-            atTop={noticeAtTop}
-            board={boardOn}
-            railSide={railSide}
-            busy={busy}
-            onAction={act}
-          />
-        )}
-
-        <div
-          role="status"
-          className="pointer-events-none absolute inset-x-0 bottom-[calc(20px+var(--safe-bottom))] z-30 flex justify-center"
-        >
-          {toast !== null && (
-            <span
-              key={toast.key}
-              className="max-w-[55%] rounded-sm bg-foreground px-4 py-2.5 text-background text-sm"
-            >
-              {toast.words}
-            </span>
-          )}
-        </div>
-        <div role="status" className="sr-only">
-          {spoken}
-        </div>
-        <input
-          ref={filePicker}
-          type="file"
-          accept={PICTURE_TYPES.join(",")}
-          aria-label="Picture"
-          tabIndex={-1}
-          hidden
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.target.value = "";
-            if (file !== undefined) void addPicture(file, null);
-          }}
-        />
-
-        {menu !== null && (
-          <ChromePopover
-            key={menu}
-            title={MENU_TITLES[menu]}
-            beside={RAIL_MENUS.has(menu) ? otherSide : undefined}
-            {...menuProps}
-          >
-            {menu === "pen" && (
-              <PenPanel
-                slot={preferences.pen}
-                pen={preferences.pens[preferences.pen]}
-                shapeHold={preferences.shapeHold}
-                onEdit={tools.getState().editPen}
-                onShapeHold={(shapeHold) => tools.getState().prefer({ shapeHold })}
-              />
-            )}
-            {menu === "marker" && <MarkerPanel />}
-            {menu === "eraser" && (
-              <EraserPanel
-                mode={preferences.eraser}
-                onMode={(eraser) => {
-                  tools.getState().prefer({ eraser });
-                  closeMenu();
-                }}
-              />
-            )}
-            {menu === "room" && <RoomPanel onRows={changeRows} />}
-            {menu === "paper" && <PaperPanel template={doc.meta.template} onChoose={setPaper} />}
-            {menu === "people" && <PeoplePanel people={people} known={known} onGoTo={goTo} />}
-            {menu === "rename" && (
-              <RenamePanel
-                title={doc.meta.title}
-                onDone={closeMenu}
-                onRename={async (title) => {
-                  await props.onRename?.(title);
-                  if (model.doc.meta.title !== title) {
-                    model.apply({ kind: "meta", meta: { title } });
+          <div className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}>
+            <WetInkHolesContext value={holes}>
+              <PageSurface
+                ref={surface}
+                model={model}
+                writable={writable}
+                tools={toolState}
+                peers={state.peers}
+                railSide={railSide}
+                onWriting={fold.onWriting}
+                onPenSeen={() => tools.getState().setFingerDraws(false)}
+                onSelection={(ids) => {
+                  setSelection(ids);
+                  if (ids.length > 0) {
+                    say(ids.length === 1 ? "1 item selected." : `${ids.length} items selected.`);
                   }
                 }}
-              />
-            )}
-            {menu === "more" && (
-              <MorePanel
-                room={room}
-                dark={look.dark}
-                writable={writable}
-                canRedo={writable && model.canRedo}
-                fingerDraws={fingerDraws}
-                preferences={preferences}
-                onBoard={enterBoard}
-                onPeople={() => openMenu("people", null)}
-                onContents={() => openMenu("contents", null)}
-                onNewPage={() => {
-                  closeMenu();
-                  void attempt(() => onNewPage({ template: doc.meta.template, title: null }));
-                }}
-                onRedo={() => {
-                  closeMenu();
-                  undo(false);
-                }}
-                onTheme={() => {
-                  closeMenu();
-                  toggleTheme();
-                }}
-                onFingerDraws={(on) => {
-                  tools.getState().setFingerDraws(on);
-                  closeMenu();
-                  tell(on ? "Finger drawing on" : "Finger drawing off");
-                }}
-                onPrefer={(change) => {
-                  tools.getState().prefer(change);
-                  closeMenu();
-                }}
-              />
-            )}
-            {menu === "links" && (
-              <LinksPanel
-                addresses={addresses}
-                onOpen={(address) => {
-                  closeMenu();
-                  void openAddress(address).then((refusal) => {
-                    if (refusal !== null && here.current) tell(refusal);
-                  });
-                }}
-              />
-            )}
-            {menu === "contents" && (
-              <ContentsPanel
-                doc={doc}
-                model={model}
-                onLost={() => {
-                  surface.current?.select([]);
-                  tell("This selection changed. Select it again.");
-                }}
-                onLinks={(id) => showLinks(id, null)}
-                writable={writable}
-                onSelect={(item) => {
-                  surface.current?.select(item.ids);
-                  surface.current?.scrollToElement(item.ids[0]);
-                }}
-                onMove={(ids, dx, dy) =>
-                  replace(moved(model.doc, elementsOf(ids), heights, dx, dy))
+                onSelectionBounds={setSelectionBox}
+                onSelectionLost={() => tell("This selection changed. Select it again.")}
+                onSay={tell}
+                onGesture={onGesture}
+                onRoom={(rows) => say(rowsWords(rows))}
+                onView={setView}
+                onTouch={touch}
+                onPlaceText={placeText}
+                front={
+                  <>
+                    {menu === "people" && (
+                      <PeoplePlaces people={people} doc={doc} view={view} width={width} />
+                    )}
+                    {[...troubles.values()].map((trouble) => {
+                      const element = doc.elements.get(trouble.id);
+                      if (element?.type !== "image") return null;
+                      return (
+                        <TroubleBox
+                          key={trouble.id}
+                          box={boxOf(doc, element, heights)}
+                          scale={view?.scale ?? 1}
+                          alt={element.alt}
+                          trouble={trouble}
+                        />
+                      );
+                    })}
+                    {edited !== null && root !== null && (
+                      <TextEditor
+                        key={edited.key}
+                        box={edited}
+                        model={model}
+                        history={steps}
+                        view={view}
+                        chrome={root}
+                        clearTop={boardOn ? 12 : 64}
+                        commit={commitText}
+                        onTouch={touch}
+                        onId={(id) =>
+                          setEdited((now) => now && { ...now, element: { ...now.element, id } })
+                        }
+                        onHeight={onHeight}
+                        tellLine={tellLine}
+                        onCaretLine={(top, bottom) => {
+                          keyboard.onCaretLine(top, bottom);
+                          if (!pressing) clearNotice(bottom);
+                        }}
+                        onDone={() => {
+                          const focused = document.activeElement;
+                          const own = focused?.closest('[data-text-bar], [role="textbox"]') ?? null;
+                          setEdited(null);
+                          // The keys go on to the page, unless somebody went elsewhere.
+                          if (own !== null) focusPage();
+                        }}
+                      />
+                    )}
+                  </>
                 }
-                onResize={(ids, larger) =>
-                  replace(resized(model.doc, elementsOf(ids), heights, larger ? 1.1 : 1 / 1.1))
-                }
-                onDuplicate={(ids) => {
-                  surface.current?.select(ids);
-                  surface.current?.duplicateSelection();
-                }}
-                onDelete={(ids) => model.apply({ kind: "remove", ids })}
-                onDescribe={(picture, alt) => replace([{ ...picture, alt }])}
-                onEdit={(id) => {
-                  closeMenu();
-                  openBox(id, null);
-                }}
-                onRows={changeRows}
-              />
+              >
+                {images.map((element) => (
+                  <Picture
+                    key={`${element.id} ${element.src}`}
+                    element={element}
+                    top={topOf(doc, element)}
+                    session={session}
+                    opened={opened.get(element.src)}
+                    asking={state.save}
+                    onTrouble={onTrouble}
+                  />
+                ))}
+                {pending.map(({ key, box }) => (
+                  <PendingPicture key={key} box={box} />
+                ))}
+                {texts.map((element) =>
+                  element.id === edited?.element.id ? null : (
+                    <TextBox
+                      key={element.id}
+                      element={element}
+                      top={topOf(doc, element)}
+                      opens={tool === "text" && writable}
+                      onOpen={openBox}
+                      onHeight={onHeight}
+                    />
+                  ),
+                )}
+              </PageSurface>
+            </WetInkHolesContext>
+          </div>
+          {!boardOn && (
+            <ZoomStrip
+              view={view}
+              hidden={hidden}
+              side={otherSide}
+              onZoom={(out) => zoomBy(surface.current, view, out)}
+              onFit={() => surface.current?.fitWidth()}
+            />
+          )}
+          {boardOn && people.length > 0 && (
+            <ul
+              aria-label="People"
+              data-keeperbook-chrome=""
+              className={cn(
+                "pointer-events-none absolute top-[calc(12px+var(--safe-top))] z-10 flex max-w-[calc(100%-100px)] flex-wrap gap-x-4 rounded-xl border border-border bg-card px-3 py-[5px] font-medium text-display leading-normal tracking-normal",
+                otherSide === "right"
+                  ? "right-[calc(12px+var(--safe-right))]"
+                  : "left-[calc(12px+var(--safe-left))]",
+              )}
+            >
+              {people.map((person) => (
+                <li
+                  key={person.actorId}
+                  className="flex items-center gap-1.5"
+                  style={{ color: pageColor(person.sign.ink) }}
+                >
+                  <PersonSign sign={person.sign} />
+                  {person.short}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {selectionBox !== null && selection.length > 0 && !editing && writable && (
+            <FloatingBar label="Selection" target={selectionBox} clearTop={boardOn ? 12 : 64}>
+              {single?.type === "text" && linksIn(single.html).length > 0 && (
+                <ChromeButton
+                  label="Links"
+                  aria-haspopup="dialog"
+                  aria-expanded={menu === "links"}
+                  onClick={(event) => showLinks(single.id, event.currentTarget)}
+                >
+                  Links
+                </ChromeButton>
+              )}
+              {single?.type === "text" && (
+                <ChromeButton label="Edit text" onClick={() => openBox(single.id, null)}>
+                  Edit text
+                </ChromeButton>
+              )}
+              <ChromeButton label="Duplicate" onClick={() => surface.current?.duplicateSelection()}>
+                Duplicate
+              </ChromeButton>
+              <ChromeButton label="Delete" onClick={() => surface.current?.deleteSelection()}>
+                Delete
+              </ChromeButton>
+              <ChromeButton label="Close" onClick={() => surface.current?.select([])}>
+                <Icon name="close" />
+              </ChromeButton>
+            </FloatingBar>
+          )}
+
+          {shownNotice !== null && (
+            <NoticeStrip
+              ref={strip}
+              notice={shownNotice}
+              writing={fold.writing}
+              atTop={noticeAtTop}
+              board={boardOn}
+              railSide={railSide}
+              busy={busy}
+              onAction={(action) => act(action, shownNotice.kind)}
+            />
+          )}
+
+          <div
+            role="status"
+            className="pointer-events-none absolute inset-x-0 bottom-[calc(20px+var(--safe-bottom))] z-30 flex justify-center"
+          >
+            {toast !== null && (
+              <span
+                key={toast.key}
+                className="max-w-[55%] rounded-sm bg-foreground px-4 py-2.5 text-background text-sm"
+              >
+                {toast.words}
+              </span>
             )}
-          </ChromePopover>
-        )}
-      </div>
+          </div>
+          <div role="status" className="sr-only">
+            {spoken}
+          </div>
+          <input
+            ref={filePicker}
+            type="file"
+            accept={PICTURE_TYPES.join(",")}
+            aria-label="Picture"
+            tabIndex={-1}
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = "";
+              if (file !== undefined) void addPicture(file, null);
+            }}
+          />
+
+          {menu !== null && (
+            <ChromePopover
+              key={menu}
+              title={MENU_TITLES[menu]}
+              beside={RAIL_MENUS.has(menu) ? otherSide : undefined}
+              {...menuProps}
+            >
+              {menu === "pen" && (
+                <PenPanel
+                  slot={preferences.pen}
+                  pen={preferences.pens[preferences.pen]}
+                  shapeHold={preferences.shapeHold}
+                  onEdit={tools.getState().editPen}
+                  onShapeHold={(shapeHold) => tools.getState().prefer({ shapeHold })}
+                />
+              )}
+              {menu === "marker" && <MarkerPanel />}
+              {menu === "eraser" && (
+                <EraserPanel
+                  mode={preferences.eraser}
+                  onMode={(eraser) => {
+                    tools.getState().prefer({ eraser });
+                    closeMenu();
+                  }}
+                />
+              )}
+              {menu === "room" && <RoomPanel onRows={changeRows} />}
+              {menu === "paper" && <PaperPanel template={doc.meta.template} onChoose={setPaper} />}
+              {menu === "people" && (
+                <PeoplePanel people={steady.people} known={steady.known} onGoTo={goTo} />
+              )}
+              {menu === "rename" && (
+                <RenamePanel
+                  title={doc.meta.title}
+                  present={() => model.doc.meta.title}
+                  onDone={closeMenu}
+                  onRename={async (title) => {
+                    await props.onRename?.(title);
+                    if (model.doc.meta.title !== title) {
+                      model.apply({ kind: "meta", meta: { title } });
+                    }
+                  }}
+                />
+              )}
+              {menu === "more" && (
+                <MorePanel
+                  room={room}
+                  dark={look.dark}
+                  writable={writable}
+                  canRedo={writable && model.canRedo}
+                  fingerDraws={fingerDraws}
+                  preferences={preferences}
+                  onBoard={enterBoard}
+                  onPeople={() => openMenu("people", null)}
+                  onContents={() => openMenu("contents", null)}
+                  onNewPage={() => {
+                    closeMenu();
+                    void attempt(() => onNewPage({ template: doc.meta.template, title: null }));
+                  }}
+                  onRedo={() => {
+                    closeMenu();
+                    undo(false);
+                  }}
+                  onTheme={() => {
+                    closeMenu();
+                    toggleTheme();
+                  }}
+                  onFingerDraws={(on) => {
+                    tools.getState().setFingerDraws(on);
+                    closeMenu();
+                    tell(on ? "Finger drawing on" : "Finger drawing off");
+                  }}
+                  onPrefer={(change) => {
+                    tools.getState().prefer(change);
+                    closeMenu();
+                  }}
+                />
+              )}
+              {menu === "links" && (
+                <LinksPanel
+                  addresses={addresses}
+                  onOpen={(address) => {
+                    closeMenu();
+                    void openAddress(address).then((refusal) => {
+                      if (refusal !== null && here.current) tell(refusal);
+                    });
+                  }}
+                />
+              )}
+              {menu === "contents" && (
+                <ContentsPanel
+                  doc={steady.doc}
+                  model={model}
+                  onLost={() => {
+                    surface.current?.select([]);
+                    tell("This selection changed. Select it again.");
+                  }}
+                  onLinks={(id) => showLinks(id, null)}
+                  writable={writable}
+                  onSelect={(item) => {
+                    surface.current?.select(item.ids);
+                    surface.current?.scrollToElement(item.ids[0]);
+                  }}
+                  onMove={(ids, dx, dy) =>
+                    replace(moved(model.doc, elementsOf(ids), heights, dx, dy))
+                  }
+                  onResize={(ids, larger) =>
+                    replace(resized(model.doc, elementsOf(ids), heights, larger ? 1.1 : 1 / 1.1))
+                  }
+                  onDuplicate={(ids) => {
+                    surface.current?.select(ids);
+                    surface.current?.duplicateSelection();
+                  }}
+                  onDelete={(ids) => model.apply({ kind: "remove", ids })}
+                  onDescribe={(id, words, over) => {
+                    const now = model.doc.elements.get(id);
+                    if (now?.type !== "image" || now.alt === words) return null;
+                    if (now.alt !== over) return now.alt;
+                    replace([{ ...now, alt: words }]);
+                    return null;
+                  }}
+                  onEdit={(id) => {
+                    closeMenu();
+                    openBox(id, null);
+                  }}
+                  onRows={changeRows}
+                />
+              )}
+            </ChromePopover>
+          )}
+        </div>
+      </PressingProvider>
     </PageLookProvider>
   );
 }

@@ -61,8 +61,10 @@ export function PageHeader(props: PageHeaderProps) {
     ...people.slice(0, SHOWN_NAMES).map(headerName),
     ...(more > 0 ? [`+${more}`] : []),
   ].join(", ");
+  const named = room === "wide" && people.length > 0;
   const spacious = room === "wide" || room === "narrow";
   const opens = (which: PageMenu) => ({
+    "data-menu": which,
     "aria-haspopup": "dialog" as const,
     "aria-expanded": menu === which,
     onClick: (event: React.MouseEvent<HTMLButtonElement>) =>
@@ -121,29 +123,31 @@ export function PageHeader(props: PageHeaderProps) {
         <Lamp state={save.lamp} label={null} />
         <span className={spacious ? "truncate pl-[7px]" : "sr-only"}>{save.words}</span>
       </span>
-      {room === "wide" && people.length > 0 && (
+      {(room === "wide" || room === "narrow") && (
+        // One button whoever is here: its menu hangs from it while people come and go.
         <ChromeButton
-          label={`People, ${shownNames}`}
-          aria-description={people.map((person) => person.name).join(", ")}
-          className="gap-3"
+          label={named ? `People, ${shownNames}` : "People"}
+          aria-description={people.map((person) => person.name).join(", ") || undefined}
+          className={named ? "gap-3" : undefined}
           {...opens("people")}
         >
-          {people.slice(0, SHOWN_NAMES).map((person) => (
-            <span
-              key={person.actorId}
-              className="inline-flex items-center gap-1.5 font-medium"
-              style={{ color: pageColor(person.sign.ink) }}
-            >
-              <PersonSign sign={person.sign} />
-              {headerName(person)}{" "}
-            </span>
-          ))}
-          {more > 0 && <span className="font-medium">+{more}</span>}
-        </ChromeButton>
-      )}
-      {(room === "narrow" || (room === "wide" && people.length === 0)) && (
-        <ChromeButton label="People" {...opens("people")}>
-          <Icon name="people" />
+          {named ? (
+            <>
+              {people.slice(0, SHOWN_NAMES).map((person) => (
+                <span
+                  key={person.actorId}
+                  className="inline-flex items-center gap-1.5 font-medium"
+                  style={{ color: pageColor(person.sign.ink) }}
+                >
+                  <PersonSign sign={person.sign} />
+                  {headerName(person)}{" "}
+                </span>
+              ))}
+              {more > 0 && <span className="font-medium">+{more}</span>}
+            </>
+          ) : (
+            <Icon name="people" />
+          )}
         </ChromeButton>
       )}
       <div

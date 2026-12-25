@@ -4,28 +4,45 @@ import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
 
+/**
+ * Another name for the page. The field shows the present one until something is typed. A name that somebody else gave it
+ * since then is told, and replaced only when that is asked for; leaving the menu never writes.
+ */
 export function RenamePanel({
   title,
+  present,
   onRename,
   onDone,
 }: {
   readonly title: string;
+  /** The name at this moment, also one that is not drawn yet. */
+  present(): string;
   onRename(title: string): Promise<void>;
   onDone(): void;
 }) {
   const id = useId();
-  const [name, setName] = useState(title);
+  const [draft, setDraft] = useState<{ readonly name: string; readonly over: string } | null>(null);
+  const [theirs, setTheirs] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const next = name.trim();
+    if (draft === null) {
+      onDone();
+      return;
+    }
+    const next = draft.name.trim();
     if (next === "") {
       setProblem("Enter a name.");
       return;
     }
-    if (next === title) {
+    const now = present();
+    if (next === now) {
       onDone();
+      return;
+    }
+    if (now !== (theirs ?? draft.over)) {
+      setTheirs(now);
       return;
     }
     setBusy(true);
@@ -42,29 +59,41 @@ export function RenamePanel({
       setProblem("The page could not be renamed.");
     }
   };
+  const told = problem ?? (theirs === null ? null : `Somebody else named it: ${theirs}`);
   return (
     <form noValidate onSubmit={submit} className="flex flex-col gap-2 px-2 pb-2">
       <Input
         data-first-focus=""
         aria-label="Name"
         aria-invalid={problem !== null}
-        aria-describedby={problem === null ? undefined : id}
+        aria-describedby={told === null ? undefined : id}
         className="h-11"
         maxLength={80}
-        value={name}
+        value={draft?.name ?? title}
         onChange={(event) => {
-          setName(event.target.value);
+          setDraft({ name: event.target.value, over: draft?.over ?? title });
           setProblem(null);
         }}
       />
-      {problem !== null && (
-        <p id={id} role="alert" className="text-destructive text-sm">
-          {problem}
+      {told !== null && (
+        <p
+          id={id}
+          role="alert"
+          className={problem === null ? "text-sm" : "text-destructive text-sm"}
+        >
+          {told}
         </p>
       )}
-      <Button type="submit" variant="outline" className="h-11 self-start px-4" disabled={busy}>
-        Done
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="outline" className="h-11 px-4" disabled={busy}>
+          {theirs === null ? "Done" : "Replace it"}
+        </Button>
+        {theirs !== null && (
+          <Button type="button" variant="outline" className="h-11 px-4" onClick={onDone}>
+            Keep theirs
+          </Button>
+        )}
+      </div>
     </form>
   );
 }
