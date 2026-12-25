@@ -247,11 +247,14 @@ export class Page {
     this.erased = { ...opening.erased };
     let { doc } = this.inner;
     this.inner.subscribe((change) => {
+      const gone: Record<string, number> = {};
       for (const id of change.touched ?? doc.elements.keys()) {
         const was = doc.elements.get(id);
         if (change.doc.elements.has(id)) delete this.erased[id];
-        else if (was !== undefined) this.erased[id] = was.rev;
+        else if (was !== undefined) gone[id] = was.rev;
       }
+      Object.assign(this.erased, gone);
+      if (change.origin === "remote" && Object.keys(gone).length > 0) this.journal.saw(gone);
       doc = change.doc;
     });
     this.at = opening.place;
@@ -344,6 +347,7 @@ export class Page {
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
         mayBeThere: (index) => this.journal.mayBeThere(unsent[index].g),
+        writer: (index) => unsent[index].by,
       },
     );
   }
@@ -805,7 +809,10 @@ export class Page {
    * over an older file, words that are in both would come to the live text once more.
    */
   private async leaveFull(live: Live): Promise<void> {
-    await this.saveLive(live);
+    for (let round = 0; round < SAVES && this.live === live; round += 1) {
+      if ((await this.saveLive(live)) !== "later") break;
+      await new Promise((resolve) => setTimeout(resolve, TIMES.settle * 2 ** round));
+    }
     await this.goOnAlone(live);
   }
 
@@ -818,15 +825,15 @@ export class Page {
   }
 
   /**
-   * Has the live text saved to the page's file, and what is in that let go from the journal. Whether the live file
-   * is of use still: `false` once it cannot be saved.
+   * Has the live text saved to the page's file, and what is in that let go from the journal. `"never"`: it cannot be
+   * saved any more, and is of no use to the page.
    */
-  private async saveLive(live: Live): Promise<boolean> {
-    if (this.offline || !this.writable) return true;
+  private async saveLive(live: Live): Promise<"saved" | "later" | "never"> {
+    if (this.offline || !this.writable) return "later";
     const [g, proven] = [this.journal.latest, this.withOthers];
     try {
       const answer = await live.session.checkpoint();
-      if (this.live !== live) return true;
+      if (this.live !== live) return "later";
       if (answer.checkpointed) {
         const { text, baseRevision } = answer;
         if (this.isNews(baseRevision)) this.revision = baseRevision;
@@ -835,17 +842,17 @@ export class Page {
         if (text === live.view || this.again(text, g) === text) this.journal.confirmed(g);
         // In the text before it was saved, and changed there by others since; unless it was torn.
         else if (proven > 0 && !this.isTorn(text, proven)) this.journal.confirmed(proven);
-        return true;
+        return "saved";
       }
     } catch (error: unknown) {
       logPage(error);
       const { kind } = refusalOf(error);
-      if (kind === "too_large") return false;
-      if (kind === "offline") return true;
+      if (kind === "too_large") return "never";
+      if (kind === "offline") return "later";
     }
-    if (live.state.noEligibleWriter) return true;
+    if (live.state.noEligibleWriter) return "later";
     this.saveFails += 1;
-    return this.saveFails < SAVES;
+    return this.saveFails < SAVES ? "later" : "never";
   }
 
   /** Whether `text` has only pieces of what acts up to `g` put on the page. */
@@ -883,7 +890,7 @@ export class Page {
       }
     }
     if (this.journal.unsent.length === 0 || Date.now() - this.savedMs < TIMES.file) return;
-    if (await this.saveLive(live)) return;
+    if ((await this.saveLive(live)) !== "never") return;
     this.stuck = true;
     await this.goOnAlone(live);
   }
@@ -1267,8 +1274,9 @@ export class Page {
       for (const { release } of orphans) release();
       return;
     }
-    const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));
-    const text = replay(this.inner.text, acts);
+    const theirs = orphans.flatMap((one) => one.acts);
+    const acts = theirs.map(({ act }) => act);
+    const text = replay(this.inner.text, acts, { writer: (index) => theirs[index].by });
     // Done on a live page it may stand in the live text already, whatever the file has.
     if (orphans.some((one) => one.text?.ahead === true)) this.ahead = true;
     void this.journal.adopt(orphans, this.stand(text));

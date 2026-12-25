@@ -4,9 +4,10 @@
  * a journal, and nothing else may say "saved on this device" than {@link Journal.kept}.
  */
 import { logFailure } from "@/lib/failure";
-import type { PageAct } from "../acts";
+import type { Erased, PageAct } from "../acts";
 import {
   type Handed,
+  type JournalAct,
   type JournalChange,
   type JournalHead,
   type JournalLocks,
@@ -18,10 +19,7 @@ import {
 
 const logJournal = logFailure("keeperbook.journal");
 
-export interface Unsent {
-  readonly g: number;
-  readonly act: PageAct;
-}
+export type Unsent = Pick<JournalAct, "g" | "by" | "act">;
 
 /** A page's journal that no window has in hand any more. */
 export interface Orphan extends KeptJournal {
@@ -30,7 +28,7 @@ export interface Orphan extends KeptJournal {
 
 export type JournalStart = Omit<
   JournalHead,
-  "id" | "owner" | "handed" | "live" | "strays" | "changedMs"
+  "id" | "owner" | "handed" | "live" | "erased" | "strays" | "changedMs"
 >;
 
 export class Journal {
@@ -64,6 +62,7 @@ export class Journal {
     this.now = {
       handed: [],
       live: 0,
+      erased: {},
       strays: [],
       ...start,
       owner,
@@ -155,13 +154,15 @@ export class Journal {
       return { ...owed, gone: [...gone, journal] };
     }
     this.headKept = true;
-    const change: JournalChange = {
+    const change: { -readonly [K in keyof JournalChange]: JournalChange[K] } = {
       ...owed,
       heads: [this.now],
-      acts: this.acts.map(({ g, act }) => ({ journal, g, act })),
+      acts: this.acts.map((one) => ({ journal, ...one })),
     };
     if (stand === null) return change;
     this.textKept = true;
+    this.now = { ...this.now, erased: {} };
+    change.heads = [this.now];
     return { ...change, texts: [{ ...stand, id: journal }] };
   }
 
@@ -171,9 +172,10 @@ export class Journal {
     if (typed !== null) this.acts.pop();
     this.last += 1;
     const g = this.last;
-    this.acts.push({ g, act: typed?.act ?? act });
+    const one: Unsent = { g, by: this.now.writer, act: typed?.act ?? act };
+    this.acts.push(one);
     const journal = this.now.id;
-    let change: JournalChange = { acts: [{ journal, g, act: typed?.act ?? act }] };
+    let change: JournalChange = { acts: [{ journal, ...one }] };
     if (typed !== null) {
       change = { ...change, arrived: { journal, since: typed.g - 1, g: typed.g } };
     }
@@ -189,7 +191,8 @@ export class Journal {
     }
     if (!this.textKept) {
       this.textKept = true;
-      change = { ...change, texts: [{ ...before, id: journal }] };
+      this.now = { ...this.now, erased: {} };
+      change = { ...change, heads: [this.now], texts: [{ ...before, id: journal }] };
     }
     void this.commit(change, g);
   }
@@ -207,7 +210,7 @@ export class Journal {
     const box = was.id === now.id && was.after !== null && was.after.line.startsWith("<div");
     if (!box || was.before === null || was.after?.line !== now.before?.line) return null;
     if (now.after === null || this.mayBeThere(last.g)) return null;
-    return { g: last.g, act: { elements: [{ ...now, before: was.before }] } };
+    return { ...last, act: { elements: [{ ...now, before: was.before }] } };
   }
 
   /** The whole page as it is now: where a page without a file, or with a deleted one, is found again. */
@@ -282,6 +285,13 @@ export class Journal {
     void this.writeHead();
   }
 
+  /** These were seen to go from the page, each at its revision. */
+  saw(erased: Erased): void {
+    if (!this.holdsWork || !this.textKept) return;
+    this.now = { ...this.now, erased: { ...this.now.erased, ...erased } };
+    void this.writeHead();
+  }
+
   /** What the drive answered about the bytes of `g`; `null`: it did not take them. */
   handed(g: number, answer: Pick<Handed, "contentId" | "how"> | null): void {
     // Bytes given earlier are still out there, of the same acts too: that these were refused says nothing of a try whose
@@ -351,7 +361,7 @@ export class Journal {
     for (const orphan of orphans) {
       const shift = this.last;
       const most = orphan.acts.reduce((g, one) => Math.max(g, one.g), 0);
-      for (const { g, act } of orphan.acts) this.acts.push({ g: shift + g, act });
+      for (const { g, by, act } of orphan.acts) this.acts.push({ g: shift + g, by, act });
       this.last = shift + most;
       taken.set(orphan, shift);
       const { handed, strays, live } = orphan.head;

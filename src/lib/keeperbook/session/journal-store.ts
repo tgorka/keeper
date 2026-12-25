@@ -45,6 +45,8 @@ export interface JournalHead {
   readonly handed: readonly Handed[];
   /** Acts up to this one were given to a live file: they may be in any text that comes from now on. */
   readonly live: number;
+  /** What went from the page since its kept text was written, by whoever: that text does not bring it back. */
+  readonly erased: Erased;
   /** Contents that came back as a conflict copy, or may yet: known by exactly these bytes. */
   readonly strays: readonly string[];
   readonly changedMs: number;
@@ -54,6 +56,8 @@ export interface JournalAct {
   readonly journal: string;
   /** The generation: acts are numbered as they were done. */
   readonly g: number;
+  /** The writer that did it, whose journal it was at first. */
+  readonly by: string;
   readonly act: PageAct;
 }
 

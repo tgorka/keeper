@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import { actBetween, type PageAct, replay, together } from "./acts";
 import { pageWords, parsePage } from "./format";
 import { createPageModel } from "./page-model";
+import { randomFrom } from "./page-model-harness";
 import { band, page, pid, stroke, strokeElement, words } from "./session/page-fixture";
 import type { PageElement, PageModel, PageOp } from "./types";
+import { carryOver } from "./words";
 
 const red = (text = "red", ...more: string[]) =>
   page([band("b1", words("t", text), ...more), band("b2")]);
@@ -174,6 +176,78 @@ describe("two texts nobody can order", () => {
     expect(together(live, live)).toBe(live);
   });
 
+  it("write no letter twice and lose none, whatever part of the typing arrived, among what others type", () => {
+    const LETTERS = "aaeeinnrsstt  ";
+    const [twice, lost]: [string[], string[]] = [[], []];
+    const box = (html: string) => page([band("b1", words("t1", html))]);
+    const wordsOf = (text: string) => {
+      const found = parsePage(text).elements.get(pid("t1"));
+      return found?.type === "text" ? found.html : "";
+    };
+    for (let round = 0; round < 1_500; round += 1) {
+      const random = randomFrom(round);
+      const letter = () => LETTERS[Math.floor(random() * LETTERS.length)];
+      const some = (count: number) => Array.from({ length: count }, letter).join("");
+      const start = `m${some(4 + Math.floor(random() * 20))}m`;
+      /** Typed at one place of a text, letter by letter, now and then one taken back. */
+      const typing = (from: string, count: number) => {
+        const steps: string[] = [from];
+        let [text, at, mine] = [from, 1 + Math.floor(random() * (from.length - 1)), 0];
+        for (let i = 0; i < count; i += 1) {
+          if (mine > 0 && random() < 0.15) {
+            text = text.slice(0, at - 1) + text.slice(at);
+            at -= 1;
+            mine -= 1;
+          } else {
+            text = text.slice(0, at) + letter() + text.slice(at);
+            at += 1;
+            mine += 1;
+          }
+          steps.push(text);
+        }
+        return steps;
+      };
+      const mine = typing(start, 1 + Math.floor(random() * 12));
+      const theirs = typing(start, Math.floor(random() * 6)).pop() ?? start;
+      const onto = (text: string) => carryOver([...start], [...text], [...theirs]).join("");
+      const arrived = Math.floor(random() * mine.length);
+      const acts = mine.slice(1).map((text, at) => {
+        const [was, is] = [mine[at], text].map((html) => parsePage(box(html)));
+        return actBetween(was, is, null);
+      });
+      const why = `round ${round}: ${JSON.stringify({ mine, theirs, arrived })}`;
+      const done = wordsOf(replay(box(onto(mine[arrived])), acts));
+      const whole = onto(mine[mine.length - 1]);
+      const count = (text: string, one: string) => text.split(one).length;
+      for (const one of new Set(whole + done)) {
+        const [is, was] = [count(done, one), count(whole, one)];
+        if (is > was) twice.push(why);
+        if (is >= was) continue;
+        // Only where the other typed the same letter there: one of the two stands for both.
+        expect(count(theirs, one), why).toBeGreaterThan(count(start, one));
+        lost.push(why);
+      }
+    }
+    expect(twice).toEqual([]);
+    expect(lost.length).toBeLessThan(60);
+  });
+
+  it("put a new word beside one that begins alike, never inside it", () => {
+    const typed = (from: string, to: string, onto: string) => {
+      const [was, is] = [from, to].map((html) => parsePage(page([band("b1", words("t1", html))])));
+      const box = parsePage(
+        replay(page([band("b1", words("t1", onto))]), [actBetween(was, is, null)]),
+      ).elements.get(pid("t1"));
+      return box?.type === "text" ? box.html : "";
+    };
+    expect(typed("red wine", "red wind wine", "red old wine cellar")).toBe(
+      "red wind old wine cellar",
+    );
+    expect(typed("wine", "wind wine", "wine wine")).toBe("wind wine wine");
+    // Both typed on in one word: its letters are brought together.
+    expect(typed("red", "reds", "bred")).toBe("breds");
+  });
+
   it("join words as words: the one that holds the other, else both", () => {
     const joined = (theirs: string, mine: string) => {
       const box = parsePage(
@@ -185,6 +259,9 @@ describe("two texts nobody can order", () => {
     expect(joined("red peer wine", "red pee")).toBe("red peer wine");
     expect(joined("red cat sits", "red dog sits")).toBe("red cat dog sits");
     expect(joined("cat", "dog")).toBe("cat dog");
+    // Its letters stand there in this order, and it is lost all the same.
+    expect(joined("red one", "red ocean and me")).toBe("red one ocean and me");
+    expect(joined("a", "cat")).toBe("a cat");
     expect(joined("a <b>bold</b> one", "a <b>bold</b> one more")).toBe("a <b>bold</b> one more");
   });
 

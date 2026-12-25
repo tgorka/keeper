@@ -637,6 +637,8 @@ export class LiveFileSession {
     }
     this.wantImmediateFlush = true;
     await this.triggerPump(true);
+    // The round that was under way had ended already, only not said so yet: this asks for one more.
+    if (this.wantImmediateFlush) await this.triggerPump(true);
   }
 
   /**
@@ -737,6 +739,8 @@ export class LiveFileSession {
             logFailure("files.live_flush")(error);
           }
           this.takeHeldEvent();
+          // Written, or asked to be flushed, while that answer was out: nobody else would send it.
+          if (this.collab.hasUnsent || this.wantImmediateFlush) continue;
         }
         break;
       }
