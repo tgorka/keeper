@@ -16,18 +16,20 @@ use std::collections::BTreeSet;
 
 use keeper_files_api::drive_file::DEFAULT_UNTRUSTED;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use ts_rs::TS;
-use ulid::Ulid;
 
-use super::agentd::DrivePin;
-use super::drive::{self, DriveDecl};
-use super::home::{not_local_bot, serves_local_models, BotRef};
-use super::mount::pin_matches;
+pub use keeper_agents::seed::{
+    derived_session_id, main_session_id, steward_session_id, AgentSeedBotVm,
+};
+
 use crate::bots::chat::{effort_refusal, Effort};
 use crate::bots::store::ProviderRow;
 use crate::bots::Bot;
 use crate::bots::ProviderKind;
+use keeper_agents::agentd::DrivePin;
+use keeper_agents::drive::{self, DriveDecl};
+use keeper_agents::home::{not_local_bot, serves_local_models, BotRef};
+use keeper_agents::mount::pin_matches;
 
 const README: &str = include_str!("zone/README.md");
 const RULES: &str = include_str!("zone/AGENTS.md");
@@ -484,33 +486,11 @@ pub fn from_template(
         .map(|(rel, text)| SeedFile {
             path: format!("{id}/{rel}"),
             text: match soul {
-                Some(soul) if rel == super::soul::FILE_NAME => soul.to_owned(),
+                Some(soul) if rel == keeper_agents::soul::FILE_NAME => soul.to_owned(),
                 _ => expand(text),
             },
         })
         .collect()
-}
-
-/// The id of a proxy's `main` session in `drive`: derived from (drive,
-/// agent, `main`), so every run of `agents init` and every host names the
-/// same session (AD-368's caller-supplied id).
-pub fn main_session_id(drive: &str, agent: &str) -> Ulid {
-    derived_session_id(drive, agent, "main")
-}
-
-/// The id of a steward's own `duty` session (`triage`, `harvest`) in
-/// `drive`, derived as [`main_session_id`] is, so every start of every host
-/// serving her names the same one (R66).
-pub fn steward_session_id(drive: &str, agent: &str, duty: &str) -> Ulid {
-    derived_session_id(drive, agent, duty)
-}
-
-pub(crate) fn derived_session_id(drive: &str, agent: &str, name: &str) -> Ulid {
-    let digest =
-        Sha256::digest(format!("keeper.agents.session\n{drive}\n{agent}\n{name}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    Ulid::from_bytes(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -528,21 +508,6 @@ pub struct AgentSeedAgentVm {
     pub kind: String,
     /// The drive the agent's soul was written for.
     pub home_drive: String,
-}
-
-/// A bot the person may run the seeded agents on: one of their own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct AgentSeedBotVm {
-    /// `bot:{kind}:{base}#{target}`: what the request carries back.
-    pub reference: String,
-    /// The bot's name.
-    pub name: String,
-    /// Its provider's name.
-    pub provider: String,
-    /// The levels its kind is sent, lowest first (R382); empty: none.
-    pub efforts: Vec<Effort>,
 }
 
 /// A synced folder that keeps agents (`[folder.agents]`), with what the form

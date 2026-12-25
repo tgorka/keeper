@@ -5550,6 +5550,7 @@ mod tests {
         let mut sources = crate::forges::testing::sources();
         for sibling in [
             "keeper-notes",
+            "keeper-agents",
             "keeper-recordings",
             "keeper-matrix",
             "keeper-hq-client",

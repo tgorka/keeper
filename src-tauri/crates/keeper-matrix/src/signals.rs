@@ -324,6 +324,7 @@ mod tests {
         collect_rs(&ipc_src, &mut sources);
         for sibling in [
             "keeper-notes",
+            "keeper-agents",
             "keeper-recordings",
             "keeper-oidc",
             "keeper-telemetry",

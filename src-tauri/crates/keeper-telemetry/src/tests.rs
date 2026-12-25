@@ -657,6 +657,8 @@ fn agent_target_lines_leave_without_their_message() {
         tracing::warn!(target: "keeper::sync", "push held for PUBLIC_VISIBLE");
         tracing::warn!(target: "keeper_replica", why = "PRIVATE_SENTINEL", "agents server not reached");
         tracing::warn!(target: "keeper_hq_client::spoken", error = "PRIVATE_SENTINEL", "a provider error");
+        tracing::warn!(target: "keeper_agents::run", error = "PRIVATE_SENTINEL", "a provider error");
+        tracing::warn!(target: "keeper_core::bots::tools", error = "PRIVATE_SENTINEL", "a provider error");
     });
     telemetry.capture_log(
         LogSite {
@@ -668,13 +670,15 @@ fn agent_target_lines_leave_without_their_message() {
         "tool read 60-sessions/active/plan: PRIVATE_SENTINEL error=\"provider error\"".to_owned(),
     );
     let payloads = queued_payloads(&telemetry);
-    assert_eq!(payloads.len(), 6);
+    assert_eq!(payloads.len(), 8);
     for payload in [
         &payloads[0],
         &payloads[1],
         &payloads[3],
         &payloads[4],
         &payloads[5],
+        &payloads[6],
+        &payloads[7],
     ] {
         assert!(!payload.contains("PRIVATE_SENTINEL"), "{payload}");
         assert!(!payload.contains("60-sessions"), "{payload}");
@@ -686,8 +690,27 @@ fn agent_target_lines_leave_without_their_message() {
     assert!(payloads[1].contains("\"keeper_core::hq::spoken\""));
     assert!(payloads[3].contains("\"keeper_replica\""));
     assert!(payloads[4].contains("\"keeper_hq_client::spoken\""));
-    assert!(payloads[5].contains("\"keeper_agent::tools\""));
+    assert!(payloads[5].contains("\"keeper_agents::run\""));
+    assert!(payloads[6].contains("\"keeper_core::bots::tools\""));
+    assert!(payloads[7].contains("\"keeper_agent::tools\""));
     assert!(payloads[2].contains("push held for PUBLIC_VISIBLE"));
+
+    // Exact boundary matching: bare and `::`-scoped targets match; look-alike suffixes do not.
+    assert!(is_agent_target("keeper_agent"));
+    assert!(is_agent_target("keeper_agent::tools"));
+    assert!(is_agent_target("keeper_agents"));
+    assert!(is_agent_target("keeper_agents::run"));
+    assert!(is_agent_target("keeper_core::agents"));
+    assert!(is_agent_target("keeper_core::agents::index"));
+    assert!(is_agent_target("keeper_core::bots"));
+    assert!(is_agent_target("keeper_core::bots::tools"));
+    assert!(is_agent_target("keeper_lib::hq"));
+    assert!(is_agent_target("keeper_lib::hq_ipc"));
+    assert!(is_agent_target("keeper_lib::hq_blob_protocol"));
+    assert!(!is_agent_target("keeper_agent_other"));
+    assert!(!is_agent_target("keeper_agents_other"));
+    assert!(!is_agent_target("keeper_core::agents_cleanup"));
+    assert!(!is_agent_target("keeper_lib::hqx"));
 }
 
 /// R1082-03: the shell's agents-server lines stay home too. A spoken

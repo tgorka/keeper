@@ -8,18 +8,9 @@
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::naming::slug;
 
-/// The zone subfolder that holds running sessions.
-pub const ACTIVE_DIR: &str = "active";
-/// The zone subfolder that holds finished sessions, filed by close year.
-pub const ARCHIVE_DIR: &str = "archive";
+pub use keeper_agents::session_constants::{ACTIVE_DIR, ARCHIVE_DIR, ARTIFACTS_DIR, WORKSPACE_DIR};
 /// The zone's template skeleton. Never a session; copied verbatim on create.
 pub const TEMPLATE_DIR: &str = "_template";
-/// The session subtree that is scratch: unversioned, unsynced, read-only to
-/// keeper (AD-113). Spelled once so the refusal and the freshness split cannot
-/// disagree about which directory they mean.
-pub const WORKSPACE_DIR: &str = "workspace";
-/// The session subtree holding promoted output — versioned and synced.
-pub const ARTIFACTS_DIR: &str = "artifacts";
 /// The session subtree holding the files a person sent into an agent's
 /// room, as they sent them (story 101.2) — versioned and synced, written by
 /// the agent's host and never by the agent.

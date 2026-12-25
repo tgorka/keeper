@@ -10,6 +10,8 @@
 //! claim rules, setup QR, loopback listener, and attempt cancellation live in
 //! `keeper-oidc`.
 
+use std::time::Duration;
+
 pub mod descriptor;
 pub mod device_state;
 pub mod layout;
@@ -18,6 +20,18 @@ pub mod manifest;
 pub mod session;
 pub mod settings_sync;
 pub mod state;
+
+/// The account's HTTP client: discovery, token, UserInfo and the descriptor's
+/// fetch. It follows no redirects — a descriptor or token endpoint that
+/// redirects is refused, not followed.
+pub fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|error| format!("could not build the account's HTTP client: {error}"))
+}
 
 /// Why an account operation did not happen, sorted by what the person can do
 /// about it. Every message is a finished, secret-free sentence.

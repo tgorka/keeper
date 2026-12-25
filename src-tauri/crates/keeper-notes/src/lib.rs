@@ -9,8 +9,8 @@
 //! (AD-56). That split is the reason this phase is testable at all: every rule
 //! below is exercised over `&str` inputs, with no vault, no tokio and no Tauri.
 //!
-//! [`search_index`] owns the vault's disposable SQLite search index (AD-261).
-//! [`derivation`] uses separate scoped indexes for revisioned inputs. Both
+//! `search_index` owns the vault's disposable SQLite search index (AD-261).
+//! `derivation` uses separate scoped indexes for revisioned inputs. Both
 //! work only from text the caller supplies and never read a source file.
 
 pub mod attach;
@@ -18,9 +18,12 @@ pub mod chunk;
 pub mod counts;
 pub mod csv;
 pub mod default_spaces;
+#[cfg(feature = "sqlite")]
 pub mod derivation;
+#[cfg(feature = "sqlite")]
 pub mod derivation_sync;
 pub mod embed;
+#[cfg(feature = "sqlite")]
 pub mod evidence;
 pub mod export;
 pub mod file_kind;
@@ -40,9 +43,11 @@ pub mod outline;
 pub mod prompt;
 pub mod query;
 pub mod rail;
+#[cfg(feature = "sqlite")]
 pub mod ranking;
 pub mod recording_note;
 pub mod search;
+#[cfg(feature = "sqlite")]
 pub mod search_index;
 pub mod seed;
 pub mod service_files;

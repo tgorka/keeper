@@ -19,7 +19,7 @@
 use std::io::Read as _;
 use std::path::Path;
 
-use keeper_core::agents::knowledge;
+use keeper_agents::knowledge;
 use keeper_core::sessions::model::{ARTIFACTS_DIR, README};
 use keeper_core::sessions::offer::{
     self as offers, ArtifactOfferVm, ChoiceVm, NoteTextVm, PanelIntentVm, VaultCopyVm,

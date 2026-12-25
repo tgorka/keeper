@@ -51,8 +51,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::grant::{Effect, GrantVerdict, ToolTarget};
-use crate::agents::tier::Classification;
 use crate::error::{CoreError, PlatformError};
+use keeper_agents::tier::Classification;
 
 /// How long a contended writer waits for the write lock — [`super::store`]'s
 /// timeout, for its reason.
@@ -652,15 +652,15 @@ mod tests {
             grant_id: "g".to_owned(),
             reason: "asks",
         };
-        let classified = crate::agents::tier::classify(
-            crate::agents::tier::AgentTool::DriveWrite,
-            &crate::agents::tier::CallFacts::default(),
-            &crate::agents::tier::Context {
+        let classified = keeper_agents::tier::classify(
+            keeper_agents::tier::AgentTool::DriveWrite,
+            &keeper_agents::tier::CallFacts::default(),
+            &keeper_agents::tier::Context {
                 delegated: true,
                 unattended: true,
-                integrity: crate::agents::label::Integrity::Agent,
+                integrity: keeper_agents::label::Integrity::Agent,
                 via_kvm: false,
-                grant: Some(crate::agents::tier::GrantWord::Ask),
+                grant: Some(keeper_agents::tier::GrantWord::Ask),
             },
         );
         let intent = |classified| AuditIntent {

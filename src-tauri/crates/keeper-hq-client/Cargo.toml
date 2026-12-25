@@ -21,6 +21,7 @@ optional = true
 
 [dependencies]
 anyhow = { version = "1", optional = true }
+keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
 keeper-recordings = { path = "../keeper-recordings", optional = true }

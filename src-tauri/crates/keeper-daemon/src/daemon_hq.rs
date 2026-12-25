@@ -19,6 +19,12 @@
 //!   creates or migrates it).
 //! - [`DaemonHq`] builds the `Hq`, checks the credential once
 //!   ([`preflight`]), and starts it in the background.
+//! - The organisation account is the window's own (D-102): the descriptor it
+//!   writes ([`Descriptor`]) and the session it keeps in the secret store, so
+//!   the `Hq` here signs this device in, renews that and adopts a lapsed
+//!   device by core's one set of rules (`keeper_hq_client::signin`). Signing
+//!   a person in or out stays the window's, which says so
+//!   (`hq_account_changed`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +33,9 @@ use std::time::Duration;
 
 use keeper_core::config::{AccountLayers, AppLayers, LayerSource, LayerTier, SettingOverride};
 use keeper_core::error::{CoreError, PlatformError};
+use keeper_core::org_account::descriptor::{self, AccountDescriptor};
 use keeper_core::platform::Platform;
+use keeper_hq_client::signin::OrgAccount;
 use keeper_hq_client::{DeviceHosts, Hq};
 use keeper_ports::server::ServerUrl;
 use tokio::sync::watch;
@@ -217,6 +225,41 @@ pub fn device_hosts(data_dir: &Path) -> DeviceHosts {
     DeviceHosts { system, name }
 }
 
+/// The account's descriptor as `keeperd` reads it: the file keeper's window
+/// writes ([`descriptor::path_in`]), read at every question and never kept.
+/// A session belongs to the descriptor it was made under and is deleted under
+/// another (`session::load_bound_session`), so one remembered from before the
+/// person set up another account would cost them their new sign-in.
+struct Descriptor {
+    path: PathBuf,
+    /// Why it did not read, said once until that changes.
+    fault: std::sync::Mutex<Option<String>>,
+}
+
+impl Descriptor {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            fault: std::sync::Mutex::default(),
+        }
+    }
+
+    fn read(&self) -> Option<AccountDescriptor> {
+        let (found, fault) = match descriptor::load(&self.path) {
+            Ok(found) => (found, None),
+            Err(fault) => (None, Some(fault.to_string())),
+        };
+        let mut said = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        if *said != fault {
+            if let Some(fault) = &fault {
+                tracing::warn!(target: "keeper::daemon", %fault, "the account's descriptor does not read; this device signs in to its agents server once it does");
+            }
+            *said = fault;
+        }
+        found
+    }
+}
+
 /// What the credential check found ([`preflight`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preflight {
@@ -334,26 +377,41 @@ pub struct DaemonHq {
 }
 
 impl DaemonHq {
-    /// The `Hq` over `data_dir` with this install's secret store, built but
-    /// not started ([`Self::start`]). Building touches no file.
+    /// The `Hq` over `data_dir` with this install's secret store and account,
+    /// built but not started ([`Self::start`]). Building touches no file.
     #[must_use]
     pub fn open(data_dir: &Path) -> Self {
-        Self::open_with(data_dir, crate::secrets::this_install())
+        Self::open_with(
+            data_dir,
+            crate::secrets::this_install(),
+            descriptor::path_in(dirs::home_dir().as_deref(), data_dir),
+        )
     }
 
-    /// [`Self::open`] over `secrets`.
+    /// [`Self::open`] over `secrets` and the account whose descriptor is at
+    /// `account_toml` (no such file: no account).
     #[must_use]
-    pub fn open_with(data_dir: &Path, secrets: Arc<dyn Secrets>) -> Self {
+    pub fn open_with(data_dir: &Path, secrets: Arc<dyn Secrets>, account_toml: PathBuf) -> Self {
         let platform = Arc::new(DaemonPlatform::new(
             data_dir.to_path_buf(),
             Arc::clone(&secrets),
+        ));
+        let descriptor = Descriptor::new(account_toml);
+        let http = std::sync::OnceLock::new();
+        let account = Arc::new(OrgAccount::new(
+            Arc::clone(&platform) as Arc<dyn Platform>,
+            move || descriptor.read(),
+            move || {
+                http.get_or_init(keeper_core::org_account::http_client)
+                    .clone()
+            },
         ));
         let hosts_dir = data_dir.to_path_buf();
         let hq = Hq::new(
             platform,
             Arc::new(keeper_replica::SyncularOpener),
             Arc::new(keeper_hq_client::routes::HttpRoutes::new()),
-            Arc::new(keeper_hq_client::signin::NoAccount),
+            account,
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );
@@ -527,7 +585,8 @@ impl DaemonHq {
     /// Stop the `Hq`: the credential check and its retries end at once, a
     /// start in progress finishes and no start runs after this, the start's
     /// task is ended, and every replica the `Hq` opened is closed before
-    /// this returns (INV-1, security review finding 1).
+    /// this returns (INV-1, security review finding 1). [`Self::settle`] comes
+    /// after.
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
         *self.gate.lock().await = true;
@@ -541,6 +600,12 @@ impl DaemonHq {
             let _ = task.await;
         }
         self.hq.shutdown().await;
+    }
+
+    /// Wait until what was sent to sign this device in is answered and kept
+    /// ([`Hq::settle`]); the caller bounds it.
+    pub async fn settle(&self) {
+        self.hq.settle().await;
     }
 }
 

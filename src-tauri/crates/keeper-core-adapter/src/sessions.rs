@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use keeper_core::bots::chat::Effort;
+use keeper_agents::bots::chat::Effort;
 use keeper_hq_client::approvals::{self, Refusals};
 use keeper_hq_client::sessions::{self, AgentSessionRef};
 use keeper_hq_client::settings::{AgentSettingsChange, AgentSettingsPick};

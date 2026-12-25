@@ -43,7 +43,7 @@ export interface Fixture {
  * added here says why.
  */
 export const FIXTURES: Readonly<Record<string, Fixture>> = {
-  "src-tauri/crates/keeper-core/src/agents/redact.rs": {
+  "src-tauri/crates/keeper-agents/src/redact.rs": {
     lines: [
       "2e006af7974db488a61caac8f278d8ee95e18793d8fd34469c246f478c05472a",
       "a2ccf55e41550655671b605b5f64bbb7e9af67a5d7d14d77470d74df5608186a",

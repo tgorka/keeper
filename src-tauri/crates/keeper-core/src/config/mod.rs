@@ -2722,16 +2722,16 @@ mod tests {
     fn every_keeper_file_names_its_first_unknown_key_in_key_order() {
         let two = "zeta = 1\nalpha = 2\n";
         assert_eq!(
-            crate::agents::drive::parse(two)
+            keeper_agents::drive::parse(two)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
             Err("_drive.toml has `alpha`, which is not one of its keys.".to_owned())
         );
-        let session = crate::agents::session::parse_session_agent_toml(two)
+        let session = keeper_agents::session::parse_session_agent_toml(two)
             .map(|_| ())
             .expect_err("refused");
         assert!(
-            matches!(&session, crate::agents::session::SessionRefusal::UnknownKey { key } if key == "alpha"),
+            matches!(&session, keeper_agents::session::SessionRefusal::UnknownKey { key } if key == "alpha"),
             "{session:?}"
         );
         let block = keeper_notes::media_block::parse(two)
@@ -2741,7 +2741,7 @@ mod tests {
             matches!(&block, keeper_notes::media_block::BlockRefusal::UnknownKey { key } if key == "alpha"),
             "{block:?}"
         );
-        let agentd = crate::agents::agentd::AgentdConfig::parse(&format!("version = 1\n{two}"))
+        let agentd = keeper_agents::agentd::AgentdConfig::parse(&format!("version = 1\n{two}"))
             .map(|_| ())
             .expect_err("refused")
             .to_string();

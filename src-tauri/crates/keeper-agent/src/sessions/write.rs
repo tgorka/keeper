@@ -428,7 +428,7 @@ pub fn publish_generation(
             .map(|(name, content)| {
                 (
                     name.clone(),
-                    keeper_core::agents::approval::sha256_hex(content.as_bytes()),
+                    keeper_agents::approval::sha256_hex(content.as_bytes()),
                 )
             })
             .collect(),

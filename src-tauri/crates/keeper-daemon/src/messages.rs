@@ -74,9 +74,7 @@ struct KeeperRedactor;
 
 impl Redactor for KeeperRedactor {
     fn finds_a_secret(&self, text: &str) -> bool {
-        !keeper_core::agents::redact::redact_secrets(text)
-            .found
-            .is_empty()
+        !keeper_agents::redact::redact_secrets(text).found.is_empty()
     }
 }
 

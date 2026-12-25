@@ -280,10 +280,9 @@ pub fn fits(row: &Map<String, Value>, call: Option<&Map<String, Value>>) -> bool
     let (tool, args) = call
         .map(|call| (text(call, "name"), json_column(call, "args")))
         .unwrap_or_default();
-    let prompt = keeper_core::agents::mcp::decode(tool)
-        .is_some_and(|(_, verb)| PROMPT_VERBS.contains(&verb));
-    let networked =
-        tool == keeper_core::agents::run::RUN && args["network"].as_bool() == Some(true);
+    let prompt =
+        keeper_agents::mcp::decode(tool).is_some_and(|(_, verb)| PROMPT_VERBS.contains(&verb));
+    let networked = tool == keeper_agents::run::RUN && args["network"].as_bool() == Some(true);
     tier_of(row).is_some_and(|tier| tier < 4)
         && opt_text(row, "tool_call_id").is_some()
         && !prompt

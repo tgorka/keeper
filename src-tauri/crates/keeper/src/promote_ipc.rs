@@ -194,7 +194,7 @@ fn reviewing_person(
         .map(|decl| decl.owner.to_string());
     let person = keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
         .map_err(|refusal| refusal.to_string())?;
-    keeper_core::agents::knowledge::reviewer(&person)
+    keeper_agents::knowledge::reviewer(&person)
         .ok_or_else(|| format!("{person} is not a Matrix user id."))
 }
 
@@ -330,7 +330,7 @@ pub async fn sessions_promote_to(
         use keeper_agent::sessions::verbs::VerbError;
         let person = match reviewing_person(&data_dir, &drive) {
             Ok(person) => Some(person),
-            Err(why) if keeper_core::agents::knowledge::is_note(&source) => {
+            Err(why) if keeper_agents::knowledge::is_note(&source) => {
                 return Err(VerbError::Refused(why))
             }
             Err(_) => None,

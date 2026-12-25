@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 keeper-paths = { path = "../keeper-paths" }
 keeper-folder = { path = "../keeper-folder" }
+keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
 tracing = { workspace = true }

@@ -451,6 +451,7 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
         Arc::new(ShellChannel::connect(stream, &own_digest(), first.clone(), window).await?);
     let _ = CHANNEL.set(Arc::clone(&channel));
     tracing::info!(target: "keeper::shell", modules = ?first.modules, "keeper's window attached to keeper's background service");
+    crate::hq_ipc::account_changed();
     // The ticked vaults are keeperd's: the notes keeperd relays reach its
     // ticked vaults this window holds. The domains, and their graph, are
     // keeperd's own (story E05 S1).

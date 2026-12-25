@@ -53,7 +53,7 @@ use crate::sessions::{
     self, authored, json as json_column, now_ms, object, page_key, read, text, AgentSessionRef,
 };
 use crate::{Hq, HqError};
-use keeper_core::agents::log::HeardReason;
+use keeper_agents::log::HeardReason;
 use keeper_core::vm::VoiceAgentTargetVm;
 use keeper_ports::RowOp;
 use keeper_ports::Source;

@@ -1,7 +1,7 @@
 /**
  * A photo a person picks for an agent, in a format a model is shown (story
  * 101.2, R444/05). A model is shown PNG, JPEG, WebP and GIF
- * (`keeper_core::bots::deliverable::IMAGE_MIMES`); a phone's HEIC or HEIF, or
+ * (`keeper_agents::bots::deliverable::IMAGE_MIMES`); a phone's HEIC or HEIF, or
  * any other picture, is re-encoded as JPEG here when this webview can decode
  * it. When it cannot, the original goes as it is, and the agent's host says in
  * the room that its format can't be shown to the model — never silence.

@@ -91,7 +91,7 @@ struct KeeperRedactor;
 
 impl Redactor for KeeperRedactor {
     fn redact(&self, text: &str) -> Redacted {
-        let redacted = keeper_core::agents::redact::redact_secrets(text);
+        let redacted = keeper_agents::redact::redact_secrets(text);
         Redacted {
             count: u32::try_from(redacted.found.len()).unwrap_or(u32::MAX),
             text: redacted.text,

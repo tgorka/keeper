@@ -415,7 +415,7 @@ pub struct SessionTaskVm {
     /// Who works the card and where, when it carries any agent key (AD-386):
     /// `run:` is the agent's run, never a column — the card sits where its
     /// `status:` puts it.
-    pub agent: Option<crate::agents::card::CardAgentVm>,
+    pub agent: Option<keeper_agents::card::CardAgentVm>,
 }
 
 /// What a card move came to (98.2, R346): `sessions_task_move`'s answer.

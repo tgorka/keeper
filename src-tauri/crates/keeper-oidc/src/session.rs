@@ -1,11 +1,9 @@
-//! Forge keychain items and per-item refresh locking used exclusively by
-//! `keeper-oidc` (AD-310, AD-312).
-
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+//! The forge's keychain item, used exclusively by `keeper-oidc` (AD-310,
+//! AD-312). Who may refresh, replace or delete it now is
+//! [`keeper_core::org_account::session::hold`]'s to say, as for the session.
 
 use keeper_core::org_account::descriptor::{AccountDescriptor, ForgeOauth, RepoAuthConfig};
-use keeper_core::org_account::session::Binding;
+use keeper_core::org_account::session::{bound, Binding};
 use keeper_core::org_account::AccountError;
 use keeper_core::platform::Platform;
 use serde::{Deserialize, Serialize};
@@ -72,18 +70,6 @@ pub(crate) fn load_forge(
     })
 }
 
-pub(crate) fn store_forge(
-    platform: &dyn Platform,
-    account_id: &str,
-    forge: &StoredForge,
-) -> Result<(), AccountError> {
-    let raw = serde_json::to_string(forge)
-        .map_err(|e| AccountError::Internal(format!("could not encode the session: {e}")))?;
-    platform
-        .keychain_set(&forge_key(account_id), &raw)
-        .map_err(keychain_error)
-}
-
 /// The forge item, when it was issued under `d`'s forge and repository.
 pub(crate) fn load_bound_forge(
     platform: &dyn Platform,
@@ -92,32 +78,14 @@ pub(crate) fn load_bound_forge(
     let RepoAuthConfig::Oauth(forge) = &d.config.auth else {
         return Ok(None);
     };
-    let key = forge_key(&d.id);
-    let expected = Binding::forge(d, forge);
-    match load_forge(platform, &d.id)? {
-        Some(item) if item.binding != expected => {
-            tracing::warn!(item = %key, "keychain item belongs to another sign-in setup; deleted");
-            platform.keychain_delete(&key).map_err(keychain_error)?;
-            Err(AccountError::NeedsSignIn(
-                "Reconnect the repository.".to_owned(),
-            ))
-        }
-        other => Ok(other),
-    }
-}
-
-/// The per-keychain-item refresh lock.
-///
-/// Refresh tokens rotate on every provider keeper targets, and a rotated
-/// token replayed is a dead grant (authentik logs it as suspicious). Two
-/// concurrent refreshes of one item would therefore sign the person out, so
-/// every refresh of one item runs under this lock and re-reads the keychain
-/// once it holds it — the second caller finds the first caller's token.
-pub(crate) fn refresh_lock(item_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-        LazyLock::new(Default::default);
-    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(locks.entry(item_key.to_owned()).or_default())
+    bound(
+        platform,
+        &forge_key(&d.id),
+        load_forge(platform, &d.id)?,
+        |item| &item.binding,
+        &Binding::forge(d, forge),
+        "Reconnect the repository.",
+    )
 }
 
 #[cfg(test)]

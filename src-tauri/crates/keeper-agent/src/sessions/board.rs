@@ -117,10 +117,9 @@ pub fn detail(zone: &Path, row: SessionRowVm) -> SessionDetailVm {
     // looked, a bounded amount per open, and takes the cards from the pool
     // this detail already read rather than reading them again. A person's
     // session has no `agent.toml`, no log, no index row and no room.
-    let agent_toml =
-        std::fs::read_to_string(dir.join(keeper_core::agents::session::FILE_NAME)).ok();
+    let agent_toml = std::fs::read_to_string(dir.join(keeper_agents::session::FILE_NAME)).ok();
     let room = agent_toml.as_deref().and_then(|text| {
-        keeper_core::agents::session::parse_session_agent_toml(text)
+        keeper_agents::session::parse_session_agent_toml(text)
             .ok()
             .map(|agent| agent.room.to_string())
     });
@@ -164,13 +163,13 @@ pub fn detail(zone: &Path, row: SessionRowVm) -> SessionDetailVm {
             agent: sources
                 .iter()
                 .find(|source| source.rel == entry.rel)
-                .and_then(|source| keeper_core::agents::card::CardAgent::of_text(&source.text))
+                .and_then(|source| keeper_agents::card::CardAgent::of_text(&source.text))
                 .map(|card| {
                     let readable = card
                         .schedule
                         .as_deref()
                         .is_none_or(|raw| crate::schedule::Schedule::parse(raw).is_ok());
-                    keeper_core::agents::card::CardAgentVm::of(&card, readable, running_on, waiting)
+                    keeper_agents::card::CardAgentVm::of(&card, readable, running_on, waiting)
                 }),
         })
         .collect();

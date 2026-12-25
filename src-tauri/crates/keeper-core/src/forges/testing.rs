@@ -117,7 +117,7 @@ pub fn signed_in_account(
     p: &FakePlatform,
     extra: &str,
 ) -> crate::org_account::descriptor::AccountDescriptor {
-    use crate::org_account::session::{store_session, SessionDraft, StoredSession};
+    use crate::org_account::session::{session_key, try_hold, SessionDraft, StoredSession};
     let d = crate::org_account::descriptor::parse_json(&format!(
         r#"{{ "version": 1, "id": "acme", "name": "Acme",
              "auth": {{ "issuer": "https://id.acme.dev", "client_id": "keeper" }},
@@ -140,6 +140,9 @@ pub fn signed_in_account(
             sign_in: Some("seeded".to_owned()),
         },
     );
-    store_session(p, &d.id, &session).expect("seed session");
+    try_hold(p, &session_key(&d.id))
+        .expect("nobody's now")
+        .store(p, &session)
+        .expect("seed session");
     d
 }
