@@ -318,6 +318,8 @@ export class SessionPage extends Someone {
     // A window of its own, as after a start of the app: it knows nothing of the one before.
     const window = { alive: true };
     this.window = window;
+    // What the window before it left: with this a failure is replayed without a server.
+    this.core.note("journal", this.disk.kept);
     vi.resetModules();
     const { openPageSession } = await import("../session/open-page");
     const { target, reads } = this.core;

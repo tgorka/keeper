@@ -284,7 +284,12 @@ export class RealCore {
 
   note(what: string, body: unknown): void {
     if (!process.env.KEEPERBOOK_TRACE) return;
-    this.trace.push({ ms: Math.round(performance.now()), who: this.actor, what, body });
+    this.trace.push({
+      ms: Math.round(performance.now()),
+      who: this.actor,
+      what,
+      body: structuredClone(body),
+    });
   }
 
   private spawn(): Process {
