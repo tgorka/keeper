@@ -15,8 +15,8 @@ import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { type Erased, type PageAct, replay, type Stood, together } from "../acts";
-import { parsePage, readLine, writeElement } from "../format";
+import { type Erased, type PageAct, replay, revisionOf, type Stood, together } from "../acts";
+import { parsePage, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
 import { foldName, isConflictCopy } from "../page-name";
 import {
@@ -1448,11 +1448,6 @@ function withoutErased(act: PageAct, erased: Erased): PageAct {
   return act.elements.some(back)
     ? { ...act, elements: act.elements.filter((one) => !back(one)) }
     : act;
-}
-
-function revisionOf(line: string): number {
-  const token = readLine(line).tokens.find((one) => one.t === "element");
-  return token?.t === "element" ? token.rev : 0;
 }
 
 /** Whether an act did nothing but put something new on the page. */

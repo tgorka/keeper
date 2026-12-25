@@ -74,6 +74,12 @@ export function actBetween(
   return act;
 }
 
+/** The revision of the element on a line. */
+export function revisionOf(line: string): number {
+  const token = readLine(line).tokens.find((one) => one.t === "element");
+  return token?.t === "element" ? token.rev : 0;
+}
+
 /** The element of a line that was written down, in the band it stood in. */
 function read(kept: Stood | null): PageElement | null {
   if (kept === null) return null;
