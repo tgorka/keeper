@@ -29,25 +29,46 @@ import org.junit.runner.RunWith
 class KeeperbookWalkTest : KeeperOnDevice() {
   private val link: String? = InstrumentationRegistry.getArguments().getString("walkLink")
 
-  /** From a keeper nobody has used: the link leads out of the setup to the question, and a touch pairs. */
+  /** The link starts a keeper nobody has used: after the encryption choice comes its question, and here a no. */
   @Test
-  fun a_aPairingLinkPairsAnEmptyKeeper() {
+  fun a0_aPairingLinkThatStartsKeeperEndsAtItsQuestion() {
     assumeNotNull(link)
-    tap(KEEPER)
+    scan()
     page()
     until("the first start's question") { says("Encrypt your Matrix stores at rest") }
     touch("Continue")
+    until("the question whether to pair") { has(PAIR) }
+    assertTrue("no setup in front of it", !says("Welcome to keeper"))
+    picture("walk-0-cold-link")
+    touch("Not now")
+    until("the question is gone") { !has(PAIR) }
+    assertEquals("nothing was paired", "false", ask("first_run_setup_done", "{}"))
+  }
+
+  /** Android hands the link over again when the person comes back from the recent apps: it is not asked twice. */
+  @Test
+  fun a1_aNoIsNotAskedAboutAgain() {
+    assumeNotNull(link)
+    scan(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+    page()
+    until("the setup again") { says("Welcome to keeper") }
+    SystemClock.sleep(3_000)
+    assertTrue("no question", !has(PAIR) && says("Welcome to keeper"))
+  }
+
+  /** The link comes while the setup is open: it leads out of it to the question, and a touch pairs. */
+  @Test
+  fun a2_aPairingLinkDuringTheSetupPairs() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
     until("the welcome") { says("Welcome to keeper") }
-    app.startActivity(
-      Intent(Intent.ACTION_VIEW, Uri.parse(link))
-        .setPackage(app.packageName)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    )
-    until("the question whether to pair") { has("Pair this device") }
+    scan()
+    until("the question whether to pair") { has(PAIR) }
     picture("walk-1-pair")
-    touch("Pair this device")
+    touch(PAIR)
     until("a paired device", 60_000) {
-      !has("Pair this device") && ask("first_run_setup_done", "{}") == "true"
+      !has(PAIR) && ask("first_run_setup_done", "{}") == "true"
     }
     SystemClock.sleep(3_000)
     picture("walk-2-paired")
@@ -161,6 +182,16 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assertEquals("and it stays", "1", js("document.querySelectorAll('$BOX').length"))
   }
 
+  /** What a camera app sends for the code it read. */
+  private fun scan(more: Int = 0) {
+    app.startActivity(
+      Intent(Intent.ACTION_VIEW, Uri.parse(link))
+        .setPackage(app.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or more)
+    )
+    until("keeper in front") { front != null }
+  }
+
   // --- the glass --------------------------------------------------------------
 
   private fun has(label: String, enabled: Boolean = false) =
@@ -246,6 +277,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val PAIR = "Pair this device"
     const val BOX = "[role=textbox]"
     const val BUTTONS = "[...document.querySelectorAll('button')]"
     const val NAME = "((b) => (b.ariaLabel ?? b.innerText).trim())"
