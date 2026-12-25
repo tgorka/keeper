@@ -42,6 +42,8 @@ export class Journal {
   private broken = false;
   /** Raised when a write failed: what was under way then counts for nothing. */
   private round = 0;
+  /** The try before the present one, if nobody answered it. */
+  private unanswered: Handed | null = null;
   private headKept = false;
   private textKept = false;
   private writes: Promise<unknown> = Promise.resolve();
@@ -237,6 +239,7 @@ export class Journal {
   hand(g: number): Promise<boolean> {
     // Of bytes without an answer only the newest count: they hold what the others held.
     const handed = this.now.handed.filter(({ contentId }) => contentId !== null);
+    this.unanswered = this.now.handed.find(({ contentId }) => contentId === null) ?? null;
     this.now = {
       ...this.now,
       handed: [...handed, { g, since: 0, contentId: null, how: "sending" } as Handed],
@@ -260,10 +263,12 @@ export class Journal {
 
   /** What the drive answered about the bytes of `g`; `null`: it did not take them. */
   handed(g: number, answer: Pick<Handed, "contentId" | "how"> | null): void {
-    // Bytes given earlier, of the same acts too, are still out there.
+    // Bytes given earlier are still out there, of the same acts too: that these were refused says nothing of a try whose
+    // answer was lost. It may be what they were refused for.
     const rest = this.now.handed.filter(
       ({ contentId }) => contentId !== null && contentId !== answer?.contentId,
     );
+    if (this.unanswered !== null) rest.push(this.unanswered);
     this.now = {
       ...this.now,
       handed: answer === null ? rest : [...rest, { g, since: 0, ...answer }],
@@ -294,6 +299,7 @@ export class Journal {
     if (acts.length === this.acts.length && handed.length === this.now.handed.length) return;
     this.acts = acts;
     this.now = { ...this.now, handed };
+    if (this.unanswered !== null && this.unanswered.g <= g) this.unanswered = null;
     // The next act brings the page as it is then: one from before would hold what was erased since.
     this.textKept = false;
     // Failing, it leaves acts there that arrived: doing them again changes nothing.

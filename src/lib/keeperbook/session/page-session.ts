@@ -725,7 +725,8 @@ export class Page {
       this.rejoins += 1;
       await this.join();
     }
-    if (this.live === null && this.toSend) await this.save();
+    // Now, not at the next look: later nobody can tell what the file does not have yet from what was erased in it.
+    if (this.live === null) await this.save(this.toSend);
   }
 
   /** The file is gone: the page as it is here is all there is of it. */

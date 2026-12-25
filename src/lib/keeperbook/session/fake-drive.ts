@@ -320,8 +320,8 @@ export class FakeDrive {
     row.base = { text: file.text, revision: file.revision };
     if (next === row.text) return;
     row.text = next;
+    this.toldLive(id);
     if (next.length > this.liveMax) this.closeLive(id);
-    else this.toldLive(id);
   }
 
   /** The server saves a live text, and has it no more. */
