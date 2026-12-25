@@ -342,7 +342,9 @@ impl Files {
         layout: &Layout,
     ) -> Result<Self, FilesError> {
         let local = LocalStore::open(&layout.local_db, server, &source.database)?;
-        let _ = local.clear_left()?;
+        if local.left()?.is_some() {
+            let _ = local.clear_left()?;
+        }
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),

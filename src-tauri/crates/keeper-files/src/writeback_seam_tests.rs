@@ -1839,7 +1839,9 @@ fn a_round_and_a_pass_cost_what_is_here() {
     let (count, all) = (Arc::clone(&asked), Arc::clone(&over_all));
     dev._replica.listen(move |sql, _| {
         let entries = sql.contains("files_entries");
-        let one = sql.contains("parent_id = ?") || sql.contains("WHERE id = ?");
+        let one = sql.contains("parent_id = ?")
+            || sql.contains("WHERE id = ?")
+            || sql.contains("WHERE id IN (");
         count.fetch_add(usize::from(entries), Ordering::SeqCst);
         all.fetch_add(usize::from(entries && !one), Ordering::SeqCst);
         Ok(())

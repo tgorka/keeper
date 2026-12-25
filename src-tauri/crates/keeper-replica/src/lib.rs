@@ -1390,10 +1390,11 @@ impl Owner {
                 let outcome = self
                     .client
                     .set_window(&window_base(&base), &units)
-                    .map(|_| ())
                     .map_err(ReplicaError::Client);
-                self.dirty |= outcome.is_ok();
-                let _ = reply.send(outcome);
+                if let Ok(effects) = &outcome {
+                    self.dirty |= !matches!(effects.sync, SyncIntent::None);
+                }
+                let _ = reply.send(outcome.map(|_| ()));
             }
             Command::WindowState(base, reply) => {
                 let state = self
@@ -2078,6 +2079,55 @@ struct Remote {
     client_id: String,
 }
 
+const MAX_IDLE_READERS: usize = 4;
+
+struct ReaderPool {
+    path: String,
+    idle: Mutex<Vec<FileQuerySnapshotReader>>,
+}
+
+impl ReaderPool {
+    fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_reader<T, E>(
+        &self,
+        f: impl FnOnce(&mut FileQuerySnapshotReader) -> Result<T, E>,
+    ) -> Result<Result<T, E>, ReplicaError> {
+        let mut reader = {
+            let mut idle = self.idle.lock().map_err(|_| ReplicaError::Closed)?;
+            idle.pop()
+                .unwrap_or_else(|| FileQuerySnapshotReader::new(self.path.clone()))
+        };
+        let out = f(&mut reader);
+        // Never return a reader to the pool after an error: a failed SAVEPOINT
+        // rollback/release would leave an open read transaction blocking WAL checkpoints.
+        let overflow = if out.is_ok() {
+            match self.idle.lock() {
+                Ok(mut idle) if idle.len() < MAX_IDLE_READERS => {
+                    idle.push(reader);
+                    None
+                }
+                _ => Some(reader),
+            }
+        } else {
+            Some(reader)
+        };
+        drop(overflow);
+        Ok(out)
+    }
+
+    fn clear(&self) {
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.clear();
+        }
+    }
+}
+
 /// A replica whose owner thread runs [`Owner`].
 pub struct SyncularReplica {
     commands: Sender<Command>,
@@ -2085,7 +2135,7 @@ pub struct SyncularReplica {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// Set once the owner has returned from [`Owner::stop`].
     stopped: Arc<AtomicBool>,
-    reader: Mutex<FileQuerySnapshotReader>,
+    reader: ReaderPool,
     state: watch::Receiver<ReplicaState>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
@@ -2229,7 +2279,7 @@ impl SyncularReplica {
             gate,
             thread: Mutex::new(Some(thread)),
             stopped,
-            reader: Mutex::new(FileQuerySnapshotReader::new(path)),
+            reader: ReaderPool::new(path),
             state,
             remote,
             upload_refusals,
@@ -2372,9 +2422,9 @@ impl Replica for SyncularReplica {
             base: window_base(base),
             units: units.to_vec(),
         }];
-        let mut reader = self.reader.lock().map_err(|_| ReplicaError::Closed)?;
-        let snapshot = reader
-            .query_snapshot(sql, params, &coverage)
+        let snapshot = self
+            .reader
+            .with_reader(|reader| reader.query_snapshot(sql, params, &coverage))?
             .map_err(|failure| ReplicaError::Client(failure.to_string()))?;
         let incomplete = snapshot
             .coverage
@@ -2387,9 +2437,8 @@ impl Replica for SyncularReplica {
     }
 
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-        let mut reader = self.reader.lock().map_err(|_| ReplicaError::Closed)?;
-        reader
-            .query_snapshot(sql, params, &[])
+        self.reader
+            .with_reader(|reader| reader.query_snapshot(sql, params, &[]))?
             .map(|snapshot| snapshot.rows)
             .map_err(|failure| ReplicaError::Client(failure.to_string()))
     }
@@ -2448,9 +2497,9 @@ impl Replica for SyncularReplica {
     }
 
     fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
-        let mut reader = self.reader.lock().map_err(|_| ReplicaError::Closed)?;
-        let delivery = reader
-            .commit_delivery(commit_id)
+        let delivery = self
+            .reader
+            .with_reader(|reader| reader.commit_delivery(commit_id))?
             .map_err(|failure| ReplicaError::Client(failure.to_string()))?;
         Ok(match delivery {
             CommitDelivery::Pending { .. } => Delivery::Pending,
@@ -2728,6 +2777,7 @@ impl Replica for SyncularReplica {
 
     fn close(&self) {
         self.gate.store(false, Ordering::SeqCst);
+        self.reader.clear();
         let _ = self.commands.send(Command::Stop);
     }
 
@@ -2738,6 +2788,7 @@ impl Replica for SyncularReplica {
                 tracing::warn!("an agents replica's owner thread panicked");
             }
         }
+        self.reader.clear();
         self.stopped.load(Ordering::SeqCst)
     }
 }
@@ -3793,9 +3844,7 @@ pub(crate) mod tests {
             gate: Arc::new(AtomicBool::new(true)),
             thread: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
-            reader: Mutex::new(FileQuerySnapshotReader::new(
-                spec.path.to_str().expect("UTF-8 path"),
-            )),
+            reader: ReaderPool::new(spec.path.to_str().expect("UTF-8 path")),
             state: owner.state.subscribe(),
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
@@ -4652,5 +4701,88 @@ pub(crate) mod tests {
         SyncularOpener
             .remove(&alpha.path)
             .expect("a second removal finds nothing");
+    }
+
+    #[test]
+    fn reader_pool_allows_concurrent_readers_and_reuses_up_to_cap() {
+        const CONCURRENT: usize = MAX_IDLE_READERS + 2;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("pool.sqlite"));
+        let replica = SyncularReplica::open(spec.clone()).expect("opens");
+        replica.mutate(vec![message("m-1")]).expect("commits");
+        replica.close();
+        replica.join();
+
+        let pool = Arc::new(ReaderPool::new(spec.path.to_str().expect("UTF-8 path")));
+        let barrier = Arc::new(std::sync::Barrier::new(CONCURRENT));
+        let handles: Vec<_> = (0..CONCURRENT)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    pool.with_reader(|reader| -> Result<(), String> {
+                        let snap = reader
+                            .query_snapshot("SELECT id FROM messages", &[], &[])
+                            .expect("reads");
+                        assert_eq!(snap.rows.len(), 1);
+                        barrier.wait();
+                        Ok(())
+                    })
+                    .expect("with_reader")
+                    .expect("ok");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("reader thread");
+        }
+        assert_eq!(
+            pool.idle.lock().expect("idle").len(),
+            MAX_IDLE_READERS,
+            "excess readers above MAX_IDLE_READERS are dropped"
+        );
+
+        pool.with_reader(|reader| -> Result<(), String> {
+            assert_eq!(
+                pool.idle.lock().expect("idle").len(),
+                MAX_IDLE_READERS - 1,
+                "idle reader popped and pool mutex released while query runs"
+            );
+            let snap = reader
+                .query_snapshot("SELECT id FROM messages", &[], &[])
+                .expect("reused read");
+            assert_eq!(snap.rows.len(), 1);
+            Ok(())
+        })
+        .expect("reused with_reader")
+        .expect("ok");
+        assert_eq!(pool.idle.lock().expect("idle").len(), MAX_IDLE_READERS);
+    }
+
+    #[test]
+    fn noop_set_window_does_not_mark_owner_dirty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = linked(dir.path(), 9);
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open(&spec, Arc::new(AtomicBool::new(true)), wake).expect("opens");
+        let base = WindowBase::along("page");
+        let units = vec!["s.1/2026-10".to_owned()];
+
+        owner.dirty = false;
+        ask(&mut owner, |reply| {
+            Command::SetWindow(base.clone(), units.clone(), reply)
+        });
+        assert!(owner.dirty, "adding a window unit marks the owner dirty");
+
+        owner.dirty = false;
+        ask(&mut owner, |reply| {
+            Command::SetWindow(base.clone(), units.clone(), reply)
+        });
+        assert!(
+            !owner.dirty,
+            "repeating an unchanged window must not mark the owner dirty"
+        );
+        owner.stop();
     }
 }

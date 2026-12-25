@@ -38,7 +38,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use keeper_files_api::local::{
     admit, parse_slot, read_setting, slot_due, write_setting, Declined, FileState, LocalRefusal,
@@ -94,6 +94,13 @@ pub struct Probes {
     pub utc_offset_minutes: i32,
 }
 
+/// Default per-file open probe; when `Probes::open` still points to this exact
+/// `Arc` (`ArcInner` gives a unique address while this static lives) and
+/// `open_pass` is `None`, Linux `release()` sweeps upgrade to a single
+/// per-sweep `/proc` snapshot instead of walking `/proc` per file.
+static DEFAULT_OPEN_PROBE: LazyLock<OpenProbe> =
+    LazyLock::new(|| Arc::new(keeper_folder::platform::probe_open_file_state));
+
 impl Default for Probes {
     fn default() -> Self {
         Self {
@@ -105,7 +112,7 @@ impl Default for Probes {
                     .unwrap_or_default()
             }),
             space: Arc::new(|path: &Path| fs4::available_space(path)),
-            open: Arc::new(keeper_folder::platform::probe_open_file_state),
+            open: Arc::clone(&DEFAULT_OPEN_PROBE),
             open_pass: None,
             utc_offset_minutes: 0,
         }
@@ -158,9 +165,9 @@ pub(crate) struct RuleSet {
 }
 
 /// All that pins files of one drive.
-struct DrivePins {
-    entries: Vec<String>,
-    rules: RuleSet,
+pub(crate) struct DrivePins {
+    pub(crate) entries: HashSet<String>,
+    pub(crate) rules: RuleSet,
 }
 
 /// Where in a drive a file that a rule pins can be. It leaves out only what no
@@ -836,15 +843,15 @@ impl Files {
     }
 
     /// The entries of `drive` that are pinned and its rules.
-    fn drive_pins(&self, drive: &str) -> Result<DrivePins, FilesError> {
+    pub(crate) fn drive_pins(&self, drive: &str) -> Result<DrivePins, FilesError> {
         Ok(DrivePins {
-            entries: self.local.pins(drive)?,
+            entries: self.local.pins(drive)?.into_iter().collect(),
             rules: self.pin_rule_set(drive)?,
         })
     }
 
     /// [`Files::pinned_by`], for one of many entries: `pins` are read once.
-    fn pinned_by_one_of(
+    pub(crate) fn pinned_by_one_of(
         &self,
         pins: &DrivePins,
         entry: &Entry,
@@ -862,7 +869,7 @@ impl Files {
         Ok(pins.rules.source_of(path, entry.size))
     }
 
-    fn ancestor_pinned(&self, entry: &Entry, pins: &[String]) -> Result<bool, FilesError> {
+    fn ancestor_pinned(&self, entry: &Entry, pins: &HashSet<String>) -> Result<bool, FilesError> {
         if pins.is_empty() {
             return Ok(false);
         }
@@ -946,7 +953,7 @@ impl Files {
             .collect())
     }
 
-    fn ttl(&self, drive: &str) -> Result<u64, FilesError> {
+    pub(crate) fn ttl(&self, drive: &str) -> Result<u64, FilesError> {
         Ok(self
             .local
             .drive(drive)?
@@ -963,7 +970,7 @@ impl Files {
         pinned: PinSource,
     ) -> Result<LocalState, FilesError> {
         if entry.kind == Kind::Dir {
-            let arriving = pinned.is_pinned() && self.subtree_arriving(entry)?;
+            let arriving = pinned.is_pinned() && self.subtree_arriving(drive, entry)?;
             return Ok(LocalState {
                 state: FileState::Virtual,
                 pinned,
@@ -971,7 +978,55 @@ impl Files {
                 arriving,
             });
         }
-        let Some(row) = self.local.row(&entry.id)? else {
+        let row = self.local.row(&entry.id)?;
+        let ttl = if row.as_ref().is_some_and(|r| r.fetch_tmp.is_none()) && !pinned.is_pinned() {
+            self.ttl(drive)?
+        } else {
+            0
+        };
+        let mut materialized_complete = None;
+        self.local_state_of_listed(
+            drive,
+            entry,
+            pinned,
+            row.as_ref(),
+            ttl,
+            &mut materialized_complete,
+        )
+    }
+
+    /// Batched local-state computation for folder listings: uses pre-fetched
+    /// `row` and `ttl` for files (zero SQLite queries per child) and lazily
+    /// loads `materialized_complete` once per listing for pinned folders.
+    pub(crate) fn local_state_of_listed(
+        &self,
+        drive: &str,
+        entry: &Entry,
+        pinned: PinSource,
+        row: Option<&Row>,
+        ttl: u64,
+        materialized_complete: &mut Option<HashSet<String>>,
+    ) -> Result<LocalState, FilesError> {
+        if entry.kind == Kind::Dir {
+            let arriving = if pinned.is_pinned() {
+                if materialized_complete.is_none() {
+                    *materialized_complete = Some(self.local.materialized_complete_ids(drive)?);
+                }
+                match materialized_complete.as_ref() {
+                    Some(complete) => self.subtree_arriving_fast(entry, complete)?,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            return Ok(LocalState {
+                state: FileState::Virtual,
+                pinned,
+                release_at_ms: None,
+                arriving,
+            });
+        }
+        let Some(row) = row else {
             return Ok(LocalState {
                 pinned,
                 arriving: pinned.is_pinned(),
@@ -989,11 +1044,10 @@ impl Files {
                 arriving: true,
             });
         }
-        let ttl = self.ttl(drive)?;
         let release_at_ms = if pinned.is_pinned() || ttl == 0 {
             None
         } else {
-            release_due_at(&ledger_row(&row, false), ttl)
+            release_due_at(&ledger_row(row, false), ttl)
         };
         Ok(LocalState {
             state: FileState::Materialized,
@@ -1004,25 +1058,49 @@ impl Files {
     }
 
     /// Whether a live file under folder `dir` is not here yet.
-    fn subtree_arriving(&self, dir: &Entry) -> Result<bool, FilesError> {
-        let mut stack = vec![dir.id.clone()];
-        while let Some(id) = stack.pop() {
-            for child in self.children(&id)? {
-                match child.kind {
-                    Kind::Dir => stack.push(child.id),
-                    Kind::File => {
-                        let here = self
-                            .local
-                            .row(&child.id)?
-                            .is_some_and(|row| row.fetch_tmp.is_none());
-                        if !here {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(false)
+    fn subtree_arriving(&self, drive: &str, dir: &Entry) -> Result<bool, FilesError> {
+        let complete = self.local.materialized_complete_ids(drive)?;
+        self.subtree_arriving_fast(dir, &complete)
+    }
+
+    /// Whether any live file under `dir` is absent from `complete` (the
+    /// drive's completely materialized entry IDs), evaluated in one recursive
+    /// CTE query over the replica.
+    fn subtree_arriving_fast(
+        &self,
+        dir: &Entry,
+        complete: &HashSet<String>,
+    ) -> Result<bool, FilesError> {
+        let sql = if complete.is_empty() {
+            "WITH RECURSIVE sub(id, kind) AS ( \
+                SELECT id, kind FROM files_entries \
+                WHERE parent_id = ? AND id <> parent_id AND lifecycle = 'live' \
+                UNION \
+                SELECT e.id, e.kind FROM files_entries e \
+                JOIN sub s ON e.parent_id = s.id \
+                WHERE s.kind = 'dir' AND e.id <> e.parent_id AND e.lifecycle = 'live' \
+             ) \
+             SELECT id FROM sub WHERE kind = 'file' LIMIT 1"
+        } else {
+            "WITH RECURSIVE sub(id, kind) AS ( \
+                SELECT id, kind FROM files_entries \
+                WHERE parent_id = ? AND id <> parent_id AND lifecycle = 'live' \
+                UNION \
+                SELECT e.id, e.kind FROM files_entries e \
+                JOIN sub s ON e.parent_id = s.id \
+                WHERE s.kind = 'dir' AND e.id <> e.parent_id AND e.lifecycle = 'live' \
+             ) \
+             SELECT id FROM sub WHERE kind = 'file'"
+        };
+        let rows = self
+            .source
+            .replica
+            .query(sql, &[serde_json::json!(dir.id)])?;
+        Ok(rows.iter().any(|row| {
+            row.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !complete.contains(id))
+        }))
     }
 
     /// Fetch the file `target` names into its drive's folder: fetched through
@@ -1828,7 +1906,18 @@ impl Files {
             let open_probe = if let Some(make_pass) = self.probes.open_pass.as_ref() {
                 pass_open.get_or_insert_with(|| make_pass())
             } else {
-                &self.probes.open
+                #[cfg(target_os = "linux")]
+                let probe = if std::ptr::addr_eq(
+                    Arc::as_ptr(&self.probes.open),
+                    Arc::as_ptr(&*DEFAULT_OPEN_PROBE),
+                ) {
+                    pass_open.get_or_insert_with(keeper_folder::platform::snapshot_open_probe)
+                } else {
+                    &self.probes.open
+                };
+                #[cfg(not(target_os = "linux"))]
+                let probe = &self.probes.open;
+                probe
             };
             match self.release_row(&name, &entry, &path, row, open_probe) {
                 Ok(()) => report.released.push(path),
@@ -1849,6 +1938,13 @@ impl Files {
         if self.transfer.is_some() {
             self.flush()?;
         }
+        self.on_round_after_flush()
+    }
+
+    /// The post-flush half of [`Files::on_round`], for callers that already
+    /// ran [`Files::flush`] so the queue is not flushed twice.
+    pub(crate) fn on_round_after_flush(&self) -> Result<RoundReport, FilesError> {
+        self.guard_left()?;
         self.follow_remote()?;
         let pins = self.sync_pins(&mut |_| {})?;
         let edge = self.release(Trigger::Edge)?;
@@ -1946,8 +2042,7 @@ impl Files {
         let mode_sentence = (read_setting(row.release_setting.as_deref())
             == ReleaseGate::Unreadable)
             .then(|| Declined::Unreadable.sentence().to_owned());
-        let rows = self.local.rows(drive)?;
-        let here: Vec<&Row> = rows.iter().filter(|row| row.fetch_tmp.is_none()).collect();
+        let (materialized, materialized_bytes, pinned) = self.local.drive_card_stats(drive)?;
         let error = self
             .local
             .left()?
@@ -1958,9 +2053,9 @@ impl Files {
             folder: row.folder.map(|folder| folder.display().to_string()),
             mode,
             mode_sentence,
-            materialized: u32::try_from(here.len()).unwrap_or(u32::MAX),
-            materialized_bytes: here.iter().filter_map(|row| row.size_bytes).sum(),
-            pinned: u32::try_from(self.local.pins(drive)?.len()).unwrap_or(u32::MAX),
+            materialized,
+            materialized_bytes,
+            pinned,
             warning: None,
             error,
             write_back: None,
@@ -1987,7 +2082,7 @@ impl Files {
         if rows.is_empty() {
             return Ok(0);
         }
-        let pins = self.local.pins(drive)?;
+        let pins: HashSet<String> = self.local.pins(drive)?.into_iter().collect();
         let rule_set = self.pin_rule_set(drive)?;
         if pins.is_empty() && rule_set.is_empty() {
             return Ok(rows

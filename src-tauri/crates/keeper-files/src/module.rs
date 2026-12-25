@@ -521,15 +521,36 @@ pub fn drives(files: &Files) -> Result<Value, OpError> {
     Ok(json!({ "drives": drives }))
 }
 
+/// Default entries returned per page by `files.ls` when `limit` is omitted
+/// (~550 KiB JSON, safely under the 4 MiB wire frame ceiling).
+pub const DEFAULT_WIRE_LS_PAGE_LIMIT: usize = 1_000;
+
+/// Maximum entries permitted in a single `files.ls` page.
+const MAX_LS_PAGE_LIMIT: u32 = 2_000;
+
 /// `files.ls`: a folder's entries, or, with no drive or entry named, the
 /// domain's read-only roots.
 ///
 /// # Errors
-/// A usage error, or the folder cannot be listed.
+/// A usage error, an invalid cursor or limit, or the folder cannot be listed.
 pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
     if input.drive.is_none() && input.entry.is_none() {
         if input.path.is_some() {
             return Err(usage("name --drive <drive> [path], or --entry <id> alone"));
+        }
+        if input.after.is_some() {
+            return Err(OpError::invalid_argument(
+                "after",
+                "cursor is only valid when listing a drive or folder",
+            ));
+        }
+        if let Some(limit) = input.limit {
+            if !(1..=MAX_LS_PAGE_LIMIT).contains(&limit) {
+                return Err(OpError::invalid_argument(
+                    "limit",
+                    format!("limit must be between 1 and {MAX_LS_PAGE_LIMIT}"),
+                ));
+            }
         }
         let writes = input.files_writes.map(|w| match w {
             FilesWritesInput::Shadow => Writes::Shadow,
@@ -545,12 +566,46 @@ pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let listing = files.list(&at).map_err(|e| op_error(&e))?;
-    Ok(json!({
-        "folder": listing.folder,
-        "entries": listing.entries,
-        "collection": listing.collection,
-    }))
+    let parsed_after = match input.after.as_deref() {
+        None => None,
+        Some(cursor) => Some(
+            crate::tree::parse_cursor(cursor)
+                .ok_or_else(|| OpError::invalid_argument("after", "invalid listing cursor"))?,
+        ),
+    };
+    let effective_limit = match input.limit {
+        None => DEFAULT_WIRE_LS_PAGE_LIMIT,
+        Some(limit) if (1..=MAX_LS_PAGE_LIMIT).contains(&limit) => {
+            usize::try_from(limit).unwrap_or(DEFAULT_WIRE_LS_PAGE_LIMIT)
+        }
+        Some(_) => {
+            return Err(OpError::invalid_argument(
+                "limit",
+                format!("limit must be between 1 and {MAX_LS_PAGE_LIMIT}"),
+            ));
+        }
+    };
+    let page = files
+        .list_page(
+            &at,
+            parsed_after
+                .as_ref()
+                .map(|(fold, id)| (fold.as_str(), id.as_str())),
+            Some(effective_limit),
+        )
+        .map_err(|e| op_error(&e))?;
+    let mut out = json!({
+        "folder": page.listing.folder,
+        "entries": page.listing.entries,
+        "collection": page.listing.collection,
+    });
+    if let Some(next) = page.next {
+        out["next"] = json!(next);
+    }
+    if let Some(total) = page.total {
+        out["total"] = json!(total);
+    }
+    Ok(out)
 }
 
 /// `files.get`: the file, or one of its versions, into the cache, and a copy
@@ -845,7 +900,7 @@ pub fn call(
         Err(e) => (Vec::new(), Some(failure_answer(&e))),
     };
     let at = json!(files.at());
-    let round = files.on_round();
+    let round = files.on_round_after_flush();
     let mut answer = verb(files)?;
     answer["at"] = at;
     answer["flushed"] = json!(flushed);
@@ -855,6 +910,47 @@ pub fn call(
     match round {
         Ok(round) => answer["round"] = json!(round),
         Err(error) => answer["round_error"] = failure_answer(&error),
+    }
+    Ok(answer)
+}
+
+/// Fast read wrapper for read-only verbs: skips `files.flush()` when the queue
+/// is empty, flushes pending puts when non-empty, and never runs
+/// `files.on_round()` (owned by the background round loop and write verbs).
+///
+/// # Errors
+/// `verb`'s own error; any flush failure is carried in `flush_error`.
+pub fn call_read(
+    files: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    let (flushed, flush_error) = match files.pending() {
+        Ok(pending) if pending.is_empty() => (Vec::new(), None),
+        Ok(pending) => {
+            // A log that goes with them is told to nobody (D-94).
+            let logs: HashSet<String> = pending
+                .into_iter()
+                .filter(|put| is_for_logs(&put.drive))
+                .map(|put| put.request_id)
+                .collect();
+            match files.flush() {
+                Ok(reports) => {
+                    let told = reports
+                        .iter()
+                        .filter(|report| !logs.contains(&report.request_id));
+                    (told.map(put_answer).collect::<Vec<_>>(), None)
+                }
+                Err(e) => (Vec::new(), Some(failure_answer(&e))),
+            }
+        }
+        Err(e) => (Vec::new(), Some(failure_answer(&e))),
+    };
+    let at = json!(files.at());
+    let mut answer = verb(files)?;
+    answer["at"] = at;
+    answer["flushed"] = json!(flushed);
+    if let Some(flush_error) = flush_error {
+        answer["flush_error"] = flush_error;
     }
     Ok(answer)
 }
@@ -912,6 +1008,29 @@ where
             return Ok(answer);
         }
         call(files, verb)
+    })
+    .await
+}
+
+/// [`opened`], `verb` run through [`call_read`] (no `on_round`).
+async fn blocking_read<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    run_round: bool,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
+    opened(bindings, target, move |files| {
+        if !run_round {
+            // A read on a node must not flush puts left by a previous writer.
+            let mut answer = verb(files)?;
+            answer["at"] = json!(files.at());
+            answer["flushed"] = json!([]);
+            return Ok(answer);
+        }
+        call_read(files, verb)
     })
     .await
 }
@@ -1027,6 +1146,21 @@ impl Module for FilesModule {
                 });
             }};
         }
+        /// Bind read verb `$id`: open the asked domain and run `$verb` through
+        /// [`call_read`] without triggering `on_round()`.
+        macro_rules! bind_read {
+            ($id:literal, $input:ty, $verb:path) => {{
+                let held = Arc::clone(&self.bindings);
+                bindings.read($id, move |_: CallContext<Read>, input: $input| {
+                    let held = Arc::clone(&held);
+                    async move {
+                        let target = input.target.clone();
+                        blocking_read(&held, target, run_round, move |files| $verb(files, &input))
+                            .await
+                    }
+                });
+            }};
+        }
         // No context decision may pass through the flush/round wrapper.
         macro_rules! bind_context {
             ($id:literal, $input:ty, $query:expr) => {{
@@ -1114,11 +1248,11 @@ impl Module for FilesModule {
             "files.drives",
             move |_: CallContext<Read>, input: DrivesInput| {
                 let held = Arc::clone(&held);
-                async move { blocking(&held, input.target, run_round, drives).await }
+                async move { blocking_read(&held, input.target, run_round, drives).await }
             },
         );
-        bind!(read, Read, "files.ls", LsInput, ls);
-        bind!(read, Read, "files.get", GetInput, get);
+        bind_read!("files.ls", LsInput, ls);
+        bind_read!("files.get", GetInput, get);
         // A page of a text sends nothing that waits and runs no round.
         let (held, own) = (Arc::clone(&self.bindings), self.own.clone());
         bindings.read(
@@ -1134,15 +1268,9 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind!(read, Read, "files.history", HistoryInput, review::history);
-        bind!(
-            read,
-            Read,
-            "files.versions",
-            VersionsInput,
-            versions::versions
-        );
-        bind!(read, Read, "files.compare", CompareInput, versions::compare);
+        bind_read!("files.history", HistoryInput, review::history);
+        bind_read!("files.versions", VersionsInput, versions::versions);
+        bind_read!("files.compare", CompareInput, versions::compare);
         bind!(
             write,
             Write,
@@ -1151,9 +1279,7 @@ impl Module for FilesModule {
             versions::restore
         );
         bind!(write, Write, "files.copy", CopyInput, versions::copy);
-        bind!(
-            read,
-            Read,
+        bind_read!(
             "files.old_versions",
             OldVersionsInput,
             versions::old_versions
@@ -1181,30 +1307,10 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind!(
-            read,
-            Read,
-            "files.proposals",
-            ProposalsInput,
-            review::proposals
-        );
-        bind!(
-            read,
-            Read,
-            "files.proposal",
-            ProposalInput,
-            review::proposal
-        );
-        bind!(
-            read,
-            Read,
-            "files.unreviewed",
-            UnreviewedInput,
-            review::unreviewed
-        );
-        bind!(
-            read,
-            Read,
+        bind_read!("files.proposals", ProposalsInput, review::proposals);
+        bind_read!("files.proposal", ProposalInput, review::proposal);
+        bind_read!("files.unreviewed", UnreviewedInput, review::unreviewed);
+        bind_read!(
             "files.preview_reversal",
             EventInput,
             review::preview_reversal

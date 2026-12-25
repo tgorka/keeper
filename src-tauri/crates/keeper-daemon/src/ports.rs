@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
@@ -113,6 +113,71 @@ pub fn open_files(hq: &Hq, domain: &str) -> Result<Files, String> {
     open_files_with(hq, domain, true, true)
 }
 
+struct SubscribedReplica {
+    replica: Weak<dyn keeper_ports::Replica>,
+    database: String,
+    actor: String,
+    client: String,
+    drive_keys: Vec<String>,
+}
+
+static SUBSCRIBED: LazyLock<Mutex<Vec<SubscribedReplica>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn sorted_drive_keys(database: &str, drives: &[keeper_files_api::view::DriveVm]) -> Vec<String> {
+    let mut keys: Vec<String> = drives
+        .iter()
+        .map(|drive| keeper_files_api::ids::drive_key(database, &drive.name))
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(), String> {
+    let drives = files.drives().map_err(|error| error.to_string())?;
+    let drive_keys = sorted_drive_keys(&source.database, &drives);
+    let weak = Arc::downgrade(&source.replica);
+    {
+        let mut cache = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|entry| entry.replica.strong_count() > 0);
+        if cache.iter().any(|entry| {
+            std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
+                && entry.database == source.database
+                && entry.actor == source.actor
+                && entry.client == source.client
+                && entry.drive_keys == drive_keys
+        }) {
+            return Ok(());
+        }
+    }
+    for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+        source
+            .replica
+            .subscribe(unit)
+            .map_err(|error| error.to_string())?;
+    }
+    let subscribed = files
+        .subscribe_drives()
+        .map_err(|error| error.to_string())?;
+    let subscribed_keys = sorted_drive_keys(&source.database, &subscribed);
+    let mut cache = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.retain(|entry| {
+        entry.replica.strong_count() > 0
+            && !(std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
+                && entry.database == source.database
+                && entry.actor == source.actor
+                && entry.client == source.client)
+    });
+    cache.push(SubscribedReplica {
+        replica: weak,
+        database: source.database.clone(),
+        actor: source.actor.clone(),
+        client: source.client.clone(),
+        drive_keys: subscribed_keys,
+    });
+    Ok(())
+}
+
 /// `domain` opened as `keeper-files` reads it: with its transfer when
 /// `transfer` (else from the replica and the cache alone), its head and
 /// drives subscribed when `subscribe` (the window's `files_readonly_ipc`'s
@@ -127,16 +192,7 @@ pub fn open_files_with(
     if !subscribe {
         return Ok(files);
     }
-    let source = &link.source;
-    for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
-        source
-            .replica
-            .subscribe(unit)
-            .map_err(|error| error.to_string())?;
-    }
-    files
-        .subscribe_drives()
-        .map_err(|error| error.to_string())?;
+    ensure_subscribed(&link.source, &files)?;
     Ok(files)
 }
 
@@ -250,13 +306,165 @@ impl NotesVaults for WindowVaults {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    use keeper_files::{Files, Layout};
     use keeper_hq_client::DomainLink;
-    use keeper_ports::{Opener as _, ReplicaSpec, Source, StoreOrigin, StoreSlot};
-    use keeper_testkit::FakeOpener;
+    use keeper_ports::{
+        BlobBody, CommandResult, Covered, Delivery, Opener as _, Peer, RefusedCommit, Replica,
+        ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, Source, StoreOrigin, StoreSlot,
+        Unit, UploadRefusal, WindowBase, WindowState,
+    };
+    use keeper_testkit::{FakeOpener, FakeReplica};
+    use serde_json::{json, Map, Value};
+    use tokio::sync::watch;
 
-    use super::cached_transfer;
+    use super::{cached_transfer, ensure_subscribed};
+
+    struct CountingReplica {
+        inner: Arc<FakeReplica>,
+        subscribes: AtomicUsize,
+        set_windows: AtomicUsize,
+    }
+
+    impl CountingReplica {
+        fn new(dir: &Path, domain: &str) -> (Arc<Self>, Arc<FakeReplica>) {
+            let opener = FakeOpener::default();
+            let _ = opener
+                .open(ReplicaSpec {
+                    database: domain.to_owned(),
+                    path: dir.join(format!("{domain}.sqlite")),
+                    client_id: Some("c1".to_owned()),
+                    link: None,
+                    units: Vec::new(),
+                    watch_presence: None,
+                })
+                .expect("fake replica");
+            let inner = opener.all().pop().expect("opened fake replica");
+            let counting = Arc::new(Self {
+                inner: Arc::clone(&inner),
+                subscribes: AtomicUsize::new(0),
+                set_windows: AtomicUsize::new(0),
+            });
+            (counting, inner)
+        }
+    }
+
+    impl Replica for CountingReplica {
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &WindowBase,
+            units: &[String],
+        ) -> Result<Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+            self.subscribes.fetch_add(1, Ordering::SeqCst);
+            self.inner.subscribe(unit)
+        }
+        fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+            self.set_windows.fetch_add(1, Ordering::SeqCst);
+            self.inner.set_window(base, units)
+        }
+        fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<BlobBody>,
+            ops: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now();
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
 
     fn sample_link(dir: &Path, domain: &str, token: &str, store: StoreSlot) -> DomainLink {
         let replica = FakeOpener::default()
@@ -305,5 +513,87 @@ mod tests {
         let rotated = sample_link(dir.path(), "alpha", "tok-2", slot);
         let after_rotate = cached_transfer(&rotated).expect("rotated");
         assert!(!Arc::ptr_eq(&with_store, &after_rotate));
+    }
+
+    #[test]
+    fn ensure_subscribed_skips_repeat_rpcs_and_resubscribes_on_drive_or_replica_change() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base_units = keeper_files::units("alpha", "ana", "c1").len();
+        let head_row = |drives: Value| -> Map<String, Value> {
+            let mut row = Map::new();
+            row.insert("drives".to_owned(), drives);
+            row
+        };
+
+        let (counting, fake) = CountingReplica::new(dir.path(), "alpha");
+        fake.replicate(vec![head_row(json!([{"name": "docs", "root_id": "r1"}]))]);
+        let source = Source {
+            database: "alpha".to_owned(),
+            replica: Arc::clone(&counting) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "c1".to_owned(),
+        };
+        let files = Files::new(
+            "https://hq.example.org",
+            source.clone(),
+            None,
+            &Layout::under(&dir.path().join("alpha-1.files")),
+        )
+        .expect("files");
+
+        ensure_subscribed(&source, &files).expect("first subscribe");
+        assert_eq!(counting.subscribes.load(Ordering::SeqCst), base_units + 1);
+        assert_eq!(counting.set_windows.load(Ordering::SeqCst), 1);
+
+        // Second call on the same replica and drives sends zero owner RPCs.
+        ensure_subscribed(&source, &files).expect("cached subscribe");
+        assert_eq!(counting.subscribes.load(Ordering::SeqCst), base_units + 1);
+        assert_eq!(counting.set_windows.load(Ordering::SeqCst), 1);
+
+        // Adding a drive invalidates the cached entry and re-subscribes.
+        fake.replicate(vec![head_row(json!([
+            {"name": "docs", "root_id": "r1"},
+            {"name": "media", "root_id": "r2"}
+        ]))]);
+        ensure_subscribed(&source, &files).expect("resubscribe after drive added");
+        assert_eq!(
+            counting.subscribes.load(Ordering::SeqCst),
+            (base_units + 1) + (base_units + 2)
+        );
+        assert_eq!(counting.set_windows.load(Ordering::SeqCst), 2);
+
+        // Steady state after the drive change is cached again.
+        ensure_subscribed(&source, &files).expect("cached after drive added");
+        assert_eq!(
+            counting.subscribes.load(Ordering::SeqCst),
+            (base_units + 1) + (base_units + 2)
+        );
+        assert_eq!(counting.set_windows.load(Ordering::SeqCst), 2);
+
+        // Dropping the old replica and opening a new Arc re-subscribes cleanly.
+        drop(files);
+        drop(source);
+        drop(counting);
+        let (reopened, reopened_fake) = CountingReplica::new(dir.path(), "alpha");
+        reopened_fake.replicate(vec![head_row(json!([
+            {"name": "docs", "root_id": "r1"},
+            {"name": "media", "root_id": "r2"}
+        ]))]);
+        let reopened_source = Source {
+            database: "alpha".to_owned(),
+            replica: Arc::clone(&reopened) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "c1".to_owned(),
+        };
+        let reopened_files = Files::new(
+            "https://hq.example.org",
+            reopened_source.clone(),
+            None,
+            &Layout::under(&dir.path().join("alpha-2.files")),
+        )
+        .expect("reopened files");
+        ensure_subscribed(&reopened_source, &reopened_files).expect("reopened subscribe");
+        assert_eq!(reopened.subscribes.load(Ordering::SeqCst), base_units + 2);
+        assert_eq!(reopened.set_windows.load(Ordering::SeqCst), 1);
     }
 }
