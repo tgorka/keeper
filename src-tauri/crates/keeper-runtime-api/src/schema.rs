@@ -118,7 +118,7 @@ fn fixed(value: Fixed) -> Value {
     }
 }
 
-/// An operation's entry in `catalogue/snapshot.json`: its schemas, its wire
+/// An operation's entry in `catalogue/modules/<module>.json`: its schemas, its wire
 /// rules, every enum of its input (CR-6) and the digest of each of its
 /// vectors files, as `digest` answers for the file's repository-root path
 /// (CR-5).

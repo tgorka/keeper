@@ -29,6 +29,7 @@
 //! iOS and Android embed it with no wire and no A2UI crate (KD/AD-14). It
 //! links no `tauri*`, no webview and no `rmcp` (`bun run check:daemon-lean`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -122,8 +123,34 @@ pub use keeper_daemon_api::HostState;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_wire::Launcher;
 
-/// The one committed catalogue snapshot (SR-20), as keeper-cli embeds it.
-const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
+mod catalogue_digests {
+    include!(concat!(env!("OUT_DIR"), "/catalogue_digests.rs"));
+}
+
+/// Per-module SHA-256 (hex) digests of `catalogue/modules/<module>.json`,
+/// computed at build time (SR-20).
+#[must_use]
+pub fn module_digests() -> BTreeMap<String, String> {
+    catalogue_digests::MODULE_DIGESTS
+        .iter()
+        .map(|&(module, hex)| (module.to_owned(), hex.to_owned()))
+        .collect()
+}
+
+/// Deterministic structural fold of per-module digests into one SHA-256 hex
+/// digest (`"<module>:<hex>\n"` lines in sorted module order), used for
+/// wire-level `catalogue_digest` / `snapshot_digest` compatibility (XR-6).
+#[must_use]
+pub fn fold_module_digests(digests: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (module, hex) in digests {
+        hasher.update(module.as_bytes());
+        hasher.update(b":");
+        hasher.update(hex.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
 
 /// What the shell hands [`Core::start`].
 pub struct Start {
@@ -163,10 +190,12 @@ pub struct Start {
 /// the `reserved_actions` its palette holds.
 #[must_use]
 pub fn info(build: String, domains: Vec<DomainVm>, reserved_actions: Vec<String>) -> AppInfo {
+    let digests = module_digests();
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         build,
-        snapshot_digest: format!("{:x}", Sha256::digest(SNAPSHOT)),
+        snapshot_digest: fold_module_digests(&digests),
+        module_digests: digests,
         domains,
         reserved_actions,
     }

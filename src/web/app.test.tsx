@@ -21,6 +21,12 @@ vi.mock("@/components/graph-journey/river-view", () => ({
 }));
 
 const DIGEST = "built-digest";
+const MODULE_DIGESTS: Readonly<Record<string, string>> = {
+  app: "app-digest",
+  graph: "graph-digest",
+  companion: "companion-digest",
+  rooms: "rooms-digest",
+};
 const OWN_VERSION = "0.13.1";
 
 function view(id: string, module: string, web: boolean, icon = "graph") {
@@ -69,6 +75,8 @@ class Host implements NativePort {
     private readonly keeper: {
       version: string;
       digest: string;
+      /** Per-module digests returned by `app.version`; `MODULE_DIGESTS` unless set; `null` omits the field (older daemon). */
+      moduleDigests?: Readonly<Record<string, string>> | null;
       /** What `app.modules` answers; `modules` unless set. */
       modules: unknown;
       refuse?: { code: string; message: string; retryable: boolean; reason: string };
@@ -96,10 +104,16 @@ class Host implements NativePort {
     if (frame.type !== "call") {
       return;
     }
-    const output =
-      frame.operation === "app.version"
+    const versionOutput =
+      this.keeper.moduleDigests === null
         ? { version: this.keeper.version, build: "b", snapshot_digest: this.keeper.digest }
-        : this.keeper.modules;
+        : {
+            version: this.keeper.version,
+            build: "b",
+            snapshot_digest: this.keeper.digest,
+            module_digests: this.keeper.moduleDigests ?? MODULE_DIGESTS,
+          };
+    const output = frame.operation === "app.version" ? versionOutput : this.keeper.modules;
     const refuse =
       this.keeper.refuse ??
       (frame.operation === "app.modules" ? this.keeper.refuseModules : undefined);
@@ -201,7 +215,7 @@ function mount(
       connection={connection}
       registry={page.registry}
       views={page.views}
-      digest={DIGEST}
+      moduleDigests={MODULE_DIGESTS}
       version={OWN_VERSION}
     />,
   );
@@ -320,6 +334,85 @@ describe("WebApp", () => {
   it("says keeper is another version when its version differs, the catalogue alike", async () => {
     mount([{ version: "0.13.9", digest: DIGEST, modules: READY }]);
     expect(await screen.findByText("keeper 0.13.9")).toBeInTheDocument();
+    expect(screen.getByText(OTHER_VERSION_SENTENCE)).toBeInTheDocument();
+  });
+
+  it("ignores digest differences in desktop-only modules like companion (E01-REQ-06)", async () => {
+    mount([
+      {
+        version: OWN_VERSION,
+        digest: "different-folded-digest",
+        moduleDigests: {
+          ...MODULE_DIGESTS,
+          companion: "other-companion-digest",
+          rooms: "other-rooms-digest",
+        },
+        modules: READY,
+      },
+    ]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
+    expect(screen.getByText("the river")).toBeInTheDocument();
+    expect(screen.queryByText(OTHER_VERSION_SENTENCE)).toBeNull();
+  });
+
+  it("shows OTHER_VERSION_SENTENCE when a web-mounted module digest differs (E01-REQ-06)", async () => {
+    mount([
+      {
+        version: OWN_VERSION,
+        digest: "different-folded-digest",
+        moduleDigests: {
+          ...MODULE_DIGESTS,
+          graph: "stale-graph-digest",
+        },
+        modules: READY,
+      },
+    ]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
+    expect(screen.getByText(OTHER_VERSION_SENTENCE)).toBeInTheDocument();
+  });
+
+  it("shows OTHER_VERSION_SENTENCE when the app module digest differs (E01-REQ-06)", async () => {
+    mount([
+      {
+        version: OWN_VERSION,
+        digest: "different-folded-digest",
+        moduleDigests: {
+          ...MODULE_DIGESTS,
+          app: "stale-app-digest",
+        },
+        modules: READY,
+      },
+    ]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
+    expect(screen.getByText(OTHER_VERSION_SENTENCE)).toBeInTheDocument();
+  });
+
+  it("handles an older daemon that omits module_digests without crashing (E01-REQ-06)", async () => {
+    mount([{ version: OWN_VERSION, digest: "legacy-digest", moduleDigests: null, modules: READY }]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
+    expect(screen.getByText("the river")).toBeInTheDocument();
+    expect(screen.queryByText(OTHER_VERSION_SENTENCE)).toBeNull();
+  });
+
+  it("handles an empty module_digests map without false OTHER_VERSION_SENTENCE (E01-REQ-06)", async () => {
+    mount([{ version: OWN_VERSION, digest: "legacy-digest", moduleDigests: {}, modules: READY }]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
+    expect(screen.getByText("the river")).toBeInTheDocument();
+    expect(screen.queryByText(OTHER_VERSION_SENTENCE)).toBeNull();
+  });
+
+  it("shows OTHER_VERSION_SENTENCE when populated module_digests omits a mounted web module (E01-REQ-06)", async () => {
+    mount([
+      {
+        version: OWN_VERSION,
+        digest: "different-folded-digest",
+        moduleDigests: {
+          app: MODULE_DIGESTS.app,
+        },
+        modules: READY,
+      },
+    ]);
+    expect(await screen.findByText(`keeper ${OWN_VERSION}`)).toBeInTheDocument();
     expect(screen.getByText(OTHER_VERSION_SENTENCE)).toBeInTheDocument();
   });
 

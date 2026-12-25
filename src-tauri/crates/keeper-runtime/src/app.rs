@@ -154,6 +154,7 @@ impl Module for AppModule {
                     version: inner.info.version.clone(),
                     build: inner.info.build.clone(),
                     snapshot_digest: inner.info.snapshot_digest.clone(),
+                    module_digests: inner.info.module_digests.clone(),
                 })
             }
         });

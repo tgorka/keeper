@@ -708,9 +708,16 @@ async fn b3_describe_every_operation_with_a2ui_composed() {
 
 #[test]
 fn no_operation_names_the_surfaces_switch() {
-    let snapshot = include_str!("../../../../../catalogue/snapshot.json");
-    assert!(snapshot.contains("a2ui.state_patch"));
-    assert!(!snapshot.contains("wire.surfaces"));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../catalogue/modules");
+    let mut combined = String::new();
+    for entry in std::fs::read_dir(&dir).expect("catalogue/modules") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            combined.push_str(&std::fs::read_to_string(&path).expect("module snapshot"));
+        }
+    }
+    assert!(combined.contains("a2ui.state_patch"));
+    assert!(!combined.contains("wire.surfaces"));
 }
 
 /// E02-REQ-25 (OKR-1): 200 `a2ui.state_patch` through a spawned

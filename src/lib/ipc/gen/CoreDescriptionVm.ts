@@ -2,7 +2,8 @@
 import type { CoreOperationVm } from "./CoreOperationVm";
 
 /**
- * What `core_describe` answers: the live runtime's version, the SHA-256 of
- * the catalogue snapshot it was built with, and its operations by id.
+ * What `core_describe` answers: the live runtime's version, the folded
+ * SHA-256 of its per-module catalogue snapshots, the per-module digests, and
+ * its operations by id.
  */
-export type CoreDescriptionVm = { appVersion: string, catalogueDigest: string, operations: Array<CoreOperationVm>, };
+export type CoreDescriptionVm = { appVersion: string, catalogueDigest: string, moduleDigests: { [key in string]: string }, operations: Array<CoreOperationVm>, };

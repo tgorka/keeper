@@ -1470,6 +1470,30 @@ pub(crate) mod desktop_tests {
     }
 }
 
+/// E01-REQ-06: `info()` embeds every committed `catalogue/modules/*.json`
+/// SHA-256 digest and folds `snapshot_digest` deterministically in memory.
+#[test]
+fn info_embeds_per_module_digests_and_folds_snapshot_digest() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../catalogue/modules");
+    let mut on_disk = BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).expect("catalogue/modules") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let module = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf8 module name")
+                .to_owned();
+            let bytes = std::fs::read(&path).expect("module snapshot");
+            on_disk.insert(module, format!("{:x}", Sha256::digest(&bytes)));
+        }
+    }
+    assert!(!on_disk.is_empty());
+    let app = info("test".to_owned(), Vec::new(), Vec::new());
+    assert_eq!(app.module_digests, on_disk);
+    assert_eq!(app.snapshot_digest, fold_module_digests(&on_disk));
+}
+
 /// A target other than macOS and Linux (iOS, Android): the start list is the
 /// desktop's without `a2ui`. Compiled only there; CI's iOS and Android jobs
 /// check the library, not this test.

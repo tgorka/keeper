@@ -7,7 +7,12 @@ function ipc(): CoreTauriIpc {
     coreCall: vi.fn(async () => ({ ok: true })),
     coreWatch: vi.fn(async () => 4),
     coreCancel: vi.fn(async () => undefined),
-    coreDescribe: vi.fn(async () => ({ appVersion: "1", catalogueDigest: "d", operations: [] })),
+    coreDescribe: vi.fn(async () => ({
+      appVersion: "1",
+      catalogueDigest: "d",
+      moduleDigests: {},
+      operations: [],
+    })),
   };
 }
 

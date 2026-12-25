@@ -47,6 +47,7 @@ fn app_info() -> AppInfo {
         version: "0.0.0-test".to_owned(),
         build: "test".to_owned(),
         snapshot_digest: String::new(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

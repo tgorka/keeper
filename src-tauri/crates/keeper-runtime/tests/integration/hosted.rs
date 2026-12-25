@@ -157,6 +157,7 @@ fn info() -> AppInfo {
         version: "0".into(),
         build: "test".into(),
         snapshot_digest: "d".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

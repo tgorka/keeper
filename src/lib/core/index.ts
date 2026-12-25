@@ -25,7 +25,7 @@ export {
   OPENING_COMPLETE,
   openingCount,
 } from "./client";
-export { CATALOGUE_DIGEST } from "./gen/operations";
+export { CATALOGUE_MODULE_DIGESTS } from "./gen/operations";
 export { createTauriCoreTransport } from "./tauri-transport";
 
 /** This page's id, minted once per document: the shell ends an older document's watches by it. */

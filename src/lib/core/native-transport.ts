@@ -190,9 +190,17 @@ function coreError(raw: unknown): CoreError {
 function description(raw: unknown): CoreDescriptionVm {
   const output = isObject(raw) ? raw : {};
   const operations = Array.isArray(output.operations) ? output.operations : [];
+  const rawModuleDigests = isObject(output.module_digests) ? output.module_digests : {};
+  const moduleDigests: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawModuleDigests)) {
+    if (typeof v === "string") {
+      moduleDigests[k] = v;
+    }
+  }
   return {
     appVersion: text(output.app_version),
     catalogueDigest: text(output.catalogue_digest),
+    moduleDigests,
     operations: operations.filter(isObject).map((operation) => ({
       id: text(operation.id),
       kind: text(operation.kind),

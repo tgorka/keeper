@@ -37,7 +37,7 @@
       "!tools/matrix-sdk-ui",
       "!tools/syncular-client",
       "!src-tauri/crates/keeper-ported/tests/fixtures/okf",
-      "!catalogue/snapshot.json",
+      "!catalogue/modules/*.json",
       "!catalogue/shell-registry.json"
     ]
   },

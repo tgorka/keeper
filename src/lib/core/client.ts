@@ -2,7 +2,7 @@
  * `CoreClient`: the one TypeScript client of keeper's Core API (KD/AD-2). The Core API is the
  * operation catalogue; this client calls an operation, follows a stream and reads the live
  * description, typed from the catalogue's own schemas (`./gen/operations.ts`, generated from
- * `catalogue/snapshot.json` by `bun run gen:core-types`).
+ * `catalogue/modules/*.json` by `bun run gen:core-types`).
  *
  * The client holds no state of record (INV-9): a call answers what the runtime answers, a watch
  * hands on what the runtime streams. Where the runtime runs is the transport's business: the shell's

@@ -43,7 +43,27 @@ export function parseVersion(raw: unknown): VersionVm | null {
   ) {
     return null;
   }
-  return { version: raw.version, snapshot_digest: raw.snapshot_digest, build: raw.build };
+  let moduleDigests: Record<string, string> | undefined;
+  if (raw.module_digests !== undefined) {
+    if (!isObject(raw.module_digests)) {
+      return null;
+    }
+    moduleDigests = {};
+    for (const [module, digest] of Object.entries(raw.module_digests)) {
+      if (typeof digest !== "string") {
+        return null;
+      }
+      moduleDigests[module] = digest;
+    }
+  }
+  return moduleDigests === undefined
+    ? { version: raw.version, snapshot_digest: raw.snapshot_digest, build: raw.build }
+    : {
+        version: raw.version,
+        snapshot_digest: raw.snapshot_digest,
+        build: raw.build,
+        module_digests: moduleDigests,
+      };
 }
 
 /** The panel kind of agent surfaces, which only keeper's window draws (A2UI/AD-13, INV-5). */

@@ -231,6 +231,7 @@ async fn mcp_door_teaches_describes_and_enforces_window_show() {
         version: "0.0.0-show".into(),
         build: "test".into(),
         snapshot_digest: "show".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };
