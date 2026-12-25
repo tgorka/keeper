@@ -138,6 +138,10 @@ export class MemoryLocks implements JournalLocks {
     return this.hold(writer);
   }
 
+  lives(writer: string): boolean {
+    return this.held.has(writer);
+  }
+
   /** The windows of these writers are gone; without them, all windows. */
   kill(writers?: readonly string[]): void {
     for (const one of writers ?? [...this.held]) this.held.delete(one);

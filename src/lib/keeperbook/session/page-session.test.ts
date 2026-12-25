@@ -107,6 +107,11 @@ describe("live", () => {
     await pass(0);
     expect(liveText()).toContain(stroke("mine"));
     await pass(2_000);
+    // The others have it, and the lamp says so. The file does not have it yet, and this device keeps it until then.
+    expect(session.state).toMatchObject({ save: "saved", notice: null });
+    expect(disk.elements).toEqual([pid("mine")]);
+    await pass(TIMES.file + TIMES.look);
+    expect(onDrive()).toContain(stroke("mine"));
     expect(disk.work).toBe(0);
     expect(session.state).toMatchObject({ save: "saved", notice: null });
   });
@@ -288,6 +293,7 @@ describe("the connection is lost", () => {
     await pass(20_000);
     expect(seen.some((state) => state.notice === "syncing")).toBe(true);
     expect(session.state).toMatchObject({ save: "saved", notice: null });
+    await pass(TIMES.file + TIMES.look);
     expect(disk.work).toBe(0);
   });
 });
@@ -592,6 +598,7 @@ describe("opening", () => {
     expect(session.model.text).toContain(stroke("theirs"));
     await pass(2_000);
     expect(liveText()).toBe(session.model.text);
+    await pass(TIMES.file + TIMES.look);
     expect(disk.work).toBe(0);
   });
 });

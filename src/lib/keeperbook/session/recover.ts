@@ -48,14 +48,18 @@ export function recovered(file: FileText | null, kept: readonly KeptJournal[]): 
     now = { text, revision: now.revision, ahead: true, erased };
   }
   if (now === null) return null;
-  let { text } = now;
-  for (const { head, text: stand, acts } of kept) {
-    const mayBeThere = (index: number) => stand?.ahead !== false || wasGiven(head, acts[index].g);
-    text = replay(
-      text,
-      acts.map(({ act }) => act),
-      { mayBeThere },
+  const again = (under: string): string =>
+    kept.reduce(
+      (text, { head, acts }) =>
+        replay(
+          text,
+          acts.map(({ act }) => act),
+          { mayBeThere: (index) => wasGiven(head, acts[index].g) },
+        ),
+      under,
     );
-  }
-  return { ...now, text };
+  const text = again(now.text);
+  // The file and the unsent acts are all there is: it is not ahead of anything.
+  const ahead = now.ahead && (file === null || again(file.text) !== text);
+  return { ...now, text, ahead };
 }

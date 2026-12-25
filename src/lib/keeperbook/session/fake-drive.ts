@@ -307,6 +307,9 @@ export class FakeDrive {
     const file = this.files.get(id);
     if (row === undefined || file === undefined) return;
     this.takeFile(id);
+    if (row.base.revision !== file.revision) {
+      throw refusal("FAILED_PRECONDITION", "files_live.too_large");
+    }
     if (row.text !== file.text) this.write(id, row.text);
     row.base = { text: file.text, revision: file.revision };
   }
@@ -317,11 +320,12 @@ export class FakeDrive {
     const file = this.files.get(id);
     if (row === undefined || file === undefined || file.revision === row.base.revision) return;
     const next = both(row.base.text, file.text, row.text);
+    // As the server does: what does not fit is not merged, now or ever, and nobody on the row is told.
+    if (next.length > this.liveMax) return;
     row.base = { text: file.text, revision: file.revision };
     if (next === row.text) return;
     row.text = next;
-    if (next.length > this.liveMax) this.closeLive(id);
-    else this.toldLive(id);
+    this.toldLive(id);
   }
 
   /** The server saves a live text, and has it no more. */
@@ -440,6 +444,7 @@ export class FakeDrive {
       revision: String(known.revision),
       content_id: contentOf(known.text),
       mtime_ms: file.writtenMs ?? known.revision,
+      size: known.text.length,
     };
   }
 
@@ -675,7 +680,7 @@ export class FakeDrive {
 
   private join(id: string): unknown {
     const file = this.need(id);
-    const size = this.live.get(id)?.text.length ?? file.text.length;
+    const size = Math.max(this.live.get(id)?.text.length ?? 0, file.text.length);
     const status =
       this.liveStatus ?? (this.offline ? "offline" : size > this.liveMax ? "too_large" : "live");
     if (status !== "live") {

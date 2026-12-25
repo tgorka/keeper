@@ -36,6 +36,7 @@ import {
   openPageSession,
   pagesChanged,
   presentId,
+  sentHere,
   unsentHere,
 } from "./open-page";
 import {
@@ -205,9 +206,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       logShelf(error);
       return [];
     });
+    const sent = sentHere(principal);
     const found = new Map<string, JournalHead>();
     for (const head of [...kept, ...unsentHere(principal)]) {
       if (head.server !== place.server || head.domain !== place.domain) continue;
+      if (sent.has(head.entryId)) continue;
       const known = found.get(head.entryId);
       if (known === undefined || known.changedMs <= head.changedMs) found.set(head.entryId, head);
     }
@@ -498,6 +501,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       gone: false,
       mark: parsePage(text).bands[0].id,
       handed: [],
+      live: 0,
       strays: [],
       changedMs,
     };

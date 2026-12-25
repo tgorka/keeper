@@ -117,6 +117,26 @@ describe("the one door out", () => {
     expect([...disk.headsKept.values()][0]).toMatchObject({ gone: true, title: "Two" });
   });
 
+  it("a refusal says nothing of an earlier try whose answer was lost", async () => {
+    const journal = open();
+    journal.act(act("a"), on("text"));
+    await journal.hand(1);
+    expect(journal.mayBeThere(1)).toBe(true);
+    // No answer. The next try is refused: perhaps because the first one landed.
+    await journal.hand(1);
+    journal.handed(1, null);
+    expect(journal.mayBeThere(1)).toBe(true);
+    await journal.hand(1);
+    journal.handed(1, { contentId: "sha256:x", how: "waiting" });
+    expect(journal.head.handed).toHaveLength(2);
+    journal.confirmed(1);
+    expect(journal.head.handed).toEqual([]);
+    journal.act(act("b"), on("text a"));
+    await journal.hand(2);
+    journal.handed(2, null);
+    expect(journal.mayBeThere(2)).toBe(false);
+  });
+
   it("knows before the bytes go that they may arrive", async () => {
     const journal = open();
     journal.act(act("a"), on("text"));

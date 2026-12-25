@@ -63,7 +63,13 @@ export class Window {
 
   get locks(): JournalLocks {
     const keep = (release: (() => void) | null) => {
-      if (release !== null) this.held.add(release);
+      if (release === null) return null;
+      // Killed while it asked: a window that is no more holds nothing.
+      if (!this.alive) {
+        release();
+        return never<() => void>();
+      }
+      this.held.add(release);
       return release;
     };
     const { locks } = this.device;

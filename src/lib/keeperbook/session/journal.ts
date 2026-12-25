@@ -28,8 +28,10 @@ export interface Orphan extends KeptJournal {
   release(): void;
 }
 
-export type JournalStart = Omit<JournalHead, "id" | "owner" | "handed" | "strays" | "changedMs"> &
-  Partial<Pick<JournalHead, "handed" | "strays">>;
+export type JournalStart = Omit<
+  JournalHead,
+  "id" | "owner" | "handed" | "live" | "strays" | "changedMs"
+>;
 
 export class Journal {
   private now: JournalHead;
@@ -40,6 +42,8 @@ export class Journal {
   private broken = false;
   /** Raised when a write failed: what was under way then counts for nothing. */
   private round = 0;
+  /** The try before the present one, if nobody answered it. */
+  private unanswered: Handed | null = null;
   private headKept = false;
   private textKept = false;
   private writes: Promise<unknown> = Promise.resolve();
@@ -59,6 +63,7 @@ export class Journal {
     const owner = ownerOf(start.principal, start.server, start.domain, start.entryId);
     this.now = {
       handed: [],
+      live: 0,
       strays: [],
       ...start,
       owner,
@@ -162,11 +167,16 @@ export class Journal {
 
   /** The person did something; `before` is the page without it. */
   act(act: PageAct, before: Stand): void {
+    const typed = this.typedOn(act);
+    if (typed !== null) this.acts.pop();
     this.last += 1;
     const g = this.last;
-    this.acts.push({ g, act });
+    this.acts.push({ g, act: typed?.act ?? act });
     const journal = this.now.id;
-    let change: JournalChange = { acts: [{ journal, g, act }] };
+    let change: JournalChange = { acts: [{ journal, g, act: typed?.act ?? act }] };
+    if (typed !== null) {
+      change = { ...change, arrived: { journal, since: typed.g - 1, g: typed.g } };
+    }
     if (this.broken) {
       // The text without this act, and all acts again: whichever the disk lacks.
       void this.whole(this.textKept ? null : before);
@@ -182,6 +192,22 @@ export class Journal {
       change = { ...change, texts: [{ ...before, id: journal }] };
     }
     void this.commit(change, g);
+  }
+
+  /**
+   * Letters typed on in one box are one act, or a page typed offline for an hour would hold it once for every letter.
+   * Not where the last one was given to somebody already: it may arrive by itself.
+   */
+  private typedOn({ elements, rows, meta }: PageAct): Unsent | null {
+    const last = this.acts[this.acts.length - 1];
+    const plain = (one: Pick<PageAct, "elements" | "rows" | "meta">) =>
+      one.rows === undefined && one.meta === undefined && one.elements.length === 1;
+    if (last === undefined || !plain(last.act) || !plain({ elements, rows, meta })) return null;
+    const [[was], [now]] = [last.act.elements, elements];
+    const box = was.id === now.id && was.after !== null && was.after.line.startsWith("<div");
+    if (!box || was.before === null || was.after?.line !== now.before?.line) return null;
+    if (now.after === null || this.mayBeThere(last.g)) return null;
+    return { g: last.g, act: { elements: [{ ...now, before: was.before }] } };
   }
 
   /** The whole page as it is now: where a page without a file, or with a deleted one, is found again. */
@@ -218,8 +244,8 @@ export class Journal {
   }
 
   private writeHead(): Promise<boolean> {
-    // Nothing of this page is on the disk, or nothing has to be: the next act writes it.
-    if (!this.textKept || !this.holdsWork) {
+    // Nothing of this page has to be on the disk: the next act writes it.
+    if (!this.holdsWork) {
       this.headKept = false;
       return Promise.resolve(true);
     }
@@ -234,6 +260,7 @@ export class Journal {
   hand(g: number): Promise<boolean> {
     // Of bytes without an answer only the newest count: they hold what the others held.
     const handed = this.now.handed.filter(({ contentId }) => contentId !== null);
+    this.unanswered = this.now.handed.find(({ contentId }) => contentId === null) ?? null;
     this.now = {
       ...this.now,
       handed: [...handed, { g, since: 0, contentId: null, how: "sending" } as Handed],
@@ -241,12 +268,28 @@ export class Journal {
     return this.writeHead();
   }
 
+  /**
+   * The page is to be live: every act, those from before too, is given to the live file until {@link leftLive}.
+   * Settles once that is written: whoever finds this journal later has to know that they may have arrived.
+   */
+  goLive(): Promise<boolean> {
+    this.now = { ...this.now, live: Number.MAX_SAFE_INTEGER };
+    return this.writeHead();
+  }
+
+  leftLive(): void {
+    this.now = { ...this.now, live: this.last };
+    void this.writeHead();
+  }
+
   /** What the drive answered about the bytes of `g`; `null`: it did not take them. */
   handed(g: number, answer: Pick<Handed, "contentId" | "how"> | null): void {
-    // Bytes given earlier, of the same acts too, are still out there.
+    // Bytes given earlier are still out there, of the same acts too: that these were refused says nothing of a try whose
+    // answer was lost. It may be what they were refused for.
     const rest = this.now.handed.filter(
       ({ contentId }) => contentId !== null && contentId !== answer?.contentId,
     );
+    if (this.unanswered !== null) rest.push(this.unanswered);
     this.now = {
       ...this.now,
       handed: answer === null ? rest : [...rest, { g, since: 0, ...answer }],
@@ -277,6 +320,7 @@ export class Journal {
     if (acts.length === this.acts.length && handed.length === this.now.handed.length) return;
     this.acts = acts;
     this.now = { ...this.now, handed };
+    if (this.unanswered !== null && this.unanswered.g <= g) this.unanswered = null;
     // The next act brings the page as it is then: one from before would hold what was erased since.
     this.textKept = false;
     // Failing, it leaves acts there that arrived: doing them again changes nothing.
@@ -310,9 +354,11 @@ export class Journal {
       for (const { g, act } of orphan.acts) this.acts.push({ g: shift + g, act });
       this.last = shift + most;
       taken.set(orphan, shift);
-      const { handed, strays } = orphan.head;
+      const { handed, strays, live } = orphan.head;
+      const given = live === 0 ? 0 : shift + Math.min(live, most);
       this.now = {
         ...this.now,
+        live: Math.max(this.now.live, given),
         handed: [
           ...this.now.handed,
           ...handed.map((one) => ({ ...one, g: shift + one.g, since: shift + one.since })),
@@ -339,9 +385,9 @@ export class Journal {
   }
 }
 
-/** Whether act `g` of a journal was in bytes that were given away. */
-export const wasGiven = ({ handed }: JournalHead, g: number): boolean =>
-  handed.some((one) => g > one.since && g <= one.g);
+/** Whether act `g` of a journal was given away: to a live file, or in bytes. */
+export const wasGiven = ({ handed, live }: JournalHead, g: number): boolean =>
+  g <= live || handed.some((one) => g > one.since && g <= one.g);
 
 /** Whether a journal holds anything the drive may lack. */
 export const holdsWork = ({ head, acts }: KeptJournal): boolean =>
