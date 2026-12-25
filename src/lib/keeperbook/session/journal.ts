@@ -1,0 +1,363 @@
+/**
+ * The one place that decides whether a person's work on a page is safe (INV-1, K1-REQ-05). An act is written
+ * down the moment it is done and stays until {@link Journal.confirmed} says that it arrived; nothing else shortens
+ * a journal, and nothing else may say "saved on this device" than {@link Journal.kept}.
+ */
+import { logFailure } from "@/lib/failure";
+import type { PageAct } from "../acts";
+import {
+  type Handed,
+  type JournalChange,
+  type JournalHead,
+  type JournalLocks,
+  type JournalStore,
+  type KeptJournal,
+  ownerOf,
+  type Stand,
+} from "./journal-store";
+
+const logJournal = logFailure("keeperbook.journal");
+
+export interface Unsent {
+  readonly g: number;
+  readonly act: PageAct;
+}
+
+/** A page's journal that no window has in hand any more. */
+export interface Orphan extends KeptJournal {
+  release(): void;
+}
+
+export type JournalStart = Omit<JournalHead, "id" | "owner" | "handed" | "strays" | "changedMs"> &
+  Partial<Pick<JournalHead, "handed" | "strays">>;
+
+export class Journal {
+  private now: JournalHead;
+  private acts: Unsent[] = [];
+  private last = 0;
+  /** Every act up to this one is on the disk. */
+  private durable = 0;
+  private arrived = 0;
+  private broken = false;
+  /** Raised when a write failed: what was under way then counts for nothing. */
+  private round = 0;
+  private headKept = false;
+  private textKept = false;
+  private writes: Promise<unknown> = Promise.resolve();
+  /** What the next whole write takes away with it: journals this one replaces, and what waits for that. */
+  private owed: {
+    gone: readonly string[];
+    move: { from: string; to: string } | null;
+    written: readonly (() => void)[];
+  } = { gone: [], move: null, written: [] };
+
+  constructor(
+    private readonly store: JournalStore,
+    start: JournalStart,
+    /** Told whenever {@link kept} or {@link failed} may have changed. */
+    private readonly changed: () => void,
+  ) {
+    const owner = ownerOf(start.principal, start.server, start.domain, start.entryId);
+    this.now = {
+      handed: [],
+      strays: [],
+      ...start,
+      owner,
+      id: `${owner}\n${start.writer}`,
+      changedMs: Date.now(),
+    };
+  }
+
+  get head(): JournalHead {
+    return this.now;
+  }
+
+  /** What nobody confirmed yet, oldest first. */
+  get unsent(): readonly Unsent[] {
+    return this.acts;
+  }
+
+  /** The newest act's generation. */
+  get latest(): number {
+    return this.last;
+  }
+
+  /** Whether everything the drive may lack is on this device's disk. */
+  get kept(): boolean {
+    return !this.holdsWork || (!this.broken && this.durable >= this.last);
+  }
+
+  get failed(): boolean {
+    return this.broken;
+  }
+
+  /** The acts up to this one may have been taken by somebody already. */
+  get handedUpTo(): number {
+    return this.now.handed.reduce((most, one) => Math.max(most, one.g), 0);
+  }
+
+  /** Where pictures of the page wait: under its present name, and under the one it had until the move is written. */
+  get owners(): readonly string[] {
+    const { move } = this.owed;
+    return move === null ? [this.now.owner] : [this.now.owner, move.from];
+  }
+
+  /** Settles when what was written so far is on the disk, or failed. */
+  settled(): Promise<unknown> {
+    return this.writes;
+  }
+
+  private commit(change: JournalChange, upTo: number | null): Promise<boolean> {
+    const { round } = this;
+    const written = this.store.write(change).then(
+      () => {
+        if (round !== this.round) return false;
+        if (upTo !== null) {
+          this.durable = Math.max(this.durable, upTo);
+          this.broken = false;
+        }
+        this.changed();
+        return true;
+      },
+      (error: unknown) => {
+        logJournal(error);
+        this.headKept = false;
+        if (round === this.round && upTo !== null) {
+          this.round += 1;
+          this.broken = true;
+          this.textKept = false;
+        }
+        this.changed();
+        return false;
+      },
+    );
+    this.writes = written;
+    return written;
+  }
+
+  /** Whether the drive may lack anything of the page. */
+  get holdsWork(): boolean {
+    return this.acts.length > 0 || this.now.unborn || this.now.gone;
+  }
+
+  /** All that is unsent, for a disk that may have none or a part of it. */
+  private everything(stand: Stand | null): JournalChange {
+    const journal = this.now.id;
+    const { gone, move } = this.owed;
+    const owed: JournalChange = { gone, ...(move === null ? {} : { picturesMove: move }) };
+    if (!this.holdsWork) {
+      this.headKept = false;
+      this.textKept = false;
+      return { ...owed, gone: [...gone, journal] };
+    }
+    this.headKept = true;
+    const change: JournalChange = {
+      ...owed,
+      heads: [this.now],
+      acts: this.acts.map(({ g, act }) => ({ journal, g, act })),
+    };
+    if (stand === null) return change;
+    this.textKept = true;
+    return { ...change, texts: [{ ...stand, id: journal }] };
+  }
+
+  /** The person did something; `before` is the page without it. */
+  act(act: PageAct, before: Stand): void {
+    this.last += 1;
+    const g = this.last;
+    this.acts.push({ g, act });
+    const journal = this.now.id;
+    let change: JournalChange = { acts: [{ journal, g, act }] };
+    if (this.broken) {
+      // The text without this act, and all acts again: whichever the disk lacks.
+      void this.whole(this.textKept ? null : before);
+      return;
+    }
+    if (!this.headKept) {
+      this.now = { ...this.now, changedMs: Date.now() };
+      this.headKept = true;
+      change = { ...change, heads: [this.now] };
+    }
+    if (!this.textKept) {
+      this.textKept = true;
+      change = { ...change, texts: [{ ...before, id: journal }] };
+    }
+    void this.commit(change, g);
+  }
+
+  /** The whole page as it is now: where a page without a file, or with a deleted one, is found again. */
+  keepText(stand: Stand): Promise<boolean> {
+    return this.whole(stand);
+  }
+
+  /** Writes everything, and with it does what an earlier step still owes. */
+  private async whole(stand: Stand | null): Promise<boolean> {
+    const { owed } = this;
+    const written = await this.commit(this.everything(stand), this.last);
+    if (!written || owed !== this.owed) return written;
+    this.owed = { gone: [], move: null, written: [] };
+    for (const tell of owed.written) tell();
+    return written;
+  }
+
+  /** Writes down once more what the disk did not take. */
+  again(stand: Stand): Promise<boolean> {
+    return this.broken ? this.keepText(stand) : Promise.resolve(true);
+  }
+
+  /** Changes what is known of the page beside its acts. */
+  update(more: Partial<Pick<JournalHead, "title" | "place" | "unborn" | "gone">>): void {
+    const same = Object.entries(more).every(
+      ([key, value]) =>
+        JSON.stringify(this.now[key as keyof JournalHead]) === JSON.stringify(value),
+    );
+    if (same) return;
+    const had = this.holdsWork;
+    this.now = { ...this.now, ...more };
+    if (had && !this.holdsWork) void this.whole(null);
+    else void this.writeHead();
+  }
+
+  private writeHead(): Promise<boolean> {
+    // Nothing of this page is on the disk, or nothing has to be: the next act writes it.
+    if (!this.textKept || !this.holdsWork) {
+      this.headKept = false;
+      return Promise.resolve(true);
+    }
+    this.headKept = true;
+    return this.commit({ heads: [this.now] }, null);
+  }
+
+  /**
+   * Everything up to `g` is about to be given away. Written before the bytes go: whoever finds this
+   * journal later knows that they may have arrived.
+   */
+  hand(g: number): Promise<boolean> {
+    // Of bytes without an answer only the newest count: they hold what the others held.
+    const handed = this.now.handed.filter(({ contentId }) => contentId !== null);
+    this.now = {
+      ...this.now,
+      handed: [...handed, { g, contentId: null, how: "sending" } as Handed],
+    };
+    return this.writeHead();
+  }
+
+  /** What the drive answered about the bytes of `g`; `null`: it did not take them. */
+  handed(g: number, answer: Pick<Handed, "contentId" | "how"> | null): void {
+    // Bytes given earlier, of the same acts too, are still out there.
+    const rest = this.now.handed.filter(
+      ({ contentId }) => contentId !== null && contentId !== answer?.contentId,
+    );
+    this.now = { ...this.now, handed: answer === null ? rest : [...rest, { g, ...answer }] };
+    void this.writeHead();
+  }
+
+  /** The bytes called `contentId` lie, or will lie, in a file of their own beside the page. */
+  stray(contentId: string): void {
+    if (this.now.strays.includes(contentId)) return;
+    this.now = { ...this.now, strays: [...this.now.strays, contentId] };
+    void this.writeHead();
+  }
+
+  strayGone(contentId: string): void {
+    this.now = { ...this.now, strays: this.now.strays.filter((one) => one !== contentId) };
+    void this.writeHead();
+  }
+
+  /**
+   * THE door for "it arrived": every act up to `g` is in the drive's file, which was read and holds it, or in
+   * the live file, which let it go to the server. Nobody else shortens a journal.
+   */
+  confirmed(g: number): void {
+    if (g <= this.arrived) return;
+    this.arrived = g;
+    this.acts = this.acts.filter((one) => one.g > g);
+    this.now = { ...this.now, handed: this.now.handed.filter((one) => one.g > g) };
+    // The next act brings the page as it is then: one from before would hold what was erased since.
+    this.textKept = false;
+    // Failing, it leaves acts there that arrived: doing them again changes nothing.
+    if (!this.holdsWork) {
+      this.broken = false;
+      void this.whole(null);
+    } else if (this.headKept || this.durable > 0) {
+      void this.commit({ heads: [this.now], arrived: { journal: this.now.id, g } }, null);
+    }
+    this.changed();
+  }
+
+  /**
+   * The drive gave the page its entry: the journal and the pictures move there in one step, or stay.
+   */
+  async moveTo(entryId: string, stand: Stand): Promise<boolean> {
+    const was = this.now;
+    const owner = ownerOf(was.principal, was.server, was.domain, entryId);
+    this.now = { ...was, entryId, owner, id: `${owner}\n${was.writer}` };
+    const from = this.owed.move?.from ?? was.owner;
+    this.owed = { ...this.owed, gone: [...this.owed.gone, was.id], move: { from, to: owner } };
+    return this.keepText(stand);
+  }
+
+  /** Takes over the work of windows that are no more; their journals go in the step that keeps it here. */
+  async adopt(orphans: readonly Orphan[], stand: Stand): Promise<void> {
+    const taken = new Map<Orphan, number>();
+    for (const orphan of orphans) {
+      const shift = this.last;
+      const most = orphan.acts.reduce((g, one) => Math.max(g, one.g), 0);
+      for (const { g, act } of orphan.acts) this.acts.push({ g: shift + g, act });
+      this.last = shift + most;
+      taken.set(orphan, shift);
+      const { handed, strays } = orphan.head;
+      this.now = {
+        ...this.now,
+        handed: [...this.now.handed, ...handed.map((one) => ({ ...one, g: shift + one.g }))],
+        strays: [...new Set([...this.now.strays, ...strays])],
+      };
+    }
+    this.changed();
+    // Until it is kept here, theirs is the only one on the disk, and stays there.
+    this.owed = {
+      ...this.owed,
+      gone: [...this.owed.gone, ...orphans.map(({ head }) => head.id)],
+      written: [...this.owed.written, ...orphans.map(({ release }) => release)],
+    };
+    await this.keepText(stand);
+  }
+
+  /** Nothing of it is needed any more: all arrived, or the person threw it away. */
+  forget(): Promise<unknown> {
+    this.acts = [];
+    this.broken = false;
+    this.now = { ...this.now, unborn: false, gone: false, handed: [], strays: [] };
+    return this.whole(null);
+  }
+}
+
+/** Whether a journal holds anything the drive may lack. */
+export const holdsWork = ({ head, acts }: KeptJournal): boolean =>
+  acts.length > 0 || head.unborn || head.gone;
+
+/**
+ * The journals of a page whose windows are gone: closed with work left, crashed or killed. Each is this
+ * window's alone from here on.
+ */
+export async function orphansOf(
+  store: JournalStore,
+  locks: JournalLocks,
+  owner: string,
+  principal: string,
+): Promise<Orphan[]> {
+  const heads = (await store.heads(principal)).filter((head) => head.owner === owner);
+  const found: Orphan[] = [];
+  for (const head of heads.sort((a, b) => a.changedMs - b.changedMs)) {
+    const release = await locks.take(head.writer);
+    if (release === null) continue;
+    // Read only now: until the lock was ours, its window could still write.
+    const kept = await store.read(head.id);
+    if (kept !== null && holdsWork(kept)) found.push({ ...kept, release });
+    else {
+      if (kept !== null) await store.write({ gone: [head.id] }).catch(logJournal);
+      release();
+    }
+  }
+  return found;
+}
