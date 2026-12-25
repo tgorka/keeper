@@ -82,10 +82,6 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
-import {
-  isWorkspaceFoldShortcut,
-  workspaceFoldShortcutLabel,
-} from "@/components/workspace/workspace-prefs";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -108,7 +104,6 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { usePlatformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
@@ -208,7 +203,6 @@ import {
   SOURCE_OPENER,
   TOPIC_DIALOG,
   TOPIC_ENTRIES,
-  talkOf,
   usePressed,
   VARIANT_ENTRIES,
   WATER_INSPECTOR,
@@ -231,8 +225,8 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
-import { AskLine } from "./talk/ask-line";
-import { useTalk } from "./talk/use-talk";
+import type { TalkHostProps, TalkState } from "./talk/talk-host";
+import { LaterTalk } from "./talk/talk-later";
 import type { TopicAsk, TopicState } from "./topics";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
@@ -241,7 +235,7 @@ import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-ri
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
-import { talkBounds, writingBounds, writingLayout } from "./writing-layout";
+import { writingBounds, writingLayout } from "./writing-layout";
 import { LaterWritingPreview } from "./writing-preview-later";
 import { WritingStone } from "./writing-stone";
 
@@ -478,8 +472,9 @@ function JourneyMap(
       onScrollBank(delta: number): void;
       onSetBankOffset(offset: number): void;
       onReveal(): void;
-      /** The conversation: its line while it is folded, or its panel, in the room the map gives it. */
-      talk: { open: boolean; draw(bounds: Rect): ReactNode } | null;
+      /** The conversation, where somebody can be talked to; the map gives it its room. */
+      talk: Omit<TalkHostProps, "writing" | "size" | "inspector"> | null;
+      talkOpen: boolean;
     },
 ) {
   const {
@@ -562,7 +557,7 @@ function JourneyMap(
   );
   const browsing = writing !== null && found === null && place === null;
   /** The open conversation stands where the preview and the neighbours do. */
-  const talking = writing !== null && props.talk?.open === true;
+  const talking = writing !== null && props.talkOpen;
   const { flags: flagBoxes, room } = useMemo(
     () =>
       writing
@@ -1330,8 +1325,11 @@ function JourneyMap(
               </>
             )
           }
-          askBounds={props.talk === null || props.talk.open ? undefined : writing?.ask}
-          ask={props.talk?.draw}
+          ask={
+            props.talk !== null && (
+              <LaterTalk {...props.talk} writing={writing} size={size} inspector={bottomReserve} />
+            )
+          }
           edges={
             <RiverEdges
               key={riverId}
@@ -1367,7 +1365,6 @@ function JourneyMap(
             </>
           }
         />
-        {props.talk?.open && props.talk.draw(talkBounds(writing, size, bottomReserve))}
         {showBankTrack && bankMetrics !== null && (
           <div
             className="journey-bank-track"
@@ -2699,69 +2696,17 @@ export default function RiverView({
   });
 
   // The conversation beside the stone: only where the person's companion is on and answers. It is
-  // about the selected row, else the folder they are in; a drive's top is about nothing.
+  // about the selected row, else the folder they are in; a drive's top is about nothing. What it is
+  // comes after the map (`talk/talk-host.tsx`).
   const companion = places.byId.get("companion");
-  const talkHere =
-    shell?.talk !== undefined && companion !== undefined && companion.reading.unknown !== "yet";
+  const talkPort =
+    companion !== undefined && companion.reading.unknown !== "yet" ? shell?.talk : undefined;
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
   const about = placeHere !== null || standing ? (picked?.placed?.node ?? null) : before;
-  const talk = useTalk(
-    talkHere,
-    about === null ? null : { title: about.title, link: about.link },
-    shell?.commands?.pinnedCompanion,
-  );
-  const talkPart = useMemo(() => talkOf(shell), [shell]);
-  const TalkPanel = usePressed(talkPart, talk.open && frame !== null, {
-    close: talk.fold,
-    refuse: (sentence) => setRefusal(sentence),
-  });
-  const foldTalk = useCallback(() => {
-    const inside = document.activeElement?.closest(".journey-talk") != null;
-    talk.fold();
-    if (!inside) return;
-    requestAnimationFrame(() => {
-      const map = mapRef.current;
-      const back =
-        map?.querySelector<HTMLElement>("[data-talk-ask]") ??
-        map?.querySelector<HTMLElement>("[data-stone-button]");
-      back?.focus();
-    });
-  }, [talk.fold]);
-  const { open: talkOpen, ask: askTalk } = talk;
-  useEffect(() => {
-    if (!talkHere || modalOpen) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (!isWorkspaceFoldShortcut(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (talkOpen) foldTalk();
-      else askTalk();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [talkHere, modalOpen, talkOpen, foldTalk, askTalk]);
-  const drawTalk = (bounds: Rect) =>
-    talk.open ? (
-      TalkPanel !== null && (
-        <TalkPanel
-          bounds={bounds}
-          subject={talk.subject}
-          onSubjectRemoved={talk.removeSubject}
-          dictate={talk.dictate}
-          asked={talk.asked}
-          onFold={foldTalk}
-        />
-      )
-    ) : (
-      <AskLine
-        bounds={bounds}
-        name={talk.name}
-        onAsk={talk.ask}
-        onSpeak={shell?.talk?.dictates() ? talk.speak : undefined}
-      />
-    );
+  const [talk, setTalk] = useState<TalkState | null>(null);
+  if (talkPort === undefined && talk !== null) setTalk(null);
   /** Everything an edge may join, by its id on the map. */
   const ends = useMemo(() => {
     const nodes = nodesOn([...(frame?.stones ?? []), ...river.bankCache.values()], selection?.node);
@@ -4323,7 +4268,6 @@ export default function RiverView({
   };
 
   const searchChord = useSearchChordLabel();
-  const linux = usePlatformStore((state) => state.desktop?.chord === "linux");
   /** Options: everything the map can do that is not on a stone. A right click on the water opens it. */
   const openMapContextMenu = (event: MouseEvent<HTMLElement>) => {
     const button =
@@ -4384,18 +4328,18 @@ export default function RiverView({
         shortcut: searchChord,
         onSelect: () => searchRef.current?.open(),
       },
-      ...(talkHere
-        ? [
+      ...(talk === null
+        ? []
+        : [
             {
               kind: "item" as const,
               id: "map-talk",
-              label: talk.open ? "Fold the conversation" : `Ask ${talk.name}`,
+              label: talk.label,
               icon: <MessageCircle className="size-3.5" />,
-              shortcut: workspaceFoldShortcutLabel(linux),
-              onSelect: talk.open ? foldTalk : talk.ask,
+              shortcut: talk.shortcut,
+              onSelect: talk.turn,
             },
-          ]
-        : []),
+          ]),
       ...(current !== null
         ? [
             {
@@ -4809,7 +4753,19 @@ export default function RiverView({
                   freshLinks={fresh.links}
                   onBankShown={river.setBankShown}
                   onEdgeName={standing ? undefined : onEdgeName}
-                  talk={talkHere ? { open: talk.open, draw: drawTalk } : null}
+                  talk={
+                    talkPort === undefined
+                      ? null
+                      : {
+                          port: talkPort,
+                          about,
+                          pinned: shell?.commands?.pinnedCompanion,
+                          covered: modalOpen,
+                          onState: setTalk,
+                          refuse: setRefusal,
+                        }
+                  }
+                  talkOpen={talk?.open === true}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={selectFile}

@@ -126,13 +126,6 @@ export const openerOf = (
     return shell.nodeOpen(opened.module);
   });
 
-/** The conversation beside the stone, as keeper's shell brings it. */
-export const talkOf = (shell: JourneyShell | undefined) =>
-  pressedPart("the conversation", async () => {
-    if (shell?.talk === undefined) throw new Error("nobody can be talked to here");
-    return shell.talk.panel();
-  });
-
 const logPart = logFailure("journey.pressedPart");
 
 type Refuse = (sentence: string | null) => void;

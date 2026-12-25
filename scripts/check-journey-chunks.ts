@@ -122,6 +122,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
   { name: "Spike", module: /\/src\/components\/graph-journey\/spike\.tsx$/ },
   { name: "Writing preview", module: /\/src\/components\/graph-journey\/writing-preview\.tsx$/ },
+  { name: "Conversation", module: /\/src\/components\/graph-journey\/talk\/talk-host\.tsx$/ },
   { name: "The water", module: /\/src\/components\/graph-journey\/water\.tsx$/ },
   { name: "Inbox drop", module: /\/src\/components\/graph-journey\/inbox-drop-host\.tsx$/ },
   { name: "What was recorded", module: /\/src\/lib\/places\/recordings-saved\.ts$/ },

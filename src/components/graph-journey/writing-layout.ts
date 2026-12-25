@@ -110,28 +110,3 @@ export function writingBounds(layout: WritingLayout, placed: readonly PlacedSton
   }
   return bounds;
 }
-
-/**
- * Where the open conversation stands: over the side column down to its own line's foot, and at the
- * right of a map too small for the writing stone, in keeping with `journeyBounds`' room at its foot.
- */
-export function talkBounds(
-  layout: WritingLayout | null,
-  size: { width: number; height: number },
-  inspector: number,
-): Rect {
-  const top = 60;
-  if (layout === null) {
-    const width = Math.min(340, size.width - 24);
-    const height = Math.max(240, size.height - inspector - top - 12);
-    return { left: size.width - width - 12, top, width, height };
-  }
-  const { side, ask } = layout;
-  const width = Math.max(300, side.width);
-  return {
-    left: side.left + side.width - width,
-    top,
-    width,
-    height: ask.top + ask.height - top,
-  };
-}
