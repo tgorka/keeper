@@ -96,15 +96,23 @@ export class StrokeGesture extends Gesture {
   }
 
   override open(): void {
-    const { stage, preset } = this;
+    const { stage } = this;
     stage.select([]);
-    const ctx = this.drawing ? null : stage.openWet(this.marker);
+    if (!this.drawing) {
+      this.openWet();
+    }
+    stage.input.onWriting?.(true);
+    this.move([this.first]);
+  }
+
+  /** From here on the page draws the wet stroke, all of it so far included. */
+  private openWet(): void {
+    const { stage, preset } = this;
+    const ctx = stage.openWet(this.marker);
     if (ctx) {
       const colour = stage.colour(preset.ink);
       this.wet = new WetStroke(ctx, this.frame.view, stage.ratio, colour, this.options);
     }
-    stage.input.onWriting?.(true);
-    this.move([this.first]);
   }
 
   private sample(reading: Reading): Sample {
@@ -149,7 +157,14 @@ export class StrokeGesture extends Gesture {
   private recognise(): void {
     this.shape = recognise(this.samples, this.options.scale);
     if (this.shape) {
-      // The raw stroke goes while its shape is shown. A native layer's too, once `NativeWetInk` can hide it: here.
+      // The raw stroke goes while its shape is shown. A native layer does not take it up again before the next
+      // pen down, so the page draws it if the hand goes on.
+      if (this.native) {
+        this.stage.input.native?.hide();
+      }
+      if (!this.wet) {
+        this.openWet();
+      }
       this.stage.dom.wet.style.visibility = "hidden";
       this.stage.redrawOverlay();
     }

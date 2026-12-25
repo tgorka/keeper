@@ -1575,9 +1575,41 @@ describe("a native layer that is not there after all", () => {
   });
 });
 
+it("takes the raw stroke off the native layer while its shape is shown, and draws it if the hand goes on", () => {
+  const native = {
+    drawing: true,
+    setStyle: vi.fn(),
+    dried: vi.fn(),
+    hide: vi.fn(),
+    release: vi.fn(),
+  };
+  const model = new MemoryModel();
+  mount(model, {}, { native });
+  const spots = line(100, 100, 300, 104);
+  down("pen", 1, spots[0]);
+  for (const spot of spots.slice(1)) move("pen", 1, spot);
+  expect(native.hide).not.toHaveBeenCalled();
+  wait(600);
+  expect(native.hide).toHaveBeenCalledTimes(1);
+  // The layer draws no more of this stroke: what follows is the page's to draw.
+  const drawn = calls.fill;
+  move("pen", 1, [330, 160]);
+  move("pen", 1, [340, 200]);
+  expect(calls.fill).toBeGreaterThan(drawn);
+  up("pen", 1, [340, 200]);
+  expect(strokes(model)[0].kind).toBe("pen");
+  expect(native.dried).toHaveBeenCalledTimes(1);
+});
+
 it("draws the wet stroke itself while the native layer still has another tool's style", () => {
   // It says it draws, and it does: nothing, for the style it has is the eraser's.
-  const native = { drawing: true, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+  const native = {
+    drawing: true,
+    setStyle: vi.fn(),
+    dried: vi.fn(),
+    hide: vi.fn(),
+    release: vi.fn(),
+  };
   const view = mount(new MemoryModel(), { tool: "eraser" }, { native });
   expect(native.setStyle.mock.lastCall?.[0].pen).toBeNull();
   native.setStyle.mockClear();
