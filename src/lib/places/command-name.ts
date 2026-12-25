@@ -26,12 +26,16 @@ const cut = (name: string, most: number) => name.slice(0, most).replace(/-+$/, "
 export const admitsCommand = (name: string): boolean =>
   name.length <= COMMAND_MAX && /^[a-z\d][a-z\d-]*$/.test(name);
 
-export function commandOf(title: string): string {
-  const plain = title
+/** `text` in small letters without their accents, its dashes and spaces as they are. */
+export const folded = (text: string): string =>
+  text
     .toLowerCase()
     .normalize("NFD")
     .replace(/\p{M}/gu, "")
-    .replace(/[łøđðþßæœı'’]/g, (letter) => WHOLE[letter] ?? "")
+    .replace(/[łøđðþßæœı'’]/g, (letter) => WHOLE[letter] ?? "");
+
+export function commandOf(title: string): string {
+  const plain = folded(title)
     .replace(/[^a-z\d]+/g, "-")
     .replace(/^-/, "");
   return cut(plain, COMMAND_MAX) || "saved";

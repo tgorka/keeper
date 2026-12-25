@@ -26,6 +26,7 @@ import {
   pressedPart,
   RELATION_NOTE,
   RIVER_MENU,
+  SAVED_INSPECTOR,
   SEARCH_ANSWER,
   TOPIC_LIST,
   WATER_INSPECTOR,
@@ -122,6 +123,7 @@ describe("a part", () => {
 it("loads no part as the river opens, nor as it is walked", async () => {
   const parts = [
     WATER_INSPECTOR,
+    SAVED_INSPECTOR,
     ACTION_DIALOG,
     RELATION_NOTE,
     FEATURE_STONE,
@@ -226,6 +228,42 @@ describe("the inspector that comes late", () => {
     pressEscape();
     await late.fail();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("the inspector of a saved thing that comes late", () => {
+  const saved = () => ({ ...docFixture(0), commands: { "place:messages": "messages" } });
+  const heading = () => screen.getByRole("heading", { name: "Messages" });
+  const onMessages = async () => {
+    rig();
+    await opened({ doc: saved() });
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+  };
+
+  it("comes with its press, has the focus from a menu, and Escape before it takes it back", async () => {
+    await onMessages();
+    const late = slow(SAVED_INSPECTOR);
+    fireEvent.keyDown(heading(), { key: "i" });
+    expect(panel()).toBeNull();
+    pressEscape();
+    // The first Escape was the inspector's: the feature's stone stands.
+    expect(crumbs()).toEqual(["All drives", "Messages"]);
+    option("Inspector");
+    await late.come();
+    expect(late.loads).toHaveBeenCalled();
+    expect(
+      within(panel() as HTMLElement).getByRole("button", { name: "Close inspector" }),
+    ).toHaveFocus();
+  });
+
+  it("says that it did not come", async () => {
+    await onMessages();
+    const late = slow(SAVED_INSPECTOR);
+    fireEvent.keyDown(heading(), { key: "i" });
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the inspector.");
+    expect(panel()).toBeNull();
   });
 });
 

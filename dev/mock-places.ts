@@ -72,7 +72,7 @@ function history(): JourneyHistoryVm {
 }
 
 /** Why Rust refuses `change`, or `null`. */
-function refusal(change: PlacesChange, doc: JourneyPlacesVm): string | null {
+export function refusal(change: PlacesChange, doc: JourneyPlacesVm): string | null {
   if ("slot" in change && !(change.slot in FIRST.pins)) {
     return "There is room for five flags on the bank. Take one down first.";
   }

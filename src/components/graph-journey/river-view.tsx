@@ -151,7 +151,7 @@ import {
 import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
 import { Pager } from "./pager";
-import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
+import type { Opened, Pin, PlacesDoc, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
@@ -170,7 +170,7 @@ import {
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
 import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
-import type { Here } from "./places/pins";
+import { flagOf, type Here, pinKey } from "./places/pins";
 import type { KeptPlace } from "./places/place-stone";
 import {
   nodesOn,
@@ -197,6 +197,7 @@ import {
   RELATION_NOTE,
   RIVER_MENU,
   RULES_DIALOG,
+  SAVED_INSPECTOR,
   SEARCH_ANSWER,
   SOURCE_OPENER,
   TOPIC_DIALOG,
@@ -1766,7 +1767,8 @@ export default function RiverView({
           const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
           // Read again since, it may stand in another cell: then the first that has it.
           const there = cell !== null && mapRef.current?.querySelector(cell) != null;
-          focusAfter.current = (there ? cell : row) ?? stoneButton(frame.focus);
+          const home = standing ? FOUND_STONE : onPlace === null ? null : RIVER_HOME;
+          focusAfter.current = (there ? cell : row) ?? home ?? stoneButton(frame.focus);
         }
       }
     } else if (!inspectorOpen && !mapRef.current?.contains(document.activeElement)) {
@@ -2030,7 +2032,7 @@ export default function RiverView({
   const own = useCallback(
     (
       feeds: readonly PlaceVm[],
-      doc: { pins: readonly (Pin | null)[]; searches: readonly SavedSearch[] },
+      doc: PlacesDoc,
       flags: readonly (Flag | null)[],
     ): readonly PlaceVm[] => {
       const searches =
@@ -2040,6 +2042,7 @@ export default function RiverView({
               searchesPlace({
                 searches: doc.searches,
                 answers,
+                commands: doc.commands,
                 recent,
                 keep: async (question) => {
                   await port.change({ kind: "keepSearch", search: newSearch(question) });
@@ -2320,18 +2323,45 @@ export default function RiverView({
     focusAfter.current = viewRef.current?.querySelector(row) == null ? RIVER_HOME : row;
   };
 
-  const goFlag = (slot: number, onlyFresh = false) => {
-    const pin = places.doc?.pins[slot] ?? null;
-    const flag = places.flags[slot] ?? null;
-    if (pin === null || flag === null) return;
+  /** What the flag of `pin` says, whether it has one or not; `null` where this window cannot show it. */
+  const flagFor = (pin: Pin) =>
+    flagOf(pin, 0, {
+      places: places.byId,
+      link: places.links.get,
+      searches: kept,
+      searchReading,
+      here,
+    });
+  const goPin = (pin: Pin, onlyFresh = false) => {
+    const flag = flagFor(pin);
+    if (flag === null) return;
     if (flag.here && !onlyFresh) {
       focusAfter.current = RIVER_HOME;
-      setInspectorOpen((open) => open && onPlace === null);
+      setInspectorOpen((open) => open && (onPlace === null || saved !== null));
       return;
     }
     if (pin.kind === "node") void goLink(pin.link);
     else if (pin.kind === "search") goSearch(pin.id, null, onlyFresh);
     else void goPlace(pin.id, { onlyFresh });
+  };
+  const goFlag = (slot: number, onlyFresh = false) => {
+    const pin = places.doc?.pins[slot] ?? null;
+    if (pin !== null) goPin(pin, onlyFresh);
+  };
+  /** The command of a saved thing: the bar gives its words back, then it is a press on its flag. */
+  const goCommand = (pin: Pin): boolean => {
+    const flag = flagFor(pin);
+    if (flag === null) return false;
+    // An answer stands until they have gone: Back returns to it.
+    if (answered !== null) search.ask(askedFor(answered));
+    else {
+      search.end();
+      search.fold();
+    }
+    if (!focusFound()) focusHome();
+    if (flag.away === null) goPin(pin);
+    else setRefusal(flag.away);
+    return true;
   };
   pinningNow.current = { takeDown: pinning.takeDown, flag: goFlag, put: pinning.toggle };
   const openFlagMenu = (event: MouseEvent<HTMLElement>, slot: number) => {
@@ -2456,8 +2486,17 @@ export default function RiverView({
   const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
     refuse: setRefusal,
   });
+  /** What stands in the river, is no node and is saved: it has an inspector of its own. */
+  const noNode = standing ? (picked === null ? keptHere : null) : placeHere;
+  const itsKey = noNode && pinKey({ kind: standing ? "search" : "place", id: noNode.id });
+  const saved = itsKey !== null && places.doc?.commands?.[itsKey] !== undefined ? noNode : null;
+  const SavedInspector = usePressed(SAVED_INSPECTOR, inspectorOpen && saved !== null, {
+    close: () => setInspector(false),
+    refuse: setRefusal,
+  });
   // A found file that is not on the map has an inspector of its own.
-  const inspecting = inspectorOpen && placeHere === null && picked?.placed !== null;
+  const ofNode = (placeHere === null || standing) && saved === null;
+  const inspecting = inspectorOpen && ofNode && picked?.placed !== null;
   const WaterInspector = usePressed(WATER_INSPECTOR, frame !== null && inspecting, {
     close: () => setInspector(false),
     refuse: setRefusal,
@@ -3473,7 +3512,9 @@ export default function RiverView({
       case "parent":
       case "deselect":
         event.preventDefault();
-        walk.toUnder();
+        // An open inspector closes first, as on the map.
+        if (key === "deselect" && inspectorOpen && saved !== null) setInspector(false);
+        else walk.toUnder();
         return true;
       case "first-child":
         event.preventDefault();
@@ -3483,8 +3524,12 @@ export default function RiverView({
         event.preventDefault();
         mapRef.current?.querySelector<HTMLElement>("[data-place-row]")?.focus();
         return true;
-      case "new-window":
       case "inspector":
+        if (saved === null) return true;
+        event.preventDefault();
+        setInspector(!inspectorOpen);
+        return true;
+      case "new-window":
         return true;
       default:
         return false;
@@ -4387,6 +4432,7 @@ export default function RiverView({
                   motion={ambience.motion}
                   help={help}
                   commands={shell?.commands}
+                  saved={{ places, go: goCommand }}
                   onOpenPlace={(id) => void goPlace(id)}
                   onLeave={leaveBar}
                 />
@@ -4588,10 +4634,19 @@ export default function RiverView({
                 onClose={() => setInspector(false)}
               />
             )}
+            {SavedInspector !== null && inspectorOpen && saved !== null && (
+              <SavedInspector
+                key={itsKey}
+                saved={saved}
+                drives={mapDrives}
+                command={{ places, keys: [itsKey ?? ""] }}
+                onClose={() => setInspector(false)}
+              />
+            )}
             {WaterInspector !== null &&
               frame !== null &&
               inspectorOpen &&
-              placeHere === null &&
+              ofNode &&
               (picked === null || picked.placed !== null) && (
                 <WaterInspector
                   node={inspectedAt?.id ?? null}
@@ -4649,6 +4704,10 @@ export default function RiverView({
                   onOpenPromote={(req) => setActionDialog({ kind: "promote", ...req })}
                   onRefuse={setRefusal}
                   agentResolver={agentResolver}
+                  command={{
+                    places,
+                    keys: inspectedAll.map((at) => `node:${nodeLink(at.drive.domain, at.id)}`),
+                  }}
                 />
               )}
           </div>

@@ -30,6 +30,7 @@ import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import { domainOf, driveKey } from "./atlas";
+import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
 import { DriveMark } from "./drive-marks";
@@ -309,6 +310,8 @@ export interface SearchBarProps {
   help: ReturnType<typeof useCypherHelp>;
   /** Command handlers from the shell (epic-commands, CV/AD-6). */
   commands?: JourneyCommandsShell;
+  /** What the person saved, for the commands of it (MW/AD-4). */
+  saved?: SavedInBar;
   /** Navigate to a feature place after a bar command opens its prepared form. */
   onOpenPlace?(id: string): void;
   /** Escape, or Down past the field: where focus goes next is the map's to say. */
@@ -316,7 +319,18 @@ export interface SearchBarProps {
 }
 
 export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function SearchBar(
-  { search, drives, current, within, motion, help, commands: commandShell, onOpenPlace, onLeave },
+  {
+    search,
+    drives,
+    current,
+    within,
+    motion,
+    help,
+    commands: commandShell,
+    saved,
+    onOpenPlace,
+    onLeave,
+  },
   ref,
 ) {
   const { question, answer, unfolded, waiting } = search;
@@ -479,6 +493,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     cypher: cypher || question.literal === true,
     unfolded,
     shell: commandShell,
+    saved,
     getInput: () => field.current,
     onText: (nextText) => {
       search.unfold();

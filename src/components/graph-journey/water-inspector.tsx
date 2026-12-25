@@ -63,6 +63,7 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { CommandRow, type CommandRowProps } from "./places/command-row";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -506,6 +507,8 @@ export interface WaterInspectorProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** The command of the inspected node, while it is saved (MW/AD-3). */
+  command?: CommandRowProps;
 }
 
 export function WaterInspector(props: WaterInspectorProps) {
@@ -874,6 +877,8 @@ export function WaterInspector(props: WaterInspectorProps) {
             )}
           </div>
         )}
+
+        {props.command !== undefined && <CommandRow {...props.command} />}
 
         {model !== null &&
           shown !== null &&
