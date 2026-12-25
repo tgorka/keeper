@@ -1424,3 +1424,38 @@ async fn the_writers_remembered_are_the_last_ones() {
         assert_eq!(refused.code.as_str(), "INVALID_ARGUMENT");
     }
 }
+
+/// F13: a window that opened the page and was closed before it followed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_never_follows_does_not_keep_the_page() {
+    let core = Core::new();
+    core.join().await;
+    core.until_open(0).await;
+
+    // Beside one that does, it is forgotten alone.
+    core.join().await;
+    let mut follow = core.follow();
+    next_event(&mut follow).await.expect("followed");
+    core.join().await;
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(core.live.open(), 1);
+    core.leave().await;
+    assert_eq!(core.live.open(), 0, "the last window has left");
+}
+
+/// F13: a window that is slow to follow a page others have open loses nothing by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_follows_late_is_counted_again() {
+    let core = Core::new();
+    core.join().await;
+    let mut one = core.follow();
+    next_event(&mut one).await.expect("followed");
+    core.join().await;
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut two = core.follow();
+    next_event(&mut two).await.expect("still open");
+    core.leave().await;
+    assert_eq!(core.live.open(), 1, "the late one has it");
+    core.leave().await;
+    assert_eq!(core.live.open(), 0);
+}
