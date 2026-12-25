@@ -2,16 +2,16 @@
  * Test-only: a journal store in memory that behaves as a disk does. A write counts when it completes, not
  * when it is asked; a kill loses what had not completed, and the locks of the windows that were killed.
  */
-import {
-  inOrder,
-  type JournalAct,
-  type JournalChange,
-  type JournalHead,
-  type JournalLocks,
-  type JournalPicture,
-  type JournalStore,
-  type JournalText,
-  type KeptJournal,
+import { inOrder } from "./journal-order";
+import type {
+  JournalAct,
+  JournalChange,
+  JournalHead,
+  JournalLocks,
+  JournalPicture,
+  JournalStore,
+  JournalText,
+  KeptJournal,
 } from "./journal-store";
 
 /** The window that wrote is no more. */
