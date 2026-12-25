@@ -43,15 +43,6 @@ function useLive<T>(live: Live<T>): T {
   return useSyncExternalStore(live.subscribe, live.get);
 }
 
-/** The slots by where they stand, for the menu that moves a flag. */
-export const SLOT_NAMES = [
-  "Left, above",
-  "Right, above",
-  "Left, below",
-  "Right, below",
-  "Near bank",
-] as const;
-
 export interface PlacesAsk {
   port: PlacesPort | undefined;
   client: Pick<CoreClient, "call">;

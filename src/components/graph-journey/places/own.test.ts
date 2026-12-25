@@ -175,8 +175,8 @@ describe("Pins", () => {
       act,
     );
     expect(lines(vm)).toEqual([
-      "Recordings | 12:41 · Flag: left bank, above",
-      "Activity | Not in this window · Flag: near bank, middle",
+      "Recordings | 12:41 · Flag 1",
+      "Activity | Not in this window · Flag 5",
       "Messages | 3 new",
       "Jobs | Not in this window",
     ]);

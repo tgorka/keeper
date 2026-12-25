@@ -194,7 +194,7 @@ import {
 } from "./places/relation-of";
 import { placesLayout } from "./places/slots";
 import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
-import { flagTies, type Pinning, SLOT_NAMES, usePinning, usePlaces } from "./places/use-places";
+import { flagTies, type Pinning, usePinning, usePlaces } from "./places/use-places";
 import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
@@ -2612,14 +2612,15 @@ export default function RiverView({
           },
         },
         { kind: "separator", id: "sep-flag" },
-        ...SLOT_NAMES.flatMap((name, to): RiverMenuEntry[] =>
+        // By the key that goes there: where it stands is another place in a wide map than in a narrow one.
+        ...places.flags.flatMap((_, to): RiverMenuEntry[] =>
           to === slot
             ? []
             : [
                 {
                   kind: "item",
                   id: `flag-to-${to}`,
-                  label: `Move to: ${name}`,
+                  label: `Move to Alt ${to + 1}`,
                   onSelect: () => void pinning.move(slot, to),
                 },
               ],

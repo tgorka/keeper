@@ -17,15 +17,6 @@ export interface PinActs {
   unpin(pin: Pin): unknown;
 }
 
-/** Where each slot is, as the person looks at the river. */
-const SLOT_NAME: readonly string[] = [
-  "left bank, above",
-  "right bank, above",
-  "left bank, below",
-  "right bank, below",
-  "near bank, middle",
-];
-
 /** What a pin that leads nowhere now says in place of its reading. */
 const ASTRAY = {
   gone: "Gone from its drive",
@@ -97,7 +88,7 @@ export function pinsFace(
     return {
       id: `pin:${pinKey(pin)}`,
       title,
-      detail: slot === null ? reading : `${reading} · Flag: ${SLOT_NAME[slot]}`,
+      detail: slot === null ? reading : `${reading} · Flag ${slot + 1}`,
       icon: flag?.icon ?? "pin",
       tone: flag?.reading.tone,
       drive: driveOf(pin, state, sources),

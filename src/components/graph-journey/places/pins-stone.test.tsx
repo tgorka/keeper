@@ -255,11 +255,11 @@ describe("the stone of all pins (E02-REQ-05)", () => {
     for (const one of rows()) {
       expect(one.querySelector("svg.journey-face-row-icon")).not.toBeNull();
     }
-    expect(says("Recordings")).toMatch(/^Recording, 12 .* · Flag: left bank, above$/);
-    expect(says("Notes")).toMatch(/^\d+ items · Flag: right bank, above$/);
-    expect(says("Fees")).toMatch(/^\d+ new · Flag: left bank, below$/);
-    expect(says("Harbor walk")).toBe("2026 · Flag: right bank, below");
-    expect(says("Messages")).toBe("3 unread · Flag: near bank, middle");
+    expect(says("Recordings")).toMatch(/^Recording, 12 .* · Flag 1$/);
+    expect(says("Notes")).toMatch(/^\d+ items · Flag 2$/);
+    expect(says("Fees")).toMatch(/^\d+ new · Flag 3$/);
+    expect(says("Harbor walk")).toBe("2026 · Flag 4");
+    expect(says("Messages")).toBe("3 unread · Flag 5");
     expect(says("Tide tables")).toBe("Outside");
     expect(says("Standup")).toBe("Session records");
     expect(says("Company wiki")).toMatch(/^\d+ items?$/);
@@ -269,7 +269,7 @@ describe("the stone of all pins (E02-REQ-05)", () => {
     await map({ ...EIGHT, pins: [place("pins"), ...EIGHT.pins.slice(1)] });
     expect(document.querySelector('.place-flag[data-slot="0"]')).toHaveTextContent("8 pins");
     await toPins();
-    expect(says("Pins")).toBe("8 pins · Flag: left bank, above");
+    expect(says("Pins")).toBe("8 pins · Flag 1");
   });
 
   it("says that nothing is pinned, and how to pin", async () => {
@@ -416,7 +416,7 @@ describe("a flag and a pin (E02-REQ-07)", () => {
     await toPins();
     expect(actsOf("Harbor walk")).toEqual(["Show on the map", "Give it a flag", "Unpin"]);
     pressAct("Harbor walk", "Give it a flag");
-    await waitFor(() => expect(says("Harbor walk")).toBe("2026 · Flag: right bank, above"));
+    await waitFor(() => expect(says("Harbor walk")).toBe("2026 · Flag 2"));
     expect(port.changes).toEqual([{ kind: "pin", slot: 1, pin: WALK }]);
     pressAct("Harbor walk", "Take the flag down");
     await waitFor(() => expect(says("Harbor walk")).toBe("2026"));
@@ -432,7 +432,7 @@ describe("a flag and a pin (E02-REQ-07)", () => {
     pressAct("Standup", "Give it a flag");
     const question = await within(river()).findByRole("group", { name: /its place to Standup/ });
     fireEvent.click(within(question).getByRole("button", { name: "Replace Messages" }));
-    await waitFor(() => expect(says("Standup")).toBe("Session records · Flag: near bank, middle"));
+    await waitFor(() => expect(says("Standup")).toBe("Session records · Flag 5"));
     expect(says("Messages")).toBe("3 unread");
     expect(rows()).toHaveLength(8);
     expect(kinds(port)).toEqual(["pin"]);
@@ -487,7 +487,7 @@ describe("a pin that leads nowhere (E02-REQ-09)", () => {
   it("says which, opens nothing, and can be unpinned", async () => {
     const { port } = await map(withPins([LOST], [FAR]), { answer: answers("NOT_FOUND") });
     await toPins();
-    expect(says("Lost plan")).toBe("Gone from its drive · Flag: left bank, above");
+    expect(says("Lost plan")).toBe("Gone from its drive · Flag 1");
     expect(says("Far plan")).toBe("Its drive is not on this device");
     expect(actsOf("Lost plan")).toEqual(["Take the flag down", "Unpin"]);
     expect(actsOf("Far plan")).toEqual(["Unpin"]);
