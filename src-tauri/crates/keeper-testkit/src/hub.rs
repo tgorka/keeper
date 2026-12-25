@@ -183,6 +183,7 @@ impl Hub {
             commit_seq: 0,
             units: BTreeSet::new(),
             granted: BTreeSet::new(),
+            recorded_queries: Vec::new(),
         };
         let (watch_tx, _) = watch::channel(local.snapshot());
         Arc::new(HubReplica {
@@ -273,6 +274,8 @@ struct Local {
     units: BTreeSet<BTreeMap<String, String>>,
     /// The units its last pull covered: what [`Replica::granted`] answers.
     granted: BTreeSet<BTreeMap<String, String>>,
+    /// Every SQL statement passed to [`Replica::query`], in call order.
+    recorded_queries: Vec<String>,
 }
 
 impl Local {
@@ -289,6 +292,7 @@ impl Local {
             outbox: self.outbox.len(),
             directory: self.directory,
             rows: u64::try_from(self.pulled.len()).unwrap_or(u64::MAX),
+            claims: 0,
             presence: 0,
             presence_known: false,
         }
@@ -304,6 +308,16 @@ pub struct HubReplica {
 }
 
 impl HubReplica {
+    /// Every SQL statement passed to [`Replica::query`] so far, in order.
+    #[must_use]
+    pub fn recorded_queries(&self) -> Vec<String> {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded_queries
+            .clone()
+    }
+
     /// Sets whether this replica can talk to the hub during sync and blob fetches.
     pub fn set_online(&self, on: bool) {
         let state = {
@@ -521,7 +535,8 @@ impl Replica for HubReplica {
             .and_then(|(_, rest)| rest.split([' ', ',']).next())
             .filter(|alias| !alias.is_empty())
             .unwrap_or("version");
-        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.recorded_queries.push(sql.to_owned());
         let mut view: BTreeMap<String, Map<String, Value>> = local
             .pulled
             .iter()
