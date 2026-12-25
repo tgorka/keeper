@@ -48,6 +48,8 @@ export interface Found {
   readonly element: PageElement;
   /** For a text box: what stands in its opening tag behind the id, and its words as they stand in the line. */
   readonly attributes: Range;
+  /** Written by somebody else: the id is among the attributes, and they are written anew with it. */
+  readonly foreign: boolean;
   readonly words: readonly Range[];
   readonly closed: boolean;
   /** A text box: the id of its line, which is the element's id and, once it has moved, a part of its own. */
@@ -56,6 +58,8 @@ export interface Found {
   readonly copy: boolean;
   /** The same element with its band, kept so that what did not change stays the same object. */
   placed: PageElement | null;
+  /** The same for a box whose words come from more than one line. */
+  joined: PageElement | null;
 }
 
 /** What a text box leaves behind when it moves to another band: letters typed there meanwhile land in it. */
@@ -66,6 +70,7 @@ export interface Husk {
   readonly id: string;
   readonly lineId: string;
   readonly attributes: Range;
+  readonly foreign: boolean;
   /** The letters that landed in it: they are part of the box's words, behind its own. */
   readonly html: string;
   readonly words: readonly Range[];
@@ -125,7 +130,7 @@ export function sameNumbers(a: readonly number[] | null, b: readonly number[] | 
 const MAX_REV = 999_999_999;
 const ID = "[A-Za-z0-9_-]{1,64}";
 const STROKE_LINE = new RegExp(
-  `^<svg id="(${ID})" class="s([^"<>]*)"(?: data-r="(\\d{1,9})")? style="left:(-?\\d{1,4})px;top:(-?\\d{1,6})px"(?: data-p="([\\da-zA-Z]*)")?((?: data-[a-z]+="[^"<>]*")*)><path(?: stroke-width="(\\d{1,4})")? d="([^"<>]*)"/></svg>\n?$`,
+  `^<svg id="(${ID})" class="s([^"<>]*)"(?: data-r="(\\d{1,9})")? style="left:(-?\\d{1,4})px;top:(-?\\d{1,6})px"(?: data-p="([\\da-zA-Z]*)")?((?: data-[a-z]+="[^"<>]*")*)><path(?: stroke-width="(\\d{1,4})")? d="([mlh\\d\\s,-]*)"/></svg>\n?$`,
 );
 const OPEN_LINE = new RegExp(`^<section id="(${ID})">\n?$`);
 /**
@@ -133,7 +138,7 @@ const OPEN_LINE = new RegExp(`^<section id="(${ID})">\n?$`);
  * so an element is known by its id and what follows, a band by its id and `">`, with or without the beginning.
  */
 const START = new RegExp(
-  `(${ID}(?:\\.[a-z0-9]{1,16})?)" class="([stuiv])(?=[ "])|(^|id="|>)(${ID})">|<?\\/section\\s*>|<main\\b|<\\/main\\s*>|<title>`,
+  `<(?:svg|div|img|section)(?!(?: id="${ID}(?:\\.[a-z0-9]{1,16})?" class="[stuiv][ "]| id="${ID}">))(?=[^<>]*?\\bid\\s*=)(?:\\s+[a-zA-Z][\\w:-]*(?:\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'<>]+))?)*\\s*/?>|(${ID}(?:\\.[a-z0-9]{1,16})?)" class="([stuiv])(?=[ "])|(^|id="|>)(${ID})">|<?\\/section\\s*>|<main\\b|<\\/main\\s*>|<title>`,
   "g",
 );
 const ATTRIBUTE = /\s*([a-z][a-z-]*)="([^"<>]*)"/y;
@@ -225,7 +230,10 @@ function hasWorth(rest: string): boolean {
 function readToken(text: string, start: RegExpExecArray, end: number): LineToken | null {
   const [whole, id, kind, , band] = start;
   const from = start.index;
+  if (/^<(?:svg|div|img|section)\s/.test(whole)) return readForeign(text, from, whole, end);
   if (id !== undefined) {
+    // `width:400px" class=` in loose letters: that is the end of a style, not an id.
+    if (/[:;.=]/.test(text[from - 1] ?? "")) return null;
     return readElement(
       text,
       withBeginning(text, from, TAGS[kind as keyof typeof TAGS]),
@@ -252,6 +260,45 @@ function readToken(text: string, start: RegExpExecArray, end: number): LineToken
   return { t: "main", from, to, value: text.slice(from + whole.length, to) };
 }
 
+/**
+ * A tag as somebody else wrote it (another program, a formatter, a person): any order of attributes, any quotes, and
+ * attributes keeper does not know. keeper writes one order only, see `writeElement`.
+ */
+function readForeign(
+  text: string,
+  from: number,
+  whole: string,
+  end: number,
+): Found | Husk | Mark | null {
+  const name = /^<([a-z]+)/.exec(whole)?.[1] ?? "";
+  const values = foreignAttributes(whole);
+  const id = values.get("id") ?? "";
+  if (!new RegExp(`^${ID}(?:\\.[a-z0-9]{1,16})?$`).test(id)) return null;
+  const to = from + whole.length;
+  if (name === "section") return { t: "open", from, to, value: id };
+  const classes = (values.get("class") ?? "").split(/\s+/);
+  const kinds = name === "svg" ? ["s"] : name === "img" ? ["i"] : ["u", "t", "v"];
+  const kind = kinds.find((it) => classes.includes(it));
+  if (kind === undefined) return null;
+  // From here on as if keeper had written it: what counts first in the class.
+  values.set("class", [kind, ...classes.filter((it) => it !== kind && it !== "")].join(" "));
+  const tag = tagOf(values, [values], to, true);
+  if (kind === "s") return readStroke(text, from, to, id, tag, end);
+  if (kind === "i") return foundImage(tag, id, from);
+  return foundText(text, tag, id, from, [from + 1 + name.length, to - 1], true, end);
+}
+
+function foreignAttributes(tag: string): Map<string, string> {
+  const values = new Map<string, string>();
+  const one = /\s([a-zA-Z][\w:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/g;
+  for (const m of tag.replace(/\/?>$/, "").matchAll(one)) {
+    const name = m[1].toLowerCase();
+    const value = (m[2] ?? m[3] ?? m[4] ?? "").replace(/"/g, "&quot;").replace(/[<>]/g, "");
+    if (!values.has(name)) values.set(name, value);
+  }
+  return values;
+}
+
 function readElement(
   text: string,
   from: number,
@@ -262,16 +309,36 @@ function readElement(
 ): Found | Husk | null {
   const tag = readTag(text, at + id.length + 1, end);
   if (kind === "i") return foundImage(tag, id, from);
-  if (kind === "t" || kind === "u" || kind === "v") return foundText(text, tag, id, from, at, end);
-  // A stroke: up to its own end, or, when that is lost, up to the next element.
+  if (kind !== "s") {
+    const behind = tag.whole ? text.lastIndexOf(">", tag.to) : tag.to;
+    return foundText(text, tag, id, from, [at + id.length + 1, behind], false, end);
+  }
+  return readStroke(text, from, at, id, tag, end);
+}
+
+/** A stroke: up to its own end, or, when that is lost, up to the next element. */
+function readStroke(
+  text: string,
+  from: number,
+  at: number,
+  id: string,
+  tag: Tag,
+  end: number,
+): Found | null {
   const next = nextStart(text, tag.to, end);
-  const close = text.indexOf("</svg>", tag.to);
-  const to = close >= 0 && close < next ? close + 6 : next;
+  const close = /<\/svg\s*>/.exec(text.slice(tag.to, next));
+  const to = close === null ? next : tag.to + close.index + close[0].length;
   const inside = text.slice(tag.whole ? tag.to : at, to);
-  const path = /\bd="(m[^"<>]*)/.exec(inside);
-  if (path === null) return null;
-  const width = /\bstroke-width="(\d{1,4})/.exec(inside);
+  const foreign = /<path\s[^<>]*>/.exec(inside);
+  const values = foreign === null ? new Map<string, string>() : foreignAttributes(foreign[0]);
+  const path = values.get("d") ?? /\bd="(m[^"<>]*)/.exec(inside)?.[1];
+  // Only relative lines are a stroke of keeper's; anything else would be drawn wrong, so it is left as it is.
+  if (path === undefined || /[^mlh\d\s,-]/.test(path)) return null;
   const style = tag.get("style");
+  const width =
+    values.get("stroke-width") ??
+    /\bstroke-width\s*:\s*(\d{1,4})/.exec(values.get("style") ?? "")?.[1] ??
+    /\bstroke-width="(\d{1,4})/.exec(inside)?.[1];
   return foundStroke(
     tag.get("class").slice(1),
     id,
@@ -280,8 +347,8 @@ function readElement(
     measure(style, "top"),
     tag.has("data-p") ? tag.get("data-p") : undefined,
     tag.data(),
-    width?.[1],
-    path[1],
+    width !== undefined && /^\d{1,4}/.test(width) ? /^\d{1,4}/.exec(width)?.[0] : undefined,
+    path,
     from,
     to,
   );
@@ -299,8 +366,7 @@ function nextStart(text: string, from: number, end: number): number {
     ? found.index
     : Math.max(
         from,
-        withBeginning(text, found.index, TAGS.s),
-        withBeginning(text, found.index, TAGS.t),
+        Math.min(...[TAGS.s, TAGS.t, TAGS.i].map((tag) => withBeginning(text, found.index, tag))),
       );
 }
 
@@ -309,6 +375,7 @@ interface Tag {
   readonly whole: boolean;
   has(name: string): boolean;
   get(name: string): string;
+  /** What the model does not know and gives back unchanged. */
   data(): string;
   /** Every set of attributes, a new one with each `class`. */
   sets(): ReadonlyMap<string, string>[];
@@ -340,6 +407,15 @@ function readTag(text: string, from: number, end: number): Tag {
     for (const m of text.slice(to, last).matchAll(/([a-z][a-z-]*)="([^"<>]*)"?/g)) add(m[1], m[2]);
     to = stop >= 0 && text[last] === ">" ? last + 1 : last;
   }
+  return tagOf(values, sets, to, whole);
+}
+
+function tagOf(
+  values: ReadonlyMap<string, string>,
+  sets: ReadonlyMap<string, string>[],
+  to: number,
+  whole: boolean,
+): Tag {
   return {
     to,
     whole,
@@ -348,14 +424,15 @@ function readTag(text: string, from: number, end: number): Tag {
     sets: () => sets,
     data: () =>
       [...values]
-        .filter(([name]) => /^data-[a-z]+$/.test(name) && name !== "data-r" && name !== "data-p")
+        .filter(([name]) => /^(?:data-[a-z-]+|aria-[a-z]+|title|lang|dir|role)$/.test(name))
+        .filter(([name]) => name !== "data-r" && name !== "data-p")
         .map(([name, value]) => ` ${name}="${value}"`)
         .join(""),
   };
 }
 
 function measure(style: string, name: string): string {
-  return new RegExp(`(?:^|;)\\s*${name}:(-?\\d+(?:\\.\\d+)?)`).exec(style)?.[1] ?? "0";
+  return new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*(-?\\d+(?:\\.\\d+)?)`).exec(style)?.[1] ?? "0";
 }
 
 /**
@@ -399,8 +476,11 @@ function found(
   extra: Unmodelled,
   from: number,
   to: number,
-  box: Pick<Found, "attributes" | "words" | "closed" | "copy"> & { readonly lineId?: string } = {
+  box: Pick<Found, "attributes" | "foreign" | "words" | "closed" | "copy"> & {
+    readonly lineId?: string;
+  } = {
     attributes: [0, 0],
+    foreign: false,
     words: [],
     closed: true,
     copy: false,
@@ -417,6 +497,7 @@ function found(
     lineId: element.id,
     ...box,
     placed: null,
+    joined: null,
   };
 }
 
@@ -494,7 +575,8 @@ function foundText(
   tag: Tag,
   lineId: string,
   from: number,
-  at: number,
+  attributes: Range,
+  foreign: boolean,
   end: number,
 ): Found | Husk | null {
   const [id] = lineId.split(".");
@@ -510,11 +592,8 @@ function foundText(
   // away, it is gone from here; otherwise the higher revision counts, then the first, as in a browser.
   const looks = tag.sets();
   const kinds = looks.map((look) => look.get("class")?.[0]);
-  const attributes: Range = [
-    at + lineId.length + 1,
-    tag.whole ? text.lastIndexOf(">", tag.to) : tag.to,
-  ];
-  if (kinds.includes("u")) return { t: "husk", from, to, id, lineId, attributes, html, words };
+  if (kinds.includes("u"))
+    return { t: "husk", from, to, id, lineId, attributes, foreign, html, words };
   const copy = !kinds.includes("t");
   let best: ReadonlyMap<string, string> | null = null;
   looks.forEach((look, i) => {
@@ -525,7 +604,7 @@ function foundText(
   const chosen: ReadonlyMap<string, string> = best;
   const names = (chosen.get("class") ?? "").split(" ");
   const style = chosen.get("style") ?? "";
-  const { ink, foreign } = inkOf(names, TEXT_WORDS);
+  const { ink, foreign: unknownInk } = inkOf(names, TEXT_WORDS);
   const element: TextElement = {
     type: "text",
     id,
@@ -538,8 +617,9 @@ function foundText(
     size: names.includes("small") ? "small" : names.includes("large") ? "large" : "body",
     html,
   };
-  return found(element, { ink: foreign, data: tag.data() }, from, to, {
+  return found(element, { ink: unknownInk, data: tag.data() }, from, to, {
     attributes,
+    foreign,
     words,
     closed,
     lineId,
@@ -689,8 +769,9 @@ export function splitLines(text: string): string[] {
 export const NO_BAND = "band~0";
 
 function readMeta(title: string | null, main: string | null): PageMeta {
-  const names = /class="([^"]*)"/.exec(main ?? "")?.[1].split(" ") ?? [];
-  const width = Number(/width:(\d{2,5})px/.exec(main ?? "")?.[1] ?? PAGE_WIDTH);
+  const values = foreignAttributes(main ?? "");
+  const names = (values.get("class") ?? "").split(/\s+/);
+  const width = Number.parseFloat(measure(values.get("style") ?? "", "width")) || PAGE_WIDTH;
   return {
     title: title ?? "",
     template: names.find(isTemplate) ?? "blank",
@@ -698,9 +779,49 @@ function readMeta(title: string | null, main: string | null): PageMeta {
   };
 }
 
-interface Copy {
-  readonly token: Found;
-  readonly band: string;
+function inDrawingOrder(all: readonly PageElement[]): Map<string, PageElement> {
+  const layers: PageElement[][] = [[], [], [], []];
+  for (const it of all) {
+    const layer = it.type === "image" ? 0 : it.type === "text" ? 2 : it.kind === "marker" ? 1 : 3;
+    layers[layer].push(it);
+  }
+  const out = new Map<string, PageElement>();
+  for (const layer of layers) for (const element of layer) out.set(element.id, element);
+  return out;
+}
+
+/** Of several lines with one id one counts: the higher revision, then the later. A box keeps the words of all. */
+function settleCopies(
+  tokens: readonly Found[],
+  homes: readonly string[],
+  husks: ReadonlyMap<string, readonly string[]>,
+  width: number,
+): PageElement[] {
+  const all = new Map<string, number[]>();
+  tokens.forEach(({ id }, i) => {
+    const known = all.get(id);
+    if (known === undefined) all.set(id, [i]);
+    else known.push(i);
+  });
+  const ahead = (a: Found, b: Found) => (a.copy === b.copy ? a.rev > b.rev : b.copy);
+  const winners = [...all.values()].map((copies) => ({
+    copies,
+    at: copies.reduce((best, i) => (ahead(tokens[best], tokens[i]) ? best : i)),
+  }));
+  winners.sort((a, b) => a.at - b.at);
+  return winners.map(({ copies, at }) => {
+    const token = tokens[at];
+    const typed = husks.get(token.id) ?? [];
+    let html: string | null = null;
+    if (token.element.type === "text" && (copies.length > 1 || typed.length > 0)) {
+      const others = copies.flatMap((i) => {
+        const { element } = tokens[i];
+        return i !== at && element.type === "text" ? [element.html] : [];
+      });
+      html = joinWords(token.element.html, others, typed);
+    }
+    return place(token, homes[at], html, width);
+  });
 }
 
 /** Puts the lines together to a page. `previous` lends its objects wherever nothing changed. */
@@ -709,8 +830,8 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   let main: string | null = null;
   const bands: Band[] = [];
   const bandIds = new Set<string>();
-  const best = new Map<string, Copy>();
-  let copies: Map<string, Copy[]> | null = null;
+  const tokens: Found[] = [];
+  const homes: string[] = [];
   let husks: Map<string, string[]> | null = null;
   let band = NO_BAND;
   let early = false;
@@ -718,18 +839,8 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
     for (const token of line.tokens) {
       if (token.t === "element") {
         if (band === NO_BAND) early = true;
-        const copy = { token, band };
-        const other = best.get(token.id);
-        if (other !== undefined) {
-          copies ??= new Map();
-          const all = copies.get(token.id) ?? [other];
-          all.push(copy);
-          copies.set(token.id, all);
-          if (token.copy && !other.token.copy) continue;
-          if (token.copy === other.token.copy && other.token.rev > token.rev) continue;
-          best.delete(token.id);
-        }
-        best.set(token.id, copy);
+        tokens.push(token);
+        homes.push(band);
       } else if (token.t === "open") {
         let id = token.value;
         for (let n = 2; id === "" || bandIds.has(id); n += 1) id = `${token.value || "band"}~${n}`;
@@ -751,30 +862,12 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   }
   if (bands.length === 0) bands.push({ id: NO_BAND });
   const meta = readMeta(title, main);
-  const layers: PageElement[][] = [[], [], [], []];
-  for (const [id, copy] of best) {
-    const home = early && copy.band === NO_BAND ? bands[0].id : copy.band;
-    let html: string | null = null;
-    if (copy.token.element.type === "text") {
-      const all = copies?.get(id);
-      const typed = husks?.get(id);
-      if (all !== undefined || typed !== undefined) {
-        html = joinWords(
-          copy.token.element.html,
-          (all ?? []).flatMap(({ token }) =>
-            token !== copy.token && token.element.type === "text" ? [token.element.html] : [],
-          ),
-          typed ?? [],
-        );
-      }
-    }
-    const element = place(copy.token, home, html, meta.width);
-    layers[
-      element.type === "image" ? 0 : element.type === "text" ? 2 : element.kind === "marker" ? 1 : 3
-    ].push(element);
+  for (let i = 0; early && i < homes.length && homes[i] === NO_BAND; i += 1) homes[i] = bands[0].id;
+  // Nearly every page has each element once; only then is one map enough.
+  let elements = inDrawingOrder(tokens.map((token, i) => place(token, homes[i], null, meta.width)));
+  if (elements.size < tokens.length || husks !== null) {
+    elements = inDrawingOrder(settleCopies(tokens, homes, husks ?? new Map(), meta.width));
   }
-  const elements = new Map<string, PageElement>();
-  for (const layer of layers) for (const element of layer) elements.set(element.id, element);
   const sameBands =
     previous !== null &&
     previous.bands.length === bands.length &&
@@ -846,7 +939,7 @@ function place(token: Found, band: string, html: string | null, width: number): 
   const { element } = token;
   // Whatever a merge made of the number: the element stays where a person can find it.
   const x = Math.min(element.x, width - 10);
-  const known = token.placed;
+  const known = html === null ? token.placed : token.joined;
   if (known !== null && known.band === band && known.x === x) {
     if (known.type !== "text" || known.html === (html ?? (element as TextElement).html))
       return known;
@@ -857,7 +950,8 @@ function place(token: Found, band: string, html: string | null, width: number): 
       : { ...element, band, x };
   const extra = unmodelled.get(element);
   if (extra !== undefined) unmodelled.set(next, extra);
-  token.placed = next;
+  if (html === null) token.placed = next;
+  else token.joined = next;
   return next;
 }
 

@@ -15,6 +15,8 @@ import {
 } from "./format";
 import {
   firstBand,
+  lineAt,
+  lineStarts,
   type OpContext,
   opSplices,
   type PageState,
@@ -23,6 +25,8 @@ import {
   SpliceLog,
   sameContent,
   samePlace,
+  type Touched,
+  touch,
 } from "./ops";
 import { htmlTokens } from "./sanitize";
 import type {
@@ -60,13 +64,34 @@ export interface PageModelOptions {
   readonly newId?: () => string;
 }
 
-function changedIds(before: PageDoc, after: PageDoc): Set<string> {
+/** What differs between two versions of the page; `among` when only these can. */
+function changedIds(before: PageDoc, after: PageDoc, among: Iterable<string> | null): Set<string> {
   const out = new Set<string>();
-  for (const [id, element] of after.elements) if (before.elements.get(id) !== element) out.add(id);
-  if (before.elements.size + out.size !== after.elements.size || out.size > 0) {
-    for (const id of before.elements.keys()) if (!after.elements.has(id)) out.add(id);
+  for (const id of among ?? [...before.elements.keys(), ...after.elements.keys()]) {
+    if (before.elements.get(id) !== after.elements.get(id)) out.add(id);
   }
   return out;
+}
+
+/** How many letters two texts have in common at the front and, apart from those, at the back. */
+function sameEnds(a: string, b: string): { readonly front: number; readonly back: number } {
+  const longest = (max: number, same: (length: number) => boolean) => {
+    let low = 0;
+    let high = max;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (same(mid)) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  const short = Math.min(a.length, b.length);
+  const front = longest(short, (length) => a.slice(0, length) === b.slice(0, length));
+  const back = longest(
+    short - front,
+    (length) => a.slice(a.length - length) === b.slice(b.length - length),
+  );
+  return { front, back };
 }
 
 function missing(from: readonly Band[], other: readonly Band[]): Set<string> {
@@ -75,9 +100,9 @@ function missing(from: readonly Band[], other: readonly Band[]): Set<string> {
   return new Set(from.map((band) => band.id).filter((id) => !there.has(id)));
 }
 
-function actBetween(before: PageDoc, after: PageDoc): Act {
+function actBetween(before: PageDoc, after: PageDoc, changed: ReadonlySet<string>): Act {
   const elements = new Map(
-    [...changedIds(before, after)].map((id) => [
+    [...changed].map((id) => [
       id,
       { before: before.elements.get(id), after: after.elements.get(id) },
     ]),
@@ -142,6 +167,8 @@ function takeBack(before: PageElement, after: PageElement, now: PageElement): Pa
 
 class Model implements PageModel {
   private state: PageState;
+  /** Ids of the elements the last commit changed. */
+  private changed: ReadonlySet<string> = new Set();
   private undoActs: Act[] = [];
   private redoActs: Act[] = [];
   private readonly listeners = new Set<(change: PageChange) => void>();
@@ -178,7 +205,7 @@ class Model implements PageModel {
       "local",
     );
     if (splices.length > 0) {
-      this.undoActs.push(actBetween(before, this.state.doc));
+      this.undoActs.push(actBetween(before, this.state.doc, this.changed));
       if (this.undoActs.length > MAX_UNDO) this.undoActs.shift();
       this.redoActs = [];
     }
@@ -196,23 +223,28 @@ class Model implements PageModel {
   acceptRemote(nextText: string): void {
     const { text, lines, doc } = this.state;
     if (nextText === text) return;
-    let head = 0;
-    let from = 0;
-    while (head < lines.length) {
-      const line = lines[head].text;
-      if (!line.endsWith("\n") || !nextText.startsWith(line, from)) break;
-      from += line.length;
-      head += 1;
-    }
+    const starts = lineStarts(lines);
+    const same = sameEnds(text, nextText);
+    // Whole lines only, each with its own break: up to the last one that ends in the part both have at the front.
+    let head = lineAt(starts, same.front);
+    if (lines.length === 0 || starts[head] > same.front) head = 0;
+    const from = starts[head] ?? 0;
     let tail = lines.length;
     let to = nextText.length;
-    while (tail > head) {
-      const at = to - lines[tail - 1].text.length;
-      if (at < from || !nextText.startsWith(lines[tail - 1].text, at)) break;
-      if (at > 0 && nextText.charCodeAt(at - 1) !== 10) break;
-      to = at;
-      tail -= 1;
+    const grown = nextText.length - text.length;
+    if (same.back > 0) {
+      // The first line that lies in the part both have at the back and begins there behind a break.
+      tail = Math.max(head, lineAt(starts, text.length - same.back));
+      while (tail < lines.length) {
+        const at = starts[tail] + grown;
+        const inBack = starts[tail] >= text.length - same.back;
+        if (inBack && at >= from && (at === 0 || nextText.charCodeAt(at - 1) === 10)) break;
+        tail += 1;
+      }
+      to = tail < lines.length ? starts[tail] + grown : nextText.length;
     }
+    const touched: Touched = new Set();
+    touch(touched, lines.slice(head, tail));
     const known = new Map<string, Line>();
     for (let i = head; i < tail; i += 1) known.set(lines[i].text, lines[i]);
     const next = lines.slice(0, head);
@@ -221,8 +253,9 @@ class Model implements PageModel {
       known.delete(line);
       next.push(same ?? readLine(line));
     }
+    touch(touched, next.slice(head));
     for (let i = tail; i < lines.length; i += 1) next.push(lines[i]);
-    this.commit({ text: nextText, lines: next, doc: assemble(next, doc) }, "remote");
+    this.commit({ text: nextText, lines: next, doc: assemble(next, doc) }, "remote", touched);
   }
 
   subscribe(listener: (change: PageChange) => void): () => void {
@@ -238,11 +271,12 @@ class Model implements PageModel {
     const log = new SpliceLog(this.state.text.length);
     let { state } = this;
     let changed = false;
+    const touched: Touched = new Set();
     const start = firstBand(state, this.context);
     const step = (splices: TextSplice[]) => {
       if (splices.length === 0) return;
       log.add(splices);
-      state = patch(state, splices);
+      state = patch(state, splices, touched);
     };
     const base = state;
     step(start);
@@ -252,7 +286,7 @@ class Model implements PageModel {
       changed = state !== prepared;
     }
     if (!changed || state.text === base.text) return [];
-    this.commit(state, origin);
+    this.commit(state, origin, touched);
     return log.result();
   }
 
@@ -305,11 +339,11 @@ class Model implements PageModel {
       ],
       "undo",
     );
-    if (splices.length > 0) to.push(actBetween(before, this.state.doc));
+    if (splices.length > 0) to.push(actBetween(before, this.state.doc, this.changed));
     return splices;
   }
 
-  private commit(next: PageState, origin: PageChange["origin"]): void {
+  private commit(next: PageState, origin: PageChange["origin"], touched: Touched): void {
     const { doc } = this.state;
     const bandsChanged = doc.bands !== next.doc.bands;
     if (bandsChanged) {
@@ -320,8 +354,11 @@ class Model implements PageModel {
       for (const id of here) this.goneBands.delete(id);
     }
     this.state = next;
+    // With other bands an element can stand in another one although its line is the same; so with another width.
+    const local = !bandsChanged && doc.meta.width === next.doc.meta.width;
+    this.changed = changedIds(doc, next.doc, local ? touched : null);
     if (this.listeners.size === 0) return;
-    const change = { doc: next.doc, touched: changedIds(doc, next.doc), bandsChanged, origin };
+    const change = { doc: next.doc, touched: this.changed, bandsChanged, origin };
     for (const listener of [...this.listeners]) listener(change);
   }
 }
