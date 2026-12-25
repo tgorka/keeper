@@ -19,10 +19,10 @@ export function ChromeButton({ label, pressed, className, ...props }: ChromeButt
       aria-label={label}
       aria-pressed={pressed}
       className={cn(
-        "h-auto min-h-11 min-w-11 touch-manipulation gap-2 rounded-sm px-2.5 font-normal transition-none active:not-aria-[haspopup]:translate-y-0 aria-pressed:bg-secondary [&_svg:not([class*='size-'])]:size-5",
+        "h-auto min-h-11 border-0 min-w-11 touch-manipulation gap-2 rounded-sm px-2.5 font-normal transition-none active:not-aria-[haspopup]:translate-y-0 aria-pressed:bg-secondary [&_svg:not([class*='size-'])]:size-5",
         // The outline stands inside: a rail cuts off what is around its buttons.
-        "focus-visible:border-transparent focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2",
-        "forced-colors:aria-pressed:outline-2",
+        "focus-visible:border-transparent focus-visible:ring-0 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-solid focus-visible:-outline-offset-2",
+        "forced-colors:aria-pressed:outline-2 forced-colors:aria-pressed:outline-solid",
         className,
       )}
       {...props}

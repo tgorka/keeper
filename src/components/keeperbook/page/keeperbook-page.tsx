@@ -713,6 +713,43 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
           void addPicture(file, { x: event.clientX, y: event.clientY });
         }}
       >
+        {!boardOn && (
+          <PageHeader
+            room={room}
+            hidden={hidden}
+            title={doc.meta.title}
+            notebookName={notebookName}
+            paper={TEMPLATES[doc.meta.template].name}
+            dark={look.dark}
+            writable={writable}
+            canUndo={writable && model.canUndo}
+            canRedo={writable && model.canRedo}
+            save={save}
+            people={people}
+            menu={menu}
+            onShelf={close}
+            onMenu={openMenu}
+            onUndo={() => undo(true)}
+            onRedo={() => undo(false)}
+            onTheme={toggleTheme}
+          />
+        )}
+        <Rail
+          tool={tool}
+          preferences={preferences}
+          side={railSide}
+          hidden={hidden}
+          writable={writable}
+          board={board}
+          canUndo={writable && model.canUndo}
+          canRedo={writable && model.canRedo}
+          onTool={chooseTool}
+          onPen={choosePen}
+          onUndo={() => undo(true)}
+          onRedo={() => undo(false)}
+          onLeaveBoard={leaveBoard}
+          onUnfold={() => setBoard("open")}
+        />
         <div className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}>
           <WetInkHolesContext value={holes}>
             <PageSurface
@@ -804,44 +841,6 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
             </PageSurface>
           </WetInkHolesContext>
         </div>
-
-        {!boardOn && (
-          <PageHeader
-            room={room}
-            hidden={hidden}
-            title={doc.meta.title}
-            notebookName={notebookName}
-            paper={TEMPLATES[doc.meta.template].name}
-            dark={look.dark}
-            writable={writable}
-            canUndo={writable && model.canUndo}
-            canRedo={writable && model.canRedo}
-            save={save}
-            people={people}
-            menu={menu}
-            onShelf={close}
-            onMenu={openMenu}
-            onUndo={() => undo(true)}
-            onRedo={() => undo(false)}
-            onTheme={toggleTheme}
-          />
-        )}
-        <Rail
-          tool={tool}
-          preferences={preferences}
-          side={railSide}
-          hidden={hidden}
-          writable={writable}
-          board={board}
-          canUndo={writable && model.canUndo}
-          canRedo={writable && model.canRedo}
-          onTool={chooseTool}
-          onPen={choosePen}
-          onUndo={() => undo(true)}
-          onRedo={() => undo(false)}
-          onLeaveBoard={leaveBoard}
-          onUnfold={() => setBoard("open")}
-        />
         {!boardOn && (
           <ZoomStrip
             view={view}
@@ -856,7 +855,7 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
             aria-label="People"
             data-keeperbook-chrome=""
             className={cn(
-              "pointer-events-none absolute top-[calc(12px+var(--safe-top))] z-10 flex max-w-[calc(100%-100px)] flex-wrap gap-x-4 rounded-xl border border-border bg-card px-3 py-[5px] font-medium text-display tracking-normal",
+              "pointer-events-none absolute top-[calc(12px+var(--safe-top))] z-10 flex max-w-[calc(100%-100px)] flex-wrap gap-x-4 rounded-xl border border-border bg-card px-3 py-[5px] font-medium text-display leading-normal tracking-normal",
               otherSide === "right"
                 ? "right-[calc(12px+var(--safe-right))]"
                 : "left-[calc(12px+var(--safe-left))]",

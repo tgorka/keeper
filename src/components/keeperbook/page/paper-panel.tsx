@@ -35,7 +35,7 @@ export const PaperSample = memo(function PaperSample({
       aria-hidden="true"
       viewBox={`0 0 ${width} ${height}`}
       preserveAspectRatio="xMinYMin slice"
-      className="h-11 w-[52px] shrink-0 rounded-[3px] border border-border bg-(--kb-paper)"
+      className="size-auto h-11 w-[52px] shrink-0 rounded-[3px] border border-border bg-(--kb-paper)"
     >
       {dots !== undefined && (
         <>
@@ -91,7 +91,8 @@ export function PaperPanel({
           pressed={id === template}
           className={cn(
             "min-h-14 justify-start gap-1.5 whitespace-normal p-1 text-left leading-tight",
-            id === template && "font-semibold outline-2 outline-muted-foreground -outline-offset-2",
+            id === template &&
+              "font-semibold outline-2 outline-muted-foreground outline-solid -outline-offset-2",
           )}
           onClick={() => onChoose(id)}
         >

@@ -11,11 +11,11 @@ export function Swatch({ ink, number }: { readonly ink: InkName; readonly number
   return (
     <span
       aria-hidden="true"
-      className="grid size-[18px] shrink-0 place-content-center rounded-sm text-(--kb-paper) text-meta tracking-normal"
+      data-number={number}
+      // Written by the style: the swatch is called by its colour, and a voice says what it sees.
+      className="grid size-[18px] shrink-0 place-content-center before:content-[attr(data-number)] rounded-sm text-(--kb-paper) text-meta tracking-normal"
       style={{ backgroundColor: pageColor(ink) }}
-    >
-      {number}
-    </span>
+    />
   );
 }
 

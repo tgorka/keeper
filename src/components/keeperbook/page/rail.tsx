@@ -141,7 +141,7 @@ export function Rail(props: RailProps) {
             style={{ color: pageColor(pen.ink), ["--pen" as string]: pageColor(pen.ink) }}
             onClick={() => props.onPen(slot)}
           >
-            <svg aria-hidden="true" viewBox="0 0 26 16" className="h-4 w-[26px]">
+            <svg aria-hidden="true" viewBox="0 0 26 16" className="size-auto h-4 w-[26px]">
               <path
                 d="M3 12Q9 0 13 8T23 4"
                 fill="none"

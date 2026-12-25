@@ -55,6 +55,11 @@ export function PageHeader(props: PageHeaderProps) {
   const { room, hidden, title, notebookName, paper, people, save, menu } = props;
   const ref = useRef<HTMLDivElement>(null);
   const onKeyDown = useRoving(ref);
+  const more = people.length - SHOWN_NAMES;
+  const shownNames = [
+    ...people.slice(0, SHOWN_NAMES).map((person) => person.short),
+    ...(more > 0 ? [`+${more}`] : []),
+  ].join(", ");
   const spacious = room === "wide" || room === "narrow";
   const opens = (which: PageMenu) => ({
     "aria-haspopup": "dialog" as const,
@@ -81,7 +86,7 @@ export function PageHeader(props: PageHeaderProps) {
       {room === "wide" && notebookName !== null && (
         <span className="max-w-60 shrink truncate pl-2 text-muted-foreground">
           {notebookName}
-          <span className="px-2">/</span>
+          <span className="pl-2">/</span>
         </span>
       )}
       <ChromeButton
@@ -115,7 +120,8 @@ export function PageHeader(props: PageHeaderProps) {
       </span>
       {room === "wide" && people.length > 0 && (
         <ChromeButton
-          label={`People, ${people.map((person) => person.name).join(", ")}`}
+          label={`People, ${shownNames}`}
+          aria-description={people.map((person) => person.name).join(", ")}
           className="gap-3"
           {...opens("people")}
         >
@@ -126,12 +132,10 @@ export function PageHeader(props: PageHeaderProps) {
               style={{ color: pageColor(person.sign.ink) }}
             >
               <PersonSign sign={person.sign} />
-              {person.short}
+              {person.short}{" "}
             </span>
           ))}
-          {people.length > SHOWN_NAMES && (
-            <span className="font-medium">+{people.length - SHOWN_NAMES}</span>
-          )}
+          {more > 0 && <span className="font-medium">+{more}</span>}
         </ChromeButton>
       )}
       {(room === "narrow" || (room === "wide" && people.length === 0)) && (

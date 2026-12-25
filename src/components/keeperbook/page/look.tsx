@@ -25,6 +25,8 @@ export function lookOf(dark: boolean): PageLook {
   const style: Record<string, string> = {};
   for (const ink of [...INKS, ...MARKERS]) style[variable(ink)] = inkColor(ink, theme);
   for (const role of ROLES) style[variable(role)] = paperColor(role, theme);
+  // What a line of room crosses is outlined in keeper's own warning colour.
+  style["--kb-warn"] = "var(--held)";
   return { dark, style };
 }
 
@@ -34,8 +36,8 @@ export const usePageLook = (): PageLook => useContext(Look);
 
 /** Keeper's own day and night, which the paper follows, and the switch between them. */
 export function usePaperTheme(): { readonly look: PageLook; toggle(): void } {
-  const { resolvedTheme, systemTheme, setTheme } = useTheme();
-  const dark = resolvedTheme === "dark";
+  const { forcedTheme, resolvedTheme, systemTheme, setTheme } = useTheme();
+  const dark = (forcedTheme ?? resolvedTheme) === "dark";
   const look = useMemo(() => lookOf(dark), [dark]);
   return {
     look,

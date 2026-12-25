@@ -108,7 +108,7 @@ describe("people and the board", () => {
     const { session } = open([strokeOn(9, 100)]);
     act(() => session.tell({ peers: [LEO, { ...ADA, elementId: "s000000001" }] }));
     expect(screen.getByText("Ada North joined. Leo West joined.")).toBeInTheDocument();
-    press("People, Ada North, Leo West");
+    press("People, Ada, Leo");
     const menu = screen.getByRole("dialog", { name: "People" });
     expect(
       within(menu)

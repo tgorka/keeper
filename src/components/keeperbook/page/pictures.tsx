@@ -3,6 +3,7 @@ import { logFailure } from "@/lib/failure";
 import { safeImageSrc } from "@/lib/keeperbook/sanitize";
 import { ELEMENT_ATTRIBUTE } from "@/lib/keeperbook/tools";
 import type { ImageElement, PageSession } from "@/lib/keeperbook/types";
+import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import type { PageBox } from "./page-geometry";
 
@@ -166,7 +167,11 @@ export function TroubleBox({
 }) {
   return (
     <div
-      className="pointer-events-none absolute flex flex-col items-center justify-center gap-1 overflow-hidden p-2 text-center text-(--kb-ink-ink) text-sm"
+      className={cn(
+        "pointer-events-none absolute flex min-h-28 min-w-52 flex-col items-center justify-center gap-1 p-2 text-center text-(--kb-ink-ink) text-sm",
+        // Too small a picture for its words: they get a ground of their own.
+        (box.w * scale < 208 || box.h * scale < 112) && "bg-(--kb-paper)",
+      )}
       // The words stay as large as the rest of the interface at any zoom.
       style={{
         left: box.x,
