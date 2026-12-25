@@ -13,6 +13,9 @@ import type {
   KeptJournal,
 } from "./journal-store";
 
+/** The window that wrote is no more. */
+const GONE = new Error("the window ended");
+
 export class MemoryDisk implements JournalStore {
   readonly headsKept = new Map<string, JournalHead>();
   readonly texts = new Map<string, JournalText>();
@@ -30,7 +33,8 @@ export class MemoryDisk implements JournalStore {
     this.lives += 1;
   }
 
-  write(change: JournalChange): Promise<void> {
+  /** `lives`: whether the window that writes still lives when the write would complete. */
+  write(change: JournalChange, lives: () => boolean = () => true): Promise<void> {
     const life = this.lives;
     const copy = {
       ...structuredClone({ ...change, pictures: undefined }),
@@ -38,12 +42,15 @@ export class MemoryDisk implements JournalStore {
     };
     const done = this.last.then(async () => {
       if (this.slowMs > 0) await new Promise((resolve) => setTimeout(resolve, this.slowMs));
-      if (life !== this.lives) return new Promise<void>(() => {});
+      if (life !== this.lives || !lives()) throw GONE;
       if (this.broken) throw new Error("the disk is full");
       this.apply(copy);
     });
     this.last = Promise.allSettled([done]);
-    return done;
+    // Nobody is left to be told.
+    return done.catch((error: unknown) =>
+      error === GONE ? new Promise<void>(() => {}) : Promise.reject(error),
+    );
   }
 
   private apply(change: JournalChange): void {

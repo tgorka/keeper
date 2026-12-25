@@ -106,6 +106,8 @@ export class FakeDrive {
   /** Whether the core takes `expected_revision` and `create`, and a `writer`. */
   relies = true;
   knowsWriters = true;
+  /** It names no writer any more: others came after them. */
+  forgetsWriters = false;
   liveStatus: string | null = null;
   liveMax = 512 * 1024;
   role: "editor" | "reader" = "editor";
@@ -123,8 +125,10 @@ export class FakeDrive {
   outboxLag = 0;
   /** Called after each put was decided and before it is answered. */
   onPut: (() => void) | null = null;
-  /** Called with every operation before it is done. */
+  /** Called with every operation before it is done; what it throws is the answer. */
   onCall: ((operation: string, input: Bag) => void) | null = null;
+  /** The same after it is done. */
+  onAnswer: ((operation: string, input: Bag) => void) | null = null;
   private readonly copy = new Map<string, Known>();
   private readonly queue: Waiting[] = [];
   private readonly local = new Map<string, LocalLive>();
@@ -594,7 +598,9 @@ export class FakeDrive {
       can_redo: false,
       base_revision: String(local.row.base.revision),
       outbox_pending: pending ? 1 : 0,
-      ...(this.knowsWriters ? { applied: Object.fromEntries(local.applied) } : {}),
+      ...(this.knowsWriters
+        ? { applied: Object.fromEntries(this.forgetsWriters ? [] : local.applied) }
+        : {}),
     };
   }
 
@@ -713,6 +719,8 @@ export class FakeDrive {
       }
     }
     if (input.flush === true || !this.knowsWriters) this.push(id);
+    // Every window of this device hears it, the one that wrote it too.
+    if (splices.length > 0) this.follow(id, { text: local.text });
     const state = this.liveState(id, local);
     this.outboxLag = Math.max(0, this.outboxLag - 1);
     return {
@@ -731,6 +739,7 @@ export class FakeDrive {
         await Promise.resolve();
         this.onCall?.(operation, input);
         const answer = structuredClone(this.answer(operation, input));
+        this.onAnswer?.(operation, input);
         for (const look of [...this.looks]) look();
         await this.gates.get(operation);
         return answer;

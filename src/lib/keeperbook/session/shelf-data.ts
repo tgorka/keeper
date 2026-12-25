@@ -628,7 +628,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const id = presentId(page, page.id, whose());
       const heads = (await unsentOf(page)).filter((head) => head.entryId === id);
       // What the device's queue holds cannot be called back: the page would come again.
-      if (heads.some(({ handed }) => handed.some(({ how }) => how === "waiting"))) {
+      if (heads.some((one) => !one.gone && one.handed.some(({ how }) => how === "waiting"))) {
         throw new ShelfFailure("offline", "This needs a connection.");
       }
       if (!heads.some(({ unborn, gone }) => unborn || gone)) await files(page).remove(id);
