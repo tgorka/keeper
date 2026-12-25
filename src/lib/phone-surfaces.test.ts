@@ -34,6 +34,7 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       sync: "sync",
       files: "files",
       notes: null,
+      keeperbook: null,
       // The Graph view is desktop-first: no phone surface.
       graph: null,
       recording: null,
@@ -49,6 +50,9 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
 
   it("keeps a gated surface absent where its capability is off", () => {
     expect(phoneSurfaceFor("notes", DEFAULT_CAPABILITIES)).toBeNull();
+    expect(phoneSurfaceFor("keeperbook", DEFAULT_CAPABILITIES)).toBeNull();
+    const notes = { ...DEFAULT_CAPABILITIES, notes: true };
+    expect(phoneSurfaceFor("keeperbook", notes)).toBe("keeperbook");
     expect(phoneSurfaceFor("approval", DEFAULT_CAPABILITIES)).toBe("approval");
   });
 
@@ -72,7 +76,14 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
     // is reachable from a row under the capabilities that gate it.
     const allOn = capabilityShapes()[1];
     const rows = sidebarViews(allOn).map((entry) => entry.view);
-    const surfaces: PhoneSurface[] = ["approval", "bridges", "settings", "sync", "files"];
+    const surfaces: PhoneSurface[] = [
+      "approval",
+      "bridges",
+      "settings",
+      "sync",
+      "files",
+      "keeperbook",
+    ];
     for (const view of surfaces) {
       expect(phoneSurfaceFor(view, allOn), view).toBe(view);
       expect(rows, view).toContain(view);

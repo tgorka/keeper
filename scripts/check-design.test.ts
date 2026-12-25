@@ -23,6 +23,9 @@ import {
   IDENTITY_PALETTE_FLOOR,
   IDENTITY_SURFACES,
   identityPaletteFindings,
+  PAGE_STYLE_SOURCE,
+  pageInkFindings,
+  readColourPairs,
   readNameList,
   readRustNameList,
   themeBlock,
@@ -156,5 +159,41 @@ describe("a palette member that does not pass", () => {
     }
     const findings = identityPaletteFindings(names, themeWith(inks));
     expect(findings.some((f) => f.kind === "bounds")).toBe(true);
+  });
+});
+
+describe("the inks of a page", () => {
+  const source = readFileSync(PAGE_STYLE_SOURCE, "utf8");
+  const pairs = (name: string) => readColourPairs(source, name) ?? {};
+  const paper = pairs("PAPER_COLORS");
+  const markers = pairs("MARKER_COLORS");
+
+  it("are read from the one file that may write colours, and all pass", () => {
+    expect(PAGE_STYLE_SOURCE).toBe("src/lib/keeperbook/page-style.ts");
+    expect(Object.keys(pairs("INK_COLORS"))).toHaveLength(8);
+    expect(Object.keys(markers)).toEqual(["mark"]);
+    expect(pageInkFindings(paper, pairs("INK_COLORS"), markers)).toEqual([]);
+  });
+
+  it("fail when one cannot be read on paper or under the highlighter, or is purple", () => {
+    const bad = {
+      pale: ["#b8c4c0", "#e4e9e4"],
+      murky: ["#1a1f1c", "#7d8a70"],
+      plum: ["#5b2a86", "#e4e9e4"],
+    };
+    const found = pageInkFindings(paper, bad, markers).map(({ kind, name, theme, surface }) =>
+      [kind, name, theme, surface].filter(Boolean).join(" "),
+    );
+    expect(found).toContain("contrast pale light paper");
+    expect(found).toContain("contrast murky dark mark");
+    expect(found).not.toContain("contrast murky dark paper");
+    expect(found).toContain("purple plum light");
+  });
+
+  it("fail when a colour is missing instead of passing unmeasured", () => {
+    expect(pageInkFindings({ paper: paper.paper }, {}, {})[0]).toMatchObject({
+      kind: "missing",
+      name: "dim",
+    });
   });
 });

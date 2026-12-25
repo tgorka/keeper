@@ -32,6 +32,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { openCameraSettings } from "@/lib/ipc/client";
+import { ANDROID_FACTS } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 
 // zxing's default `locateFile` fetches the wasm from the jsDelivr CDN. That
@@ -232,7 +233,7 @@ export function SetupCodeScanner({
       {phase === "scanning" && <p className="text-muted-foreground">{SCAN_HINT}</p>}
       {failure !== null && <p role="alert">{failure}</p>}
       <div className="flex flex-wrap gap-2">
-        {phase === "denied" && (
+        {phase === "denied" && ANDROID_FACTS === null && (
           <Button
             type="button"
             variant="outline"

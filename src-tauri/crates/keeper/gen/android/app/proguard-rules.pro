@@ -19,3 +19,5 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# Called from Rust by name (`tls_android.rs`, the certificate verifier).
+-keep, includedescriptorclasses class org.rustls.platformverifier.** { *; }

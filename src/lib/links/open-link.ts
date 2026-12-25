@@ -19,6 +19,7 @@ import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { setLinkOpener } from "@/lib/links/link-opener";
 import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
@@ -174,3 +175,6 @@ export async function openKeeperLink(link: string): Promise<boolean> {
     return false;
   }
 }
+
+// Surfaces that other windows have too ask for it there.
+setLinkOpener(openKeeperLink);

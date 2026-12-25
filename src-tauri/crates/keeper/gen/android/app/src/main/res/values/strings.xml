@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">"keeper"</string>
     <string name="main_activity_title">"keeper"</string>
+    <string name="keeperbook_name">"Keeperbook"</string>
 </resources>

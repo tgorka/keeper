@@ -68,7 +68,11 @@ mod tests {
     #[test]
     fn every_end_waits_for_what_was_sent() {
         let source = include_str!("lib.rs");
-        assert!(source.contains("tauri::RunEvent::Exit => hq_ipc::settle_for_quit(),"));
+        let from = source.find("tauri::RunEvent::Exit => {").expect("the end");
+        let arm = &source[from..];
+        let waited = arm.find("hq_ipc::settle_for_quit();").expect("waited for");
+        // Android's process ends right there, so nothing may stand before the wait.
+        assert!(waited < arm.find("android::end_process();").expect("Android's end"));
     }
 
     /// It comes before anything of the quit is ended.

@@ -512,7 +512,7 @@ fn a_changed_row_is_the_new_stage_at_the_next_read() {
     org.put(FEATURES_KEY, "[features]\nnotes = \"off\"\n");
     let vm = home(&[&org]);
     assert_eq!(stage(&vm, "notes").0, Stage::Off);
-    assert_eq!(vm.hidden_views, ["notes"]);
+    assert_eq!(vm.hidden_views, ["notes", "keeperbook"]);
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn the_rows_are_read_from_a_real_replica() {
     let vm = read(&[organisation().over(replica)], &phone());
     assert_eq!(vm.faults, []);
     assert_eq!(vm.channel, Channel::Nightly);
-    assert_eq!(vm.hidden_views, ["notes"]);
+    assert_eq!(vm.hidden_views, ["notes", "keeperbook"]);
     assert_eq!(vm.drives[0].purpose.as_deref(), Some("For everyone."));
 }
 

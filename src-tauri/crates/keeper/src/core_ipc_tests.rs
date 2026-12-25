@@ -1248,7 +1248,11 @@ mod daemon_mode {
             ("files.restore", true),
             ("files.copy", true),
             ("graph.edit_version", true),
-            ("files.get", false),
+            // Which revision that file is, for a save made over it; never with a
+            // path to write a copy to (`admit_input`).
+            ("files.get", true),
+            ("files.live_join", true),
+            ("files.live_edit", true),
             ("files.history", false),
             ("files.propose", false),
             ("graph.no_such_operation", false),
