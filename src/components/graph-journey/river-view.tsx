@@ -564,6 +564,7 @@ function JourneyMap(
   );
   const browsing = writing !== null && found === null && place === null;
   const { connections: Connections, subject } = props;
+  const subjectNode = subject?.node;
   const connected = browsing && subject?.connections;
   const counts = useRowLinks(browsing && !connected ? atlas : null, finder.results);
   const links = counts?.button;
@@ -1282,12 +1283,12 @@ function JourneyMap(
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
         <WritingStone
           replace={
-            connected && writing && atlas && subject?.node && Connections
+            connected && writing && atlas && subjectNode && Connections
               ? (draw) => (
                   <Connections
                     key={subject.id}
                     atlas={atlas}
-                    file={subject.node}
+                    file={subjectNode}
                     revision={frame.revision}
                     cutout={landscape.recordsCutout}
                     layout={writing}
@@ -1297,12 +1298,11 @@ function JourneyMap(
                     onBack={props.onCameFrom}
                     onVisit={props.onVisit}
                     onMenu={(event) =>
-                      subject.node &&
-                      onRowContextMenu(event, subject.node, subject.holder ?? frame.focus)
+                      onRowContextMenu(event, subjectNode, subject.holder ?? frame.focus)
                     }
                     onOpen={
-                      subject.node.source !== undefined || windowsOpen !== false
-                        ? () => subject.node && onOpenRow(subject.node, subject.path)
+                      subjectNode.source !== undefined || windowsOpen !== false
+                        ? () => onOpenRow(subjectNode, subject.path)
                         : undefined
                     }
                   >
