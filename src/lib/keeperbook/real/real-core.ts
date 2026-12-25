@@ -138,11 +138,13 @@ type Line = {
   end?: CoreError | null;
 };
 
+/** No number twice, over all processes: what is told to one that ended means nothing to the next. */
+let asked = 0;
+
 /** One process of the core, and what is still asked of it. */
 class Process {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly waiting = new Map<number, (line: Line) => void>();
-  private next = 0;
   readonly ready: Promise<void>;
   readonly over: Promise<void>;
   /** What it said on its error output. */
@@ -179,8 +181,8 @@ class Process {
   }
 
   ask(what: object): Promise<unknown> {
-    this.next += 1;
-    const id = this.next;
+    asked += 1;
+    const id = asked;
     return new Promise((resolve, reject) => {
       this.waiting.set(id, ({ value, error }) => {
         this.waiting.delete(id);
@@ -192,8 +194,8 @@ class Process {
   }
 
   watch(operation: string, input: unknown, onFrame: (frame: CoreFrame) => void): number {
-    this.next += 1;
-    const id = this.next;
+    asked += 1;
+    const id = asked;
     this.waiting.set(id, (line) => {
       if ("event" in line) return onFrame({ type: "event", seq: 0, output: line.event });
       this.waiting.delete(id);

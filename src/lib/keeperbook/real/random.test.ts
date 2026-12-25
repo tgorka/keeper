@@ -2,7 +2,8 @@
  * OKR-2 on the real thing, by chance: people x acts x interruptions, drawn from a fixed seed. What each person does and
  * when they lose their network is the seed's; when the server answers is not, so a failure is run again more than once.
  *
- * `KEEPERBOOK_SEEDS=11,12` runs others; `KEEPERBOOK_ACTS=60` sets how many acts each person does.
+ * `KEEPERBOOK_SEEDS=11,12` runs others; `KEEPERBOOK_ACTS=60` sets how many acts each person does,
+ * `KEEPERBOOK_KILLS=0` lets every app live.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { newElementId } from "../page-model";
@@ -15,6 +16,8 @@ import { begin, prove, type Trial } from "./trial";
 const list = (value: string | undefined, otherwise: number[]) =>
   value ? value.split(",").map(Number) : otherwise;
 const SEEDS = list(process.env.KEEPERBOOK_SEEDS, [1, 2, 3, 4]);
+/** How often after an act the whole app is killed and started again. */
+const KILLS = Number(process.env.KEEPERBOOK_KILLS ?? 0.03);
 const ACTS = Number(process.env.KEEPERBOOK_ACTS ?? 60);
 afterAll(endAll);
 
@@ -72,6 +75,19 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
       page.core.offline();
     }
     act(trial, page, random);
+    // The app ends as when the system kills it: what its journal had written down is all that is left here.
+    if (random() < KILLS) {
+      // Without a journal only what the core was given is anybody's to bring back.
+      await (THROUGH === "session" ? sleep(30) : page.flush());
+      page.drop();
+      await page.core.kill();
+      away = 0;
+      page.core.online();
+      await page.core.startAgain();
+      await page.core.connected();
+      await page.join();
+      trial.ledger.acts.killed = (trial.ledger.acts.killed ?? 0) + 1;
+    }
     if (random() < 0.2) void page.flush();
     await sleep(random() * 60);
   }
@@ -88,9 +104,12 @@ describe.skipIf(missing !== null)(
       await Promise.all(
         trial.people.map((page, i) => live(trial, page, randomFrom(seed * 1000 + i))),
       );
-      await prove(trial);
-      const { acts, written } = trial.ledger;
-      console.log(`seed ${seed}, ${people} people:`, JSON.stringify(acts), `${written} things`);
+      const { ledger } = trial;
+      await prove(trial).finally(() => {
+        const { acts, written } = ledger;
+        console.log(`seed ${seed}, ${people} people:`, JSON.stringify(acts), `${written} things`);
+      });
+      const { acts } = ledger;
       expect(acts.write).toBeGreaterThan(5);
     }, 240_000);
   },

@@ -70,7 +70,11 @@ export class Ledger {
   losses(text: string): string[] {
     const doc = parsePage(text);
     const out: string[] = [];
-    if (doc.unread.size > 0) out.push(`${doc.unread.size} rows hold something unreadable`);
+    if (doc.unread.size > 0) {
+      const torn = text.slice(text.indexOf("<main")).split("\n").slice(1);
+      const odd = torn.filter((line) => line !== "" && !WHOLE.test(line));
+      out.push(`${doc.unread.size} rows hold something unreadable: ${odd.join("\n")}`);
+    }
     for (const [id, versions] of this.versions) {
       if (this.removed.has(id)) continue;
       const element = doc.elements.get(id);
@@ -94,6 +98,9 @@ export class Ledger {
   }
 }
 
+/** A line as keeper writes one. */
+const WHOLE =
+  /^(<section id="[^"]+">|<\/(section|main|body|html)>|<svg [^>]*><path [^>]*><\/svg>|<div [^>]*>.*<\/div>|<img [^>]*>)$/;
 const content = (element: PageElement) => JSON.stringify({ ...element, rev: 0, band: "" });
 const same = (a: PageElement, b: PageElement) => content(a) === content(b);
 
@@ -281,6 +288,10 @@ export class SessionPage extends Someone {
       ...client,
       call: async (operation: string, input: unknown) => {
         if (!window.alive) return never();
+        if (operation === "files.put") {
+          // Into a page that others may have live, the server merges it by letters (KB/AD-18).
+          this.ledger.acts.put = (this.ledger.acts.put ?? 0) + 1;
+        }
         try {
           return await call(operation, input);
         } finally {
