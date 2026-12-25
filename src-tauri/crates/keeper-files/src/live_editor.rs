@@ -850,7 +850,8 @@ enum Same {
     /// The same, and one of them may be the other before it was finished: some of it arrived, and
     /// the rest did not.
     Grown,
-    /// The same, and mine is there where theirs has it anywhere in it: only to ask whether it is.
+    /// Some of mine is known to have come to theirs, and others may have written around it: what
+    /// both have at the place is one ([`joined`]).
     Within,
     /// Two people's, each of them exactly known.
     Both,
@@ -911,6 +912,68 @@ fn slid(text: &str, ops: Vec<TextOp>) -> Vec<TextOp> {
     result
 }
 
+/// Two insertions at one place of which one may have part of the other: a script over `theirs`
+/// that adds what only `mine` has. Within a line only a whole piece counts as the same; of several
+/// lines, each whole line.
+fn joined(mine: &[u16], theirs: &[u16]) -> Vec<TextOp> {
+    let find = |all: &[u16], part: &[u16]| {
+        all.windows(part.len().max(1))
+            .position(|there| there == part)
+    };
+    if find(theirs, mine).is_some() {
+        return vec![TextOp::Equal(theirs.len())];
+    }
+    if let Some(at) = find(mine, theirs) {
+        return vec![
+            TextOp::Insert(mine[..at].to_vec()),
+            TextOp::Equal(theirs.len()),
+            TextOp::Insert(mine[at + theirs.len()..].to_vec()),
+        ];
+    }
+    let end = u16::from(b'\n');
+    let lines = |units: &'_ [u16]| -> Vec<Vec<u16>> {
+        units
+            .split_inclusive(|unit| *unit == end)
+            .map(<[u16]>::to_vec)
+            .collect()
+    };
+    let (ours, others) = (lines(mine), lines(theirs));
+    let both = vec![TextOp::Equal(theirs.len()), TextOp::Insert(mine.to_vec())];
+    // Without a whole line in each there is nothing to tell them by.
+    if !mine.contains(&end) || !theirs.contains(&end) || ours.len() * others.len() > 1_000_000 {
+        return both;
+    }
+    // The longest run of lines both have, in order.
+    let mut most = vec![vec![0u32; others.len() + 1]; ours.len() + 1];
+    for (i, line) in ours.iter().enumerate().rev() {
+        for (j, other) in others.iter().enumerate().rev() {
+            most[i][j] = if line == other {
+                most[i + 1][j + 1] + 1
+            } else {
+                most[i + 1][j].max(most[i][j + 1])
+            };
+        }
+    }
+    if most[0][0] == 0 {
+        return both;
+    }
+    let mut ops = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < ours.len() || j < others.len() {
+        if i < ours.len() && j < others.len() && ours[i] == others[j] {
+            ops.push(TextOp::Equal(others[j].len()));
+            (i, j) = (i + 1, j + 1);
+        } else if j < others.len() && (i == ours.len() || most[i][j + 1] >= most[i + 1][j]) {
+            ops.push(TextOp::Equal(others[j].len()));
+            j += 1;
+        } else {
+            ops.push(TextOp::Insert(ours[i].clone()));
+            i += 1;
+        }
+    }
+    ops
+}
+
 /// Transforms `local_ops` against `other_ops`, both scripts over one text, into the same change of
 /// the text `other_ops` makes: both sides' edits stand, and where both insert, both insertions. A
 /// script that ends early leaves the rest as it is.
@@ -929,25 +992,26 @@ fn transform(local_ops: &[TextOp], other_ops: &[TextOp], same: Same) -> Vec<Text
     loop {
         match (local_ops.get(li), other_ops.get(oi)) {
             (Some(TextOp::Insert(mine)), Some(TextOp::Insert(theirs))) => {
-                push_op(&mut result, TextOp::Equal(theirs.len()));
                 let (short, long) = if mine.len() < theirs.len() {
                     (mine, theirs)
                 } else {
                     (theirs, mine)
                 };
-                let there = same == Same::Within
-                    && theirs
-                        .windows(mine.len())
-                        .any(|part| part == mine.as_slice());
-                if there {
-                    // Nothing of mine is missing.
+                if same == Same::Within {
+                    for op in joined(mine, theirs) {
+                        push_op(&mut result, op);
+                    }
                 } else if same == Same::Grown && is_telling(short) && long.starts_with(short) {
+                    push_op(&mut result, TextOp::Equal(theirs.len()));
                     push_op(
                         &mut result,
                         TextOp::Insert(mine[short.len().min(mine.len())..].to_vec()),
                     );
-                } else if same == Same::Both || mine != theirs {
-                    push_op(&mut result, TextOp::Insert(mine.clone()));
+                } else {
+                    push_op(&mut result, TextOp::Equal(theirs.len()));
+                    if same == Same::Both || mine != theirs {
+                        push_op(&mut result, TextOp::Insert(mine.clone()));
+                    }
                 }
                 (li, oi) = (li + 1, oi + 1);
                 lrem = op_len(local_ops.get(li));
@@ -1007,6 +1071,30 @@ pub fn compute_three_way_splices(
 
 /// [`compute_three_way_splices`]; a `page`'s texts are compared line by line ([`page_ops`]).
 fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<LiveTextSplice> {
+    let same = if page { Same::Once } else { Same::Grown };
+    merge_as(same, page, ancestor, local, current)
+}
+
+/// [`merge_texts`] where some of `local` may have come to `current` before: from the last of
+/// `steps` that is there as a whole, and of what is left only the pieces that are not.
+fn merge_arrived<'a>(
+    page: bool,
+    synced: &'a str,
+    steps: impl IntoIterator<Item = &'a String>,
+    local: &str,
+    current: &str,
+) -> Vec<LiveTextSplice> {
+    let arrived = last_arrived(page, synced, steps, current);
+    merge_as(Same::Within, page, arrived, local, current)
+}
+
+fn merge_as(
+    same: Same,
+    page: bool,
+    ancestor: &str,
+    local: &str,
+    current: &str,
+) -> Vec<LiveTextSplice> {
     if ancestor == local || local == current {
         return Vec::new();
     }
@@ -1028,7 +1116,6 @@ fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<Li
     let mut ops = script(local);
     if current != ancestor {
         let current_ops = script(current);
-        let same = if page { Same::Once } else { Same::Grown };
         ops = transform(&ops, &current_ops, same);
         if page {
             let merged = apply_splices_to_str(current, &splices_of_ops(&ops)).unwrap_or_default();
@@ -2425,11 +2512,17 @@ impl LiveSession {
             let there = old
                 .as_ref()
                 .is_some_and(|old| took_over_empty(&draft.synced_text, old, &self.doc));
-            let mut steps = draft.texts();
-            steps.push(draft.text.clone());
             let current = self.doc.text();
-            let arrived = last_arrived(self.page, &draft.synced_text, &steps, &current);
-            if !there && self.merge_text(arrived, &draft.text).is_err() {
+            let splices = if there {
+                Vec::new()
+            } else if self.may_have_arrived(&draft.commits) {
+                let mut steps = draft.texts();
+                steps.push(draft.text.clone());
+                merge_arrived(self.page, &draft.synced_text, &steps, &draft.text, &current)
+            } else {
+                merge_texts(self.page, &draft.synced_text, &draft.text, &current)
+            };
+            if self.merge_in(&current, &splices).is_err() {
                 // The draft stays where it is, and no newer one takes its place.
                 self.drafts = None;
                 self.refused_code = Some("files_live.too_large".to_owned());
@@ -2478,13 +2571,29 @@ impl LiveSession {
     fn merge_text(&mut self, base: &str, mine: &str) -> Result<(), String> {
         let current = self.doc.text();
         let splices = merge_texts(self.page, base, mine, &current);
+        self.merge_in(&current, &splices)
+    }
+
+    /// Whether the server took any of `commits`, in whichever opening; also when that is not
+    /// known. What it refused, or never had, is in nobody's text.
+    fn may_have_arrived(&self, commits: &[String]) -> bool {
+        commits.is_empty()
+            || commits.iter().any(|commit| {
+                !matches!(
+                    self.source.replica.delivery(commit),
+                    Ok(keeper_ports::Delivery::Refused(_) | keeper_ports::Delivery::Pending)
+                )
+            })
+    }
+
+    fn merge_in(&mut self, current: &str, splices: &[LiveTextSplice]) -> Result<(), String> {
         if splices.is_empty() {
             return Ok(());
         }
-        if apply_splices_to_str(&current, &splices)?.len() > FILES_LIVE_LIMITS.max_bytes {
+        if apply_splices_to_str(current, splices)?.len() > FILES_LIVE_LIMITS.max_bytes {
             return Err("files_live.too_large".to_owned());
         }
-        if self.doc.apply_splices(&splices, FILE_ORIGIN)? {
+        if self.doc.apply_splices(splices, FILE_ORIGIN)? {
             self.text_moved();
             self.pending_local_edits = true;
             self.last_edit_at.get_or_insert_with(Instant::now);
@@ -2751,7 +2860,7 @@ impl LiveSession {
                         == Ok(keeper_ports::Delivery::Applied)
             })
             .count();
-        if let Some(last) = self.sent.drain(..arrived).last() {
+        if let Some(last) = self.sent.drain(..arrived).next_back() {
             self.last_synced_text = last.text;
         }
     }
@@ -3898,7 +4007,29 @@ impl LiveSession {
         else {
             return Err("reopened live row did not replicate".to_owned());
         };
+        if reopened.opened_at_ms == self.opened_at_ms
+            && reopened.opened_by_actor == self.opened_by_actor
+        {
+            // This very opening: what was refused was for one before it, or is refused again until
+            // the row of the next is here. A document knows what it has in common with itself; two
+            // texts do not.
+            return self.send_again(&reopened, earlier_refused);
+        }
         self.move_onto(reopened, earlier_refused)
+    }
+
+    /// Send whatever the server's row of this opening does not have.
+    fn send_again(&mut self, row: &LiveRow, earlier: Vec<String>) -> Result<bool, String> {
+        let changed = self.doc.apply_remote_update(&row.crdt)?;
+        if changed {
+            self.text_moved();
+        }
+        let theirs = LiveCrdtDoc::from_crdt_bytes(&row.crdt)?;
+        let theirs = theirs.with(&row.waiting).unwrap_or(theirs);
+        self.pushed_sv = theirs.state_vector();
+        self.pending_local_edits = true;
+        self.push(earlier)?;
+        Ok(changed)
     }
 
     /// Carry what this device changed since both sides last agreed onto another opening of the
@@ -3915,13 +4046,23 @@ impl LiveSession {
         let splices = if took_over_empty(&self.last_synced_text, &self.doc, &new_doc) {
             Vec::new()
         } else {
-            let arrived = last_arrived(
-                self.page,
-                &self.last_synced_text,
-                self.sent.iter().map(|sent| &sent.text).chain([&local_text]),
-                &reopened_text,
-            );
-            merge_texts(self.page, arrived, &local_text, &reopened_text)
+            let sent: Vec<String> = self.sent.iter().map(|sent| sent.commit.clone()).collect();
+            if self.may_have_arrived(&sent) {
+                merge_arrived(
+                    self.page,
+                    &self.last_synced_text,
+                    self.sent.iter().map(|sent| &sent.text).chain([&local_text]),
+                    &local_text,
+                    &reopened_text,
+                )
+            } else {
+                merge_texts(
+                    self.page,
+                    &self.last_synced_text,
+                    &local_text,
+                    &reopened_text,
+                )
+            }
         };
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
@@ -4196,6 +4337,53 @@ mod tests {
                 apply_splices_to_str(server, &splices).as_deref(),
                 Ok(merged)
             );
+        }
+    }
+
+    /// The edits had arrived, others wrote around them, took one of them back, and the file was
+    /// opened anew: each piece that is there is not brought again, and the rest is.
+    #[test]
+    fn what_arrived_is_told_piece_by_piece() {
+        let page = |box_words: &str, more: &str| {
+            format!(
+                "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n\
+                 <div id=\"box0000001\" class=\"t\">{box_words}</div>\n{more}</section>\n"
+            )
+        };
+        let stroke =
+            |id: &str| format!("<svg id=\"{id}\" class=\"s\"><path d=\"m0 0 1 1\"/></svg>\n");
+        let (a, b, c) = (
+            stroke("aaaaaaaaaa"),
+            stroke("bbbbbbbbbb"),
+            stroke("cccccccccc"),
+        );
+        let synced = page("one", "");
+        let first = page("oneX", &a);
+        let local = page("oneX", &format!("{a}{b}"));
+        // Others erased the first stroke, and wrote beside the letter.
+        let current = page("oneYXZ", &c);
+        let splices = merge_arrived(true, &synced, [&first, &local], &local, &current);
+        let merged = apply_splices_to_str(&current, &splices).expect("applies");
+        assert!(merged.contains(">oneYXZ<"), "{merged}");
+        for id in ["bbbbbbbbbb", "cccccccccc"] {
+            assert_eq!(merged.matches(id).count(), 1, "{merged}");
+        }
+        // Nothing of it arrived: the same letter is another person's, and both stay.
+        let splices = merge_texts(true, &synced, &first, &page("oneYXZ", &c));
+        let merged = apply_splices_to_str(&page("oneYXZ", &c), &splices).expect("applies");
+        assert_eq!(merged.matches('X').count(), 2, "{merged}");
+
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        for (mine, theirs, both) in [
+            ("X", "YXZ", "YXZ"),
+            ("aXb", "X", "aXb"),
+            ("a\nb\n", "b\nc\n", "a\nb\nc\n"),
+            ("ab", "bc", "bcab"),
+            ("a\n", "b\n", "b\na\n"),
+        ] {
+            let ops = joined(&units(mine), &units(theirs));
+            let splices = splices_of_ops(&ops);
+            assert_eq!(apply_splices_to_str(theirs, &splices).as_deref(), Ok(both));
         }
     }
 
