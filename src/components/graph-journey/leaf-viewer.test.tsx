@@ -58,6 +58,7 @@ import {
   RESTORED_UNDER_EDIT,
   UNREADABLE_SENTENCE,
 } from "./leaf-viewer";
+import { MayChange } from "./may-change";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -215,6 +216,44 @@ describe("which viewer (E02-REQ-33)", () => {
     ]);
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
     expect(filesReadonlyText).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
+  });
+
+  it("only shows the file where nothing may be changed: a phone's and a tablet's map (D-116)", async () => {
+    const calls: string[] = [];
+    const client = {
+      async call(operation: string, input: unknown) {
+        calls.push(operation);
+        if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+        throw new Error(`unexpected ${operation}`);
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    render(
+      <MayChange value={false}>
+        <LeafViewer
+          domain={RIVER_DOMAIN}
+          node={rowNode("f-2026-0")}
+          path={year().path}
+          onClose={() => {}}
+          onJump={() => {}}
+        />
+      </MayChange>,
+    );
+    fireEvent.click(await within(dialog()).findByRole("tab", { name: "Source" }));
+    for (const name of ["Save", "Rename file", "Delete file"]) {
+      expect(within(dialog()).queryByRole("button", { name }), name).toBeNull();
+    }
+    expect(dialog().querySelector('[contenteditable="true"]')).toBeNull();
+    // It joins no live editing either: only its node was asked for.
+    expect(new Set(calls)).toEqual(new Set(["graph.view_node"]));
+
+    fireEvent.contextMenu(within(dialog()).getByTestId("journey-viewer-body"));
+    expect(await screen.findByRole("menuitem", { name: "Reload file" })).toBeInTheDocument();
+    for (const name of ["Save changes", "Rename…", "Delete…"]) {
+      expect(screen.queryByRole("menuitem", { name }), name).toBeNull();
+    }
   });
 
   it("saves edited Markdown via files.put and guards unsaved changes on close", async () => {

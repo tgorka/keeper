@@ -28,6 +28,7 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
+import { MayChange } from "../may-change";
 import { journeyFocusOf, openFileWindow } from "../new-window";
 import type { LinkState } from "../places/links";
 import type { JourneyShell } from "../shell-port";
@@ -313,50 +314,52 @@ function Frame(props: OpenFileProps) {
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
   const viewer = (hooks: WorkspaceHooks) => (
-    <Suspense fallback={null}>
-      <shell.LeafViewer
-        domain={leaf.place.drive}
-        node={leaf.node}
-        path={leaf.path}
-        embedded
-        frame={store.host}
-        {...hooks}
-        {...(onStone && talk?.open
-          ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
-          : {})}
-        onOpenInWindow={
-          windows
-            ? () => {
-                pass(closed);
-                void openFileWindow(leaf.node, shell.openWindow);
-              }
-            : undefined
-        }
-        onMutated={(outcome) => {
-          if (outcome.kind === "deleted" && !outcome.proposed) gone.current = outcome;
-          else props.onMutated(outcome);
-        }}
-        onClose={() => {
-          pass(closed);
-          if (gone.current !== null) props.onMutated(gone.current);
-        }}
-        onJump={(node, depth) => pass(() => props.onJump(node, depth))}
-        onKeeperLink={(link) => {
-          coreClient()
-            .call("link.resolve", { link })
-            .then((resolved) => {
-              const target =
-                resolved.kind === "node" &&
-                resolved.domain !== undefined &&
-                resolved.node !== undefined
-                  ? { domain: resolved.domain, node: resolved.node }
-                  : journeyFocusOf(resolved);
-              if (target !== null && mounted.current) pass(() => props.onGo(target));
-            })
-            .catch(logFile);
-        }}
-      />
-    </Suspense>
+    <MayChange value={shell.changes !== false}>
+      <Suspense fallback={null}>
+        <shell.LeafViewer
+          domain={leaf.place.drive}
+          node={leaf.node}
+          path={leaf.path}
+          embedded
+          frame={store.host}
+          {...hooks}
+          {...(onStone && talk?.open
+            ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
+            : {})}
+          onOpenInWindow={
+            windows
+              ? () => {
+                  pass(closed);
+                  void openFileWindow(leaf.node, shell.openWindow);
+                }
+              : undefined
+          }
+          onMutated={(outcome) => {
+            if (outcome.kind === "deleted" && !outcome.proposed) gone.current = outcome;
+            else props.onMutated(outcome);
+          }}
+          onClose={() => {
+            pass(closed);
+            if (gone.current !== null) props.onMutated(gone.current);
+          }}
+          onJump={(node, depth) => pass(() => props.onJump(node, depth))}
+          onKeeperLink={(link) => {
+            coreClient()
+              .call("link.resolve", { link })
+              .then((resolved) => {
+                const target =
+                  resolved.kind === "node" &&
+                  resolved.domain !== undefined &&
+                  resolved.node !== undefined
+                    ? { domain: resolved.domain, node: resolved.node }
+                    : journeyFocusOf(resolved);
+                if (target !== null && mounted.current) pass(() => props.onGo(target));
+              })
+              .catch(logFile);
+          }}
+        />
+      </Suspense>
+    </MayChange>
   );
   const Host = shell.FileWorkspace;
   const hidden = !props.shown && !asking;

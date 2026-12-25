@@ -213,6 +213,28 @@ export const desktopJourneyShell: JourneyShell = {
 };
 
 /**
+ * A phone's and a tablet's (D-116): the map is read there. The graph module binds no change, and neither the
+ * connections, the companion nor a computer's folders are on such a device. Pins and history are its own.
+ */
+export const phoneJourneyShell: JourneyShell = {
+  ...desktopJourneyShell,
+  changes: false,
+  files: undefined,
+  connections: undefined,
+  leftOut: undefined,
+  pickFolder: undefined,
+  sources: undefined,
+  commands: undefined,
+  talk: undefined,
+  promote: undefined,
+  conversation: undefined,
+};
+
+/** A computer's window, or a phone's: Rust says which, before the bundle runs. */
+const appJourneyShell = (): JourneyShell =>
+  platformStore.getState().disclosure === null ? desktopJourneyShell : phoneJourneyShell;
+
+/**
  * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out,
  * the export and the replica's listing to the app window, which alone has a Files view to show a file in. No
  * feature stands in a detached one, so nothing of a module's is opened there either (D-77).
@@ -252,7 +274,7 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
   }, []);
   return (
     <>
-      <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />
+      <JourneyView {...props} shell={props.detached ? detachedJourneyShell : appJourneyShell()} />
       {!props.detached && (
         <Suspense fallback={null}>
           <PlaceFeeds />

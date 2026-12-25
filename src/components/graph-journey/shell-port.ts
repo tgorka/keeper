@@ -158,6 +158,11 @@ export interface TalkPort {
 
 export interface JourneyShell {
   /**
+   * Whether anything may be changed from the map; `true` where nothing is said. `false` on a phone and a
+   * tablet, whose graph module binds its reads alone (D-116). Asked through `may-change.ts`.
+   */
+  changes?: boolean;
+  /**
    * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
    * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2).
    */

@@ -95,4 +95,12 @@ describe("what an open file says in the frame's bar", () => {
     expect(leafPeople(live).map(({ name }) => name)).toEqual(["Ada", "Ben"]);
     expect(leafPeople({ ...live, active: false })).toEqual([]);
   });
+
+  it("offers no name and no deletion where nothing may be changed (D-116)", () => {
+    expect(labels("bar", { fixed: true, savable: false })).toEqual(["Versions"]);
+    const more = labels("more", { fixed: true, savable: false });
+    expect(more).toContain("Reload file");
+    expect(more).not.toContain("Rename…");
+    expect(more).not.toContain("Delete…");
+  });
 });
