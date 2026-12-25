@@ -7,6 +7,7 @@
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { newElementId, parsePage, readLines, writeTitle } from "../format";
 import { foldName, isConflictCopy, isPageName, pageTitle, safeName } from "../page-name";
 import {
@@ -734,6 +735,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       };
       const timer = setInterval(look, SHELF_LOOK_MS);
       const stop = onPagesChanged(listener);
+      // A device binds its domains a while after it starts, or when it is paired: the registry is read anew each time,
+      // whether or not anything in it changed.
+      const stopDomains = shellRegistryStore.subscribe(() => {
+        listener();
+        void sendUnsent();
+      });
       // Another account has another shelf, and what it left here goes to its drives now.
       const stopPrincipal = onPrincipal(() => {
         listener();
@@ -745,6 +752,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         clearInterval(timer);
         stop();
         stopPrincipal();
+        stopDomains();
         document.removeEventListener("visibilitychange", look);
       };
     },

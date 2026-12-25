@@ -193,6 +193,8 @@ export class Page {
   private savedMs = Date.now();
   private saveFails = 0;
   private joinFails = 0;
+  /** The server closed the live file while nobody wrote: it is not opened again before somebody does. */
+  private resting = false;
   /** Since when the file has a version that the live text has not taken in. */
   private behindSince: number | null = null;
   /** The live file does not get the page to its drive: the page goes on without it. */
@@ -471,6 +473,7 @@ export class Page {
     if (act.meta !== undefined) this.journal.update({ title: act.meta.after.title });
     if (kept) this.aside.push(act);
     else if (this.live !== null) this.handOver(this.live, before, splices);
+    else if (this.resting) void this.liveAgain();
     else this.saveSoon();
     this.tell();
   }
@@ -516,7 +519,7 @@ export class Page {
       const [before, now] = [was.elements.get(id), doc.elements.get(id)];
       if (before === undefined || before === now) continue;
       // Gone without a trace somebody erased it; letters of it left behind, a merge did.
-      const torn = now === undefined && (doc.unread !== was.unread || text.includes(id));
+      const torn = now === undefined && hasPieces(text, before);
       // Whoever changes one raises its revision.
       const mixed =
         now !== undefined &&
@@ -766,6 +769,7 @@ export class Page {
       if (!this.overLive) void this.leaveFull(live);
       this.overLive = true;
     } else if (state.closed) {
+      this.resting = this.journal.unsent.length === 0;
       void this.dropLive(live).then(() => this.afterClosing());
     }
     this.tell();
@@ -914,9 +918,14 @@ export class Page {
 
   private async afterClosing(): Promise<void> {
     if (this.closed) return;
-    if (this.rejoins < REJOINS) {
+    if (!this.resting && this.rejoins < REJOINS) {
       this.rejoins += 1;
       await this.join();
+    } else if (this.toSend && this.goesLive) {
+      // It opens and closes again each time: later, and later still.
+      this.unheard += 1;
+      this.saveSoon();
+      return;
     }
     // Now, not at the next look: later nobody can tell what the file does not have yet from what was erased in it.
     if (this.live === null) await this.save(this.toSend);
@@ -984,6 +993,7 @@ export class Page {
   }
 
   private async liveAgain(): Promise<void> {
+    this.resting = false;
     await this.join();
     if (this.live !== null || this.closed || this.joining) return;
     if (!this.goesLive) return this.save();
@@ -1251,7 +1261,11 @@ export class Page {
     await this.adoptLate().catch(logPage);
     if (this.live === null) {
       if (!this.journal.head.unborn) {
+        const { revision } = this;
         await this.save(false);
+        // Somebody writes on it again.
+        if (this.revision !== revision || this.toSend) this.resting = false;
+        if (this.resting) return this.tell();
         if (!this.overLive || this.bytes < LIVE_MAX_BYTES) await this.join();
       }
       if (this.live === null) await this.save();
@@ -1445,6 +1459,18 @@ export class Page {
     void this.journal.settled().then(this.parts.release);
   }
 }
+
+/** Whether `text` has letters left of an element that it has no more: of its id, or of a stretch of its line. */
+function hasPieces(text: string, element: PageElement): boolean {
+  if (text.includes(element.id)) return true;
+  const path = /\bd="([^"]*)"/.exec(writeElement(element))?.[1] ?? "";
+  for (let at = 0; at + PIECE <= path.length; at += PIECE) {
+    if (text.includes(path.slice(at, at + PIECE))) return true;
+  }
+  return false;
+}
+/** So many letters of one path are in no other. */
+const PIECE = 24;
 
 /** `act` without what was on the page and is seen to be gone: it is not put there again. */
 function withoutErased(act: PageAct, erased: Erased): PageAct {

@@ -318,7 +318,9 @@ async function run(seed: number): Promise<void> {
 }
 
 const seeds = process.env.KB_SEED?.split(",").map(Number);
-it.each(seeds ?? Array.from({ length: RUNS }, (_, at) => at + 1))(
+/** Each of these found a fault once. */
+const HARD = [75, 331, 387, 416, 492, 549, 629, 641, 1098, 2053, 3066, 5075, 5099];
+it.each(seeds ?? [...Array.from({ length: RUNS }, (_, at) => at + 1), ...HARD])(
   "seed %i: what was said to be safe is there, once",
   run,
 );

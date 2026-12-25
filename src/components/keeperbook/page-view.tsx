@@ -122,7 +122,11 @@ function Page({
     return () => setWithin(null);
   }, [onBack]);
 
-  const show = useCallback((made: PageEntry) => onOpen(placeOfEntry(made)), [onOpen]);
+  // Written on while the other one was made, this page is asked once more. One that was left meanwhile opens nothing.
+  const show = useCallback(
+    async (made: PageEntry) => handle.current?.leave(() => onOpen(placeOfEntry(made))),
+    [onOpen],
+  );
   const nowhere = () =>
     Promise.reject(new ShelfFailure("no_drive", "Choose a drive to start writing."));
 
@@ -142,7 +146,7 @@ function Page({
             const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
             const books = await shelf.notebooks(place);
             const notebook = books.find((one) => one.path === folder) ?? null;
-            show(await shelf.createPage(place, notebook, template, title ?? undefined));
+            await show(await shelf.createPage(place, notebook, template, title ?? undefined));
           }}
           onRename={
             place === null || at === null
@@ -160,7 +164,7 @@ function Page({
                   const { title } = session.model.doc.meta;
                   const copy = await keeperbookShelf().saveCopy(session, place, title);
                   if (copy === null) return nowhere();
-                  show(copy);
+                  await show(copy);
                 }
           }
         />

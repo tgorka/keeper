@@ -140,7 +140,10 @@ function carryWords(was: string, wanted: string, theirs: string): string {
   const words = [was, wanted, theirs].map(wordTokens);
   const changed = (other: readonly string[]) => diffTokens(words[0], other);
   const both = changed(words[1]).some((mine) =>
-    changed(words[2]).some((one) => one.from < mine.to && mine.from < one.to),
+    // A new word changes none, whatever became of those around it.
+    changed(words[2]).some(
+      (one) => mine.from < mine.to && one.from < mine.to && mine.from < one.to,
+    ),
   );
   if (!both) return fromWords(carryOver(words[0], words[1], words[2]));
   const [base, mine, there] = [was, wanted, theirs].map(htmlTokens);
@@ -372,7 +375,19 @@ function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set
     const inPlace = now.html.endsWith(strayed)
       ? now.html.slice(0, now.html.length - strayed.length)
       : now.html;
-    const arrived = arrivedWords(typed, htmlTokens(inPlace), strayed);
+    // Moved by two at once a box stands on two lines, and shows the words of both: each may have them by itself.
+    const lines = page.lines
+      .flatMap(({ tokens }) => tokens)
+      .flatMap((token) =>
+        token.t === "element" && token.id === id && token.element.type === "text"
+          ? [token.element.html]
+          : [],
+      );
+    const arrived = Math.max(
+      ...[...new Set([inPlace, ...lines])].map((html) =>
+        arrivedWords(typed, htmlTokens(html), strayed),
+      ),
+    );
     for (const index of at.slice(0, arrived)) found.add(`${index} ${id}`);
   }
   return found;
