@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "fbcc2e04603caf2088518efa4fe7ea9b7d532bc9ef21d1f49fbbb7e813c302b1";
+export const MODULE_DIGEST = "abce33a1eb7fd6ec267ec6f6ced615df001313bd263d92b0f62a7fe9901bee4d";
 
 /**
  * `graph.acknowledge`.
@@ -1039,7 +1039,7 @@ export type GraphRiverEdgeVm = {
 };
 
 /**
- * One frame of the river map (RJ/AD-3), from the replica.
+ * One frame of the river map.
  */
 export type GraphRiverInput = {
   /**
@@ -1059,8 +1059,7 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
-   * A display mode for every stone, over its stored view (Chart's zoom
-   * stops, E02-REQ-19).
+   * A display mode for every stone, over its stored view.
    */
   mode?: GraphStoneMode | null;
   /**
@@ -1068,8 +1067,7 @@ export type GraphRiverInput = {
    */
   page?: number;
   /**
-   * Journey's child stones per page: 1 to 5, the landscape's right-bank
-   * slots (E02-REQ-47); 4 when absent.
+   * Journey's child stones per page: 1 to 5; 4 when absent.
    */
   page_size?: number | null;
   /**
