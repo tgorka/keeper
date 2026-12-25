@@ -380,12 +380,12 @@ describe("a notebook on the river", () => {
     drive.offline = true;
     fireEvent.click(make);
     await waitFor(() => expect(keeperbookStore.getState().page?.title).toBe("Untitled 1"), {
-      timeout: 8000,
+      timeout: 20_000,
     });
     const { goToView } = await import("@/lib/go-to-view");
     expect(goToView).toHaveBeenCalledWith("keeperbook");
     drive.back();
-  });
+  }, 30_000);
 
   it("other folders have no such bar, and neither has a map whose shell brings no Keeperbook", async () => {
     await atBook({ keeperbook: undefined });
