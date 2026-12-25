@@ -1,15 +1,20 @@
 package dev.tgorka.keeper
 
+import android.app.UiAutomation
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
 import android.os.SystemClock
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -29,6 +34,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class KeeperbookWalkTest : KeeperOnDevice() {
+  /** `scripts/test-android.sh`, `UPDATE_FROM`: this keeper is an earlier build, soon to be updated. */
+  private val older = InstrumentationRegistry.getArguments().getString("older") == "yes"
+
   private val link: String? = InstrumentationRegistry.getArguments().getString("walkLink")
 
   /** The link starts a keeper nobody has used: after the encryption choice comes its question, and here a no. */
@@ -65,14 +73,25 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assumeNotNull(link)
     tap(KEEPER)
     page()
+    if (older) {
+      // The first builds asked behind the setup, so it is left by hand.
+      until("the first start's question") { says("Encrypt your Matrix stores at rest") }
+      touch("Continue")
+    }
     until("the welcome") { says("Welcome to keeper") }
+    if (older) {
+      touch("Skip setup")
+      until("the question before leaving") { js("!!document.querySelector('[role=alertdialog]')") == "true" }
+      touch(of("[...document.querySelectorAll('[role=alertdialog] button')].at(-1)"))
+      until("keeper itself") { !says("Welcome to keeper") }
+    }
     scan()
     until("the question whether to pair") { has(PAIR) }
     SystemClock.sleep(1_000)
     picture("walk-1-pair")
     touch(PAIR)
     until("a paired device", 60_000) {
-      !has(PAIR) && ask("first_run_setup_done", "{}") == "true"
+      !has(PAIR) && (older || ask("first_run_setup_done", "{}") == "true")
     }
     SystemClock.sleep(3_000)
     picture("walk-2-paired")
@@ -194,20 +213,137 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assertEquals("a tap opens one box", "1", js("boxes"))
     assertEquals("and it stays", "1", js("document.querySelectorAll('$BOX').length"))
     // The tap was in the lower part of the page, where the keyboard comes.
-    var keys = 0
-    var bottom = 0
-    until("the keyboard", 5_000) {
-      instrumentation.runOnMainSync {
-        val window = front!!.window.decorView
-        keys = ViewCompat.getRootWindowInsets(window)!!.getInsets(WindowInsetsCompat.Type.ime()).bottom
-        bottom = window.height
-      }
-      keys > 0
-    }
+    until("the keyboard", 5_000) { keys() > 0 }
     SystemClock.sleep(1_000)
-    val box = of("document.querySelector('$BOX')")
-    assertTrue("the box $box ends above the keys at ${bottom - keys}", box.bottom < bottom - keys)
+    boxIsAboveTheKeys()
     picture("walk-11-above-the-keys")
+  }
+
+  /**
+   * The keyboard comes, goes, comes again and is there while the tablet is turned: the box stays in
+   * sight and the page is as high as the room it has. Then the pen writes, and its wet line and the
+   * page's dry one lie on each other, where the pen was.
+   */
+  @Test
+  fun e_theKeyboardComesAndGoesAndTheInkLiesUnderThePen() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    touch(of("document.querySelector('[data-page-tile]')"))
+    until("the page", 60_000) { has("Pen only") }
+    var paper = paper()
+    until("its ink", 30_000) { ink(paper) > 0 }
+    if (penOnly() == "\"true\"") touch("Pen only")
+    touch(of("document.querySelector('[data-tool=text]')"))
+    val y = paper.top + paper.height() * 0.9f
+    touch(RectF(paper.centerX() - 1, y - 1, paper.centerX() + 1, y + 1))
+    until("the keyboard", 8_000) { keys() > 0 }
+    SystemClock.sleep(1_000)
+    boxIsAboveTheKeys()
+    instrumentation.sendStringSync("low")
+    until("the word in the box") { js("document.querySelector('$BOX')?.innerText.trim()") == "\"low\"" }
+    picture("keys-1-shown")
+
+    keyboard(false)
+    until("no keyboard", 5_000) { keys() == 0 }
+    SystemClock.sleep(1_000)
+    pageFillsItsRoom()
+    picture("keys-2-hidden")
+
+    keyboard(true)
+    until("the keyboard again", 5_000) { keys() > 0 }
+    SystemClock.sleep(1_000)
+    boxIsAboveTheKeys()
+    try {
+      instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_90)
+      until("an upright screen") { screen().let { it.height > it.width } }
+      SystemClock.sleep(2_000)
+      picture("keys-3-turned")
+      pageFillsItsRoom()
+      if (keys() > 0) boxIsAboveTheKeys()
+    } finally {
+      instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_0)
+    }
+    until("a wide screen") { screen().let { it.height < it.width } }
+    SystemClock.sleep(1_500)
+    keyboard(false)
+    until("no keyboard at the end", 5_000) { keys() == 0 }
+    SystemClock.sleep(500)
+    pageFillsItsRoom()
+
+    touch("Pen 3, ")
+    SystemClock.sleep(500)
+    picture("keys-4-before-the-pen")
+    paper = paper()
+    val line = (0..8).map { paper.top + paper.height() * (0.9f - it * 0.08f) }.first { inkBox(it) == null }
+    val pen = Pen(PEN)
+    val from = paper.left + paper.width() * 0.3f
+    val to = paper.left + paper.width() * 0.6f
+    pen.down(from, line)
+    pen.to(to, line)
+    SystemClock.sleep(300)
+    val wet = inkBox(line)
+    picture("keys-5-wet")
+    assertEquals("the wet layer is up", 1, surfaces())
+    pen.up()
+    SystemClock.sleep(2_500)
+    val dry = inkBox(line)
+    picture("keys-6-dry")
+    val said = "pen $from..$to at $line, wet $wet, dry $dry"
+    File(app.getExternalFilesDir(null), "device-test/wet-and-dry.txt").appendText("$said\n")
+    assertTrue("both lines: $said", wet != null && dry != null)
+    assertTrue("wet under the pen: $said", abs(wet!!.centerY() - line) <= 3 && abs(wet.left - from) <= 6)
+    assertTrue("dry where it was wet: $said", abs(wet.centerY() - dry!!.centerY()) <= 2 && abs(wet.left - dry.left) <= 3)
+    until("saved", 60_000) { saved() }
+    instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+  }
+
+  /** How high the on-screen keyboard is, in the screen's pixels. */
+  private fun keys(): Int {
+    var high = 0
+    instrumentation.runOnMainSync {
+      high =
+        ViewCompat.getRootWindowInsets(front!!.window.decorView)!!
+          .getInsets(WindowInsetsCompat.Type.ime())
+          .bottom
+    }
+    return high
+  }
+
+  private fun keyboard(shown: Boolean) =
+    instrumentation.runOnMainSync {
+      val hands = WindowCompat.getInsetsController(front!!.window, web()!!)
+      if (shown) hands.show(WindowInsetsCompat.Type.ime()) else hands.hide(WindowInsetsCompat.Type.ime())
+    }
+
+  private fun boxIsAboveTheKeys() {
+    val top = front!!.window.decorView.height - keys()
+    val box = of("document.querySelector('$BOX')")
+    assertTrue("the box $box ends above the keys at $top", box.bottom < top && box.top > 0)
+  }
+
+  /** The WebView and the wet layer end where the keyboard begins, or at the window's end. */
+  private fun pageFillsItsRoom() {
+    val room = front!!.window.decorView.height - keys()
+    assertEquals("the page's height", room, web()!!.height)
+    val inside = js("innerHeight * devicePixelRatio").toDouble()
+    assertTrue("what the page believes: $inside of $room", abs(inside - room) < 3)
+  }
+
+  /** Around what is red within 60 pixels above and below [y]. */
+  private fun inkBox(y: Float): Rect? {
+    val shot = screen()
+    val found = Rect(Int.MAX_VALUE, Int.MAX_VALUE, -1, -1)
+    val paper = paper()
+    for (row in (y - 60).toInt()..(y + 60).toInt()) {
+      for (x in paper.left.toInt() until paper.right.toInt()) {
+        if (reddish(shot.getPixel(x, row))) {
+          found.set(minOf(found.left, x), minOf(found.top, row), maxOf(found.right, x), maxOf(found.bottom, row))
+        }
+      }
+    }
+    return if (found.right < 0) null else found
   }
 
   /** What a camera app sends for the code it read. */
