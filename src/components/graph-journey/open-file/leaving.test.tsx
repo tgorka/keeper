@@ -156,6 +156,10 @@ describe("whether a text may be left", () => {
     await waitFor(() => expect(store.said().state?.words).toBe("Saving…"));
     let answer: boolean | null = null;
     act(() => void store.mayLeave().then((may) => (answer = may)));
+    // Long enough for a question to stand there, if it were asked.
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 40));
+    });
     expect(answer).toBeNull();
     expect(question()).toBeNull();
     await act(async () => saved());
