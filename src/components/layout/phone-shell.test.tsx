@@ -1677,11 +1677,10 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
         continue;
       }
       const level = stackLevel(1);
-      expect(
-        within(level).getByRole("button", { name: "Back to Inbox" }),
-        entry.label,
-      ).toBeVisible();
-      fireEvent.click(within(level).getByRole("button", { name: "Back to Inbox" }));
+      // Keeperbook's own bar leaves it, and says so in its own words, also while it loads.
+      const name = entry.view === "keeperbook" ? "Back to keeper" : "Back to Inbox";
+      expect(within(level).getByRole("button", { name }), entry.label).toBeVisible();
+      fireEvent.click(within(level).getByRole("button", { name }));
       await waitFor(() => expect(document.querySelector('[data-level="1"]')).toBeNull());
     }
   });
@@ -1775,7 +1774,8 @@ describe("PhoneShell with Keeperbook (K3-REQ-01, KB/AD-8)", () => {
     render(<Phone />);
     act(() => primaryViewStore.getState().setView("keeperbook"));
     expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Back to Inbox" })).toBeInTheDocument();
+    // Keeperbook draws its own bar: the shell adds none above it.
+    expect(screen.queryByRole("button", { name: "Back to Inbox" })).toBeNull();
 
     act(() =>
       keeperbookStore
@@ -1783,13 +1783,12 @@ describe("PhoneShell with Keeperbook (K3-REQ-01, KB/AD-8)", () => {
         .openPage({ server: "https://hq.example", domain: "alpha", entryId: "e1", title: "One" }),
     );
     expect(within(stackLevel(1)).queryByTestId("edge-swipe-back")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Back to Inbox" })).toBeNull();
 
     // Back leaves the page first, then the shelf.
     fireEvent.keyDown(stackLevel(1), { key: "Escape" });
     expect(keeperbookStore.getState().page).toBeNull();
     expect(primaryViewStore.getState().view).toBe("keeperbook");
-    fireEvent.click(screen.getByRole("button", { name: "Back to Inbox" }));
+    fireEvent.keyDown(stackLevel(1), { key: "Escape" });
     expect(primaryViewStore.getState().view).toBe("inbox");
   });
 });

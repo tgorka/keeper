@@ -435,9 +435,10 @@ describe("what a page may not or cannot do", () => {
     expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
     drive.held = true;
     drive.live.clear();
-    await session.retry();
-    await pass(1_000);
+    // A device binds its domains a while after it starts: nobody has to press anything.
+    await pass(TIMES.look + 1_000);
     expect(liveText()).toContain(stroke("mine"));
+    expect(session.state).toMatchObject({ save: "saved", notice: null });
   });
 
   it("no draft can be kept: the page says to stay open, and never claims otherwise", async () => {

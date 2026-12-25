@@ -373,8 +373,8 @@ export function PhoneShell() {
   }
   const settingsCategoryOpen = surfaceOpen && settingsShowing && settingsCategory !== null;
   // A page open in Keeperbook is, like a Settings category, a place inside its level: the stack's
-  // back pops it first. It has the whole level: a bar of the shell above it, or a swipe zone at its
-  // edge, would take the pen's strokes there (KB/AD-8).
+  // back pops it first. It has the whole level: a swipe zone at its edge would take the pen's strokes
+  // there (KB/AD-8). Keeperbook draws its own bar, over the shelf too.
   const keeperbookPageOpen = useKeeperbook((s) => s.page !== null) && surface === "keeperbook";
 
   // One visible level, derived purely from existing state:
@@ -1069,7 +1069,7 @@ export function PhoneShell() {
           <NotesPhoneList onBack={onBack} backRef={surfaceBack1Ref} onOpen={pushNotes} />
         ) : shownSurface !== null ? (
           <>
-            {!keeperbookPageOpen && (
+            {shownSurface !== "keeperbook" && (
               <PhoneBackBar
                 backLabel={
                   settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : `Back to ${rootTitle}`

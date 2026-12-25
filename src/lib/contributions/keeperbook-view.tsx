@@ -13,7 +13,9 @@ import {
   Suspense,
   useState,
 } from "react";
+import { useShellLayout } from "@/hooks/use-shell-layout";
 import { logFailure } from "@/lib/failure";
+import { goToRootView } from "@/lib/go-to-view";
 
 type LazyView = LazyExoticComponent<ComponentType>;
 
@@ -36,6 +38,20 @@ function nextGeneration(view: LazyView): void {
 
 export const KEEPERBOOK_LOADING_SENTENCE = "Opening Keeperbook…";
 export const KEEPERBOOK_FAILED_SENTENCE = "Keeperbook could not open.";
+
+const BUTTON =
+  "min-h-11 rounded-md border border-border px-3 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring";
+
+/** The shelf draws its own bar, so a phone needs a way out before there is one, and where none comes. */
+function WayOut() {
+  const { phone } = useShellLayout();
+  if (!phone) return null;
+  return (
+    <button type="button" className={BUTTON} onClick={goToRootView}>
+      Back to keeper
+    </button>
+  );
+}
 
 interface BoundaryProps {
   view: LazyView;
@@ -63,13 +79,10 @@ class KeeperbookBoundary extends Component<BoundaryProps, { failed: boolean }> {
         className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-sm"
       >
         <p role="alert">{KEEPERBOOK_FAILED_SENTENCE}</p>
-        <button
-          type="button"
-          className="min-h-11 rounded-md border border-border px-3 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring"
-          onClick={this.props.onRetry}
-        >
+        <button type="button" className={BUTTON} onClick={this.props.onRetry}>
           Retry
         </button>
+        <WayOut />
       </section>
     );
   }
@@ -85,9 +98,10 @@ export function LazyKeeperbookView() {
           <section
             aria-busy="true"
             aria-label="Keeperbook"
-            className="flex min-w-0 flex-1 items-center justify-center p-4 text-muted-foreground text-sm"
+            className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-muted-foreground text-sm"
           >
             {KEEPERBOOK_LOADING_SENTENCE}
+            <WayOut />
           </section>
         }
       >

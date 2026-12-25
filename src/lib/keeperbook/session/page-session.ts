@@ -456,7 +456,9 @@ export class Page {
   }
 
   private async join(): Promise<void> {
-    const possible = this.birth === null && this.queued === null && this.trouble === null;
+    // Any other trouble may be over by now: a device binds its domains a while after it starts.
+    const over = this.trouble === "gone" || this.trouble === "lost";
+    const possible = this.birth === null && this.queued === null && !over;
     if (!possible || this.live !== null || this.joining || this.closed) return;
     this.joining = true;
     try {
@@ -531,6 +533,7 @@ export class Page {
     if (attached.session === null) return;
     live = { session: attached.session, view: attached.session.viewText(), state: attached.state };
     this.live = live;
+    this.trouble = null;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;
     this.offline = attached.state.linkState === "offline";
@@ -800,6 +803,7 @@ export class Page {
       this.waited();
       return;
     }
+    if (this.trouble === "not_held") this.trouble = null;
     const version = now.contentId ?? `revision:${now.revision}`;
     if (this.queued !== null && this.queued.contentId === version) {
       const text = await this.files.text(this.entryId);
@@ -864,7 +868,7 @@ export class Page {
       }
     }
     if (!this.overLive) await this.join();
-    if (this.live === null && this.trouble !== "not_held") await this.save();
+    if (this.live === null) await this.save();
     this.tell();
   }
 

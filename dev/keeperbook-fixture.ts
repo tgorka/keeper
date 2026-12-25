@@ -125,7 +125,7 @@ function adaWrites(id: string): void {
 /** Whether a call of `files.*` on the open drive is about what lies here. */
 function ours(input: Record<string, unknown>): boolean {
   const id = String(input.entry ?? input.entry_id ?? "");
-  if (id !== "") return id.startsWith("kb-") || id.startsWith("dir:") || drive.files.has(id);
+  if (id !== "") return /^(kb-|dir:|queued-|made-)/.test(id) || drive.files.has(id);
   const path = String(input.path ?? "");
   return path === "wiki" || path.startsWith("wiki/");
 }
@@ -204,3 +204,6 @@ export async function keeperbookGet(domain: string, entryId: string): Promise<un
 
 export const keeperbookText = (domain: string, entryId: string): Promise<{ text: string }> =>
   drive.reads.text(domain, entryId);
+
+export const keeperbookBytes = (domain: string, entryId: string): Promise<ArrayBuffer> =>
+  drive.reads.bytes(domain, entryId);
