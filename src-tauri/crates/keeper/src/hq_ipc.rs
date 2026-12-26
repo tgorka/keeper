@@ -621,6 +621,8 @@ pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError>
     }
     let status = hq()?.set_server(&url).await.map_err(error)?;
     mirror_server_url();
+    // This device may hold a pairing with that server from before.
+    crate::notify_permission::look();
     Ok(Relayed::Here(status))
 }
 
@@ -671,7 +673,10 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.pair_redeem(&code).await.map_err(error)?;
+    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }
@@ -682,7 +687,10 @@ pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.accept_offer().await.map_err(error)?;
+    let paired = hq()?.accept_offer().await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }
