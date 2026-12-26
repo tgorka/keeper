@@ -175,7 +175,8 @@ fn in_line(line: &str) -> bool {
             .chars()
             .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
             .collect();
-        if marks(&word) {
+        // The sign that ends slanted or bold words is no part of the tag.
+        if marks(word.trim_end_matches('_')) {
             return true;
         }
     }
@@ -203,13 +204,18 @@ fn may_begin(before: &str) -> bool {
     let Some(last) = back.next() else {
         return true;
     };
-    if last.is_alphanumeric() || matches!(last, '_' | '/' | '&' | '#' | '=' | '\\' | '%' | '+') {
-        return false;
+    match last {
+        '/' | '&' | '#' | '\\' => false,
+        // Alone a piece of an address, doubled a marked passage.
+        '=' | '%' | '+' => back.next() == Some(last),
+        // Inside a word a piece of it, otherwise slanted or bold words.
+        '_' => !before
+            .trim_end_matches('_')
+            .ends_with(char::is_alphanumeric),
+        '(' => back.next() != Some(']'),
+        '"' | '\'' => back.next() != Some('='),
+        _ => !last.is_alphanumeric(),
     }
-    !matches!(
-        (back.next(), last),
-        (Some(']'), '(') | (Some('='), '"' | '\'')
-    )
 }
 
 #[cfg(test)]
