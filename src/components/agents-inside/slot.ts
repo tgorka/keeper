@@ -6,7 +6,7 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
 import { type CompanionInsideRect, companionInsidePlace } from "@/lib/ipc/companion-inside";
-import { covered, floating } from "./covers";
+import { covered, floating, toasts } from "./covers";
 
 type Say = (place: CompanionInsideRect) => Promise<void>;
 
@@ -32,6 +32,12 @@ export function inTurn(say: Say): (place: CompanionInsideRect) => void {
     if (!saying) void run();
   };
 }
+
+/**
+ * How long a toast must stand on the client before that gives way. A host makes room for a toast once it
+ * has seen it; to hide the client for the moment between would take the keyboard from whoever writes in it.
+ */
+const TOAST_STAYS_MS = 300;
 
 const HUNDREDTH = 100;
 const px = (value: number) => Math.round(value * HUNDREDTH) / HUNDREDTH;
@@ -60,6 +66,7 @@ export function followSlot(
   let wanted = false;
   let last: CompanionInsideRect | null = null;
   let frame = 0;
+  let toastSince: number | null = null;
   const tell = (place: CompanionInsideRect) => {
     if (same(last, place)) return;
     last = place;
@@ -70,7 +77,11 @@ export function followSlot(
     frame = 0;
     const area = slot.getBoundingClientRect();
     const over = wanted ? floating(root, slot) : [];
-    const shown = wanted && area.width >= 1 && area.height >= 1 && !covered(over, area);
+    const said = wanted ? toasts() : [];
+    if (!covered(said, area)) toastSince = null;
+    else toastSince ??= performance.now();
+    const stays = toastSince !== null && performance.now() - toastSince >= TOAST_STAYS_MS;
+    const shown = wanted && area.width >= 1 && area.height >= 1 && !stays && !covered(over, area);
     tell({
       x: px(area.left),
       y: px(area.top),
@@ -79,7 +90,7 @@ export function followSlot(
       shown,
     });
     // What floats may move without a word of the page's: a toast slides in, a menu grows.
-    if (over.length > 0) ask();
+    if (over.length + said.length > 0) ask();
   };
   const ask = () => {
     if (frame === 0) frame = requestAnimationFrame(measure);

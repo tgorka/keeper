@@ -44,6 +44,8 @@ const CLIENT = source("lib/ipc/client.ts");
 const MESSENGER = readdirSync(resolve(import.meta.dirname, "../lib/ipc/messenger"))
   .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
   .map((name) => source(`lib/ipc/messenger/${name}`));
+/** The view inside keeper's window (D-119): its wrappers invoke through `client.ts`, too. */
+const INSIDE = source("lib/ipc/companion-inside.ts");
 const COMMANDS_DIR = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/commands");
 const COMMAND_MODULES = readdirSync(COMMANDS_DIR)
   .filter((name) => name.endsWith(".rs") && name !== "mod.rs" && !name.endsWith("_tests.rs"))
@@ -59,7 +61,7 @@ const COMMAND_MODULES = readdirSync(COMMANDS_DIR)
  */
 const invoked = [
   ...new Set(
-    [CLIENT, ...MESSENGER].flatMap((text) =>
+    [CLIENT, INSIDE, ...MESSENGER].flatMap((text) =>
       [...text.matchAll(/(?:invoke|subscribe)(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"/g)].map(
         ([, name]) => name,
       ),
@@ -99,6 +101,17 @@ function registeredOn(target: "desktop" | "mobile"): Set<string> {
 const registered = registeredOn("desktop");
 
 describe("the commands the frontend invokes", () => {
+  it("name the view inside, whose wrappers stand in a file of their own", () => {
+    expect(INSIDE).not.toContain("@tauri-apps/api/core");
+    expect(invoked.filter((command) => command.startsWith("companion_inside_"))).toEqual([
+      "companion_inside_detach",
+      "companion_inside_focus",
+      "companion_inside_open",
+      "companion_inside_place",
+      "companion_inside_state",
+    ]);
+  });
+
   it("come from client.ts and nowhere else, so reading one file is complete", () => {
     // The scan above is only exhaustive while `client.ts` is the single bridge.
     // A second `invoke` import elsewhere would put commands outside this file's

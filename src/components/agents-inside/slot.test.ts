@@ -130,7 +130,12 @@ describe("something of keeper's over the slot", () => {
     root.append(toast);
     await frame();
     expect(last(said)?.shown).toBe(true);
+    // For the moment until the page makes room for it, the client stays and keeps the keyboard.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
     boxes.set(toast, [300, 820, 264, 60]);
+    await frame();
+    expect(last(said)?.shown).toBe(true);
+    clock.mockReturnValue(1_300);
     await frame();
     expect(last(said)?.shown).toBe(false);
     boxes.set(toast, [60, 820, 264, 60]);

@@ -11,7 +11,6 @@
 const NOTHING = "script,style,link,template,noscript,[data-radix-focus-guard]";
 /** What floats though it is drawn inside the app's own root. */
 const FLOATS = [
-  "[data-sonner-toast]",
   "[data-radix-popper-content-wrapper]",
   "[role=dialog]",
   "[role=alertdialog]",
@@ -44,6 +43,10 @@ export function floating(root: Element | null, slot: Element): DOMRect[] {
     .filter((one) => !slot.contains(one) && !one.contains(slot))
     .flatMap((one) => boxesOf(one));
 }
+
+/** The boxes of keeper's toasts: they come by themselves, and most are given room of their own. */
+export const toasts = (): DOMRect[] =>
+  [...document.querySelectorAll("[data-sonner-toast]")].flatMap((one) => boxesOf(one));
 
 /** Whether one of `boxes` stands on `area`. */
 export const covered = (boxes: readonly DOMRect[], area: DOMRect): boolean =>

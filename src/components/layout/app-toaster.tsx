@@ -6,6 +6,7 @@
  */
 import type { CSSProperties } from "react";
 import { Toaster } from "@/components/ui/sonner";
+import { useListFolded } from "@/hooks/use-companion-inside";
 import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 
@@ -14,10 +15,13 @@ export const AGENTS_SIDEBAR_PX = 288;
 const INSET_PX = 12;
 /** keeper's own rail stands before it (`FOLD_STRIP.widthPx`). */
 const RAIL_PX = 48;
+/** Under the client there is the width of the window, and height is what the client gives up. */
+const FOLDED_PX = 480;
 
 export function AppToaster() {
   const beside = usePrimaryView() === COMPANION_VIEW;
   const here = useOpensHere();
+  const { folded } = useListFolded();
   if (!beside || !here) return <Toaster />;
   return (
     <Toaster
@@ -31,7 +35,7 @@ export function AppToaster() {
           "--normal-text": "var(--popover-foreground)",
           "--normal-border": "var(--border)",
           "--border-radius": "var(--radius)",
-          "--width": `${AGENTS_SIDEBAR_PX - 2 * INSET_PX}px`,
+          "--width": `${folded ? FOLDED_PX : AGENTS_SIDEBAR_PX - 2 * INSET_PX}px`,
         } as CSSProperties
       }
     />

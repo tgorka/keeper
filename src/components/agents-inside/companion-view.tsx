@@ -44,8 +44,40 @@ function Announced() {
   );
 }
 
-/** Room for one toast under the client while the list, where they stand, is away. */
-const TOAST_BAND = "h-20 shrink-0 border-border border-t bg-card";
+/** Around a toast, over and under it (`app-toaster.tsx` places it so). */
+const TOAST_INSET_PX = 12;
+
+/**
+ * Room for one toast under the client while the list, where they stand, is away: as much as it takes. The
+ * client gives it up and keeps the keyboard, instead of being hidden for it.
+ */
+function ToastBand() {
+  const { toasts } = useSonner();
+  const [height, setHeight] = useState(0);
+  const newest = toasts[0]?.id;
+  useLayoutEffect(() => {
+    if (newest === undefined) {
+      setHeight(0);
+      return;
+    }
+    const toast = document.querySelector<HTMLElement>("[data-sonner-toast][data-front='true']");
+    if (toast === null) return;
+    const measure = () => setHeight(toast.offsetHeight + 2 * TOAST_INSET_PX);
+    measure();
+    const size = new ResizeObserver(measure);
+    size.observe(toast);
+    return () => size.disconnect();
+  }, [newest]);
+  if (height === 0) return null;
+  return (
+    <div
+      aria-hidden="true"
+      data-slot="toast-band"
+      className="shrink-0 border-border border-t bg-card"
+      style={{ height }}
+    />
+  );
+}
 
 export default function CompanionView() {
   const { folded, narrow } = useListFolded();
@@ -56,7 +88,6 @@ export default function CompanionView() {
   const middle = useRef<HTMLDivElement>(null);
   const slot = useRef<CompanionSlotHandle>(null);
   const notice = useNotice();
-  const { toasts } = useSonner();
 
   /** What is to be done in the list once it is there. */
   const [then, setThen] = useState<((list: AgentsSidebarHandle) => void) | null>(null);
@@ -183,7 +214,7 @@ export default function CompanionView() {
               </div>
             )}
           </div>
-          {folded && toasts.length > 0 && <div aria-hidden="true" className={TOAST_BAND} />}
+          {folded && <ToastBand />}
         </div>
       </div>
     </>
