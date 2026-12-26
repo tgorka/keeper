@@ -200,6 +200,13 @@ pub fn host_rule(raw: &str) -> Result<&str, NameRefusal> {
     Ok(host)
 }
 
+/// What Android calls the device: the name the person gave it in Android's own
+/// settings, else its model. Its host name is `localhost` on every one.
+pub fn android_name(given: Option<&str>, model: &str) -> String {
+    let given = given.map(host_rule).and_then(Result::ok);
+    given.unwrap_or(server_trim(model)).to_owned()
+}
+
 /// Whether this device may stop being called `current` (R-HQ-94
 /// amendments): not while it is the host of one of the person's agent
 /// instances — by the name it has, the system's name, the host its
@@ -674,6 +681,17 @@ mod tests {
     /// Amendment 2 (8), R607-07: keeper trims a name exactly as the agents
     /// server does — every code point, so U+FEFF (trimmed by JS, kept by
     /// Rust's `trim`) and U+0085 (the reverse) agree with the server.
+    #[test]
+    fn an_android_device_is_called_as_android_calls_it_else_by_its_model() {
+        assert_eq!(
+            android_name(Some(" Ana's tablet "), "SM-X730"),
+            "Ana's tablet"
+        );
+        for none in [None, Some(""), Some("  "), Some("x".repeat(400).as_str())] {
+            assert_eq!(android_name(none, "SM-X730"), "SM-X730");
+        }
+    }
+
     #[test]
     fn a_name_is_trimmed_exactly_as_the_server_trims_it() {
         for code in 0..=0x10FFFF_u32 {
