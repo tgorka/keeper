@@ -5040,6 +5040,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-key"
+version = "0.14.4"
+dependencies = [
+ "keeper-paths",
+ "keeper-vault",
+ "nix 0.31.3",
+ "rustix",
+ "static_assertions",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-link-api"
 version = "0.14.4"
 dependencies = [
@@ -6736,6 +6754,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

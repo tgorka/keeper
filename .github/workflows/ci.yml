@@ -170,6 +170,8 @@ jobs:
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-vault
       # The port over it, on a real disk: the crate is `cfg(unix)`.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-sealed
+      # The keeper of the key: Linux alone, over a `dbus-daemon` of its own.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-key
       # The tests above export the ts-rs bindings of these crates' VMs.
       - name: Generated IPC bindings match the Rust
         run: |
