@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 
 use keeper_companion_api::WindowPlaceVm;
+#[cfg(target_os = "linux")]
+use keeper_companion_api::{CompanionInsideLeaveVm, CompanionInsideVm};
 #[cfg(test)]
 pub(crate) use keeper_companion_host::companion_window::{data, Host, LABEL};
 use keeper_companion_host::companion_window::{own_program, pairing, Host as CompanionHost};
@@ -31,6 +33,17 @@ pub(crate) trait IntoHost {
 #[derive(Clone)]
 pub(crate) struct AppHost(tauri::AppHandle);
 
+#[cfg(target_os = "linux")]
+impl AppHost {
+    /// Tell keeper's main window, and no other.
+    fn say(&self, event: &str, what: &(impl serde::Serialize + Clone)) {
+        use tauri::Emitter as _;
+        if let Err(error) = self.0.emit_to("main", event, what.clone()) {
+            tracing::warn!(%error, event, "companion: keeper's page was not told");
+        }
+    }
+}
+
 impl IntoHost for tauri::AppHandle {
     type Host = AppHost;
     fn to_host(&self) -> AppHost {
@@ -43,6 +56,48 @@ pub(crate) async fn open(app: &tauri::AppHandle, place: WindowPlaceVm) -> Result
     keeper_companion_host::companion_window::open(&app.to_host(), &place)
         .await
         .map_err(|error| CoreError::from(&error))
+}
+
+/// Show `place` inside keeper's main window (AA/AD-7): whether it is open.
+#[cfg(target_os = "linux")]
+pub(crate) async fn open_inside(
+    app: &tauri::AppHandle,
+    place: WindowPlaceVm,
+) -> Result<bool, CoreError> {
+    keeper_companion_host::companion_window::open_inside(&app.to_host(), &place)
+        .await
+        .map_err(|error| CoreError::from(&error))
+}
+
+/// Give the view inside keeper's main window a window of its own.
+#[cfg(target_os = "linux")]
+pub(crate) async fn detach(app: &tauri::AppHandle) -> Result<bool, CoreError> {
+    keeper_companion_host::companion_window::detach(&app.to_host())
+        .await
+        .map_err(|error| CoreError::from(&error))
+}
+
+/// Make room for the companion's page over keeper's own in the main window:
+/// in `setup`, before the window is drawn, since a page moved later does not
+/// paint (AA/AD-3). Where it cannot be made the companion keeps the window in
+/// a process of its own.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let Some(main) = app.get_webview_window("main") else {
+        tracing::warn!("companion: no main window to lay the companion's page in");
+        return;
+    };
+    let laid = main.with_webview(move |page| {
+        if keeper_companion_host::companion_window::prepare(&page.inner()) {
+            tracing::debug!("companion: its page can stand inside keeper's window");
+        } else {
+            tracing::warn!("companion: no room could be made inside keeper's window");
+        }
+    });
+    if let Err(error) = laid {
+        tracing::warn!(%error, "companion: no room could be made inside keeper's window");
+    }
 }
 
 /// The person disconnected the companion.
@@ -123,6 +178,31 @@ impl CompanionHost for AppHost {
         crate::companion_ipc::sign_in(confirmed)
             .await
             .map_err(op_error)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inside(&self, vm: &CompanionInsideVm) {
+        self.say("companion://inside", vm);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn left(&self, back: bool, shrink: bool) {
+        let left = CompanionInsideLeaveVm { back, shrink };
+        self.say("companion://inside-leave", &left);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn full_screen(&self) {
+        use tauri::Manager as _;
+        let Some(main) = self.0.get_webview_window("main") else {
+            return;
+        };
+        let turned = main
+            .is_fullscreen()
+            .and_then(|full| main.set_fullscreen(!full));
+        if let Err(error) = turned {
+            tracing::warn!(%error, "companion: full screen could not be changed");
+        }
     }
 
     #[cfg(target_os = "macos")]

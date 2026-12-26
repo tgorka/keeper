@@ -49,6 +49,10 @@ pub(crate) struct Stands {
     arrivals: u64,
     /// Where it stood before it arrived there last, when it had stayed.
     from: Option<String>,
+    /// The page loaded, and there is something to see.
+    pub(crate) drawn: bool,
+    /// It ended, hangs or did not load.
+    pub(crate) failed: bool,
 }
 
 impl Stands {
@@ -70,6 +74,16 @@ impl Stands {
     /// Whether it is the sign-in page.
     pub(crate) fn is_pair(&self) -> bool {
         self.path == PAIR
+    }
+
+    /// The page loaded.
+    pub(crate) fn drew(&mut self) {
+        (self.drawn, self.failed) = (true, false);
+    }
+
+    /// The page ended, hangs or did not load.
+    pub(crate) fn fails(&mut self) {
+        (self.drawn, self.failed) = (false, true);
     }
 }
 
@@ -96,6 +110,8 @@ pub(crate) struct Pairing {
     asked: bool,
     /// A code was loaded; the place is due once the page leaves `/pair`.
     signed: bool,
+    /// The page was sent on from this path after it was signed in.
+    leaving: Option<String>,
 }
 
 impl Pairing {
@@ -107,6 +123,25 @@ impl Pairing {
             arrival: 0,
             asked: false,
             signed: false,
+            leaving: None,
+        }
+    }
+
+    /// Whether the page is where the person is: signed in, and not on its way
+    /// from the sign-in to their place.
+    pub(crate) fn settled(&self, stands: &Stands) -> bool {
+        !stands.path.is_empty()
+            && !stands.is_pair()
+            && !self.signed
+            && self.leaving.as_ref() != Some(&stands.path)
+    }
+
+    /// Where the person is, for a page that stands so.
+    pub(crate) fn is_at(&self, stands: &Stands) -> Url {
+        let there = self.settled(stands).then(|| self.origin.join(&stands.path));
+        match there {
+            Some(Ok(there)) if there.path() != self.place.path() => there,
+            _ => self.place.clone(),
         }
     }
 
@@ -141,6 +176,8 @@ impl Pairing {
             self.arrival = stands.arrivals;
         }
         if std::mem::take(&mut self.signed) {
+            let moves = self.place.path() != stands.path;
+            self.leaving = moves.then(|| stands.path.clone());
             return Step::Go(self.place.clone());
         }
         Step::Nothing
@@ -193,25 +230,27 @@ pub(crate) fn lock(pairing: &Mutex<Pairing>) -> std::sync::MutexGuard<'_, Pairin
     pairing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What the page standing there calls for, done.
-pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl Page) {
+/// What the page standing there calls for, done. `false` when the page is to
+/// be signed in and was not.
+pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl Page) -> bool {
     let step = lock(pairing).seen(stands);
     match step {
-        Step::Nothing => {}
+        Step::Nothing => true,
         Step::Go(place) => {
             tracing::debug!("companion: signed in, going where the person was");
             page.load(&place);
+            true
         }
         Step::SignIn => {
             let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
                     if !page.ask().await {
                         tracing::debug!("companion: the person did not sign the window in");
-                        return;
+                        return false;
                     }
                     if !page.waits() {
                         tracing::debug!("companion: the window was signed in meanwhile");
-                        return;
+                        return true;
                     }
                     page.sign_in(true).await
                 }
@@ -220,13 +259,15 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
             match answer {
                 Ok(SignIn::At(code)) => {
                     let url = lock(pairing).code(&code);
-                    if let Some(url) = url {
+                    if let Some(url) = &url {
                         tracing::debug!("companion: signing the window in");
-                        page.load(&url);
+                        page.load(url);
                     }
+                    url.is_some()
                 }
                 Ok(SignIn::AskFirst) => {
                     tracing::debug!("companion: no sign-in after the person's yes");
+                    false
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -234,6 +275,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                         reason = %error.reason,
                         "companion: the window could not be signed in"
                     );
+                    false
                 }
             }
         }

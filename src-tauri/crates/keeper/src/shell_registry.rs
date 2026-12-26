@@ -441,6 +441,7 @@ mod tests {
             recording: false,
             notes,
             overlay_title_bar: false,
+            companion_inside: false,
             transcription: false,
         }
     }

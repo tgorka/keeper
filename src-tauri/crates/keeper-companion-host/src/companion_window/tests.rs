@@ -191,7 +191,7 @@ async fn open_first(windows: &Windows, shell: &Shell) -> Result<bool, &'static s
         fresh: true,
         ..place(ORIGIN, "/")
     };
-    let opened = windows.open(shell, &place).await;
+    let opened = windows.open(shell, &place, false).await;
     opened.map_err(|error| reason(&error))
 }
 
@@ -203,7 +203,7 @@ async fn open(
     path: &str,
 ) -> Result<bool, &'static str> {
     let place = place(origin, path);
-    let opened = windows.open(shell, &place).await;
+    let opened = windows.open(shell, &place, false).await;
     opened.map_err(|error| reason(&error))
 }
 
@@ -756,7 +756,7 @@ async fn a_place_off_its_origin_opens_nothing() {
             origin: origin.to_owned(),
             fresh: true,
         };
-        let error = windows().open(&shell, &place).await.expect_err(url);
+        let error = windows().open(&shell, &place, false).await.expect_err(url);
         assert!(!format!("{error:?}").contains("SECRET"), "{url}");
     }
     assert_eq!(shell.starts(), 0);
@@ -804,7 +804,7 @@ done
                 origin: ORIGIN.to_owned(),
                 fresh: true,
             };
-            windows.open(&shell, &target).await
+            windows.open(&shell, &target, false).await
         })
     };
 
@@ -851,7 +851,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     *shell.sign_in_answer.lock().expect("sign_in") =
         Err(OpError::new(ErrorCode::Refused, "not_yours", "port taken"));
     let err = windows
-        .open(&shell, &fresh_place)
+        .open(&shell, &fresh_place, false)
         .await
         .expect_err("sign_in failed");
     assert_eq!(err.reason, "not_yours");
@@ -865,7 +865,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         origin: ORIGIN.to_owned(),
     }));
     let err = windows
-        .open(&shell, &fresh_place)
+        .open(&shell, &fresh_place, false)
         .await
         .expect_err("foreign origin refused");
     assert_eq!(err.reason, "window_failed");
@@ -885,7 +885,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         ..shell.clone()
     };
     let err = windows
-        .open(&missing, &fresh_place)
+        .open(&missing, &fresh_place, false)
         .await
         .expect_err("missing program");
     assert_eq!(err.reason, "window_failed");
@@ -896,5 +896,5 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     );
 
     // Once both legs are healthy, the next fresh open succeeds cleanly.
-    assert_eq!(windows.open(&shell, &fresh_place).await, Ok(true));
+    assert_eq!(windows.open(&shell, &fresh_place, false).await, Ok(true));
 }

@@ -177,7 +177,7 @@ impl Desk {
             // As the companion module says it.
             fresh: self.first.swap(false, Ordering::SeqCst),
         };
-        let opened = self.windows.open(&self.shell, &place).await;
+        let opened = self.windows.open(&self.shell, &place, false).await;
         assert_eq!(opened.map_err(|error| error.reason), Ok(true));
     }
 

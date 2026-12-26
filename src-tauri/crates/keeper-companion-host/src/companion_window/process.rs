@@ -10,9 +10,15 @@
 //! Nothing here grows with what either side says: what it is told waits in a
 //! short queue, and what it says is handed over line by line. A line outside
 //! the closed list, or longer than either side writes, ends it.
+//!
+//! On Linux the window may be a view in keeper's own process instead
+//! ([`Process::lay`]): told, heard and ended the same way, and over only once
+//! the browser engine's processes that served it are gone.
 
 use std::path::Path;
 use std::process::Stdio;
+#[cfg(target_os = "linux")]
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use rustix::io::Errno;
@@ -23,6 +29,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::companion_process::messages::{self, FromWindow, ToWindow};
 use crate::companion_process::Start;
+#[cfg(target_os = "linux")]
+use crate::companion_process::{engine, inside, Out};
 
 /// What of keeper's environment the window is not given.
 const KEEPERS: &str = "KEEPER_";
@@ -65,11 +73,43 @@ impl Default for Waits {
 const LINGER: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
 
-/// The running process.
+/// How long a laid view's own page may outlive the process that kept its web
+/// data. One that does is a page of keeper's own, which opened meanwhile.
+#[cfg(target_os = "linux")]
+const PAGE_ENDS: Duration = Duration::from_secs(2);
+
+/// What is killed when it does not end by itself.
+enum End {
+    Group(Pid),
+    /// The engine's processes that keep a laid view's web data, once it is
+    /// known which.
+    #[cfg(target_os = "linux")]
+    Laid(watch::Receiver<Vec<i32>>),
+}
+
+impl End {
+    fn kill(&self) {
+        match self {
+            Self::Group(group) => {
+                let _ = kill_process_group(*group, Signal::KILL);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Laid(serving) => {
+                for id in serving.borrow().iter().filter(|id| engine::runs(&[**id])) {
+                    if let Some(id) = Pid::from_raw(*id) {
+                        let _ = rustix::process::kill_process(id, Signal::KILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The running process, or the view laid in keeper's own.
 pub(crate) struct Process {
     to: mpsc::Sender<ToWindow>,
     over: watch::Receiver<bool>,
-    group: Pid,
+    end: End,
     waits: Waits,
     /// It was told to end: it is nobody's window any more, even while it is
     /// not known to be over.
@@ -125,10 +165,65 @@ impl Process {
         Ok(Self {
             to,
             over,
-            group,
+            end: End::Group(group),
             waits,
             ending: false,
         })
+    }
+
+    /// Lay a view as `start` says in keeper's own process, telling it `first`.
+    /// `heard` is given each thing it says, in order, on the GTK thread, and
+    /// must not wait.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lay(
+        start: Start,
+        first: impl IntoIterator<Item = ToWindow>,
+        waits: Waits,
+        heard: impl FnMut(FromWindow) + Send + 'static,
+    ) -> Self {
+        let (to, mut told) = mpsc::channel(TELL_MOST);
+        let (ends, over) = watch::channel(false);
+        let (known, serving) = watch::channel(Vec::new());
+        for message in first {
+            let _ = to.try_send(message);
+        }
+        let heard = std::sync::Mutex::new(heard);
+        let out = Out::with(move |message| {
+            let mut heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
+            heard(message.clone());
+        });
+        let (gone, left) = tokio::sync::oneshot::channel();
+        inside::lay(start, out, move |serving| {
+            let _ = gone.send(serving);
+        });
+        tokio::spawn(async move {
+            while let Some(message) = told.recv().await {
+                inside::tell(message);
+            }
+            // Nobody is left to tell it anything.
+            inside::tell(ToWindow::Close {});
+        });
+        tokio::spawn(async move {
+            // It is gone from the window; one that was never there served nobody.
+            let serving = left.await.unwrap_or_default();
+            known.send_replace(serving.network.clone());
+            while engine::runs(&serving.network) {
+                tokio::time::sleep(POLL).await;
+            }
+            let until = tokio::time::Instant::now() + PAGE_ENDS;
+            while engine::runs(&serving.web) && tokio::time::Instant::now() < until {
+                tokio::time::sleep(POLL).await;
+            }
+            tracing::debug!("companion: the view inside keeper's window is over");
+            ends.send_replace(true);
+        });
+        Self {
+            to,
+            over,
+            end: End::Laid(serving),
+            waits,
+            ending: false,
+        }
     }
 
     /// Tell it `message`; `false` when it is over or was told to end, or reads
@@ -160,7 +255,7 @@ impl Process {
             return true;
         }
         tracing::warn!("companion: the window did not end when asked to; ending it");
-        let _ = kill_process_group(self.group, Signal::KILL);
+        self.end.kill();
         self.ended(self.waits.kill).await
     }
 

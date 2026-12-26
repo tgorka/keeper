@@ -1,37 +1,51 @@
-//! The companion window's page on WebKitGTK (CO/AD-8).
+//! The companion window's page on WebKitGTK (CO/AD-8), in the window's own
+//! process or inside keeper's window (AA/AD-2).
 //!
-//! `wry` makes the web view and its web data; everything that decides is
-//! connected to the view itself here, before it loads anything: where it may
-//! go, what a web address elsewhere came of (WebKit's word on the person's
-//! gesture with what `clicks.js` saw), and the windows the page opens, which
-//! are never shown: each is an empty view that hands the first web address it
-//! is sent to over and is gone.
+//! The web view and its web data are WebKitGTK's own, made here and not
+//! through `wry`: its view and the listener it adds hold each other, so the
+//! engine's network process outlives the view and keeps the web data
+//! (measured), which a process that ends does not mind and keeper's does.
+//! For the same reason nothing the view calls holds it: every handler here
+//! holds it weakly.
+//!
+//! Everything that decides is connected before anything loads: where the page
+//! may go, what a web address elsewhere came of (WebKit's word on the person's
+//! gesture with what `clicks.js` saw), what it may use of the device
+//! ([`allowed`]), and the windows the page opens, which are never shown: each
+//! is an empty view that hands the first web address it is sent to over and is
+//! gone.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gtk::gdk::{self, keys::constants as key, ModifierType};
+use gtk::glib::{clone, Propagation};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use javascriptcore::ValueExt as _;
-use tao::platform::unix::WindowExtUnix as _;
-use tao::window::Window;
 use url::Url;
 use webkit2gtk::{
-    Download, DownloadExt as _, LoadEvent, NavigationAction, NavigationPolicyDecision,
-    NavigationPolicyDecisionExt as _, PolicyDecision, PolicyDecisionExt as _, PolicyDecisionType,
-    SettingsExt as _, URIRequestExt as _, URIResponseExt as _, UserContentInjectedFrames,
-    UserContentManager, UserContentManagerExt as _, UserScript, UserScriptInjectionTime,
-    WebContextExt as _, WebView, WebViewExt as _,
+    AutoplayPolicy, ContextMenuAction, ContextMenuExt as _, ContextMenuItemExt as _,
+    CookieManagerExt as _, CookiePersistentStorage, Download, DownloadExt as _,
+    InputMethodContextExt as _, LoadEvent, NavigationAction, NavigationPolicyDecision,
+    NavigationPolicyDecisionExt as _, PermissionRequest, PermissionRequestExt as _, PolicyDecision,
+    PolicyDecisionExt as _, PolicyDecisionType, SettingsExt as _, URIRequestExt as _,
+    URIResponseExt as _, UserContentInjectedFrames, UserContentManager, UserContentManagerExt as _,
+    UserMediaPermissionRequest, UserMediaPermissionRequestExt as _, UserScript,
+    UserScriptInjectionTime, WebContext, WebContextExt as _, WebView, WebViewExt as _,
+    WebsiteDataManager, WebsiteDataManagerExt as _, WebsitePolicies,
 };
-use wry::{WebViewBuilderExtUnix as _, WebViewExtUnix as _};
 
+use super::allowed::{self, Allowed, Kind};
 use super::clicks::{self, Asked, How, Seen, Spent, Verdict};
+use super::drops;
 use super::guard::{self, Way};
 use super::messages::FromWindow;
+use super::paste::{self, Picture};
 use super::saves::{self, Saves};
-use super::{Out, Refused, Told, Wake};
+use super::{Out, Refused};
 
 /// How many windows of the page's may wait for their address, and how long:
 /// a person may be asked for their consent before one is sent to its address.
@@ -43,7 +57,30 @@ const WAITING_FOR: Duration = Duration::from_secs(120);
 const AGAIN_MOST: u32 = 8;
 const AGAIN_AFTER: Duration = Duration::from_millis(250);
 
+/// How long the page may take to load, and to answer when it seems to hang.
+const LOADS_WITHIN: Duration = Duration::from_secs(30);
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the page may take to write down what it holds before it ends, and
+/// how long that takes to reach the engine's process that keeps it.
+const LEAVES_WITHIN: Duration = Duration::from_secs(1);
+const WRITTEN_AFTER: Duration = Duration::from_millis(150);
+
+/// How long after a drag is over the page has heard what became of it.
+const DROPPED_AFTER: Duration = Duration::from_millis(200);
+
 const EMPTY: &str = "about:blank";
+
+/// Tells the page that it is left, as a browser does: T3 Code writes the
+/// text and the pictures nobody sent a moment after they change, and at once
+/// when it hears this.
+const LEAVE: &str = r#"dispatchEvent(new Event("beforeunload", { cancelable: true }));
+dispatchEvent(new PageTransitionEvent("pagehide"));"#;
+
+/// No page and no frame of it can ask for the screen: the engine would call
+/// that a question about the microphone when it is asked for with sound.
+const NO_SCREEN: &str =
+    "if (globalThis.MediaDevices) delete MediaDevices.prototype.getDisplayMedia;";
 
 /// What the page is made with.
 pub(super) struct Page {
@@ -53,20 +90,20 @@ pub(super) struct Page {
     pub(super) script: String,
     pub(super) web_data: PathBuf,
     pub(super) out: Out,
-    pub(super) wake: Wake,
+    /// The page closed itself.
+    pub(super) shut: Rc<dyn Fn()>,
 }
 
+/// The page in its web view. Both end when it is let go of, with the
+/// engine's processes that serve them.
 pub(super) struct View {
     held: Rc<Held>,
-    _view: wry::WebView,
-    _context: wry::WebContext,
 }
 
-/// A window the page opened: never shown. Its page ends with it (`wry`
-/// destroys a view it lets go of).
+/// A window the page opened: never shown. Its page ends with it.
 struct Waiting {
     id: u64,
-    view: wry::WebView,
+    view: WebView,
     /// What holds the view: it goes when nothing does.
     _holder: gtk::Box,
     gesture: bool,
@@ -79,7 +116,6 @@ struct Waiting {
 
 struct Held {
     page: WebView,
-    window: gtk::ApplicationWindow,
     origin: Url,
     out: Out,
     /// The path keeper was told last.
@@ -89,76 +125,165 @@ struct Held {
     /// The address keeper sent the page to, until it is there, and how often
     /// it was sent again ([`Held::again`]).
     wanted: RefCell<Option<(Url, u32)>>,
-    /// What the page was sent to did not load, or its process ended.
+    /// What the page was sent to did not load, or its process ended or hangs.
     broken: Cell<bool>,
+    /// Its process does not answer.
+    hangs: Cell<bool>,
+    /// It was asked whether it does.
+    pinged: Cell<bool>,
+    /// How often keeper loaded something, and whether the last one is there.
+    loads: Cell<(u64, bool)>,
+    /// The document there signed the page in ([`Held::load`] is the way on).
+    signs: Cell<bool>,
     waiting: RefCell<Vec<Waiting>>,
     opened: Cell<u64>,
     spent: RefCell<Spent>,
     saves: Rc<Saves>,
+    /// Files on their way.
+    arriving: RefCell<Vec<glib::WeakRef<Download>>>,
     /// Where the person is being asked to save files.
     saving: RefCell<Vec<gtk::FileChooserNative>>,
-    /// The person is being asked.
+    /// What the person is asked or told now.
+    dialogs: RefCell<Vec<gtk::MessageDialog>>,
+    /// The files another program's drag over the page holds.
+    dragged: RefCell<Vec<PathBuf>>,
+    /// The person is being asked about an address.
     asking: Cell<bool>,
     refused: RefCell<Refused>,
+    allowed: Allowed,
+    /// What the page asked to use while the person is asked about it.
+    wishes: RefCell<Vec<(Kind, PermissionRequest)>>,
+}
+
+/// The web data in `at`, as `wry` lays it out: the windows of earlier keepers
+/// left theirs so.
+fn web_data(at: &Path) -> WebContext {
+    let data = WebsiteDataManager::builder()
+        .base_cache_directory(at.to_string_lossy())
+        .base_data_directory(at.to_string_lossy())
+        .build();
+    if let Some(cookies) = data.cookie_manager() {
+        cookies.set_persistent_storage(
+            &at.join("cookies").to_string_lossy(),
+            CookiePersistentStorage::Text,
+        );
+    }
+    let context = WebContext::builder().website_data_manager(&data).build();
+    context.set_automation_allowed(false);
+    context.set_use_system_appearance_for_scrollbars(false);
+    context
+}
+
+fn scripts(page: &str) -> UserContentManager {
+    let scripts = UserContentManager::new();
+    let (top, start) = (
+        UserContentInjectedFrames::TopFrame,
+        UserScriptInjectionTime::Start,
+    );
+    let all = UserContentInjectedFrames::AllFrames;
+    scripts.add_script(&UserScript::new(NO_SCREEN, all, start, &[], &[]));
+    scripts.add_script(&UserScript::new(page, top, start, &[], &[]));
+    for own in [clicks::SCRIPT, drops::SCRIPT] {
+        let world = clicks::WORLD;
+        scripts.add_script(&UserScript::for_world(own, top, start, world, &[], &[]));
+    }
+    scripts
 }
 
 impl View {
-    pub(super) fn new(window: &Rc<Window>, page: Page) -> Option<Self> {
-        let saves = Rc::new(Saves::new(&page.web_data));
-        let arrive = Rc::clone(&saves);
-        let mut context = wry::WebContext::new(Some(page.web_data));
-        let view = wry::WebViewBuilder::new_with_web_context(&mut context)
-            .with_initialization_script(page.script)
-            .with_devtools(cfg!(debug_assertions))
-            // `wry` answers WebKit's question where a file goes, ours being
-            // the later one.
-            .with_download_started_handler(move |_, to| {
-                let at = arrive.begin(to);
-                at.map(|at| *to = at).is_some()
-            })
-            .build_gtk(window.default_vbox()?)
-            .ok()?;
-        let web = view.webview();
-        unheard(&web)?.add_script(&UserScript::for_world(
-            clicks::SCRIPT,
-            UserContentInjectedFrames::TopFrame,
-            UserScriptInjectionTime::Start,
-            clicks::WORLD,
-            &[],
-            &[],
-        ));
+    /// The page in `into`, empty until it is taken somewhere.
+    pub(super) fn new(into: &gtk::Box, page: Page) -> Option<Self> {
+        let web = WebView::builder()
+            .web_context(&web_data(&page.web_data))
+            .user_content_manager(&scripts(&page.script))
+            .website_policies(
+                &WebsitePolicies::builder()
+                    .autoplay(AutoplayPolicy::Allow)
+                    .build(),
+            )
+            .build();
+        if let Some(input) = web.input_method_context() {
+            // An input method's own window can then stand at the cursor.
+            input.set_enable_preedit(false);
+        }
+        let settings = webkit2gtk::WebViewExt::settings(&web)?;
+        settings.set_enable_webgl(true);
+        settings.set_enable_webaudio(true);
+        settings.set_enable_page_cache(true);
+        settings.set_enable_developer_extras(cfg!(debug_assertions));
+        // A debug build's seam: a microphone where the machine has none.
+        #[cfg(debug_assertions)]
+        settings
+            .set_enable_mock_capture_devices(std::env::var_os("KEEPER_TEST_MICROPHONE").is_some());
         // Every window a page opens is asked about here, the ones no click
         // led to among them, instead of WebKit dropping those unsaid.
-        webkit2gtk::WebViewExt::settings(&web)?.set_javascript_can_open_windows_automatically(true);
+        settings.set_javascript_can_open_windows_automatically(true);
+        into.pack_start(&web, true, true, 0);
+        web.show();
         let held = Rc::new(Held {
             page: web,
-            window: window.gtk_window().clone(),
             origin: page.origin,
             out: page.out,
             at: RefCell::default(),
             next: RefCell::default(),
             wanted: RefCell::default(),
             broken: Cell::new(false),
+            hangs: Cell::new(false),
+            pinged: Cell::new(false),
+            loads: Cell::new((0, true)),
+            signs: Cell::new(false),
             waiting: RefCell::default(),
             opened: Cell::new(0),
             spent: RefCell::default(),
-            saves,
+            saves: Rc::new(Saves::new(&page.web_data)),
+            arriving: RefCell::default(),
             saving: RefCell::default(),
+            dialogs: RefCell::default(),
+            dragged: RefCell::default(),
             asking: Cell::new(false),
             refused: RefCell::default(),
+            allowed: Allowed::new(&page.web_data),
+            wishes: RefCell::default(),
         });
-        held.connect(page.wake);
-        Some(Self {
-            held,
-            _view: view,
-            _context: context,
-        })
+        held.connect(page.shut);
+        Some(Self { held })
+    }
+
+    /// The widget the page is drawn in.
+    pub(super) fn widget(&self) -> &WebView {
+        &self.held.page
+    }
+
+    /// Let the page write down what it holds, then do `then`: once, and in a
+    /// bounded time whatever the page does.
+    pub(super) fn leave(&self, then: impl FnOnce() + 'static) {
+        let then = Rc::new(Cell::new(Some(then)));
+        let done = move || {
+            if let Some(then) = then.take() {
+                then();
+            }
+        };
+        let late = done.clone();
+        glib::timeout_add_local_once(LEAVES_WITHIN, late);
+        self.held.page.evaluate_javascript(
+            LEAVE,
+            Some(clicks::WORLD),
+            None,
+            gio::Cancellable::NONE,
+            move |_| {
+                glib::timeout_add_local_once(WRITTEN_AFTER, done);
+            },
+        );
     }
 
     /// Take the page to `url`, moving in place when the client is already loaded.
     pub(super) fn go(&self, url: &Url) {
         let held = &self.held;
         held.stands();
+        if held.hangs.replace(false) {
+            // It would answer nothing, a move in place among it.
+            held.page.terminate_web_process();
+        }
         let next = held.next.borrow_mut().take();
         let loading = held
             .wanted
@@ -178,8 +303,13 @@ impl View {
         } else {
             now
         };
+        let signs = held.signs.replace(false);
         match guard::way(now.as_ref(), url, held.broken.get()) {
-            Way::There => {}
+            Way::There => held.ping(),
+            // Just signed in, the client is still on its way to a page of its
+            // own, which would overtake a move in place (measured: a new
+            // conversation instead of the one asked for).
+            Way::Navigate if signs => held.load(url),
             Way::Navigate => {
                 if let Some(script) = guard::navigate_script(url) {
                     *held.wanted.borrow_mut() = None;
@@ -191,16 +321,14 @@ impl View {
                         |_| {},
                     );
                     held.tell_at(url);
+                    held.ping();
                 } else {
-                    *held.wanted.borrow_mut() = Some((url.clone(), 0));
-                    held.page.load_uri(url.as_str());
+                    held.load(url);
                 }
             }
-            Way::Load => {
-                *held.wanted.borrow_mut() = Some((url.clone(), 0));
-                held.page.load_uri(url.as_str());
-            }
+            Way::Load => held.load(url),
             Way::Anew => {
+                held.begins();
                 *held.wanted.borrow_mut() = None;
                 *held.next.borrow_mut() = Some(url.clone());
                 held.page.load_uri(EMPTY);
@@ -209,91 +337,498 @@ impl View {
     }
 }
 
-impl Held {
-    fn connect(self: &Rc<Self>, wake: Wake) {
-        let held = Rc::clone(self);
-        self.page.connect_decide_policy(move |_, decision, kind| {
-            if kind != PolicyDecisionType::NavigationAction {
-                // A new window is decided when it is made; what a server
-                // answers is WebKit's to show.
-                return false;
+impl Drop for View {
+    /// Nothing of the page's is left over: files on their way are given up
+    /// and nobody is asked anything any more.
+    fn drop(&mut self) {
+        let held = &self.held;
+        for download in held.arriving.take() {
+            if let Some(download) = download.upgrade() {
+                download.cancel();
             }
-            held.navigates(decision);
-            true
-        });
-        let held = Rc::clone(self);
-        self.page
-            .connect_create(move |_, action| held.opens(action));
-        let held = Rc::clone(self);
-        self.page.connect_uri_notify(move |_| held.stands());
-        let held = Rc::clone(self);
-        self.page
-            .connect_load_changed(move |page, event| match event {
-                LoadEvent::Committed => {
-                    let at = page.uri().unwrap_or_default();
-                    if at != EMPTY {
-                        held.broken.set(false);
-                    }
-                    let mut wanted = held.wanted.borrow_mut();
-                    if wanted.as_ref().is_some_and(|(url, _)| url.as_str() == at) {
-                        *wanted = None;
-                    }
-                }
-                LoadEvent::Finished if page.uri().is_some_and(|at| at == EMPTY) => {
-                    if let Some(next) = held.next.borrow_mut().take() {
-                        page.load_uri(next.as_str());
-                    }
-                }
-                _ => {}
-            });
-        let held = Rc::clone(self);
-        self.page.connect_load_failed(move |_, _, address, error| {
-            if error.matches(webkit2gtk::NetworkError::Cancelled)
-                || error.matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
-            {
-                // Given up for another, by keeper or by the page: no failure.
-                held.again(address);
-            } else {
-                held.broken.set(true);
-                *held.wanted.borrow_mut() = None;
-            }
-            false
-        });
-        let held = Rc::clone(self);
-        self.page
-            .connect_web_process_terminated(move |_, _| held.broken.set(true));
-        self.page.connect_close(move |_| wake.tell(Told::Shut));
-        if let Some(context) = self.page.context() {
-            let held = Rc::clone(self);
-            context.connect_download_started(move |_, download| held.saves(download));
         }
+        for dialog in held.saving.take() {
+            dialog.destroy();
+        }
+        for dialog in held.dialogs.take() {
+            dialog.close();
+        }
+        for (_, wish) in held.wishes.take() {
+            wish.deny();
+        }
+        drop(held.waiting.take());
+        if held.hangs.get() {
+            held.page.terminate_web_process();
+        }
+        let parent = held.page.parent().and_downcast::<gtk::Container>();
+        if let Some(parent) = parent {
+            parent.remove(&held.page);
+        }
+    }
+}
+
+impl Held {
+    fn connect(self: &Rc<Self>, shut: Rc<dyn Fn()>) {
+        let page = &self.page;
+        page.connect_decide_policy(clone!(@weak self as held => @default-return true,
+            move |_, decision, kind| {
+                if kind != PolicyDecisionType::NavigationAction {
+                    // A new window is decided when it is made; what a server
+                    // answers is WebKit's to show.
+                    return false;
+                }
+                held.navigates(decision);
+                true
+            }
+        ));
+        page.connect_create(clone!(@weak self as held => @default-return None,
+            move |_, action| held.opens(action)));
+        page.connect_uri_notify(clone!(@weak self as held => move |_| held.stands()));
+        page.connect_load_changed(clone!(@weak self as held => move |page, event| {
+            held.loads(page, event);
+        }));
+        page.connect_load_failed(clone!(@weak self as held => @default-return false,
+            move |_, _, address, error| {
+                if error.matches(webkit2gtk::NetworkError::Cancelled)
+                    || error.matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
+                {
+                    // Given up for another, by keeper or by the page: no failure.
+                    held.again(address);
+                } else {
+                    held.fails();
+                }
+                false
+            }
+        ));
+        page.connect_web_process_terminated(clone!(@weak self as held => move |_, why| {
+            held.broken.set(true);
+            // Ended by keeper, to be taken somewhere anew: no failure.
+            if why != webkit2gtk::WebProcessTerminationReason::TerminatedByApi {
+                held.fails();
+            }
+        }));
+        page.connect_is_web_process_responsive_notify(clone!(@weak self as held => move |page| {
+            if !page.is_web_process_responsive() {
+                held.ping();
+            }
+        }));
+        page.connect_permission_request(clone!(@weak self as held => @default-return false,
+            move |_, wish| {
+                held.wishes(wish);
+                true
+            }
+        ));
+        page.connect_key_press_event(
+            clone!(@weak self as held => @default-return Propagation::Proceed,
+                move |_, event| {
+                    if pastes(event) {
+                        held.pastes();
+                    }
+                    Propagation::Proceed
+                }
+            ),
+        );
+        page.connect_context_menu(clone!(@weak self as held => @default-return false,
+            move |_, menu, _, _| {
+                let paste = menu.items().into_iter();
+                for item in paste.filter(|item| item.stock_action() == ContextMenuAction::Paste) {
+                    let act = item.gaction().and_downcast::<gio::SimpleAction>();
+                    if let Some(act) = act {
+                        act.connect_activate(clone!(@weak held => move |_, _| held.pastes()));
+                    }
+                }
+                false
+            }
+        ));
+        page.connect_drag_data_received(clone!(@weak self as held =>
+            move |_, drag, _, _, holds, _, _| held.dragged(drag, holds)));
+        page.connect_drag_leave(clone!(@weak self as held => move |_, _, _| held.left()));
+        // A mouse's own back and forward, which WebKitGTK leaves alone.
+        page.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
+        page.connect_button_press_event(|page, event| match event.button() {
+            8 => {
+                page.go_back();
+                Propagation::Stop
+            }
+            9 => {
+                page.go_forward();
+                Propagation::Stop
+            }
+            _ => Propagation::Proceed,
+        });
+        page.connect_close(move |_| shut());
+        if let Some(context) = page.context() {
+            context.connect_download_started(clone!(@weak self as held => move |_, download| {
+                held.saves(download);
+            }));
+        }
+    }
+
+    /// The window the page is in now: the one a question belongs to.
+    fn window(&self) -> Option<gtk::Window> {
+        self.page.toplevel().and_downcast()
+    }
+
+    fn load(self: &Rc<Self>, url: &Url) {
+        self.begins();
+        *self.wanted.borrow_mut() = Some((url.clone(), 0));
+        self.page.load_uri(url.as_str());
+    }
+
+    /// keeper takes the page to another document, which is to be there in
+    /// [`LOADS_WITHIN`].
+    fn begins(self: &Rc<Self>) {
+        let this = self.loads.get().0 + 1;
+        self.loads.set((this, false));
+        glib::timeout_add_local_once(
+            LOADS_WITHIN,
+            clone!(@weak self as held => move || {
+                if held.loads.get() == (this, false) {
+                    held.fails();
+                    held.page.stop_loading();
+                }
+            }),
+        );
+    }
+
+    fn loads(self: &Rc<Self>, page: &WebView, event: LoadEvent) {
+        // What WebKit shows in the place of what did not load is no page.
+        let (this, there) = self.loads.get();
+        let instead = there && self.broken.get();
+        let at = page.uri().unwrap_or_default();
+        match event {
+            LoadEvent::Committed if !instead => {
+                if at != EMPTY {
+                    self.broken.set(false);
+                }
+                let there = Url::parse(&at).ok();
+                let pair = there.is_some_and(|at| at.path() == "/pair");
+                self.signs.set(pair);
+                let mut wanted = self.wanted.borrow_mut();
+                if wanted.as_ref().is_some_and(|(url, _)| url.as_str() == at) {
+                    *wanted = None;
+                }
+            }
+            LoadEvent::Finished if at == EMPTY => {
+                if let Some(next) = self.next.borrow_mut().take() {
+                    page.load_uri(next.as_str());
+                }
+            }
+            LoadEvent::Finished if !self.broken.get() && self.wanted.borrow().is_none() => {
+                self.loads.set((this, true));
+                self.stands();
+                self.out.say(&FromWindow::Drawn {});
+            }
+            _ => {}
+        }
+    }
+
+    /// The page is not to be used as it is: it did not load, ended or hangs.
+    fn fails(&self) {
+        self.broken.set(true);
+        self.loads.set((self.loads.get().0, true));
+        *self.wanted.borrow_mut() = None;
+        *self.next.borrow_mut() = None;
+        // Where it stands is told anew once it is there again.
+        self.at.borrow_mut().clear();
+        self.out.say(&FromWindow::Failed {});
+    }
+
+    /// Ask the page's process for a word. One that says none for
+    /// [`ANSWERS_WITHIN`] hangs; one that says it later goes on.
+    fn ping(self: &Rc<Self>) {
+        if self.broken.get() || self.pinged.replace(true) {
+            return;
+        }
+        let answered = Rc::new(Cell::new(false));
+        let heard = Rc::clone(&answered);
+        self.page.evaluate_javascript(
+            "1",
+            Some(clicks::WORLD),
+            None,
+            gio::Cancellable::NONE,
+            clone!(@weak self as held => move |answer| {
+                heard.set(true);
+                held.pinged.set(false);
+                if answer.is_ok() && held.hangs.replace(false) {
+                    held.broken.set(false);
+                    held.stands();
+                    held.out.say(&FromWindow::Drawn {});
+                }
+            }),
+        );
+        glib::timeout_add_local_once(
+            ANSWERS_WITHIN,
+            clone!(@weak self as held => move || {
+                if !answered.get() {
+                    held.hangs.set(true);
+                    held.fails();
+                }
+            }),
+        );
+    }
+
+    /// The person pastes: a picture alone is handed over by keeper
+    /// ([`paste`]); everything else is WebKit's to paste.
+    fn pastes(self: &Rc<Self>) {
+        let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+        let kinds = gdk::Atom::intern("TARGETS");
+        clipboard.request_contents(
+            &kinds,
+            clone!(@weak self as held => move |clipboard, offered| {
+                let kinds: Vec<_> = offered.targets().unwrap_or_default();
+                let kinds: Vec<_> = kinds.iter().map(|kind| kind.name()).collect();
+                if !paste::only_a_picture(kinds.iter().map(|kind| kind.as_str())) {
+                    return;
+                }
+                clipboard.request_contents(
+                    &gdk::Atom::intern(paste::PNG),
+                    clone!(@weak held => move |_, picture| held.pasted(&picture.data())),
+                );
+            }),
+        );
+    }
+
+    fn pasted(self: &Rc<Self>, bytes: &[u8]) {
+        match paste::picture(bytes) {
+            Picture::None => {}
+            Picture::TooBig => self.tell_person(paste::TOO_BIG_TITLE, paste::TOO_BIG_TEXT),
+            Picture::Taken => {
+                let given = glib::VariantDict::new(None);
+                given.insert("png", glib::base64_encode(bytes).as_str());
+                self.page.call_async_javascript_function(
+                    paste::SCRIPT,
+                    Some(&given.end()),
+                    Some(clicks::WORLD),
+                    None,
+                    gio::Cancellable::NONE,
+                    |_| {},
+                );
+            }
+        }
+    }
+
+    /// A drag over the page `holds` something: files of another program's are
+    /// what the page is to be given when the person lets go ([`drops`]).
+    fn dragged(&self, drag: &gdk::DragContext, holds: &gtk::SelectionData) {
+        let uris = holds.uris();
+        // From a page of keeper's own it may name any file at all.
+        if uris.is_empty() || drag.drag_get_source_widget().is_some() {
+            return;
+        }
+        let files = drops::files(uris.iter().map(|uri| uri.as_str()));
+        if *self.dragged.borrow() != files {
+            self.tell_world(&drops::holds(&files));
+            *self.dragged.borrow_mut() = files;
+        }
+    }
+
+    /// The drag is over: away, or let go on the page, which hears of that a
+    /// moment later.
+    fn left(self: &Rc<Self>) {
+        let files = self.dragged.take();
+        if files.is_empty() {
+            return;
+        }
+        glib::timeout_add_local_once(
+            DROPPED_AFTER,
+            clone!(@weak self as held => move || {
+                ask(&held.page, drops::DROPPED, clone!(@weak held => move |dropped| {
+                    if dropped.as_deref() == Some("true") {
+                        held.dropped(files);
+                    } else if held.dragged.borrow().is_empty() {
+                        held.tell_world(&drops::holds(&[]));
+                    }
+                }));
+            }),
+        );
+    }
+
+    fn dropped(self: &Rc<Self>, files: Vec<PathBuf>) {
+        // Read beside the window, which goes on meanwhile.
+        let read = gio::spawn_blocking(move || drops::read(&files));
+        let held = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let read = read.await.ok().flatten();
+            let Some(held) = held.upgrade() else { return };
+            if read.is_none() {
+                held.tell_person(drops::NOT_TAKEN_TITLE, drops::NOT_TAKEN_TEXT);
+            }
+            let files: Vec<_> = read
+                .unwrap_or_default()
+                .into_iter()
+                .map(|file| {
+                    let (kind, _) = gio::content_type_guess(Some(&file.name), &file.bytes);
+                    let kind = gio::content_type_get_mime_type(&kind).unwrap_or_default();
+                    serde_json::json!({
+                        "name": file.name,
+                        "type": kind.as_str(),
+                        "data": glib::base64_encode(&file.bytes).as_str(),
+                    })
+                })
+                .collect();
+            held.tell_world(&format!("keeperDrop({})", serde_json::Value::from(files)));
+        });
+    }
+
+    /// Run `script` in keeper's own script world of the page.
+    fn tell_world(&self, script: &str) {
+        self.page.evaluate_javascript(
+            script,
+            Some(clicks::WORLD),
+            None,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
+    /// The page wishes to use something of the device: the person says, once
+    /// for each kind they can say yes to ([`allowed`]). Everything else is
+    /// refused, and so is a page nobody sees.
+    fn wishes(self: &Rc<Self>, wish: &PermissionRequest) {
+        let media = wish.downcast_ref::<UserMediaPermissionRequest>();
+        let kind = match media {
+            Some(media) => (media.is_for_audio_device() && !media.is_for_video_device())
+                .then_some(Kind::Microphone),
+            // The binding is older than this kind.
+            None => (wish.type_().name() == "WebKitClipboardPermissionRequest")
+                .then_some(Kind::Clipboard),
+        };
+        let at = self.page.uri().and_then(|at| Url::parse(&at).ok());
+        let own = at.is_some_and(|at| guard::same_origin(&at, &self.origin));
+        let Some(kind) = kind.filter(|_| own && self.page.is_mapped()) else {
+            wish.deny();
+            return;
+        };
+        match self.allowed.said(kind) {
+            Some(true) => return wish.allow(),
+            Some(false) => return wish.deny(),
+            None => {}
+        }
+        let asked = self.wishes.borrow().iter().any(|(other, _)| *other == kind);
+        self.wishes.borrow_mut().push((kind, wish.clone()));
+        if asked {
+            return;
+        }
+        let held = Rc::downgrade(self);
+        self.ask(
+            (kind.ask_title(), kind.ask_text()),
+            (allowed::ASK_NO, allowed::ASK_YES),
+            move |yes| {
+                let Some(held) = held.upgrade() else { return };
+                held.allowed.say(kind, yes);
+                let (now, later) = held
+                    .wishes
+                    .take()
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|(other, _)| *other == kind);
+                *held.wishes.borrow_mut() = later;
+                for (_, wish) in now {
+                    if yes {
+                        wish.allow();
+                    } else {
+                        wish.deny();
+                    }
+                }
+            },
+        );
+    }
+
+    /// Ask the person in keeper's own dialog; `then` hears whether they said
+    /// yes. Closing it, or the page ending, is a no.
+    fn ask(
+        self: &Rc<Self>,
+        (title, text): (&str, &str),
+        (no, yes): (&str, &str),
+        then: impl Fn(bool) + 'static,
+    ) {
+        let dialog = gtk::MessageDialog::new(
+            self.window().as_ref(),
+            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Question,
+            gtk::ButtonsType::None,
+            title,
+        );
+        dialog.set_title(title);
+        dialog.set_secondary_text(Some(text));
+        dialog.add_button(no, gtk::ResponseType::Cancel);
+        dialog.add_button(yes, gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        let answered = Cell::new(false);
+        self.shows(&dialog, move |answer| {
+            // Closing it after the answer says another one.
+            if !answered.replace(true) {
+                then(answer == gtk::ResponseType::Accept);
+            }
+        });
+    }
+
+    fn tell_person(self: &Rc<Self>, title: &str, text: &str) {
+        let dialog = gtk::MessageDialog::new(
+            self.window().as_ref(),
+            gtk::DialogFlags::DESTROY_WITH_PARENT,
+            gtk::MessageType::Error,
+            gtk::ButtonsType::Close,
+            title,
+        );
+        dialog.set_title(title);
+        dialog.set_secondary_text(Some(text));
+        self.shows(&dialog, |_| {});
+    }
+
+    /// Show `dialog` until it is answered or the page ends.
+    fn shows(
+        self: &Rc<Self>,
+        dialog: &gtk::MessageDialog,
+        then: impl Fn(gtk::ResponseType) + 'static,
+    ) {
+        let held = Rc::downgrade(self);
+        dialog.connect_response(move |dialog, answer| {
+            then(answer);
+            if let Some(held) = held.upgrade() {
+                held.dialogs.borrow_mut().retain(|one| one != dialog);
+            }
+            dialog.close();
+        });
+        self.dialogs.borrow_mut().push(dialog.clone());
+        dialog.show_all();
     }
 
     /// A file the page saves arrived, or did not: the person says where it
     /// goes, or is told ([`Saves`]).
     fn saves(self: &Rc<Self>, download: &Download) {
+        let mut arriving = self.arriving.borrow_mut();
+        arriving.retain(|one| one.upgrade().is_some());
+        arriving.push(download.downgrade());
+        let saves = Rc::clone(&self.saves);
+        download.connect_decide_destination(move |download, name| {
+            match saves.begin(Path::new(name)) {
+                Some(at) => download.set_destination(&at.to_string_lossy()),
+                None => download.cancel(),
+            }
+            true
+        });
         let failed = Rc::new(Cell::new(false));
         let said = Rc::clone(&failed);
         download.connect_failed(move |_, _| said.set(true));
-        let held = Rc::clone(self);
         // Said after a failure too.
-        download.connect_finished(move |download| {
+        download.connect_finished(clone!(@weak self as held => move |download| {
             let at = PathBuf::from(download.destination().unwrap_or_default().as_str());
             // A server that stops halfway is no failure to WebKitGTK.
             let promised = download.response().map_or(0, |r| r.content_length());
             if failed.get() || download.received_data_length() < promised {
                 held.saves.end(&at);
-                held.not_saved();
+                held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
             } else {
                 held.where_to(at);
             }
-        });
+        }));
     }
 
     fn where_to(self: &Rc<Self>, from: PathBuf) {
         let dialog = gtk::FileChooserNative::new(
             Some(saves::ASK_TITLE),
-            Some(&self.window),
+            self.window().as_ref(),
             gtk::FileChooserAction::Save,
             Some("Save"),
             Some("Cancel"),
@@ -302,37 +837,22 @@ impl Held {
         dialog.set_current_name(&from.file_name().unwrap_or_default().to_string_lossy());
         let place = glib::user_special_dir(glib::UserDirectory::Downloads);
         dialog.set_current_folder(place.unwrap_or_else(glib::home_dir));
-        let held = Rc::clone(self);
-        dialog.connect_response(move |dialog, answer| {
+        dialog.connect_response(clone!(@weak self as held => move |dialog, answer| {
             let to = dialog.filename();
             if let Some(to) = to.filter(|_| answer == gtk::ResponseType::Accept) {
                 if saves::put(&from, &to).is_err() {
-                    held.not_saved();
+                    held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
                 }
             }
             held.saves.end(&from);
             // Nothing else keeps it, and it is in the middle of saying this.
-            let (held, dialog) = (Rc::clone(&held), dialog.clone());
+            let dialog = dialog.clone();
             glib::idle_add_local_once(move || {
                 held.saving.borrow_mut().retain(|one| *one != dialog);
             });
-        });
+        }));
         self.saving.borrow_mut().push(dialog.clone());
         dialog.show();
-    }
-
-    fn not_saved(&self) {
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window),
-            gtk::DialogFlags::DESTROY_WITH_PARENT,
-            gtk::MessageType::Error,
-            gtk::ButtonsType::Close,
-            saves::FAILED_TITLE,
-        );
-        dialog.set_title(saves::FAILED_TITLE);
-        dialog.set_secondary_text(Some(saves::FAILED_TEXT));
-        dialog.connect_response(|dialog, _| dialog.close());
-        dialog.show_all();
     }
 
     /// The page gave up going to `address`. When that is where keeper sent
@@ -344,17 +864,25 @@ impl Held {
             Some((url, times)) if url.as_str() == address && *times < AGAIN_MOST => *times += 1,
             _ => return,
         }
-        let held = Rc::clone(self);
-        glib::timeout_add_local_once(AGAIN_AFTER, move || {
-            let wanted = held.wanted.borrow().as_ref().map(|(url, _)| url.clone());
-            if let Some(url) = wanted {
-                held.page.load_uri(url.as_str());
-            }
-        });
+        glib::timeout_add_local_once(
+            AGAIN_AFTER,
+            clone!(@weak self as held => move || {
+                let wanted = held.wanted.borrow().as_ref().map(|(url, _)| url.clone());
+                if let Some(url) = wanted {
+                    held.page.load_uri(url.as_str());
+                }
+            }),
+        );
     }
 
-    /// Tell keeper where the page stands: the path alone, when it changed.
+    /// Tell keeper where the page stands: the path alone, when it changed. One
+    /// that is broken, or is on its way to where keeper sent it, stands nowhere
+    /// until it is there.
     fn stands(&self) {
+        let (_, there) = self.loads.get();
+        if self.broken.get() || !there {
+            return;
+        }
         let Some(at) = self.page.uri().and_then(|at| Url::parse(&at).ok()) else {
             return;
         };
@@ -383,12 +911,15 @@ impl Held {
                 let how = How::Goes {
                     redirect: action.is_redirect(),
                 };
-                let held = Rc::clone(self);
-                ask(&self.page, clicks::SEEN, move |answer| {
-                    if let Some(seen) = answer.as_deref().and_then(Seen::parse) {
-                        held.decide(&to, how, gesture, (&seen, Duration::ZERO));
-                    }
-                });
+                ask(
+                    &self.page,
+                    clicks::SEEN,
+                    clone!(@weak self as held => move |answer| {
+                        if let Some(seen) = answer.as_deref().and_then(Seen::parse) {
+                            held.decide(&to, how, gesture, (&seen, Duration::ZERO));
+                        }
+                    }),
+                );
             }
         }
     }
@@ -435,31 +966,21 @@ impl Held {
             return;
         }
         self.asking.set(true);
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window),
-            gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
-            gtk::MessageType::Question,
-            gtk::ButtonsType::None,
-            clicks::ASK_TITLE,
+        let (held, to) = (Rc::downgrade(self), to.clone());
+        self.ask(
+            (clicks::ASK_TITLE, &clicks::ask_text(&to)),
+            (clicks::ASK_NO, clicks::ASK_YES),
+            move |yes| {
+                let Some(held) = held.upgrade() else { return };
+                held.asking.set(false);
+                if yes {
+                    held.browser(&to);
+                } else {
+                    let host = clicks::host(&to);
+                    held.refused.borrow_mut().add(host, Instant::now());
+                }
+            },
         );
-        dialog.set_title(clicks::ASK_TITLE);
-        dialog.set_secondary_text(Some(&clicks::ask_text(to)));
-        dialog.add_button(clicks::ASK_NO, gtk::ResponseType::Cancel);
-        dialog.add_button(clicks::ASK_YES, gtk::ResponseType::Accept);
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        let (held, to) = (Rc::clone(self), to.clone());
-        dialog.connect_response(move |dialog, answer| {
-            held.asking.set(false);
-            if answer == gtk::ResponseType::Accept {
-                held.browser(&to);
-            } else {
-                held.refused
-                    .borrow_mut()
-                    .add(clicks::host(&to), Instant::now());
-            }
-            dialog.close();
-        });
-        dialog.show_all();
     }
 
     /// The page opens a window: it gets one, which waits unseen for its
@@ -472,55 +993,58 @@ impl Held {
         let id = self.opened.get() + 1;
         self.opened.set(id);
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let window = wry::WebViewBuilder::new()
-            .with_related_view(self.page.clone())
-            .with_visible(false)
-            .with_focused(false)
-            .with_devtools(false)
-            .build_gtk(&holder)
-            .ok()?;
-        let view = window.webview();
-        unheard(&view)?;
-        let held = Rc::clone(self);
-        view.connect_decide_policy(move |_, decision, kind| {
-            if kind == PolicyDecisionType::Response {
-                decision.ignore();
-                return true;
-            }
-            match navigation(decision) {
-                Some((to, _)) if to.scheme() == "about" => decision.use_(),
-                Some((to, _)) if guard::is_web(&to) => {
+        // Of the page's own web data, with no script and nobody listening.
+        let view = WebView::builder().related_view(&self.page).build();
+        holder.pack_start(&view, true, true, 0);
+        view.connect_decide_policy(clone!(@weak self as held => @default-return true,
+            move |_, decision, kind| {
+                if kind == PolicyDecisionType::Response {
                     decision.ignore();
-                    held.sent(id, to);
+                    return true;
                 }
-                _ => decision.ignore(),
+                match navigation(decision) {
+                    Some((to, _)) if to.scheme() == "about" => decision.use_(),
+                    Some((to, _)) if guard::is_web(&to) => {
+                        decision.ignore();
+                        held.sent(id, to);
+                    }
+                    _ => decision.ignore(),
+                }
+                true
             }
+        ));
+        // It opens no window of its own, and is given nothing of the device.
+        view.connect_create(|_, _| None);
+        view.connect_permission_request(|_, wish| {
+            wish.deny();
             true
         });
-        // It opens no window of its own.
-        view.connect_create(|_, _| None);
-        let held = Rc::clone(self);
-        view.connect_close(move |_| held.done(id));
-        let held = Rc::clone(self);
-        glib::timeout_add_local_once(WAITING_FOR, move || held.done(id));
+        view.connect_close(clone!(@weak self as held => move |_| held.done(id)));
+        glib::timeout_add_local_once(
+            WAITING_FOR,
+            clone!(@weak self as held => move || held.done(id)),
+        );
         self.waiting.borrow_mut().push(Waiting {
             id,
-            view: window,
+            view: view.clone(),
             _holder: holder,
             gesture: action.is_user_gesture(),
             seen: None,
             to: None,
         });
-        let held = Rc::clone(self);
-        ask(&self.page, clicks::SEEN, move |answer| {
-            let seen = answer.as_deref().and_then(Seen::parse);
-            if seen.is_none() {
-                held.done(id);
-            }
-            let now = Instant::now();
-            held.with(id, |waiting| waiting.seen = seen.map(|seen| (seen, now)));
-            held.settle(id);
-        });
+        ask(
+            &self.page,
+            clicks::SEEN,
+            clone!(@weak self as held => move |answer| {
+                let seen = answer.as_deref().and_then(Seen::parse);
+                if seen.is_none() {
+                    held.done(id);
+                }
+                let now = Instant::now();
+                held.with(id, |waiting| waiting.seen = seen.map(|seen| (seen, now)));
+                held.settle(id);
+            }),
+        );
         Some(view.upcast())
     }
 
@@ -544,7 +1068,7 @@ impl Held {
     fn settle(self: &Rc<Self>, id: u64) {
         let ready = self.waiting.borrow().iter().find_map(|w| {
             let ready = w.id == id;
-            ready.then(|| Some((w.to.clone()?, w.seen.clone()?, w.gesture, w.view.webview())))?
+            ready.then(|| Some((w.to.clone()?, w.seen.clone()?, w.gesture, w.view.clone())))?
         });
         let Some(((to, came), (seen, then), gesture, view)) = ready else {
             return;
@@ -554,18 +1078,20 @@ impl Held {
             self.done(id);
             return;
         }
-        let held = Rc::clone(self);
-        ask(&view, clicks::ORIGIN, move |origin| {
-            let own = origin.is_some_and(|o| o == held.origin.origin().ascii_serialization());
-            held.decide(&to, How::Opens { own: Some(own) }, gesture, (&seen, after));
-            held.done(id);
-        });
+        ask(
+            &view,
+            clicks::ORIGIN,
+            clone!(@weak self as held => move |origin| {
+                let own = origin.is_some_and(|o| o == held.origin.origin().ascii_serialization());
+                held.decide(&to, How::Opens { own: Some(own) }, gesture, (&seen, after));
+                held.done(id);
+            }),
+        );
     }
 
     /// Window `id` is gone. Not at once: it may be the one that says so.
     fn done(self: &Rc<Self>, id: u64) {
-        let held = Rc::clone(self);
-        glib::idle_add_local_once(move || {
+        glib::idle_add_local_once(clone!(@weak self as held => move || {
             let gone = {
                 let mut waiting = held.waiting.borrow_mut();
                 let at = waiting.iter().position(|w| w.id == id);
@@ -573,16 +1099,19 @@ impl Held {
             };
             // Ended outside the borrow: a view going may say so.
             drop(gone);
-        });
+        }));
     }
 }
 
-/// What gives `view`'s page its scripts, with nothing listening to it: `wry`
-/// listens to a page's messages whether or not anyone handles them.
-fn unheard(view: &WebView) -> Option<UserContentManager> {
-    let scripts = view.user_content_manager()?;
-    scripts.unregister_script_message_handler("ipc");
-    Some(scripts)
+/// Whether `event` is the key the person pastes with. Pasting without
+/// formatting (Shift too) is for text.
+fn pastes(event: &gdk::EventKey) -> bool {
+    let held = event.state()
+        & (ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK | ModifierType::MOD1_MASK);
+    let pressed = event.keyval();
+    (held == ModifierType::CONTROL_MASK && (pressed == key::v || pressed == key::V))
+        || (held == ModifierType::SHIFT_MASK
+            && (pressed == key::Insert || pressed == key::KP_Insert))
 }
 
 /// The address a navigation decision is about, and what it came of.

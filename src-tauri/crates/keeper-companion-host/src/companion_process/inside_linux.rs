@@ -1,0 +1,743 @@
+//! The companion's page inside keeper's own window (AA/AD-2, AA/AD-3), or, the
+//! same live page, in a window of its own of keeper's process.
+//!
+//! [`prepare`] makes the ground while keeper's window is made: its page moves
+//! into a `gtk::Overlay`. The view is laid over it there, where keeper's page
+//! says ([`place`]), and is told and heard as the window in a process of its
+//! own is ([`ToWindow`], [`FromWindow`]). Moving it between the two windows
+//! moves the widget: nothing is loaded again.
+//!
+//! - It is on the screen only while keeper's page shows it and it is there to
+//!   be seen ([`ready`]). Until then it lies beyond the page's edge in its
+//!   true size, so that the client finds the width it will have.
+//! - The focus enters it by a press in it or by [`focus`], never by itself.
+//! - Four keys are taken before the page: F6 and Shift+F6, which leave the
+//!   view, Shift+F11, which leaves it to be made smaller, and F11 for full
+//!   screen. No other.
+//!
+//! Everything here is the GTK thread's; what comes from elsewhere is handed
+//! over to it. Nothing here logs, as nothing in this module's process does.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gtk::gdk::{self, keys::constants as key, ModifierType};
+use gtk::glib::{self, clone, Propagation};
+use gtk::prelude::*;
+use gtk::{gdk_pixbuf, gio};
+use javascriptcore::ValueExt as _;
+use url::Url;
+use webkit2gtk::{WebView, WebViewExt as _};
+
+use super::engine::{Before, Serving};
+use super::messages::{FromWindow, Geometry, ToWindow};
+use super::placement::{self, Rect};
+use super::view::{Page, View};
+use super::{guard, theme, Out, Start};
+
+/// A moved view paints again once its size changes (measured under X11), and
+/// so does one that comes in from beyond the edge: it is a pixel narrower for
+/// this long.
+const NUDGED: Duration = Duration::from_millis(100);
+
+/// A key pressed again within this is one still held down: longer than any
+/// desktop waits before it repeats one.
+const REPEATS: Duration = Duration::from_millis(700);
+
+/// The script world in which keeper's page is asked for its scale.
+const WORLD: &str = "keeper-placement";
+
+thread_local! {
+    static GROUND: RefCell<Option<Rc<Ground>>> = const { RefCell::new(None) };
+}
+
+/// The ground was made.
+static THERE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the view can be laid inside keeper's window.
+pub(crate) fn there() -> bool {
+    THERE.load(Ordering::Relaxed)
+}
+
+/// Make the ground in the window whose page is `main`, keeper's: before the
+/// window is drawn, since a page moved later does not paint (AA/AD-3).
+/// Answers whether it could, and must be called on the GTK thread.
+pub fn prepare(main: &WebView) -> bool {
+    let window = main.toplevel().and_downcast::<gtk::ApplicationWindow>();
+    let Some(window) = window else {
+        return false;
+    };
+    let Some(before) = main.parent().and_downcast::<gtk::Container>() else {
+        return false;
+    };
+    if there() || before.parent().as_ref() != Some(window.upcast_ref()) {
+        return false;
+    }
+    before.remove(main);
+    window.remove(&before);
+    // The page's parent must be the window's own child: what gives keeper's
+    // window its edges to resize it by looks for the window there.
+    let overlay = gtk::Overlay::new();
+    overlay.add(main);
+    let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    overlay.add_overlay(&holder);
+    // Empty and unseen, it stays in the window it was made for.
+    before.set_no_show_all(true);
+    before.hide();
+    overlay.add_overlay(&before);
+    window.add(&overlay);
+    overlay.show();
+    main.show();
+    main.grab_focus();
+    let ground = Rc::new(Ground {
+        window,
+        overlay,
+        main: main.clone(),
+        holder,
+        own: RefCell::default(),
+        laid: RefCell::default(),
+        rect: Cell::default(),
+        scale: Cell::new(1.0),
+        shown: Cell::new(false),
+        ready: Cell::new(false),
+        inside: Cell::new(true),
+        seen: Cell::new(false),
+        wanted: Cell::new(false),
+        entering: Cell::new(false),
+        held: Cell::new(None),
+    });
+    ground.connect();
+    GROUND.with(|here| *here.borrow_mut() = Some(ground));
+    THERE.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Do `act` on the ground, in the order asked for.
+fn on_ground(act: impl FnOnce(&Rc<Ground>) + Send + 'static) {
+    glib::MainContext::default().spawn(async move {
+        let ground = GROUND.with(|here| here.borrow().clone());
+        if let Some(ground) = ground {
+            act(&ground);
+        }
+    });
+}
+
+/// Begin a view as `start` says, which says things to `out`; `ended` is given
+/// what served it once it is gone from the window.
+pub(crate) fn lay(start: Start, out: Out, ended: impl FnOnce(Serving) + Send + 'static) {
+    on_ground(move |ground| {
+        ground.ready.set(false);
+        *ground.laid.borrow_mut() = Some(Laid {
+            start,
+            out,
+            view: None,
+            before: None,
+            told: Cell::new(None),
+            ended: Box::new(ended),
+        });
+    });
+}
+
+/// Tell the view.
+pub(crate) fn tell(message: ToWindow) {
+    on_ground(move |ground| ground.hear(message));
+}
+
+/// keeper's page shows the view at `rect`, or hides it.
+pub(crate) fn place(rect: Rect, shown: bool) {
+    on_ground(move |ground| ground.place(rect, shown));
+}
+
+/// Whether there is something to see in the view.
+pub(crate) fn ready(ready: bool) {
+    on_ground(move |ground| {
+        ground.ready.set(ready);
+        ground.settle();
+    });
+}
+
+/// The keyboard goes into the view, as soon as it is on the screen.
+pub(crate) fn focus() {
+    on_ground(|ground| {
+        ground.wanted.set(true);
+        ground.settle();
+    });
+}
+
+/// Let the view's page write down what it holds; `written` is called once it
+/// did, or had its time, or when there is none. The page goes on.
+pub(crate) fn write_down(written: impl FnOnce() + Send + 'static) {
+    on_ground(move |ground| match &*ground.laid.borrow() {
+        Some(Laid {
+            view: Some(view), ..
+        }) => view.leave(written),
+        _ => written(),
+    });
+}
+
+/// A window of the view's own.
+struct Own {
+    window: gtk::Window,
+    holder: gtk::Box,
+}
+
+/// The view that is there, or is about to be.
+struct Laid {
+    start: Start,
+    out: Out,
+    view: Option<View>,
+    before: Option<Before>,
+    /// The size and place keeper was told last.
+    told: Cell<Option<Geometry>>,
+    ended: Box<dyn FnOnce(Serving) + Send>,
+}
+
+struct Ground {
+    window: gtk::ApplicationWindow,
+    overlay: gtk::Overlay,
+    /// keeper's own page.
+    main: WebView,
+    /// Where the view is while it is inside.
+    holder: gtk::Box,
+    own: RefCell<Option<Own>>,
+    laid: RefCell<Option<Laid>>,
+    /// What keeper's page said last, and how many of the window's pixels one
+    /// of its own is.
+    rect: Cell<Rect>,
+    scale: Cell<f64>,
+    shown: Cell<bool>,
+    ready: Cell<bool>,
+    /// The view stands here, not in its own window.
+    inside: Cell<bool>,
+    /// It was on the screen when it was last looked at.
+    seen: Cell<bool>,
+    /// The keyboard goes into the view once it is on the screen.
+    wanted: Cell<bool>,
+    /// The focus may enter the view now.
+    entering: Cell<bool>,
+    /// The key that was taken, and when it was last heard of.
+    held: Cell<Option<(u16, Instant)>>,
+}
+
+/// What a key taken before the page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    Leave { back: bool, shrink: bool },
+    FullScreen,
+}
+
+fn taken(pressed: gdk::keys::Key, state: ModifierType) -> Option<Taken> {
+    // Not the locks, nor a pressed mouse button.
+    let state = state
+        & (ModifierType::SHIFT_MASK
+            | ModifierType::CONTROL_MASK
+            | ModifierType::MOD1_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::META_MASK
+            | ModifierType::MOD5_MASK);
+    let shift = state == ModifierType::SHIFT_MASK;
+    if !state.is_empty() && !shift {
+        return None;
+    }
+    match pressed {
+        key::F6 => Some(Taken::Leave {
+            back: shift,
+            shrink: false,
+        }),
+        key::F11 if shift => Some(Taken::Leave {
+            back: false,
+            shrink: true,
+        }),
+        key::F11 => Some(Taken::FullScreen),
+        _ => None,
+    }
+}
+
+impl Ground {
+    fn connect(self: &Rc<Self>) {
+        self.overlay.connect_get_child_position(
+            clone!(@weak self as ground => @default-return None, move |_, child| {
+                (child == ground.holder.upcast_ref::<gtk::Widget>()).then(|| ground.lies())
+            }),
+        );
+        self.window
+            .connect_set_focus(clone!(@weak self as ground => move |_, to| {
+                let view = ground.view();
+                let enters = to.is_some() && to == view.as_ref().map(|view| view.upcast_ref());
+                if enters && !ground.entering.get() {
+                    // By the page's own act, or by going past the last thing in
+                    // keeper's page: it stays with keeper.
+                    glib::idle_add_local_once(clone!(@weak ground => move || {
+                        ground.main.grab_focus();
+                    }));
+                }
+            }));
+        let main = &self.main;
+        main.connect_key_press_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, event| {
+                if ground.repeats(event) {
+                    return Propagation::Stop;
+                }
+                // The person goes on in keeper: the keyboard stays there.
+                ground.wanted.set(false);
+                Propagation::Proceed
+            }),
+        );
+        main.connect_key_release_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed,
+                move |_, event| ground.released(event)),
+        );
+        main.connect_button_press_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.wanted.set(false);
+                Propagation::Proceed
+            }),
+        );
+    }
+
+    fn view(&self) -> Option<WebView> {
+        let laid = self.laid.borrow();
+        let view = laid.as_ref()?.view.as_ref()?;
+        Some(view.widget().clone())
+    }
+
+    fn out(&self) -> Option<Out> {
+        self.laid.borrow().as_ref().map(|laid| laid.out.clone())
+    }
+
+    fn say(&self, message: &FromWindow) {
+        // Said outside the borrow: whoever hears it may ask for more.
+        if let Some(out) = self.out() {
+            out.say(message);
+        }
+    }
+
+    fn hear(self: &Rc<Self>, message: ToWindow) {
+        match message {
+            ToWindow::Go { url } => {
+                let Some(url) = Url::parse(&url).ok().filter(guard::is_web) else {
+                    return;
+                };
+                if self.view().is_none() && !self.make(&url) {
+                    self.end();
+                    return;
+                }
+                if let Some(Laid {
+                    view: Some(view), ..
+                }) = &*self.laid.borrow()
+                {
+                    view.go(&url);
+                }
+            }
+            ToWindow::Raise {} => {
+                if let Some(own) = self.own.borrow().as_ref().filter(|_| !self.inside.get()) {
+                    own.window.present();
+                }
+                self.say(&FromWindow::Raised {});
+            }
+            ToWindow::Stand { inside } => self.stand(inside),
+            // The process follows keeper's own look already.
+            ToWindow::Theme { .. } => {}
+            ToWindow::Close {} => self.end(),
+        }
+    }
+
+    /// Make the view, to stay on `at`'s origin.
+    fn make(self: &Rc<Self>, at: &Url) -> bool {
+        let Some((web_data, out)) = self
+            .laid
+            .borrow()
+            .as_ref()
+            .map(|laid| (laid.start.web_data.clone(), laid.out.clone()))
+        else {
+            return false;
+        };
+        let before = Before::now();
+        let shut = out.clone();
+        let page = Page {
+            origin: at.clone(),
+            script: theme::init_script(&at.origin().ascii_serialization()),
+            web_data,
+            out,
+            // Nothing is left to see of it.
+            shut: Rc::new(move || shut.say(&FromWindow::Failed {})),
+        };
+        let Some(view) = View::new(&self.place_of(self.inside.get()), page) else {
+            return false;
+        };
+        self.attend(view.widget());
+        if let Some(laid) = &mut *self.laid.borrow_mut() {
+            (laid.view, laid.before) = (Some(view), Some(before));
+        }
+        self.settle();
+        self.say(&FromWindow::Ready {});
+        true
+    }
+
+    /// Hear the presses and the keys in the view before its page does.
+    fn attend(self: &Rc<Self>, view: &WebView) {
+        view.connect_button_press_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.enters();
+                Propagation::Proceed
+            }),
+        );
+        view.connect_touch_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.enters();
+                Propagation::Proceed
+            }),
+        );
+        view.connect_key_press_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed,
+                move |_, event| ground.pressed(event)),
+        );
+        view.connect_key_release_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed,
+                move |_, event| ground.released(event)),
+        );
+    }
+
+    /// The person pressed in the view: the focus may follow, in this event.
+    fn enters(self: &Rc<Self>) {
+        self.entering.set(true);
+        glib::idle_add_local_once(clone!(@weak self as ground => move || {
+            ground.entering.set(false);
+        }));
+    }
+
+    /// Whether `event` is a taken key that is still held down.
+    fn repeats(&self, event: &gdk::EventKey) -> bool {
+        let (code, now) = (event.hardware_keycode(), Instant::now());
+        let again = self
+            .held
+            .get()
+            .is_some_and(|(held, at)| held == code && now.duration_since(at) < REPEATS);
+        if again {
+            self.held.set(Some((code, now)));
+        }
+        again
+    }
+
+    fn released(&self, event: &gdk::EventKey) -> Propagation {
+        let ends = self
+            .held
+            .get()
+            .is_some_and(|(held, _)| held == event.hardware_keycode());
+        if ends {
+            self.held.set(None);
+            return Propagation::Stop;
+        }
+        Propagation::Proceed
+    }
+
+    fn pressed(&self, event: &gdk::EventKey) -> Propagation {
+        if self.repeats(event) {
+            return Propagation::Stop;
+        }
+        let act = taken(event.keyval(), event.state());
+        // In its own window every key is the page's.
+        let Some(act) = act.filter(|_| self.inside.get()) else {
+            return Propagation::Proceed;
+        };
+        self.held
+            .set(Some((event.hardware_keycode(), Instant::now())));
+        match act {
+            Taken::Leave { back, shrink } => {
+                self.main.grab_focus();
+                self.say(&FromWindow::Leave { back, shrink });
+            }
+            Taken::FullScreen => self.say(&FromWindow::FullScreen {}),
+        }
+        Propagation::Stop
+    }
+
+    /// Where the view lies in keeper's window.
+    fn lies(&self) -> gdk::Rectangle {
+        let page = self.overlay.allocation();
+        let size = (page.width(), page.height());
+        let (x, y, width, height) = placement::within(self.rect.get(), self.scale.get(), size)
+            .unwrap_or((0, 0, size.0.max(1), size.1.max(1)));
+        // Not to be seen yet: as large as it will be, beyond the edge.
+        let x = if self.ready.get() { x } else { size.0 };
+        gdk::Rectangle::new(x, y, width, height)
+    }
+
+    fn place(self: &Rc<Self>, rect: Rect, shown: bool) {
+        let shown = shown && rect.width > 0.0 && rect.height > 0.0;
+        if shown {
+            self.rect.set(rect);
+        }
+        self.shown.set(shown);
+        self.settle();
+        if !shown {
+            return;
+        }
+        // The desktop's text size makes the page's pixels larger than the
+        // window's: the page alone knows by how much.
+        self.main.evaluate_javascript(
+            "devicePixelRatio",
+            Some(WORLD),
+            None,
+            gio::Cancellable::NONE,
+            clone!(@weak self as ground => move |answer| {
+                let own = f64::from(ground.main.scale_factor());
+                let scale = answer.map_or(1.0, |value| value.to_double() / own);
+                if scale.is_finite() && scale > 0.0 && scale != ground.scale.replace(scale) {
+                    ground.overlay.queue_resize();
+                }
+            }),
+        );
+    }
+
+    /// Whether the view is where the person sees it, inside.
+    fn on_screen(&self) -> bool {
+        self.inside.get() && self.shown.get() && self.ready.get()
+    }
+
+    /// Show, hide and focus the view as it is to be now.
+    fn settle(self: &Rc<Self>) {
+        let Some(view) = self.view() else { return };
+        if !self.inside.get() {
+            self.holder.hide();
+            if self.wanted.replace(false) {
+                if let Some(own) = &*self.own.borrow() {
+                    own.window.present();
+                }
+            }
+            return;
+        }
+        if !self.on_screen() && view.has_focus() {
+            // Before it is gone: a window without a focus hears no key.
+            self.main.grab_focus();
+        }
+        if self.shown.get() {
+            self.holder.show();
+        } else {
+            self.holder.hide();
+            self.wanted.set(false);
+        }
+        let seen = self.on_screen();
+        if seen && !self.seen.replace(seen) {
+            nudge(&view);
+        }
+        self.seen.set(seen);
+        self.overlay.queue_resize();
+        if self.on_screen() && self.wanted.replace(false) {
+            self.entering.set(true);
+            view.grab_focus();
+            self.entering.set(false);
+        }
+    }
+
+    /// The box the view is in, inside or in its own window.
+    fn place_of(self: &Rc<Self>, inside: bool) -> gtk::Box {
+        if inside {
+            return self.holder.clone();
+        }
+        if let Some(own) = &*self.own.borrow() {
+            return own.holder.clone();
+        }
+        let own = self.window_of_its_own();
+        let holder = own.holder.clone();
+        *self.own.borrow_mut() = Some(own);
+        holder
+    }
+
+    /// Move the view, as it is, into keeper's window or into its own.
+    fn stand(self: &Rc<Self>, inside: bool) {
+        let to = self.place_of(inside);
+        let moves = self.inside.replace(inside) != inside;
+        if !inside {
+            if let Some(own) = &*self.own.borrow() {
+                self.shows(&own.window);
+            }
+        }
+        if let Some(view) = self.view().filter(|_| moves) {
+            if inside {
+                self.main.grab_focus();
+            }
+            let from = view.parent().and_downcast::<gtk::Container>();
+            if let Some(from) = from {
+                from.remove(&view);
+            }
+            to.pack_start(&view, true, true, 0);
+            nudge(&view);
+        }
+        if inside {
+            if let Some(own) = &*self.own.borrow() {
+                own.window.hide();
+            }
+        }
+        self.settle();
+    }
+
+    /// Show the view's own window where it stood last: a window that was
+    /// hidden is put anywhere else.
+    fn shows(&self, window: &gtk::Window) {
+        if window.is_visible() {
+            return;
+        }
+        let laid = self.laid.borrow();
+        let stood = laid
+            .as_ref()
+            .and_then(|laid| laid.told.get().or(laid.start.geometry));
+        let place = stood.and_then(|stood| stood.place);
+        if let Some((x, y)) = place.filter(|place| super::shows(*place, screens(window))) {
+            window.move_(x, y);
+        }
+        window.show();
+    }
+
+    fn window_of_its_own(self: &Rc<Self>) -> Own {
+        let laid = self.laid.borrow();
+        let start = laid.as_ref().map(|laid| &laid.start);
+        let geometry = start.and_then(|start| start.geometry).map(super::within);
+        let (width, height) = geometry.map_or(super::SIZE, |g| (g.width, g.height));
+        let size = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_title(super::TITLE);
+        window.set_default_size(size(width), size(height));
+        window.set_size_request(size(super::MIN_SIZE.0), size(super::MIN_SIZE.1));
+        window.set_decorated(start.is_none_or(|start| start.decorated));
+        let icon: &[u8] = super::ICON;
+        if let Ok(icon) = gdk_pixbuf::Pixbuf::from_read(icon) {
+            window.set_icon(Some(&icon));
+        }
+        if geometry.is_some_and(|g| g.maximized) {
+            window.maximize();
+        }
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        holder.show();
+        window.add(&holder);
+        // Closed, it gives the view back, unseen until keeper's page shows it.
+        window.connect_delete_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.say_geometry();
+                ground.shown.set(false);
+                ground.stand(true);
+                ground.say(&FromWindow::Hidden {});
+                Propagation::Stop
+            }),
+        );
+        let moving = Rc::new(Cell::new(false));
+        window.connect_configure_event(
+            clone!(@weak self as ground => @default-return false, move |_, _| {
+                if !moving.replace(true) {
+                    let moving = Rc::clone(&moving);
+                    glib::timeout_add_local_once(super::SETTLED, clone!(@weak ground => move || {
+                        moving.set(false);
+                        ground.say_geometry();
+                    }));
+                }
+                false
+            }),
+        );
+        Own { window, holder }
+    }
+
+    /// Tell keeper how the view's own window stands, when it was told
+    /// otherwise.
+    fn say_geometry(&self) {
+        let own = self.own.borrow();
+        let Some(window) = own.as_ref().map(|own| &own.window) else {
+            return;
+        };
+        if self.inside.get() || !window.is_visible() {
+            return;
+        }
+        let laid = self.laid.borrow();
+        let Some(laid) = &*laid else { return };
+        let was = laid.told.get().or(laid.start.geometry);
+        let now = super::geometry(super::stands(window), window.is_maximized(), was);
+        if laid.told.replace(Some(now)) != Some(now) {
+            laid.out.say(&FromWindow::Geometry(now));
+        }
+    }
+
+    /// End the view: its page writes down what it holds, then it goes, and
+    /// what served it is told.
+    fn end(self: &Rc<Self>) {
+        self.say_geometry();
+        self.say(&FromWindow::Closed {});
+        if self.view().is_some_and(|view| view.has_focus()) {
+            self.main.grab_focus();
+        }
+        self.holder.hide();
+        if let Some(own) = &*self.own.borrow() {
+            own.window.hide();
+        }
+        self.ready.set(false);
+        self.wanted.set(false);
+        self.inside.set(true);
+        let Some(laid) = self.laid.take() else { return };
+        let (Some(view), Some(before)) = (laid.view, laid.before) else {
+            (laid.ended)(Serving::default());
+            return;
+        };
+        let (web_data, ended) = (laid.start.web_data, laid.ended);
+        let view = Rc::new(view);
+        let page = Rc::clone(&view);
+        page.leave(move || {
+            let serving = before.serving(&web_data);
+            drop(view);
+            ended(serving);
+        });
+    }
+}
+
+/// Have `view` paint where it is now.
+fn nudge(view: &WebView) {
+    view.set_margin_end(1);
+    let view = view.downgrade();
+    glib::timeout_add_local_once(NUDGED, move || {
+        if let Some(view) = view.upgrade() {
+            view.set_margin_end(0);
+        }
+    });
+}
+
+/// The screens there are, as (x, y, width, height).
+fn screens(window: &gtk::Window) -> impl Iterator<Item = (i32, i32, i32, i32)> {
+    let display = window.display();
+    (0..display.n_monitors())
+        .filter_map(move |n| display.monitor(n))
+        .map(|screen| {
+            let at = screen.geometry();
+            (at.x(), at.y(), at.width(), at.height())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four keys are taken before the page, with the locks on or off, and no
+    /// other: neither with another modifier, AltGr among them.
+    #[test]
+    fn four_keys_are_taken_and_no_other() {
+        let (none, shift) = (ModifierType::empty(), ModifierType::SHIFT_MASK);
+        let leave = |back, shrink| Some(Taken::Leave { back, shrink });
+        for (pressed, state, act) in [
+            (key::F6, none, leave(false, false)),
+            (key::F6, shift, leave(true, false)),
+            (key::F11, shift, leave(false, true)),
+            (key::F11, none, Some(Taken::FullScreen)),
+            (key::F6, ModifierType::CONTROL_MASK, None),
+            (key::F6, ModifierType::MOD1_MASK, None),
+            (key::F6, shift | ModifierType::CONTROL_MASK, None),
+            (key::F11, ModifierType::SUPER_MASK, None),
+            (key::F6, ModifierType::MOD5_MASK, None),
+            (key::Escape, none, None),
+            (key::k, ModifierType::CONTROL_MASK, None),
+            (key::F5, none, None),
+            (key::Tab, none, None),
+        ] {
+            let locks = ModifierType::LOCK_MASK | ModifierType::MOD2_MASK;
+            assert_eq!(taken(pressed, state), act, "{pressed:?} {state:?}");
+            assert_eq!(taken(pressed, state | locks), act, "{pressed:?} {state:?}");
+        }
+    }
+}
