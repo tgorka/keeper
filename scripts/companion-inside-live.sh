@@ -18,7 +18,9 @@
 # The scenarios of `companion-live/inside.py` try the shell alone, over a page
 # of one colour that covers keeper's. Those of `companion-live/joint.py` try the
 # whole keeper: its own menu, map, list and slot, pressed as a person presses
-# them; those of `companion-live/stone.py` try it on the map's stone. Their map needs a drive, which <seed_drive> writes without a server:
+# them; those of `companion-live/stone.py` try it on the map's stone;
+# those of `companion-live/linked.py` open the conversations of a second server,
+# linked to the first. Their map needs a drive, which <seed_drive> writes without a server:
 #
 #   cargo build -p keeper-replica --example seed_drive
 #

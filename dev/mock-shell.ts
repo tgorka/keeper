@@ -195,7 +195,7 @@ import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
 import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
-import { companionFake } from "./companion-fixture";
+import { companionFake, companionLinked } from "./companion-fixture";
 import { drawInside, insideFake, manyThreads } from "./companion-inside-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
 import { deviceSourceCommands } from "./device-source-fixture";
@@ -10162,7 +10162,12 @@ const companion = companionFake(
   new URLSearchParams(window.location.search).get("companion") ?? "off",
   Date.now(),
   threadsParam > 0 ? manyThreads(Date.now(), threadsParam) : undefined,
+  companionLinked(Date.now()),
 );
+// `&machines=on`: the person switched the list of their other machines on already.
+if (new URLSearchParams(window.location.search).get("machines") === "on") {
+  void companion.call("companion.other_machines", { on: true }).catch(() => {});
+}
 const inside = insideFake((event, payload) => void emit(event, payload), {
   scene: MOCK_INSIDE ?? "1",
   startsMs: MOCK_INSIDE === "slow" ? 4_000 : 250,

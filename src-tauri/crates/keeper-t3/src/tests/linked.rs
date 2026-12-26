@@ -1,0 +1,958 @@
+//! The list of the other machines (AA/AD-11): the second credential, taken only
+//! when asked for and held to what the first is held to, and what T3's `/mcp`
+//! answers of machines linked in it. The answers are recorded ones of two servers
+//! linked to each other (`probe/linked.ts`).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use keeper_ports::companion::{
+    CompanionError, CompanionServer, GrantState, LinkState, ListAccess, Pending, SecretError,
+    Secrets,
+};
+use serde_json::{json, Value};
+
+use super::fake::{self, at, body, fixture, lock, Req, Resp, Scene, ENVIRONMENT, SESSION, TOKEN};
+use super::{connected, revoke_argv};
+use crate::mcp::Tool;
+use crate::T3Server;
+
+/// The session of the list's token, and another's.
+const LIST_SESSION: &str = "list-session-1";
+const BIRCH: &str = "30000000-0000-4000-8000-00000000000b";
+const MCP_SESSION: &str = "fake-mcp-session";
+
+/// A token as T3 makes one: its claims, then its signature.
+fn token_of(session: &str) -> String {
+    let claims = json!({ "v": 1, "sid": session, "sub": "mcp-client" }).to_string();
+    format!("{}.SENTINELsignature", URL_SAFE_NO_PAD.encode(claims))
+}
+
+/// What the scripted T3 answers at its OAuth and at `/mcp`.
+#[derive(Clone)]
+struct Said {
+    session: String,
+    token: Option<String>,
+    scope: String,
+    expires_in: u64,
+    state: Option<String>,
+}
+
+impl Default for Said {
+    fn default() -> Self {
+        Self {
+            session: LIST_SESSION.to_owned(),
+            token: None,
+            scope: "orchestration:read".to_owned(),
+            expires_in: 30 * 24 * 60 * 60,
+            state: None,
+        }
+    }
+}
+
+fn sent(req: &Req) -> Value {
+    serde_json::from_slice(&req.body).unwrap_or(Value::Null)
+}
+
+fn form(req: &Req, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(&req.body)
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The tool a request calls, and its arguments.
+fn called(req: &Req) -> Option<(String, Value)> {
+    let body = sent(req);
+    (body["method"] == "tools/call").then(|| {
+        let name = body["params"]["name"].as_str().unwrap_or_default();
+        (name.to_owned(), body["params"]["arguments"].clone())
+    })
+}
+
+/// A tool's recorded answer, or one made of `value`.
+fn tells(value: &Value) -> Resp {
+    Resp::json(
+        200,
+        &json!({ "jsonrpc": "2.0", "id": 1, "result": { "structuredContent": value,
+                 "content": [], "isError": false } }),
+    )
+}
+
+fn refuses() -> Resp {
+    Resp::json(200, &body("mcp-thread-list-refused"))
+}
+
+fn in_session(mut resp: Resp) -> Resp {
+    let id = ("mcp-session-id".to_owned(), MCP_SESSION.to_owned());
+    resp.headers.push(id);
+    resp
+}
+
+/// The recorded answers, `tool` before them where it says one.
+fn script(
+    scene: &Scene,
+    said: &Arc<Mutex<Said>>,
+    tool: impl Fn(&str, &Value) -> Option<Resp> + Send + Sync + 'static,
+) {
+    let said = Arc::clone(said);
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        let said = lock(&said).clone();
+        match req.path() {
+            "/oauth/mcp/register" => Resp::json(201, &body("mcp-oauth-register")),
+            "/oauth/mcp/decision" => {
+                let state = sent(req)["authorization"]["state"].clone();
+                let state = said
+                    .state
+                    .unwrap_or(state.as_str().unwrap_or_default().to_owned());
+                let back = format!("http://127.0.0.1/cb?code=SENTINELcode&state={state}");
+                Resp::json(200, &json!({ "redirectTo": back }))
+            }
+            "/oauth/mcp/token" => Resp::json(
+                200,
+                &json!({ "access_token": said.token.unwrap_or(token_of(&said.session)),
+                         "token_type": "Bearer", "expires_in": said.expires_in,
+                         "scope": said.scope }),
+            ),
+            "/oauth/mcp/revoke" => Resp::empty(200),
+            "/mcp" => {
+                if sent(req)["method"] == "initialize" {
+                    return in_session(Resp::json(200, &body("mcp-initialize")));
+                }
+                let Some((name, arguments)) = called(req) else {
+                    return Resp::empty(202);
+                };
+                if req.header("mcp-session-id") != Some(MCP_SESSION) {
+                    return Resp::recorded("mcp-404-session-gone");
+                }
+                tool(&name, &arguments).unwrap_or_else(|| match name.as_str() {
+                    "t3_environment_links" => Resp::recorded("mcp-links"),
+                    "t3_project_list" => Resp::recorded("mcp-project-list"),
+                    _ if arguments.get("statuses").is_some() => {
+                        Resp::recorded("mcp-thread-list-live")
+                    }
+                    _ => Resp::recorded("mcp-thread-list"),
+                })
+            }
+            _ => others(req),
+        }
+    });
+}
+
+/// keeper connected, T3's command line making a code for the list, and the
+/// recorded answers.
+async fn linked() -> (Scene, T3Server, Arc<Mutex<Said>>) {
+    let (scene, provider) = connected().await;
+    let code = fixture("mcp-cli-pairing-create")["stdout"].to_string();
+    scene.cli_says("pairing", &code, 0);
+    let said = Arc::new(Mutex::new(Said::default()));
+    script(&scene, &said, |_, _| None);
+    (scene, provider, said)
+}
+
+/// [`linked`], the list switched on.
+async fn listing() -> (Scene, T3Server, Arc<Mutex<Said>>) {
+    let all = linked().await;
+    all.1.issue_list().await.expect("the list's credential");
+    all
+}
+
+/// The record of the list's credential.
+fn kept(scene: &Scene) -> Option<Value> {
+    scene
+        .secrets
+        .get(&format!("companion/{ENVIRONMENT}/list"))
+        .expect("the store")
+        .map(|text| serde_json::from_str(&text).expect("a record"))
+}
+
+fn asked(scene: &Scene, path: &str) -> Vec<Req> {
+    let requests = scene.server.requests().into_iter();
+    requests.filter(|req| req.path() == path).collect()
+}
+
+fn pairing_argv(scene: &Scene) -> Vec<String> {
+    let home = scene.home.to_string_lossy().into_owned();
+    [
+        "auth",
+        "pairing",
+        "create",
+        "--scope",
+        "orchestration:read",
+        "--ttl",
+        "5m",
+        "--label",
+        "keeper list",
+        "--json",
+        "--base-dir",
+        &home,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+// ---- The credential ---------------------------------------------------------
+
+/// Connecting takes none. Asked for, it is one code of T3's command line for
+/// reading alone, and its exchange; it is kept beside the first, which stays as
+/// it is.
+#[tokio::test]
+async fn the_list_is_read_with_a_credential_of_its_own() {
+    let (scene, provider, _) = linked().await;
+    assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+    assert_eq!(provider.links().await, Err(CompanionError::NotConnected));
+    assert!(!scene.argv().contains(&pairing_argv(&scene)));
+    assert!(asked(&scene, "/oauth/mcp/register").is_empty());
+    assert!(asked(&scene, "/mcp").is_empty());
+    let first = scene.record();
+
+    provider.issue_list().await.expect("issued");
+    assert_eq!(scene.argv().last(), Some(&pairing_argv(&scene)));
+    let register = sent(&asked(&scene, "/oauth/mcp/register")[0]);
+    assert_eq!(register, fixture("mcp-oauth-register")["request"]["body"]);
+    let decision = sent(&asked(&scene, "/oauth/mcp/decision")[0]);
+    let recorded = &fixture("mcp-oauth-decision")["request"]["body"];
+    let fields = |value: &Value| -> Vec<String> {
+        let object = value.as_object().expect("an object");
+        object.keys().cloned().collect()
+    };
+    for part in ["authorization", "decision"] {
+        assert_eq!(fields(&decision[part]), fields(&recorded[part]), "{part}");
+    }
+    assert_eq!(decision["decision"], recorded["decision"]);
+    let token = &asked(&scene, "/oauth/mcp/token")[0];
+    assert_eq!(form(token, "code").as_deref(), Some("SENTINELcode"));
+    let verifier = form(token, "code_verifier").expect("a verifier");
+    assert!((43..=128).contains(&verifier.len()));
+    for step in ["register", "decision", "token"] {
+        let request = &asked(&scene, &format!("/oauth/mcp/{step}"))[0];
+        assert_eq!(request.header("authorization"), None, "{step}");
+    }
+
+    let record = kept(&scene).expect("a record of its own");
+    assert_eq!(record["token"], json!(token_of(LIST_SESSION)));
+    assert_eq!(record["sessionId"], json!(LIST_SESSION));
+    assert_eq!(record["scopes"], json!(["orchestration:read"]));
+    assert_eq!(scene.record(), first, "the first is as it was");
+    let expires_at_ms = at(fake::NOW) + 30 * 24 * 60 * 60 * 1000;
+    let holds = ListAccess::Holds { expires_at_ms };
+    assert_eq!(provider.list_access().await, Ok(holds));
+    assert!(matches!(
+        provider.check().await,
+        Ok(GrantState::Valid { .. })
+    ));
+}
+
+/// It stands on the first: while keeper is not connected none is taken, and
+/// nothing is asked.
+#[tokio::test]
+async fn without_the_first_there_is_no_second() {
+    let scene = Scene::new();
+    let provider = scene.provider();
+    assert_eq!(
+        provider.issue_list().await,
+        Err(CompanionError::NotConnected)
+    );
+    assert!(scene.argv().is_empty());
+    assert!(asked(&scene, "/oauth/mcp/register").is_empty());
+
+    // Given back alone, the first takes the use of the second along.
+    let (_scene, provider, _) = listing().await;
+    provider.revoke().await.expect("given back");
+    assert_eq!(provider.links().await, Err(CompanionError::NotConnected));
+}
+
+/// Another scope than reading alone, more of them or fewer, is given back and
+/// refused, and nothing is kept.
+#[tokio::test]
+async fn a_token_granted_other_than_asked_is_given_back() {
+    for scope in [
+        "orchestration:read orchestration:operate",
+        "access:read",
+        "",
+    ] {
+        let (scene, provider, said) = linked().await;
+        lock(&said).scope = scope.to_owned();
+        let refused = provider.issue_list().await;
+        assert!(
+            matches!(&refused, Err(CompanionError::Refused(why))
+                if why.sentence().contains("other permissions")),
+            "{scope}: {refused:?}"
+        );
+        assert_eq!(
+            scene.argv().last(),
+            Some(&revoke_argv(&scene, LIST_SESSION)),
+            "{scope}"
+        );
+        assert_eq!(kept(&scene), None, "{scope}");
+        assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+        assert!(asked(&scene, "/mcp").is_empty(), "it is never used");
+    }
+}
+
+/// A code with other permissions is not used but ended; one whose answer is of
+/// another request is not exchanged.
+#[tokio::test]
+async fn a_code_that_is_not_what_was_asked_comes_to_nothing() {
+    let (scene, provider, _) = linked().await;
+    let mut code = fixture("mcp-cli-pairing-create")["stdout"].clone();
+    code["scopes"] = json!(["orchestration:read", "access:write"]);
+    scene.cli_says("pairing", &code.to_string(), 0);
+    assert!(provider.issue_list().await.is_err());
+    assert!(asked(&scene, "/oauth/mcp/register").is_empty());
+    let last = scene.argv().pop().expect("a command");
+    assert_eq!(last[..3], ["auth", "pairing", "revoke"]);
+    assert_eq!(kept(&scene), None);
+
+    let (scene, provider, said) = linked().await;
+    lock(&said).state = Some("another".to_owned());
+    assert_eq!(provider.issue_list().await, Err(CompanionError::Protocol));
+    assert!(asked(&scene, "/oauth/mcp/token").is_empty());
+    let last = scene.argv().pop().expect("a command");
+    assert_eq!(last[..3], ["auth", "pairing", "revoke"]);
+}
+
+/// A token that does not say whose session it is could not be ended later: it is
+/// given back at once, by itself.
+#[tokio::test]
+async fn a_token_without_a_session_is_given_back_at_once() {
+    let (scene, provider, said) = linked().await;
+    lock(&said).token = Some("no-claims-in-it".to_owned());
+    assert_eq!(provider.issue_list().await, Err(CompanionError::Protocol));
+    let ended = asked(&scene, "/oauth/mcp/revoke");
+    assert_eq!(form(&ended[0], "token").as_deref(), Some("no-claims-in-it"));
+    assert_eq!(kept(&scene), None);
+}
+
+/// A store that keeps the first and not the second: the second is ended.
+struct NoList(Arc<keeper_testkit::companion::MemorySecrets>);
+
+impl Secrets for NoList {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+        if key.ends_with("/list") {
+            return Err(SecretError("locked".to_owned()));
+        }
+        self.0.set(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        self.0.delete(key)
+    }
+}
+
+#[tokio::test]
+async fn a_token_the_store_does_not_keep_is_given_back() {
+    let (scene, first, _) = linked().await;
+    let provider = T3Server::with(
+        crate::Config {
+            secrets: Arc::new(NoList(Arc::clone(&scene.secrets))),
+            ..first.inner().config.clone()
+        },
+        first.inner().timing,
+        first.inner().uid,
+        Arc::clone(&first.inner().sockets),
+    );
+    let refused = provider.issue_list().await;
+    assert!(
+        matches!(&refused, Err(CompanionError::Refused(why))
+            if why.sentence().contains("did not keep")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        scene.argv().last(),
+        Some(&revoke_argv(&scene, LIST_SESSION))
+    );
+    assert_eq!(kept(&scene), None);
+}
+
+/// The person took it back in T3: `/mcp` answers 401, its token is dropped and
+/// sent no more, none is taken anew, and the first is as it was.
+#[tokio::test]
+async fn one_taken_back_in_t3_is_dropped_and_not_taken_again() {
+    let (scene, provider, said) = listing().await;
+    script(&scene, &said, |_, _| {
+        Some(Resp::recorded("mcp-401-revoked"))
+    });
+    assert_eq!(provider.links().await, Err(CompanionError::Revoked));
+    assert_eq!(provider.list_access().await, Ok(ListAccess::Revoked));
+    let record = kept(&scene).expect("the tombstone");
+    assert_eq!(
+        (&record["token"], &record["revoked"]),
+        (&json!(null), &json!(true))
+    );
+    let before = asked(&scene, "/mcp").len();
+    assert_eq!(provider.links().await, Err(CompanionError::Revoked));
+    assert_eq!(asked(&scene, "/mcp").len(), before);
+    let codes = |scene: &Scene| {
+        let argv = scene.argv().into_iter();
+        argv.filter(|one| *one == pairing_argv(scene)).count()
+    };
+    assert_eq!(codes(&scene), 1);
+    assert!(provider.snapshot().await.is_ok(), "the first still holds");
+
+    // Switched on again it is another one.
+    script(&scene, &said, |_, _| None);
+    lock(&said).session = "list-session-2".to_owned();
+    provider.issue_list().await.expect("issued");
+    assert_eq!(codes(&scene), 2);
+    assert!(provider.links().await.is_ok());
+}
+
+/// Within three days of its end another is taken in its place, and the former
+/// ended; before that nothing is.
+#[tokio::test]
+async fn it_is_taken_anew_in_its_last_days() {
+    let (scene, provider, said) = listing().await;
+    lock(&said).session = "list-session-2".to_owned();
+    scene.clock.advance(26 * 24 * 60 * 60 * 1000);
+    let argv = scene.argv().len();
+    provider.list_access().await.expect("holds");
+    assert_eq!(scene.argv().len(), argv);
+    scene.clock.advance(24 * 60 * 60 * 1000 + 1);
+    let held = provider.list_access().await;
+    let expires_at_ms = at(fake::NOW) + (27 + 30) * 24 * 60 * 60 * 1000 + 1;
+    assert_eq!(held, Ok(ListAccess::Holds { expires_at_ms }));
+    assert_eq!(kept(&scene).expect("kept")["sessionId"], "list-session-2");
+    let ran = &scene.argv()[argv..];
+    assert_eq!(ran[0], pairing_argv(&scene));
+    assert_eq!(ran[1], revoke_argv(&scene, LIST_SESSION));
+}
+
+/// The renewal fails: the one that is held holds for as long as T3 said, and the
+/// next try, which runs T3's command line, is ten minutes later.
+#[tokio::test]
+async fn a_renewal_that_fails_leaves_what_still_holds() {
+    let (scene, provider, said) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    let expires_at_ms = at(fake::NOW) + 30 * day;
+    scene.cli_says("pairing", "", 1);
+    scene.clock.advance(28 * day);
+    let argv = scene.argv().len();
+    let held = Ok(ListAccess::Holds { expires_at_ms });
+    assert_eq!(provider.list_access().await, held);
+    let tried = scene.argv().len();
+    assert!(tried > argv);
+    assert_eq!(provider.list_access().await, held);
+    assert_eq!(scene.argv().len(), tried, "not again at once");
+    provider.links().await.expect("it works");
+
+    // The command line answers again.
+    let code = fixture("mcp-cli-pairing-create")["stdout"].to_string();
+    scene.cli_says("pairing", &code, 0);
+    lock(&said).session = "list-session-2".to_owned();
+    scene.clock.advance(11 * 60 * 1000);
+    provider.list_access().await.expect("renewed");
+    assert_eq!(kept(&scene).expect("kept")["sessionId"], "list-session-2");
+
+    // Ran out with none in its place, it is not known to be off.
+    let (scene, provider, _) = listing().await;
+    scene.cli_says("pairing", "", 1);
+    scene.clock.advance(31 * day);
+    for _ in 0..2 {
+        assert!(provider.list_access().await.is_err());
+    }
+    assert!(kept(&scene).is_some());
+}
+
+/// Disconnected, nobody asks for the list any more: what it owes T3 is tried again
+/// with what keeper's first owes.
+#[tokio::test]
+async fn what_disconnecting_owes_is_tried_again() {
+    let (scene, provider, _) = listing().await;
+    scene.cli_says("revoke", "", 1);
+    let list = json!([{ "sessionId": LIST_SESSION }, { "sessionId": SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    assert!(provider.revoke_list().await.is_err());
+    assert!(provider.revoke().await.is_err());
+    assert!(kept(&scene).is_some());
+    scene.cli_says("revoke", "", 0);
+    for _ in 0..3 {
+        scene.clock.advance(11 * 60 * 1000);
+        let _ = provider.check().await;
+    }
+    assert_eq!(
+        kept(&scene),
+        None,
+        "the list's session is still owed its end"
+    );
+}
+
+/// The switch off ends its session in T3 and forgets the token; the first stays.
+/// Where none is held nothing is asked, and it is no failure.
+#[tokio::test]
+async fn it_is_given_back() {
+    let (scene, provider, _) = listing().await;
+    provider.revoke_list().await.expect("given back");
+    assert_eq!(
+        scene.argv().last(),
+        Some(&revoke_argv(&scene, LIST_SESSION))
+    );
+    assert_eq!(kept(&scene), None);
+    assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+    assert_eq!(scene.record().expect("the first")["sessionId"], SESSION);
+    let argv = scene.argv().len();
+    provider.revoke_list().await.expect("nothing to give back");
+    assert_eq!(scene.argv().len(), argv);
+
+    // T3 could not be told: the session is owed its end, and is tried again.
+    let (scene, provider, _) = listing().await;
+    scene.cli_says("revoke", "", 1);
+    let list = json!([{ "sessionId": LIST_SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    assert!(provider.revoke_list().await.is_err());
+    let record = kept(&scene).expect("what is owed");
+    assert_eq!(record["token"], json!(null));
+    assert_eq!(record["owed"][0]["sessionId"], LIST_SESSION);
+    assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+    scene.cli_says("revoke", "", 0);
+    scene.clock.advance(11 * 60 * 1000);
+    assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+    assert_eq!(kept(&scene), None);
+}
+
+// ---- What `/mcp` answers ----------------------------------------------------
+
+/// The recorded links: what each is called and how it stands, and none of its
+/// addresses. A status keeper does not know is left to the machine's list.
+#[tokio::test]
+async fn the_recorded_links_are_told_apart() {
+    let (scene, provider, said) = listing().await;
+    for (name, state) in [
+        ("mcp-links", LinkState::Answers),
+        ("mcp-links-unreachable", LinkState::Silent),
+        ("mcp-links-expired", LinkState::Expired),
+    ] {
+        script(&scene, &said, move |_, _| Some(Resp::recorded(name)));
+        let links = provider.links().await.expect(name);
+        assert_eq!(links.len(), 1, "{name}");
+        assert_eq!(links[0].environment_id, BIRCH);
+        assert_eq!(links[0].label, "birch");
+        assert_eq!(links[0].state, state, "{name}");
+        assert!(links[0].expires_at_ms.is_some());
+        assert!(!format!("{links:?}").contains("127.0.0.1"), "{links:?}");
+    }
+    script(&scene, &said, |_, _| {
+        Some(tells(&json!({ "links": [
+            { "environmentId": "a", "label": "x".repeat(5_000), "status": "napping" },
+            { "environmentId": "../b", "label": "no id" },
+            { "environmentId": ENVIRONMENT, "label": "this device" },
+        ] })))
+    });
+    let links = provider.links().await.expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].state, LinkState::Answers);
+    assert_eq!(links[0].label.len(), 300);
+    // No list, and an answer that is none.
+    script(&scene, &said, |_, _| Some(tells(&json!({ "peers": [] }))));
+    assert_eq!(provider.links().await, Err(CompanionError::Protocol));
+    script(&scene, &said, |_, _| Some(refuses()));
+    assert_eq!(provider.links().await, Err(CompanionError::Protocol));
+}
+
+/// The recorded list of a machine: who waits, who works, its projects by title
+/// and by their folder's last name.
+#[tokio::test]
+async fn the_recorded_list_of_a_machine_is_read() {
+    let (scene, provider, _) = listing().await;
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    assert!(list.complete);
+    let row = |title: &str| {
+        let row = list.threads.iter().find(|row| row.title == title);
+        row.expect(title).clone()
+    };
+    for title in ["Asks a question", "Asks for approval"] {
+        assert_eq!(row(title).pending, Some(Pending::Unsaid), "{title}");
+        assert_eq!(row(title).request_id, None);
+    }
+    assert!(row("Works on").active && row("Works on").pending.is_none());
+    assert!(!row("Is quiet").active);
+    assert!(list.threads.iter().all(|row| row.updated_at_ms > 0));
+    assert!(list.threads.iter().all(|row| row.last_error.is_none()));
+    assert_eq!(list.projects[0].title, "Garden");
+    assert_eq!(list.projects[0].workspace_root.as_deref(), Some("garden"));
+
+    let live = provider.linked_threads(BIRCH, true).await.expect("live");
+    assert_eq!(live.threads.len(), 3);
+    assert!(live.projects.is_empty());
+    let requests = asked(&scene, "/mcp");
+    let arguments: Vec<Value> = requests
+        .iter()
+        .filter_map(|req| called(req).filter(|(name, _)| name == "t3_thread_list"))
+        .map(|(_, arguments)| arguments)
+        .collect();
+    let recorded = |name: &str| fixture(name)["request"]["body"]["params"]["arguments"].clone();
+    assert_eq!(arguments[0], recorded("mcp-thread-list"));
+    assert_eq!(arguments[1], recorded("mcp-thread-list-live"));
+}
+
+/// Of a row only what is shown is taken: a subagent's by the one it works for,
+/// a status keeper does not know as one at rest, a text cut short, a folder of
+/// another system by its last name.
+#[tokio::test]
+async fn a_row_of_another_machine_is_read_with_care() {
+    let (scene, provider, said) = listing().await;
+    script(&scene, &said, |name, _| {
+        Some(tells(&if name == "t3_project_list" {
+            json!({ "projects": [{ "id": "p", "title": "P", "workspaceRoot": "C:\\work\\meadow\\" }],
+                    "nextCursor": null })
+        } else {
+            json!({ "threads": [
+                { "threadId": "t1", "title": "y".repeat(5_000), "status": "dreaming",
+                  "updatedAt": "2026-12-22T10:00:00.000Z", "pinned": true, "settled": true,
+                  "settledAt": "2026-12-22T10:00:00.000Z", "group": { "id": "g", "name": "G" },
+                  "lastError": "SENTINEL", "link": "[y](t3-thread://v2/a/b)" },
+                { "threadId": "t2", "status": "running", "relationshipToParent": "subagent",
+                  "parentThreadId": "t1", "waitingForInput": true },
+                { "threadId": "t3", "relationshipToParent": "fork", "parentThreadId": "t1" },
+                { "title": "no id" }, { "threadId": ".." }, 7,
+            ], "nextCursor": null, "total": 6 })
+        }))
+    });
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    let ids: Vec<&str> = list.threads.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["t1", "t2", "t3"]);
+    let [first, second, third] = &list.threads[..] else {
+        panic!("three rows");
+    };
+    assert_eq!(first.title.len(), 300);
+    assert!(!first.active && first.settled && first.pinned_at_ms.is_some());
+    assert_eq!(first.group.as_ref().expect("a group").name, "G");
+    assert_eq!(first.last_error, None);
+    assert_eq!(second.subagent_of.as_deref(), Some("t1"));
+    assert_eq!(second.pending, Some(Pending::Unsaid));
+    assert_eq!(
+        third.subagent_of, None,
+        "a fork is a conversation of its own"
+    );
+    assert_eq!(list.projects[0].workspace_root.as_deref(), Some("meadow"));
+}
+
+/// An id or a status without an end is not kept: each is copied with every page.
+#[tokio::test]
+async fn no_id_of_another_machine_is_longer_than_an_id() {
+    let (scene, provider, said) = listing().await;
+    let long = "x".repeat(100_000);
+    let ids = long.clone();
+    script(&scene, &said, move |name, _| {
+        Some(tells(&if name == "t3_project_list" {
+            json!({ "projects": [{ "id": ids, "title": "P" }, { "id": "p", "title": "P" }],
+                    "nextCursor": null })
+        } else {
+            json!({ "threads": [
+                { "threadId": "t1", "projectId": ids, "status": ids,
+                  "group": { "id": ids, "name": "G" } },
+                { "threadId": "t2", "relationshipToParent": "subagent", "parentThreadId": ids },
+            ], "nextCursor": null })
+        }))
+    });
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    let kept = format!("{list:?}");
+    assert!(!kept.contains(&long[..100]), "{} bytes", kept.len());
+    assert_eq!(list.projects.len(), 1);
+    assert_eq!(list.threads[0].group, None);
+}
+
+/// Pages are followed to the last; a list without an end is cut, and says so.
+#[tokio::test]
+async fn a_long_list_is_read_in_pages_and_cut_at_a_limit() {
+    // T3 ends a page long before the rows asked for.
+    let cut = fixture("mcp-thread-list-cut");
+    assert!(cut["rows"].as_u64() < Some(100) && cut["nextCursor"].is_u64());
+
+    let (scene, provider, said) = listing().await;
+    let pages = Arc::new(AtomicUsize::new(0));
+    let page = |arguments: &Value, rows: usize| {
+        let from = arguments["cursor"].as_u64().unwrap_or(0);
+        let threads: Vec<Value> = (0..rows)
+            .map(|n| json!({ "threadId": format!("t{from}-{n}"), "status": "idle" }))
+            .collect();
+        (from, threads)
+    };
+    let counted = Arc::clone(&pages);
+    script(&scene, &said, move |name, arguments| {
+        (name == "t3_thread_list").then(|| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let (from, threads) = page(arguments, 36);
+            let next = if from < 72 {
+                json!(from + 36)
+            } else {
+                json!(null)
+            };
+            tells(&json!({ "threads": threads, "nextCursor": next }))
+        })
+    });
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    assert_eq!((list.threads.len(), list.complete), (108, true));
+    assert_eq!(pages.swap(0, Ordering::SeqCst), 3);
+
+    for (rows, most) in [(36, 12), (3, 12), (90, 5)] {
+        let counted = Arc::clone(&pages);
+        script(&scene, &said, move |name, arguments| {
+            let (from, threads) = page(arguments, rows);
+            (name == "t3_thread_list").then(|| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tells(&json!({ "threads": threads, "nextCursor": from + 1 }))
+            })
+        });
+        let list = provider.linked_threads(BIRCH, true).await.expect("rows");
+        assert!(!list.complete);
+        assert!(list.threads.len() <= 400, "{}", list.threads.len());
+        assert_eq!(pages.swap(0, Ordering::SeqCst), most, "{rows} rows a page");
+    }
+}
+
+/// A refused list is asked of nobody's sentence: the socket's own word says why.
+#[tokio::test]
+async fn why_a_machine_gives_no_list_is_the_sockets_word() {
+    let (scene, provider, said) = listing().await;
+    script(&scene, &said, |_, _| Some(refuses()));
+    for (name, error) in [
+        (
+            "ws-linked-thread-unreachable",
+            CompanionError::PeerUnreachable,
+        ),
+        ("ws-linked-thread-expired", CompanionError::LinkExpired),
+        ("ws-linked-thread-rejected", CompanionError::LinkRefused),
+        // It answers over its link, and gives no list all the same.
+        ("ws-linked-thread-not-found", CompanionError::LinkTooOld),
+    ] {
+        let exit = fixture(name)[1]["frame"]["exit"].clone();
+        scene.server.on_ws(move |ws| {
+            while let Some(frame) = ws.request() {
+                assert_eq!(frame["tag"], "peerLinks.subscribeThread");
+                ws.send(&json!({ "_tag": "Exit", "requestId": frame["id"], "exit": exit }));
+            }
+        });
+        let answer = provider.linked_threads(BIRCH, true).await;
+        assert_eq!(answer, Err(error), "{name}");
+    }
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.request() {
+            let error = json!({ "reason": "incompatible", "message": "Update it." });
+            let exit = json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] });
+            ws.send(&json!({ "_tag": "Exit", "requestId": frame["id"], "exit": exit }));
+        }
+    });
+    let answer = provider.linked_threads(BIRCH, true).await;
+    assert_eq!(answer, Err(CompanionError::LinkTooOld));
+    // Another's id is no segment of an address, and nothing is asked with it.
+    let before = asked(&scene, "/mcp").len();
+    let answer = provider.linked_threads("../x", true).await;
+    assert_eq!(answer, Err(CompanionError::LinkNotPaired));
+    assert_eq!(asked(&scene, "/mcp").len(), before);
+}
+
+/// T3 forgets its sessions of `/mcp` when it starts anew: another is opened, once,
+/// and used for what follows.
+#[tokio::test]
+async fn a_session_that_is_gone_is_opened_again_once() {
+    let (scene, provider, said) = listing().await;
+    provider.links().await.expect("links");
+    provider.links().await.expect("links");
+    let opened = |scene: &Scene| {
+        let requests = asked(scene, "/mcp");
+        let hello = requests
+            .iter()
+            .filter(|r| sent(r)["method"] == "initialize");
+        hello.count()
+    };
+    assert_eq!(opened(&scene), 1, "one session for both");
+    let hello = &asked(&scene, "/mcp")[0];
+    assert_eq!(sent(hello)["params"]["protocolVersion"], "2025-06-18");
+    assert_eq!(hello.header("mcp-session-id"), None);
+
+    let gone = Arc::new(AtomicUsize::new(1));
+    let left = Arc::clone(&gone);
+    script(&scene, &said, move |_, _| {
+        let now = left.load(Ordering::SeqCst);
+        left.store(now.saturating_sub(1), Ordering::SeqCst);
+        (now > 0).then(|| Resp::recorded("mcp-404-session-gone"))
+    });
+    provider.links().await.expect("links after a restart");
+    assert_eq!(opened(&scene), 2);
+    // One that is always gone ends the call.
+    gone.store(usize::MAX, Ordering::SeqCst);
+    let before = asked(&scene, "/mcp").len();
+    assert_eq!(provider.links().await, Err(CompanionError::Protocol));
+    assert_eq!(asked(&scene, "/mcp").len() - before, 4);
+}
+
+/// The answer may come as text, or as an event of a stream among others.
+#[tokio::test]
+async fn an_answer_is_read_in_each_of_its_forms() {
+    let (scene, provider, said) = listing().await;
+    let links = fixture("mcp-links")["response"]["body"]["result"]["structuredContent"].clone();
+    let text = json!({ "jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{ "type": "text", "text": links.to_string() }] } });
+    let said_as_text = text.clone();
+    script(&scene, &said, move |_, _| {
+        Some(Resp::json(200, &said_as_text))
+    });
+    assert_eq!(provider.links().await.expect("text").len(), 1);
+
+    let stream = |answer: &Value| {
+        let log = json!({ "jsonrpc": "2.0", "method": "notifications/message", "params": {} });
+        Resp {
+            status: 200,
+            headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+            body: format!("event: message\ndata: {log}\n\nevent: message\ndata: {answer}\n\n")
+                .into_bytes(),
+        }
+    };
+    let event = stream(&text);
+    script(&scene, &said, move |_, _| Some(event.clone()));
+    assert_eq!(provider.links().await.expect("a stream").len(), 1);
+
+    // The answer to another request is none.
+    let mut other = text;
+    other["id"] = json!(2);
+    for resp in [
+        Resp::json(200, &other),
+        stream(&other),
+        Resp::json(
+            200,
+            &json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -1 } }),
+        ),
+        Resp::json(200, &json!([])),
+    ] {
+        script(&scene, &said, move |_, _| Some(resp.clone()));
+        assert_eq!(provider.links().await, Err(CompanionError::Protocol));
+    }
+    script(&scene, &said, |_, _| {
+        Some(Resp::redirect("http://127.0.0.1:1/"))
+    });
+    assert_eq!(provider.links().await, Err(CompanionError::NotYours));
+}
+
+/// How many machines are left out keeper's first credential may count; the
+/// second is not needed, nor asked for.
+#[tokio::test]
+async fn the_machines_left_out_are_counted_with_the_first() {
+    let (scene, provider, _) = linked().await;
+    let exit = fixture("ws-peer-links-names")[1]["frame"]["exit"].clone();
+    scene.server.on_ws(move |ws| {
+        while let Some(frame) = ws.request() {
+            assert_eq!(frame["tag"], "peerLinks.names");
+            ws.send(&json!({ "_tag": "Exit", "requestId": frame["id"], "exit": exit }));
+        }
+    });
+    assert_eq!(provider.other_machines().await, Ok(1));
+    assert_eq!(kept(&scene), None);
+}
+
+// ---- What it may reach ------------------------------------------------------
+
+/// The list of tools is closed: three, none of which answers a text. Whatever
+/// keeper asks of the machines, it calls no other, and never asks which there are.
+#[tokio::test]
+async fn keeper_calls_three_tools_and_no_other() {
+    assert_eq!(
+        Tool::ALL.map(Tool::name),
+        ["t3_environment_links", "t3_thread_list", "t3_project_list"]
+    );
+    let (scene, provider, _) = listing().await;
+    provider.links().await.expect("links");
+    provider.linked_threads(BIRCH, true).await.expect("live");
+    provider.linked_threads(BIRCH, false).await.expect("whole");
+    let bearer = format!("Bearer {}", token_of(LIST_SESSION));
+    for req in scene.server.requests() {
+        let carries = req.header("authorization") == Some(bearer.as_str());
+        assert_eq!(carries, req.path() == "/mcp", "{}", req.path());
+        // The first is not sent there, nor to T3's sign-in.
+        if req.path() == "/mcp" || req.path().starts_with("/oauth") {
+            let first = format!("Bearer {TOKEN}");
+            assert_ne!(req.header("authorization"), Some(first.as_str()));
+        }
+        if req.path() != "/mcp" {
+            continue;
+        }
+        match sent(&req)["method"].as_str() {
+            Some("initialize" | "notifications/initialized") => {}
+            Some("tools/call") => {
+                let (name, _) = called(&req).expect("a call");
+                assert!(Tool::ALL.iter().any(|tool| tool.name() == name), "{name}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// INV-4 for the second credential: its token, the code it came of and what
+/// proves who asked are in no log at any level, no `Debug` and no argv; and the
+/// titles of another machine's conversations are in no log either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lists_token_appears_nowhere_but_the_wire() {
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .try_init()
+        .expect("the only subscriber in this process");
+    tracing::trace!("the log is listened to");
+
+    let (scene, provider, said) = linked().await;
+    let mut code = fixture("mcp-cli-pairing-create")["stdout"].clone();
+    code["credential"] = json!("SENTINELpairing");
+    scene.cli_says("pairing", &code.to_string(), 0);
+    script(&scene, &said, |name, _| {
+        (name == "t3_thread_list")
+            .then(|| tells(&json!({ "threads": [{ "threadId": "t1", "title": "SENTINELtitle" }] })))
+    });
+    let mut printed = vec![
+        format!("{:?}", provider.issue_list().await),
+        format!("{:?}", provider.list_access().await),
+        format!("{:?}", provider.links().await),
+    ];
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    assert_eq!(list.threads[0].title, "SENTINELtitle");
+    script(&scene, &said, |_, _| Some(refuses()));
+    printed.push(format!("{:?}", provider.linked_threads(BIRCH, true).await));
+    script(&scene, &said, |_, _| {
+        Some(Resp::recorded("mcp-401-revoked"))
+    });
+    printed.push(format!("{:?}", provider.links().await));
+    printed.push(format!("{:?}", provider.revoke_list().await));
+
+    let secret = |text: &str| text.contains("SENTINEL") || text.contains(&token_of(LIST_SESSION));
+    for text in &printed {
+        assert!(!secret(text), "{text}");
+    }
+    for argv in scene.argv() {
+        assert!(!argv.iter().any(|arg| secret(arg)), "{argv:?}");
+    }
+    let log = String::from_utf8_lossy(&lock(&sink.0)).into_owned();
+    assert!(log.contains("the log is listened to"));
+    let leaks: Vec<&str> = log.lines().filter(|line| secret(line)).collect();
+    assert!(leaks.is_empty(), "{leaks:#?}");
+    let bearer = format!("Bearer {}", token_of(LIST_SESSION));
+    let mut carried = asked(&scene, "/mcp").into_iter();
+    assert!(carried.any(|req| req.header("authorization") == Some(bearer.as_str())));
+}
+
+/// What was probed held: each claim keeper stands on, by the recording.
+#[test]
+fn every_claim_of_the_recording_held() {
+    let claims = fixture("claims-linked");
+    let claims = claims.as_array().expect("claims");
+    assert!(claims.len() >= 26);
+    assert!(claims.iter().all(|claim| claim["held"] == true));
+}

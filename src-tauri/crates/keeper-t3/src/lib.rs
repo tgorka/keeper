@@ -17,9 +17,11 @@
 //! (which files are the person's), [`peer`] (whose program took a
 //! connection), [`http`] (the reads), [`socket`] (the WebSocket on a thread
 //! of its own), [`cli`] (T3's command line), [`credential`] (keeper's
-//! credential in its secret store), [`decode`] (the wire's fields keeper
-//! reads, protocol note §6), [`limits`] (the most keeper takes) and
-//! [`watch`] (the shell stream, reconnecting).
+//! credential in its secret store), [`mcp`] and [`list_credential`] (the
+//! conversations of linked machines, as this device's T3 lists them, and the
+//! second credential that takes), [`decode`] (the wire's fields keeper reads,
+//! protocol note §6), [`limits`] (the most keeper takes) and [`watch`] (the
+//! shell stream, reconnecting).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,9 +33,9 @@ use std::time::Duration;
 
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
-    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, SpeechFault,
-    SpeechRequest, SpeechStatus, ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace,
-    WindowSession, WindowTarget, WorkflowsWatchEvent,
+    GrantState, LinkedThreads, ListAccess, Organize, Page, Refusal, Secrets, ServerFacts,
+    ServerLink, Snapshot, SpeechFault, SpeechRequest, SpeechStatus, ThreadWatchEvent, Transcript,
+    WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget, WorkflowsWatchEvent,
 };
 use serde_json::{json, Value};
 
@@ -43,6 +45,8 @@ mod decode;
 mod discover;
 mod http;
 mod limits;
+mod list_credential;
+mod mcp;
 mod peer;
 pub mod rooms;
 mod socket;
@@ -53,7 +57,7 @@ mod trust;
 mod watch;
 mod workflows_watch;
 
-use credential::Credential;
+use credential::{Asked, Credential};
 use discover::Found;
 use peer::Sockets;
 
@@ -158,6 +162,8 @@ pub(crate) struct Timing {
     /// One local speech transcription request (CPU models on a slow laptop
     /// can take longer than an ordinary metadata read).
     pub transcribe: Duration,
+    /// One request to `/mcp`, whole: the machine asked may be far away.
+    pub mcp: Duration,
     /// One run of T3's command line.
     pub cli: Duration,
     /// A socket's opening, whole: the TCP connect, the check of who took
@@ -189,6 +195,7 @@ impl Default for Timing {
             check: Duration::from_secs(10),
             request: Duration::from_secs(30),
             transcribe: Duration::from_secs(120),
+            mcp: Duration::from_secs(15),
             cli: Duration::from_secs(8),
             connect: Duration::from_secs(5),
             tick: Duration::from_millis(200),
@@ -221,19 +228,42 @@ pub(crate) struct Inner {
     place_memo: std::sync::Mutex<Option<MemoFound>>,
     /// When `check` tries again to end what is owed an end
     /// ([`credential::Owed`]).
-    owed_at_ms: AtomicU64,
+    owed_at_ms: [AtomicU64; 2],
+    /// Before when the list's credential is not renewed again: the last try failed.
+    renew_list_at_ms: AtomicU64,
+    /// The session of `/mcp` keeper uses. No credential.
+    mcp: std::sync::Mutex<Option<mcp::Session>>,
     /// What is owed an end and the store did not keep, by environment id. No
     /// credential.
     unkept: std::sync::Mutex<BTreeMap<String, Vec<credential::Owed>>>,
 }
 
 impl Inner {
-    fn owed_again(&self, at_ms: u64) {
-        self.owed_at_ms.store(at_ms, Ordering::Release);
+    fn owed_at(&self, asked: Asked) -> &AtomicU64 {
+        match asked {
+            Asked::First => &self.owed_at_ms[0],
+            Asked::List => &self.owed_at_ms[1],
+        }
     }
 
-    fn owed_due(&self, now_ms: u64) -> bool {
-        self.owed_at_ms.load(Ordering::Acquire) <= now_ms
+    fn owed_again(&self, asked: Asked, at_ms: u64) {
+        self.owed_at(asked).store(at_ms, Ordering::Release);
+    }
+
+    fn owed_due(&self, asked: Asked, now_ms: u64) -> bool {
+        self.owed_at(asked).load(Ordering::Acquire) <= now_ms
+    }
+
+    fn renews_list_at(&self) -> u64 {
+        self.renew_list_at_ms.load(Ordering::Acquire)
+    }
+
+    fn renew_list_at(&self, at_ms: u64) {
+        self.renew_list_at_ms.store(at_ms, Ordering::Release);
+    }
+
+    fn mcp(&self) -> MutexGuard<'_, Option<mcp::Session>> {
+        self.mcp.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn unkept(&self) -> MutexGuard<'_, BTreeMap<String, Vec<credential::Owed>>> {
@@ -308,7 +338,9 @@ impl T3Server {
                 credentials: Arc::default(),
                 last_environment: std::sync::Mutex::default(),
                 place_memo: std::sync::Mutex::default(),
-                owed_at_ms: AtomicU64::new(0),
+                owed_at_ms: Default::default(),
+                renew_list_at_ms: AtomicU64::new(0),
+                mcp: std::sync::Mutex::default(),
                 unkept: std::sync::Mutex::default(),
             }),
         }
@@ -485,16 +517,8 @@ impl T3Server {
             .load(&found.facts.environment_id)
             .await?
             .ok_or(CompanionError::NotConnected)?;
-        if record.revoked {
-            return Err(CompanionError::Revoked);
-        }
-        if record.expires_at_ms <= self.now_ms() {
-            return Err(CompanionError::NotConnected);
-        }
-        let (Some(token), Some(session_id)) = (record.token, record.session_id) else {
-            return Err(CompanionError::NotConnected);
-        };
-        Ok((found, Credential { token, session_id }))
+        let credential = record.credential(self.now_ms())?;
+        Ok((found, credential))
     }
 
     /// An HTTP read with the credential, as JSON.
@@ -1135,6 +1159,35 @@ impl CompanionServer for T3Server {
         Box::pin(self.window_end())
     }
 
+    fn list_access(&self) -> BoxFuture<'_, Result<ListAccess, CompanionError>> {
+        Box::pin(bounded(self.inner.timing.check, self.list_held()))
+    }
+
+    fn issue_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(self.issue_list_grant())
+    }
+
+    fn revoke_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(self.revoke_list_grant())
+    }
+
+    fn other_machines(&self) -> BoxFuture<'_, Result<u32, CompanionError>> {
+        Box::pin(self.linked_names())
+    }
+
+    fn links(&self) -> BoxFuture<'_, Result<Vec<ServerLink>, CompanionError>> {
+        Box::pin(self.linked_machines())
+    }
+
+    fn linked_threads(
+        &self,
+        environment_id: &str,
+        live_only: bool,
+    ) -> BoxFuture<'_, Result<LinkedThreads, CompanionError>> {
+        let environment_id = environment_id.to_owned();
+        Box::pin(async move { self.linked_threads_of(&environment_id, live_only).await })
+    }
+
     fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
         Box::pin(self.local_speech_status())
     }
@@ -1151,5 +1204,7 @@ impl CompanionServer for T3Server {
 // Unix: a shell script, file modes, the owner of a file.
 #[cfg(all(test, unix))]
 mod live;
+#[cfg(all(test, unix))]
+mod live_linked;
 #[cfg(all(test, unix))]
 mod tests;

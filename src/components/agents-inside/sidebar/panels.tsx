@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { machineOf, machineSays, othersSay } from "@/lib/companion-rows";
+import { conversationKey, isNamed, targetOf } from "@/lib/conversation-key";
 import { logFailure } from "@/lib/failure";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
@@ -131,7 +133,8 @@ function useSavedNode(row: ThreadRowVm): SavedNodeResolution | null {
   const [found, setFound] = useState<SavedNodeResolution | null>(null);
   const latest = useRef(row);
   latest.current = row;
-  const { id, saved } = row;
+  const { saved } = row;
+  const id = conversationKey(row);
   // By what it is saved as: the companion answers with new rows many times a minute.
   // biome-ignore lint/correctness/useExhaustiveDependencies: another conversation is another look.
   useEffect(() => {
@@ -168,12 +171,15 @@ export function ThreadDetails({
   /** The companion answers: only then can anything be changed in it. */
   live: boolean;
 }) {
-  const others = useOtherPlaces();
+  const { here } = row.machine;
+  const machine = machineOf(row);
+  // Another machine's conversation opens in keeper, on the stone or in the whole window.
+  const others = useOtherPlaces().filter((one) => here || one !== "window");
   const pinned = usePinnedCompanion((s) => s.pinned);
-  const off = useCompanion((s) => s.acting.includes(row.id));
+  const off = useCompanion((s) => s.acting.includes(conversationKey(row)));
   const saves = useCompanion((s) => s.status?.history !== "not_chosen");
   const node = useSavedNode(row);
-  const quick = pinned?.threadId === row.id;
+  const quick = here && pinned !== null && isNamed(row, pinned);
   const title = threadTitle(row);
   const change = (id: OrganizeChange, until?: number) => {
     void organize(row, id, until).then((done) => {
@@ -185,6 +191,7 @@ export function ThreadDetails({
     <Act key={id} id={id} icon={icon} label={label} off={off} onPress={onPress} />
   );
   const facts = [
+    ["Machine", machine],
     ["Project", projectTitle(row.project)],
     ["Group", row.group === null ? null : plain(row.group.name)],
     ["Tags", row.tags.map(plain).join(", ") || null],
@@ -217,7 +224,7 @@ export function ThreadDetails({
             id="open"
             icon={CornerUpLeft}
             label="Open conversation"
-            onPress={() => open({ threadId: row.id })}
+            onPress={() => open(targetOf(row))}
           />
           {others.map((other) => (
             <Act
@@ -225,7 +232,7 @@ export function ThreadDetails({
               id={`elsewhere-${other}`}
               icon={ELSEWHERE[other]}
               label={PLACE_WORDS[other]}
-              onPress={() => open({ threadId: row.id }, { where: other })}
+              onPress={() => open(targetOf(row), { where: other })}
             />
           ))}
         </>
@@ -247,7 +254,13 @@ export function ThreadDetails({
         />
       )}
       {!live && row.saved === null && <Say>T3 Code does not answer, so nothing opens now.</Say>}
-      {live && (
+      {machine !== null && (
+        <Say>
+          This conversation is on {machine}. keeper shows and opens it; pin, snooze, settle or
+          archive it in T3 Code there.
+        </Say>
+      )}
+      {live && here && (
         <>
           <Label>Organise</Label>
           {!archived &&
@@ -296,7 +309,7 @@ export function ThreadDetails({
             act("save", Download, "Save file", () => {
               void attempt(
                 "companion.sidebar.save",
-                () => saveConversation(row.id),
+                () => saveConversation(row),
                 "The file was not saved.",
               );
             })}
@@ -370,10 +383,19 @@ export function Filters({ rows }: { rows: readonly ThreadRowVm[] }) {
   );
 }
 
-export function Machines({ count }: { count: number | null }) {
+const activeWords = (count: number | null) =>
+  count === null ? null : `${count.toLocaleString()} active`;
+
+export function Machines({ now }: { now: number }) {
   const status = useCompanion((s) => s.status);
   const pinned = usePinnedCompanion((s) => s.pinned);
-  const here = useCompanion((s) => s.active?.environmentId ?? null);
+  const page = useCompanion((s) => s.active);
+  const here = page?.environmentId ?? null;
+  // How many are on each is known once every row was read.
+  const whole = page !== null && page.rows.length >= page.counts.active;
+  const active = (of: (row: ThreadRowVm) => boolean) =>
+    page !== null && whole ? page.rows.filter(of).length : null;
+  const left = page === null ? null : othersSay(page);
   const elsewhere =
     pinned !== null &&
     pinned.environmentId !== null &&
@@ -387,13 +409,41 @@ export function Machines({ count }: { count: number | null }) {
         <div className="min-w-0">
           <p className="font-medium">This device</p>
           <p className="text-muted-foreground text-xs">
-            {status?.connected
-              ? `T3 Code ${plain(status.version ?? "")}`.trim()
-              : "T3 Code does not answer"}
-            {count === null ? null : ` · ${count.toLocaleString()} active`}
+            {[
+              status?.connected
+                ? `T3 Code ${plain(status.version ?? "")}`.trim()
+                : "T3 Code does not answer",
+              activeWords(active(({ machine }) => machine.here)),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
         </div>
       </div>
+      {page?.machines.map((machine) => (
+        <div
+          key={machine.environmentId}
+          className="flex items-start gap-2.5 px-2.5 py-1.5 text-sm"
+          data-machine={machine.state}
+        >
+          <Monitor aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0">
+            <p className="truncate font-medium">
+              <bdi>{plain(machine.label) || "Another machine"}</bdi>
+            </p>
+            <p className="text-muted-foreground text-xs [overflow-wrap:anywhere] [unicode-bidi:plaintext]">
+              {[
+                activeWords(
+                  active(({ machine: on }) => on.environmentId === machine.environmentId),
+                ),
+                machineSays(machine, now) ?? "Linked in T3 Code",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          </div>
+        </div>
+      ))}
       {elsewhere && (
         <Act
           id="linked"
@@ -404,9 +454,10 @@ export function Machines({ count }: { count: number | null }) {
           }
         />
       )}
+      {left !== null && <Say>{left}</Say>}
       <Say>
-        keeper lists the conversations of this device alone. Those of machines you linked in T3 Code
-        are in T3 Code’s own list for now, and so is linking one.
+        You link a machine in T3 Code. Its active conversations stand in this list; the settled,
+        archived and saved ones here are this device’s alone.
       </Say>
     </section>
   );

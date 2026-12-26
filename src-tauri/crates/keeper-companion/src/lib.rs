@@ -36,6 +36,7 @@ pub mod health;
 pub mod history;
 pub mod index;
 pub mod listing;
+pub mod machines;
 pub mod notices;
 pub mod organize;
 pub mod run;
@@ -84,6 +85,15 @@ pub enum Fault {
     LinkNotPaired,
     /// The linked environment's machine did not answer (asleep or offline; `UNAVAILABLE`).
     PeerUnreachable,
+    /// The link to that environment has run out (`UNAVAILABLE`).
+    LinkExpired,
+    /// The linked environment does not take the link any more (`UNAVAILABLE`).
+    LinkRefused,
+    /// The linked environment's server does not give this (`UNAVAILABLE`).
+    LinkTooOld,
+    /// The conversation is on another machine, which keeper changes nothing on
+    /// (`REFUSED`).
+    OtherMachine,
     /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
     Speech {
         kind: speech::SpeechRefusal,
@@ -106,6 +116,10 @@ impl Fault {
             Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
             Self::LinkNotPaired => keeper_companion_api::LINK_NOT_PAIRED,
             Self::PeerUnreachable => keeper_companion_api::PEER_UNREACHABLE,
+            Self::LinkExpired => keeper_companion_api::LINK_EXPIRED,
+            Self::LinkRefused => keeper_companion_api::LINK_REFUSED,
+            Self::LinkTooOld => keeper_companion_api::LINK_TOO_OLD,
+            Self::OtherMachine => keeper_companion_api::OTHER_MACHINE,
             Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }

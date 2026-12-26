@@ -28,6 +28,10 @@ use crate::{limits, refused, Environment};
 pub(crate) const SCOPES: [&str; 2] = ["orchestration:read", "orchestration:operate"];
 /// keeper's own session's label in T3.
 pub(crate) const LABEL: &str = "keeper";
+/// What the list of the other machines is read with, and nothing else (AA/AD-11).
+pub(crate) const LIST_SCOPE: &str = "orchestration:read";
+/// The label of its session in T3.
+pub(crate) const LIST_LABEL: &str = "keeper list";
 /// The companion window's sessions' label in T3 (CO/AD-8).
 pub(crate) const WINDOW_LABEL: &str = "keeper window";
 
@@ -83,6 +87,8 @@ pub(crate) struct Issued {
 pub(crate) struct Pairing {
     pub id: String,
     pub code: Token,
+    /// What it grants, as T3 says it.
+    pub scopes: Vec<String>,
 }
 
 /// Whether `path` is a program at all, whoever owns it.
@@ -201,6 +207,25 @@ fn text(value: &Value, field: &str) -> Result<String, CompanionError> {
         .ok_or(CompanionError::Protocol)
 }
 
+fn scopes(value: &Value) -> Vec<String> {
+    value
+        .get("scopes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pairing_of(value: &Value) -> Result<Pairing, CompanionError> {
+    Ok(Pairing {
+        id: text(value, "id")?,
+        code: Token::new(text(value, "credential")?),
+        scopes: scopes(value),
+    })
+}
+
 impl Cli {
     pub fn new(program: Program, home: PathBuf, limit: Duration) -> Self {
         Self {
@@ -267,17 +292,6 @@ impl Cli {
                 "--label", LABEL, "--json",
             ])
             .await?;
-        let scopes = value
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|scopes| {
-                scopes
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
         let expires_at_ms = value
             .get("expiresAt")
             .and_then(Value::as_str)
@@ -286,7 +300,7 @@ impl Cli {
         Ok(Issued {
             token: Token::new(text(&value, "token")?),
             session_id: text(&value, "sessionId")?,
-            scopes,
+            scopes: scopes(&value),
             expires_at_ms,
         })
     }
@@ -362,10 +376,19 @@ impl Cli {
                 "--json",
             ])
             .await?;
-        Ok(Pairing {
-            id: text(&value, "id")?,
-            code: Token::new(text(&value, "credential")?),
-        })
+        pairing_of(&value)
+    }
+
+    /// `auth pairing create`: a one-time code for the list's token, for reading
+    /// alone and for five minutes.
+    pub async fn list_pairing(&self) -> Result<Pairing, CompanionError> {
+        let value = self
+            .json(&[
+                "auth", "pairing", "create", "--scope", LIST_SCOPE, "--ttl", "5m", "--label",
+                LIST_LABEL, "--json",
+            ])
+            .await?;
+        pairing_of(&value)
     }
 
     /// `auth pairing revoke <id>`: a code nobody used is worth nothing.

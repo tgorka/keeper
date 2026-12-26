@@ -4,9 +4,12 @@
  * decides one.
  */
 import { formatRoomTimestamp } from "@/lib/format-time";
+import type { LinkedMachineVm } from "@/lib/ipc/gen/LinkedMachineVm";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import { plain } from "@/lib/people/people";
 import { organizeConversation } from "@/lib/stores/companion";
 
 export const titleOf = ({ title }: ThreadRowVm) => title.trim() || "Untitled conversation";
@@ -85,6 +88,35 @@ export function says(row: ThreadRowVm, nowMs: number): string | null {
   }
 }
 
+/** What the companion calls the machine of a row; `null` for this device. */
+export const machineOf = ({ machine }: Pick<ThreadRowVm, "machine">): string | null =>
+  machine.here ? null : plain(machine.label.trim()) || "Another machine";
+
+/** From when a row is, where its machine does not answer for it. */
+export const asOf = ({ machine }: Pick<ThreadRowVm, "machine">, nowMs: number): string | null =>
+  machine.oldMs === null ? null : `as of ${formatRoomTimestamp(machine.oldMs, nowMs)}`;
+
+/** What is the matter with a machine's rows, and from when they are; `null` while all is well. */
+export function machineSays(machine: LinkedMachineVm, nowMs: number): string | null {
+  const { sentence, heardAtMs, complete, label } = machine;
+  if (sentence === null) {
+    return complete ? null : `There are more conversations on ${plain(label)} than are shown.`;
+  }
+  const from =
+    heardAtMs === null
+      ? "keeper has no list of it yet."
+      : `Its list is from ${formatRoomTimestamp(heardAtMs, nowMs)}.`;
+  return `${plain(sentence)} ${from}`;
+}
+
+/** That other machines are left out, and what to do about it; `null` while none is. */
+export const othersSay = ({ others }: Pick<ThreadsPageVm, "others">): string | null => {
+  if (others.sentence === null) return null;
+  return others.access === "on"
+    ? others.sentence
+    : `${others.sentence} You can show them in Settings › Companion.`;
+};
+
 /** How long what was done with a conversation is said, with a way back. */
 export const UNDO_MS = 8_000;
 
@@ -98,9 +130,9 @@ export const DID: Partial<Record<OrganizeChange, string>> = {
 export async function takeBack(row: ThreadRowVm, change: OrganizeChange): Promise<string | null> {
   const back = change === "archive" ? "unarchive" : row.pinned ? "pin" : "unsettle";
   const until = change === "archive" ? null : row.snoozedUntilMs;
-  let refused = await organizeConversation(row.id, back);
+  let refused = await organizeConversation(row, back);
   if (refused === null && until !== null && until > Date.now()) {
-    refused = await organizeConversation(row.id, "snooze", until);
+    refused = await organizeConversation(row, "snooze", until);
   }
   return refused;
 }

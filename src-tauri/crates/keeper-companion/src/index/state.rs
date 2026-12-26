@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use keeper_companion_api::{
-    Shelf, ThreadGroupVm, ThreadNeeds, ThreadProjectVm, ThreadRowVm, ThreadState,
+    Shelf, ThreadGroupVm, ThreadMachineVm, ThreadNeeds, ThreadProjectVm, ThreadRowVm, ThreadState,
 };
 use keeper_ports::companion::{Pending, ProjectRecord, ThreadRecord};
 
@@ -72,26 +72,36 @@ pub fn subagent_counts<'a>(rows: impl Iterator<Item = &'a ThreadRecord>) -> Hash
     counts
 }
 
-/// One row as a page shows it, every text through the redactor. `environment` is
-/// the home its list is of ([`crate::Listing::environment`]).
+/// What a waiting conversation asks for; `None` where its server says only that
+/// it waits.
+#[must_use]
+pub(crate) fn needs_of(pending: Pending) -> Option<ThreadNeeds> {
+    match pending {
+        Pending::Question => Some(ThreadNeeds::Question),
+        Pending::Approval => Some(ThreadNeeds::Approval),
+        Pending::Unsaid => None,
+    }
+}
+
+/// One row as a page shows it, every text through the redactor. `machine` holds
+/// it, and its environment is the home its list is of
+/// ([`crate::Listing::environment`]).
 #[must_use]
 pub fn row_vm(
     companion: &Companion,
-    environment: &str,
+    machine: &ThreadMachineVm,
     row: &ThreadRecord,
     project: Option<&ProjectRecord>,
     subagents: u32,
     now_ms: u64,
     archived: bool,
 ) -> ThreadRowVm {
+    let environment = machine.environment_id.as_str();
     let state = state(row, now_ms, archived);
     let needs = (state == ThreadState::NeedsYou)
         .then_some(row.pending)
         .flatten()
-        .map(|pending| match pending {
-            Pending::Question => ThreadNeeds::Question,
-            Pending::Approval => ThreadNeeds::Approval,
-        });
+        .and_then(needs_of);
     let project = project.map_or_else(
         || ThreadProjectVm {
             id: row.project_id.clone(),
@@ -114,6 +124,7 @@ pub fn row_vm(
     let tags = row.tags.iter().map(|tag| companion.clean(tag)).collect();
     ThreadRowVm {
         id: row.id.clone(),
+        machine: machine.clone(),
         title: companion.clean(&row.title),
         project,
         state,
@@ -127,7 +138,9 @@ pub fn row_vm(
         working: row.active,
         subagents,
         model: row.model.as_deref().map(|model| companion.clean(model)),
-        saved: companion.saved(&row.id),
+        // keeper keeps this device's conversations alone, by an id another
+        // machine's may have too.
+        saved: machine.here.then(|| companion.saved(&row.id)).flatten(),
         error,
     }
 }
