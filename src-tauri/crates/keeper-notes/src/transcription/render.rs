@@ -64,14 +64,21 @@ pub fn markdown(t: &Transcript) -> String {
     }
 
     out.push_str("\n## Transcript\n\n");
+    if t.utterances.is_empty() {
+        // Heard to its end, which a file without a line would not say.
+        out.push_str("No speech was found in this recording.\n\n");
+    }
     for utterance in &t.utterances {
         let _ = writeln!(out, "{}\n", line(t, utterance));
     }
 
     let _ = writeln!(
         out,
-        "---\n\nTranscribed on this Mac with {}, {} and {}.",
-        t.engine.asr, t.engine.diarizer, t.engine.embedding
+        "---\n\nTranscribed {} with {}, {} and {}.",
+        (t.engine.program.as_ref()).map_or("on this Mac".to_owned(), |by| format!("by {by}")),
+        t.engine.asr,
+        t.engine.diarizer,
+        t.engine.embedding
     );
     out
 }
@@ -184,6 +191,13 @@ mod tests {
         assert!(lines
             .last()
             .is_some_and(|line| line.starts_with("Transcribed on this Mac with parakeet")));
+        assert!(!md.contains("No speech was found"));
+        let mut quiet = t.clone();
+        quiet.utterances.clear();
+        quiet.engine.program = Some("keeper-transcribe 1".to_owned());
+        let quiet = markdown(&quiet);
+        assert!(quiet.contains("No speech was found in this recording."));
+        assert!(quiet.contains("Transcribed by keeper-transcribe 1 with parakeet"));
         let mut moved = t.clone();
         for utterance in moved.utterances.iter_mut().filter(|u| u.speaker == "S1") {
             "ME".clone_into(&mut utterance.speaker);
