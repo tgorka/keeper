@@ -476,13 +476,13 @@ def release(tag, ask):
     if not re.fullmatch(TAG, tag):
         raise Stop(f"{tag} is no release tag (v1.2.3)")
     version, name = tag[1:], payload_name(tag[1:])
+    # Said first: whatever stops this start, they lie there.
+    if left := sorted({f for is_draft, files in releases(tag) if is_draft for f in files} & {f"{name}.sig", "latest.json"}):
+        say(f"LEFT in the draft, signed in an earlier start: {', '.join(left)}. If this one does not publish, delete them at GitHub.")
     agent = Agent()
     mine = agent.named(KEY_NAME)
     mine = (key_id(mine), mine)
     there = draft(tag)
-    # Said first: whatever stops this start, they lie there.
-    if left := sorted(there.keys() & {f"{name}.sig", "latest.json"}):
-        say(f"LEFT in the draft, signed in an earlier start: {', '.join(left)}. If this one does not publish, delete them at GitHub.")
     if name not in there:
         raise Stop(f"the draft has no {name}: scripts/release-macos.sh {tag} puts it there")
     commit = api(f"commits/{tag}")

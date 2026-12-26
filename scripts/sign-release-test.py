@@ -639,7 +639,7 @@ class Release(WithAgent):
         def gh(*a):
             out = self.gh(*a)
             if a[2] == "upload" and not self.more:
-                self.more = [(True, "v0.15.0", {"latest.json": b"x", NAME: b"x"})]
+                self.more = [(True, "v0.15.0", {"latest.json": b"x"})]
                 self.assets["note.txt"] = b"x"
             return out
         self.setUp()
@@ -655,9 +655,23 @@ class Release(WithAgent):
         self.go("no", stops="nothing was signed")
         words = "LEFT in the draft, signed in an earlier start: latest.json. If this one does not publish, delete"
         self.assertIn(words, self.asked[-1])
-        # Also when the app went away with that start, so that this one stops before it asks.
-        self.assets.pop(NAME)
+        # Also when this one stops before it asks: the app went away with that start, a second draft is
+        # there, 1Password does not run or does not offer the key.
+        self.more = [(True, "v0.15.0", {})]
+        self.assertIn(words, self.breaks(self.gh, words="GitHub has 2 releases"))
+        self.more = []
+        app = self.assets.pop(NAME)
         self.assertIn(words, self.breaks(self.gh, words="the draft has no"))
+        self.assets[NAME] = app
+
+        def gone():
+            raise s.Stop("1Password's SSH agent is not here")
+        s.Agent = gone
+        self.assertIn(words, self.breaks(self.gh, words="is not here"))
+        # A release that is public has its signature by right.
+        self.setUp()
+        self.assets["latest.json"], self.draft = b"x", False
+        self.assertNotIn("LEFT", self.breaks(self.gh, words="published already"))
 
     def test_a_public_release_loses_nothing(self):
         def meanwhile(*a):
