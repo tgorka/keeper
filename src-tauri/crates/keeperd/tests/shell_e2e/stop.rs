@@ -657,6 +657,55 @@ fn a_start_that_opens_no_microphone_leaves_nothing() {
     rig.keeperd_ends();
 }
 
+/// keeper's program in a folder of its own beside the others, with a recorder that is a
+/// program too, as a Mac has one: `does` is what that does.
+fn beside_a_recorder(keeper: &Path, does: &str) -> (tempfile::TempDir, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = tempfile::tempdir_in(keeper.parent().unwrap()).unwrap();
+    let own = place.path().join("keeper");
+    std::fs::hard_link(keeper, &own).unwrap();
+    let recorder = place.path().join("keeper-rec");
+    std::fs::write(&recorder, format!("#!/bin/sh\n{does}\n")).unwrap();
+    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (place, own)
+}
+
+/// A recorder opens its microphone, which never gives a sound, and it says nothing of that
+/// and hears no word to stop: the start is answered in its time all the same, in words, and
+/// of all of it nothing is left, not the recorder either.
+#[test]
+fn a_recorder_that_never_hears_is_given_up() {
+    let Some(keeper) = keeper() else { return };
+    let home = Rig::home();
+    let pid = home.home.path().join("recorder.pid");
+    let does = format!(
+        "read start\necho $$ >> {}\necho '{{\"event\":\"state\",\"state\":\"preflight\"}}'\nexec sleep 300",
+        pid.display()
+    );
+    let (_place, own) = beside_a_recorder(&keeper, &does);
+    let does = |what: &str| json!({ "do": what });
+    let all = steps(&[does("record_by_sidecar"), does("list")]);
+    let mut rig = Rig::over(home, &own, &all, None);
+    let said = rig.page("record_by_sidecar=");
+    assert!(
+        said.contains("The microphone gave no sound") && !said.contains("sessionId"),
+        "{said}"
+    );
+    let ran = std::fs::read_to_string(&pid).unwrap();
+    // keeper may have asked it for more than this one session.
+    assert!(!ran.is_empty());
+    for pid in ran.lines() {
+        assert!(gone(pid.parse().unwrap()), "the recorder is there: {ran}");
+    }
+    let listed = rig.page("list=");
+    assert!(listed.contains("\"total\":0"), "{listed}");
+    let place = rig.home.home.path();
+    assert_eq!(files(place, "manifest.json"), Vec::<PathBuf>::new());
+    let remembered = rig.home.data().join("unfinished-recordings");
+    assert_eq!(files(&remembered, ""), Vec::<PathBuf>::new());
+    rig.keeperd_ends();
+}
+
 /// The same, and meanwhile somebody moved the session's folder and put another one in its
 /// place, which is unfinished too: taking the start back is none of that one's business.
 #[test]

@@ -40,6 +40,22 @@
       asked = steps.record();
     },
     asked: () => asked,
+    // The recorder that is a program of its own.
+    record_by_sidecar: () =>
+      answer("recording_start", {
+        target: { kind: "audioOnly" },
+        systemAudio: false,
+        microphoneEnabled: true,
+        microphoneDeviceId: null,
+        cameraEnabled: false,
+        cameraDeviceId: null,
+        metaTitle: null,
+        metaParticipants: null,
+        metaNote: null,
+        metaTags: null,
+        metaCustom: null,
+      }),
+    list: () => answer("search_recordings", { filter: { query: "" } }),
     stop: () => answer("recording_stop"),
     wait: ({ ms }) => e2e.wait(ms),
   };

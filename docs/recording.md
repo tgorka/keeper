@@ -83,9 +83,10 @@ numbering, so a recording made here opens there.
   lives, and its recording is finished once it is gone, in the same run. One without a lock
   (an older keeper's on a Mac, or where the lock could not be made) is left until none of
   its files has changed for ten minutes.
-- **A start that does not come to record**, because it was stopped or nothing could be
-  opened, leaves nothing: keeper answers that it did not begin, and takes back its folder
-  and its id. A note's block that asked for it stays as it was.
+- **A start that does not come to record**, because it was stopped, nothing could be
+  opened, or no sound came (four seconds on Linux, fifteen on a Mac), leaves nothing:
+  keeper answers that it did not begin, and takes back its folder and its id. A note's
+  block that asked for it stays as it was.
 - **A recording is finished only whole**, at its ordinary end too: its folder and every
   segment in it was read, and each file with a `.partial` name was given its own name or
   found to hold nothing. Only names exactly as the recorder gives them count. Where one does

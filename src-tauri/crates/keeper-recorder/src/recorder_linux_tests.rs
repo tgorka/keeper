@@ -1052,6 +1052,40 @@ async fn a_stop_is_heard_while_the_first_microphone_is_opened() {
     );
 }
 
+/// A microphone that opens and never gives a sound: a start does not wait for it for ever,
+/// and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_microphone_that_gives_no_sound_does_not_hold_a_start() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: u32::MAX,
+        takes: Duration::ZERO,
+        microphone: "! valve drop=true",
+    };
+    let from = Instant::now();
+    let mut live = Live::start(room, params(&folder, format), format);
+    // It ends by itself: nobody stops it.
+    let ended = tokio::time::timeout(Duration::from_secs(12), &mut live.driver).await;
+    ended.expect("in its time").expect("ran");
+    assert!(
+        from.elapsed() >= Duration::from_secs(3),
+        "it was waited for"
+    );
+    let events = live.kept.lock().expect("kept").events.clone();
+    assert_eq!(
+        events,
+        [
+            RecordingEvent::PreflightStarted,
+            RecordingEvent::Failed {
+                message: "The microphone gives no sound".to_owned()
+            }
+        ]
+    );
+}
+
 /// A run whose opening took too long comes to life after the next one began: it has no
 /// file of this session to write into.
 #[tokio::test(flavor = "multi_thread")]
