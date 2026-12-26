@@ -5,7 +5,8 @@
 //!
 //! The recording is a real one (pipeline, encoder, files, manifest) of a tone, into the
 //! test's own folder: a debug build's `KEEPER_TEST_RECORD_FOLDER`. What hangs in a run
-//! does so by a debug build's `KEEPER_TEST_STALL` (`quitting::stalls`).
+//! does so by a debug build's `KEEPER_TEST_STALL` (`quitting::stalls`), and who works
+//! here a file says (`KEEPER_TEST_WHO`, `hq_ipc::follow_who`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +25,8 @@ use super::{attached_window, children, keeper, page_said, page_script, until, Ho
 /// moment for this test to see that it is gone.
 const STOPPED_WITHIN: Duration = Duration::from_millis(14_600);
 const TYPED: &str = "typed and never saved";
+const ANA: &str = "https://hq.example\nana";
+const BO: &str = "https://hq.example\nbo";
 
 fn gone(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| stat.contains(") Z "))
@@ -63,6 +66,18 @@ fn typed(words: &str) -> Value {
     json!({"do": "type", "words": words})
 }
 
+fn who(home: &Home) -> PathBuf {
+    home.home.path().join("who")
+}
+
+/// `author` works here from now on, by the credential `by`; nobody does with none.
+fn works_here(home: &Home, author: Option<(&str, u32)>) {
+    let who_does = author.map_or(String::new(), |(author, by)| format!("{author}\n{by}"));
+    let beside = who(home).with_extension("new");
+    std::fs::write(&beside, who_does).unwrap();
+    std::fs::rename(beside, who(home)).unwrap();
+}
+
 fn record() -> Value {
     json!({"do": "record"})
 }
@@ -75,6 +90,7 @@ impl Rig {
     fn home() -> Home {
         let home = Home::new();
         home.settings(&[("daemon.mode", "daemon")]);
+        works_here(&home, Some((ANA, 1)));
         home
     }
 
@@ -95,6 +111,7 @@ impl Rig {
             .env("KEEPER_TEST_RECORD_FOLDER", home.home.path().join("rec"))
             // Else keeperd starts the one beside itself.
             .env("KEEPER_SHELL_BIN", keeper)
+            .env("KEEPER_TEST_WHO", who(&home))
             .arg("--data-dir")
             .arg(home.data());
         if let Some(stall) = stall {
@@ -230,21 +247,29 @@ impl Rig {
         assert!(length > 3.5, "{length} s of four were kept: {manifest}");
     }
 
-    /// The words of every text that was put on the disk.
-    fn kept_words(&self) -> Vec<String> {
+    /// Every kept text: whose it is, and its words.
+    fn kept(&self) -> Vec<(Option<String>, String)> {
         let kept = files(&self.home.data().join("unsaved-files"), ".json");
-        let words = |path: &PathBuf| {
-            let text = std::fs::read_to_string(path).unwrap();
-            let one: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(one["owner"], Value::Null, "nobody said whose it is");
-            one["text"].as_str().unwrap().to_owned()
-        };
-        kept.iter().map(words).collect()
+        let mut kept: Vec<_> = kept
+            .iter()
+            .map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let one: Value = serde_json::from_str(&text).unwrap();
+                let owner = one["owner"].as_str().map(str::to_owned);
+                (owner, one["text"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        kept.sort();
+        kept
     }
 
-    /// What nobody saved is on the disk, once.
+    fn kept_words(&self) -> Vec<String> {
+        self.kept().into_iter().map(|(_, words)| words).collect()
+    }
+
+    /// What nobody saved is on the disk, as Ana's.
     fn the_text_is_kept(&self) {
-        assert_eq!(self.kept_words(), [TYPED]);
+        assert_eq!(self.kept(), [(Some(ANA.to_owned()), TYPED.to_owned())]);
     }
 }
 
@@ -382,6 +407,14 @@ fn a_signal_to_the_window_finishes_a_recording_and_asks_nobody() {
     rig.the_text_is_kept();
     assert_eq!(children(rig.daemon.pid()), Vec::<u32>::new());
     rig.keeperd_ends();
+
+    // The next window is offered the text, and to be read is no reason for it to go.
+    let Rig { home, .. } = rig;
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    let kept = rig.page("kept=");
+    assert!(kept.contains(TYPED), "{kept}");
+    rig.keeperd_ends();
+    rig.the_text_is_kept();
 }
 
 /// A person who closes keeper is asked about the file nobody saved. While the question
@@ -433,6 +466,7 @@ fn a_window_that_hangs_goes_at_its_deadline_with_all_put_away() {
     };
     assert!(took > Duration::from_secs(8), "it hung: {took:?}");
     assert!(how.contains("signal: 9"), "{how}");
+    rig.the_text_is_kept();
     rig.keeperd_ends();
     rig.the_recording_is_finished();
 }
@@ -763,6 +797,7 @@ fn a_log_that_hangs_does_not_hold_the_deadline() {
     let (took, how) = rig.window_ends();
     assert!(took > Duration::from_secs(8), "nothing hung: {took:?}");
     assert!(how.contains("signal: 9"), "{how}");
+    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
 
@@ -796,6 +831,7 @@ fn a_reader_that_is_gone_does_not_hold_the_deadline() {
     let ends = until(STOPPED_WITHIN, || gone(rig.shell.0));
     drop(hold);
     assert!(ends, "it waits for its reader");
+    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
 
@@ -820,28 +856,11 @@ fn a_quit_that_is_taken_back_leaves_everything_as_it_was() {
         display.close(one);
     }
     assert!(until(Duration::from_secs(4), || questions().is_empty()));
-    assert_eq!(rig.kept_words(), Vec::<String>::new(), "a person was asked");
     rig.page("steps=done");
     assert!(!gone(rig.shell.0));
     rig.shell.signal("TERM");
     rig.window_ends_well();
     assert_eq!(rig.kept_words(), ["typed after that"]);
-    rig.keeperd_ends();
-}
-
-/// A person quits, and a window holds a text that nobody asked them about: it is kept.
-#[test]
-fn a_quit_keeps_what_nobody_was_asked_about() {
-    let Some(keeper) = keeper() else { return };
-    let hold = json!({"do": "hold", "words": TYPED});
-    let mut rig = Rig::new(&keeper, &steps(&[hold]));
-    rig.page("steps=done");
-    let display = Display::new();
-    for one in display.titled(rig.shell.0, "keeper") {
-        display.close(one);
-    }
-    rig.window_ends_well();
-    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
 
@@ -902,6 +921,7 @@ fn a_page_that_is_gone_does_not_hold_a_stop() {
     rig.shell.signal("TERM");
     rig.window_ends_well();
     rig.the_recording_is_finished();
+    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
 
@@ -916,5 +936,113 @@ fn a_window_that_still_attaches_goes_with_keeperd() {
     rig.daemon.signal("TERM");
     let (took, how) = rig.window_ends();
     assert!(took < Duration::from_secs(8), "{took:?} {how}");
+    rig.keeperd_ends();
+}
+
+/// Ana's text is unsaved in the window as Bo begins to work here. He quits, is asked
+/// nothing about it, and it waits for her.
+#[test]
+fn a_quit_of_the_next_person_leaves_the_last_ones_text() {
+    let Some(keeper) = keeper() else { return };
+    let mut rig = Rig::new(&keeper, &steps(&[typed(TYPED)]));
+    rig.page("steps=done");
+    works_here(&rig.home, Some((BO, 1)));
+    let seen = rig.page("now=");
+    assert!(seen.contains("\"texts\":[]"), "{seen}");
+    rig.page("told=anew");
+    let display = Display::new();
+    for one in display.titled(rig.shell.0, "keeper") {
+        display.close(one);
+    }
+    assert!(until(Duration::from_secs(20), || gone(rig.shell.0)));
+    assert!(display.titled(rig.shell.0, "Quit keeper?").is_empty());
+    rig.the_text_is_kept();
+    rig.keeperd_ends();
+
+    let Rig { home, .. } = rig;
+    works_here(&home, Some((ANA, 2)));
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    assert!(rig.page("kept=").contains(TYPED));
+    rig.keeperd_ends();
+}
+
+/// Ana types while nobody is known yet, and Bo is the first to be named: her words are
+/// nobody's he is shown, now and after a restart, and are there while nobody is signed in.
+#[test]
+fn what_was_typed_before_anybody_was_named_goes_to_nobody_by_name() {
+    let Some(keeper) = keeper() else { return };
+    let home = Rig::home();
+    std::fs::remove_file(who(&home)).unwrap();
+    let mut rig = Rig::over(home, &keeper, &steps(&[typed(TYPED)]), None);
+    rig.page("steps=done");
+    let unknown = [(None, TYPED.to_owned())];
+    assert_eq!(rig.kept(), unknown);
+    works_here(&rig.home, Some((BO, 1)));
+    let seen = rig.page("now=");
+    assert!(
+        seen.contains("\"texts\":[]") && seen.contains("\"strangers\":true"),
+        "{seen}"
+    );
+    rig.keeperd_ends();
+    assert_eq!(rig.kept(), unknown);
+
+    let Rig { home, .. } = rig;
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    assert!(!rig.page("kept=").contains(TYPED));
+    rig.keeperd_ends();
+
+    let Rig { home, .. } = rig;
+    works_here(&home, None);
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    assert!(rig.page("kept=").contains(TYPED));
+    rig.keeperd_ends();
+}
+
+/// The same, and it is Ana whom this disk remembers, by the same credential: her words
+/// are hers without a word of the page.
+#[test]
+fn what_the_remembered_person_typed_early_is_theirs() {
+    let Some(keeper) = keeper() else { return };
+    let mut rig = Rig::new(&keeper, &steps(&[]));
+    rig.page("kept=");
+    rig.keeperd_ends();
+    let Rig { home, .. } = rig;
+    std::fs::remove_file(who(&home)).unwrap();
+    let mut rig = Rig::over(home, &keeper, &steps(&[typed(TYPED)]), None);
+    rig.page("steps=done");
+    works_here(&rig.home, Some((ANA, 1)));
+    let hers = || rig.kept() == [(Some(ANA.to_owned()), TYPED.to_owned())];
+    assert!(until(Duration::from_secs(10), hers), "{:?}", rig.kept());
+    rig.keeperd_ends();
+}
+
+/// What a page says in the wrong order ends as if it had been said in the right one, and a
+/// kill leaves it too: nothing waits for a stop to be written.
+#[test]
+fn no_order_of_reports_loses_a_text() {
+    let Some(keeper) = keeper() else { return };
+    let text = |id: &str, version: u32, words: &str| {
+        json!({
+            "id": id, "version": version, "domain": "alpha", "entryId": id, "nodeId": id,
+            "name": "plan.md", "text": words, "baseText": "",
+        })
+    };
+    let end = |id: &str| json!([{"id": id, "version": 1}]);
+    let script = [
+        // The later report comes first; then the older one, which knows of one text only.
+        json!({"do": "report", "seq": 5, "texts": [text("a", 2, TYPED), text("b", 1, "gone")]}),
+        json!({"do": "report", "seq": 4, "texts": [text("a", 1, "typed")]}),
+        // An older version was saved; the second text was discarded, and is told of again
+        // by a report that was on its way all the time.
+        json!({"do": "report", "seq": 7, "ended": end("a")}),
+        json!({"do": "report", "seq": 6, "ended": end("b")}),
+        json!({"do": "report", "seq": 3, "texts": [text("b", 1, "gone")]}),
+    ];
+    let mut rig = Rig::new(&keeper, &steps(&script));
+    rig.page("steps=done");
+    rig.the_text_is_kept();
+    rig.shell.signal("KILL");
+    assert!(until(Duration::from_secs(5), || gone(rig.shell.0)));
+    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
