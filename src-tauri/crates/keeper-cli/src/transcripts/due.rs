@@ -24,6 +24,17 @@ pub(super) struct Row {
     pub live: bool,
     pub mtime_ms: i64,
     pub content: String,
+    pub size: u64,
+}
+
+/// What is looked for, beside where.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Look {
+    /// The least a recording another program made must hold, in bytes of sound: its
+    /// row says no length. keeper's own sessions are heard however short.
+    pub least: u64,
+    /// Also what had a transcript that somebody deleted.
+    pub again: bool,
 }
 
 /// One thing to hear: a recording's folder, or a media file.
@@ -37,6 +48,10 @@ pub(super) struct Due {
     pub files: Vec<Part>,
     /// Whether `entry` is a recording's folder.
     pub recording: bool,
+    /// Whether another program made it, a pendant for one.
+    outside: bool,
+    /// What it is called in the drive.
+    pub name: String,
     /// `yyyymmddhhmm`, from the name where it begins with a time.
     when: String,
 }
@@ -76,8 +91,9 @@ fn when(name: &str, mtime_ms: i64) -> String {
 }
 
 /// Everything below `roots` without a transcript: the first root's before the
-/// next one's, and of one root the newest first.
-pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
+/// next one's; of one root keeper's own sessions before what another program made,
+/// and of each the newest first.
+pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64, look: Look) -> Vec<Due> {
     let settled = |row: &&&Row| (now_ms - row.mtime_ms).abs() >= SETTLED_MS;
     let mut inside: HashMap<&str, Vec<&Row>> = HashMap::new();
     for row in rows.iter().filter(|row| row.id != row.parent) {
@@ -95,7 +111,11 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
             }
             let members = inside.get(folder).map_or(&[][..], Vec::as_slice);
             let live = || members.iter().filter(|row| row.live);
-            let named = |name: &str| members.iter().any(|row| !row.dir && row.name == name);
+            let named = |name: &str| {
+                members
+                    .iter()
+                    .any(|row| !row.dir && row.name == name && (row.live || !look.again))
+            };
             let document =
                 live().find(|row| !row.dir && (row.name == MANIFEST || row.name == DOCUMENT));
             if let Some(document) = document {
@@ -106,7 +126,10 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
                     .collect();
                 let told = named(TRANSCRIPT_JSON) || named(TRANSCRIPT_MD);
                 let whole = settled(&document) && sound.iter().all(settled);
-                if !told && whole && !sound.is_empty() {
+                let outside = document.name == DOCUMENT;
+                let held: u64 = sound.iter().map(|row| row.size).sum();
+                let enough = !outside || held >= look.least;
+                if !told && whole && enough && !sound.is_empty() {
                     let own = rows.iter().find(|row| row.id == folder);
                     let name = own.map_or("", |row| row.name.as_str());
                     found.push(Due {
@@ -117,6 +140,8 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
                             .map(|row| Part::of(row))
                             .collect(),
                         recording: true,
+                        outside,
+                        name: name.to_owned(),
                         when: when(name, document.mtime_ms),
                     });
                 }
@@ -139,12 +164,18 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
                         folder: folder.to_owned(),
                         files: vec![Part::of(row)],
                         recording: false,
+                        outside: false,
+                        name: row.name.clone(),
                         when: when(&row.name, row.mtime_ms),
                     });
                 }
             }
         }
-        found[begin..].sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.entry.cmp(&b.entry)));
+        found[begin..].sort_by(|a, b| {
+            (a.outside.cmp(&b.outside))
+                .then_with(|| b.when.cmp(&a.when))
+                .then_with(|| a.entry.cmp(&b.entry))
+        });
     }
     found
 }
@@ -164,6 +195,7 @@ mod tests {
             live: true,
             mtime_ms: 0,
             content: String::new(),
+            size: 10,
         }
     }
 
@@ -190,7 +222,7 @@ mod tests {
     }
 
     fn entries(rows: &[Row], of: &[&str]) -> Vec<String> {
-        due(rows, &roots(of), NOW)
+        due(rows, &roots(of), NOW, Look::default())
             .into_iter()
             .map(|d| d.entry)
             .collect()
@@ -203,13 +235,47 @@ mod tests {
     }
 
     #[test]
+    fn keepers_own_sessions_come_first_and_a_short_one_of_another_program_not_at_all() {
+        let mut rows = drive();
+        rows.push(row("late", "rec", "2031-09-09 0900 pendant"));
+        rows.push(row("late-doc", "late", "recording.json"));
+        rows.push(row("late-mp3", "late", "audio.mp3"));
+        assert_eq!(entries(&rows, &["rec"]), ["new", "late", "old"]);
+        rows.last_mut().expect("row").size = 500;
+        let look = Look {
+            least: 400,
+            again: false,
+        };
+        let found = due(&rows, &roots(&["rec", "films"]), NOW, look);
+        let found: Vec<&str> = found.iter().map(|d| d.entry.as_str()).collect();
+        assert_eq!(found, ["new", "late", "film"]);
+    }
+
+    #[test]
+    fn one_whose_transcript_was_deleted_is_due_when_it_is_asked_for_again() {
+        let mut rows = drive();
+        rows.push(row("t1", "new", "transcript.json"));
+        rows.push(Row {
+            live: false,
+            ..row("t2", "old", "transcript.json")
+        });
+        let look = Look {
+            least: 0,
+            again: true,
+        };
+        let found = due(&rows, &roots(&["rec"]), NOW, look);
+        assert_eq!(found.len(), 1, "one that stands is never heard over");
+        assert_eq!(found[0].entry, "old");
+    }
+
+    #[test]
     fn a_whole_drive_as_root_ends_although_it_is_its_own_parent_and_names_nothing_twice() {
         assert_eq!(entries(&drive(), &["root", "rec"]).len(), 3);
     }
 
     #[test]
     fn a_recording_needs_its_document_and_its_sound_and_not_the_camera() {
-        let found = due(&drive(), &roots(&["rec"]), NOW);
+        let found = due(&drive(), &roots(&["rec"]), NOW, Look::default());
         let names: Vec<&str> = found[0]
             .files
             .iter()
@@ -263,7 +329,13 @@ mod tests {
         }
         assert_eq!(entries(&rows, &["rec", "films"]), ["old"]);
         assert_eq!(
-            due(&rows, &roots(&["rec", "films"]), NOW + SETTLED_MS).len(),
+            due(
+                &rows,
+                &roots(&["rec", "films"]),
+                NOW + SETTLED_MS,
+                Look::default()
+            )
+            .len(),
             3
         );
     }

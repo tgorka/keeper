@@ -900,6 +900,7 @@ pub(crate) mod tests {
                 asr: "parakeet-tdt-0.6b-v3".to_owned(),
                 diarizer: "speaker-diarization".to_owned(),
                 embedding: "m1".to_owned(),
+                program: None,
             },
             language: TranscriptionLanguage::Auto,
             same_voice: SAME_VOICE,
