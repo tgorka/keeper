@@ -708,6 +708,17 @@ fn current_vm() -> AccountVm {
     state::vm(&facts(&lock(&RUNTIME.inner)))
 }
 
+/// Whether the person is signed in to an organisation account on this device,
+/// as its own session says, reached or not. Beside keeperd, which has the account, the window
+/// does not know: there the device's pairing answers.
+pub(crate) fn signed_in() -> bool {
+    if crate::hq_ipc::in_daemon_mode() {
+        return false;
+    }
+    let inner = lock(&RUNTIME.inner);
+    inner.descriptor.is_some() && inner.identity.is_some()
+}
+
 fn publish(vm: &AccountVm) {
     lock(&RUNTIME.subscribers).retain(|_, channel| channel.send(vm.clone()).is_ok());
 }

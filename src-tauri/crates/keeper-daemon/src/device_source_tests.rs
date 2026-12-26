@@ -141,6 +141,331 @@ async fn a_press_files_a_recording_with_its_page_and_the_next_brings_nothing() {
     assert!(!asked[0].contains("--auto"));
 }
 
+fn done(outcome: &str, more: &str) -> String {
+    format!(r#"echo '{{"event":"done","outcome":"{outcome}","recordings":0{more}}}'"#)
+}
+
+fn said(rig: &Rig) -> Vec<(DeviceWarningKind, String)> {
+    let warnings = rig.device().warnings;
+    warnings.into_iter().map(|w| (w.kind, w.sentence)).collect()
+}
+
+#[tokio::test]
+async fn sound_that_did_not_arrive_is_said_until_the_person_has_seen_it() {
+    let rig = Rig::new(&done("nothing_new", r#","lost_seconds":2400"#));
+    rig.sync().await;
+    let missing = (
+        DeviceWarningKind::Missing,
+        "About 40 minutes did not arrive. They are lost, or another app took them.".to_owned(),
+    );
+    assert_eq!(said(&rig), std::slice::from_ref(&missing));
+
+    // A good run after it hides nothing, and more is added, also by a run that failed.
+    rig.script(NOTHING);
+    rig.sync().await;
+    assert_eq!(said(&rig), [missing]);
+    rig.script(
+        r#"echo '{"event":"failed","code":"device","lost_seconds":60,"overwritten_seconds":10800}'"#,
+    );
+    rig.sync().await;
+    let now = said(&rig);
+    assert!(now[0].1.starts_with("About 41 minutes "));
+    assert_eq!(
+        now[1],
+        (
+            DeviceWarningKind::Overwritten,
+            "About 3 hours were overwritten. Omi was full: sync it more often.".to_owned()
+        )
+    );
+    // It outlives this process.
+    let again = DeviceSource::new(rig.path("data"), rig.source.quit.clone());
+    assert_eq!(again.read().device.unwrap().warnings.len(), 2);
+
+    // What a run added after the person looked is not put away with it, nor is the other one.
+    let at_ms = rig.device().warnings[0].at_ms;
+    assert_eq!(rig.source.seen(DeviceWarningKind::Missing, at_ms - 1), None);
+    assert_eq!(said(&rig).len(), 2);
+    assert_eq!(rig.source.seen(DeviceWarningKind::Missing, at_ms), None);
+    assert_eq!(said(&rig).len(), 1);
+    assert_eq!(rig.source.seen(DeviceWarningKind::Overwritten, at_ms), None);
+    let again = DeviceSource::new(rig.path("data"), rig.source.quit.clone());
+    assert_eq!(again.read().device.unwrap().warnings, []);
+}
+
+#[tokio::test]
+async fn what_is_still_to_come_is_said_until_a_run_finds_out_what_became_of_it() {
+    let rig = Rig::new(&done("partial", r#","not_arrived_seconds":1500"#));
+    let run = rig.sync().await;
+    assert_eq!(run.end, DeviceRunEnd::Partly);
+    assert_eq!(
+        run.sentence,
+        "The copy from Omi ended early. What came is kept, and the next run asks for the rest."
+    );
+    let outstanding = (
+        DeviceWarningKind::Outstanding,
+        "About 25 minutes are still to come. The next run that reaches Omi asks for them."
+            .to_owned(),
+    );
+    assert_eq!(said(&rig), std::slice::from_ref(&outstanding));
+    // Nobody can put it away, and a run that does not reach the device hides it no more than that.
+    let at_ms = rig.device().warnings[0].at_ms;
+    assert_eq!(rig.source.seen(DeviceWarningKind::Outstanding, at_ms), None);
+    rig.script(AWAY);
+    rig.sync().await;
+    assert_eq!(said(&rig), [outstanding]);
+
+    // Where runs may only look, none is promised to bring it.
+    rig.define(&serde_json::json!({ "take": false }));
+    assert_eq!(
+        said(&rig)[0].1,
+        "About 25 minutes are still to come. Omi is set up here to be looked at only."
+    );
+    rig.define(&serde_json::json!({}));
+
+    // The next one finds that part of it is gone, and brings the rest.
+    rig.script(&done(
+        "complete",
+        r#","not_arrived_seconds":0,"lost_seconds":20"#,
+    ));
+    rig.sync().await;
+    assert_eq!(
+        said(&rig),
+        [(
+            DeviceWarningKind::Missing,
+            "Less than a minute did not arrive. It is lost, or another app took it.".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_connection_that_stays_up_is_said_and_tried_again_soon() {
+    let rig = Rig::new(&done("complete", r#","still_connected":true"#));
+    assert_eq!(rig.source.set_automatic(true), None);
+    let run = rig.sync().await;
+    let device = rig.device();
+    assert_eq!(device.warnings.len(), 1);
+    assert_eq!(device.warnings[0].kind, DeviceWarningKind::Connected);
+    assert!(device.warnings[0]
+        .sentence
+        .starts_with("Omi is still connected. "));
+    assert_eq!(device.next_ms, Some(run.ended_ms + RETRY_MS));
+
+    // A run that did not get to ask leaves it as it was.
+    rig.script(r#"echo '{"event":"failed","code":"folder_missing"}'"#);
+    rig.sync().await;
+    assert_eq!(rig.device().warnings.len(), 1);
+    rig.script(r#"echo '{"event":"failed","code":"not_reachable","still_connected":false}'"#);
+    rig.sync().await;
+    assert_eq!(rig.device().warnings, []);
+}
+
+const DAY_MS: i64 = 24 * HOUR;
+
+fn told(stored: u64, free: u64) -> Told {
+    Told {
+        stored_seconds: Some(stored),
+        free_seconds: Some(free),
+        capacity_seconds: Some(31 * super::HOUR),
+    }
+}
+
+const H: u64 = super::HOUR;
+
+fn filling(room: Room, now_ms: i64) -> Option<(i64, String)> {
+    let notes = Notes {
+        room: Some(room),
+        ..Notes::default()
+    };
+    let warnings = notes.warnings("Omi", true, now_ms);
+    assert!(warnings
+        .iter()
+        .all(|w| w.kind == DeviceWarningKind::Filling));
+    warnings.into_iter().next().map(|w| (w.at_ms, w.sentence))
+}
+
+#[test]
+fn a_memory_that_fills_while_the_device_is_away_is_said_before_it_is_full() {
+    let empty = Room::after(None, &told(0, 30 * H), 0, 0).unwrap();
+    // Six hours a day until runs show another rate, and nine to be warned by: 24 are gone in 64 hours.
+    assert_eq!(empty.left(2 * DAY_MS), 18 * H);
+    let low = 64 * HOUR;
+    assert_eq!(filling(empty, low - 1), None);
+    assert_eq!(
+        filling(empty, low).unwrap(),
+        (
+            low,
+            "About 14 hours of room are left. Sync Omi, or it writes over its oldest sound."
+                .to_owned()
+        )
+    );
+    // One warning, however often it is looked at, and another once it may be full.
+    assert_eq!(filling(empty, 4 * DAY_MS).unwrap().0, low);
+    let (full, said) = filling(empty, 6 * DAY_MS).unwrap();
+    assert_eq!(full, 5 * DAY_MS);
+    assert!(said.starts_with("Omi may be full by now. "));
+}
+
+#[test]
+fn how_fast_it_fills_is_learnt_from_the_runs() {
+    let mut room = Room::after(None, &told(0, 31 * H), 0, 0).unwrap();
+    // Twelve runs a day for ten days, each finds twenty minutes: four hours a day.
+    for run in 1..=120 {
+        room = Room::after(Some(room), &told(1_200, 31 * H), 0, run * 2 * HOUR).unwrap();
+    }
+    assert!((4 * H..5 * H).contains(&room.per_day), "{room:?}");
+    // One loud hour is no loud day.
+    let loud = Room::after(Some(room), &told(H, 31 * H), 0, 241 * HOUR).unwrap();
+    assert!(loud.per_day < 5 * H, "{loud:?}");
+    // What was there before is not new; what is gone, lost or written over, was.
+    let held = Room::after(None, &told(2 * H, 29 * H), 0, 0).unwrap();
+    let same = Room::after(Some(held), &told(2 * H, 29 * H), 0, DAY_MS).unwrap();
+    assert_eq!(same.per_day, 18 * H / 4);
+    let gone = Room::after(Some(held), &told(2 * H, 29 * H), 10 * H, DAY_MS).unwrap();
+    assert_eq!(gone.per_day, 28 * H / 4);
+}
+
+#[test]
+fn neither_a_drawer_nor_a_louder_week_makes_the_warning_late() {
+    let empty = Room::after(None, &told(0, 31 * H), 0, 0).unwrap();
+    // Two weeks in a drawer, and a year that a wrong clock makes.
+    for days in [14, 365] {
+        let after = Room::after(Some(empty), &told(0, 31 * H), 0, days * DAY_MS).unwrap();
+        assert_eq!(after.per_day, 3 * H);
+        // Then four hours a day: full after seven days and 18 hours.
+        let warned = after.low_at() - after.at_ms;
+        assert!(warned < 6 * DAY_MS, "{warned}");
+    }
+}
+
+#[test]
+fn runs_that_make_no_room_warn_once() {
+    let nearly = Room::after(None, &told(30 * H, H), 0, 0).unwrap();
+    assert_eq!(filling(nearly, 0).unwrap().0, 0);
+    // Looked at every two hours: the same warning, until it is full, which is another.
+    let again = Room::after(Some(nearly), &told(30 * H, H), 0, 2 * HOUR).unwrap();
+    assert_eq!(filling(again, 2 * HOUR).unwrap().0, 0);
+    let full = Room::after(Some(again), &told(31 * H, 0), 0, 3 * HOUR).unwrap();
+    assert_eq!(filling(full, 3 * HOUR).unwrap().0, 3 * HOUR);
+    let still = Room::after(Some(full), &told(31 * H, 0), 0, 9 * HOUR).unwrap();
+    assert_eq!(filling(still, 9 * HOUR).unwrap().0, 3 * HOUR);
+    // A run that made room ends it, and the next time is a new one.
+    let empty = Room::after(Some(still), &told(31 * H, 31 * H), 0, 10 * HOUR).unwrap();
+    assert_eq!(filling(empty, 10 * HOUR), None);
+    assert_eq!((empty.low_ms, empty.full_ms), (None, None));
+    // A little room more or less in between is the same warning too, and so is it with the clock set back.
+    let more = Room::after(Some(nearly), &told(24 * H, 7 * H), 0, 2 * HOUR).unwrap();
+    assert_eq!(filling(more, 2 * HOUR).unwrap().0, 0);
+    assert!(filling(more, -DAY_MS).is_some());
+    let made = Room::after(Some(more), &told(24 * H, 20 * H), 0, 4 * HOUR).unwrap();
+    assert_eq!(filling(made, 4 * HOUR), None);
+    // Nothing is promised of a sync that takes nothing.
+    let notes = Notes {
+        room: Some(nearly),
+        ..Notes::default()
+    };
+    assert_eq!(
+        notes.warnings("Omi", false, 0)[0].sentence,
+        "About 60 minutes of room are left. Then Omi writes over its oldest sound."
+    );
+    let notes = Notes {
+        overwritten: Some((2 * H, 0)),
+        ..Notes::default()
+    };
+    assert_eq!(
+        notes.warnings("Omi", false, 0)[0].sentence,
+        "About 2 hours were overwritten. Its memory was full."
+    );
+}
+
+#[tokio::test]
+async fn a_number_that_is_none_does_not_cost_the_rest_of_the_line() {
+    let rig = Rig::new(&done(
+        "complete",
+        r#","battery_pct":70,"free_seconds":-1,"stored_seconds":1.5,"capacity_seconds":"many","lost_seconds":null"#,
+    ));
+    let run = rig.sync().await;
+    assert_eq!(run.end, DeviceRunEnd::Done);
+    let device = rig.device();
+    assert_eq!((device.battery_pct, device.room), (Some(70), None));
+    assert_eq!(device.warnings, []);
+    // What is lost is told beside whatever else is odd, and a whole number is one however it is written.
+    rig.script(&done(
+        "complete",
+        r#","battery_pct":85.5,"lost_overwritten":"x","still_connected":1,"lost_seconds":2400.0"#,
+    ));
+    assert_eq!(rig.sync().await.end, DeviceRunEnd::Done);
+    let device = rig.device();
+    assert_eq!(device.battery_pct, Some(70));
+    assert!(device.warnings[0].sentence.starts_with("About 40 minutes "));
+}
+
+#[tokio::test]
+async fn a_warning_that_lasts_keeps_the_time_it_began() {
+    let still = done(
+        "partial",
+        r#","still_connected":true,"not_arrived_seconds":1500"#,
+    );
+    let rig = Rig::new(&still);
+    rig.sync().await;
+    let began = |rig: &Rig| -> Vec<i64> {
+        let warnings = rig.device().warnings;
+        warnings.into_iter().map(|w| w.at_ms).collect()
+    };
+    let first = began(&rig);
+    assert_eq!(first.len(), 2);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.sync().await;
+    assert_eq!(began(&rig), first);
+}
+
+#[tokio::test]
+async fn how_much_fits_is_said_and_a_run_that_did_not_ask_leaves_it() {
+    let rig = Rig::new(NOTHING);
+    rig.sync().await;
+    // An older program says nothing of it.
+    assert_eq!(rig.device().room, None);
+    rig.script(&done(
+        "complete",
+        r#","stored_seconds":7200,"free_seconds":111600,"capacity_seconds":111600"#,
+    ));
+    rig.sync().await;
+    let room = rig.device().room.unwrap();
+    assert_eq!(room.capacity_seconds, 111_600);
+    assert!((111_590..=111_600).contains(&room.free_seconds));
+    rig.script(AWAY);
+    rig.sync().await;
+    assert!(rig.device().room.is_some());
+    // A look knows it too, and a full one is said at once.
+    rig.script(
+        r#"echo '{"event":"look","device":{"battery_pct":80,"stored_minutes":1800,"stored_seconds":108000,"free_seconds":3600,"capacity_seconds":111600}}'"#,
+    );
+    rig.sync().await;
+    let warnings = rig.device().warnings;
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].kind, DeviceWarningKind::Filling);
+    let at_ms = warnings[0].at_ms;
+    assert_eq!(rig.source.seen(DeviceWarningKind::Filling, at_ms), None);
+    assert_eq!(rig.device().warnings.len(), 1);
+}
+
+#[test]
+fn a_length_is_said_as_a_person_would() {
+    assert_eq!(
+        [1, 59, 60, 89, 90, 1_500, 7_140, 7_200, 25_200].map(about),
+        [
+            "Less than a minute",
+            "Less than a minute",
+            "About a minute",
+            "About a minute",
+            "About 2 minutes",
+            "About 25 minutes",
+            "About 119 minutes",
+            "About 2 hours",
+            "About 7 hours"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_page_a_person_deleted_is_not_made_again_and_a_taken_name_gets_a_number() {
     let rig = Rig::new(&(recording("one", "0203") + DONE));

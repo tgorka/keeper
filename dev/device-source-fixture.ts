@@ -1,7 +1,7 @@
 /**
  * A recording device a program serves (`docs/device-source.md`), for the browser rig: a press copies for a
  * few seconds and brings one recording, and the next finds nothing new. Add `?recorder=away` for one that
- * does not answer. A viewing aid; the rules are Rust's (`keeper_daemon::device_source`).
+ * does not answer, `?recorder=lost` for one whose sound did not all arrive. A viewing aid; the rules are Rust's (`keeper_daemon::device_source`).
  */
 import type { DeviceSourceAnswerVm } from "@/lib/ipc/gen/DeviceSourceAnswerVm";
 import type { DeviceSourceVm } from "@/lib/ipc/gen/DeviceSourceVm";
@@ -10,13 +10,16 @@ const RUN_MS = 6_000;
 const EVERY_MINUTES = 120;
 const every = EVERY_MINUTES * 60_000;
 
-const away = () => new URLSearchParams(window.location.search).get("recorder") === "away";
+const asked = (what: string) =>
+  new URLSearchParams(window.location.search).get("recorder") === what;
+const away = () => asked("away");
 
 let began: number | null = null;
 let fresh = 1;
 let automatic = false;
 let last: DeviceSourceVm["last"] = null;
 let battery: number | null = null;
+let seen = false;
 
 function settle(now: number): void {
   if (began === null || now - began < RUN_MS) return;
@@ -54,6 +57,33 @@ function answer(): DeviceSourceAnswerVm {
       nextMs: automatic ? (last === null ? now : last.endedMs + every) : null,
       batteryPct: battery === null ? null : 81,
       batteryMs: battery,
+      room:
+        asked("lost") || battery !== null
+          ? { freeSeconds: 14 * 3_600, capacitySeconds: 31 * 3_600 }
+          : null,
+      warnings:
+        asked("lost") && !seen
+          ? [
+              {
+                kind: "filling",
+                atMs: now - 60 * 60_000,
+                sentence:
+                  "About 14 hours of room are left. Sync Recorder, or it writes over its oldest sound.",
+              },
+              {
+                kind: "outstanding",
+                atMs: now - 5 * 60_000,
+                sentence:
+                  "About 25 minutes are still to come. The next run that reaches Recorder asks for them.",
+              },
+              {
+                kind: "missing",
+                atMs: now - 40 * 60_000,
+                sentence:
+                  "About 40 minutes did not arrive. They are lost, or another app took them.",
+              },
+            ]
+          : [],
     },
     problem: null,
   };
@@ -69,6 +99,10 @@ export const deviceSourceCommands: Record<string, (payload: Record<string, unkno
   },
   device_source_automatic: (payload) => {
     automatic = payload.on === true;
+    return null;
+  },
+  device_source_seen: () => {
+    seen = true;
     return null;
   },
 };

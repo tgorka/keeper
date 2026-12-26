@@ -192,10 +192,7 @@ fn count_of(n: u32) -> usize {
 /// is not in `taken` and that the contract admits; `None` past 1000.
 #[must_use]
 pub fn free_name(name: &str, taken: &HashSet<String>) -> Option<String> {
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
-        _ => (name, ""),
-    };
+    let (stem, ext) = keeper_files_api::names::split_ending(name);
     (2..=1000).find_map(|ordinal| {
         let candidate = format!("{stem} ({ordinal}){ext}");
         (keeper_files_api::names::admit_name(&candidate).is_ok()
@@ -1662,6 +1659,11 @@ mod tests {
         assert_eq!(
             free_name(".env", &HashSet::new()).as_deref(),
             Some(".env (2)")
+        );
+        // A page of Keeperbook stays one.
+        assert_eq!(
+            free_name("North ridge.page.html", &HashSet::new()).as_deref(),
+            Some("North ridge (2).page.html")
         );
     }
 

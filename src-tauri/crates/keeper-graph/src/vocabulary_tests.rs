@@ -833,12 +833,14 @@ fn an_extension_is_the_first_live_files_suffix() {
     ops.extend(file(106, 4, ".hidden", "live"));
     ops.extend(file(107, 5, "report.bad suffix", "live"));
     ops.extend(file(108, 6, "report.abcdefghijklm", "live"));
+    // A page of Keeperbook has two dots, and is no web page.
+    ops.extend(file(110, 8, "Ridge.PAGE.html", "live"));
     let [elsewhere, bound] = file(109, 7, "report.txt", "live");
     ops.extend([with(elsewhere, "domain", json!("elsewhere")), bound]);
     let answer = World::of(ops).names();
     let extension = property(&answer, "extension");
-    assert_eq!(extension.count, 2);
-    assert_eq!(extension.samples, ["'pdf'", "'png'"]);
+    assert_eq!(extension.count, 3);
+    assert_eq!(extension.samples, ["'page'", "'pdf'", "'png'"]);
 }
 
 /// Values are listed as a query writes them, most frequent first: escaped;

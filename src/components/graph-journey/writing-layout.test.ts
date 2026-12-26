@@ -25,6 +25,29 @@ describe("the wide River", () => {
     expect(all.river.width * 0.76).toBeGreaterThanOrEqual(520);
   });
 
+  it("keeps Pins apart after the last flag and centred by itself", () => {
+    for (const width of [940, 1280, 1416, 1920]) {
+      const size = { width, height: 800 };
+      const all = writingLayout(size, "bend", 0, full, true);
+      const alone = writingLayout(
+        size,
+        "bend",
+        0,
+        full.map(() => false),
+        true,
+      );
+      if (!all?.pins || !alone?.pins) throw Error("missing Pins");
+      const last = all.flags[4];
+      if (!last) throw Error("missing fifth flag");
+      expect(last.left + last.width).toBeLessThan(all.pins.left);
+      expect(all.pins.left + all.pins.width).toBeLessThan(width);
+      expect(all.pins.height).toBeLessThan(last.height);
+      expect(alone.pins.left + alone.pins.width / 2).toBeCloseTo(width / 2);
+      expect(alone.river).toEqual(all.river);
+      if (width >= 1416) expect(last.width).toBe(234);
+    }
+  });
+
   it("keeps the bank, light, preview, neighbours and space to ask clear in all three scenes", () => {
     const frame = riverFrame({
       target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },

@@ -351,7 +351,9 @@
   position: relative;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Cut, never scrolled: the painting is wider than the map, and a browser may scroll what is `hidden`
+     when something in it takes the focus. WebKit did, and moved the whole map from under an open file. */
+  overflow: clip;
   container-type: size;
   background: var(--river-jade-deep);
 }
@@ -3105,6 +3107,7 @@
 
 .journey-water-head-actions {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
@@ -3178,7 +3181,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin: 0 0 0 30px;
+  margin: 0;
   color: var(--water-mist);
   font-size: 12px;
   min-width: 0;
@@ -3482,6 +3485,88 @@
   gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--water-rule);
+}
+
+/* A file opens the summary on every click. Keep both dates beside the other facts so
+   the list on the writing stone still has room for ten rows at the owner's window size. */
+@container (min-width: 961px) {
+  .journey-node-summary {
+    grid-template-columns: minmax(0, 1.35fr) minmax(428px, 1.85fr) minmax(0, 1fr);
+  }
+
+  .journey-node-summary .journey-water-identity {
+    gap: 2px;
+  }
+
+  .journey-water-context {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .journey-node-summary .journey-water-facts {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .journey-node-summary [data-fact] {
+    grid-row: 1 / 3;
+  }
+
+  .journey-node-summary [data-fact="created"] {
+    grid-column: 3;
+  }
+
+  .journey-node-summary [data-fact="modified"] {
+    grid-column: 4;
+  }
+
+  .journey-node-summary .journey-reference-line {
+    gap: 0 8px;
+  }
+
+  .journey-node-summary .journey-reference-place {
+    order: 1;
+    display: flex;
+    flex-basis: 100%;
+    white-space: nowrap;
+  }
+
+  .journey-node-summary .journey-reference-place > :first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .journey-node-summary .journey-reference-place > :last-child {
+    display: flex;
+    flex: none;
+    justify-content: flex-end;
+    max-width: 50%;
+    overflow: hidden;
+  }
+
+  .journey-node-summary .journey-reference-configures {
+    flex: 1 1 0;
+  }
+
+  /* Two rows of tags fit beside the dates. Keep further tags in reach. */
+  .journey-node-summary .journey-water-tags {
+    max-height: 49px;
+    overflow: auto;
+  }
+
+  .journey-node-summary .journey-water-detail:has(.journey-water-related) .journey-water-prose {
+    -webkit-line-clamp: 2;
+  }
+
+  .journey-node-summary .journey-water-related {
+    max-width: 100%;
+    white-space: nowrap;
+  }
+
+  .journey-node-summary .journey-water-related strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 @container (max-width: 960px) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FileControl } from "@/lib/viewers/file-frame";
-import { fitControls, isPress } from "./fit-controls";
+import { fitControls, isPress, shownPress } from "./fit-controls";
 
 const one = (id: string, more: Partial<FileControl> = {}): FileControl => ({
   id,
@@ -30,6 +30,36 @@ describe("a control's keys", () => {
     expect(isPress(press("S", { ctrlKey: true, shiftKey: true }), "Control+S")).toBe(false);
     const held = { altKey: true, shiftKey: true };
     expect(isPress(press("Ç", { ...held, code: "KeyC" }), "Alt+Shift+C")).toBe(true);
+  });
+});
+
+describe("several presses for one control", () => {
+  const press = (key: string, held: Partial<KeyboardEvent> = {}) =>
+    ({
+      key,
+      code: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      ...held,
+    }) as KeyboardEvent;
+
+  it("are each of them, with Plus for the + key whether or not it takes Shift", () => {
+    const zoomIn = "= Plus";
+    expect(isPress(press("="), zoomIn)).toBe(true);
+    expect(isPress(press("+"), zoomIn)).toBe(true);
+    expect(isPress(press("+", { shiftKey: true }), zoomIn)).toBe(true);
+    expect(isPress(press("+", { ctrlKey: true }), zoomIn)).toBe(false);
+    expect(isPress(press("+", { ctrlKey: true, shiftKey: true }), "Control+Plus")).toBe(true);
+    // Shift counts for every other key.
+    expect(isPress(press("=", { shiftKey: true }), zoomIn)).toBe(false);
+  });
+
+  it("show the first in a menu", () => {
+    expect(shownPress("= Plus")).toBe("=");
+    expect(shownPress("Control+Plus")).toBe("Control +");
+    expect(shownPress("Alt+Shift+C")).toBe("Alt Shift C");
   });
 });
 

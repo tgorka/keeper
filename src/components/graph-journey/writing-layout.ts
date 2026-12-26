@@ -9,6 +9,7 @@ export function writingLayout(
   scene: LandscapeId,
   inspector: number,
   filled: readonly boolean[],
+  showPins = false,
 ) {
   const { width, height } = size;
   if (width < 940 || height < 700) return null;
@@ -17,11 +18,18 @@ export function writingLayout(
   // slots take up room. Keep the same foot with fewer flags so a pin cannot shrink the list.
   const count = filled.filter(Boolean).length;
   const gap = clamp(width * 0.009, 6, 16);
-  const flagWidth = Math.min(234, (width - 24 - gap * 4) / 5);
+  // Pins has a foot of its own. A wider gap separates it from the numbered flags.
+  const pinsWidth = 112;
+  const extra = showPins ? pinsWidth + (count ? gap * 2 : 0) : 0;
+  const flagWidth = Math.min(234, (width - 24 - extra - gap * 4) / 5);
   const flagHeight = clamp(height * 0.067, 51, 64);
   const foot = height - inspector - (inspector ? 13 : clamp(height * 0.036, 18, 40));
   const bankTop = foot - flagHeight;
-  const start = (width - (flagWidth + gap) * count + gap) / 2;
+  const span = count * flagWidth + Math.max(0, count - 1) * gap + extra;
+  const start = (width - span) / 2;
+  const pins = showPins
+    ? { left: start + span - pinsWidth, top: foot - 48, width: pinsWidth, height: 48 }
+    : null;
   let index = 0;
   const flags = filled.map((up): FlagBox | null =>
     up
@@ -78,7 +86,7 @@ export function writingLayout(
       plane.top + plane.height * { bend: 0.246, bridge: 0.237, falls: 0.23 }[scene],
     ),
   };
-  return { river, parent, side, ask, flags, shift, house };
+  return { river, parent, side, ask, flags, pins, shift, house };
 }
 
 export type WritingLayout = NonNullable<ReturnType<typeof writingLayout>>;

@@ -63,7 +63,7 @@ const WRITERS_KEPT: usize = 32;
 /// to replicate into SQLite after a server command returns.
 const DEFAULT_SYNC_WAIT: Duration = Duration::from_secs(5);
 /// How long a page that is left waits for the server to take its last words.
-const LEAVE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(2);
 /// How long the drive's row may take to say what the server saved.
 const FILE_ROW_WAIT: Duration = Duration::from_secs(2);
 /// How long the text may take to be what the file holds.
@@ -1957,6 +1957,27 @@ impl LiveSession {
         coalesce_window: Duration,
         active_live_keys: &[String],
     ) -> (LiveJoinAnswer, Option<Self>) {
+        Self::join_or_again(
+            source,
+            entry_id,
+            unsaved,
+            coalesce_window,
+            active_live_keys,
+            true,
+        )
+    }
+
+    /// [`Self::join`]; `again`: the server is asked once more when it let this person in, and the
+    /// row did not come although the connection stands. Whoever left last may have closed the
+    /// file between the two, and then that row never comes; the next opening has its own.
+    fn join_or_again(
+        source: Source,
+        entry_id: &str,
+        unsaved: Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+        active_live_keys: &[String],
+        again: bool,
+    ) -> (LiveJoinAnswer, Option<Self>) {
         let link = source.replica.state().link;
         let link_word = link_state_word(link).to_owned();
         if matches!(
@@ -2359,6 +2380,16 @@ impl LiveSession {
 
         let row = match Self::wait_for_live_row(&source, entry_id, DEFAULT_SYNC_WAIT) {
             Some(row) => row,
+            None if again && source.replica.state().link == LinkState::Connected => {
+                return Self::join_or_again(
+                    source,
+                    entry_id,
+                    unsaved,
+                    coalesce_window,
+                    active_live_keys,
+                    false,
+                );
+            }
             None => {
                 return (
                     LiveJoinAnswer {
@@ -4342,6 +4373,29 @@ impl LiveSession {
         close_if_alone: bool,
         remaining_live_keys: &[String],
     ) -> LiveLeaveAnswer {
+        self.leave_within(LEAVE_WAIT, close_if_alone, remaining_live_keys)
+    }
+
+    /// Whether everything of this device has arrived; asked at each step of a wait for it.
+    pub(crate) fn all_arrived(&mut self) -> bool {
+        self.source.replica.sync_now();
+        let _ = self.sync_from_replica(now_ms());
+        self.closed || self.took_all()
+    }
+
+    /// A page takes this session over from whoever made it: its edits go together for
+    /// `coalesce_window` from now on.
+    pub(crate) fn coalesce_for(&mut self, coalesce_window: Duration) {
+        self.coalesce_window = coalesce_window;
+    }
+
+    /// [`Self::leave`], waiting `wait` for the server to take the last words.
+    pub(crate) fn leave_within(
+        &mut self,
+        wait: Duration,
+        close_if_alone: bool,
+        remaining_live_keys: &[String],
+    ) -> LiveLeaveAnswer {
         let _ = self.flush_now();
         let scope_key = live_presence_scope_key(&self.live_key);
         let _ = self.source.replica.set_presence(&scope_key, None);
@@ -4351,7 +4405,7 @@ impl LiveSession {
 
         let link = self.source.replica.state().link;
         if self.role == LiveRole::Editor && link == LinkState::Connected {
-            let taken = self.deliver(LEAVE_WAIT);
+            let taken = self.deliver(wait);
 
             let alone = self.peers().is_empty();
             // A file closed before it has everything would refuse what still comes.

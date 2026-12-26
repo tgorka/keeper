@@ -52,6 +52,8 @@ export function Breadcrumb({
   const [unfolded, setUnfolded] = useState<string | null>(null);
   const foldable = crumbs.length > FOLDED_END + 1 && unfolded !== here;
   const folded = foldable && tooLong === here;
+  /** Nothing more folds: what is still too long is cut, the name of where one is last (`river-controls.css`). */
+  const tight = folded || crumbs.length <= FOLDED_END + 1;
   const settle = useCallback(() => {
     const el = nav.current;
     if (el === null) return;
@@ -87,6 +89,7 @@ export function Breadcrumb({
       aria-label="Breadcrumb"
       className="journey-breadcrumb min-w-0"
       data-folded={folded ? "" : undefined}
+      data-tight={tight ? "" : undefined}
     >
       <ol className="flex min-w-0 items-center gap-1 text-sm">
         {crumbs.length === 0 ? (
@@ -142,6 +145,7 @@ export function Breadcrumb({
                   <span
                     aria-current="page"
                     className="truncate px-1 font-semibold"
+                    title={node.title}
                     onContextMenu={(event) => {
                       if (onCrumbContextMenu === undefined) return;
                       event.stopPropagation();

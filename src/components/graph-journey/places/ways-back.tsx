@@ -30,7 +30,7 @@ export interface WaysBackProps {
   walk: Walk;
   places: Pick<Places, "byId">;
   search: Pick<SearchState, "waiting" | "unfolded">;
-  menu: RiverMenuState | null;
+  menu: Pick<RiverMenuState, "label"> | null;
   openButtonMenu(button: HTMLButtonElement, label: string, entries: RiverMenuEntry[]): void;
   goTarget(target: PlaceTarget, through?: string | null): void;
   askFrom(question: SearchQuestion, through?: string | null): void;

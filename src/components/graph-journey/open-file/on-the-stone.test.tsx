@@ -81,8 +81,8 @@ const question = () => screen.queryByRole("alertdialog", { name: "Unsaved change
 const WALK = RIVER_IDS.harborWalk;
 const LIGHT = RIVER_IDS.winterLight;
 
-async function atYear(more: Partial<JourneyShell> = {}) {
-  rig();
+async function atYear(more: Partial<JourneyShell> = {}, linkedFiles = false) {
+  rig({ linkedFiles });
   const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
   render(<RiverView shell={{ ...shellWith(port), LeafViewer, ...more }} />);
   await screen.findByRole("list", { name: "All drives entries" });
@@ -211,6 +211,52 @@ describe("a file on the writing stone", () => {
     fireEvent.click(back());
     await waitFor(() => expect(box()).toBeNull());
     expect(river()).toBe(RIVER_IDS.y2026);
+  });
+
+  it("goes back to the row of the file, though another was picked when its arrow was pressed", async () => {
+    await atYear();
+    await waitFor(() => expect(row(LIGHT)).not.toBeNull());
+    fireEvent.click(row(LIGHT));
+    act(() => row(LIGHT).focus());
+    // The arrow takes no focus in a webview: it stays on the row picked before.
+    const arrow = row(WALK).closest("[data-index]")?.querySelector(".journey-face-detach");
+    fireEvent.click(arrow as Element);
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(crumbs().pop()).toContain("Harbor walk");
+    pressEscape(box());
+    await waitFor(() => expect(box()).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(row(WALK)));
+    expect(row(WALK)).toHaveAttribute("aria-current", "true");
+    expect(row(LIGHT)).not.toHaveAttribute("aria-current", "true");
+  });
+
+  it("opens a file from Connections and returns to that group and member, with no lines over the file", async () => {
+    await atYear({}, true);
+    const count = await within(list() as HTMLElement).findByRole("button", {
+      name: /links for Harbor walk. Show connections/i,
+    });
+    fireEvent.click(count);
+    const sources = await screen.findByRole("button", { name: "Outgoing Sources. 2" });
+    fireEvent.click(sources);
+    fireEvent.keyDown(sources, { key: "ArrowDown" });
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "ArrowDown" });
+    expect(document.activeElement).toHaveTextContent("Jetty repairs");
+    fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+    await waitFor(() => expect(room()).toBe("stone"));
+    await waitFor(() =>
+      expect(box()?.querySelector(".cm-content")).toHaveTextContent("Harbor walk"),
+    );
+    expect(document.querySelector(".connections-line, .connections-stone")).toBeNull();
+    expect(inBar("Back to connections")).toBeInTheDocument();
+    fireEvent.click(back());
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Jetty repairs"));
+    expect(document.querySelectorAll(".connections-line")).toHaveLength(2);
+    fireEvent.click(forward());
+    await waitFor(() => expect(room()).toBe("stone"));
+    fireEvent.click(inBar("Back to connections"));
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Jetty repairs"));
+    fireEvent.click(back());
+    await waitFor(() => expect(row(WALK)).toHaveFocus());
   });
 
   it("comes back with Back from where the person went", async () => {

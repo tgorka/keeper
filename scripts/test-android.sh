@@ -9,6 +9,11 @@
 #   ADB             the adb to use (default: adb)
 #   ANDROID_SERIAL  the device, when several are attached (adb's own variable)
 #   PICTURES        a directory for the screenshots the cases take
+#   WALK_LINK       a pairing link (keeper://agents/pair?…) of a throwaway agents server
+#                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
+#                   emulator only, because it begins with keeper's data cleared
+#   UPDATE_FROM     with WALK_LINK: an earlier keeper APK. It is paired and written with
+#                   first, then <keeper apk> goes over it, and all of it must be there
 #
 # It installs over a debug build signed with the same key and keeps its data; on an
 # emulator two cases clear keeper's data first, and on any other device they are skipped.
@@ -23,6 +28,31 @@ RUNNER=dev.tgorka.keeper.test/androidx.test.runner.AndroidJUnitRunner
 
 "$ADB" install -r -t "$APP"
 "$ADB" install -r -t "$TESTS"
+
+if [ -n "${WALK_LINK:-}" ]; then
+  [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" = 1 ] ||
+    { echo "the walk clears keeper's data, so it runs on an emulator only" >&2; exit 1; }
+  CLASS=dev.tgorka.keeper.KeeperbookWalkTest
+  "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+  # The shell on the device reads the line again: the link goes in its quotes.
+  RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
+fi
+
+if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
+  "$ADB" uninstall dev.tgorka.keeper </dev/null
+  "$ADB" install -t "$UPDATE_FROM"
+  for name in a2_aPairingLinkDuringTheSetupPairs b_theIconLeadsToTheShelfAndAPageIsWritten; do
+    codes="$("$ADB" shell timeout 200 am instrument -w -r -e older yes -e class "$CLASS#$name" "$RUNNER" </dev/null |
+      tr -d '\r' | tee /dev/stderr | sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' | tr '\n' ' ')"
+    [ "$codes" = "1 0 " ] || { echo "FAIL  the earlier keeper: $name"; exit 1; }
+    echo "ok    the earlier keeper: $name"
+  done
+  # An earlier keeper left it to the WebView to write its cookies, up to half a minute later.
+  sleep 40
+  "$ADB" install -r -t "$APP"
+  set -- c_everythingIsThereAfterwards d_aFingerWithTheTextToolOpensABoxOnATapOnly \
+    e_theKeyboardComesAndGoesAndTheInkLiesUnderThePen
+fi
 
 CASES=("$@")
 if [ ${#CASES[@]} -eq 0 ]; then
@@ -59,6 +89,13 @@ last_window() {
   fi
 }
 
+# Clearing keeper's data takes the pictures with it, so they are fetched before that and at the end.
+pictures() {
+  [ -n "${PICTURES:-}" ] || return 0
+  mkdir -p "$PICTURES"
+  "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
+}
+
 FAILED=0
 SKIPPED=0
 for name in "${CASES[@]}"; do
@@ -80,11 +117,12 @@ for name in "${CASES[@]}"; do
         SKIPPED=$((SKIPPED + 1))
         continue
       fi
+      pictures
       "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
       ;;
   esac
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
-  answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.
@@ -97,9 +135,6 @@ for name in "${CASES[@]}"; do
     sed 's/^/      /' <<<"$answer" | head -n 25
   fi
 done
-if [ -n "${PICTURES:-}" ]; then
-  mkdir -p "$PICTURES"
-  "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
-fi
+pictures
 echo "$((${#CASES[@]} - FAILED - SKIPPED)) of ${#CASES[@]} passed, $SKIPPED skipped"
 [ "$FAILED" -eq 0 ]

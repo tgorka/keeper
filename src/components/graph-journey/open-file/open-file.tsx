@@ -71,6 +71,7 @@ export interface OpenFileProps {
   /** A file can have a window of its own here. */
   windows: boolean;
   offFile(): boolean;
+  backToConnections?: boolean;
   onJump(node: GraphRiverNodeVm, depth: number): void;
   onGo(to: RiverFocus): void;
   onLink(link: string): Promise<LinkState>;
@@ -116,7 +117,14 @@ function Frame(props: OpenFileProps) {
     const { leaf, offFile, map } = latest.current;
     const stepped = leaf.step && offFile();
     requestAnimationFrame(() => {
-      const row = leaf.returnTo?.isConnected ? leaf.returnTo : null;
+      // A press gives a button no focus in a webview: what had it then may be another file's row.
+      const own =
+        leaf.row === null
+          ? null
+          : map.current?.querySelector<HTMLElement>(
+              `[data-place="river"] [data-row="${CSS.escape(leaf.row)}"]`,
+            );
+      const row = own ?? (leaf.returnTo?.isConnected ? leaf.returnTo : null);
       if (row !== null) row.focus();
       // The walk brings a row that was scrolled away back into the list by itself.
       else if (!stepped) {
@@ -409,7 +417,9 @@ function Frame(props: OpenFileProps) {
           back={
             onStone
               ? leaf.over === null
-                ? "Back to list"
+                ? props.backToConnections
+                  ? "Back to connections"
+                  : "Back to list"
                 : "Back to results"
               : rooms.includes("stone")
                 ? "Back to the stone"

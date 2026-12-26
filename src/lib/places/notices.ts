@@ -13,6 +13,7 @@ import type { HomeFaultVm } from "@/lib/ipc/gen/HomeFaultVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import type { ProposedFoldersVm } from "@/lib/ipc/gen/ProposedFoldersVm";
 import type { UpdatePhase } from "@/lib/stores/update";
+import { type SourceRead, sourceWarnings } from "./device-source";
 import { driveName } from "./drive-name";
 import type { Lead } from "./leads";
 import type { Heard, RecordingMoment } from "./signals";
@@ -46,7 +47,7 @@ export interface Notice {
   /** Where its cause is; `null` where this device hides that place. */
   lead: Lead | null;
   /** The place that raised it. */
-  from: "messages" | "sync" | "activity" | "recordings" | "settings" | null;
+  from: "messages" | "sync" | "activity" | "recordings" | "devices" | "settings" | null;
 }
 
 export interface NoticeSignals {
@@ -61,6 +62,8 @@ export interface NoticeSignals {
   sync: SyncRead;
   jobs: Heard<JobsVm>;
   recordings: readonly RecordingMoment[];
+  /** The recording device a program serves on this computer. */
+  source: SourceRead;
   update: UpdatePhase;
   failures: readonly FailureNoticeVm[];
   faults: readonly HomeFaultVm[];
@@ -348,6 +351,26 @@ function recordingNotices({ recordings, hidden }: NoticeSignals): Notice[] {
   });
 }
 
+/** What a recording device lost, or has still to bring: new again whenever a run adds to it. */
+function sourceNotices({ source }: NoticeSignals): Notice[] {
+  return sourceWarnings(source).map(({ kind, atMs, name, first, rest }): Notice => {
+    return {
+      id: `device:${kind}`,
+      covers: [`device:${kind}:${atMs}`],
+      title: first.startsWith(name)
+        ? first
+        : `${name}: ${first.charAt(0).toLowerCase()}${first.slice(1)}`,
+      detail: rest,
+      icon: "warning",
+      tone: "warn",
+      atMs,
+      domain: null,
+      lead: { to: "place", id: "devices" },
+      from: "devices",
+    };
+  });
+}
+
 function updateNotices({ update }: NoticeSignals): Notice[] {
   if (update.kind !== "available" && update.kind !== "installedNeedsRestart") return [];
   const installed = update.kind === "installedNeedsRestart";
@@ -425,6 +448,7 @@ export function noticesOf(signals: NoticeSignals): Notice[] {
     ...syncNotices(signals),
     ...jobNotices(signals),
     ...recordingNotices(signals),
+    ...sourceNotices(signals),
     ...updateNotices(signals),
     ...settingNotices(signals),
   ].sort(

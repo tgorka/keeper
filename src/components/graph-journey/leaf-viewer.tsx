@@ -99,7 +99,6 @@ import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
 import { type LeafActs, leafSays } from "./open-file/leaf-says";
-import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
 export { leafViewerKind };
@@ -350,6 +349,7 @@ type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyAct
 let cachedActionDialog: ActionDialogComponent | null = null;
 type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-file").LiveStatusBar;
 let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
+type ContextMenuView = typeof import("./river-menu").RiverContextMenu;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -360,8 +360,12 @@ async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
 
 /**
  * Read what the viewer shows for `node`: its entry, the body brought into the cache (reporting the
- * downloading phase so uncached remote files animate cleanly while transferring), then its text,
- * PDF bytes or media viewer.
+ * downloading phase when it is not here), then its text, PDF bytes or media viewer.
+ *
+ * A body that is here is handed out only once the server lets this person have it, and that is asked
+ * for the file and again for its text (`Files::may_hand_out`, 119.6). So both are asked at once where the
+ * drive says it is a text; an HTML file may be a page of Keeperbook, which is none. A body that is not
+ * here is refused before anybody is asked: that alone is a download.
  */
 async function read(
   client: CoreClient,
@@ -381,6 +385,7 @@ async function read(
   // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
   // `docx`, `pptx`, `xlsx`), skip bringing bytes to this device. Never decide from `node.title`:
   // a title like `Release 0.14.2` is not a file extension (C1-REQ-07).
+  let asText = false;
   if (locatorFormat !== null) {
     const preliminaryViewerName = leafViewerName(locatorFormat);
     const preliminaryKind = leafViewerKind(preliminaryViewerName, locatorFormat);
@@ -404,10 +409,18 @@ async function read(
         sentence: NOT_HERE_SENTENCE,
       };
     }
+    asText = preliminaryEntry.viewer === "text" && preliminaryEntry.format !== "html";
   }
 
-  onPhase("downloading");
+  const readText = () => filesReadonlyText(domain.domain, entryId);
+  const notHere = (error: unknown) => isCoreError(error) && error.reason === "not_cached";
+  let coming = true;
+  const early = asText ? readText() : null;
+  early?.catch((error: unknown) => {
+    if (coming && notHere(error)) onPhase("downloading");
+  });
   const meta = await filesReadonlyGet(domain.domain, entryId);
+  coming = false;
   const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);
   const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
@@ -444,7 +457,18 @@ async function read(
   }
 
   try {
-    const { text } = await filesReadonlyText(domain.domain, entryId);
+    // What was brought just now, or mended, is read as it is now.
+    const { text } = await (early === null || meta?.fetched
+      ? readText()
+      : early.catch((error: unknown) => {
+          if (notHere(error)) return readText();
+          throw error;
+        }));
+    // A page that lost the ending of its name in a rename says itself what it is.
+    if (entry.format === "html") {
+      const page = (await import("@/lib/viewers/page-by-its-text")).pageByItsText(text);
+      if (page) return { kind: "asset", entryId, file, ...page };
+    }
     // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
@@ -592,7 +616,7 @@ function LoadingState({ phase, title }: { phase: LoadingPhase; title: string }) 
       <p className="journey-viewer-loading-sub">
         {downloading
           ? "Bringing this file to your device so keeper can render it."
-          : "Checking file details…"}
+          : "Your server is asked first…"}
       </p>
       <div className="journey-viewer-progress-track" aria-hidden>
         <div className="journey-viewer-progress-bar" />
@@ -679,6 +703,7 @@ function Body({
             onPassageSelect={onPassageSelect}
             live={live}
             viewsInto={views}
+            foldProperties
           />
         </div>
       );
@@ -759,6 +784,16 @@ export function LeafViewer({
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
+  /** Most who read a file never ask for its menu: the first who does loads it. */
+  const [ContextMenu, setContextMenu] = useState<ContextMenuView | null>(null);
+  useEffect(() => {
+    if (menu !== null) {
+      import("./river-menu").then(
+        ({ RiverContextMenu }) => setContextMenu(() => RiverContextMenu),
+        logLeafFailure,
+      );
+    }
+  }, [menu]);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
@@ -2343,7 +2378,7 @@ export function LeafViewer({
           </button>
         </footer>
       )}
-      <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
+      {ContextMenu !== null && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
       {actionDialog !== null && ActionDialogView !== null && (
         <ActionDialogView
           request={actionDialog}

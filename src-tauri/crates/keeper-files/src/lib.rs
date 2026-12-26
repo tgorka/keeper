@@ -299,13 +299,21 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// True while a non-blocking read-triggered background flush is scheduled or
+    /// running for this layout so concurrent reads never spawn duplicate tasks.
+    #[cfg(feature = "module")]
+    pub(crate) bg_flush: std::sync::atomic::AtomicBool,
+    /// Signals waiters ([`Files::wait_background_flush`]) once a spawned
+    /// background flush finishes and resets `bg_flush`.
+    #[cfg(feature = "module")]
+    pub(crate) bg_flush_wait: (Mutex<bool>, std::sync::Condvar),
     /// The live files this process has open in the domain, by entry id.
     #[cfg(feature = "module")]
     pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
     /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
     /// written anew or gone.
     #[cfg(feature = "module")]
-    pub(crate) bringing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
@@ -319,6 +327,10 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                #[cfg(feature = "module")]
+                bg_flush: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "module")]
+                bg_flush_wait: (Mutex::new(false), std::sync::Condvar::new()),
                 #[cfg(feature = "module")]
                 live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "module")]

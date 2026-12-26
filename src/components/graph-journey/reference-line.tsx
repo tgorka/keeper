@@ -1,6 +1,6 @@
 /**
  * Where a node leads (D-109): the drive and the path in it, keeper's own reading, or an address, with a way
- * to copy it. It comes with the inspector, by a press, and the map itself imports nothing from here
+ * to copy it. It comes with the preview or the Inspector, and the map itself imports nothing from here
  * (`check:journey-chunks`); the icons and the words are `reference.tsx`'s.
  */
 import { Check, Copy } from "lucide-react";
@@ -8,7 +8,7 @@ import { useState } from "react";
 import type { GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { withoutAddress } from "@/lib/sources/address";
-import { referenceOf } from "./reference";
+import { ReferenceMark, referenceOf } from "./reference";
 
 const logReference = logFailure("journey.reference");
 
@@ -24,16 +24,43 @@ function destinationOf(model: GraphViewNodeOutput, is: string): string | null {
   return path === "" ? domain : `${domain}/${path}`;
 }
 
+/** Let the summary trim the middle with CSS. Selection, speech and Copy keep the entire address. */
+function Destination({ value }: { value: string }) {
+  const chars = Array.from(value);
+  const middle = Math.ceil(chars.length / 2);
+  return (
+    <span className="journey-reference-place" title={value}>
+      <span>{chars.slice(0, middle).join("")}</span>
+      <span>{chars.slice(middle).join("")}</span>
+    </span>
+  );
+}
+
 /**
  * What the inspected node stands for, where that leads, and a way to copy it. It opens nothing, and
  * needs only the model of `graph.view_node`.
  */
-export function ReferenceLine({ model }: { model: GraphViewNodeOutput }) {
+export function ReferenceLine({
+  model,
+  preview,
+}: {
+  model: GraphViewNodeOutput;
+  /** The kind in the preview, with the destination on hover. Copy stays in the Inspector. */
+  preview?: string;
+}) {
   const [tried, setTried] = useState<{ node: string; what: string; copied: boolean } | null>(null);
   const reference = referenceOf(model.node);
   if (reference === null) return null;
   const { Icon, is, words } = reference;
   const destination = destinationOf(model, is);
+  if (preview !== undefined) {
+    return (
+      <>
+        <ReferenceMark sole node={model.node} />
+        <span title={destination ?? words}>{preview}</span>
+      </>
+    );
+  }
   // Another node, or another place of this one, has not been copied yet.
   const now = tried?.node === model.node.id && tried.what === destination ? tried : null;
   const configures = is === "setting" ? (model.configures ?? []) : [];
@@ -62,9 +89,7 @@ export function ReferenceLine({ model }: { model: GraphViewNodeOutput }) {
         </span>
       ) : (
         <>
-          <span className="journey-reference-place" title={destination}>
-            {destination}
-          </span>
+          <Destination value={destination} />
           <button
             type="button"
             className="journey-water-btn"
