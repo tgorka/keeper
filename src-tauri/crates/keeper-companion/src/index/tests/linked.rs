@@ -1121,6 +1121,15 @@ async fn removal_and_reinsertion_reject_in_flight_poll_from_earlier_link() {
         "stale live reply must not publish rows: {:?}",
         while_held.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
     );
+    let birch = while_held
+        .machines
+        .iter()
+        .find(|m| m.environment_id == "birch")
+        .expect("replacement birch entry");
+    assert_eq!(
+        birch.heard_at_ms, None,
+        "stale live reply must not publish a heard_at_ms on the replacement"
+    );
     let after_old = asked_of(&bench, "birch");
     assert_eq!(
         after_old.0, mid.0,

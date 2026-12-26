@@ -1380,25 +1380,30 @@ async fn expired_list_after_unobserved_revocation_requires_fresh_consent() {
     );
 }
 
-/// Secrets wrapper that advances the fake clock on the first read of a target key.
+/// Secrets wrapper that advances the fake clock on the first read or write of a target key.
 struct AdvancingSecrets {
     inner: Arc<keeper_testkit::companion::MemorySecrets>,
     clock: keeper_testkit::companion::FakeClock,
     key: String,
     advance_ms: u64,
-    fired: AtomicUsize,
+    on_write: bool,
+    fired: Arc<AtomicUsize>,
 }
 
 impl Secrets for AdvancingSecrets {
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
         let value = self.inner.get(key)?;
-        if key == self.key && self.fired.fetch_add(1, Ordering::SeqCst) == 0 {
+        if !self.on_write && key == self.key && self.fired.fetch_add(1, Ordering::SeqCst) == 0 {
             self.clock.advance(self.advance_ms);
         }
         Ok(value)
     }
     fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
-        self.inner.set(key, value)
+        let res = self.inner.set(key, value);
+        if self.on_write && key == self.key && self.fired.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.clock.advance(self.advance_ms);
+        }
+        res
     }
     fn delete(&self, key: &str) -> Result<(), SecretError> {
         self.inner.delete(key)
@@ -1407,7 +1412,7 @@ impl Secrets for AdvancingSecrets {
 
 /// Core-S2: crossing primary expiry during a slow primary read or during the
 /// MCP standing probe blocks renewal, and crossing list expiry during an
-/// inconclusive probe never returns a stale `ListAccess::Holds`.
+/// inconclusive probe or debt cleanup never returns a stale `ListAccess::Holds`.
 #[tokio::test]
 async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback() {
     let day = 24 * 60 * 60 * 1000;
@@ -1416,14 +1421,19 @@ async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback()
     let (scene, provider, said) = linked().await;
     lock(&said).expires_in = 32 * 24 * 60 * 60;
     provider.issue_list().await.expect("issued 32d list");
-    // Primary has 1 second left; list has 2 days left.
-    scene.clock.advance(30 * day - 1_000);
+    // Set clock precisely 1 second before the stored primary's actual expiry.
+    let primary_exp = scene.record().expect("primary")["expiresAtMs"]
+        .as_u64()
+        .expect("primary expiresAtMs");
+    scene.clock.set(primary_exp - 1_000);
+    let fired = Arc::new(AtomicUsize::new(0));
     let advancing = Arc::new(AdvancingSecrets {
         inner: Arc::clone(&scene.secrets),
         clock: scene.clock.clone(),
         key: format!("companion/{ENVIRONMENT}"),
         advance_ms: 5_000,
-        fired: AtomicUsize::new(0),
+        on_write: false,
+        fired: Arc::clone(&fired),
     });
     let slow_provider = T3Server::with(
         crate::Config {
@@ -1437,7 +1447,15 @@ async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback()
     let mcp_before = asked(&scene, "/mcp").len();
     let oauth_before = asked(&scene, "/oauth/mcp/register").len();
     let argv_before = scene.argv().len();
-    assert!(slow_provider.list_access().await.is_err());
+    assert_eq!(
+        slow_provider.list_access().await,
+        Err(CompanionError::NotConnected)
+    );
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "cold primary read hook must have fired and crossed expiry"
+    );
     assert_eq!(asked(&scene, "/mcp").len(), mcp_before, "zero MCP probes");
     assert_eq!(
         asked(&scene, "/oauth/mcp/register").len(),
@@ -1446,20 +1464,33 @@ async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback()
     );
     assert_eq!(scene.argv().len(), argv_before, "zero CLI calls");
 
-    // 2. Primary expires during a succeeding MCP standing probe: renewal must not start.
+    // 2. Primary expires during a succeeding MCP standing probe (both initialize
+    //    and notifications/initialized complete): renewal must not start.
     let (scene, provider, said) = linked().await;
     lock(&said).expires_in = 32 * 24 * 60 * 60;
     provider.issue_list().await.expect("issued 32d list");
-    scene.clock.advance(30 * day - 1_000);
+    let primary_exp = scene.record().expect("primary")["expiresAtMs"]
+        .as_u64()
+        .expect("primary expiresAtMs");
+    scene.clock.set(primary_exp - 1_000);
     let clock = scene.clock.clone();
+    let seen_methods: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen_cb = Arc::clone(&seen_methods);
     let others = fake::replay_http_of(None);
     scene.server.on_http(move |req| {
-        if req.path() == "/mcp" && sent(req)["method"] == "initialize" {
-            clock.advance(5_000);
-            return in_session(echo_id(
-                Resp::json(200, &body("mcp-initialize")),
-                &sent(req)["id"],
-            ));
+        if req.path() == "/mcp" {
+            let method = sent(req)["method"].as_str().unwrap_or_default().to_owned();
+            lock(&seen_cb).push(method.clone());
+            if method == "initialize" {
+                return in_session(echo_id(
+                    Resp::json(200, &body("mcp-initialize")),
+                    &sent(req)["id"],
+                ));
+            }
+            if method == "notifications/initialized" {
+                clock.advance(5_000);
+                return Resp::empty(202);
+            }
         }
         others(req)
     });
@@ -1468,6 +1499,11 @@ async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback()
     assert_eq!(
         provider.list_access().await,
         Err(CompanionError::NotConnected)
+    );
+    assert_eq!(
+        *lock(&seen_methods),
+        vec!["initialize", "notifications/initialized"],
+        "standing probe must complete both initialize and notifications/initialized"
     );
     assert_eq!(
         asked(&scene, "/oauth/mcp/register").len(),
@@ -1500,6 +1536,69 @@ async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback()
             Err(CompanionError::Refused(_))
         ),
         "expired list during inconclusive probe must never return ListAccess::Holds"
+    );
+
+    // 4. List expires while `settle_again` cleans up an owed session after an
+    //    inconclusive probe: revocation runs, pairing does not, and the caller
+    //    reports expiry rather than returning a stale provisional `Holds`.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued 5d list");
+    let list_key = format!("companion/{ENVIRONMENT}/list");
+    let mut rec = kept(&scene).expect("kept");
+    rec["owed"] =
+        json!([{ "sessionId": "owed-during-cleanup", "expiresAtMs": at(fake::NOW) + 20 * day }]);
+    scene
+        .secrets
+        .set(&list_key, &rec.to_string())
+        .expect("store owed");
+    scene.clock.advance(5 * day - 500);
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        if req.path() == "/mcp" && sent(req)["method"] == "initialize" {
+            return Resp::empty(503);
+        }
+        others(req)
+    });
+    let write_fired = Arc::new(AtomicUsize::new(0));
+    let advancing_write = Arc::new(AdvancingSecrets {
+        inner: Arc::clone(&scene.secrets),
+        clock: scene.clock.clone(),
+        key: list_key,
+        advance_ms: 2_000,
+        on_write: true,
+        fired: Arc::clone(&write_fired),
+    });
+    let reopened = T3Server::with(
+        crate::Config {
+            secrets: advancing_write,
+            ..provider.inner().config.clone()
+        },
+        provider.inner().timing,
+        provider.inner().uid,
+        Arc::clone(&provider.inner().sockets),
+    );
+    let argv_before = scene.argv().len();
+    assert!(
+        matches!(
+            reopened.list_access().await,
+            Err(CompanionError::Refused(_))
+        ),
+        "list expiring during debt cleanup must report expiry, never stale Holds"
+    );
+    assert_eq!(
+        write_fired.load(Ordering::SeqCst),
+        1,
+        "cleanup write hook must have fired and crossed list expiry"
+    );
+    let ran = &scene.argv()[argv_before..];
+    assert!(
+        ran.contains(&revoke_argv(&scene, "owed-during-cleanup")),
+        "owed session revoked during cleanup: {ran:?}"
+    );
+    assert!(
+        !ran.contains(&pairing_argv(&scene)),
+        "no pairing issued during cleanup fallback: {ran:?}"
     );
 }
 

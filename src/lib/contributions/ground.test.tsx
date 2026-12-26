@@ -386,6 +386,7 @@ describe("leaving", () => {
     await waitFor(() => expect(row).toHaveFocus());
 
     // 3. Intervening focus change while key is held is never stolen on keyup.
+    row.focus();
     fireEvent.click(row);
     await inRoom();
     fireEvent.keyDown(screen.getByRole("heading", { name: "Sync" }), {
@@ -403,6 +404,7 @@ describe("leaving", () => {
     // 4. Intervening focus moved outside the room BEFORE a pending leave guard
     //    approves (both with closing key still held and after it was released)
     //    is never blurred or stolen by the opener restoration microtask.
+    row.focus();
     fireEvent.click(row);
     await inRoom();
     let allowLeave = (_: boolean) => {};
@@ -432,6 +434,7 @@ describe("leaving", () => {
     offGuard();
 
     // Same when Escape was already released before the guard approved.
+    row.focus();
     fireEvent.click(row);
     await inRoom();
     act(() => {
