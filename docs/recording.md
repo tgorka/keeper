@@ -89,8 +89,9 @@ numbering, so a recording made here opens there.
   block that asked for it stays as it was.
 - **On a Mac the system's question about the microphone** comes before there is a
   recording, whichever way it was started (a view, a note, the menu bar, a hotkey), so
-  nobody has to answer it in those fifteen seconds. Where only the microphone was to be
-  recorded a no is the answer to the start; with a picture it goes on without it.
+  nobody has to answer it in those fifteen seconds. After a no the microphone is taken out
+  of the session, which goes on with the rest and says so ("without your microphone").
+  Where nothing else was to be recorded, nothing begins.
 - **A recording is finished only whole**, at its ordinary end too: its folder and every
   segment in it was read, and each file with a `.partial` name was given its own name or
   found to hold nothing. Only names exactly as the recorder gives them count. Where one does

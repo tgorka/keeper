@@ -1513,7 +1513,7 @@ pub async fn recording_start(
     // block names the session itself, from the webview, once this answers.
     note: Option<keeper_recordings::recording::LinkedNote>,
 ) -> Result<RecordingStartedVm, IpcError> {
-    let start = SessionStart {
+    let mut start = SessionStart {
         target,
         system_audio,
         microphone_enabled,
@@ -1530,48 +1530,77 @@ pub async fn recording_start(
         audio_extension: "m4a",
         pause: None,
         writers: None,
+        warning: None,
     };
     // Only a Mac asks. Linux's recorder asks nobody, and would answer that at once.
     if cfg!(target_os = "macos") {
-        ask_for_the_microphone(&state, &start).await?;
+        start = settled(&state, start).await?;
     }
+    let warning = start.warning.clone();
     let recorder = Arc::clone(&state.recorder);
     let recorder = move |lock| Arc::new(recorder.for_session(lock));
-    start_recording_session(app, &state, telemetry.inner(), start, recorder).await
+    let started = start_recording_session(app, &state, telemetry.inner(), start, recorder).await?;
+    if let Some(warning) = warning {
+        // Started from the tray or by a hotkey there may be no window to read it in.
+        keeper_recordings::recording::notify_recording_warning(&*state.platform, &warning);
+    }
+    Ok(started)
 }
 
-/// The system's question about the microphone, before there is a session: capture itself
-/// would bring it up where nobody has answered it yet, and a start waits only so long for
+/// What this start records, settled once and before there is a session: the switches as
+/// they stand, and the system's answer about the microphone. Capture itself would bring
+/// that question up where nobody has answered it yet, and a start waits only so long for
 /// its first sound, while a person may think longer. Whichever way the start came, from a
-/// view, a note, the tray or a hotkey. A session of the microphone alone is refused with a
-/// no; one that has a picture goes on without it, as ever.
-async fn ask_for_the_microphone(state: &AppState, start: &SessionStart) -> Result<(), IpcError> {
-    let is_wanted = match start.microphone_enabled {
+/// view, a note, the tray or a hotkey.
+async fn settled(state: &AppState, mut start: SessionStart) -> Result<SessionStart, IpcError> {
+    use keeper_core::registry;
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    let microphone = match start.microphone_enabled {
         Some(explicit) => explicit,
-        None => {
-            let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-            keeper_core::registry::get_recording_microphone(&data_dir).map_err(to_ipc_error)?
-        }
+        None => registry::get_recording_microphone(&data_dir).map_err(to_ipc_error)?,
     };
-    if !is_wanted {
-        return Ok(());
+    let system_audio = match start.system_audio {
+        Some(explicit) => explicit,
+        None => registry::get_recording_system_audio(&data_dir).map_err(to_ipc_error)?,
+    };
+    start.microphone_enabled = Some(microphone);
+    start.system_audio = Some(system_audio);
+    if !microphone {
+        return Ok(start);
     }
     let answer = state
         .recorder
         .request_microphone()
         .await
         .map_err(to_ipc_error)?;
-    let alone = matches!(start.target, Some(RecordingTargetVm::AudioOnly))
-        && start.system_audio == Some(false);
-    if alone && answer != TccPermission::Granted {
-        return Err(IpcError {
-            code: IpcErrorCode::Internal,
-            message: crate::recording_audio::NO_MICROPHONE.to_owned(),
-            account_id: None,
-            retriable: true,
-        });
+    if answer == TccPermission::Granted {
+        return Ok(start);
     }
-    Ok(())
+    without_the_microphone(start).ok_or_else(|| IpcError {
+        code: IpcErrorCode::Internal,
+        message: crate::recording_audio::NO_MICROPHONE.to_owned(),
+        account_id: None,
+        retriable: true,
+    })
+}
+
+/// The system lets keeper hear no microphone: the session is one without it, and says so.
+/// Asked for all the same it could end the whole session, picture and all. `None` where
+/// nothing is left to record.
+pub(crate) fn without_the_microphone(mut start: SessionStart) -> Option<SessionStart> {
+    let has_picture = !matches!(start.target, Some(RecordingTargetVm::AudioOnly));
+    if !has_picture && start.system_audio == Some(false) {
+        return None;
+    }
+    start.microphone_enabled = Some(false);
+    start.microphone_device_id = None;
+    // No full stop: whoever says it goes on ("— the recording is still running.").
+    start.warning = Some(
+        "This is recorded without your microphone, which keeper may not use: allow it in System \
+         Settings, Privacy & Security, Microphone"
+            .to_owned(),
+    );
+    Some(start)
 }
 
 /// A recording that has begun.
@@ -1613,6 +1642,8 @@ pub(crate) struct SessionStart {
     pub pause: Option<PauseControl>,
     /// Who can write the session's files, where its recorder runs in this process.
     pub writers: Option<Writers>,
+    /// What the person has to know of this session from its first moment.
+    pub warning: Option<String>,
 }
 
 /// One session at a time, and the next one only once the last one's files are written.
@@ -1861,6 +1892,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
         audio_extension,
         pause,
         writers,
+        warning,
     } = start;
     // Tags a crash or a failed stop left behind go first, while nothing that
     // could be tagged is recording; a live session keeps its own.
@@ -2198,7 +2230,7 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
         error: None,
         // A new session starts clean (Story 19.4): the sticky warning slot is
         // reset here and ONLY here — the sink below never writes `None` back.
-        warning: None,
+        warning,
         // Byte figures are read-time (filled by `recording_snapshot`) and the
         // cap is surfaced from the run (Story 18.3) — the stored snapshot the
         // driver keeps carries zeros, never inventing size or a cap here.
