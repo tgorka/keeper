@@ -5,11 +5,14 @@
  * `recordings`, Settings on `settings`), else a stone of its own (Messages, Notifications, Sync…).
  * A feature is *data*: it publishes a {@link PlaceVm} and the map draws it. Nothing here holds a
  * component, a store or a shell command, so the journey chunk bundles no feature's code and a new
- * feature adds a feed (`src/lib/places/feeds.tsx`), never an edit to the map.
+ * feature adds a feed (`src/lib/places/feeds.tsx`), never an edit to the map. A face that no data can
+ * say names what *loads* its component ({@link PlaceFace.draw}, D-122): the stone asks for it once the
+ * person stands there, and the map still knows none of it.
  *
  * What a person pins keeps its flag on the bank wherever they walk. A pin is a shortcut: it opens
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
+import type { ComponentType } from "react";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -169,6 +172,8 @@ export type PlaceTarget =
   | { to: "search"; id: string }
   /** Keeper's own viewer over the map, which stays as it is under it. */
   | { to: "open"; what: Opened }
+  /** Off this stone to the map under it, as Escape leads. */
+  | { to: "under" }
   /** Somewhere the map does not draw: a chat, a settings section, another window. */
   | { to: "elsewhere"; run(): void };
 
@@ -308,8 +313,31 @@ export interface PlaceLink {
   target: PlaceTarget;
 }
 
+/** Which conversation stood on a drawn face. */
+export interface ThreadAt {
+  environmentId: string | null;
+  threadId: string;
+}
+
+/** What a drawn face is given by the stone it is drawn on. */
+export interface DrawnFaceProps {
+  /** The place's own title, which may change while the person stands there. */
+  title: string;
+  links: readonly PlaceLink[];
+  onTarget(target: PlaceTarget): void;
+  /** What stood there when the person left it, as a step back or the end of an answer brings them again. */
+  kept: ThreadAt | null;
+  /** What stands there now: kept with the visit, in this window's memory alone. */
+  onKept(at: ThreadAt): void;
+}
+
 /** What the stone says and does when the person stands on it. */
 export interface PlaceFace {
+  /**
+   * Loads what is drawn in place of all below but `links` (D-122), on a wider rock where there is room for
+   * one. Such a stone has no pin, the map's own conversation gives way to it, and it is in no kept history.
+   */
+  draw?(): Promise<ComponentType<DrawnFaceProps>>;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
   fields?: PlaceField[];

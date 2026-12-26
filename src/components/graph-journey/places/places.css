@@ -796,6 +796,18 @@
   --place-line: color-mix(in srgb, var(--journey-ink) 33%, transparent);
 }
 
+/* A face the feature draws itself (D-122): its edges are what `stone-room.ts` counts with. */
+.place-drawn .journey-face,
+[data-writing] .place-drawn .journey-face {
+  inset: 12% 10% 10% 13%;
+  pointer-events: auto;
+}
+
+/* The stone they came from is a narrower one there, and has to hold a name as `Companion` whole. */
+[data-writing]:has(.place-drawn) [data-place="parent"] .journey-stone-button {
+  font-size: 15px;
+}
+
 /* Where the current stone's red flag stands. */
 .place-stone-cloth {
   position: absolute;

@@ -8,6 +8,7 @@
  * rock while it is short.
  */
 import {
+  type ComponentType,
   type CSSProperties,
   type FocusEvent,
   type KeyboardEvent,
@@ -23,14 +24,17 @@ import {
 import { toast } from "sonner";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { DRAWN_FACE, LEAST_VIEW, STONE_BAR_PX, stoneRoom } from "@/lib/places/stone-room";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
 import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
 import type { DrawnEdge } from "../river-edges";
+import type { WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
 import type {
+  DrawnFaceProps,
   PlaceChoice,
   PlaceControl,
   PlaceFace,
@@ -41,6 +45,7 @@ import type {
   PlaceSetting,
   PlaceTarget,
   PlaceVm,
+  ThreadAt,
 } from "./contract";
 import { PlaceGlyph } from "./icons";
 import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } from "./place-row";
@@ -601,6 +606,8 @@ export interface PlaceStoneProps extends FromPlace {
 export interface KeptPlace {
   row: string | null;
   top: number;
+  /** What stood on a drawn face. */
+  at?: ThreadAt;
 }
 
 /** Escape, and not the one that ends a composed letter. */
@@ -621,7 +628,134 @@ const allLabel = ({ rows, total }: PlaceFace): string => {
 
 /** Another place is another stone: nothing of one's selection, scroll or acts reaches the next. */
 export function PlaceStone(props: PlaceStoneProps) {
-  return <Stone key={props.place.id} {...props} />;
+  const { id, face } = props.place;
+  return face.draw === undefined ? (
+    <Stone key={id} {...props} />
+  ) : (
+    <DrawnStone key={id} {...props} draw={face.draw} />
+  );
+}
+
+/** Around a drawn face: nothing on it scrolls, is chosen or is pinned by the map. */
+const NEITHER = { row: null, top: 0 } as const;
+
+/**
+ * The stone of a face the feature draws itself (D-122). Until that has come the stone says so under the
+ * place's title, and where it did not, that, with a way to try again; Escape leads off it all the while.
+ */
+function DrawnStone({
+  place,
+  bounds,
+  cutout,
+  onTarget,
+  kept = null,
+  onKept,
+  draw,
+}: PlaceStoneProps & { draw: NonNullable<PlaceFace["draw"]> }) {
+  const { face, title } = place;
+  const [Face, setFace] = useState<ComponentType<DrawnFaceProps> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const stone = useRef<HTMLLIElement>(null);
+  /** The title that goes as the face comes had the keyboard: the face's own has it then. */
+  const had = useRef(false);
+  useLayoutEffect(() => {
+    if (Face !== null && had.current) {
+      stone.current
+        ?.querySelector<HTMLElement>("[data-focus-home]")
+        ?.focus({ preventScroll: true });
+    }
+  }, [Face]);
+  useEffect(() => {
+    if (Face !== null || failed) return;
+    let here = true;
+    draw().then(
+      (came) => {
+        if (!here) return;
+        had.current = stone.current?.contains(document.activeElement) === true;
+        setFace(() => came);
+      },
+      (raw: unknown) => {
+        logFailure("river.place-face")(raw);
+        if (here) setFailed(true);
+      },
+    );
+    return () => {
+      here = false;
+    };
+  }, [draw, Face, failed]);
+  return (
+    <li
+      ref={stone}
+      className="journey-stone journey-stone-expanded place-stone place-drawn"
+      data-place="river"
+      data-place-stone={place.id}
+      data-placed=""
+      style={bounds}
+    >
+      <CutOut name={cutout} className="journey-expanded-boulder" sizes="65vw" />
+      <PlaceClothArt icon={place.icon} cloth={place.cloth} className="place-stone-cloth" />
+      {/* biome-ignore lint/a11y/useSemanticElements: the place's name over all it says, not a form's fieldset. */}
+      <div className="journey-face" role="group" aria-label={title}>
+        {Face !== null ? (
+          <Face
+            title={title}
+            links={face.links}
+            onTarget={onTarget}
+            kept={kept?.at ?? null}
+            onKept={(at) => onKept?.({ ...NEITHER, at })}
+          />
+        ) : (
+          <div className="place-stone-body">
+            <h3 className="place-stone-title" title={title} tabIndex={-1} data-focus-home="">
+              {title}
+            </h3>
+            <p className="place-stone-empty" role="status">
+              {failed ? "This could not be loaded." : `Opening ${title}…`}
+            </p>
+            {failed && (
+              <div className="place-stone-acts">
+                <button type="button" className="place-stone-act" onClick={() => setFailed(false)}>
+                  Try again
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** Half of the light switch at the house, whose middle is `house.left`, and some air beside it. */
+const LIGHT_PX = 65;
+
+/**
+ * The layout of a map a drawn face stands on: a wider rock, and between it and the edges of the map what
+ * is left for the bank and for the stone they came from. The flags, the house and its light stay where
+ * they are, whole and in reach. Without the room for it the layout is handed back as it was.
+ */
+export function wide(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+): WritingLayout {
+  const { river, side, parent, house } = layout;
+  const room = stoneRoom(size, house.left + LIGHT_PX);
+  // An Inspector takes of the height too.
+  const low = river.height * DRAWN_FACE.height < LEAST_VIEW.height + STONE_BAR_PX;
+  if (room === null || low) return layout;
+  const { left, width, channel, bank } = room;
+  const back = Math.min(255, left - 12);
+  return {
+    ...layout,
+    river: { ...river, left, width },
+    side: { ...side, left: left + width + channel, width: bank },
+    parent: {
+      ...parent,
+      left: (left - back) / 2,
+      width: back,
+      height: Math.min(back * 0.79, river.height * 0.34),
+    },
+  };
 }
 
 function Stone({

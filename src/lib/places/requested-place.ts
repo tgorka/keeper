@@ -19,6 +19,8 @@ import {
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export const COMPANION_PLACE_ID = "companion";
+/** T3 Code's client on the map's large stone. */
+export const CONVERSATION_PLACE_ID = "conversation";
 
 export interface RequestedPlaceState {
   placeId: string | null;
@@ -70,12 +72,15 @@ function landOnRiver(): boolean {
   return true;
 }
 
+/** Navigate to the Companion place on the river, as {@link openOnRiver} does. */
+export const openCompanionConversations = (): boolean => openOnRiver(COMPANION_PLACE_ID);
+
 /**
- * Navigate to the Companion place on the river. Returns `true` if the river view is shown now, or
- * `false` if waiting for the river view to join the registry (or if the river is unavailable/hidden).
+ * Navigate to `placeId` on the river. Returns `true` if the river view is shown now, or `false` if
+ * waiting for the river view to join the registry (or if the river is unavailable/hidden).
  */
-export function openCompanionConversations(): boolean {
-  requestRiverPlace(COMPANION_PLACE_ID);
+export function openOnRiver(placeId: string): boolean {
+  requestRiverPlace(placeId);
   if (landOnRiver()) {
     return true;
   }
@@ -121,19 +126,28 @@ registerLegacySessionsRedirect(() => {
   }
 });
 
-/** Follow requested places in the main river window once each requested place is published. */
+/**
+ * Follow requested places in the main river window once each requested place is published. `busy`: the map
+ * is on its way still, as one that is mounted anew goes back to where it was left; what is asked for waits
+ * for that, or the way back would take its place.
+ */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
   goPlace: (id: string) => unknown,
   detached: boolean,
+  busy: () => boolean = () => false,
 ): void {
   const handledSeq = useRef(0);
   const goPlaceRef = useRef(goPlace);
   goPlaceRef.current = goPlace;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
 
+  // At every drawing: the map says nothing else when it has come.
   useEffect(() => {
     if (detached) return;
     const tryOpen = () => {
+      if (busyRef.current()) return;
       const { placeId, seq } = requestedPlaceStore.getState();
       if (placeId === null || seq <= handledSeq.current) return;
       if (!placesById.has(placeId)) return;
@@ -142,7 +156,7 @@ export function useRequestedPlace(
     };
     tryOpen();
     return requestedPlaceStore.subscribe(tryOpen);
-  }, [detached, placesById]);
+  });
 }
 
 export function resetRequestedPlaceForTest(): void {
