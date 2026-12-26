@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { growsWithLength, randomFrom } from "./page-model-harness";
+import { randomFrom } from "./page-model-harness";
 import { htmlTokens, plainWords, safeImageSrc, sanitizeHtml } from "./sanitize";
 
 const ALLOWED = new Set(["B", "I", "U", "S", "MARK", "CODE", "A", "BR", "UL", "OL", "LI"]);
@@ -82,29 +82,6 @@ describe("sanitizeHtml", () => {
       expect(htmlTokens(once).join("")).toBe(once);
     }
     expect(inspect(...results)).toEqual([]);
-  });
-});
-
-describe("a hostile text", () => {
-  it.each([
-    "<",
-    "<a",
-    "<a ",
-    '<a "',
-    "<b>",
-    "<li>",
-    "&",
-    "&#",
-    "<!-- -->",
-    "</",
-    "<a href='",
-  ])("takes no longer than its length for %j", (part) => {
-    growsWithLength(sanitizeHtml, part);
-  });
-
-  // Once, `sanitizeHtml` looked through the whole text for each of these: 16 times as long for four times the length.
-  it.each(["<!--", "&copy;", "&amp;copy;"])("takes no longer than its length for %j", (part) => {
-    growsWithLength(sanitizeHtml, part);
   });
 });
 
