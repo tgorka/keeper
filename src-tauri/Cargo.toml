@@ -558,3 +558,4 @@ tao = { path = "../tools/tao" }
 matrix-sdk-ui = { path = "../tools/matrix-sdk-ui" }
 syncular-client = { path = "../tools/syncular-client" }
 wry = { path = "../tools/wry" }
+libsqlite3-sys = { path = "../tools/libsqlite3-sys" }
