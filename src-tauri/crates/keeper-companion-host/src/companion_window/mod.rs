@@ -648,6 +648,10 @@ impl Open {
                 pairing.want(to.clone());
                 to.as_str().to_owned()
             };
+            // Where it is to stand first: the view that is there then loads it.
+            if self.view.is_some() && !self.process.tell(ToWindow::Stand { inside }) {
+                return false;
+            }
             if !self.process.tell(ToWindow::Go { url }) {
                 return false;
             }

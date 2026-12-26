@@ -653,6 +653,18 @@ def moved(world):
     paints(world)
     same(len(children(world.app.pid, "keeper")), 0, "no process of its own")
 
+    # Another conversation asked for with a text, right into its own window, while
+    # the page is busy: the page that comes gets both.
+    other = world.conversation("Count the boats", "SAY: Three boats.")
+    world.view("(setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1600); }, 50), 1)")
+    world.call("companion_open", threadId=other, prompt="And the oars?")
+    world.state("ready", place="window", threadId=other)
+    world.shows("Three boats.")
+    wait("the text came with it", lambda: "And the oars?" in (world.draft() or ""), 15)
+    world.call("companion_inside_open", threadId=first)
+    world.state("ready", place="inside", threadId=first)
+    wait("the first one's text", lambda: "and tea" in (world.draft() or ""), 15)
+
     # There and back faster than a page loads: where it stands last it is seen.
     for name in ("companion_inside_detach", "companion_inside_open", "companion_inside_detach", "companion_inside_open"):
         world.call(name)
@@ -881,11 +893,12 @@ def hostile(world):
     wait("F6 leaves", lambda: world.own("document.hasFocus()"))
 
     # Finding 5: a key held since keeper's page presses nothing in the view.
-    world.view(
+    approve = (
         "(() => { const b = document.createElement('button'); b.id = 'approve'; b.textContent = 'Approve';"
         " b.style = 'position:fixed;top:200px;left:200px;z-index:99999'; document.body.append(b);"
         " window.pressed = 0; b.onclick = () => { window.pressed += 1; }; b.focus(); return 1; })()"
     )
+    world.view(approve)
     world.own("(document.activeElement?.blur(), 1)")
     world.press(100, 400)
     wait("the focus is keeper's", lambda: world.own("document.hasFocus()"))
@@ -893,6 +906,9 @@ def hostile(world):
         world.run("xdotool", "keydown", "Return")
         time.sleep(0.12)
         world.call(way)
+        if way == "companion_inside_detach":
+            wait("another page", lambda: world.view("[document.readyState, typeof window.pressed]") == ["complete", "undefined"], 15)
+            world.view(approve)
         time.sleep(1.3)
         world.run("xdotool", "keyup", "Return")
         time.sleep(0.2)

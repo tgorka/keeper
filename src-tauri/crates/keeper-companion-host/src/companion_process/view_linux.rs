@@ -199,7 +199,7 @@ struct Held {
     /// Files on their way.
     arriving: RefCell<Vec<glib::WeakRef<Download>>>,
     /// Where the person is being asked to save files.
-    saving: RefCell<Vec<gtk::FileChooserNative>>,
+    saving: RefCell<Vec<(gtk::FileChooserNative, PathBuf)>>,
     /// The person is being told of something that went wrong.
     telling: Cell<bool>,
     /// What the person is asked or told now.
@@ -294,7 +294,7 @@ impl View {
             pages,
             stands: Cell::new(Stands::Window),
             muted: Cell::new(false),
-            later: RefCell::default(),
+            later: RefCell::new(before.map_or_else(Vec::new, |before| before.held.leaves())),
             origin: page.origin,
             out: page.out,
             at: RefCell::default(),
@@ -308,7 +308,10 @@ impl View {
             waiting: RefCell::default(),
             opened: Cell::new(0),
             spent: RefCell::default(),
-            saves: Rc::new(Saves::new(&page.web_data)),
+            saves: before.map_or_else(
+                || Rc::new(Saves::new(&page.web_data)),
+                |before| Rc::clone(&before.held.saves),
+            ),
             arriving: RefCell::default(),
             saving: RefCell::default(),
             telling: Cell::new(false),
@@ -462,7 +465,7 @@ impl Drop for View {
                 download.cancel();
             }
         }
-        for dialog in held.saving.take() {
+        for (dialog, _) in held.saving.take() {
             dialog.destroy();
         }
         for dialog in held.dialogs.take() {
@@ -669,6 +672,21 @@ impl Held {
                 Later::Say(title, text) => self.tell_person(title, text),
             }
         }
+    }
+
+    /// What the person is still to be asked or told by the page that takes this
+    /// one's place: where the files go that arrived, and that one which is on its
+    /// way will not.
+    fn leaves(&self) -> Vec<Later> {
+        let mut later = self.later.take();
+        let asked = self.saving.borrow();
+        later.extend(asked.iter().map(|(_, file)| Later::Save(file.clone())));
+        let arriving = self.arriving.borrow();
+        let mut arriving = arriving.iter().filter_map(glib::WeakRef::upgrade);
+        if arriving.any(|one| one.estimated_progress() < 1.0) {
+            later.push(Later::Say(saves::FAILED_TITLE, saves::FAILED_TEXT));
+        }
+        later
     }
 
     /// Whether the page asks or tells the person something in a dialog of a
@@ -1079,6 +1097,7 @@ impl Held {
         dialog.set_current_name(&from.file_name().unwrap_or_default().to_string_lossy());
         let place = glib::user_special_dir(glib::UserDirectory::Downloads);
         dialog.set_current_folder(place.unwrap_or_else(glib::home_dir));
+        let file = from.clone();
         dialog.connect_response(clone!(@weak self as held => move |dialog, answer| {
             let to = dialog.filename();
             if let Some(to) = to.filter(|_| answer == gtk::ResponseType::Accept) {
@@ -1090,10 +1109,10 @@ impl Held {
             // Nothing else keeps it, and it is in the middle of saying this.
             let dialog = dialog.clone();
             glib::idle_add_local_once(move || {
-                held.saving.borrow_mut().retain(|one| *one != dialog);
+                held.saving.borrow_mut().retain(|(one, _)| *one != dialog);
             });
         }));
-        self.saving.borrow_mut().push(dialog.clone());
+        self.saving.borrow_mut().push((dialog.clone(), file));
         dialog.show();
     }
 
