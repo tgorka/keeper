@@ -66,10 +66,11 @@ mod refusal;
 mod shim;
 mod told;
 
-pub use device::{Device, LATCH};
+pub use device::Device;
 pub use engine::{versions, Versions, CIPHER, SQLITE};
+pub use keeper_paths::protection::{LATCH, PROTECTION};
 pub use key::{Key, NotAKey};
-pub use look::{Standing, PROTECTION, PROTECTION_FILES};
+pub use look::{Standing, PROTECTION_FILES};
 pub use refusal::{refusal, Why};
 pub use told::{begin, is_protected, Core, Failed, Keyed, Untold};
 

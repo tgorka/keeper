@@ -192,7 +192,8 @@ fn first_start() {
 fn memory_of_a_vacuum() {
     for (name, first, told) in [
         ("plain ", Told::Never, Told::Never),
-        ("closed", Told::First, Told::Open),
+        // It has no core database, so each process begins anew.
+        ("closed", Told::First, Told::First),
     ] {
         let world = World::new();
         world.run("vacuum as it is", first);

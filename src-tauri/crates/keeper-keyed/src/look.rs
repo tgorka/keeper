@@ -4,13 +4,10 @@
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 
+use keeper_paths::protection::envelope_folder;
+
 use crate::device::Device;
 use crate::shim::PLAIN;
-
-/// The folder of the envelope, below the data directory. The latch lies in a
-/// folder of its own beside it ([`Device::latch`]): put back to an earlier day,
-/// the data directory alone does not take the latch along.
-pub const PROTECTION: &str = "protection";
 
 /// The vault's files: the envelope and the latch, each with the one before it.
 pub const PROTECTION_FILES: [&str; 4] =
@@ -31,7 +28,7 @@ impl Standing {
     /// Looks before anything is open: to close a file here lets go of the
     /// locks this process has on it.
     pub(crate) fn of(device: &Device) -> Self {
-        let mut answer = vault(&device.dir.join(PROTECTION));
+        let mut answer = vault(&envelope_folder(&device.dir));
         // Nobody can say where the latch is: nobody can say that there is none.
         let latch = device
             .latch()

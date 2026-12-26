@@ -1,10 +1,10 @@
 //! What is "below the data directory": the folder itself, not its spelling.
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use keeper_paths::names::same_entry_folded;
+use keeper_paths::protection::{latch_folder, real};
 
 /// A data directory, and the databases that are always there on a protected
 /// device.
@@ -30,30 +30,7 @@ impl Device {
     /// directory and never beside a link to it, or each spelling would have a
     /// latch of its own.
     pub fn latch(&self) -> std::io::Result<PathBuf> {
-        let mut beside = real(&self.dir)?.into_os_string();
-        beside.push(LATCH);
-        Ok(beside.into())
-    }
-}
-
-/// What the latch's folder adds to the data directory's name.
-pub const LATCH: &str = ".latch";
-
-/// `dir` with its links followed. What of it is not there yet has none, and is
-/// added as it is written.
-fn real(dir: &Path) -> std::io::Result<PathBuf> {
-    let dir = std::path::absolute(dir)?;
-    match std::fs::canonicalize(&dir) {
-        // A link that leads nowhere is there, and nobody can say where to.
-        Err(error)
-            if error.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(&dir).is_err() =>
-        {
-            match (dir.parent(), dir.file_name()) {
-                (Some(parent), Some(name)) => Ok(real(parent)?.join(name)),
-                _ => Err(error),
-            }
-        }
-        found => found,
+        latch_folder(&self.dir)
     }
 }
 
@@ -224,28 +201,5 @@ mod tests {
         assert_eq!(root.inside(&real.join("a.db")), None);
         std::fs::rename(&data, &moved).expect("moved");
         assert_eq!(root.inside(&moved.join("a.db")), Some(Path::new("a.db")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn every_spelling_of_a_directory_has_one_latch() {
-        let dir = tempfile::tempdir().expect("a directory");
-        let data = dir.path().canonicalize().expect("there").join("data");
-        let latch = data.with_file_name("data.latch");
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(dir.path(), &link).expect("a link");
-        let of = |dir: PathBuf| Device::new(dir, &[]).latch();
-        // Also before the directory is made.
-        for made in [false, true] {
-            if made {
-                std::fs::create_dir(&data).expect("made");
-                std::os::unix::fs::symlink(&data, dir.path().join("other")).expect("a link");
-                assert_eq!(of(dir.path().join("other")).expect("told"), latch);
-            }
-            assert_eq!(of(link.join("data")).expect("told"), latch);
-            assert_eq!(of(data.clone()).expect("told"), latch);
-        }
-        std::fs::remove_dir(&data).expect("gone");
-        assert!(of(dir.path().join("other")).is_err(), "it leads nowhere");
     }
 }
