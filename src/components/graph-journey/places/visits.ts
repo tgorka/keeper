@@ -118,6 +118,9 @@ export function sameStone(a: Visit, b: Visit): boolean {
 export const sameFile = (a: Visit, b: Visit): boolean =>
   (a.file?.node.id ?? null) === (b.file?.node.id ?? null);
 
+/** Which conversation stood there. */
+const threadOf = ({ stand }: Visit) => (stand.at === "place" ? stand.kept?.at?.threadId : null);
+
 /**
  * Whether going from one to the other goes nowhere: the same stone with the same row. Another row is
  * somewhere else, since a flag or a link may lead to a second file of the folder one stands on. So is a
@@ -126,6 +129,7 @@ export const sameFile = (a: Visit, b: Visit): boolean =>
 export function sameVisit(a: Visit, b: Visit): boolean {
   return (
     sameStone(a, b) &&
+    threadOf(a) === threadOf(b) &&
     sameFile(a, b) &&
     !!a.row?.connections === !!b.row?.connections &&
     (a.row?.id ?? null) === (b.row?.id ?? null)

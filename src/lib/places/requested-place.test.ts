@@ -93,6 +93,44 @@ describe("useRequestedPlace", () => {
     expect(goPlace).toHaveBeenCalledTimes(2);
   });
 
+  it("is answered by one map alone, and by none that comes later", () => {
+    const places = new Map([[COMPANION_PLACE_ID, { id: COMPANION_PLACE_ID } as PlaceVm]]);
+    const [first, second] = [vi.fn(), vi.fn()];
+    requestRiverPlace(COMPANION_PLACE_ID);
+    const map = renderHook(() => useRequestedPlace(places, first, false));
+    expect(first).toHaveBeenCalledOnce();
+    map.unmount();
+    renderHook(() => useRequestedPlace(places, second, false));
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it("waits for a map that has no frame, or is on its way back to where it was", () => {
+    const places = new Map([[COMPANION_PLACE_ID, { id: COMPANION_PLACE_ID } as PlaceVm]]);
+    const go = vi.fn();
+    const landing = { current: "a visit" as string | null };
+    requestRiverPlace(COMPANION_PLACE_ID);
+    const { rerender } = renderHook(
+      ({ waits }) => useRequestedPlace(places, go, false, landing, waits),
+      { initialProps: { waits: true } },
+    );
+    rerender({ waits: false });
+    expect(go).not.toHaveBeenCalled();
+    landing.current = null;
+    rerender({ waits: false });
+    expect(go).toHaveBeenCalledOnce();
+  });
+
+  it("is forgotten when the person leaves the river before its place came", () => {
+    const go = vi.fn();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    requestRiverPlace("conversation");
+    const { seq } = requestedPlaceStore.getState();
+    const map = renderHook(() => useRequestedPlace(new Map(), go, false));
+    primaryViewStore.setState({ view: "files" as PrimaryView });
+    map.unmount();
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seq + 1 });
+  });
+
   it("does nothing in a detached river window", () => {
     const goPlace = vi.fn();
     requestRiverPlace(COMPANION_PLACE_ID);

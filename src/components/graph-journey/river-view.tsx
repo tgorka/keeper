@@ -2556,7 +2556,7 @@ export default function RiverView({
       });
     }
   };
-  useRequestedPlace(places.byId, goPlace, detached || frame === null, walk.landing);
+  useRequestedPlace(places.byId, goPlace, detached, walk.landing, !frame);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;

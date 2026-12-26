@@ -302,6 +302,35 @@ describe("a stone with a drawn face", () => {
     await screen.findByRole("list", { name: "Notes entries" });
   });
 
+  it("stays put away when the person comes back to the map, from wherever", async () => {
+    const { port, view } = await map();
+    await enter("Notes");
+    await stand();
+    fireEvent.click(screen.getByRole("button", { name: "Put away" }));
+    await screen.findByRole("list", { name: "Notes entries" });
+    // To Files, or to the whole window and back: nobody asks for the stone.
+    view.unmount();
+    render(<RiverView shell={shellWith(port)} />);
+    await screen.findByRole("list", { name: "Notes entries" });
+    await settle(200);
+    expect(crumbs()).toEqual(["All drives", "Notes"]);
+    expect(screen.queryByText("1 neighbours")).toBeNull();
+  });
+
+  it("is not waited for by a map that was left on it when it has gone meanwhile", async () => {
+    const { port, view } = await map();
+    await enter("Notes");
+    await stand();
+    view.unmount();
+    port.publish([COMPANION]);
+    render(<RiverView shell={shellWith(port)} />);
+    await screen.findByRole("list", { name: "Notes entries" });
+    act(() => port.publish([COMPANION, conversation()]));
+    await settle(200);
+    // The next conversation is another one, and does not stand up unasked.
+    expect(crumbs()).toEqual(["All drives", "Notes"]);
+  });
+
   it("goes with its place: the map stands again by itself", async () => {
     const { port } = await map();
     await stand();

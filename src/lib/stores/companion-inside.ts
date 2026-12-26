@@ -29,7 +29,11 @@ import {
   NO_VIEW,
 } from "@/lib/ipc/companion-inside";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
-import { CONVERSATION_PLACE_ID, openOnRiver } from "@/lib/places/requested-place";
+import {
+  CONVERSATION_PLACE_ID,
+  openOnRiver,
+  requestedPlaceStore,
+} from "@/lib/places/requested-place";
 import { stoneRoom } from "@/lib/places/stone-room";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
@@ -263,21 +267,24 @@ function show(): void {
   leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW));
 }
 
-/** The stone was asked for anew: what a visit kept of it is not what the person wants there now. */
-let anew = false;
+/**
+ * The request a map was opened with, which stands again where it was left first: what that visit kept of the
+ * stone is then not what the person wants there now. A map that is on screen forgets it by itself.
+ */
+let anew: number | null = null;
 
 /** Whether the stone stands for a press, and not for a step back: asked once, as it comes to stand. */
 export function stoneAnew(): boolean {
-  const now = anew;
-  anew = false;
+  const now = anew !== null && anew === requestedPlaceStore.getState().seq;
+  anew = null;
   return now;
 }
 
 function toStone(): void {
-  // One that stands there already holds the view, and stays.
-  anew = !getState().onStone;
+  const opens = primaryViewStore.getState().view !== RIVER_VIEW;
+  anew = opens ? requestedPlaceStore.getState().seq + 1 : null;
   if (openOnRiver(CONVERSATION_PLACE_ID)) return;
-  anew = false;
+  anew = null;
   show();
 }
 
@@ -576,7 +583,7 @@ export function followCompanionInside(): () => void {
 /** Test-only: as a window that has heard nothing. */
 export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore> = {}): void {
   turn += 1;
-  anew = false;
+  anew = null;
   asked.clear();
   confirmed = state.window ?? false;
   setState({ ...START, ...state });
