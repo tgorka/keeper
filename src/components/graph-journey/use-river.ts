@@ -17,6 +17,7 @@ import type {
   GraphWatchOutput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { isQuiet, onQuiet } from "@/lib/quiet";
 import { Atlas, type AtlasFrame, driveKey, isGone, notHere } from "./atlas";
 import { pageSizeFor } from "./layout";
 
@@ -433,8 +434,21 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       } while (trailing && !stopped);
       reading = false;
     };
+    // While it is quiet it is only noted that something changed, and read once when that is over.
+    const held = new Map<string, [DomainVm, GraphWatchOutput]>();
+    const offQuiet = onQuiet(() => {
+      if (isQuiet()) return;
+      const all = [...held.values()];
+      held.clear();
+      for (const [drive, event] of all) onEvent(drive, event);
+    });
     const onEvent = (drive: DomainVm, event: GraphWatchOutput) => {
       if (stopped) return;
+      if (isQuiet()) {
+        const key = driveKey(drive);
+        held.set(key, [drive, held.has(key) ? { ...event, more: true } : event]);
+        return;
+      }
       const now = latest.current;
       const read = now.frame?.revisions[driveKey(drive)];
       if (event.more || event.revision !== read) atlas.forget(drive);
@@ -484,6 +498,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     for (const drive of atlas.drives) open(drive, false);
     return () => {
       stopped = true;
+      offQuiet();
       for (const watch of watches.values()) watch.stop();
     };
   }, [client, atlas, load, watchEpoch]);
