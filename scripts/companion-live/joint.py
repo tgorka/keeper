@@ -1124,8 +1124,11 @@ def told_keys(world):
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
     same(front(), "elsewhere", "the other program has the focus")
 
+    # The first may have asked before it was opened: that notice is gone by now.
+    had = len(desktop.said("id"))
     shed = world.conversation("Tidy the shed", "ASK: 0", until_done=False)
-    one = desktop.shown(1, "a notice of the second")
+    one = desktop.shown(had + 1, "a notice of the second")
+    assert "Tidy the shed" in one["body"], one["body"]
     world.run("xdotool", "keydown", "1")
     desktop.press(one)
     wait("keeper came forward", lambda: front() == "keeper", 15)
