@@ -250,11 +250,19 @@ fn scripts(page: &str) -> UserContentManager {
 }
 
 impl View {
-    /// The page in `into`, empty until it is taken somewhere.
-    pub(super) fn new(into: &gtk::Box, page: Page) -> Option<Self> {
-        let pages = Pages::default();
+    /// The page in `into`, empty until it is taken somewhere. One that takes
+    /// the place of `before` is on the same web data: two contexts on one
+    /// folder would not see what the other wrote.
+    pub(super) fn new(into: &gtk::Box, page: Page, before: Option<&Self>) -> Option<Self> {
+        let (context, pages) = match before {
+            Some(before) => (
+                before.held.page.context()?,
+                Pages::after(&before.held.pages),
+            ),
+            None => (web_data(&page.web_data), Pages::default()),
+        };
         let web = WebView::builder()
-            .web_context(&web_data(&page.web_data))
+            .web_context(&context)
             .user_content_manager(&scripts(&page.script))
             .website_policies(
                 &WebsitePolicies::builder()
@@ -318,6 +326,23 @@ impl View {
     /// The widget the page is drawn in.
     pub(super) fn widget(&self) -> &WebView {
         &self.held.page
+    }
+
+    /// The origin the page stays on.
+    pub(super) fn origin(&self) -> &Url {
+        &self.held.origin
+    }
+
+    /// Where the page is, or is on its way to: nowhere yet, or off its origin,
+    /// is no place.
+    pub(super) fn whither(&self) -> Option<Url> {
+        let held = &self.held;
+        let next = held.next.borrow().clone();
+        let wanted = || held.wanted.borrow().as_ref().map(|(url, _)| url.clone());
+        let at = || held.page.uri().and_then(|at| Url::parse(&at).ok());
+        next.or_else(wanted)
+            .or_else(at)
+            .filter(|url| guard::same_origin(url, &held.origin))
     }
 
     /// Put the focus into the page, or into what it asks in a dialog.

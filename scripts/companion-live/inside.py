@@ -598,10 +598,19 @@ def draggable(world, file):
     return offer
 
 
+def went_along(world, conversation, text):
+    """Another page is there, at the same conversation, with what nobody sent."""
+    wait("another page", lambda: world.view("[document.readyState, typeof window.kept]") == ["complete", "undefined"], 15)
+    wait("the text went along", lambda: text in (world.draft() or ""), 15)
+    wait("the picture went along", lambda: pictures(world), 15)
+    world.state("ready", threadId=conversation)
+
+
 def moved(world):
-    """The same live view goes into a window of its own and back: the text, the
-    picture and the place in the conversation go along, and nothing loads."""
-    world.ready()
+    """The view goes into a window of its own and back: the text, the picture and
+    the conversation go along. It is loaded anew each time, since what the
+    graphics card drew for one window is not there for another."""
+    first = world.ready()
     world.view("(window.kept = 1)")
     world.write("Bring the blanket")
     copied(world, picture=picture(world))
@@ -613,9 +622,10 @@ def moved(world):
     wait("the window", lambda: world.windows("Companion"))
     wait("the view fills it", lambda: world.view("innerWidth") == 1200)
     paints(world, "Companion", (0, 0))
+    went_along(world, first, "Bring the blanket")
+    paints(world, "Companion", (0, 0))
     world.shot("window")
-    same(world.view("window.kept"), 1, "the same page")
-    assert "Bring the blanket" in world.draft() and pictures(world), "the draft went along"
+    world.view("(window.kept = 1)")
     x, y = world.middle(world.COMPOSER)
     world.press(x, y, title="Companion")
     world.key("End")
@@ -628,19 +638,30 @@ def moved(world):
     same(world.windows("Companion"), [], "no window is left")
     same(world.pixel(700, 400), "204060", "keeper's own page is there")
     world.place()
+    went_along(world, first, "and tea")
     paints(world)
-    same(world.view("window.kept"), 1, "the same page")
-    assert "and tea" in world.draft() and pictures(world), "the draft came back"
+    world.view("(window.kept = 1)")
 
     # And by what the separate window is opened with, there and back.
     same(world.call("companion_open"), True, "the separate window")
     world.state("ready", place="window")
     same(len(world.windows("Companion")), 1, "one window")
+    went_along(world, first, "and tea")
+    world.view("(window.kept = 1)")
     same(world.call("companion_inside_open"), True, "and back")
     world.state("ready", place="inside")
+    went_along(world, first, "and tea")
     paints(world)
-    same(world.view("window.kept"), 1, "the same page")
     same(len(children(world.app.pid, "keeper")), 0, "no process of its own")
+
+    # There and back faster than a page loads: where it stands last it is seen.
+    for name in ("companion_inside_detach", "companion_inside_open", "companion_inside_detach", "companion_inside_open"):
+        world.call(name)
+    world.state("ready", place="inside")
+    wait("the text is there", lambda: "and tea" in (world.draft() or ""), 15)
+    paints(world)
+    pages = lambda: [one for one in world.serving().values() if one.startswith("WebKitWeb")]
+    wait("one process runs the page", lambda: len(pages()) == 1)
 
 
 def hidden(world):
@@ -1088,21 +1109,10 @@ def heard(world):
         world.place()
         wait("it hears again", lambda: world.view("track.muted") is False)
     same(world.view("window.was"), ["mute", "unmute"] * 2, "silenced and back, never ended")
-    # It moves to its own window and back; there it hears, after the moment of the
-    # move at the most.
-    for name, place in (("companion_inside_detach", "window"), ("companion_inside_open", "inside")):
-        world.view("(window.was.length = 0, 1)")
-        began = time.monotonic()
-        world.call(name)
-        world.state("ready", place=place)
-        if place == "inside":
-            world.place()
-        wait(f"it hears again: {place}", lambda: world.view("track.muted") is False, 6)
-        print(f"  to {place}: it hears after {time.monotonic() - began:.1f} s at the latest")
-        time.sleep(1.5)
-        was = world.view("window.was")
-        print(f"  meanwhile: {was}")
-        same([world.view("track.muted"), "ended" in was], [False, False], f"and goes on: {place}")
+    # In its own window it is another page: nothing listens by itself there.
+    world.call("companion_inside_detach")
+    world.state("ready", place="window")
+    wait("another page", lambda: world.view("[document.readyState, typeof window.track]") == ["complete", "undefined"], 15)
 
 
 def soak(world, minutes, out):

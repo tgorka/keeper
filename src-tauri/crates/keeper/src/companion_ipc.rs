@@ -88,8 +88,8 @@ pub(crate) fn inside_there() -> bool {
 }
 
 /// Show the companion's page inside the main window, at what `companion_open`
-/// takes or as it was: answers whether it is open. The same live page comes
-/// back from its own window, if it stands there.
+/// takes or as it was: answers whether it is open. From its own window it comes
+/// back at the same conversation, with what nobody sent.
 #[tauri::command]
 pub async fn companion_inside_open(
     webview: tauri::Webview,

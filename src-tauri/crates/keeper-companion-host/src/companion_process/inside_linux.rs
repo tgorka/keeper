@@ -1,12 +1,18 @@
-//! The companion's page inside keeper's own window (AA/AD-2, AA/AD-3), or, the
-//! same live page, in a window of its own of keeper's process.
+//! The companion's page inside keeper's own window (AA/AD-2, AA/AD-3), or in a
+//! window of its own of keeper's process.
 //!
 //! [`prepare`] makes the ground while keeper's window is made: its page moves
 //! into a `gtk::Overlay`. The view is laid over it there, where keeper's page
 //! says ([`place`]), and is told and heard as the window in a process of its
-//! own is ([`ToWindow`], [`FromWindow`]). Moving it between the two windows
-//! moves the widget: nothing is loaded again.
+//! own is ([`ToWindow`], [`FromWindow`]). Shown, hidden or placed elsewhere in
+//! keeper's window it is the same page, and nothing is loaded again.
 //!
+//! - Between the two windows the page is loaded anew, once ([`Ground::renew`]):
+//!   WebKitGTK on GTK 3 draws with what the graphics card holds for the window
+//!   a view was first drawn in, and never asks for another window's. A view
+//!   moved to another one is black there, or shows what that window drew
+//!   (measured, 2.54.3 under Wayland; without a graphics card it paints). The
+//!   page writes down what nobody sent before it goes ([`View::leave`]).
 //! - It is on the screen only while keeper's page shows it and it is there to
 //!   be seen ([`ready`]). Until then it lies beyond the page's edge in its
 //!   true size, so that the client finds the width it will have.
@@ -33,7 +39,7 @@ use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio};
 use javascriptcore::ValueExt as _;
 use url::Url;
-use webkit2gtk::{WebView, WebViewExt as _};
+use webkit2gtk::{LoadEvent, WebView, WebViewExt as _};
 
 use super::engine::Serving;
 use super::keys::{Keys, Side};
@@ -46,6 +52,10 @@ use super::{guard, theme, Out, Start};
 /// so does one that comes in from beyond the edge: it is a pixel narrower for
 /// this long.
 const NUDGED: Duration = Duration::from_millis(100);
+
+/// How often a view that signs in is looked at again before another takes its
+/// place.
+const SIGNS_FOR: Duration = Duration::from_millis(250);
 
 /// The script world in which keeper's page is asked for its scale.
 const WORLD: &str = "keeper-placement";
@@ -116,6 +126,8 @@ pub fn prepare(main: &WebView) -> bool {
         shown: Cell::new(false),
         ready: Cell::new(false),
         inside: Cell::new(true),
+        born: Cell::new(true),
+        renewing: Cell::new(false),
         seen: Cell::new(false),
         wanted: Cell::new(false),
         entering: Cell::new(false),
@@ -233,6 +245,21 @@ struct Laid {
     ended: Box<dyn FnOnce(Serving) + Send>,
 }
 
+impl Laid {
+    /// What its view is made with, to stay on `at`'s origin.
+    fn page(&self, at: &Url) -> Page {
+        let shut = self.out.clone();
+        Page {
+            origin: at.clone(),
+            script: theme::init_script(&at.origin().ascii_serialization()),
+            web_data: self.start.web_data.clone(),
+            out: self.out.clone(),
+            // Nothing is left to see of it.
+            shut: Rc::new(move || shut.say(&FromWindow::Failed {})),
+        }
+    }
+}
+
 struct Ground {
     window: gtk::ApplicationWindow,
     overlay: gtk::Overlay,
@@ -250,6 +277,10 @@ struct Ground {
     ready: Cell<bool>,
     /// The view stands here, not in its own window.
     inside: Cell<bool>,
+    /// Where it was made, and so where it can be drawn.
+    born: Cell<bool>,
+    /// Another takes its place, and is not there to be seen yet.
+    renewing: Cell<bool>,
     /// It was on the screen when it was last looked at.
     seen: Cell<bool>,
     /// The keyboard goes into the view once it is on the screen.
@@ -404,26 +435,12 @@ impl Ground {
 
     /// Make the view, to stay on `at`'s origin.
     fn make(self: &Rc<Self>, at: &Url) -> bool {
-        let Some((web_data, out)) = self
-            .laid
-            .borrow()
-            .as_ref()
-            .map(|laid| (laid.start.web_data.clone(), laid.out.clone()))
-        else {
+        let page = self.laid.borrow().as_ref().map(|laid| laid.page(at));
+        let inside = self.inside.get();
+        let Some(view) = page.and_then(|page| View::new(&self.place_of(inside), page, None)) else {
             return false;
         };
-        let shut = out.clone();
-        let page = Page {
-            origin: at.clone(),
-            script: theme::init_script(&at.origin().ascii_serialization()),
-            web_data,
-            out,
-            // Nothing is left to see of it.
-            shut: Rc::new(move || shut.say(&FromWindow::Failed {})),
-        };
-        let Some(view) = View::new(&self.place_of(self.inside.get()), page) else {
-            return false;
-        };
+        self.born.set(inside);
         self.attend(view.widget());
         if let Some(laid) = &mut *self.laid.borrow_mut() {
             laid.view = Some(view);
@@ -548,7 +565,8 @@ impl Ground {
         let (x, y, width, height) = placement::within(self.rect.get(), self.scale.get(), size)
             .unwrap_or((0, 0, size.0.max(1), size.1.max(1)));
         // Not to be seen yet: as large as it will be, beyond the edge.
-        let x = if self.ready.get() { x } else { size.0 };
+        let there = self.ready.get() && !self.renewing.get();
+        let x = if there { x } else { size.0 };
         gdk::Rectangle::new(x, y, width, height)
     }
 
@@ -581,7 +599,7 @@ impl Ground {
 
     /// Whether the view is where the person sees it, inside.
     fn on_screen(&self) -> bool {
-        self.inside.get() && self.shown.get() && self.ready.get()
+        self.inside.get() && self.shown.get() && self.ready.get() && !self.renewing.get()
     }
 
     /// Note whether the person looks at where the view is: keeper's own window
@@ -678,7 +696,7 @@ impl Ground {
         holder
     }
 
-    /// Move the view, as it is, into keeper's window or into its own.
+    /// Move the view into keeper's window or into its own.
     fn stand(self: &Rc<Self>, inside: bool) {
         let to = self.place_of(inside);
         let moves = self.inside.replace(inside) != inside;
@@ -705,7 +723,95 @@ impl Ground {
                 own.window.hide();
             }
         }
+        self.renew();
         self.settle();
+    }
+
+    /// Have another view take the place of one that cannot be drawn where it
+    /// stands: on the same web data, at the same address. The one before writes
+    /// down first what the person has not sent.
+    fn renew(self: &Rc<Self>) {
+        if self.born.get() == self.inside.get() || self.renewing.get() {
+            return;
+        }
+        let laid = self.laid.borrow();
+        let Some(Laid {
+            name,
+            view: Some(view),
+            ..
+        }) = &*laid
+        else {
+            return;
+        };
+        let name = *name;
+        if view.whither().is_some_and(|to| to.path() == "/pair") {
+            // Its one-time code is good for one document: once that is done.
+            glib::timeout_add_local_once(
+                SIGNS_FOR,
+                clone!(@weak self as ground => move || ground.renew()),
+            );
+            return;
+        }
+        self.renewing.set(true);
+        view.leave(clone!(@weak self as ground => move || ground.takes_its_place(name)));
+    }
+
+    /// The view of that name wrote down what it holds.
+    fn takes_its_place(self: &Rc<Self>, name: Name) {
+        if !name.is(self.laid.borrow().as_ref().map(|laid| laid.name)) {
+            // It ended meanwhile, and what is there now has its own way.
+            return;
+        }
+        let inside = self.inside.get();
+        let next = if self.born.get() == inside {
+            // It is back where it was made.
+            None
+        } else {
+            let into = self.place_of(inside);
+            let laid = self.laid.borrow();
+            laid.as_ref().and_then(|laid| {
+                let before = laid.view.as_ref()?;
+                let to = before.whither()?;
+                let page = laid.page(before.origin());
+                Some((View::new(&into, page, Some(before))?, to))
+            })
+        };
+        let Some((view, to)) = next else {
+            self.renewing.set(false);
+            self.settle();
+            return;
+        };
+        self.born.set(inside);
+        self.attend(view.widget());
+        view.widget().connect_load_changed(
+            clone!(@weak self as ground => move |_, event| if event == LoadEvent::Finished {
+                ground.is_there(name);
+            }),
+        );
+        let before = self
+            .laid
+            .borrow_mut()
+            .as_mut()
+            .and_then(|laid| laid.view.replace(view));
+        // Outside the borrow: what goes with it may ask what is there.
+        drop(before);
+        if let Some(Laid {
+            view: Some(view), ..
+        }) = &*self.laid.borrow()
+        {
+            view.go(&to);
+        }
+        self.settle();
+    }
+
+    /// What took the place of another view loaded, or did not and says so.
+    fn is_there(self: &Rc<Self>, name: Name) {
+        let there = self.laid.borrow().as_ref().map(|laid| laid.name);
+        if name.is(there) && self.renewing.replace(false) {
+            // It may stand elsewhere again by now.
+            self.renew();
+            self.settle();
+        }
     }
 
     /// Show the view's own window where it stood last: a window that was
@@ -829,6 +935,7 @@ impl Ground {
         }
         self.ready.set(false);
         self.wanted.set(false);
+        self.renewing.set(false);
         self.inside.set(true);
         let Some(laid) = self.laid.take() else { return };
         let Some(view) = laid.view else {
