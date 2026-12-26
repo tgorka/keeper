@@ -113,18 +113,26 @@ function rowNode(id: string): GraphRiverNodeVm {
 
 function open(
   id: string,
-  handlers: { onClose?: () => void; onJump?: () => void; standalone?: boolean } = {},
+  handlers: {
+    onClose?: () => void;
+    onJump?: () => void;
+    standalone?: boolean;
+    /** On a map that is only read. */
+    fixed?: boolean;
+  } = {},
 ) {
   const frame = year();
   return render(
-    <LeafViewer
-      domain={RIVER_DOMAIN}
-      node={rowNode(id)}
-      path={frame.path}
-      onClose={handlers.onClose ?? (() => {})}
-      onJump={handlers.onJump ?? (() => {})}
-      standalone={handlers.standalone}
-    />,
+    <MayChange value={handlers.fixed !== true}>
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode(id)}
+        path={frame.path}
+        onClose={handlers.onClose ?? (() => {})}
+        onJump={handlers.onJump ?? (() => {})}
+        standalone={handlers.standalone}
+      />
+    </MayChange>,
   );
 }
 
@@ -1069,7 +1077,7 @@ describe("the versions of the file", () => {
   const calls: { operation: string; input: unknown }[] = [];
 
   /** The fixture drive, whose every file has `versions`, and `format` where one is given. */
-  function withVersions(format?: string) {
+  function withVersions(format?: string, canName?: boolean) {
     calls.length = 0;
     const client = {
       async call(operation: string, input: unknown) {
@@ -1087,6 +1095,7 @@ describe("the versions of the file", () => {
               versions,
               next: null,
               newest: "3",
+              can_name: canName,
             };
           case "files.restore":
             return { outcome: "restored" };
@@ -1105,6 +1114,22 @@ describe("the versions of the file", () => {
     fireEvent.click(button);
     return screen.findByRole("region", { name: "Versions" });
   };
+
+  it.each([
+    false,
+    true,
+  ])("are named and put back only where something may change (read alone: %s)", async (fixed) => {
+    withVersions(undefined, true);
+    open("f-2026-0", { fixed });
+    const list = await openVersions();
+    const rows = await within(list).findAllByRole("listitem");
+    expect(within(list).queryAllByRole("button", { name: /^Name / }).length > 0).toBe(!fixed);
+    fireEvent.click(within(rows[2]).getAllByRole("button")[0]);
+    const shown = await screen.findByRole("region", { name: /^The version of/ });
+    expect(within(shown).queryByRole("button", { name: /restore|put back/i }) !== null).toBe(
+      !fixed,
+    );
+  });
 
   it("an older one of a picture is its own bytes, with nothing to save (E09-REQ-03)", async () => {
     withVersions("image/png");
@@ -1284,6 +1309,16 @@ describe("where the file is from (E12-REQ-14)", () => {
     await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledTimes(reads + 1));
     expect(screen.queryByRole("button", { name: BOTH_TEXTS_CLOSE })).toBeNull();
     expect(screen.getByTestId("journey-viewer-body").closest(".hidden")).toBeNull();
+  });
+
+  it("only shows both texts where nothing may change", async () => {
+    vi.mocked(connectionOrigin).mockResolvedValue(origin({ conflict: conflictFixture() }));
+    open(PLAN, { fixed: true });
+    fireEvent.click(await screen.findByRole("button", { name: BOTH_TEXTS_LABEL }));
+    expect(await screen.findByRole("button", { name: BOTH_TEXTS_CLOSE })).toBeInTheDocument();
+    // The choice stands in the head of this, there as soon as it is.
+    await screen.findByRole("region", { name: "Two texts of one file" });
+    expect(screen.queryByRole("button", { name: /^Keep the/ })).toBeNull();
   });
 
   it("reads the file again though nothing tells where it is from any more", async () => {

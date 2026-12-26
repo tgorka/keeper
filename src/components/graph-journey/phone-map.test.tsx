@@ -7,7 +7,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { phoneJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
 import { applied } from "@/lib/places/kept";
-import { answer, NO_PINS, opened, rig, settle } from "@/test/river-map-rig";
+import { answer, goTo as goToFlag, NO_PINS, opened, rig, settle } from "@/test/river-map-rig";
+import { placesFixture } from "../../../dev/river-places-fixture";
 import { growSearch } from "../../../dev/river-search-fixture";
 import { byQuery } from "./atlas";
 import type { PlacesDoc } from "./places/contract";
@@ -164,6 +165,33 @@ describe("the bar where no query is answered", () => {
     );
     expect(bar()).toHaveValue("match (harbor)");
     expect(queries()).toEqual([]);
+  });
+});
+
+describe("what a phone's map is pressed with", () => {
+  it("is a finger: a feature's rows are 44 px high at least", async () => {
+    rig();
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? {
+            ...place,
+            face: {
+              ...place.face,
+              rows: place.face.rows.map(({ id, title, target }) => ({ id, title, target })),
+            },
+          }
+        : place,
+    );
+    await opened({ places, shell: PHONE });
+    goToFlag("Messages");
+    const list = await screen.findByRole("list", { name: "Messages entries" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(Number.parseFloat(rows[0].style.height)).toBeGreaterThanOrEqual(44);
+  });
+
+  it("has no window of its own and no conversation beside a file", () => {
+    expect(PHONE.openWindow).toBeUndefined();
+    expect(PHONE.FileWorkspace).toBeUndefined();
   });
 });
 

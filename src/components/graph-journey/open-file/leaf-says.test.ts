@@ -76,6 +76,11 @@ describe("what an open file says in the frame's bar", () => {
     ]);
   });
 
+  it("has nothing to change and nobody to comment to where the map is only read", () => {
+    expect(labels("bar", { fixed: true, savable: false })).toEqual(["Versions"]);
+    expect(labels("more", { fixed: true, windows: false })).toEqual(["Reload file"]);
+  });
+
   it("names the kind of file by its ending, when that is one", () => {
     expect(says().badge).toBe("MD");
     expect(says({ fileName: "notes" }).badge).toBeNull();

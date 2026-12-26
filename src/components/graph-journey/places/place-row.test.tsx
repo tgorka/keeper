@@ -62,6 +62,35 @@ describe("the rows' height", () => {
   });
 });
 
+describe("rows pressed with a finger", () => {
+  it("keep their height where two fill the list to the pixel", () => {
+    // Two rows of 44 px and the insets.
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(108);
+    const rows = [1, 2, 3, 4].map((n): PlaceRow => ({ id: `r${n}`, title: `Row ${n}` }));
+    function Rows() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={rows}
+          width={360}
+          touch
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={() => {}}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={() => {}}
+          onTarget={() => {}}
+        />
+      );
+    }
+    render(<Rows />);
+    expect(screen.getAllByRole("listitem")[0].style.height).toBe("44px");
+    vi.restoreAllMocks();
+  });
+});
+
 describe("a row whose acts stay and that names its drive", () => {
   it("has them in sight beside the drive's name, and the first press is the act's", async () => {
     const [sync, chosen] = [vi.fn(() => null), vi.fn()];

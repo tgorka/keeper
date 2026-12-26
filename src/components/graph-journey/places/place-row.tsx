@@ -398,7 +398,7 @@ export function PlaceRows({
   const pitch =
     view.height === 0 || whole <= view.height
       ? ideal
-      : Math.max(32, Math.floor((usable - 0.5) / Math.max(1, count)));
+      : Math.max(touch ? ideal : 32, Math.floor((usable - 0.5) / Math.max(1, count)));
 
   // The list opens where it was, or else on the row the person came back to when that is not in
   // sight there; and it keeps its first row in place whenever the rows grow or shrink, as their
