@@ -1,14 +1,15 @@
 use super::{entry, protected_on};
 use crate::envelope::SlotId;
-use crate::secret::WayIn;
-use crate::{Grant, GrantKey, GrantMac, Moment, NoGrant, Platform};
+use crate::policy::Policy;
+use crate::PersonKey;
+use crate::{BootId, BootNs, Grant, GrantKey, GrantMac, Moment, NoGrant, Platform};
 
 const HOUR_NS: u64 = 3_600_000_000_000;
 
 fn at(now_ns: u64) -> Moment {
     Moment {
-        boot: [8; 16],
-        now_ns,
+        boot: BootId([8; 16]),
+        now: BootNs(now_ns),
     }
 }
 
@@ -22,7 +23,7 @@ fn a_grant_is_given_for_hardware_that_there_is() {
     for mark in [1, 2] {
         let draft = protection.draft_hardware(&vault).unwrap();
         let again = protection
-            .give_again(&vault, &WayIn::Entry(&entry(4)))
+            .give_again(&vault, &PersonKey::Entry(&entry(4)))
             .unwrap();
         let new = draft.android([mark; 12], [2; 32], [3; 16]);
         newest = Some(protection.add_hardware(&mut vault, new, again).unwrap());
@@ -66,8 +67,8 @@ fn a_grant_holds_in_its_boot_from_its_unlock_until_its_deadline() {
     }
     assert!(grant.holds(at(u64::MAX)).is_err());
     let other_boot = Moment {
-        boot: [9; 16],
-        now_ns: 150,
+        boot: BootId([9; 16]),
+        now: BootNs(150),
     };
     assert!(grant.holds(other_boot).is_err());
     let never = Grant {
@@ -85,14 +86,20 @@ fn a_shorter_limit_counts_from_the_same_unlock_and_never_lengthens() {
         issued_ns: 100,
         deadline_ns: 100 + 24 * HOUR_NS,
     };
-    assert_eq!(grant.tightened(3_600).deadline_ns, 100 + HOUR_NS);
-    assert_eq!(grant.tightened(604_800), grant);
+    let limited = |hard_s| {
+        let mut policy = Policy::FIRST;
+        policy.limits.hard_s = hard_s;
+        policy
+    };
+    let tightened = grant.tightened(&limited(3_600));
+    assert_eq!(tightened.deadline_ns, 100 + HOUR_NS);
+    assert_eq!(grant.tightened(&limited(604_800)), grant);
     let late = Grant {
         issued_ns: u64::MAX - 1,
         deadline_ns: u64::MAX,
         ..grant
     };
-    assert_eq!(late.tightened(3_600), late);
+    assert_eq!(late.tightened(&limited(3_600)), late);
 }
 
 /// Hardware that cannot answer is a missing grant, not an open door.

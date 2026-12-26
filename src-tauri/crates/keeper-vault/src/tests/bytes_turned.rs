@@ -4,9 +4,10 @@
 use super::envelope_rules::{point, DOUBLE, POINT};
 use super::{entry, protected_on, protection, recovery, Dice, World};
 use crate::pair::{Directory, Phase};
-use crate::secret::WayIn;
+use crate::PersonKey;
 use crate::{
-    Envelope, FolderId, Grant, GrantKey, Moment, Name, Platform, Purpose, Recovery, VaultError,
+    BootId, BootNs, Envelope, FolderId, Grant, GrantKey, Moment, Name, Platform, Purpose, Recovery,
+    VaultError,
 };
 
 /// Every shorter piece, and one byte more.
@@ -43,7 +44,7 @@ fn worlds() -> Vec<(Platform, World)> {
                 _ => draft.apple(point(POINT), point(DOUBLE), &[4; 32]).unwrap(),
             };
             let again = protection
-                .give_again(&vault, &WayIn::Entry(&entry(4)))
+                .give_again(&vault, &PersonKey::Entry(&entry(4)))
                 .unwrap();
             protection.add_hardware(&mut vault, new, again).unwrap();
         }
@@ -195,8 +196,8 @@ fn a_grant_that_was_cut_grew_or_turned_is_none() {
     }
     assert!(Grant::read(&whole, &GrantKey::new(&[8; 32])).is_err());
     let moment = Moment {
-        boot: [1; 16],
-        now_ns: 10,
+        boot: BootId([1; 16]),
+        now: BootNs(10),
     };
     assert!(grant.holds(moment).is_ok());
 }
@@ -211,25 +212,29 @@ fn both_halves_of_a_pair_are_refused_when_cut_grown_or_turned() {
     let key = vault.pair_key(folder).unwrap();
     let marker = key.marker(5).unwrap();
     assert_eq!(marker.len(), 107);
-    assert!(key.read(&marker).is_ok_and(|marker| marker.day() == 5));
+    assert!(key
+        .read_marker(&marker)
+        .is_ok_and(|marker| marker.day() == 5));
     let changed = turned(&marker).map(|(_, bytes)| bytes);
     for bytes in cuts(&marker).chain(changed) {
-        assert!(key.read(&bytes).is_err());
+        assert!(key.read_marker(&bytes).is_err());
     }
 
     // The directory's half has no MAC of its own: the seal around it has. Its
     // structure alone still refuses what is no phase.
+    let header = *vault.header();
     let half = Directory {
+        header,
         folder,
         phase: Phase::Advancing { from: 5 },
     };
     let bytes = half.bytes().unwrap();
     assert_eq!(bytes.len(), 33);
     for piece in cuts(&bytes) {
-        assert!(Directory::read(&piece).is_err());
+        assert!(Directory::read(header, &piece).is_err());
     }
     for (bit, bytes) in turned(&bytes).skip(16 * 8) {
-        assert!(Directory::read(&bytes).is_err(), "{bit}");
+        assert!(Directory::read(header, &bytes).is_err(), "{bit}");
     }
 }
 
@@ -291,8 +296,11 @@ fn no_noise_opens_anything() {
             let Ok(envelope) = Envelope::parse(&bytes, platform) else {
                 continue;
             };
-            for way in [WayIn::Entry(&entry(4)), WayIn::Recovery(&recovery(5))] {
-                if let Some((_, _, root)) = envelope.unwrap(&way) {
+            for way in [
+                PersonKey::Entry(&entry(4)),
+                PersonKey::Recovery(&recovery(5)),
+            ] {
+                if let Some((_, root)) = envelope.open(&way) {
                     assert!(!envelope.mac_fits(&root), "seed {seed}");
                 }
             }

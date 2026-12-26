@@ -16,6 +16,20 @@ const CLOCKS_DIFFER_MS: u64 = 300_000;
 const MOST_STEPS: u64 = 1_000_000;
 const NS_PER_S: u64 = 1_000_000_000;
 
+/// A moment by the clock on the wall, UTC in milliseconds: when somebody asked
+/// for a lock, and when a person last unlocked as others see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcMs(pub u64);
+
+/// A moment on the clock that runs since the boot and counts sleep, in
+/// nanoseconds. The long limit and the grant run on it, never on UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BootNs(pub u64);
+
+/// A pairing with a server. Not a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnrolmentId(pub [u8; 16]);
+
 /// The two limits, in seconds: without input at the computer, and since a
 /// person last unlocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +92,14 @@ impl Policy {
         self.wish
     }
 
-    /// The latest lock request seen, in UTC milliseconds.
-    pub fn lock_seen_ms(&self) -> u64 {
-        self.lock_seen_ms
+    /// The latest lock request seen.
+    pub fn lock_seen_ms(&self) -> UtcMs {
+        UtcMs(self.lock_seen_ms)
     }
 
     /// The pairing with a server, if there is one.
-    pub fn enrolment(&self) -> Option<[u8; 16]> {
-        (self.enrolment != [0; 16]).then_some(self.enrolment)
+    pub fn enrolment(&self) -> Option<EnrolmentId> {
+        (self.enrolment != [0; 16]).then_some(EnrolmentId(self.enrolment))
     }
 
     /// The number of the cut-off that ended this pairing, if one did.
@@ -93,19 +107,20 @@ impl Policy {
         (self.cut != 0).then_some(self.cut)
     }
 
-    /// When everything locks, on the clock that counts sleep. `None`, when the
-    /// moment cannot be told, means now.
-    pub fn deadline_ns(&self, last_unlock_ns: u64) -> Option<u64> {
-        deadline_ns(last_unlock_ns, self.limits.hard_s)
+    /// When everything locks. `None`, when the moment cannot be told, means
+    /// now.
+    pub fn deadline(&self, last_unlock: BootNs) -> Option<BootNs> {
+        let limit_ns = u64::from(self.limits.hard_s).checked_mul(NS_PER_S)?;
+        last_unlock.0.checked_add(limit_ns).map(BootNs)
     }
 
     /// Whether the long limit has passed. A clock that went back counts as
     /// passed.
-    pub fn is_over(&self, last_unlock_ns: u64, now_ns: u64) -> bool {
-        now_ns < last_unlock_ns
+    pub fn is_over(&self, last_unlock: BootNs, now: BootNs) -> bool {
+        now < last_unlock
             || self
-                .deadline_ns(last_unlock_ns)
-                .is_none_or(|deadline| now_ns >= deadline)
+                .deadline(last_unlock)
+                .is_none_or(|deadline| now >= deadline)
     }
 
     pub(crate) fn bytes(&self) -> Vec<u8> {
@@ -151,10 +166,6 @@ impl Policy {
     }
 }
 
-pub(crate) fn deadline_ns(from_ns: u64, seconds: u32) -> Option<u64> {
-    from_ns.checked_add(u64::from(seconds).checked_mul(NS_PER_S)?)
-}
-
 /// What somebody asked for from outside, already read into its types. What the
 /// reader cannot read whole is no wish at all: it passes `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,8 +173,8 @@ pub struct Wish {
     pub rev: u64,
     pub idle_s: Option<u32>,
     pub hard_s: Option<u32>,
-    /// Lock, if the last unlock was before this moment. UTC milliseconds.
-    pub lock_ms: Option<u64>,
+    /// Lock, if the last unlock was before this moment.
+    pub lock_ms: Option<UtcMs>,
 }
 
 impl Wish {
@@ -181,11 +192,11 @@ impl Wish {
     }
 }
 
-/// The moments a wish is judged at, both UTC in milliseconds.
+/// The moments a wish is judged at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
-    pub now_ms: u64,
-    pub last_unlock_ms: u64,
+    pub now_ms: UtcMs,
+    pub last_unlock_ms: UtcMs,
 }
 
 /// What [`judge`] decided. Give it to [`crate::Protection::note`] first, and
@@ -289,12 +300,12 @@ pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
     };
 
     let mut locks = false;
-    let latest = times.now_ms.saturating_add(CLOCKS_DIFFER_MS);
+    let latest = times.now_ms.0.saturating_add(CLOCKS_DIFFER_MS);
     // A request from further ahead does not act and is not noted either: it
     // would swallow every honest lock until then. Its wish is spent, so it does
     // not act later (paragraph 68).
-    if let Some(at) = wish.lock_ms.filter(|at| *at <= latest) {
-        locks = at > times.last_unlock_ms && at > policy.lock_seen_ms;
+    if let Some(UtcMs(at)) = wish.lock_ms.filter(|at| at.0 <= latest) {
+        locks = at > times.last_unlock_ms.0 && at > policy.lock_seen_ms;
         next.lock_seen_ms = policy.lock_seen_ms.max(at);
     }
 

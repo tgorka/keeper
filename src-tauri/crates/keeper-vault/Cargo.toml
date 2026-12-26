@@ -11,14 +11,13 @@ edition.workspace = true
 workspace = true
 
 # Every dependency below was already in `Cargo.lock`: the crate adds edges,
-# never a package. The four hash and cipher crates are the generation that
+# never a package. The three hash and cipher crates are the generation that
 # matrix-sdk uses, one above the workspace's `sha2` and `chacha20poly1305`,
 # because only that one can wipe its inner state when it is dropped.
 [dependencies]
 # XChaCha20-Poly1305. Apache-2.0 OR MIT.
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
-# HKDF-SHA256 and HMAC-SHA256. MIT OR Apache-2.0.
-hkdf = { version = "0.13", default-features = false }
+# HMAC-SHA256, and HKDF over it (`crypto::derive`). MIT OR Apache-2.0.
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 # Comparison in constant time. BSD-3-Clause.
@@ -39,6 +38,8 @@ thiserror = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+# What `crypto::derive` is compared with. MIT OR Apache-2.0.
+hkdf = { version = "0.13", default-features = false }
 serde_json = { workspace = true }
 # The proof that a secret has no `Clone`, `Debug` or `Display`. Already in the
 # lock. MIT OR Apache-2.0.

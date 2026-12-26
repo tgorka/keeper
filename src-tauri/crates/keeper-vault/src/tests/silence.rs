@@ -10,15 +10,16 @@ use crate::pair::PairKey;
 use crate::secret::Secret;
 use crate::{
     Again, CacheNameKey, DatabaseKey, EntryKey, FolderPassword, GrantKey, Granted, HardwareDraft,
-    HardwareKey, JournalKey, Limits, NewHardware, NewRoot, Presence, Reading, RecoveryKey,
-    SealingKey, Unlocked, Vault, WayIn,
+    HardwareKey, JournalKey, Limits, NewHardware, NewRoot, PersonKey, Presence, Reading,
+    RecoveryKey, Reseal, SealingKey, Unlocked, Vault,
 };
 
 assert_not_impl_any!(Secret: Clone, Debug, Display);
 assert_not_impl_any!(EntryKey: Clone, Debug, Display);
 assert_not_impl_any!(RecoveryKey: Clone, Debug, Display);
 assert_not_impl_any!(HardwareKey: Clone, Debug, Display);
-assert_not_impl_any!(WayIn<'_>: Clone, Debug, Display);
+assert_not_impl_any!(PersonKey<'_>: Clone, Debug, Display);
+assert_not_impl_any!(Reseal<'_>: Clone, Debug, Display);
 assert_not_impl_any!(Vault: Clone, Debug, Display);
 assert_not_impl_any!(Unlocked: Clone, Debug, Display);
 assert_not_impl_any!(NewRoot<'_>: Clone, Debug, Display);
@@ -53,7 +54,7 @@ fn a_refusal_holds_no_byte_of_a_key() {
     };
     hear(&refused(protection.set_limits(&mut vault, looser, None)));
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     hear(&refused(protection.add_entry(&mut vault, &entry(5), again)));
     let mistyped = recovery(0xab).ungrouped().replace('V', "W");

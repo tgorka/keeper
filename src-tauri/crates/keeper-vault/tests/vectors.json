@@ -1749,7 +1749,7 @@
       "F": 5,
       "answer": "open",
       "clean": false,
-      "writes": ["F = 6", "D = sealed(6)", "D = advancing(6, 7)", "F = 7", "D = open(7)"]
+      "writes": ["F = 6", "D = advancing(6, 7)", "F = 7", "D = open(7)"]
     },
     {
       "paragraph": "59",
@@ -1757,7 +1757,7 @@
       "F": 6,
       "answer": "open",
       "clean": false,
-      "writes": ["D = sealed(6)", "D = advancing(6, 7)", "F = 7", "D = open(7)"]
+      "writes": ["D = advancing(6, 7)", "F = 7", "D = open(7)"]
     },
     {
       "paragraph": "59",

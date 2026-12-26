@@ -17,8 +17,8 @@ use crate::bytes::joined;
 use crate::envelope::{self, Header, Slot, SlotHead, SlotId};
 use crate::keys;
 use crate::latch::Latch;
-use crate::pair::{start, Directory, PairWrite, Phase, PAIR_NAME};
-use crate::policy::{judge, Limits, Policy, Times, Wish};
+use crate::pair::{start, Directory, Found, Marker, PairWrite, Phase};
+use crate::policy::{judge, Limits, Policy, Times, UtcMs, Wish};
 use crate::secret::Secret;
 use crate::vault::Vault;
 use crate::{Envelope, FolderId, Grant, GrantKey, Kind, Name, Platform, Purpose};
@@ -488,13 +488,14 @@ fn pair_rows(rows: &mut Rows) {
     for (of, phase, mark) in phases {
         rows.of = of;
         let half = Directory {
+            header: HEADER,
             folder: FOLDER,
             phase,
         };
         let content = half.bytes().unwrap();
         rows.hex("57", "folder_id | phase | from | to", &content);
         rows.given("25", "nonce", &[mark; 24]);
-        sealed_file(rows, &vault, Purpose::Pair, PAIR_NAME, &content, mark);
+        sealed_file(rows, &vault, Purpose::Pair, "pair", &content, mark);
     }
 }
 
@@ -513,26 +514,34 @@ fn pair_table(lines: &mut Vec<String>) {
         Phase::Open { day: 5 },
         Phase::Advancing { from: 5 },
     ];
-    let vault = vault();
     for phase in phases {
         for day in 4..=7 {
             let directory = Directory {
+                header: HEADER,
                 folder: FOLDER,
                 phase,
             };
-            let key = vault.pair_key(FOLDER).unwrap();
-            let marker = key.read(&key.marker(day).unwrap()).unwrap();
+            let marker = Marker {
+                header: HEADER,
+                folder: FOLDER,
+                day,
+            };
+            // What was found is synced first; that writes nothing new.
             let words = |write: &PairWrite| match write {
-                PairWrite::Directory(directory) => format!("D = {}", phase_words(directory.phase)),
-                PairWrite::Marker(day) => format!("F = {day}"),
-            };
-            let (answer, clean, writes) = match start(&directory, &marker) {
-                Ok(start) => {
-                    let writes: Vec<_> = start.writes.iter().map(words).collect();
-                    ("open", json!(start.clean), json!(writes))
+                PairWrite::Settle => None,
+                PairWrite::Directory(directory) => {
+                    Some(format!("D = {}", phase_words(directory.phase)))
                 }
-                Err(_) => ("refuse", Value::Null, json!([])),
+                PairWrite::Marker(day) => Some(format!("F = {day}")),
             };
+            let (answer, clean, writes) =
+                match start(&Found::opens(directory), &Found::opens(marker)) {
+                    Ok(start) => {
+                        let writes: Vec<_> = start.writes.iter().filter_map(words).collect();
+                        ("open", json!(start.clean), json!(writes))
+                    }
+                    Err(_) => ("refuse", Value::Null, json!([])),
+                };
             lines.push(format!(
                 "{{ \"paragraph\": \"59\", \"D\": {}, \"F\": {day}, \"answer\": \"{answer}\", \"clean\": {clean}, \"writes\": {writes} }}",
                 json!(phase_words(phase)),
@@ -551,12 +560,12 @@ fn judge_row(
     now_ms: u64,
 ) -> Policy {
     let times = Times {
-        now_ms,
-        last_unlock_ms: 5_000_000,
+        now_ms: UtcMs(now_ms),
+        last_unlock_ms: UtcMs(5_000_000),
     };
     let verdict = judge(policy, wish.as_ref(), times);
     let asked = wish.map(|wish| {
-        json!({ "rev": wish.rev, "idle": wish.idle_s, "hard": wish.hard_s, "lock_ms": wish.lock_ms })
+        json!({ "rev": wish.rev, "idle": wish.idle_s, "hard": wish.hard_s, "lock_ms": wish.lock_ms.map(|at| at.0) })
     });
     let next = verdict.next().map(|next| HEXLOWER.encode(&next.bytes()));
     let question = verdict.question().map(|question| {
@@ -574,8 +583,8 @@ fn judge_row(
         json!(paragraph),
         json!(name),
         hex(&policy.bytes()),
-        times.now_ms,
-        times.last_unlock_ms,
+        times.now_ms.0,
+        times.last_unlock_ms.0,
         json!(asked),
         json!(next),
         verdict.locks(),
@@ -590,11 +599,11 @@ fn judge_table(lines: &mut Vec<String>) {
     policy.wish = 3;
     policy.lock_seen_ms = 6_000_000;
     let now_ms = 10_000_000;
-    let wish = |rev, idle_s, hard_s, lock_ms| Wish {
+    let wish = |rev, idle_s, hard_s, lock_ms: Option<u64>| Wish {
         rev,
         idle_s,
         hard_s,
-        lock_ms,
+        lock_ms: lock_ms.map(UtcMs),
     };
     let lock = |rev, at| wish(rev, None, None, Some(at));
     let far = wish(4, Some(600), None, Some(10_300_001));

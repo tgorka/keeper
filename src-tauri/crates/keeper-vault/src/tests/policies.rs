@@ -1,10 +1,12 @@
 use super::Dice;
-use crate::policy::{judge, Limits, Policy, Times, Wish};
+use crate::policy::{judge, BootNs, Limits, Policy, Times, UtcMs, Wish};
 
 const HOUR_MS: u64 = 3_600_000;
+const NOW_MS: u64 = 100 * HOUR_MS;
+const UNLOCK_MS: u64 = 90 * HOUR_MS;
 const NOW: Times = Times {
-    now_ms: 100 * HOUR_MS,
-    last_unlock_ms: 90 * HOUR_MS,
+    now_ms: UtcMs(NOW_MS),
+    last_unlock_ms: UtcMs(UNLOCK_MS),
 };
 
 fn wish(rev: u64) -> Wish {
@@ -108,16 +110,16 @@ fn a_bad_deleted_older_or_repeated_wish_changes_nothing() {
 #[test]
 fn a_lock_acts_once_and_not_from_further_ahead_than_clocks_differ() {
     let lock = |at| Wish {
-        lock_ms: Some(at),
+        lock_ms: Some(UtcMs(at)),
         idle_s: Some(600),
         ..wish(1)
     };
-    let latest = NOW.now_ms + 300_000;
+    let latest = NOW_MS + 300_000;
     let cases = [
-        (NOW.last_unlock_ms - 1, false),
-        (NOW.last_unlock_ms, false),
-        (NOW.last_unlock_ms + 1, true),
-        (NOW.now_ms, true),
+        (UNLOCK_MS - 1, false),
+        (UNLOCK_MS, false),
+        (UNLOCK_MS + 1, true),
+        (NOW_MS, true),
         (latest, true),
         (latest + 1, false),
         (u64::MAX, false),
@@ -132,8 +134,8 @@ fn a_lock_acts_once_and_not_from_further_ahead_than_clocks_differ() {
 
         // The wish is spent: it does not act when its time has come.
         let later = Times {
-            now_ms: at,
-            last_unlock_ms: 0,
+            now_ms: UtcMs(at),
+            last_unlock_ms: UtcMs(0),
         };
         assert!(judge(next, Some(&lock(at)), later).next().is_none());
         if at <= latest {
@@ -177,7 +179,7 @@ fn a_wish_does_not_run_ahead_of_all_that_could_follow() {
 #[test]
 fn no_hostile_wish_switches_the_lock_off() {
     let far = |last, lock_ms| Wish {
-        lock_ms: Some(lock_ms),
+        lock_ms: Some(UtcMs(lock_ms)),
         ..wish(last + 1)
     };
     let hostile = |last: u64| {
@@ -186,7 +188,7 @@ fn no_hostile_wish_switches_the_lock_off() {
             wish(last + 1_000_000),
             wish(last + 1_000_001),
             far(last, u64::MAX),
-            far(last, NOW.now_ms + 300_001),
+            far(last, NOW_MS + 300_001),
         ]
     };
     let honest_locks = |policy: &Policy| {
@@ -259,12 +261,12 @@ fn no_run_of_wishes_loosens_anything_or_locks_twice() {
                 ]),
                 idle_s: (dice.below(2) == 0).then(|| dice.pick(&idle)),
                 hard_s: (dice.below(2) == 0).then(|| dice.pick(&hard)),
-                lock_ms: (dice.below(2) == 0).then(|| dice.pick(&moment)),
+                lock_ms: (dice.below(2) == 0).then(|| UtcMs(dice.pick(&moment))),
             };
             let wish = (dice.below(10) > 0).then_some(&forged);
             let times = Times {
-                now_ms,
-                last_unlock_ms,
+                now_ms: UtcMs(now_ms),
+                last_unlock_ms: UtcMs(last_unlock_ms),
             };
             let verdict = judge(&policy, wish, times);
             assert_eq!(verdict, judge(&policy, wish, times));
@@ -294,12 +296,12 @@ fn no_run_of_wishes_loosens_anything_or_locks_twice() {
             assert!(policy.lock_seen_ms <= latest_ms + 300_000, "seed {seed}");
             let honest = Wish {
                 rev: policy.wish + 1,
-                lock_ms: Some(latest_ms + 300_001),
+                lock_ms: Some(UtcMs(latest_ms + 300_001)),
                 ..Wish::default()
             };
             let then = Times {
-                now_ms: latest_ms + 300_001,
-                last_unlock_ms: latest_ms,
+                now_ms: UtcMs(latest_ms + 300_001),
+                last_unlock_ms: UtcMs(latest_ms),
             };
             assert!(judge(&policy, Some(&honest), then).locks(), "seed {seed}");
         }
@@ -315,10 +317,12 @@ fn the_long_limit_ends_at_its_moment_and_when_a_clock_went_back() {
         hard_s: 3_600,
     };
     let hour_ns = 3_600_000_000_000;
-    assert_eq!(policy.deadline_ns(5), Some(5 + hour_ns));
-    assert!(!policy.is_over(5, 5));
-    assert!(!policy.is_over(5, 4 + hour_ns));
-    assert!(policy.is_over(5, 5 + hour_ns));
-    assert!(policy.is_over(5, 4));
-    assert!(policy.is_over(u64::MAX, u64::MAX));
+    let deadline = policy.deadline(BootNs(5));
+    assert_eq!(deadline, Some(BootNs(5 + hour_ns)));
+    let is_over = |unlock, now| policy.is_over(BootNs(unlock), BootNs(now));
+    assert!(!is_over(5, 5));
+    assert!(!is_over(5, 4 + hour_ns));
+    assert!(is_over(5, 5 + hour_ns));
+    assert!(is_over(5, 4));
+    assert!(is_over(u64::MAX, u64::MAX));
 }

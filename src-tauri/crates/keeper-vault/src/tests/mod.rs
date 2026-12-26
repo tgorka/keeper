@@ -18,8 +18,8 @@ mod vectors;
 
 use crate::error::RandomFailed;
 use crate::random::Random;
-use crate::secret::{EntryKey, RecoveryKey, Secret, WayIn};
-use crate::{Platform, Protection, Unlocked, VaultError};
+use crate::secret::{EntryKey, PersonKey, RecoveryKey, Secret};
+use crate::{CutOff, Folders, Noted, Platform, Protection, Question, Unlocked, VaultError};
 use disk::{Sim, World};
 
 /// A repeatable source of bytes that never gives the same ones twice
@@ -90,7 +90,8 @@ type Simulated = Protection<Sim, Sim, Dice>;
 
 fn protection(world: &World, platform: Platform, seed: u64) -> Simulated {
     let [envelopes, latches] = world.folders();
-    Protection::with_random(platform, envelopes, latches, Dice(seed))
+    let folders = Folders { envelopes, latches };
+    Protection::with_random(platform, folders, Dice(seed))
 }
 
 /// A protected Linux installation with the keys `entry(4)` and `recovery(5)`.
@@ -109,12 +110,27 @@ fn by_entry<E: crate::Folder, L: crate::Folder, R: Random>(
     protection: &mut Protection<E, L, R>,
     byte: u8,
 ) -> Result<Unlocked, VaultError> {
-    protection.unlock(&WayIn::Entry(&entry(byte)))
+    protection.unlock(&PersonKey::Entry(&entry(byte)))
 }
 
 fn by_recovery<E: crate::Folder, L: crate::Folder, R: Random>(
     protection: &mut Protection<E, L, R>,
     byte: u8,
 ) -> Result<Unlocked, VaultError> {
-    protection.unlock(&WayIn::Recovery(&recovery(byte)))
+    protection.unlock(&PersonKey::Recovery(&recovery(byte)))
+}
+
+/// Whether it locks, what it asks, and whether it was written.
+fn parts(noted: Noted) -> (bool, Option<Question>, Result<(), VaultError>) {
+    match noted {
+        Noted::Lock { question, written } => (true, question, written),
+        Noted::Stay { question, written } => (false, question, written),
+    }
+}
+
+fn cut_parts(cut: CutOff) -> (bool, Result<(), VaultError>) {
+    match cut {
+        CutOff::Lock { written } => (true, written),
+        CutOff::Stay { written } => (false, written),
+    }
 }

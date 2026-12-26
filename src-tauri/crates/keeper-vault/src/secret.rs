@@ -4,6 +4,7 @@
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::envelope::Kind;
 use crate::error::RandomFailed;
 use crate::random::{Random, SystemRandom};
 
@@ -57,7 +58,7 @@ pub struct EntryKey(pub(crate) Secret);
 pub struct RecoveryKey(pub(crate) Secret);
 
 /// `H`: the key a device's hardware gives after a finger, a face or a PIN. It
-/// comes from [`crate::HardwareSlot::key`] alone.
+/// comes from [`crate::HardwareSlot::key`] alone and is good for one try.
 pub struct HardwareKey(pub(crate) Secret);
 
 macro_rules! made_by_keeper {
@@ -85,18 +86,24 @@ macro_rules! made_by_keeper {
 made_by_keeper!(EntryKey);
 made_by_keeper!(RecoveryKey);
 
-/// One way in, with the secret that belongs to it.
-pub enum WayIn<'a> {
+/// A key that a person keeps: the password entry or the recovery key. Either
+/// opens, recovers, and allows a change. The hardware's key is none of them.
+pub enum PersonKey<'a> {
     Entry(&'a EntryKey),
-    Hardware(&'a HardwareKey),
     Recovery(&'a RecoveryKey),
 }
 
-impl WayIn<'_> {
+impl PersonKey<'_> {
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Self::Entry(_) => Kind::Entry,
+            Self::Recovery(_) => Kind::Recovery,
+        }
+    }
+
     pub(crate) fn secret(&self) -> &Secret {
         match self {
             Self::Entry(key) => &key.0,
-            Self::Hardware(key) => &key.0,
             Self::Recovery(key) => &key.0,
         }
     }
