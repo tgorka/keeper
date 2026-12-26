@@ -373,7 +373,8 @@ def asked_about(world):
     # The one drive is the top of its map.
     world.to_folder("Tides")
     row = world.map_row("Tide tables for the winter")
-    x, y, width, height = world.box(row)
+    # The list of the folder comes in place of the one before it: it rests first.
+    x, y, width, height = world.at_rest(lambda: world.box(row))
     world.press(x + 60, y + height / 2, 3)
     world.tap(world.named("Ask about this…", "[role=menuitem]"), within=15)
     world.state("ready", within=40)
