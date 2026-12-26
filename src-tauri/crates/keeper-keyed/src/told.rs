@@ -274,7 +274,11 @@ impl Keyed {
     /// to close it is the caller's.
     pub fn lock(&self) {
         {
+            #[cfg(test)]
+            judge::test_hooks::on_lock_begin();
             let mut held = held();
+            #[cfg(test)]
+            judge::test_hooks::on_lock_acquired();
             let root = || vec![self.root.clone()];
             let before = std::mem::replace(&mut held.state, State::Locked(root()));
             held.told += 1;
@@ -386,18 +390,18 @@ mod tests {
         let release_clone = Arc::clone(&release_open);
         let (entered_wait, at_wait) = std::sync::mpsc::channel();
         let target = new.clone();
-        let _hooks = judge::test_hooks::install(
-            None,
-            Some(Box::new(move |path| {
+        let _hooks = judge::test_hooks::install(judge::test_hooks::Hooks {
+            after_native_open: Some(Arc::new(move |path| {
                 if path == target {
                     let _ = entered_after.send(());
                     release_clone.wait();
                 }
             })),
-            Some(Box::new(move || {
+            on_lock_wait: Some(Arc::new(move || {
                 let _ = entered_wait.send(());
             })),
-        );
+            ..Default::default()
+        });
 
         std::thread::scope(|scope| {
             let _guard = ReleaseOnDrop(Arc::clone(&release_open));
@@ -433,9 +437,10 @@ mod tests {
         assert_eq!(refusal(&err), Some(Why::Locked));
     }
 
-    /// Deterministic barrier test: a real `Connection::open` suspended inside
+    /// Deterministic contention test: a real `Connection::open` suspended inside
     /// `open_file` right before native `xOpen` holds `HELD.read()`, so `lock()`
-    /// waits for it rather than returning before OS file creation can run.
+    /// contends on `HELD.write()` rather than returning before OS file creation
+    /// can run (observed deterministically via `HELD.try_read()`, no sleep).
     #[test]
     fn a_lock_never_lets_a_paused_open_create_a_file_after_lock_returns() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -447,19 +452,26 @@ mod tests {
         let after_lock = real.join("after.db");
 
         let (at_before_tx, at_before_rx) = std::sync::mpsc::channel();
+        let (lock_begin_tx, lock_begin_rx) = std::sync::mpsc::channel();
+        let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel();
         let release = Gate::new();
         let release_clone = Arc::clone(&release);
         let target = new.clone();
-        let _hooks = judge::test_hooks::install(
-            Some(Box::new(move |path| {
+        let _hooks = judge::test_hooks::install(judge::test_hooks::Hooks {
+            before_native_open: Some(Arc::new(move |path| {
                 if path == target {
                     let _ = at_before_tx.send(());
                     release_clone.wait();
                 }
             })),
-            None,
-            None,
-        );
+            on_lock_begin: Some(Arc::new(move || {
+                let _ = lock_begin_tx.send(());
+            })),
+            on_lock_acquired: Some(Arc::new(move || {
+                let _ = lock_acquired_tx.send(());
+            })),
+            ..Default::default()
+        });
 
         std::thread::scope(|scope| {
             let _guard = ReleaseOnDrop(Arc::clone(&release));
@@ -470,8 +482,28 @@ mod tests {
             assert!(!new.exists(), "not created yet");
 
             let locking = scope.spawn(|| keyed.lock());
-            // Give lock() a moment to contend on HELD.write(); it must not return.
-            std::thread::sleep(Duration::from_millis(50));
+            lock_begin_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("lock reached HELD.write()");
+            // Observe writer contention deterministically: while `opening` holds
+            // `HELD.read()` and `locking` blocks on `HELD.write()`, `try_read()`
+            // returns `WouldBlock` while `lock_acquired_rx` remains empty.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while judge::HELD.try_read().is_ok() {
+                assert!(
+                    lock_acquired_rx.try_recv().is_err(),
+                    "lock acquired HELD.write() while an open was paused before native xOpen"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out observing HELD.write() contention"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                lock_acquired_rx.try_recv().is_err(),
+                "lock acquired HELD.write() while an open was paused before native xOpen"
+            );
             assert!(
                 !locking.is_finished(),
                 "lock returned while an open was paused before native xOpen"
@@ -487,6 +519,168 @@ mod tests {
         let err = Connection::open(&after_lock).expect_err("locked");
         assert_eq!(refusal(&err), Some(Why::Locked));
         assert!(!after_lock.exists());
+    }
+
+    /// B1 two-handle provenance test: open empty A, pause second open B at the
+    /// post-`xOpen` gate (holding a live ticket), write & close A (invalidating
+    /// `made`), and truncate the file to 0 bytes (no `mtime` manipulation). A
+    /// third open C must fail with `EmptyFile` and must not republish `made`,
+    /// and when B resumes into `hook::on_open`, B must also fail with `EmptyFile`.
+    #[test]
+    fn a_paused_second_open_cannot_revive_provenance_after_a_write() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let path = real.join("shared.db");
+
+        // Handle A creates the empty database and stays open (0 bytes).
+        let handle_a = Connection::open(&path).expect("first open");
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+
+        let (b_paused_tx, b_paused_rx) = std::sync::mpsc::channel();
+        let release_b = Gate::new();
+        let release_b_clone = Arc::clone(&release_b);
+        let pause_once = AtomicBool::new(true);
+        let target = path.clone();
+        let _hooks = judge::test_hooks::install(judge::test_hooks::Hooks {
+            after_native_open: Some(Arc::new(move |opened| {
+                if opened == target && pause_once.swap(false, Ordering::AcqRel) {
+                    let _ = b_paused_tx.send(());
+                    release_b_clone.wait();
+                }
+            })),
+            ..Default::default()
+        });
+
+        std::thread::scope(|scope| {
+            let _guard = ReleaseOnDrop(Arc::clone(&release_b));
+            let handle_b = scope.spawn(|| Connection::open(&path));
+            b_paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("B paused after native xOpen with live ticket");
+
+            // Handle A writes (invalidating `files.made`) and closes.
+            handle_a
+                .execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1);")
+                .expect("A writes");
+            drop(handle_a);
+
+            // Truncate to 0 bytes while B still holds its live ticket.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .expect("truncate");
+            assert_eq!(std::fs::metadata(&path).expect("meta").len(), 0);
+
+            // 3rd open C must be refused with EmptyFile (live ticket != provenance).
+            let err_c = Connection::open(&path).expect_err("C must refuse truncated file");
+            assert_eq!(refusal(&err_c), Some(Why::EmptyFile));
+
+            // Resume B into hook::on_open: B must also fail with EmptyFile.
+            release_b.release();
+            let err_b = handle_b
+                .join()
+                .expect("ends")
+                .expect_err("B must refuse truncated file");
+            assert_eq!(refusal(&err_b), Some(Why::EmptyFile));
+        });
+
+        // Lock completes cleanly without hanging on B's refused ticket.
+        keyed.lock();
+    }
+
+    /// Important #3 first-create race test: while Thread 1 has created the
+    /// 0-byte file in native `xOpen` and has not yet published `made`, a
+    /// concurrent opener on the same path waits cleanly instead of hitting
+    /// `EmptyFile`, while an unrelated path opens without waiting.
+    #[test]
+    fn concurrent_open_during_first_create_does_not_hit_empty_file() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let a = real.join("first.db");
+        let b = real.join("other.db");
+
+        let (created_tx, created_rx) = std::sync::mpsc::channel();
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+        let release_creator = Gate::new();
+        let release_clone = Arc::clone(&release_creator);
+        let target_a = a.clone();
+        let target_a_wait = a.clone();
+        let _hooks = judge::test_hooks::install(judge::test_hooks::Hooks {
+            before_publish_create: Some(Arc::new(move |path| {
+                if path == target_a {
+                    let _ = created_tx.send(());
+                    release_clone.wait();
+                }
+            })),
+            on_creating_wait: Some(Arc::new(move |path| {
+                if path == target_a_wait {
+                    let _ = waiter_tx.send(());
+                }
+            })),
+            ..Default::default()
+        });
+
+        std::thread::scope(|scope| {
+            let _guard = ReleaseOnDrop(Arc::clone(&release_creator));
+            let t1 = scope.spawn(|| Connection::open(&a));
+            created_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("T1 created file before publishing made");
+            assert_eq!(std::fs::metadata(&a).expect("meta").len(), 0);
+
+            // An unrelated path opens immediately without waiting for `a`.
+            let unrelated = Connection::open(&b).expect("unrelated path opens concurrently");
+            unrelated
+                .execute_batch("CREATE TABLE u (n); INSERT INTO u VALUES (7);")
+                .expect("unrelated writes");
+
+            // Concurrent opener on the same path `a`: must wait on `creating`
+            // rather than observing 0 bytes and failing with `EmptyFile`.
+            let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel();
+            let a_t2 = a.clone();
+            let t2 = scope.spawn(move || {
+                let res = Connection::open(&a_t2);
+                let _ = t2_done_tx.send(res.is_ok());
+                res
+            });
+
+            // Wait until either T2 enters `CREATING_DONE` wait (expected) or
+            // finishes prematurely (bug: fail immediately instead of hanging).
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if waiter_rx.try_recv().is_ok() {
+                    break;
+                }
+                if let Ok(ok) = t2_done_rx.try_recv() {
+                    panic!("concurrent opener did not wait for first-create publication (ok={ok})");
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for concurrent opener"
+                );
+                std::thread::yield_now();
+            }
+
+            release_creator.release();
+            let db1 = t1.join().expect("ends").expect("T1 opened");
+            let db2 = t2
+                .join()
+                .expect("ends")
+                .expect("T2 opened without EmptyFile");
+            db1.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (42);")
+                .expect("T1 writes");
+            let val: i64 = db2
+                .query_row("SELECT n FROM t", [], |row| row.get(0))
+                .expect("T2 reads");
+            assert_eq!(val, 42);
+        });
     }
 
     /// One opening gets its key while others are judged.
@@ -506,6 +700,7 @@ mod tests {
                     brings_a_key: false,
                     may_make: true,
                     just_made: false,
+                    no_lock: false,
                 };
                 let code = judge::open_file(
                     &other,

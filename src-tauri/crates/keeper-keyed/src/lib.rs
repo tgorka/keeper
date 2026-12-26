@@ -31,9 +31,10 @@
 //! The hook alone does not do: by then SQLite has made the file. A refused
 //! opening would leave an empty one, and an empty one that was there before
 //! could not be told from it. So the *shim* (`shim`) stands before SQLite's own
-//! file layer, owns `xOpen` and nothing else, and asks the same judgement
-//! (`judge`) first. The hook asks again, and has the key from the one place
-//! where it is.
+//! file layer, owns `xOpen` (plus thin `xWrite`/`xLock`/`xClose` shims on newly
+//! created closed handles for write provenance and live-open cleanup), and asks
+//! the same judgement (`judge`) first. The hook asks again, and has the key
+//! from the one place where it is.
 //!
 //! So whether a connection is let in is settled before the file is read, and none
 //! is let in to one part of it and not to another. One refusal needs a look: a

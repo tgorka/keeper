@@ -151,6 +151,8 @@ unsafe extern "C" fn open(
             brings_a_key: unsafe { brings_a_key(name) },
             may_make: flags & ffi::SQLITE_OPEN_CREATE != 0,
             just_made: unsafe { ffi::sqlite3_uri_boolean(name, JUST_MADE.as_ptr(), 0) } != 0,
+            no_lock: unsafe { ffi::sqlite3_uri_boolean(name, c"nolock".as_ptr(), 0) } != 0
+                || unsafe { ffi::sqlite3_uri_boolean(name, c"immutable".as_ptr(), 0) } != 0,
         };
         judge::open_file(
             path,

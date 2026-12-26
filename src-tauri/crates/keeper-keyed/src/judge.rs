@@ -2,26 +2,33 @@
 //!
 //! The shim runs native `xOpen` inside [`open_file`] while holding `HELD.read()`
 //! so `lock()` cannot flip `Open -> Closing` between the judgement and file
-//! creation. A newly created file receives a live reservation that `lock()`
-//! waits on via [`LIVE_DONE`] (with no wall-clock expiration) until
-//! `hook::on_open` claims it, `shim::lock` discharges an `ATTACH`, or
-//! `shim::close` cleans up an early failure.
+//! creation. Same-path first creations coordinate via `creating` so concurrent
+//! openers never observe a half-published 0-byte file, while unrelated paths
+//! open in parallel.
 //!
-//! Empty-file creation provenance (`files.made`) is invalidated immediately on
-//! the first successful non-empty write (`written`), never inferring write
-//! history from filesystem timestamp ticks alone.
+//! Ticket liveness (`live`) and empty-file creation provenance (`made`) are
+//! strictly separate:
+//! - `live` tracks open handles between native `xOpen` and `hook::on_open` (or
+//!   `shim::lock` on `ATTACH`, or `shim::close` on early failure) so `lock()`
+//!   waits cleanly via [`LIVE_DONE`]. `live` NEVER grants empty-file acceptance.
+//! - `made` is the sole source of empty-file provenance, sampled under `FILES`
+//!   synchronized with `written()` invalidation (`write_seq`) so an earlier
+//!   empty sample or a paused concurrent open can never revive provenance after
+//!   the first non-empty write.
 //!
 //! The key is in one place, [`HELD`], and is used there while the lock on it is
 //! held. Whoever locks the data waits for that lock and wipes it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::ThreadId;
 use std::time::SystemTime;
+
+use rusqlite::ffi;
 
 use crate::device::{id, Id, Root};
 use crate::key::Key;
@@ -57,7 +64,7 @@ pub(crate) static HELD: RwLock<Held> = RwLock::new(Held {
 });
 
 /// A live opening between native `xOpen` and `hook::on_open` (or `xLock` on
-/// `ATTACH`, or `xClose` on early failure).
+/// `ATTACH`, or `xClose` on early failure). Tracks lock liveness only.
 struct LiveOpen {
     id: u64,
     thread: ThreadId,
@@ -67,11 +74,24 @@ struct LiveOpen {
 /// New files of this process.
 #[derive(Default)]
 pub(crate) struct Files {
-    /// Live openings that have made a file and not yet completed `hook::on_open`.
+    /// Live openings that have made/claimed a file and not yet completed
+    /// `hook::on_open`. Never used as empty-file provenance.
     live: Vec<LiveOpen>,
-    /// Made and still never written: two connections may open a new database
-    /// before either writes. Invalidated on the first non-empty write.
+    /// Made and still never written: the sole source of empty-file provenance.
+    /// Invalidated on the first non-empty write (`written`).
     made: HashMap<PathBuf, Empty>,
+    /// Monotonic write counter and per-path / per-inode last-write sequence
+    /// numbers bumped by [`written`]. Storing the global sequence number per
+    /// target ensures a concurrent write to the *same* path or inode prevents
+    /// publishing a stale empty sample into `made`, while writes to unrelated
+    /// files or earlier lives of a recycled inode never interfere.
+    write_seq: u64,
+    written_paths: HashMap<PathBuf, u64>,
+    written_ids: HashMap<Id, u64>,
+    /// Paths currently inside same-path first creation (`open_native` through
+    /// `made` publication). Concurrent openers on the same path wait on
+    /// [`CREATING_DONE`]; unrelated paths never wait.
+    creating: HashSet<PathBuf>,
 }
 
 /// Which empty file it is, by its inode on Unix (and `mtime` as a belt-and-
@@ -95,6 +115,7 @@ impl Empty {
 
 static FILES: Mutex<Option<Files>> = Mutex::new(None);
 static LIVE_DONE: Condvar = Condvar::new();
+static CREATING_DONE: Condvar = Condvar::new();
 static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 fn next_ticket() -> u64 {
@@ -141,18 +162,22 @@ pub(crate) fn cancel_live(ticket: u64) {
 pub(crate) fn written(path: &Path, file_id: Option<Id>) {
     let mut guard = files();
     if let Some(files) = guard.as_mut() {
+        files.write_seq = files.write_seq.wrapping_add(1);
+        let seq = files.write_seq;
+        files.written_paths.insert(path.to_owned(), seq);
         files.made.remove(path);
         if let Some(target) = file_id {
+            files.written_ids.insert(target, seq);
             files.made.retain(|_, empty| empty.id != Some(target));
         }
     }
 }
 
-/// Whether a file of 0 bytes at `path` is a new, never-written one of this
-/// process's.
-fn is_new(files: &Files, path: &Path) -> bool {
+/// Whether a 0-byte file at `path` has live, never-written creation provenance
+/// in `files.made`. Strictly independent of `files.live`.
+fn is_made(files: &Files, path: &Path) -> bool {
     let as_made = |empty| files.made.get(path) == Some(&empty);
-    files.live.iter().any(|live| live.path == path) || Empty::at(path).is_some_and(as_made)
+    Empty::at(path).is_some_and(as_made)
 }
 
 /// Lets go of every file that is no longer empty as it was made.
@@ -170,6 +195,9 @@ pub(crate) struct How {
     pub may_make: bool,
     /// The caller says it made the empty file itself ([`crate::JUST_MADE`]).
     pub just_made: bool,
+    /// The URI disables SQLite's file locks (`nolock=1` or `immutable=1`),
+    /// which prevents `xLock` from discharging a non-hook `ATTACH` creation.
+    pub no_lock: bool,
 }
 
 /// Outcome of the native `xOpen` + header check performed inside [`open_file`].
@@ -219,6 +247,29 @@ pub(crate) fn may_open_in_memory() -> bool {
 
 fn length(file: &Path) -> Option<u64> {
     std::fs::metadata(file).ok().map(|told| told.len())
+}
+
+/// Removes a path from `files.creating` and wakes same-path waiters if not
+/// already cleared by the publish critical section (e.g. on failure or panic).
+struct CreatingGuard(Option<PathBuf>);
+
+impl CreatingGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CreatingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let mut guard = files();
+            if let Some(files) = guard.as_mut() {
+                if files.creating.remove(&path) {
+                    CREATING_DONE.notify_all();
+                }
+            }
+        }
+    }
 }
 
 /// Judges `file` and runs `open_native` while holding `HELD.read()` for closed
@@ -277,45 +328,87 @@ pub(crate) fn open_file(
         return Why::KeyInAddress.code();
     }
 
-    let new = {
+    let (new, created_by_me, start_seq, mut creating_guard) = {
         let mut guard = files();
+        // Wait for any in-flight first creation on this exact path so we never
+        // observe a newly created 0-byte file before `made` is published.
+        while guard
+            .as_ref()
+            .is_some_and(|files| files.creating.contains(file))
+        {
+            #[cfg(test)]
+            test_hooks::on_creating_wait(file);
+            guard = CREATING_DONE
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         let files = guard.get_or_insert_default();
         tidy(files);
-        let new = match std::fs::metadata(file) {
+        let (new, created_by_me) = match std::fs::metadata(file) {
             Ok(told) if told.len() == 0 => {
-                if !how.just_made && !is_new(files, file) {
+                if how.just_made {
+                    (true, true)
+                } else if is_made(files, file) {
+                    (true, false)
+                } else {
                     return Why::EmptyFile.code();
                 }
-                true
             }
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(_) => (false, false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (true, how.may_make),
             // SQLite meets the same and says it.
-            Err(_) => false,
+            Err(_) => (false, false),
         };
         if new && open.root.is_core(rest) && !open.may_begin {
             return Why::CoreMissing.code();
         }
-        new
+        // A creation with `nolock=1` / `immutable=1` skips `sqlite3OsLock`, so
+        // an `ATTACH` could never discharge its live reservation via `xLock`.
+        if new && (how.may_make || how.just_made) && how.no_lock {
+            return ffi::SQLITE_AUTH;
+        }
+        let creating_guard = if created_by_me {
+            files.creating.insert(file.to_owned());
+            CreatingGuard(Some(file.to_owned()))
+        } else {
+            CreatingGuard(None)
+        };
+        let start_seq = files.write_seq;
+        (new, created_by_me, start_seq, creating_guard)
     };
 
     #[cfg(test)]
     test_hooks::before_native_open(file);
 
     let outcome = open_native(true);
+
+    #[cfg(test)]
+    if outcome.ok && created_by_me {
+        test_hooks::before_publish_create(file);
+    }
+
     let mut watched_new = false;
     if outcome.ok && new {
-        let empty = Empty::at(file);
-        let file_id = empty.and_then(|e| e.id).or_else(|| id(file));
-        let ticket = {
+        // Sample `Empty` under `FILES` synchronized with `written()` and
+        // release `creating` in the same critical section.
+        let (file_id, ticket) = {
             let mut guard = files();
             let files = guard.get_or_insert_default();
-            if let Some(empty) = empty {
-                files.made.insert(file.to_owned(), empty);
+            let empty = Empty::at(file);
+            let file_id = empty.and_then(|e| e.id).or_else(|| id(file));
+            let path_written_since = files
+                .written_paths
+                .get(file)
+                .is_some_and(|&seq| seq.wrapping_sub(start_seq) > 0);
+            let id_written_since = file_id
+                .and_then(|i| files.written_ids.get(&i))
+                .is_some_and(|&seq| seq.wrapping_sub(start_seq) > 0);
+            if created_by_me && !path_written_since && !id_written_since {
+                if let Some(empty) = empty {
+                    files.made.insert(file.to_owned(), empty);
+                }
             }
-            // Only openings that may create/claim a new empty file need a live
-            // reservation (read-only `?immutable=1` opens never create a file).
-            (how.may_make || how.just_made).then(|| {
+            let ticket = (how.may_make || how.just_made).then(|| {
                 let ticket = next_ticket();
                 files.live.push(LiveOpen {
                     id: ticket,
@@ -323,10 +416,17 @@ pub(crate) fn open_file(
                     path: file.to_owned(),
                 });
                 ticket
-            })
+            });
+            if created_by_me && files.creating.remove(file) {
+                CREATING_DONE.notify_all();
+            }
+            creating_guard.disarm();
+            (file_id, ticket)
         };
         on_watch(file_id, ticket);
         watched_new = ticket.is_some();
+    } else {
+        drop(creating_guard);
     }
     drop(held);
 
@@ -380,7 +480,8 @@ pub(crate) fn for_connection<T>(
             // Let go of `FILES` before the key is given so other openings are
             // judged concurrently. `HELD.read()` keeps the key alive, and
             // `ClaimGuard` discharges the live ticket once `give` returns.
-            let (is_new, ticket) = {
+            // `is_made` checks `files.made` alone, never `files.live`.
+            let (made, ticket) = {
                 let mut guard = files();
                 let files = guard.get_or_insert_default();
                 let ticket = files
@@ -389,14 +490,16 @@ pub(crate) fn for_connection<T>(
                     .rev()
                     .find(|live| live.thread == me && live.path == file)
                     .map(|live| live.id);
-                (is_new(files, file), ticket)
+                (is_made(files, file), ticket)
             };
             let _claim = ClaimGuard(ticket);
             if matches!(held.state, State::Closing(_)) && ticket.is_none() {
                 return Err(Why::Locked);
             }
-            // Through another file layer the shim was not asked.
-            if !is_new && length(file) == Some(0) {
+            // Empty provenance is strictly `made`: a live ticket never excuses
+            // a file that was written and truncated to 0 bytes (or opened via
+            // another file layer bypassing the shim).
+            if !made && length(file) == Some(0) {
                 return Err(Why::EmptyFile);
             }
             Ok(Some(give(&open.key)))
@@ -407,64 +510,113 @@ pub(crate) fn for_connection<T>(
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
-    type PathHook = Box<dyn Fn(&Path) + Send + Sync>;
-    type WaitHook = Box<dyn Fn() + Send + Sync>;
+    pub(crate) type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
+    pub(crate) type SignalHook = Arc<dyn Fn() + Send + Sync>;
 
-    fn before_slot() -> &'static Mutex<Option<PathHook>> {
-        static SLOT: OnceLock<Mutex<Option<PathHook>>> = OnceLock::new();
-        SLOT.get_or_init(|| Mutex::new(None))
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        pub before_native_open: Option<PathHook>,
+        pub before_publish_create: Option<PathHook>,
+        pub on_creating_wait: Option<PathHook>,
+        pub after_native_open: Option<PathHook>,
+        pub on_lock_begin: Option<SignalHook>,
+        pub on_lock_acquired: Option<SignalHook>,
+        pub on_lock_wait: Option<SignalHook>,
     }
 
-    fn after_slot() -> &'static Mutex<Option<PathHook>> {
-        static SLOT: OnceLock<Mutex<Option<PathHook>>> = OnceLock::new();
-        SLOT.get_or_init(|| Mutex::new(None))
-    }
-
-    fn wait_slot() -> &'static Mutex<Option<WaitHook>> {
-        static SLOT: OnceLock<Mutex<Option<WaitHook>>> = OnceLock::new();
-        SLOT.get_or_init(|| Mutex::new(None))
+    fn slot() -> &'static Mutex<Hooks> {
+        static SLOT: OnceLock<Mutex<Hooks>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(Hooks::default()))
     }
 
     pub(crate) struct Reset;
 
     impl Drop for Reset {
         fn drop(&mut self) {
-            *before_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *after_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *wait_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *slot().lock().unwrap_or_else(|e| e.into_inner()) = Hooks::default();
         }
     }
 
-    pub(crate) fn install(
-        before: Option<PathHook>,
-        after: Option<PathHook>,
-        on_wait: Option<WaitHook>,
-    ) -> Reset {
-        *before_slot().lock().unwrap_or_else(|e| e.into_inner()) = before;
-        *after_slot().lock().unwrap_or_else(|e| e.into_inner()) = after;
-        *wait_slot().lock().unwrap_or_else(|e| e.into_inner()) = on_wait;
+    pub(crate) fn install(hooks: Hooks) -> Reset {
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = hooks;
         Reset
     }
 
     pub(crate) fn before_native_open(path: &Path) {
-        let hook = before_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hook) = hook.as_ref() {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_native_open
+            .clone();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn before_publish_create(path: &Path) {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_publish_create
+            .clone();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn on_creating_wait(path: &Path) {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_creating_wait
+            .clone();
+        if let Some(hook) = hook {
             hook(path);
         }
     }
 
     pub(crate) fn after_native_open(path: &Path) {
-        let hook = after_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hook) = hook.as_ref() {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .after_native_open
+            .clone();
+        if let Some(hook) = hook {
             hook(path);
         }
     }
 
+    pub(crate) fn on_lock_begin() {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_lock_begin
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn on_lock_acquired() {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_lock_acquired
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub(crate) fn on_lock_wait() {
-        let hook = wait_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hook) = hook.as_ref() {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_lock_wait
+            .clone();
+        if let Some(hook) = hook {
             hook();
         }
     }

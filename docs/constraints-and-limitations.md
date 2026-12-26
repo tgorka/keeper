@@ -320,8 +320,9 @@ why (`docs/android.md` has the whole list):
 Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
 the desktop-only `keeper-companion-host` crate may carry function-level, audited
 `#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
-`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the eight that
-give a database its key (D-118).
+`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the twelve
+production allowances (K01–K12, plus two test-only in `shim.rs`) that give a database its key
+(D-118).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)

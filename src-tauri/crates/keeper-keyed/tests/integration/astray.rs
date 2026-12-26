@@ -105,6 +105,45 @@ fn a_lock_does_not_wait_for_what_was_attached() {
     assert!(took.as_millis() < 500, "{took:?}");
 }
 
+/// B3: an `ATTACH` with `nolock=1` skips `sqlite3OsLock`, so creating a new
+/// file with `nolock=1` must be refused before reserving a live ticket, and
+/// keeping a `nolock=1` attachment to an existing file alive must never block
+/// `keyed.lock()`.
+#[test]
+fn a_nolock_attachment_never_hangs_lock() {
+    let home = Home::new();
+    let keyed = home.opened();
+    let new_path = home.data.join("attached_nolock.db");
+    let elsewhere = Connection::open_in_memory().expect("in memory");
+
+    // Creating a new file via `nolock=1` must be refused before file creation
+    // and before reserving a live ticket.
+    let new_uri = format!("file:{}?nolock=1", new_path.display());
+    let err = elsewhere
+        .execute("ATTACH ?1 AS other", [&new_uri])
+        .expect_err("nolock=1 creation refused");
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+        "{err}"
+    );
+    assert!(!new_path.exists(), "refused nolock=1 attach created a file");
+
+    // Attaching an existing file with `nolock=1` and keeping it alive must not
+    // leave a live ticket behind for `keyed.lock()`.
+    let existing = format!("file:{}?nolock=1", home.data.join("keeper.db").display());
+    let _ = elsewhere.execute("ATTACH ?1 AS existing", [&existing]);
+
+    let began = std::time::Instant::now();
+    keyed.lock();
+    let took = began.elapsed();
+    assert!(
+        took.as_millis() < 500,
+        "lock hung on nolock attach: {took:?}"
+    );
+    drop(elsewhere);
+}
+
 /// Connections that open while the program tells that nothing is protected.
 /// Whichever file layer each has, it goes on working.
 #[test]

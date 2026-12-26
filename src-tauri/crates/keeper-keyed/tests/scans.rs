@@ -111,10 +111,14 @@ fn attaches(code: &str) -> bool {
             {
                 return false;
             }
+            // Skip Rust qualified paths (`attach::foo`) and type annotations (`attach: Foo`).
+            if token.contains("::") || token.trim_end().ends_with(':') {
+                return false;
+            }
             let rest = &tokens[i + 1..];
             if rest
                 .first()
-                .is_some_and(|next| next.starts_with('=') || next.starts_with(':'))
+                .is_some_and(|next| next.starts_with('=') || *next == ":" || next.starts_with("::"))
             {
                 return false;
             }
@@ -140,6 +144,9 @@ fn nobody_attaches_a_database() {
     for code in [
         "ATTACH ?1 AS x",
         "attach ?1 as x",
+        "attach :path as x",
+        "attach @path as x",
+        "attach $path as x",
         "\"attach 'other.db' as other\"",
         "attach\n  'a.db'\n  as other",
         "attach('a.db') as other",
