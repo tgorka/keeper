@@ -384,6 +384,30 @@ fn index_unindexed_sessions(conn: &Connection) -> Result<usize, ArchiveError> {
     Ok(pending.len())
 }
 
+/// Whether `recordings_fts` currently holds an entry for `row.session_id` whose
+/// indexed text matches [`searchable_text`]. Used by
+/// [`super::recordings::rebuild_from_disk`] to skip rewriting unchanged
+/// sessions without risking a missing or stale search entry.
+pub(super) fn fts_matches(conn: &Connection, row: &RecordingRow) -> Result<bool, ArchiveError> {
+    let expected = searchable_text(row);
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT f.text FROM recordings_fts_docs d \
+             JOIN recordings_fts f ON f.rowid = d.doc_id \
+             WHERE d.session_id = ?1",
+            rusqlite::params![row.session_id],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(ArchiveError::Sqlite(format!(
+                "could not read a recording search entry: {other}"
+            ))),
+        })?;
+    Ok(stored.as_deref() == Some(expected.as_str()))
+}
+
 /// Index one session's searchable text, replacing whatever entry it already had
 /// (Story 42.2).
 ///
