@@ -452,9 +452,7 @@ It comes with the press that opens a file (`OPEN_FILE` in `pressed.ts`); the map
 What the host says of unsaved text (kept, saved, discarded, moved, the comments beside it) it says to the one value it took with the file
 (`holdFile` in `src/lib/kept-texts.ts`), never by the file's name: `src/test/one-value.test.ts` holds it to that.
 
-A file's own window (`standalone-file-window.tsx`) loads almost all of its 30 KB (`check:journey-chunks`). Whoever has to put more into it
-begins with `drive-actions.ts`: the viewer needs its saving (`saveFileText`, `describeAnew`, `actionErrorSentence`) and gets with it what makes,
-renames and deletes files, `drive-inbox.ts` and `use-inspector.ts`, about 10 KB in all. Saving in a module of its own leaves that out.
+A file's own window (`standalone-file-window.tsx`) keeps its saving helpers (`saveFileText`, `describeAnew`, `actionErrorSentence`) in `drive-save.ts` so it stays well within its 30 KB budget (`check:journey-chunks`) without pulling in file creation, renaming, deletion or `drive-inbox.ts` from `drive-actions.ts`.
 
 To let a viewer of the registry say more than its picture, take `fileFrame` from its props. The contract is
 `src/lib/viewers/file-frame.ts`, types alone; its comment says what the frame promises. Three things to hold to:
