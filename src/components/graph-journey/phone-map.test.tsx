@@ -7,7 +7,16 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { phoneJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
 import { applied } from "@/lib/places/kept";
-import { answer, goTo as goToFlag, NO_PINS, opened, rig, settle } from "@/test/river-map-rig";
+import {
+  answer,
+  crumbs,
+  enter,
+  goTo as goToFlag,
+  NO_PINS,
+  opened,
+  rig,
+  settle,
+} from "@/test/river-map-rig";
 import { placesFixture } from "../../../dev/river-places-fixture";
 import { growSearch } from "../../../dev/river-search-fixture";
 import { byQuery } from "./atlas";
@@ -15,7 +24,7 @@ import type { PlacesDoc } from "./places/contract";
 import { newSearch } from "./places/kept-search";
 import { RIVER_MENU } from "./pressed";
 import { NO_QUESTION } from "./search-question";
-import type { JourneyShell } from "./shell-port";
+import type { JourneyShell, MapCornerProps } from "./shell-port";
 
 // The shell a phone gets, but for what its places come from: the rig has its own.
 const { places: _, LeafViewer: __, ...PHONE } = phoneJourneyShell;
@@ -196,6 +205,49 @@ describe("what a phone's map is pressed with", () => {
   it("has no window of its own and no conversation beside a file", () => {
     expect(PHONE.openWindow).toBeUndefined();
     expect(PHONE.FileWorkspace).toBeUndefined();
+  });
+});
+
+describe("what the shell's corner is told", () => {
+  it("is the folder one stands on in each drive on the map, and none on All drives", async () => {
+    let at: MapCornerProps["at"] = [];
+    const Corner = (props: MapCornerProps) => {
+      at = props.at;
+      return null;
+    };
+    expect(PHONE.Corner).toBeDefined();
+    rig();
+    await opened({ shell: { ...PHONE, Corner } });
+    expect(at).toEqual([]);
+    await enter("Session records");
+    const domains = () => at.map(({ domain }) => domain);
+    expect(domains().length).toBeGreaterThan(1);
+    const [first, ...others] = domains();
+    // A drive that is switched off on the map is not written to from it.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: new RegExp(first) }));
+    await waitFor(() => expect(domains()).toEqual(others));
+  });
+});
+
+describe("the keys on the shell's corner", () => {
+  it("are the shell's: no arrow travels, and Escape goes on to whoever is around the map", async () => {
+    const Corner = () => (
+      <div className="journey-corner">
+        <button type="button">Corner</button>
+      </div>
+    );
+    rig();
+    await opened({ shell: { ...PHONE, Corner } });
+    await enter("Session records");
+    const corner = screen.getByRole("button", { name: "Corner" });
+    act(() => corner.focus());
+    fireEvent.keyDown(corner, { key: "ArrowLeft" });
+    await settle(200);
+    expect(crumbs()).toEqual(["All drives", "Session records"]);
+    // Not taken by the map: `false` is what a prevented event answers.
+    expect(fireEvent.keyDown(corner, { key: "Escape" })).toBe(true);
+    expect(corner).toHaveFocus();
   });
 });
 
