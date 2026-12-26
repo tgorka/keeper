@@ -2271,13 +2271,7 @@ retired since, and another came.
   `account::bridged::tests::a_room_from_before_is_not_known_until_the_sync_told_it` (keeper-core)
   reads what the room list asks a server for, and fails then.
   **Removal:** when a matrix-sdk-ui release lets the required state of the room list be added to.
-- **`tools/wry`** (added 2026-12-26, Keeperbook 4.2) — wry 0.55.1 whose queue to Android's main thread
-  has no bound. Upstream holds 8, and when Android makes keeper's window again the main thread, the
-  only one that empties it, waits for room in it for good. The manifest now takes most such changes
-  without a new window; the copy is for the rest. **Removal:** when a wry that Tauri asks for has no
-  bounded queue there. The same warning about a bump holds; the device test
-  `anActivityPutBackDoesNotReopenTheShelf` freezes then.
-- **Rule for all:** each directory's `VENDORED.md` names the published version, the sha256 of the
+- **Rule for both:** each directory's `VENDORED.md` names the published version, the sha256 of the
   `.crate` it came from and the exact diff; no other edit is made inside them. A copy is retired by
   deleting its directory and its `[patch.crates-io]` line and running `cargo update -p <crate>`.
 - **Gate:** `bun run check:one-sqlite` — the build holds exactly one `libsqlite3-sys` (0.39.x); and

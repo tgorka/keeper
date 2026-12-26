@@ -203,12 +203,13 @@ fn open_to_fetch(hq: &Hq, domain: &str) -> Result<Files, String> {
 /// subscription, which the linked replica gets when it comes. The transfer asks the
 /// server first in both cases, and only one that cannot be reached lets the cache
 /// answer. A removed device and a domain the person left get [`open`]'s refusal.
-fn open_to_read(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
-    open(hq, domain, transfer).or_else(|error| open_unlinked(hq, domain, transfer).ok_or(error))
+fn open_to_read(service: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+    open(service, domain, transfer)
+        .or_else(|error| open_unlinked(service, domain, transfer).ok_or(error))
 }
 
-fn open_unlinked(hq: &Hq, domain: &str, transfer: bool) -> Option<Files> {
-    files_of(&hq.domain_here(domain)?, transfer).ok()
+fn open_unlinked(service: &Hq, domain: &str, transfer: bool) -> Option<Files> {
+    files_of(&service.domain_here(domain)?, transfer).ok()
 }
 
 /// `domain` as a reader of what this device holds: the replica as it is and
@@ -313,8 +314,8 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-fn roots_of(hq: &Hq) -> Vec<ReadOnlyRootVm> {
-    let domains: Vec<(String, Option<Writes>)> = hq
+fn roots_of(service: &Hq) -> Vec<ReadOnlyRootVm> {
+    let domains: Vec<(String, Option<Writes>)> = service
         .domains()
         .borrow()
         .domains
@@ -323,7 +324,7 @@ fn roots_of(hq: &Hq) -> Vec<ReadOnlyRootVm> {
         .collect();
     let mut roots = Vec::new();
     for (domain, domain_writes) in domains {
-        let answered = read_here(hq, &domain).and_then(|files| {
+        let answered = read_here(service, &domain).and_then(|files| {
             files
                 .drive_root_vms(domain_writes, now_ms())
                 .map_err(|error| error.to_string())

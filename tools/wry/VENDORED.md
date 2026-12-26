@@ -2,7 +2,7 @@
 
 This directory is `wry` **0.55.1**, the layer under Tauri that shows keeper's page,
 exactly as crates.io serves it, with one changed line. keeper uses it through
-`[patch.crates-io]` in `src-tauri/Cargo.toml` (D-39, Keeperbook story 4.2).
+`[patch.crates-io]` in `src-tauri/Cargo.toml` (D-39, D-119).
 
 - upstream: <https://github.com/tauri-apps/wry>
 - copied from: the crates.io package `wry-0.55.1.crate`,
