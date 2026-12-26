@@ -5242,9 +5242,11 @@ dependencies = [
  "futures-core",
  "hex",
  "keeper-paths",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -5372,6 +5374,17 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-sealed"
+version = "0.14.4"
+dependencies = [
+ "keeper-ports",
+ "keeper-vault",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
