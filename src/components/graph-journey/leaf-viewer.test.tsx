@@ -1127,6 +1127,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
