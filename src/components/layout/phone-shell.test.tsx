@@ -1894,7 +1894,8 @@ describe("PhoneShell on an Android tablet", () => {
       map.append(row);
       return row;
     });
-    stackLevel(1).firstElementChild?.append(map);
+    // Where the river stands: the strip for the swipe back, which comes first, goes while a page lies over the map.
+    stackLevel(1).lastElementChild?.append(map);
     act(() => rows[1]?.focus());
     act(() =>
       keeperbookStore
