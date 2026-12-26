@@ -455,6 +455,7 @@ function Frame(props: OpenFileProps) {
           room={onStone ? "stone" : "full"}
           rooms={rooms}
           width={face?.face.width ?? 0}
+          isDown={() => down.current}
           title={leaf.node.title}
           back={
             onStone
