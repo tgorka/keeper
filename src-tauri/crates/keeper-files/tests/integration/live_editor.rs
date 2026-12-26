@@ -268,6 +268,9 @@ struct LiveServerState {
     status_says: Option<&'static str>,
     /// What an edit of a live file is refused with.
     edits_say: Option<&'static str>,
+    /// How long a save takes. The server writes down the time at its end, so the next round of
+    /// its timer comes too early by as much, and saves nothing.
+    saving_takes_ms: i64,
     /// How many openings from now on are answered, and closed before their row reaches anybody.
     openings_lost: u32,
     /// Presence: scope_key -> (actor_id, client_id) -> doc
@@ -595,8 +598,14 @@ impl LiveServerState {
                 if self.close_live(&actor_id, &id, None).is_ok() {
                     closed.push(id);
                 }
-            } else if let Ok((_, true)) = self.checkpoint_live(&actor_id, &id) {
-                checkpointed.push(id);
+            } else {
+                // The time of its end is written down; the timer goes on from its beginning.
+                let began = self.now_ms;
+                self.now_ms += self.saving_takes_ms;
+                if let Ok((_, true)) = self.checkpoint_live(&actor_id, &id) {
+                    checkpointed.push(id);
+                }
+                self.now_ms = began;
             }
         }
         (checkpointed, closed)
@@ -1231,6 +1240,7 @@ impl LiveTestServer {
             offline_tokens: BTreeSet::new(),
             status_says: None,
             edits_say: None,
+            saving_takes_ms: 0,
             openings_lost: 0,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
@@ -1830,6 +1840,7 @@ fn standin_matches_all_files_live_contract_vectors() {
             offline_tokens: BTreeSet::new(),
             status_says: None,
             edits_say: None,
+            saving_takes_ms: 0,
             openings_lost: 0,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
@@ -2409,12 +2420,17 @@ fn reader_watches_live_and_role_removal_while_typing_and_no_eligible_writer() {
     let (j_editor, s_editor) = LiveSession::join(src_editor, entry_id, None, Duration::ZERO, &[]);
     assert_eq!(j_editor.status, LiveJoinStatus::Live);
     let mut editor = s_editor.expect("editor session");
-    let editor_snap = editor
-        .sync_from_replica(now_ms() + (FILES_LIVE_LIMITS.checkpoint_interval_ms + 5_000) as i64);
-    assert!(
-        editor_snap.no_eligible_writer,
-        "editor must be warned when live file stayed open & unsaved past checkpoint interval"
-    );
+    let from = now_ms();
+    let warned = (0..=90)
+        .find(|second| {
+            editor
+                .sync_from_replica(from + second * 1_000)
+                .no_eligible_writer
+        })
+        .expect(
+            "editor must be warned when live file stayed open & unsaved past a save that was due",
+        );
+    assert!(warned > 60, "after {warned} s a save may still be due");
     let saved = editor.checkpoint().expect("editor saves unsaved live file");
     assert!(saved.checkpointed);
     assert!(!saved.no_eligible_writer);

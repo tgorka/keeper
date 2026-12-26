@@ -114,6 +114,11 @@ class Relay {
         relay.sockets.add(one);
         one.setNoDelay(true);
         one.on("error", () => other.destroy());
+        if (one === near) {
+          near.on("data", (part) => {
+            if (relay.deafTo !== null && part.includes(relay.deafTo)) near.destroy();
+          });
+        }
         one.on("close", () => {
           relay.sockets.delete(one);
           other.destroy();
@@ -128,6 +133,9 @@ class Relay {
     return relay;
   }
 
+  /** Whoever says this to the server has the line drop, and no answer; `null`: everything goes through. */
+  deafTo: string | null = null;
+
   cut(): void {
     this.open = false;
     for (const socket of this.sockets) socket.destroy();
@@ -141,6 +149,26 @@ class Relay {
     this.cut();
     this.server.close();
   }
+}
+
+/** The operator gives `actor` another role in the trial's domain. */
+export async function giveRole(actor: string, role: "owner" | "reader"): Promise<void> {
+  const token = KEEPER_HQ_LIVE_OPERATOR_TOKEN ?? "";
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  // Another case may change the map in between: then it is asked again.
+  await until(`${actor} is ${role}`, async () => {
+    const map = (await (await fetch(`${SERVER}/admin/map`, { headers })).json()) as {
+      revision: unknown;
+    };
+    const body = JSON.stringify({
+      request_id: crypto.randomUUID(),
+      expected_revision: Number(map.revision),
+      command: { op: "set_membership", domain: DOMAIN, actor_id: actor, role },
+    });
+    const answer = await fetch(`${SERVER}/admin/map`, { method: "POST", headers, body });
+    const { outcome } = (await answer.json()) as { outcome?: string };
+    return outcome === "applied";
+  });
 }
 
 async function post(at: string, token: string, body: object): Promise<Record<string, string>> {
@@ -416,6 +444,37 @@ export class RealCore {
 
   online(): void {
     this.relay.heal();
+  }
+
+  /** One question of the core never reaches the server, however often it is asked; the rest does. */
+  neverAsks(operation: string | null): void {
+    this.relay.deafTo = operation;
+  }
+
+  /** The replica is lost under the running app, with all that waited in it, and an empty one takes its place. */
+  async replicaAnew(): Promise<void> {
+    this.note("replica anew", null);
+    await this.process.ask({ anew: true });
+  }
+
+  private replicaFiles(): string[] {
+    return readdirSync(this.dir).filter((name) => name.startsWith("replica.sqlite"));
+  }
+
+  /** The replica of a killed core is gone. */
+  loseReplica(): void {
+    for (const name of this.replicaFiles()) rmSync(path.join(this.dir, name));
+  }
+
+  /** The replica of a killed core as it is; what this answers with puts it back in the place of a later one. */
+  keepReplica(): () => void {
+    const kept = this.replicaFiles().map(
+      (name) => [name, readFileSync(path.join(this.dir, name))] as const,
+    );
+    return () => {
+      this.loseReplica();
+      for (const [name, body] of kept) writeFileSync(path.join(this.dir, name), body);
+    };
   }
 
   /** The process is gone as when the system kills it. */
