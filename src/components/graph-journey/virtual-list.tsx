@@ -131,6 +131,8 @@ export interface VirtualListProps<T> {
   onLeaveTop?(): void;
   /** A row to bring to the middle of the view and focus, by its index; `-1` for none. */
   reveal?: number;
+  /** Back and Forward keep the saved position when the row is already in sight. */
+  restore?: boolean;
   onRevealed?(): void;
   hasMore?: boolean;
   /** The rock face supplies a measured pitch, a padded viewport and an external thumb. */
@@ -271,10 +273,12 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     const el = scroller.current;
     if (reveal < 0 || el === null) return;
     const middle = (rows.top(reveal) + rows.top(reveal + 1)) / 2;
-    el.scrollTop = Math.max(0, middle - viewport / 2);
+    el.scrollTop = props.restore
+      ? nearest(rows, reveal, initial.current, viewport)
+      : Math.max(0, middle - viewport / 2);
     setScrollTop(el.scrollTop);
     setFocusAt(reveal);
-  }, [reveal, height]);
+  }, [reveal, height, props.restore]);
 
   // A row moved to by key, or wanted by another, is focused once it is mounted.
   useEffect(() => {

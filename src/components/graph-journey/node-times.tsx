@@ -1,12 +1,12 @@
 /**
  * When a node was made and last changed, and whose it was (map-ways E01-REQ-14, D-110): `Created`
  * and `Modified` among the Inspector's facts and among all its properties. Each says the day and
- * the time, how long ago that was, and who did it where the history says so. What is not known on
+ * how long ago that was. All properties adds the hour and any known writer. What is not known on
  * this device reads `Not known here`.
  */
 import { useEffect, useState } from "react";
 import type { GraphNodeTimesVm, GraphWriter } from "@/lib/core/gen/operations";
-import { longDate } from "./layout";
+import { longDate, shortDate } from "./layout";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -62,18 +62,39 @@ function useNow(): number {
   return now;
 }
 
-function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number }) {
+const localDay = (at: Date) =>
+  `${two(at.getFullYear(), 4)}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+
+function Moment({
+  ms,
+  by,
+  now,
+  full,
+}: {
+  ms?: number;
+  by?: GraphWriter;
+  now: number;
+  full?: boolean;
+}) {
   const at = momentOf(ms);
   if (at === null) return <span className="journey-water-quiet">Not known here</span>;
-  const day = `${two(at.getFullYear(), 4)}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+  const day = localDay(at);
   // A newer keeper may name a writer this one has no word for.
   const writer = by === undefined ? undefined : WRITERS[by];
   return (
     <>
       {/* The time goes under the day before either is cut off. */}
       <time className="journey-water-fact-val flex-wrap tabular-nums" dateTime={at.toISOString()}>
-        <span className="whitespace-nowrap">{longDate(day)},</span>{" "}
-        <span className="whitespace-nowrap">{`${two(at.getHours())}:${two(at.getMinutes())}`}</span>
+        <span className="whitespace-nowrap">
+          {longDate(day)}
+          {full && ","}
+        </span>
+        {full && (
+          <>
+            {" "}
+            <span className="whitespace-nowrap">{`${two(at.getHours())}:${two(at.getMinutes())}`}</span>
+          </>
+        )}
       </time>
       <span className="journey-water-quiet">
         {ageInWords(at, now)}
@@ -83,15 +104,31 @@ function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number })
   );
 }
 
-/** `Created` and `Modified`: two facts of the folded Inspector, or two of its `properties`. */
-export function NodeTimes({
-  times,
-  properties = false,
-}: {
+interface NodeTimesProps {
   /** Absent where an older keeper, or an edit that waits alone, says nothing. */
   times: GraphNodeTimesVm | null | undefined;
   properties?: boolean;
-}) {
+  /** Only the preview has room for just one day. Older drives can still supply a document date. */
+  preview?: { date: string | null };
+}
+
+export function NodeTimes({ preview, ...facts }: NodeTimesProps) {
+  if (!preview) return <TimeFacts {...facts} />;
+  const changed = momentOf(facts.times?.changed_ms);
+  const at = changed ?? momentOf(facts.times?.created_ms);
+  const date = at ? localDay(at) : preview.date;
+  if (!date) return null;
+  const label = at ? (changed ? "Modified " : "Created ") : "";
+  return (
+    <time dateTime={at?.toISOString() ?? date} title={label + longDate(date)}>
+      · {label}
+      {shortDate(date)}
+    </time>
+  );
+}
+
+/** `Created` and `Modified`: two facts of the folded Inspector, or two of its `properties`. */
+function TimeFacts({ times, properties }: NodeTimesProps) {
   const now = useNow();
   const rows = [
     { label: "Created", ms: times?.created_ms, by: times?.created_by },
@@ -102,13 +139,13 @@ export function NodeTimes({
       <div key={label} className="journey-water-prop" data-field={label.toLowerCase()}>
         <dt>{label}</dt>
         <dd>
-          <Moment ms={ms} by={by} now={now} />
+          <Moment full ms={ms} by={by} now={now} />
         </dd>
       </div>
     ) : (
       <div key={label} className="journey-water-fact" data-fact={label.toLowerCase()}>
         <span className="journey-water-label">{label}</span>
-        <Moment ms={ms} by={by} now={now} />
+        <Moment ms={ms} now={now} />
       </div>
     ),
   );

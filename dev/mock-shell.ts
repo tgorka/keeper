@@ -10679,6 +10679,7 @@ const keeperbookShown =
   new URLSearchParams(window.location.search).has("keeperbook") ||
   ["phone", "tablet"].includes(new URLSearchParams(window.location.search).get("platform") ?? "");
 const riverFake = riverTransport({
+  linkedFiles: riverParam === "connections",
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
     const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);

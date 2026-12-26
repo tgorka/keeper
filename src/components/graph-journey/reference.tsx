@@ -89,15 +89,17 @@ export function referenceWords(node: Referring | undefined): string {
   return reference === null ? "" : `, ${reference.words}`;
 }
 
-/** The small mark beside a name. It stands after the name, so that it is said after it (`river.css`). */
-export function ReferenceMark({ node }: { node: Referring }) {
+/** After the name for speech. Only repeat a drive file or folder visually if this is its sole icon. */
+export function ReferenceMark({ node, sole }: { node: Referring; sole?: boolean }) {
   const reference = referenceOf(node);
   if (reference === null) return null;
   const { Icon, is, words } = reference;
+  const spoken = <span className="sr-only">, {words}</span>;
+  if (!sole && node.source === undefined && (is === "file" || is === "folder")) return spoken;
   return (
     <span className="journey-reference" data-reference={is} title={words}>
       <Icon aria-hidden />
-      <span className="sr-only">, {words}</span>
+      {spoken}
     </span>
   );
 }
