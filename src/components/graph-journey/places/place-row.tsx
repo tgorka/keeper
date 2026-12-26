@@ -232,6 +232,9 @@ function ignoreSecond(): void {
  * the pointer had moved since they came. Any other the row takes, as on its words, and so it does the second
  * of a double click. It is not lost for good: with the pointer still there the next press is the act's. The
  * keyboard, a finger and a pen that does not hover find the acts where they are, and press them as ever.
+ *
+ * A press counts from when the hand made it (`timeStamp`), and the acts from when they are drawn: a busy
+ * map hears a press several hundred milliseconds late, and nobody aimed at what was not there yet.
  */
 function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
   /** Since when they are in sight under this pointer: a row that scrolls under it shows them just as new. */
@@ -277,16 +280,15 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
         // Also when it comes back to the very place it was pressed at.
         if (went(event)) from.current = null;
       },
-      onPointerDown: ({ target, clientX: x, clientY: y }: PointerEvent) => {
+      onPointerDown: ({ target, clientX: x, clientY: y, timeStamp: atMs }: PointerEvent) => {
         // On the words, too: the second of a double click may land beside them, on an act.
         const act = (target as Element).closest("[data-act]");
-        if (act === null || rows.current) first.current = { x, y, atMs: performance.now() };
+        if (act === null || rows.current) first.current = { x, y, atMs };
       },
     },
     acts: {
       onPointerDownCapture: (event: PointerEvent) => {
-        const { pointerType, target, clientX: x, clientY: y } = event;
-        const now = performance.now();
+        const { pointerType, target, clientX: x, clientY: y, timeStamp: now } = event;
         const act = (target as Element).closest("[data-act]");
         const before = first.current;
         const second = before !== null && now - before.atMs < TWICE_MS && !far(event, before);

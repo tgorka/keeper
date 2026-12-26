@@ -191,14 +191,40 @@ describe("a press on a row", () => {
     await act(async () => {});
   };
 
+  /** How long ago the hand made what the page hears now. */
+  let late = 0;
   beforeEach(() => {
     vi.useFakeTimers();
+    // React takes an event of the time 0 for one without a time.
+    vi.advanceTimersByTime(1_000);
+    late = 0;
+    vi.spyOn(Event.prototype, "timeStamp", "get").mockImplementation(
+      () => performance.now() - late,
+    );
     for (const one of [archive, open, onSelect]) one.mockClear();
     render(<Rows />);
   });
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("is the row's when a busy map hears it long after the hand made it", async () => {
+    comes(name(), 20);
+    await wait(50);
+    moves(button(), 200);
+    await wait(500);
+    late = 500;
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The second of a double click 200 ms on, heard later still.
+    await wait(700);
+    late = 1_000;
+    await press(button(), { detail: 2 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
   });
 
   it.each([
