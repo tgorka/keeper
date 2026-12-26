@@ -106,7 +106,7 @@ answer copied out, and files dropped from a file manager. What is not, and why:
 - **A folder** cannot be dropped, nor more than 10 files or 50 MB at once: keeper hands files over as copies. Write the folder's path.
 - **A file cannot be dragged out** of T3 Code's viewer; that needs its desktop app. Save it: you are asked where.
 - **An editor on another machine** (over SSH) opens from the desktop app only. The editors of this computer open from here.
-- **Links to keeper** (`keeper://…`) in an answer are plain text: T3 Code takes the address away before keeper could see it. An agent
+- **Links to keeper** (`keeper://…`) in an answer look like links and lead nowhere: T3 Code takes the address away before keeper could see it. An agent
   that shows you stones of your map does it with keeper's card (below), whose *Open* works. Links to other conversations open in place, and web
   links in your browser.
 - **Ctrl+1 to Ctrl+9 and Ctrl+Tab**: see above.

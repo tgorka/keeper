@@ -1190,9 +1190,12 @@ def given(world):
         time.sleep(1)
     same(world.view("location.protocol"), "http:", "the page stayed")
     assert "hosts" not in opened.read_text(), "the file was not opened"
-    # T3 takes keeper's own address away: words are left (docs/companion.md).
-    world.shows("the map")
-    same(world.view(f"Boolean({link.format('the map')})"), False, "a link to keeper is none")
+    # T3 takes keeper's own address away: what is left leads nowhere (docs/companion.md).
+    was = opened.read_text()
+    same(world.view(f"({link.format('the map')}).getAttribute('href')"), None, "no address of keeper's")
+    world.press_in(link.format("the map"))
+    time.sleep(1)
+    same([world.view("location.pathname.split('/').pop()"), opened.read_text()], [first, was], "it leads nowhere")
     # One to a conversation goes there, in the view.
     world.call("companion_inside_open", threadId=first)
     world.state("ready", threadId=first)
