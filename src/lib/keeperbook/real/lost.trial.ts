@@ -81,9 +81,10 @@ describe.skipIf(missing !== null)(
             // Taken by the core and flushed: from here on it is the core's to keep. For a second over a standing connection
             // only the replica has it (`OWED_GRACE`); that both are lost in that second is not tried here.
             const { core } = ann;
-            await until("it is with the server or in a draft", async () => {
-              return core.drafts().length > 0 || (await core.state()).pending === 0;
-            });
+            await until(
+              "it is with the server or in a draft",
+              () => core.drafts().length > 0 || ann.sent,
+            );
             ann.drop();
             await ann.core.kill();
             ann.core.loseReplica();
