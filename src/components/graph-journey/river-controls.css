@@ -156,6 +156,17 @@
   min-width: 50px;
 }
 
+/* A file is named on the stone and in the inspector too: its name is cut first, and the folder it is in last. */
+.journey-topline .journey-breadcrumb[data-tight][data-file] li:last-child {
+  flex-shrink: 10000;
+  min-width: 72px;
+}
+
+.journey-topline .journey-breadcrumb[data-tight][data-file] li:nth-last-child(2) {
+  flex-shrink: 1;
+  min-width: 48px;
+}
+
 .journey-topline .journey-breadcrumb :is(button, svg) {
   color: inherit;
 }

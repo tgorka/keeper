@@ -438,7 +438,7 @@ pub async fn recording_notes_adopt_media_block(
 ) -> Result<MediaAdoptionVm, IpcError> {
     crate::ipc::off_async_runtime(move || {
         let vault = notes_vault::vault(&profile_id)
-            .ok_or_else(|| refused("That vault is not open on this Mac."))?;
+            .ok_or_else(|| refused("That vault is not open on this device."))?;
         let snapshot = notes_vault::snapshot(&profile_id)
             .ok_or_else(|| refused("The notes are still being read; try again in a moment."))?;
         let mut answer = MediaAdoptionVm {
