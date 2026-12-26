@@ -239,9 +239,9 @@ fn damage_met_by_a_question_ends_where_all_damage_does() {
         world.file(1_000 + n, ROOT, &format!("plik {n}.md"), text);
     }
     drop(world.built(None));
+    // Nobody writes yet, so only a question can meet it.
     let indexes = opened_as(&world, Unreadable::Stays);
-    Arc::clone(&indexes).follow();
-    until("it stands", || finds(&indexes, "latarnia") == Some(300));
+    assert_eq!(finds(&indexes, "latarnia"), Some(300));
     let db = Connection::open(world.index_file()).expect("the file");
     db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         .expect("a checkpoint");
@@ -250,10 +250,14 @@ fn damage_met_by_a_question_ends_where_all_damage_does() {
     bytes[4096..].fill(0xA5);
     // Over the same file: it is open.
     std::fs::write(world.index_file(), &bytes).expect("the damage");
-    until("a question meets it", || {
-        indexes.drives[0].readers.renew();
-        finds(&indexes, "latarnia").is_none() && problem(&indexes).is_some()
-    });
+    indexes.drives[0].readers.renew();
+    assert_eq!(finds(&indexes, "latarnia"), None);
+    let met = || {
+        let met = indexes.drives[0].met.lock().expect("met");
+        matches!(*met, Some(Trouble::Damaged(_)))
+    };
+    assert!(met(), "it is left to the writer");
+    Arc::clone(&indexes).follow();
     until("it is let go", || {
         problem(&indexes).as_deref() == Some(DAMAGED)
     });
