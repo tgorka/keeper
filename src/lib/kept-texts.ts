@@ -57,8 +57,15 @@ export const keptTextsStore = createStore<KeptTextsState>()(() => NOBODY_YET);
 /** The turn it is, for what begins now. */
 export const turnNow = (): Turn => keptTextsStore.getState().turn ?? UNKNOWN;
 
-/** Whether any text holder locked a turn before Rust's first answer arrived. */
+/** Whether any text holder locked a turn or saw a dirty edit before Rust's first answer arrived. */
 let typedBeforeAnswer = false;
+
+/** Mark that a mounted editor became dirty before Rust's first identity answer arrived. */
+export function markPreAnswerEdit(): void {
+  if (keptTextsStore.getState().turn === null) {
+    typedBeforeAnswer = true;
+  }
+}
 
 /**
  * The turn of what begins here and now, whenever it is asked for. Before Rust's first answer it is decided
@@ -511,7 +518,9 @@ export function setOffers({
   turn,
   texts: offers,
   ofNobody = false,
-}: Pick<OpenedEditsVm, "turn" | "texts"> & Partial<Pick<OpenedEditsVm, "ofNobody">>) {
+  resetEditors = false,
+}: Pick<OpenedEditsVm, "turn" | "texts"> &
+  Partial<Pick<OpenedEditsVm, "ofNobody">> & { resetEditors?: boolean }) {
   const { turn: before, editors } = keptTextsStore.getState();
   if (before !== turn) {
     // Before the first answer the turn is {@link UNKNOWN}, and anything typed or kept in any
@@ -519,6 +528,7 @@ export function setOffers({
     const { drafts, comments } = leafDraftsStore.getState();
     const wrote =
       before !== null ||
+      resetEditors ||
       typedBeforeAnswer ||
       texts.size > 0 ||
       Object.keys(drafts).length > 0 ||

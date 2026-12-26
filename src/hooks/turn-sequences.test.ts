@@ -138,9 +138,12 @@ async function life(seed: number) {
     if (rust.taken % 2 === 0) rust.take(report);
     return await never();
   });
+  let claimTokenSeq = 0;
   vi.mocked(windowClaimText).mockImplementation(async (_page, turn, id, version) => {
     const kept = rust.kept.get(`${rust.whose(turn)} ${id}`);
-    return turn === rust.turn() && kept?.text.version === version ? kept.text : null;
+    if (turn !== rust.turn() || kept?.text.version !== version) return null;
+    claimTokenSeq += 1;
+    return { claimToken: claimTokenSeq, text: kept.text };
   });
   const { unmount } = renderHook(useCloseReport);
   await settle();
@@ -225,7 +228,8 @@ async function life(seed: number) {
         // Somebody else may come before the answer does.
         if (roll(3) === 0) await comes(person() === "ana" ? "bo" : "ana");
         await act(() => vi.advanceTimersByTimeAsync(16_000));
-        const text = await claimed.catch(() => null);
+        const result = await claimed.catch(() => null);
+        const text = result?.text ?? null;
         if (text !== null && turn === turnNow() && shown === keptTextsStore.getState().editors) {
           const editor = editors.get(offer.entryId) ?? open(offer.entryId);
           let isIn = false;

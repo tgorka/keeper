@@ -1,7 +1,7 @@
 /** Per webview. Only counts and the quit question's fixed categories leave it. */
 import { useLayoutEffect, useRef } from "react";
 import type { KeptDraft } from "@/lib/kept-drafts";
-import { followTexts, isUntouched } from "@/lib/kept-texts";
+import { followTexts, isUntouched, markPreAnswerEdit } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
 export type EditKind =
@@ -32,8 +32,10 @@ function changed() {
 /** An editor can hold changes outside the leaf store. Use its kept key to avoid double counting. */
 export function useUnkeptFile(dirty: boolean, file?: string, kind: EditKind = "file") {
   const id = useRef(Symbol());
+  if (dirty) markPreAnswerEdit();
   useLayoutEffect(() => {
     if (!dirty) return;
+    markPreAnswerEdit();
     const editor = id.current;
     held.set(editor, { key: file ?? editor, kind });
     changed();
@@ -54,6 +56,7 @@ export function useSessionDraft(key: string) {
     };
   }, []);
   return (dirty: boolean) => {
+    if (dirty) markPreAnswerEdit();
     if (dirty === sessions.has(id.current)) return;
     if (dirty) sessions.set(id.current, key);
     else sessions.delete(id.current);

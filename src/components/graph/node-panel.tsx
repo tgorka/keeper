@@ -11,7 +11,7 @@
  *
  * Every edit is one explicit Save: nothing is sent while a person types.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -265,7 +265,8 @@ function NodeHeader({
   const [confirm, setConfirm] = useState(false);
   // The one field that is open, when it holds another text than the node.
   const draftKey = (field: "title" | "description") => JSON.stringify([domain, node.id, field]);
-  useKeptDraft(() => {
+  const openingToken = useRef({});
+  const bindDraft = useKeptDraft(() => {
     if (editing === null || busy) return null;
     const [text, was] =
       editing === "title" ? [title, node.title] : [description, node.description ?? ""];
@@ -274,8 +275,8 @@ function NodeHeader({
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
     const [aTitle, aDescription] = [
-      takeDraft(draftKey("title")),
-      takeDraft(draftKey("description")),
+      takeDraft(draftKey("title"), openingToken.current),
+      takeDraft(draftKey("description"), openingToken.current),
     ];
     setTitle(aTitle?.text ?? node.title);
     setDescription(aDescription?.text ?? node.description ?? "");
@@ -302,7 +303,14 @@ function NodeHeader({
             });
           }}
         >
-          <Input aria-label="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Input
+            aria-label="Title"
+            value={title}
+            onChange={(e) => {
+              setTitle(e.target.value);
+              if (e.target.value !== node.title) bindDraft();
+            }}
+          />
           <Button type="submit" size="sm" disabled={busy}>
             Save
           </Button>
@@ -340,7 +348,10 @@ function NodeHeader({
           <Textarea
             aria-label="Description"
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => {
+              setDescription(e.target.value);
+              if (e.target.value !== (node.description ?? "")) bindDraft();
+            }}
             rows={4}
           />
           <div className="flex gap-2">

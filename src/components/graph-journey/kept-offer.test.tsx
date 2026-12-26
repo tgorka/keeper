@@ -28,7 +28,7 @@ const toast = vi.hoisted(() => ({ info: vi.fn(), error: vi.fn(), dismiss: vi.fn(
 vi.mock("sonner", () => ({ toast }));
 // Rust's word on whose a text is: this window's, unless a test says otherwise.
 vi.mock("@/lib/close-report", () => ({
-  claimText: vi.fn(async (offer: KeptTextVm) => offer),
+  claimText: vi.fn(async (offer: KeptTextVm) => ({ claimToken: 1, text: offer })),
   unclaimText: vi.fn(async () => {}),
 }));
 vi.mock("@/lib/ipc/client", async (real) => ({
@@ -273,12 +273,12 @@ it("keeps what is typed while the text is asked for, and offers the text again",
   answer(ANA, [text()]);
   await open(true);
   await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
-  let claimed = (_: KeptTextVm) => {};
+  let claimed = (_: { claimToken: number; text: KeptTextVm }) => {};
   vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
   fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   act(() => type("# typed meanwhile\n"));
-  await act(async () => claimed(text()));
-  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  await act(async () => claimed({ claimToken: 7, text: text() }));
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA, 7));
   expect(editor()).toBe(`# typed meanwhile\n${FILE}`);
 });
 
@@ -286,17 +286,34 @@ it("puts a text that was claimed in one turn into no editor of the next", async 
   answer(ANA, [text()]);
   await open();
   await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
-  let claimed = (_: KeptTextVm) => {};
+  let claimed = (_: { claimToken: number; text: KeptTextVm }) => {};
   vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
   fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   act(() => answer(BO));
-  await act(async () => claimed(text()));
+  await act(async () => claimed({ claimToken: 8, text: text() }));
   // It goes back to where it was asked from, or nobody would be offered it again.
-  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA, 8));
   await waitFor(() => expect(editor()).toBe(FILE));
   lookAtTexts();
   expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
   expect(of(BO).texts).toEqual([]);
+});
+
+it("ignores double-clicks on Go on while a claim is in flight (B3)", async () => {
+  vi.mocked(claimText).mockClear();
+  vi.mocked(unclaimText).mockClear();
+  answer(ANA, [text()]);
+  await open(true);
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
+  let resolveClaim = (_: { claimToken: number; text: KeptTextVm }) => {};
+  vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (resolveClaim = done)));
+  const goOn = button("Go on with the unsaved text") as HTMLElement;
+  fireEvent.click(goOn);
+  fireEvent.click(goOn);
+  expect(claimText).toHaveBeenCalledTimes(1);
+  await act(async () => resolveClaim({ claimToken: 9, text: text() }));
+  await waitFor(() => expect(editor()).toBe(MINE));
+  expect(unclaimText).not.toHaveBeenCalled();
 });
 
 it("rejects a late same-turn claim after leaving and reopening with newer words, and preserves newer text on re-entry (Blocker 3)", async () => {
@@ -319,7 +336,7 @@ it("rejects a late same-turn claim after leaving and reopening with newer words,
     />,
   );
   await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
-  let resolveClaim = (_: KeptTextVm) => {};
+  let resolveClaim = (_: { claimToken: number; text: KeptTextVm }) => {};
   vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (resolveClaim = done)));
   fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
 
@@ -354,8 +371,8 @@ it("rejects a late same-turn claim after leaving and reopening with newer words,
   expect(newerEntry).toMatchObject({ text: newerText, version: 1 });
 
   // Now the old unmounted viewer's claim resolves late!
-  await act(async () => resolveClaim(text()));
-  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  await act(async () => resolveClaim({ claimToken: 10, text: text() }));
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA, 10));
   // Newer leaf draft must NOT have been overwritten by the stale claimed text!
   expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, ENTRY)?.draft).toBe(newerText);
 

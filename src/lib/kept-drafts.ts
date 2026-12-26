@@ -12,10 +12,10 @@
  * so an editor answers nothing while it loads, saves or sends, and nothing outlives the account or
  * the drive it belongs to ({@link purgeDrafts}), nor the turn it was typed in ({@link turnIsOver}).
  */
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
-import { HeldWords, type Turn, turnNow } from "./kept-texts";
+import { HeldWords, markPreAnswerEdit, type Turn, turnNow } from "./kept-texts";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
 export interface Unsaved {
@@ -38,6 +38,8 @@ export interface KeptDraft extends Unsaved {
 }
 
 const kept = new Map<string, KeptDraft>();
+/** Which opening synchronously reserved a draft for its own StrictMode double-effect replay. */
+const takenBy = new WeakMap<KeptDraft, object>();
 let leaving = false;
 
 /** Runs `go`, which takes the person to another view, without losing what they were typing. */
@@ -55,17 +57,22 @@ export function leaveKeepingDrafts(go: () => void): void {
 
 /**
  * Keeps what `unsaved` answers when the editor goes away: while the person is taken elsewhere, or
- * with `always` however it goes.
+ * with `always` however it goes. Returns `bind()` to lock this editor's turn synchronously on the
+ * first dirty edit so a pre-answer identity transition can never misattribute words typed early.
  */
 export function useKeptDraft(
   unsaved: () => (Unsaved & { words?: HeldWords; version?: number }) | null,
   always = false,
-): void {
+): () => void {
   const latest = useRef(unsaved);
   // Of whoever works here as this editor begins, however late it speaks.
   const words = useRef<HeldWords>(null);
   words.current ??= wordsFromHere();
   latest.current = unsaved;
+  const bind = useCallback(() => {
+    markPreAnswerEdit();
+    void words.current?.turn;
+  }, []);
   useLayoutEffect(
     () => () => {
       const left = always || leaving ? latest.current() : null;
@@ -76,6 +83,7 @@ export function useKeptDraft(
     },
     [always],
   );
+  return bind;
 }
 
 const wordsFromHere = (unsaved?: Pick<Unsaved, "kind" | "key" | "name">) =>
@@ -135,12 +143,24 @@ export function turnIsOver(): void {
 }
 
 /**
- * What was kept for `key`, once: it is the editor's again. (A strict render runs an effect twice, so
- * it goes after the turn that asked.)
+ * What was kept for `key`, synchronously reserved for ONE opening: another concurrent opening
+ * receives `null` and creates its own independent {@link HeldWords}. A React StrictMode double-effect
+ * from the SAME opening passes the same `claimant` token and may replay the reservation once
+ * before the microtask deletes it.
  */
-export function takeDraft(key: string): KeptDraft | null {
+export function takeDraft(key: string, claimant?: object): KeptDraft | null {
   const draft = kept.get(key);
   if (!draft) return null;
+  if (claimant === undefined) {
+    kept.delete(key);
+    keptDraftsChanged(kept.values());
+    return draft;
+  }
+  const owner = takenBy.get(draft);
+  if (owner !== undefined) {
+    return owner === claimant ? draft : null;
+  }
+  takenBy.set(draft, claimant);
   queueMicrotask(() => {
     if (kept.get(key) === draft && kept.delete(key)) keptDraftsChanged(kept.values());
   });

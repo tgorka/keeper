@@ -10,7 +10,7 @@ import {
   takeDraft,
   useKeptDraft,
 } from "./kept-drafts";
-import { HeldWords, resetKeptTextsForTest, setOffers, untold } from "./kept-texts";
+import { HeldWords, keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "./kept-texts";
 
 let show: (shown: boolean) => void;
 function Editor({ name, always, device, onBlur }: Parameters<typeof Page>[0]) {
@@ -124,5 +124,58 @@ describe("unsaved text", () => {
     await typed("blurred", "x");
     leave();
     expect(onBlur).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves a taken draft synchronously for one opening while still allowing same-opening replay (B7c)", async () => {
+    keepDraft({ key: "shared", text: "once" });
+    const openingA = {};
+    const openingB = {};
+    // First opening reserves it; same-opening StrictMode replay gets it again, while a second
+    // concurrent opening in the same tick receives null instead of sharing the mutable HeldWords.
+    const taken = takeDraft("shared", openingA);
+    expect(taken?.text).toBe("once");
+    expect(takeDraft("shared", openingA)).toBe(taken);
+    expect(takeDraft("shared", openingB)).toBeNull();
+    await later();
+    expect(takeDraft("shared", openingA)).toBeNull();
+  });
+
+  it("locks a mounted editor's turn synchronously on bind() before open resolves (B2)", () => {
+    resetKeptTextsForTest();
+    expect(keptTextsStore.getState().turn).toBeNull();
+    const initialEditors = keptTextsStore.getState().editors;
+    let draftText = "";
+    function PreAnswerEditor() {
+      const bind = useKeptDraft(() =>
+        draftText === "" ? null : { key: "pre-open-bound", kind: "session", text: draftText },
+      );
+      return (
+        <input
+          aria-label="pre-open"
+          onChange={(e) => {
+            draftText = e.target.value;
+            if (draftText !== "") bind();
+          }}
+        />
+      );
+    }
+    const mounted = render(<PreAnswerEditor />);
+    const input = screen.getByRole("textbox", { name: "pre-open" });
+    act(() => {
+      input.focus();
+    });
+    // Type before initial open resolves (`setOffers` without `resetEditors`).
+    act(() => {
+      draftText = "typed early";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // Trigger React onChange via fireEvent so bind() runs synchronously.
+    return import("@testing-library/react").then(({ fireEvent }) => {
+      fireEvent.change(input, { target: { value: "typed early" } });
+      setOffers({ turn: 99, texts: [] });
+      expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+      act(() => leaveKeepingDrafts(() => mounted.unmount()));
+      expect(takeDraft("pre-open-bound")).toBeNull();
+    });
   });
 });

@@ -107,12 +107,13 @@ export function SessionView({
       sending.current -= 1;
     }
   };
-  useKeptDraft(() =>
+  const openingToken = useRef({});
+  const bindDraft = useKeptDraft(() =>
     sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
   useEffect(() => {
-    const kept = takeDraft(draftKey);
+    const kept = takeDraft(draftKey, openingToken.current);
     if (kept !== null) stores.composer.getState().restore(database, sessionId, kept.text);
   }, []);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
@@ -768,6 +769,7 @@ export function SessionView({
                 disabled={!vm?.complete}
                 onDraftChange={(body) => {
                   written.current = body;
+                  if (body !== "") bindDraft();
                 }}
                 // A session's files carry the words as their caption, so none ever follow.
                 onSendAttachments={(files, caption) => whileSending(attach(files, caption))}

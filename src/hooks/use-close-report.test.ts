@@ -2,7 +2,10 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   ANSWERED_WITHIN_MS,
+  claimText,
+  STOP_ANSWERED_WITHIN_MS,
   tellBeforeClosing,
+  unclaimText,
   WORDS_AFTER_MS,
   WORDS_AT_LEAST_MS,
 } from "@/lib/close-report";
@@ -10,14 +13,23 @@ import { saveDraft, writesWhenAsked } from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
 import {
   type EditReport,
+  windowClaimText,
   windowEditsLook,
   windowEditsOpen,
   windowEditsTold,
   windowReportEdits,
+  windowUnclaimText,
 } from "@/lib/ipc/client";
+import type { ClaimedTextVm } from "@/lib/ipc/gen/ClaimedTextVm";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
-import { discardDraft, keepDraft } from "@/lib/kept-drafts";
+import {
+  discardDraft,
+  keepDraft,
+  leaveKeepingDrafts,
+  takeDraft,
+  useKeptDraft,
+} from "@/lib/kept-drafts";
 import {
   type HeldFile,
   HeldWords,
@@ -35,6 +47,7 @@ const toast = vi.hoisted(() => ({ error: vi.fn(), info: vi.fn(), dismiss: vi.fn(
 vi.mock("sonner", () => ({ toast }));
 vi.mock("@/lib/ipc/client", async (real) => ({
   ...(await real<typeof import("@/lib/ipc/client")>()),
+  windowClaimText: vi.fn(),
   windowEditsOpen: vi.fn(),
   windowEditsLook: vi.fn(),
   windowEditsTold: vi.fn(async () => {}),
@@ -379,6 +392,138 @@ it("clears a pre-answer recording draft and invalidates pending open reply on Lo
   resolveOpen(opened({ page: 7, turn: ANA, texts: [kept] }));
   await settle();
   expect(keptTextsStore.getState()).toMatchObject({ turn: BO, offers: [] });
+  unmount();
+});
+
+it("bumps editors on pre-answer Look(99) and never attributes mounted editor drafts to turn 99 (B2)", async () => {
+  vi.mocked(windowEditsOpen).mockImplementationOnce(async (hears) => {
+    say = hears;
+    return await new Promise<OpenedEditsVm>(() => {});
+  });
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: 99, texts: [] }));
+  const report = renderHook(useCloseReport);
+  await settle();
+  expect(keptTextsStore.getState().turn).toBeNull();
+  const initialEditors = keptTextsStore.getState().editors;
+
+  // Mount an editor like SessionView/NodeHeader that holds its text in a ref until unmount.
+  let typed = "";
+  const mounted = renderHook(() => {
+    const bind = useKeptDraft(() =>
+      typed === "" ? null : { key: "session-pre-answer", kind: "session", text: typed },
+    );
+    return { bind };
+  });
+  // User types before initial open resolves, binding the editor synchronously.
+  typed = "pre-answer session text";
+  act(() => mounted.result.current.bind());
+
+  // Look(99) arrives BEFORE unmount: editors generation MUST bump immediately!
+  act(() => look(99));
+  expect(keptTextsStore.getState().turn).toBe(99);
+  expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+
+  // Even if leaveKeepingDrafts unmounts that editor afterwards, its words MUST NOT land in turn 99!
+  act(() => leaveKeepingDrafts(() => mounted.unmount()));
+  expect(takeDraft("session-pre-answer")).toBeNull();
+  expect(untold().filter((u) => u.turn === 99)).toEqual([]);
+  report.unmount();
+});
+
+it("forces an editors bump on pre-answer Look(99) even before any editor calls bind (B2)", async () => {
+  vi.mocked(windowEditsOpen).mockImplementationOnce(async (hears) => {
+    say = hears;
+    return await new Promise<OpenedEditsVm>(() => {});
+  });
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: 99, texts: [] }));
+  const report = renderHook(useCloseReport);
+  await settle();
+  expect(keptTextsStore.getState().turn).toBeNull();
+  const initialEditors = keptTextsStore.getState().editors;
+
+  // Mount an editor without calling bind(): Look(99) arriving before open MUST still bump editors!
+  let typed = "unbound pre-answer text";
+  const mounted = renderHook(() => {
+    useKeptDraft(() =>
+      typed === "" ? null : { key: "unbound-pre-answer", kind: "session", text: typed },
+    );
+  });
+  act(() => look(99));
+  expect(keptTextsStore.getState().turn).toBe(99);
+  expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+  act(() => leaveKeepingDrafts(() => mounted.unmount()));
+  expect(takeDraft("unbound-pre-answer")).toBeNull();
+  expect(untold().filter((u) => u.turn === 99)).toEqual([]);
+  typed = "";
+  report.unmount();
+});
+
+it("deduplicates overlapping claim requests across mounts and passes claimToken to unclaim (B3)", async () => {
+  vi.mocked(windowClaimText).mockReset();
+  vi.mocked(windowUnclaimText).mockClear();
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let resolveClaim = (_: ClaimedTextVm | null) => {};
+  vi.mocked(windowClaimText).mockReturnValueOnce(new Promise((done) => (resolveClaim = done)));
+
+  // Two overlapping mounts request the exact same offer before Rust answers.
+  const first = claimText(kept, ANA);
+  const second = claimText(kept, ANA);
+  await settle();
+  expect(windowClaimText).toHaveBeenCalledTimes(1);
+
+  resolveClaim({ claimToken: 42, text: kept });
+  await settle();
+  // First caller is superseded (receives null -> never sends a stale unclaim); second owns token 42!
+  expect(await first).toBeNull();
+  expect(await second).toEqual({ claimToken: 42, text: kept });
+  expect(windowUnclaimText).not.toHaveBeenCalled();
+
+  await unclaimText(kept, ANA, 42);
+  expect(windowUnclaimText).toHaveBeenCalledWith(7, ANA, kept.id, 42);
+  unmount();
+});
+
+it("submits synchronously rescued dirty notes on Quitting within one shared deadline even when save hangs (B4)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const noteHeld = new HeldWords("note:v1", "n1", () => "Note: hung");
+  // Simulate a dirty note writer whose save hangs forever, rescuing synchronously before its await.
+  const forget = writesWhenAsked(async () => {
+    noteHeld.rescue("hung note words", 1, true, "old");
+    await new Promise<void>(() => {});
+  });
+
+  say({ kind: "quitting", page: 7, token: 15 });
+  // Within 50 ms (nowhere near 3 s), the dirty note has ALREADY been submitted to Rust!
+  await act(() => vi.advanceTimersByTimeAsync(50));
+  expect(
+    reports().some((r) => r.texts.some((t) => t.text === "hung note words" && t.entryId === "n1")),
+  ).toBe(true);
+  expect(untold()).toEqual([]);
+
+  // The entire stop finishes within the single shared STOP_ANSWERED_WITHIN_MS (2 s) budget!
+  await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS));
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 15, false);
+  forget();
+  unmount();
+});
+
+it("bounds multi-turn shutdown reports by one shared STOP_ANSWERED_WITHIN_MS deadline (B4)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // Create untold work across two turns (ANA and BO) while reports hang.
+  send.mockImplementation(() => new Promise(() => {}));
+  await act(async () => write("ana turn words"));
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: BO }));
+  act(() => look(BO));
+  editors.clear();
+  await act(async () => write("bo turn words"));
+
+  say({ kind: "quitting", page: 7, token: 16 });
+  // Must complete within ONE shared 2 s deadline, NOT 2 * 2 s = 4 s!
+  await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS + 50));
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 16, false);
   unmount();
 });
 

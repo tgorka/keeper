@@ -23,6 +23,7 @@ import {
   windowReportEdits,
   windowUnclaimText,
 } from "@/lib/ipc/client";
+import type { ClaimedTextVm } from "@/lib/ipc/gen/ClaimedTextVm";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
@@ -79,10 +80,10 @@ export interface CloseReport {
   tell(): Promise<void>;
   /** Immediate, version-safe send of the current snapshot bypassing any stuck report. */
   flushNow(within?: number): Promise<void>;
-  /** The offered text, for this window alone from now on; `null` where another one has it, or it is not as it was offered. */
-  claim(offer: KeptTextVm, turn: Turn): Promise<KeptTextVm | null>;
-  /** It is of no use here after all, and is offered again. */
-  unclaim(text: KeptTextVm, turn: Turn): Promise<void>;
+  /** The offered text and its acquisition token, for this window alone from now on; `null` where another one has it, or it is not as it was offered. */
+  claim(offer: KeptTextVm, turn: Turn): Promise<ClaimedTextVm | null>;
+  /** It is of no use here after all, and is offered again if `claimToken` still owns the claim. */
+  unclaim(text: KeptTextVm, turn: Turn, claimToken: number): Promise<void>;
   stop(): void;
 }
 
@@ -187,7 +188,8 @@ export function startCloseReport(): CloseReport {
   /**
    * It is `turn` now. Conceal old recovery UI and tear down old editors synchronously before any
    * `await`, while snapshotting and flushing old-turn work in the background. Also invalidates
-   * pending open/look replies from before this turn transition (including while initial open is pending).
+   * pending open/look replies from before this turn transition (including while initial open is pending)
+   * and forces an `editors` bump so mounted pre-answer editors never leak words into the new turn.
    */
   const turnTo = (turn: Turn): boolean => {
     const { turn: before } = keptTextsStore.getState();
@@ -198,7 +200,7 @@ export function startCloseReport(): CloseReport {
     // Kick off old-turn writers synchronously BEFORE bumping editors so each captures its snapshot.
     const flushing = writeAllNow().then(draftsWritten);
     // Synchronously switch turn, bump editors key, clear offers/drafts and run turnIsOver().
-    setOffers({ turn, texts: [] });
+    setOffers({ turn, texts: [], resetEditors: true });
     // Flush old-turn untold work and new-turn counts in the background.
     tellSoon();
     void flushing.finally(() => {
@@ -214,28 +216,33 @@ export function startCloseReport(): CloseReport {
       return await look();
     }
     numbered(said);
-    // Shutdown/quit gets its own immediate, version-safe send of the current snapshot so a hung
-    // ordinary report (5 s timeout) cannot block shutdown inside Rust's 3 s budget.
+    // Bound the ENTIRE shutdown (writers + every turn's snapshot send) by ONE shared deadline
+    // inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow()` first invokes every registered
+    // writer synchronously up to its first `await`, so dirty notes and recording notes rescue
+    // synchronously BEFORE `firstFlush` snapshots `untold()` — a hung save never blocks submission!
     const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
+    const writing = writeAllNow().then(draftsWritten);
+    const boundedWriting =
+      remainingMs() <= 0
+        ? Promise.resolve(false)
+        : inTime(writing, remainingMs()).then(
+            (ok) => ok,
+            () => false,
+          );
     const flushTexts = () =>
-      sendSnapshot(said.page, Math.max(100, deadline - Date.now())).catch((error) => {
+      sendSnapshotBy(said.page, deadline).catch((error) => {
         logFailure("closeReport.tell")(error);
         return false;
       });
-    const [drafts, firstFlush] = await Promise.allSettled([
-      writeAllNow().then(draftsWritten),
-      flushTexts(),
-    ]);
-    // A note or recording note that failed to write during writeAllNow() was rescued by now.
-    const flushedBefore = firstFlush.status === "fulfilled" && firstFlush.value;
+    const [draftsOk, flushedBefore] = await Promise.all([boundedWriting, flushTexts()]);
     const flushedAfter =
       untold().length === 0
         ? flushedBefore
-        : flushedBefore && Date.now() < deadline
-          ? await flushTexts()
+        : remainingMs() > 0
+          ? (await flushTexts()) && flushedBefore
           : false;
-    const all =
-      drafts.status === "fulfilled" && drafts.value && flushedAfter && untold().length === 0;
+    const all = draftsOk && flushedAfter && untold().length === 0;
     await windowEditsTold(said.page, said.token, all);
   };
 
@@ -246,7 +253,7 @@ export function startCloseReport(): CloseReport {
     if (!stopped) retry = setTimeout(tellSoon, failures === 1 ? AGAIN_MS : AGAIN_LATER_MS);
   };
 
-  const sendSnapshot = async (currentPage: number, within: number): Promise<boolean> => {
+  const sendSnapshotBy = async (currentPage: number, deadline: number): Promise<boolean> => {
     lookAtTexts();
     const counts = countsNow();
     const { turn } = counts;
@@ -258,13 +265,18 @@ export function startCloseReport(): CloseReport {
     told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
     let isAll = true;
     for (const of of told) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        isAll = false;
+        break;
+      }
       seq += 1;
       const mySeq = seq;
       // Rust goes by the counts of the present turn alone.
       const report = { page: currentPage, seq: mySeq, ...counts, ...of };
       const anything = of.texts.length + of.ended.length + of.refused.length > 0;
       try {
-        await inTime(windowReportEdits(report), within);
+        await inTime(windowReportEdits(report), remaining);
       } catch (error) {
         logFailure("closeReport.report")(error);
         if (anything) notKept(error);
@@ -287,7 +299,41 @@ export function startCloseReport(): CloseReport {
   };
 
   const one = async (currentPage: number) => {
-    const isAll = await sendSnapshot(currentPage, ANSWERED_WITHIN_MS);
+    // Ordinary background reports give each turn its full timeout so one stuck turn cannot starve
+    // another turn's report.
+    lookAtTexts();
+    const counts = countsNow();
+    const { turn } = counts;
+    const told = untold();
+    if (!same(last, counts) && !told.some((of) => of.turn === turn)) {
+      told.push({ turn, texts: [], ended: [], refused: [], loose: [] });
+    }
+    told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
+    let isAll = true;
+    for (const of of told) {
+      seq += 1;
+      const mySeq = seq;
+      const report = { page: currentPage, seq: mySeq, ...counts, ...of };
+      const anything = of.texts.length + of.ended.length + of.refused.length > 0;
+      try {
+        await inTime(windowReportEdits(report), ANSWERED_WITHIN_MS);
+      } catch (error) {
+        logFailure("closeReport.report")(error);
+        if (anything) notKept(error);
+        isAll = false;
+        continue;
+      }
+      if (of.turn === turn && mySeq >= lastSeq) {
+        lastSeq = mySeq;
+        last = counts;
+      }
+      heard(of);
+      if (of.turn !== turn && of.texts.length > 0) lookLater(0);
+    }
+    if (isAll && told.length > 0 && keptTextsStore.getState().failure !== null) {
+      keptTextsStore.setState({ failure: null });
+      toast.dismiss(KEPT_TOAST);
+    }
     if (!isAll) return tellAgain();
     failures = 0;
   };
@@ -321,11 +367,17 @@ export function startCloseReport(): CloseReport {
   const flushNow = async (within = STOP_ANSWERED_WITHIN_MS): Promise<void> => {
     if (stopped) return;
     if (page !== null) {
-      await sendSnapshot(page, within);
+      await sendSnapshotBy(page, Date.now() + within);
       return;
     }
     await tell();
   };
+
+  /** Deduplicate overlapping claims across mounts so an obsolete caller never unclaims an active claim. */
+  const inFlightClaims = new Map<
+    string,
+    { promise: Promise<ClaimedTextVm | null>; owner: number }
+  >();
 
   // The first report also where there is nothing: until it comes the window is unknown.
   tellSoon();
@@ -355,11 +407,30 @@ export function startCloseReport(): CloseReport {
     tell,
     flushNow,
     claim: async ({ id, version }, turn) => {
-      // It may be one of this page's own that Rust has not heard of yet.
-      if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
-      return await inTime(windowClaimText(await number(), turn, id, version));
+      const claimKey = `${turn}\u0000${id}\u0000${version}`;
+      let entry = inFlightClaims.get(claimKey);
+      if (entry === undefined) {
+        const promise = (async () => {
+          // It may be one of this page's own that Rust has not heard of yet.
+          if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
+          return await inTime(windowClaimText(await number(), turn, id, version));
+        })();
+        entry = { promise, owner: 0 };
+        inFlightClaims.set(claimKey, entry);
+        const currentEntry = entry;
+        void promise.finally(() => {
+          if (inFlightClaims.get(claimKey) === currentEntry) inFlightClaims.delete(claimKey);
+        });
+      }
+      entry.owner += 1;
+      const myOwner = entry.owner;
+      const result = await entry.promise;
+      // If a newer mount/click joined while this claim was in flight, only the latest owner receives
+      // the claim token; superseded callers get null and never send a duplicate unclaim.
+      return entry.owner === myOwner ? result : null;
     },
-    unclaim: async ({ id }, turn) => await windowUnclaimText(await number(), turn, id),
+    unclaim: async ({ id }, turn, claimToken) =>
+      await windowUnclaimText(await number(), turn, id, claimToken),
     stop: () => {
       stopped = true;
       for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
@@ -404,13 +475,13 @@ export function shareCloseReport(): () => void {
 }
 
 /** {@link CloseReport.claim}, before an editor changes. */
-export async function claimText(offer: KeptTextVm, turn: Turn): Promise<KeptTextVm | null> {
+export async function claimText(offer: KeptTextVm, turn: Turn): Promise<ClaimedTextVm | null> {
   return here === null ? null : await here.claim(offer, turn);
 }
 
 /** {@link CloseReport.unclaim}. */
-export async function unclaimText(text: KeptTextVm, turn: Turn): Promise<void> {
-  await here?.unclaim(text, turn);
+export async function unclaimText(text: KeptTextVm, turn: Turn, claimToken: number): Promise<void> {
+  await here?.unclaim(text, turn, claimToken);
 }
 
 /** Tell everything now, before this window goes; a Rust that does not answer holds it no longer than `within`. */

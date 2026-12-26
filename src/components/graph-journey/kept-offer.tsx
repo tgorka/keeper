@@ -48,6 +48,8 @@ function Offer({
 }: Omit<KeptOfferProps, "domain" | "entryId"> & { offer: KeptTextVm }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const [claiming, setClaiming] = useState(false);
+  const claimingRef = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -57,18 +59,34 @@ function Offer({
   }, []);
   const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
   // Two windows may show one offer: Rust gives it to one of them, before any editor changes.
+  // Guard re-entry locally AND deduplicate in `close-report.ts` across mounts; unclaim uses the
+  // exact acquisition token so an obsolete reply can never release an active adopted claim.
   const goOn = () => {
+    if (claimingRef.current) return;
+    claimingRef.current = true;
+    setClaiming(true);
     const turn = turnNow();
-    claimText(offer, turn).then(
-      (text) => {
-        if (text === null) toast.info(ELSEWHERE_SENTENCE);
-        // While Rust was asked the person may be another one, or do something else here by now.
-        // Else it is offered again, to whoever may have it.
-        else if (!mounted.current || turn !== turnNow() || !onPutBack(text))
-          unclaimText(text, turn).catch(logFailure("journey.keptText"));
-      },
-      sayFailure("journey.keptText", "keeper could not open the text. It is still kept."),
-    );
+    claimText(offer, turn)
+      .then(
+        (claimed) => {
+          if (claimed === null) {
+            if (mounted.current) toast.info(ELSEWHERE_SENTENCE);
+            return;
+          }
+          // While Rust was asked the person may be another one, or do something else here by now.
+          // Else it is offered again, to whoever may have it.
+          if (!mounted.current || turn !== turnNow() || !onPutBack(claimed.text)) {
+            unclaimText(claimed.text, turn, claimed.claimToken).catch(
+              logFailure("journey.keptText"),
+            );
+          }
+        },
+        sayFailure("journey.keptText", "keeper could not open the text. It is still kept."),
+      )
+      .finally(() => {
+        claimingRef.current = false;
+        if (mounted.current) setClaiming(false);
+      });
   };
   const there = offer.text === current;
   useEffect(() => {
@@ -104,7 +122,12 @@ function Offer({
             {open ? "Hide the unsaved text" : "Show the unsaved text"}
           </button>
           {why === null && (
-            <button type="button" className="journey-viewer-button" disabled={busy} onClick={goOn}>
+            <button
+              type="button"
+              className="journey-viewer-button"
+              disabled={busy || claiming}
+              onClick={goOn}
+            >
               Go on with the unsaved text
             </button>
           )}
