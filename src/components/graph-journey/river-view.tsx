@@ -565,7 +565,7 @@ function JourneyMap(
   // The same one for as long as that is.
   const own = place && feature ? feature.wide(layout, size, place) : layout;
   const { room: over } = props;
-  const writing = over && feature ? feature.forRoom(own, size, over.width) : own;
+  const writing = over && feature ? feature.forRoom(own, size, over.width, over.height) : own;
   useLayoutEffect(() => {
     if (measured)
       feature?.standRoom(stage.current, over, writing === own ? null : (writing?.river ?? null));

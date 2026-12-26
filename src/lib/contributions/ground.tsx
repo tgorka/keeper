@@ -238,11 +238,17 @@ function Standing({
   // ── The map under it ──
 
   const width = view === null ? 0 : Math.max(ROOMS[view.id].width, need?.of === id ? need.px : 0);
+  const height = view === null ? undefined : ROOMS[view.id].height;
   const covered = id !== null && size === "full";
   const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
-    () => (id === null ? null : { view: id, title, width, covered, door }),
-    [id, title, width, covered, door],
+    () =>
+      id === null
+        ? null
+        : height === undefined
+          ? { view: id, title, width, covered, door }
+          : { view: id, title, width, height, covered, door },
+    [id, title, width, height, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";

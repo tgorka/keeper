@@ -96,6 +96,17 @@ describe("the stone under a view", () => {
     expect(roomed()).toBeNull();
   });
 
+  it("says that there is none when the map is too short for a two-column height floor", async () => {
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+      return this.classList.contains("journey-plane") ? 740 : 0;
+    });
+    const { door, tell, room } = await under({ width: 768 });
+    expect(door.place.mock.lastCall?.[0]).not.toBeNull();
+    tell({ ...room, height: 420 });
+    expect(door.place).toHaveBeenLastCalledWith(null);
+    expect(roomed()).toBeNull();
+  });
+
   it("asks the view to make way while the search unfolds", async () => {
     const { door } = await under();
     const field = screen.getByRole("searchbox", { name: "Search every drive" });

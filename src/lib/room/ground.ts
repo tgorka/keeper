@@ -28,6 +28,8 @@ export interface RoomOnRiver {
   readonly title: string;
   /** How wide its face has to be, in CSS px. */
   readonly width: number;
+  /** How high its pane under the bar has to be, in CSS px; `undefined` uses the single-column floor (320). */
+  readonly height?: number;
   /** It has full screen: nothing of the map is seen or heard. */
   readonly covered: boolean;
   readonly door: RoomDoor;

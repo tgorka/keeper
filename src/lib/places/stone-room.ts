@@ -25,8 +25,13 @@ export interface StoneNeeds {
 /** A neighbour on the bank is written on a rock of 210 px at least; on a map lower than 780 the client has less than it needs. */
 export const OF_A_CONVERSATION: StoneNeeds = { ...LEAST_VIEW, map: 780, bank: 210 };
 
-/** A view of keeper's own scrolls in one column and has no neighbours; lower than 700 px there is no writing stone at all. */
-export const ofAView = (width: number): StoneNeeds => ({ width, height: 320, map: 700, bank: 0 });
+/** A view of keeper's own has no neighbours; lower than 700 px there is no writing stone at all. One column scrolls from 320 px; two columns need 420. */
+export const ofAView = (width: number, height = 320): StoneNeeds => ({
+  width,
+  height,
+  map: 700,
+  bank: 0,
+});
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max));
 

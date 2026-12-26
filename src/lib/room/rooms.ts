@@ -9,6 +9,8 @@ import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-c
 export interface RoomAsked {
   /** How wide the view is at least, in CSS px. A map without a stone for that opens it in full screen. */
   readonly width: number;
+  /** How high the pane under the bar has to be, in CSS px (320 for one column, 420 for two). */
+  readonly height?: number;
 }
 
 /** What a view of one column asks: its rows with their buttons, as they are in a window of 800 px. */

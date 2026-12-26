@@ -139,6 +139,23 @@ describe("the rock of a view of keeper's own", () => {
     expect(forRoom(before, size, 1000)).toBe(before);
   });
 
+  it("holds a two-column view to its 420 px height floor while one column still fits", () => {
+    const tall = { width: 1200, height: 780 };
+    const tallBefore = layout(tall);
+    const tallTwoCol = forRoom(tallBefore, tall, 768, 420);
+    expect(tallTwoCol).not.toBe(tallBefore);
+    expect(face(tallTwoCol as WritingLayout)).toEqual([768, 423]);
+
+    const short = { width: 1200, height: 740 };
+    const shortBefore = layout(short);
+    const shortOneCol = forRoom(shortBefore, short, 768);
+    expect(shortOneCol).not.toBe(shortBefore);
+    expect(face(shortOneCol as WritingLayout)[1]).toBeGreaterThanOrEqual(320);
+    expect(face(shortOneCol as WritingLayout)[1]).toBeLessThan(420);
+    // Two columns would clip below 420 px under the bar, so the map offers no stone.
+    expect(forRoom(shortBefore, short, 768, 420)).toBe(shortBefore);
+  });
+
   it("stays clear of the light at the house, the flags and the edge of the map", () => {
     for (const scene of SCENES) {
       for (const [width, height] of [
