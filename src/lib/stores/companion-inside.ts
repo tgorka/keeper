@@ -469,6 +469,8 @@ export const useShrunk = (): boolean =>
 
 const held = new Set<string>();
 let released: (() => void) | null = null;
+/** The focus on its way back to a control of keeper's: apart, for it takes no place from the client's. */
+let refocused: (() => void) | null = null;
 
 /** A key that is still down goes on in whatever has the focus next: none is handed to an agent so. */
 function followKeys(): () => void {
@@ -478,8 +480,10 @@ function followKeys(): () => void {
   };
   const done = () => {
     if (held.size > 0) return;
-    released?.();
+    const now = [refocused, released];
+    refocused = null;
     released = null;
+    for (const run of now) run?.();
   };
   const up = ({ code }: KeyboardEvent) => {
     held.delete(code);
@@ -499,6 +503,7 @@ function followKeys(): () => void {
     window.removeEventListener("blur", gone);
     held.clear();
     released = null;
+    refocused = null;
   };
 }
 
@@ -507,6 +512,22 @@ export function onceReleased(run: () => void): void {
   released = null;
   if (held.size === 0) run();
   else released = run;
+}
+
+/**
+ * The focus goes back to `to` once no key is down, now if none is: the key that closed what stood over it
+ * would go on in it, press it at each repeat, and it may be what answers an agent. Not where the focus went
+ * somewhere else meanwhile.
+ */
+export function refocusOnceReleased(to: HTMLElement): void {
+  const run = () => {
+    const { activeElement: now } = document;
+    const nowhere = now === null || now === document.body;
+    if (nowhere && to.isConnected) to.focus({ preventScroll: true });
+  };
+  refocused = null;
+  if (held.size === 0) run();
+  else refocused = run;
 }
 
 /**

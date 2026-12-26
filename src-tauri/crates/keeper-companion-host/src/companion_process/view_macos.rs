@@ -156,7 +156,7 @@ impl View {
                         *wanted = None;
                     }
                 }
-                PageLoadEvent::Finished => {}
+                PageLoadEvent::Finished => loads.out.say(&FromWindow::Drawn {}),
             })
             .build(&**window)
             .ok()?;
@@ -270,16 +270,19 @@ impl View {
             .borrow_mut()
             .as_mut()
             .and_then(|(url, times, at)| {
-                let late = *times < AGAIN_MOST && now.duration_since(*at) >= AGAIN_AFTER;
+                let late = now.duration_since(*at) >= AGAIN_AFTER;
                 late.then(|| {
                     *times += 1;
                     *at = now;
-                    url.clone()
+                    (url.clone(), *times > AGAIN_MOST)
                 })
             });
         // Only where it stands on something else: what is slow is not lost.
-        if let Some(url) = again.filter(|url| held.address().as_ref() != Some(url)) {
-            self.load(url.as_str());
+        let lost = again.filter(|(url, _)| held.address().as_ref() != Some(url));
+        match lost {
+            Some((_, true)) => held.fails(),
+            Some((url, false)) => self.load(url.as_str()),
+            None => {}
         }
         held.stands();
         let done = held.done.take();
@@ -299,6 +302,14 @@ impl View {
 impl Held {
     fn address(&self) -> Option<Url> {
         address(self.page.get()?)
+    }
+
+    /// The page did not get to where keeper sent it, however often it was tried:
+    /// where it stands is told anew once it is there again.
+    fn fails(&self) {
+        *self.wanted.borrow_mut() = None;
+        self.at.borrow_mut().clear();
+        self.out.say(&FromWindow::Failed {});
     }
 
     /// Tell keeper where the page stands: the path alone, when it changed.
@@ -372,16 +383,17 @@ impl Held {
 
     /// Ask the person about `to`: one question at a time, and none that waits
     /// after a no ([`Refused::waits`]).
-    fn ask_person(&self, to: &Url, clicked: bool) {
+    fn ask_person(&self, to: &Url, click: Option<&str>) {
         let host = clicks::host(to);
         let waits = self
             .refused
             .borrow_mut()
-            .waits(&host, clicked, Instant::now());
+            .waits(&host, click, Instant::now());
         if self.asking.get() || waits {
             return;
         }
         self.asking.set(true);
+        self.refused.borrow_mut().asks(click, Instant::now());
         let answer = rfd::MessageDialog::new()
             .set_title(clicks::ASK_TITLE)
             .set_description(clicks::ask_text(to))
@@ -399,9 +411,7 @@ impl Held {
         if yes {
             self.browser(to);
         } else {
-            self.refused
-                .borrow_mut()
-                .said_no(host, clicked, Instant::now());
+            self.refused.borrow_mut().said_no(host, Instant::now());
         }
     }
 

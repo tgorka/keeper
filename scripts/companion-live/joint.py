@@ -84,7 +84,6 @@ class Whole(World):
     """A keeper past its first run, with a drive on it, and its own page in sight."""
 
     size = 1416, 910
-    scale = 1
 
     def __init__(self, options):
         super().__init__(options)
@@ -96,9 +95,9 @@ class Whole(World):
 
     def display(self):
         super().display()
-        if self.scale != 1:
+        if self.scale != 1 and not self.wayland:
             self.env["GDK_SCALE"] = str(self.scale)
-        # Still water: nothing here has a graphics card to draw a river with.
+        # Still water, so that two pictures are the same.
         gtk = self.home / "config/gtk-3.0"
         gtk.mkdir()
         (gtk / "settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
@@ -174,13 +173,15 @@ class Whole(World):
     # ------------------------------------------------------- the person's hand
 
     def box(self, element, within=12):
-        """Where `element` (an expression) is on keeper's page: x, y, width, height."""
+        """Where `element` (an expression) is on keeper's page: x, y, width, height. Not at
+        the window's very edge, where a press takes hold of the window."""
         return wait(
             f"{element} is in sight",
             lambda: self.own(
                 f"(() => {{ const e = {element}; if (!e) return null;"
                 " e.scrollIntoView({ block: 'nearest' });"
-                " const r = e.getBoundingClientRect();"
+                " let r = e.getBoundingClientRect();"
+                " if (r.bottom > innerHeight - 20) { e.scrollIntoView({ block: 'center' }); r = e.getBoundingClientRect(); }"
                 " return r.width > 0 && r.height > 0 ? [r.x, r.y, r.width, r.height] : null; })()"
             ),
             within,
@@ -382,7 +383,10 @@ class Whole(World):
         wide, high = self.size
 
         def exact():
-            x, y, width, height = self.slot()
+            # On its way from the stone to the window there is none for a moment.
+            x, y, width, height = self.slot() or (0, 0, 0, 0)
+            if not width:
+                return None
             inner = self.view("[innerWidth, innerHeight]")
             right, bottom, d = x + width, y + height, 1.5
             corners = [(x + d, y + d), (right - d, y + d), (x + d, bottom - d), (right - d, bottom - d)]
@@ -690,10 +694,9 @@ def covered(world):
     world.key("F6")
     wait("the focus is keeper's", lambda: world.own("document.hasFocus()"))
     was = world.own("document.activeElement?.dataset.slot")
-    over("palette", lambda: world.key("alt+k"), dialog)
-    same(world.own("document.activeElement?.dataset.slot"), was, "the keyboard went back")
-    over("sheet", lambda: world.key("alt+shift+slash"), dialog)
-    over("new-chat", lambda: world.key("alt+n"), dialog)
+    for name, keys in (("palette", "alt+k"), ("sheet", "alt+shift+slash"), ("new-chat", "alt+n")):
+        over(name, lambda: world.key(keys), dialog)
+        same(world.own("document.activeElement?.dataset.slot"), was, f"the keyboard went back after {name}")
 
     # A menu that stays in the list leaves T3 where it is; without the list it does not.
     menu = "document.querySelector('[role=menu]')"
@@ -714,6 +717,7 @@ def covered(world):
     form = "document.querySelector('[data-over-view]')"
     close = world.named("Cancel")
     over("account", account, form, lambda: world.tap(close) if world.own(f"Boolean({close})") else world.key("Escape"))
+    same(world.own("document.activeElement?.getAttribute('aria-label')"), "Add account", "the keyboard is where it was opened")
 
     # A hint of the menu's, over the slot's edge while the list is away.
     x, y, width, height = world.box(world.named("Files", "nav[aria-label=Views] button"))
@@ -937,8 +941,16 @@ class Desktop:
     """The scenario's own bus with a stand-in for the desktop's notices on it."""
 
     def __init__(self, world):
+        self.world = world
         bus = f"unix:path={world.home}/run/bus"
-        world.start(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={bus}"])
+        # Of rules of its own: a system's are not where the program looks on every one.
+        rules = world.home / "bus.conf"
+        rules.write_text(
+            f"<busconfig><type>session</type><listen>{bus}</listen><policy context='default'>"
+            "<allow send_destination='*' eavesdrop='true'/><allow eavesdrop='true'/><allow own='*'/>"
+            "</policy></busconfig>"
+        )
+        world.start(["dbus-daemon", f"--config-file={rules}", "--nofork", "--nopidfile"])
         wait("the bus", lambda: os.path.exists(f"{world.home}/run/bus"))
         world.env["DBUS_SESSION_BUS_ADDRESS"] = bus
         self.log = world.home / "notices.jsonl"
@@ -961,8 +973,16 @@ class Desktop:
     def closed(self, one, what):
         wait(what, lambda: {"closed": one["id"]} in self.said("closed"), 15)
 
-    def press(self, one):
-        self.presses.write(f"press {one['id']}\n")
+    def press(self, one, by=None):
+        """Press a notice. `by` is the program of the desktop's that has the focus: under
+        Wayland it gets the leave to bring keeper up, for a press of the pointer's."""
+        token = ""
+        if by is not None and self.world.wayland:
+            left, top = self.world.corner("elsewhere")
+            self.world.run("xdotool", "mousemove", "--sync", left + 150, top + 70, "click", 1)
+            token = by.stdout.readline().decode().strip()
+            assert token, "the compositor gave no token"
+        self.presses.write(f"press {one['id']} {token}\n")
         self.presses.flush()
 
 
@@ -989,7 +1009,7 @@ def told(world):
     world.place_on_map("Companion")
     world.hidden_now("the map is shown")
     # Somebody writes in another program.
-    other = world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1008,7 +1028,7 @@ def told(world):
     world.shot("map")
 
     # The press on the first: keeper comes, at that conversation, and nothing is answered.
-    desktop.press(one)
+    desktop.press(one, other)
     world.state("ready", threadId=shed, within=20)
     wait("keeper came forward", lambda: front() == "keeper")
     world.shown_now("the notice was pressed")
@@ -1118,7 +1138,7 @@ def told_keys(world):
     world.press_in("[...document.querySelectorAll('*')].findLast((e) => e.innerText === 'Which colour for the north side?')")
     wait("the keyboard is in the question", world.in_view)
     world.view("(window.keys = [], addEventListener('keydown', (e) => keys.push(e.key), true), 1)")
-    world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1130,7 +1150,7 @@ def told_keys(world):
     one = desktop.shown(had + 1, "a notice of the second")
     assert "Tidy the shed" in one["body"], one["body"]
     world.run("xdotool", "keydown", "1")
-    desktop.press(one)
+    desktop.press(one, other)
     wait("keeper came forward", lambda: front() == "keeper", 15)
     world.run("xdotool", "key", "Return")
     time.sleep(1.5)
@@ -1166,7 +1186,7 @@ def told_keys_apart(world):
     world.state("ready", place="inside")
     wait("the window is gone", lambda: not world.windows("Companion"))
     world.place_on_map("Companion")
-    world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1175,7 +1195,7 @@ def told_keys_apart(world):
     fence = world.conversation("Paint the fence", "QUESTION: 0", until_done=False)
     one = desktop.shown(1, "a notice of the question")
     world.run("xdotool", "keydown", "1")
-    desktop.press(one)
+    desktop.press(one, other)
     wait("the separate window came forward", lambda: front() == "Companion", 15, 0.02)
     # Before its page is there.
     world.run("xdotool", "key", "2")
@@ -1225,11 +1245,30 @@ def told_two(world):
     same(len(desktop.said("id")), 2, "and is not told anew")
 
 
-# A window of another program, for the focus to be in.
-OTHER = (
-    "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk;"
-    " w = Gtk.Window(title='elsewhere'); w.add(Gtk.Entry()); w.set_default_size(300, 80); w.show_all(); Gtk.main()"
-)
+# A window of another program, for the focus to be in. Pressed at its lower edge under
+# Wayland it says the token the compositor gives for that press, as the one that shows
+# the notices does on a real desktop.
+OTHER = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, Gtk
+def pressed(*_):
+    if "Wayland" in type(Gdk.Display.get_default()).__name__:
+        flags = Gio.AppInfoCreateFlags.SUPPORTS_STARTUP_NOTIFICATION
+        keeper = Gio.AppInfo.create_from_commandline("keeper", None, flags)
+        print(Gdk.Display.get_default().get_app_launch_context().get_startup_notify_id(keeper, []), flush=True)
+window = Gtk.Window(title="elsewhere")
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+edge = Gtk.EventBox()
+edge.set_size_request(300, 30)
+edge.connect("button-press-event", pressed)
+box.pack_start(Gtk.Entry(), True, True, 0)
+box.pack_start(edge, False, False, 0)
+window.add(box)
+window.set_default_size(300, 80)
+window.show_all()
+Gtk.main()
+"""
 
 
 def apart(world):
@@ -1281,6 +1320,8 @@ def server_goes(world):
     pages = [pid for pid, name in world.serving().items() if name.startswith("WebKitWeb")]
     same(len(pages), 1, "one process runs T3's page")
     os.kill(pages[0], signal.SIGKILL)
+    # What was asked of it last is answered by nobody.
+    world.pages.clear()
     wait("the slot says it", lambda: "The conversation stopped" in (world.slot_says() or ""))
     world.still("stopped")
     world.tap(world.named("Bring it back"))
@@ -1312,7 +1353,7 @@ def server_goes(world):
     world.tap(world.named("Try again"), within=5)
     world.state("ready", within=40)
     world.shown_now("the server is there")
-    print(f"  it opened {world.state()['threadId']!r} (last {first!r})")
+    same(world.state()["threadId"], first, "the conversation that stood there last")
     world.still("again")
 
 
@@ -1461,6 +1502,8 @@ def heard_away(world):
     was = world.view("window.was")
     assert was[-1:] == ["unmute"] and "ended" not in was, f"back and never ended: {was}"
 
+
+heard_away.x11_only = "where a program can take no key of the whole desktop's"
 
 SCENARIOS = [
     *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart, told_keys, told_keys_apart, told_two],

@@ -57,6 +57,9 @@ pictures you had not sent; a dictation or a download that is going on ends.
   people. `n links` lists them all in T3 Code's place. A conversation of another machine has none, for keeper knows nothing of it.
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.
+- **After keeper was closed** Companion opens the conversation that stood there last, on this computer; or a new one, when that one is gone or
+  a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect. One of a linked machine that T3
+  Code shows through the link is not kept: the one before it opens.
 - **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
@@ -84,7 +87,39 @@ pictures you had not sent; a dictation or a download that is going on ends.
 | Shift+F10, Escape | All about a line; one step back in the list |
 | Ctrl+Z | Take the last Settle or Archive back, while it is offered |
 
+**From one conversation to the next** while the keyboard is in T3 Code: **Ctrl+Shift+[** and **Ctrl+Shift+]**, T3 Code's own keys. Ctrl+1 to
+Ctrl+9 it keeps for its desktop app. To have them here too, open T3 Code's Settings › Keybindings, find *Thread: Jump* and take `isDesktop` out
+of the condition of each; that is T3 Code's own setting, on its server, and holds in all its windows. keeper changes none of it and presses no
+key for you. Do not do the same with Ctrl+Tab: here it also takes the keyboard out of T3 Code. In keeper's list the arrows and Enter do it.
+
 What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
+
+**Its look** is keeper's, in light and dark. keeper chooses it once, and again when keeper's own colours change; in between choose what you
+like in T3 Code's Settings › Appearance.
+
+### What works otherwise than in T3 Code's desktop app
+
+This is about Linux, inside keeper's window; on a Mac the separate window is untried. Everything else of T3 Code's is there: approvals, questions and secrets are answered in its page, screenshots can be pasted, a picture of an
+answer copied out, and files dropped from a file manager. What is not, and why:
+
+- **A file copied in a file manager** and pasted writes its path, which an agent on this computer can open; it is not attached. keeper reads no
+  file because the clipboard names it: any page can write there. Drop it, or use the paper clip.
+- **A folder** cannot be dropped, nor more than 10 files or 50 MB at once: keeper hands files over as copies. Write the folder's path.
+- **A file cannot be dragged out** of T3 Code's viewer; that needs its desktop app. Save it: you are asked where.
+- **An editor on another machine** (over SSH) opens from the desktop app only. The editors of this computer open from here.
+- **Links to keeper** (`keeper://…`) in an answer look like links and lead nowhere: T3 Code takes the address away before keeper could see it. An agent
+  that shows you stones of your map does it with keeper's card (below), whose *Open* works. Links to other conversations open in place, and web
+  links in your browser.
+- **Ctrl+1 to Ctrl+9 and Ctrl+Tab**: see above.
+- **The diff, files and terminal** stand beside the chat from 980 px on, and over it below that. That is T3 Code's own rule; fold the list, or
+  use the whole window.
+- **Dictation** needs a voice model on T3 Code's server, as everywhere, and asks you once for the microphone. On a screen that does not show the
+  conversation it hears nothing.
+- **Paste in the terminal's menu** asks you once whether T3 Code may read what you copied. On Wayland the first press after that question
+  pastes nothing: press again. Pasting by the keyboard asks nothing.
+- **T3 Code's own notices** do not come from this page: keeper tells you itself (below).
+- **keeper's small conversation** beside the map only reads, answers and stops. New conversations with a model and a mode, steering, approvals,
+  files, pictures, diffs and terminals are T3 Code's page, one press away, on purpose: a second set of them would always lag behind.
 
 ## When an agent needs you
 
@@ -327,6 +362,31 @@ It runs the real T3 Code server and its web client, the agent program as it is, 
 `keeper-cli mcp` and keeper with its window, in a sandbox without a network; only the
 model and keeper's server are stand-ins. Run it when T3 Code's pin moves. A real model, a
 Wayland desktop and a Mac are outside it.
+
+## For maintainers: T3 Code inside keeper, live
+
+```sh
+bunx vite build
+cd src-tauri && cargo build -p keeper --bin keeper --features tauri/custom-protocol
+cargo build -p keeper-replica --example seed_drive && cd ..
+scripts/companion-inside-live.sh --keeper src-tauri/target/debug/keeper \
+  --seed src-tauri/target/debug/examples/seed_drive --server /path/to/t3 [--only ways,moved] [--wayland]
+```
+
+It runs keeper's own program and a T3 Code server of its own, each scenario with a home, a server and a screen that are
+gone afterwards, and presses what a person presses. Without `--wayland` the screen is Xvfb's, where nothing is drawn with a
+graphics card. **With `--wayland` it is sway without a screen, on this machine's card**: nothing of it is seen on the
+desktop you sit at. `ways_twice` is the one at scale 2. On NixOS or with Nix:
+
+```sh
+nix-shell -p sway grim wl-clipboard imagemagick nodejs gcc pkg-config wayland libxkbcommon dbus bubblewrap gtk3 \
+  gobject-introspection "python3.withPackages (p: [ p.pygobject3 ])" --run "scripts/companion-inside-live.sh … --wayland"
+```
+
+Run it with `--wayland` on a computer with a card **before merging anything that touches where the view stands, what
+window it is in or how it is drawn**, and when WebKitGTK or T3 Code's pin moves. Once a view that went to another window was
+black on a real card and well on Xvfb, and every other test was green. `heard_away` runs on X alone: on Wayland no program
+takes a key of the whole desktop's.
 
 ## For maintainers: moving the pin
 

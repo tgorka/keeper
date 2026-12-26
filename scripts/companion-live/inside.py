@@ -23,6 +23,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 KEEPER = "tauri://localhost"
 LABEL = "keeper window"
+# What a scenario has of the environment it is started in: where programs, GTK's
+# descriptions and the engine's codecs are, where that is no fixed place (Nix).
+PASSED = ("PATH", "GI_TYPELIB_PATH", "GSETTINGS_SCHEMA_DIR", "GST_PLUGIN_SYSTEM_PATH_1_0")
 # Where keeper's page has the view in these scenarios.
 SLOT = {"x": 260, "y": 40, "width": 1100, "height": 800}
 
@@ -70,10 +73,35 @@ def children(parent, name="WebKit"):
     return found
 
 
+def group_lives(process):
+    """Whether anything of a process's group is there still."""
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def begun_by(pid, ancestor):
+    """Whether a process is this one, or one it began, or one that one began."""
+    while pid > 1:
+        if pid == ancestor:
+            return True
+        said = stat(pid)
+        pid = said[2] if said else 0
+    return False
+
+
 class World:
     """A keeper, a T3 server, a display and a home, all of one scenario's own."""
 
     screen = 1400, 900
+    scale = 1
+    # The keys the person gave T3, beside its own.
+    bindings = None
+    # Under X; `wayland.py` puts another screen here.
+    wayland = False
 
     def __init__(self, options):
         self.keeper_program, self.t3 = options.keeper, options.server
@@ -90,7 +118,7 @@ class World:
         process = subprocess.Popen(
             [str(one) for one in arguments],
             env=env or self.env,
-            stdin=subprocess.DEVNULL,
+            stdin=more.pop("stdin", subprocess.DEVNULL),
             stdout=more.pop("stdout", subprocess.DEVNULL),
             stderr=more.pop("stderr", subprocess.DEVNULL),
             start_new_session=True,
@@ -101,40 +129,33 @@ class World:
 
     def end(self):
         for process in reversed(self.running):
+            # With all it began, which may take longer to go than itself.
             for how in (signal.SIGTERM, signal.SIGKILL):
-                if process.poll() is not None:
-                    break
-                os.killpg(process.pid, how)
                 try:
-                    process.wait(5)
-                except subprocess.TimeoutExpired:
-                    pass
+                    os.killpg(process.pid, how)
+                except ProcessLookupError:
+                    break
+                until = time.monotonic() + 5
+                while time.monotonic() < until and group_lives(process):
+                    time.sleep(0.05)
         shutil.rmtree(self.home, ignore_errors=True)
 
     # ------------------------------------------------------------ the desktop
 
     def display(self):
-        read, write = os.pipe()
-        os.set_inheritable(write, True)
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
+        env = self.env = {"HOME": str(self.home)}
+        env |= {name: os.environ[name] for name in PASSED if name in os.environ}
         boxed = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True)
         if boxed.returncode != 0:
             (self.home / "tools").mkdir()
             (self.home / "tools/bwrap").symlink_to(HERE / "unboxed.py")
             env["PATH"] = f"{self.home}/tools:{env['PATH']}"
-        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
-        self.env = env
-        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
-        os.close(write)
-        number = os.read(read, 16).decode().strip()
         runtime = self.home / "run"
         runtime.mkdir(mode=0o700)
         for name in ("config", "data", "cache", "state"):
             (self.home / name).mkdir(mode=0o700)
             env[f"XDG_{name.upper()}_HOME"] = str(self.home / name)
         env |= {
-            "DISPLAY": f":{number}",
-            "GDK_BACKEND": "x11",
             "LANG": "C.UTF-8",
             "USER": "user",
             "SHELL": "/bin/sh",
@@ -147,6 +168,16 @@ class World:
             "https_proxy": "http://127.0.0.1:9",
             "no_proxy": "127.0.0.1,localhost",
         }
+        self.compositor()
+
+    def compositor(self):
+        """The screen, and what puts windows on it."""
+        read, write = os.pipe()
+        os.set_inheritable(write, True)
+        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
+        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
+        os.close(write)
+        self.env |= {"DISPLAY": f":{os.read(read, 16).decode().strip()}", "GDK_BACKEND": "x11"}
         # No title bars, as under a tiling compositor: a window's page begins at
         # its corner.
         rules = self.home / "openbox.xml"
@@ -161,6 +192,9 @@ class World:
         )
         self.start(["openbox", "--config-file", rules])
         time.sleep(0.5)
+
+    def drawn_with(self):
+        """Without a graphics card here: nothing to ask."""
 
     def run(self, *arguments, check=True):
         done = subprocess.run(
@@ -237,10 +271,14 @@ class World:
         # An agent asks before it acts: its asking is one of the things to see.
         settings = {"providerInstances": instances, "defaultRuntimeMode": "approval-required"}
         (self.base / "userdata/settings.json").write_text(json.dumps(settings))
+        if self.bindings:
+            (self.base / "userdata/keybindings.json").write_text(json.dumps(self.bindings))
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         self.t3_env = {
-            key: value for key, value in self.env.items() if key not in ("DISPLAY", "GDK_BACKEND")
+            key: value
+            for key, value in self.env.items()
+            if key not in ("DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "GDK_BACKEND")
         } | {
             "T3CODE_LAN": "false",
             "T3CODE_TELEMETRY_ENABLED": "false",
@@ -251,15 +289,18 @@ class World:
 
     def serve(self):
         at = ["--host", "127.0.0.1", "--port", self.port, "--base-dir", self.base]
+        # T3 Code may be behind a wrapper of its own, which ends with the thread
+        # that started it: that is the shell's, not one of this program's.
+        behind = ["sh", "-c", '"$@" & wait $!', "sh"]
         self.t3_process = self.start(
-            [self.t3, "serve", "--no-browser", *at, self.work], env=self.t3_env, cwd=self.work
+            [*behind, self.t3, "serve", "--no-browser", *at, self.work], env=self.t3_env, cwd=self.work
         )
         runtime = self.base / "userdata/server-runtime.json"
 
         def answers():
             # Not what one that was killed left behind.
             try:
-                lives = json.loads(runtime.read_text())["pid"] == self.t3_process.pid
+                lives = begun_by(json.loads(runtime.read_text())["pid"], self.t3_process.pid)
             except (OSError, ValueError, KeyError):
                 return False
             with socket.socket() as one:
@@ -325,6 +366,7 @@ class World:
             self.app = self.start([self.keeper_program], env=env, stdout=log, stderr=log)
         wait("keeper's page", lambda: self.own("Boolean(window.__TAURI_INTERNALS__)"), 60)
         self.own_engine = children(self.app.pid)
+        self.drawn_with()
         # Its window is at the display's corner, so that a place of its page is
         # one of the display.
         window = wait("keeper's window", lambda: self.windows("keeper"))[-1]
@@ -773,6 +815,8 @@ def stubborn(world):
     program = pathlib.Path(world.t3)
     own = world.home / "server"
     shutil.copytree(program.parent, own, symlinks=True)
+    # A package's files may be ones nobody writes.
+    subprocess.run(["chmod", "-R", "u+w", own], check=True)
     (own / "client/beat.js").write_text(WORKER)
     world.t3 = own / program.name
     first = world.ready()
@@ -801,7 +845,9 @@ def stubborn(world):
         took = time.monotonic() - began
         same(world.serving(), {}, f"no process is left of a page with {what}")
         same([pid for pid in serving if stat(pid) and stat(pid)[1] != "Z"], [], "none at all")
-        assert took < 6, f"disconnecting took {took:.1f} s"
+        # Nearly all of it is WebKit's own processes ending: 4.7 to 5.7 s on a machine with little
+        # else to do, 7.2 s once beside three builds. What must not happen is that it never ends.
+        assert took < 10, f"disconnecting took {took:.1f} s"
         print(f"  disconnected in {took:.1f} s from a page with {what}")
         if what != "a loop":
             world.operation("companion.connect")
@@ -860,6 +906,23 @@ def hostile(world):
     world.view("(window.open('http://two.invalid/', '_blank'), 1)")
     time.sleep(1.2)
     same(world.windows(question), [], "another host waits as well")
+    # A press of the person's makes one question of it, whatever the page asks after.
+    world.view(
+        "(() => { const a = document.createElement('a'); a.id = 'press'; a.href = 'http://link.invalid/';"
+        " a.textContent = 'Press'; a.onclick = (e) => e.preventDefault();"
+        " a.style = 'position:fixed;top:200px;left:200px;z-index:99999'; document.body.append(a); return 1; })()"
+    )
+    for one, more in (("three", "four"), ("five", "six")):
+        world.press_in("document.getElementById('press')")
+        world.view(f"(window.open('http://{one}.invalid/', '_blank'), 1)")
+        asks = wait("keeper asks for the press", lambda: world.windows(question))
+        world.run("xdotool", "windowactivate", "--sync", asks[-1])
+        world.key("Escape")
+        wait("the question went", lambda: not world.windows(question))
+        world.view(f"(window.open('http://{more}.invalid/', '_blank'), 1)")
+        time.sleep(1.2)
+        same(world.windows(question), [], "one press, one question")
+    world.view("(document.getElementById('press').remove(), 1)")
 
     # Finding 8: its full screen is not keeper's window's.
     size = world.own("[innerWidth, innerHeight]")
@@ -972,8 +1035,11 @@ def ended(world):
 
 def quit_and_back(world):
     """keeper quits right after the last letter: the text is there when it runs
-    again, still signed in."""
+    again, still signed in, and so is the look the person chose in T3."""
     first = world.ready()
+    look = "localStorage.getItem('t3code:theme')"
+    same(world.view(look), "keeper", "keeper's look")
+    world.view("(localStorage.setItem('t3code:theme', 'dark'), 1)")
     world.press_in(world.COMPOSER)
     world.type("Bring the blanket and the big umbrella")
     # In the moment the page has the last letter, which T3 writes down later.
@@ -988,6 +1054,77 @@ def quit_and_back(world):
     same(world.call("companion_inside_open", threadId=first), True, "it opened")
     world.state("ready", threadId=first)
     wait("the text is there", lambda: "the big umbrella" in world.draft())
+    assert world.view(look) != "keeper", "their choice of a look stays"
+
+
+def last_one(world):
+    """keeper runs again and the companion is opened as it was: the conversation
+    that stood there last stands there, with one load; one that is gone meanwhile
+    is a new one, and disconnected nothing is known of it."""
+    first = world.ready()
+    other = world.conversation("Water the garden", "SAY: The tomatoes first.")
+    world.call("companion_inside_open", threadId=other)
+    world.state("ready", threadId=other)
+    kept = lambda: [one.read_text() for one in (world.home / "data").rglob("companion/window/*/last")]
+    wait("it is written down", lambda: any(other in one for one in kept()))
+    assert "garden" not in kept()[0], "no title is kept"
+
+    def again():
+        world.close("keeper")
+        world.app.wait(20)
+        world.keeper()
+        world.place()
+        same(world.call("companion_inside_open"), True, "it opened")
+
+    again()
+    world.state("ready", threadId=other)
+    world.shows("The tomatoes first.")
+    # Nothing on the way: a first page of another address would be in it, too.
+    same(world.view("history.length"), 1, "one load")
+    assert first not in kept()[0]
+
+    # Gone while keeper was away: no such conversation is there.
+    world.close("keeper")
+    world.app.wait(20)
+    last = next((world.home / "data").rglob("companion/window/*/last"))
+    last.write_text(json.dumps([world.environment(), "gone-meanwhile"]))
+    world.keeper()
+    world.place()
+    same(world.call("companion_inside_open"), True, "it opened")
+    world.state("ready", threadId=None)
+    wait("a new conversation", lambda: world.view(f"location.pathname.startsWith('/draft/') && Boolean({world.COMPOSER})"))
+    wait("the old one is forgotten", lambda: kept() == [])
+    world.shot("gone")
+
+    world.call("companion_inside_open", threadId=first)
+    world.state("ready", threadId=first)
+    wait("it is written down", kept)
+    world.operation("companion.disconnect")
+    same(kept(), [], "disconnected, nothing is known of it")
+
+
+def jumps(world):
+    """From one conversation to another by T3's own keys in its page inside
+    keeper: Ctrl+Shift+[ and ], which it has everywhere, and a number, once the
+    person took "in the desktop app only" from it in T3's settings."""
+    # As its Settings › Keybindings write them, here in the test's own T3.
+    world.bindings = [{"key": f"mod+{n}", "command": f"thread.jump.{n}"} for n in (1, 2)]
+    first = world.ready()
+    other = world.conversation("Water the garden", "SAY: The tomatoes first.")
+    world.press_in(world.COMPOSER)
+    wait("the focus is in the view", lambda: world.view("document.hasFocus()"))
+    time.sleep(1)
+
+    def there(keys):
+        world.key(keys)
+        time.sleep(1.5)
+        same(world.view("document.hasFocus()"), True, f"the keyboard stayed in T3 after {keys}")
+        return world.call("companion_inside_state")["threadId"]
+
+    # The list has an end: whichever is the last, both are met there and back.
+    around = [there(keys) for keys in ("ctrl+shift+bracketleft", "ctrl+shift+bracketright", "ctrl+shift+bracketleft")]
+    same(set(around), {first, other}, "there and back")
+    same({there("ctrl+1"), there("ctrl+2")}, {first, other}, "each number is one of them")
 
 
 def given(world):
@@ -1005,7 +1142,7 @@ def given(world):
     other = world.conversation("Water the garden", "SAY: The tomatoes first.")
     links = (
         f"SAY: See [the garden](t3-thread://v2/{world.environment()}/{other}), "
-        "[the notes](https://example.com/notes) and [the hosts](file:///etc/hosts)."
+        "[the notes](https://example.com/notes), [the hosts](file:///etc/hosts) and [the map](keeper://view/journey)."
     )
     first = world.conversation("Plan the picnic", links)
     world.keeper()
@@ -1054,6 +1191,12 @@ def given(world):
         time.sleep(1)
     same(world.view("location.protocol"), "http:", "the page stayed")
     assert "hosts" not in opened.read_text(), "the file was not opened"
+    # T3 takes keeper's own address away: what is left leads nowhere (docs/companion.md).
+    was = opened.read_text()
+    same(world.view(f"({link.format('the map')}).getAttribute('href')"), None, "no address of keeper's")
+    world.press_in(link.format("the map"))
+    time.sleep(1)
+    same([world.view("location.pathname.split('/').pop()"), opened.read_text()], [first, was], "it leads nowhere")
     # One to a conversation goes there, in the view.
     world.call("companion_inside_open", threadId=first)
     world.state("ready", threadId=first)
@@ -1064,6 +1207,60 @@ def given(world):
     world.state("ready", threadId=other)
     world.shows("The tomatoes first.")
     same(world.view("window.kept"), 1, "in the same page")
+
+
+def taken(world):
+    """A picture of an answer copied out, a file copied in a file manager, and a
+    secret an agent asks for, given in T3's own card."""
+    world.display()
+    world.server()
+    boat = picture(world, "boat.png", 64)
+    shutil.copy(boat, world.work / "boat.png")
+    shows = world.conversation("Draw a boat", f"SAY: Here it is: ![a boat]({world.work / 'boat.png'})")
+    world.keeper()
+    world.connect()
+    world.place()
+    world.call("companion_inside_open", threadId=shows)
+    world.state("ready", threadId=shows)
+    image = "[...document.querySelectorAll('img')].find((i) => i.naturalWidth === 64)"
+    wait("the picture is shown", lambda: world.view(f"Boolean({image})"), 20)
+    copied(world, text="oats")
+    world.press_in(image, 3)
+    copy = "[...document.querySelectorAll('[role=menuitem], button')].find((e) => e.textContent.trim() === 'Copy image')"
+    wait("T3's own menu", lambda: world.view(f"Boolean({copy})"), 8)
+    world.shot("menu")
+    world.press_in(copy)
+    offers = ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]
+    wait("the picture is on the clipboard", lambda: "image/png" in world.run(*offers, check=False).split(), 8)
+
+    # A file copied in a file manager is not read: whoever fills the clipboard would
+    # say which file (docs/companion.md, what stays in the desktop app).
+    listed = world.home / "copied.uris"
+    listed.write_text(boat.as_uri() + "\r\n")
+    world.start(["xclip", "-quiet", "-selection", "clipboard", "-t", "text/uri-list", "-i", listed])
+    wait("the clipboard", lambda: "text/uri-list" in world.run(*offers, check=False).split())
+    world.press_in(world.COMPOSER)
+    before = len(pictures(world))
+    world.key("ctrl+v")
+    time.sleep(2)
+    same(len(pictures(world)), before, "no file is taken")
+    print(f"  a copied file pasted writes {world.draft()!r}")
+
+    asks = world.conversation("Open the gate", "SECRET", until_done=False)
+    world.call("companion_inside_open", threadId=asks)
+    world.state("ready", threadId=asks)
+    field = "document.querySelector('input[type=password]')"
+    wait("T3's card", lambda: world.view(f"Boolean({field})"), 30)
+    # T3 draws the card anew once while the turn begins.
+    time.sleep(3)
+    world.press_in(field)
+    world.type("gull-4711")
+    wait("it is typed there", lambda: world.view(f"{field}.value") == "gull-4711")
+    world.shot("secret")
+    world.key("Return")
+    world.shows("The secret: it came.", 20)
+    assert "gull-4711" not in world.view("document.body.innerText"), "it is shown nowhere"
+    assert "gull-4711" not in world.log.read_text(errors="replace"), "nor in keeper's log"
 
 
 def asked(world):
@@ -1111,7 +1308,13 @@ def asked(world):
             dialog = wait("keeper asks", lambda: world.windows(question))
             world.run("xdotool", "windowactivate", "--sync", dialog[-1])
             world.key("Tab", "Return")
-        same(answers(), "given", "a yes, once for all")
+        said = answers()
+        if asks and world.wayland:
+            # There the question takes the focus, and the engine gives up on what was
+            # copied before it did: the yes holds, for the next press (docs/companion.md).
+            same(said, "NotAllowedError", "the press that brought the question")
+        else:
+            same(said, "given", "a yes, once for all")
         same(world.windows(question), [], "nobody is asked")
         world.view("(window.answer = null, 1)")
 
@@ -1193,7 +1396,7 @@ def weighs_keeper(pid):
     return int(re.search(r"^VmRSS:\s+(\d+)", text, re.M).group(1)) / 1024
 
 
-SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, given, asked, heard]
+SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, last_one, jumps, given, taken, asked, heard]
 
 
 def scenarios():
@@ -1236,8 +1439,15 @@ def main():
     parser.add_argument("--seed")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--soak", type=float)
+    # By scripts/companion-inside-live.sh, which looks for the card and builds the hand.
+    parser.add_argument("--card")
+    parser.add_argument("--hand")
     parser.add_argument("--child")
     options = parser.parse_args()
+    if options.card:
+        import wayland
+
+        wayland.put_on(options)
     if options.child:
         child(options)
         return 0
@@ -1251,17 +1461,24 @@ def main():
     shots.mkdir(parents=True, exist_ok=True)
     names = ["soak"] if options.soak else list(scenarios())
     names = [one for one in names if not options.only or one in options.only.split(",")]
+    if options.card and not options.soak:
+        for name in [one for one in names if hasattr(scenarios()[one][1], "x11_only")]:
+            print(f"--   {name}: not on Wayland, {scenarios()[name][1].x11_only}")
+            names.remove(name)
     cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
     cache.mkdir(parents=True, exist_ok=True)
     # The person's own environment names their server, their desktop and their
     # secrets: a scenario has none of it.
-    env = {"PATH": os.environ["PATH"], "LIVE_CACHE": str(cache), "LANG": "C.UTF-8"}
+    env = {name: os.environ[name] for name in PASSED if name in os.environ}
+    env |= {"LIVE_CACHE": str(cache), "LANG": "C.UTF-8"}
 
     def run(name):
         began = time.monotonic()
         arguments = ["--keeper", options.keeper, "--server", options.server, "--shots", str(shots)]
         if options.seed:
             arguments += ["--seed", options.seed]
+        if options.card:
+            arguments += ["--card", options.card, "--hand", options.hand]
         if options.soak:
             arguments += ["--soak", str(options.soak)]
         limit = 300 + (options.soak or 0) * 60
@@ -1287,4 +1504,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # One module, however it is asked for: `wayland.py` changes its world.
+    sys.modules["inside"] = sys.modules["__main__"]
     sys.exit(main())
