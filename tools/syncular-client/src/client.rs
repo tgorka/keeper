@@ -1876,6 +1876,24 @@ fn read_local_schema_version(conn: &Connection, requested: i32) -> Result<Option
     Ok(Some(version))
 }
 
+/// keeper: a sqlite image as a read-only database in memory. A database in
+/// memory cannot have a log, so an image that says it has one (bytes 18 and 19
+/// of its header) says it has none, as SQLite's own manual asks for.
+fn image_in_memory(bytes: &[u8]) -> rusqlite::Result<Connection> {
+    use std::io::Read as _;
+    let mut img = Connection::open_in_memory()?;
+    let (head, rest) = bytes.split_at(bytes.len().min(18));
+    let (formats, rest) = rest.split_at(rest.len().min(2));
+    let formats = &[1_u8; 2][..formats.len()];
+    img.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        head.chain(formats).chain(rest),
+        bytes.len(),
+        true,
+    )?;
+    Ok(img)
+}
+
 /// Open a replica file. On a browser worker the file must recover a hot
 /// journal before any statement reads it: `wasm_vfs` replaces the installed
 /// OPFS VFS's reserved lock callback before the connection opens its file. A
@@ -11072,6 +11090,14 @@ impl SyncClient {
         Ok(applied)
     }
 
+    /// keeper: whether SQLCipher holds a key for this replica. A SQLite
+    /// without SQLCipher answers the pragma with no row.
+    fn replica_is_keyed(&self) -> bool {
+        self.conn
+            .query_row("PRAGMA cipher_status", [], |row| row.get::<_, String>(0))
+            .is_ok_and(|status| status == "1")
+    }
+
     /// §5.3 sqlite-image application: validate the in-file metadata
     /// against the descriptor, validate column names/order against the
     /// generated schema, run the §5.6 first-page clear when fresh, then
@@ -11103,6 +11129,25 @@ impl SyncClient {
         // one for a table with encrypted columns.
         if table.has_encrypted_columns() {
             return Err(invalid("table has encrypted columns"));
+        }
+
+        // keeper: beside a closed replica the image never reaches the disk,
+        // where it would lie in plain text. SQLite reads it from memory.
+        if self.replica_is_keyed() {
+            let img = image_in_memory(bytes)
+                .map_err(|_| invalid("bytes do not open as a SQLite database"))?;
+            return self.apply_sqlite_image(
+                &img,
+                table,
+                first_page,
+                effective,
+                unit_id,
+                segment_id,
+                resumed,
+                row_count,
+                as_of_commit_seq,
+                scope_digest,
+            );
         }
 
         // The image lands beside the replica so it shares the replica's
