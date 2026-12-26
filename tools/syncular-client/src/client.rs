@@ -1877,17 +1877,22 @@ fn read_local_schema_version(conn: &Connection, requested: i32) -> Result<Option
 }
 
 /// keeper: a sqlite image as a read-only database in memory. A database in
-/// memory cannot have a log, so an image that says it has one (bytes 18 and 19
-/// of its header) says it has none, as SQLite's own manual asks for.
+/// memory cannot have a log, so a valid WAL image (format bytes 18 and 19 both
+/// in {1, 2}) is normalised to legacy rollback format (1, 1), as SQLite's own
+/// manual asks for. Any other format bytes are passed through untouched so
+/// SQLite applies its own format checks verbatim.
 fn image_in_memory(bytes: &[u8]) -> rusqlite::Result<Connection> {
     use std::io::Read as _;
     let mut img = Connection::open_in_memory()?;
     let (head, rest) = bytes.split_at(bytes.len().min(18));
     let (formats, rest) = rest.split_at(rest.len().min(2));
-    let formats = &[1_u8; 2][..formats.len()];
+    let normalized = match formats {
+        [1 | 2, 1 | 2] => &[1_u8, 1_u8][..],
+        other => other,
+    };
     img.deserialize_read_exact(
         rusqlite::MAIN_DB,
-        head.chain(formats).chain(rest),
+        head.chain(normalized).chain(rest),
         bytes.len(),
         true,
     )?;

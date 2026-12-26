@@ -203,3 +203,77 @@ fn beside_a_plain_replica_the_image_stays_in_memory_too() {
         assert!(replica.starts_with(crate::PLAIN), "replica stays plain");
     }
 }
+
+/// Important #5: `image_in_memory` must only normalize valid SQLite format
+/// bytes ({1, 2} -> 1), leaving other format versions untouched so SQLite
+/// applies its own format checks verbatim (rejecting read version > 2 and
+/// non-normalized WAL combinations rather than silently rewriting them to 1/1).
+#[test]
+fn an_image_with_unsupported_format_bytes_is_rejected() {
+    let dir = tempfile::tempdir().expect("a directory");
+    crate::told("Never", dir.path());
+    let schema = serde_json::json!({"version": 1, "tables": [{"name": "tasks", "primaryKey": "id",
+        "columns": [{"name": "id", "type": "string", "nullable": false},
+                    {"name": "project_id", "type": "string", "nullable": false}],
+        "scopes": [{"pattern": "project:{project_id}"}]}]});
+    for bad in [[3_u8, 3_u8], [1_u8, 3_u8], [3_u8, 2_u8], [0_u8, 2_u8]] {
+        let directory = dir.path().join(format!("bad-{}-{}", bad[0], bad[1]));
+        std::fs::create_dir(&directory).expect("made");
+        let path = directory.join("replica.sqlite");
+        let mut client = SyncClient::open_path_with_identity(
+            Some("a-device".into()),
+            &schema,
+            ClientLimits::default(),
+            path.to_str().expect("text"),
+        )
+        .expect("opens");
+        let scopes = [("project_id".to_owned(), "p1".to_owned())];
+        let unit = client
+            .subscribe(scopes.into_iter().collect())
+            .expect("a unit");
+        let mut bytes = image(40, false);
+        bytes[18] = bad[0];
+        bytes[19] = bad[1];
+        let mut server = Server {
+            unit,
+            image: bytes,
+            rows: 40,
+            shut: None,
+        };
+        let res = client.sync(&mut server);
+        let rows = client.query("SELECT id FROM tasks", &[]).expect("reads");
+        assert_eq!(
+            rows.len(),
+            0,
+            "unsupported format {bad:?} must be rejected, got {res:?}"
+        );
+    }
+
+    // Valid WAL image ([2, 2]) is still normalized to legacy ([1, 1]) and applied.
+    let wal_dir = dir.path().join("wal-2-2");
+    std::fs::create_dir(&wal_dir).expect("made");
+    let wal_path = wal_dir.join("replica.sqlite");
+    let mut client = SyncClient::open_path_with_identity(
+        Some("a-device".into()),
+        &schema,
+        ClientLimits::default(),
+        wal_path.to_str().expect("text"),
+    )
+    .expect("opens");
+    let scopes = [("project_id".to_owned(), "p1".to_owned())];
+    let unit = client
+        .subscribe(scopes.into_iter().collect())
+        .expect("a unit");
+    let mut bytes = image(40, false);
+    bytes[18] = 2;
+    bytes[19] = 2;
+    let mut server = Server {
+        unit,
+        image: bytes,
+        rows: 40,
+        shut: None,
+    };
+    let res = client.sync(&mut server);
+    let rows = client.query("SELECT id FROM tasks", &[]).expect("reads");
+    assert_eq!(rows.len(), 40, "valid WAL image must apply, got {res:?}");
+}
