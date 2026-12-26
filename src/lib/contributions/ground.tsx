@@ -36,6 +36,7 @@ import {
   UNDER_FULL_SCREEN,
   type UnderFullScreen,
 } from "@/lib/room/rooms";
+import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
 
@@ -141,56 +142,93 @@ function Standing({
 
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
-  const focusOpener = useCallback(
-    () => findOpener(opener.current, ground.current)?.focus({ preventScroll: true }),
-    [],
-  );
-  const way = useRef<{ go(): void; toMap: boolean } | null>(null);
+  const focusOpener = useCallback((menuTrigger?: HTMLElement | null) => {
+    const target = findOpener(opener.current, ground.current);
+    if (target === null) return;
+    const { activeElement: now } = document;
+    const nowhere = now === null || now === document.body;
+    // Wait for key release before returning focus to the opener so a held Enter or
+    // Escape cannot repeat into the restored row or stone. For ordinary room exits
+    // restore only from nowhere; for a menu return override only if focus is still
+    // on that exact menu trigger.
+    if (nowhere) {
+      refocusOnceReleased(target);
+    } else if (menuTrigger != null && now === menuTrigger) {
+      if (hasHeldKeys()) {
+        menuTrigger.blur();
+        refocusOnceReleased(target);
+      } else {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, []);
+  const way = useRef<{ go(): void; stays?: () => void; toMap: boolean } | null>(null);
   /** Since when the view is asked; another object with each asking. */
   const asking = useRef<{ since: number } | null>(null);
   /** `plain`: to the map and nothing more, which a way that is waiting and leads there already knows better. */
-  const pass = useCallback((out: () => void, { toMap = false, plain = false } = {}) => {
-    // Whatever was pressed meanwhile, the last of it is taken.
-    if (!(plain && way.current?.toMap)) way.current = { go: out, toMap };
-    const letGo = () => {
-      const go = way.current?.go;
-      way.current = null;
-      asking.current = null;
-      if (go !== undefined)
-        leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
-    };
-    if (asking.current !== null) {
-      // It may have put a question to the person: that is answered, not passed by.
-      if (performance.now() - asking.current.since >= VIEW_THINKS_MS && !underDialog()) letGo();
-      return;
-    }
-    const mine = { since: performance.now() };
-    asking.current = mine;
-    const asked = room.current?.ask("leave") ?? null;
-    if (asked === null) letGo();
-    else
-      asked
-        .catch((error: unknown) => {
-          // A view that cannot say whether it may go stays, with what is in it.
-          logFailure("shell.roomLeave")(error);
-          return false;
-        })
-        .then((may) => {
-          // It was left without an answer, or another view stands there.
-          if (asking.current !== mine) return;
-          if (may) letGo();
-          else {
-            way.current = null;
-            asking.current = null;
-          }
-        });
-  }, []);
+  const pass = useCallback(
+    (
+      out: () => void,
+      {
+        toMap = false,
+        plain = false,
+        stays,
+      }: { toMap?: boolean; plain?: boolean; stays?: () => void } = {},
+    ) => {
+      // Whatever was pressed meanwhile, the last of it is taken; any displaced or
+      // ignored caller is told once that it did not go.
+      if (plain && way.current?.toMap) {
+        stays?.();
+      } else {
+        const displaced = way.current;
+        way.current = { go: out, stays, toMap };
+        displaced?.stays?.();
+      }
+      const letGo = () => {
+        const taken = way.current;
+        way.current = null;
+        asking.current = null;
+        if (taken !== null)
+          leaveKeepingDrafts(taken.go, room.current?.box() ?? ground.current ?? undefined);
+      };
+      if (asking.current !== null) {
+        // It may have put a question to the person: that is answered, not passed by.
+        if (performance.now() - asking.current.since >= VIEW_THINKS_MS && !underDialog()) letGo();
+        return;
+      }
+      const mine = { since: performance.now() };
+      asking.current = mine;
+      const asked = room.current?.ask("leave") ?? null;
+      if (asked === null) letGo();
+      else
+        asked
+          .catch((error: unknown) => {
+            // A view that cannot say whether it may go stays, with what is in it.
+            logFailure("shell.roomLeave")(error);
+            return false;
+          })
+          .then((may) => {
+            // It was left without an answer, or another view stands there.
+            if (asking.current !== mine) return;
+            if (may) letGo();
+            else {
+              const refused = way.current;
+              way.current = null;
+              asking.current = null;
+              refused?.stays?.();
+            }
+          });
+    },
+    [],
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another view is asked anew, whatever became of the one before.
   useEffect(
     () => () => {
+      const abandoned = way.current;
       way.current = null;
       asking.current = null;
       setNeed(null);
+      abandoned?.stays?.();
     },
     [id],
   );
@@ -199,9 +237,11 @@ function Standing({
     return holdViewDoor((go, view) => {
       // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
       const toMap = view === RIVER_VIEW;
+      const trigger =
+        toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const out = () => {
         go();
-        if (toMap) queueMicrotask(focusOpener);
+        if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
       pass(out, { toMap, plain: toMap });
     });
@@ -209,7 +249,7 @@ function Standing({
 
   /** To the map, and `then` what the person asked of it; without that the focus goes back to where they came from. */
   const leave = useCallback(
-    (then?: () => void) =>
+    (then?: () => void, stays?: () => void) =>
       pass(
         () => {
           primaryViewStore.setState({ view: RIVER_VIEW });
@@ -219,7 +259,7 @@ function Standing({
             else focusOpener();
           });
         },
-        { toMap: true, plain: then === undefined },
+        { toMap: true, plain: then === undefined, stays },
       ),
     [pass, focusOpener],
   );

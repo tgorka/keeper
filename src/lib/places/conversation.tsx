@@ -6,8 +6,8 @@
  * The neighbours are recorded facts of the conversation's row in keeper's own list: the file it is saved
  * in, the sessions its project is worked on in, and the people those list. Their rooms are left out: a room
  * opens outside the river, and nothing here leads out of it. Nothing is taken from what an agent wrote, and
- * nothing of it enters a graph or is kept. A conversation keeper has no row for, as another machine's, has
- * none.
+ * nothing of it enters a graph or is kept. A conversation keeper has no row for, as another machine's that
+ * is not listed, has none.
  */
 import { useEffect, useMemo, useState } from "react";
 import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
@@ -113,23 +113,30 @@ const RIVER = ".journey-plane";
 function useRiverMeasured(): void {
   useEffect(() => {
     let river: Element | null = null;
+    let around: Node | null = null;
     const measure = () => {
       const { clientWidth: width = 0, clientHeight: height = 0 } = river ?? {};
       if (width > 0 && height > 0) riverMeasured({ width, height });
     };
     const size = new ResizeObserver(measure);
-    // The map may be drawn after this, whose code is there already when it is opened again.
+    // The map may be drawn after this, whose code is there already when it is opened again. Once it is there
+    // what holds it says whether it is made anew: the whole page changes with every word that is written.
     const look = () => {
       const now = document.querySelector(RIVER);
-      if (now === river) return;
-      size.disconnect();
-      river = now;
-      if (now !== null) size.observe(now);
-      measure();
+      if (now !== river) {
+        size.disconnect();
+        river = now;
+        if (now !== null) size.observe(now);
+        measure();
+      }
+      const holds = now?.parentNode ?? document.body;
+      if (holds === around) return;
+      around = holds;
+      page.disconnect();
+      page.observe(holds, { childList: true, subtree: now === null });
     };
-    look();
     const page = new MutationObserver(look);
-    page.observe(document.body, { childList: true, subtree: true });
+    look();
     return () => {
       page.disconnect();
       size.disconnect();

@@ -5042,6 +5042,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-key"
+version = "0.14.4"
+dependencies = [
+ "futures-core",
+ "keeper-paths",
+ "keeper-vault",
+ "nix 0.31.3",
+ "rustix",
+ "static_assertions",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-link-api"
 version = "0.14.4"
 dependencies = [
@@ -5489,6 +5508,7 @@ dependencies = [
 name = "keeper-t3"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures-core",
  "futures-util",
@@ -5496,11 +5516,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keeper-companion",
+ "keeper-companion-api",
  "keeper-ports",
  "keeper-testkit",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -5650,6 +5672,7 @@ dependencies = [
  "keeper-core",
  "keeper-daemon",
  "keeper-hq-client",
+ "keeper-key",
  "keeper-logfile",
  "keeper-matrix",
  "keeper-ports",
@@ -5657,6 +5680,7 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-sessions",
+ "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",
  "rusqlite",
@@ -6738,6 +6762,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

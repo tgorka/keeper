@@ -23,11 +23,16 @@
 //! the same, with the catalogue from its first connection, and is stopped at a
 //! switch-off as [`Server::start`]'s is ([`follow_switch`]; companion E04 S4).
 //!
+//! [`KeySocket`] is another socket and another line: the private one of the
+//! program that keeps the key ([`key_line`], D-118).
+//!
 //! Role `transport` (MA-G3): edges to keeper-runtime, keeper-runtime-api and
 //! keeper-wire-api only, and none of `tonic`, `prost`, `hyper` or `tower`.
 
 mod conn;
 mod dispatch;
+#[cfg(target_os = "linux")]
+pub mod key_line;
 mod opens;
 mod switch;
 
@@ -44,6 +49,8 @@ use tokio::task::JoinSet;
 
 pub use dispatch::{with_context, ContextCall, Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
+#[cfg(target_os = "linux")]
+pub use key_line::{KeySocket, KeySocketError};
 pub use opens::WindowOpens;
 pub use switch::{
     debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on,

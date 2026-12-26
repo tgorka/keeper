@@ -82,7 +82,7 @@ pub struct Header {
 }
 
 impl Header {
-    pub(crate) const LEN: usize = 46;
+    pub const LEN: usize = 46;
 
     pub fn installation(&self) -> InstallationId {
         InstallationId(self.installation)
@@ -100,7 +100,8 @@ impl Header {
         self.generation
     }
 
-    pub(crate) fn bytes(&self) -> Vec<u8> {
+    /// `B` as it is written, also for a program that is told of this root.
+    pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::LEN);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&[FORMAT, SUITE]);
@@ -116,6 +117,14 @@ impl Header {
         salt[..16].copy_from_slice(&self.installation);
         salt[16..].copy_from_slice(&self.root);
         salt
+    }
+
+    /// What [`Self::bytes`] wrote.
+    pub fn read(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut take = Take::new(bytes);
+        let header = Self::take(&mut take)?;
+        take.end()?;
+        Ok(header)
     }
 
     pub(crate) fn take(take: &mut Take) -> Result<Self, FormatError> {

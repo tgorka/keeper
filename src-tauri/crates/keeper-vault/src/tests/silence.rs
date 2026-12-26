@@ -11,7 +11,7 @@ use crate::secret::Secret;
 use crate::{
     Again, CacheNameKey, DatabaseKey, EntryKey, FolderPassword, GrantKey, Granted, HardwareDraft,
     HardwareKey, JournalKey, Limits, NewHardware, NewRoot, PersonKey, Presence, Reading,
-    RecoveryKey, Reseal, SealingKey, Unlocked, Vault,
+    RecoveryKey, Reseal, RootInHand, SealingKey, SingleKey, Unlocked, Vault,
 };
 
 assert_not_impl_any!(Secret: Clone, Debug, Display);
@@ -32,6 +32,8 @@ assert_not_impl_any!(PairKey: Clone, Debug, Display);
 assert_not_impl_any!(JournalKey: Clone, Debug, Display);
 assert_not_impl_any!(CacheNameKey: Clone, Debug, Display);
 assert_not_impl_any!(GrantKey: Clone, Debug, Display);
+assert_not_impl_any!(RootInHand: Clone, Debug, Display);
+assert_not_impl_any!(SingleKey: Clone, Debug, Display);
 assert_not_impl_any!(Reading: Clone, Debug, Display);
 // Each of these is good for one act.
 assert_not_impl_any!(Presence: Clone, Debug, Display);

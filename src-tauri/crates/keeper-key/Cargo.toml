@@ -1,0 +1,41 @@
+[package]
+name = "keeper-key"
+description = "The one small program that keeps the key of this device's data on Linux: the holder with its deadline, its private line, and that line's other end (AD-12)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Linux alone: elsewhere the holder of `keeper.lock` keeps the key (AD-11), and
+# this crate is empty and links nothing.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Stream trait for zbus's signal stream (already in the lock via zbus).
+futures-core = { workspace = true }
+# Where envelope and latch lie.
+keeper-paths = { path = "../keeper-paths" }
+# The key itself.
+keeper-vault = { path = "../keeper-vault" }
+# Which process is at the other end of the line, held so that its number cannot
+# go to another one (`SO_PEERPIDFD`). Already in the lock. MIT.
+nix = { version = "=0.31.3", default-features = false, features = ["socket"] }
+# The clock that counts sleep, its timer, and a process that leaves no dumps.
+rustix = { workspace = true, features = ["event", "time"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+# What systemd and logind say.
+zbus = { workspace = true }
+# Every buffer a key goes through is wiped. Already in the lock. MIT OR
+# Apache-2.0.
+zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The proof that what holds a key is not printed. Already in the lock. MIT OR
+# Apache-2.0.
+static_assertions = "1.1"
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

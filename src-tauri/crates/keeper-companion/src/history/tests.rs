@@ -200,6 +200,7 @@ impl Drive {
         save(
             companion,
             SaveInput {
+                environment_id: None,
                 thread_id: thread.to_owned(),
             },
         )
@@ -2373,6 +2374,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
     let page = crate::index::threads(
         drive.companion(),
         keeper_companion_api::ThreadsInput {
+            machines: None,
             shelf: keeper_companion_api::Shelf::Active,
             cursor: None,
             limit: None,
@@ -2404,6 +2406,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             crate::index::next(
                 &companion,
                 keeper_companion_api::NextInput {
+                    machines: None,
                     revision: before_rev,
                     shelf: keeper_companion_api::Shelf::Active,
                     limit: None,
@@ -2450,6 +2453,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             crate::index::next(
                 &companion,
                 keeper_companion_api::NextInput {
+                    machines: None,
                     revision: rev_before_revoke,
                     shelf: keeper_companion_api::Shelf::Active,
                     limit: None,
