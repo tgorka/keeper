@@ -92,6 +92,36 @@ describe("words and pictures", () => {
     ).toBe("To do:\nmilk & bread\ntea\nend");
   });
 
+  it("keeps blanks but for those at the end of a line, as one plain expression would say it", () => {
+    const random = randomFrom(11);
+    const pieces = [
+      " ",
+      "  ",
+      "\t",
+      "\u00a0",
+      "\u2003",
+      "\r",
+      "\n",
+      "\u2028",
+      "x",
+      "milk",
+      "<br>",
+      "&",
+    ];
+    for (let i = 0; i < 4_000; i += 1) {
+      const words = Array.from(
+        { length: 1 + Math.floor(random() * 12) },
+        () => pieces[Math.floor(random() * pieces.length)],
+      ).join("");
+      // Slow for many blanks, and so only the measure here.
+      const plain = words
+        .replace(/<br>/g, "\n")
+        .replace(/[ \t\u00a0]*\n\s*/g, "\n")
+        .trim();
+      expect(plainWords(words), JSON.stringify(words)).toBe(plain);
+    }
+  });
+
   it("takes a picture only from the folder beside the page", () => {
     expect(safeImageSrc("assets/4f1c0d2e.png")).toBe("assets/4f1c0d2e.png");
     for (const src of [

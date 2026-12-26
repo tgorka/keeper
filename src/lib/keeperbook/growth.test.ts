@@ -4,9 +4,9 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { growsWithLength, growth, MOST_GROWTH } from "./counted-work";
-import { parsePage } from "./format";
+import { looseTokens, parsePage } from "./format";
 import { pageSplices } from "./page-diff";
-import { sanitizeHtml } from "./sanitize";
+import { plainWords, sanitizeHtml } from "./sanitize";
 import vectors from "./testdata/page-diff.vectors.json";
 
 // Only so that something that hangs ends: no answer in here depends on the time.
@@ -86,7 +86,24 @@ describe("a hostile file", () => {
   const leads = ["", "<svg id=x", '<div id="a" class="t">'];
   const files = parts.flatMap((part) => leads.map((lead) => [part, lead] as const));
 
-  it.each(files)("is read in no more work than its length: many %j behind %j", (part, lead) => {
+  const more: [part: string, lead: string][] = [
+    // Blanks between letters: each was the beginning of an attribute that did not come.
+    [" ", "x"],
+    ["\t \u00a0", "x"],
+    // Each letter was the beginning of a name without a value.
+    ["a", '<svg id="a" class="s" '],
+    // Tags as other programs write them, whole ones and such as never end.
+    ['<svg class=s id=a><path d="m0 0 5 5"/></svg>', ""],
+    ["<svg class=s id=a>", ""],
+    ["<svg class=s id=a></svg>", ""],
+    ["<div class=t id=a>", ""],
+    ["<div class=u id=a>x</div>", ""],
+  ];
+
+  it.each([
+    ...files,
+    ...more,
+  ])("is read in no more work than its length: many %j behind %j", (part, lead) => {
     growsWithLength(parsePage, part, lead);
   });
 });
@@ -108,8 +125,36 @@ describe("a hostile text", () => {
     "<!--",
     "&copy;",
     "&amp;copy;",
+    " ",
   ])("is made safe in no more work than its length: many %j", (part) => {
     growsWithLength(sanitizeHtml, part);
+  });
+
+  it("is made safe in no more work than its length: a tag whose name does not end", () => {
+    growsWithLength(sanitizeHtml, "a", "<");
+  });
+
+  // Many were open, and each of the others looked through all of them for one that was not there.
+  it.each([
+    ["<b>", "</i>"],
+    ["<b>", "<li>"],
+  ])("is made safe in no more work than its length: many %j, then many %j", (open, then) => {
+    const run = (times: number) => () => void sanitizeHtml(open.repeat(times) + then.repeat(times));
+    expect(growth(run(500), run(2_000))).toBeLessThan(MOST_GROWTH);
+  });
+
+  it.each([" ", "\u00a0", " \n", "\n"])("is read as plain words in no more: many %j", (part) => {
+    growsWithLength(plainWords, part, "x");
+  });
+
+  it.each([
+    " ",
+    " a",
+    'class="t" ',
+    "id=",
+    "a",
+  ])("is cut into tokens in no more: many %j", (part) => {
+    growsWithLength(looseTokens, part, "x");
   });
 });
 
