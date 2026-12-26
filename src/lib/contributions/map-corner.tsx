@@ -1,9 +1,9 @@
 /**
- * What a tablet held sideways has over the map's corner, where the phone shell draws no bar of its own (the owner's
- * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. The map stays read only (D-116): the page
- * is made and written in Keeperbook.
+ * What a phone and a tablet have over the map's corner: a word while the servers do not answer. On a tablet held
+ * sideways, where the phone shell draws no bar of its own (the owner's yes of 2026-12-25), also the way to the menu
+ * and a new page in Keeperbook. The map stays read only (D-116): the page is made and written in Keeperbook.
  */
-import { Loader2, Menu, SquarePen } from "lucide-react";
+import { CloudOff, Loader2, Menu, SquarePen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { MapCornerProps } from "@/components/graph-journey/shell-port";
 import { keeperbookShelf } from "@/components/keeperbook/shelf-host";
@@ -15,6 +15,7 @@ import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { useOfflineWord } from "./offline-word";
 
 const NOT_MADE = "keeper could not make a page.";
 
@@ -71,7 +72,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       here.current = false;
     };
   }, []);
-  if (!wide) return null;
+  const word = useOfflineWord(at.map(({ domain }) => domain));
   // The level goes a moment after the person has: where they are is the view's to say.
   const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
   const make = async () => {
@@ -87,15 +88,17 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
     }
   };
   return (
-    <div className="journey-corner">
-      <button
-        ref={menu}
-        type="button"
-        aria-label="Open the menu"
-        onClick={() => leadingDrawerStore.getState().open()}
-      >
-        <Menu className="size-5" aria-hidden />
-      </button>
+    <div className="journey-corner" data-wide={wide || undefined}>
+      {wide && (
+        <button
+          ref={menu}
+          type="button"
+          aria-label="Open the menu"
+          onClick={() => leadingDrawerStore.getState().open()}
+        >
+          <Menu className="size-5" aria-hidden />
+        </button>
+      )}
       {mayWrite && (
         <button type="button" aria-busy={making} onClick={() => void make()}>
           {making ? (
@@ -106,6 +109,15 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
           New Keeperbook page
         </button>
       )}
+      {/* There before it says anything, so that a screen reader hears it. */}
+      <p role="status">
+        {word !== null && (
+          <span className="journey-corner-word" title="The map shows what this device has.">
+            <CloudOff className="size-3.5" aria-hidden />
+            {word}
+          </span>
+        )}
+      </p>
     </div>
   );
 }

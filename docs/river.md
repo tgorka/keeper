@@ -313,6 +313,9 @@ own and work as on a computer. The search finds names, descriptions and properti
 not work there: a query kept on this device says so when it is opened. Link counts, conversations and
 separate windows are a computer’s alone (D-116).
 
+While no server answers the map says **Offline** under the breadcrumb, and names a drive that does not answer when the others
+do. What it shows then is what the device has.
+
 On a tablet held sideways the map has the whole screen, where that is at least 940 by 772 points; a smaller one keeps the
 bar with the way back. Under the breadcrumb are the way to the menu and **New Keeperbook page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you

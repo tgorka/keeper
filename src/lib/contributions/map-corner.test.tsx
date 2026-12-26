@@ -12,6 +12,8 @@ const seen = vi.hoisted(() => ({
   drives: vi.fn(),
   make: vi.fn(),
   told: new Set<() => void>(),
+  word: null as string | null,
+  asked: vi.fn(),
 }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/hooks/use-wide-map", () => ({ useWideMap: () => seen.wide }));
@@ -24,6 +26,12 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
     },
   }),
 }));
+vi.mock("./offline-word", () => ({
+  useOfflineWord: (at: readonly string[]) => {
+    seen.asked(at);
+    return seen.word;
+  },
+}));
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
@@ -33,6 +41,7 @@ const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
 
 beforeEach(() => {
   seen.wide = true;
+  seen.word = null;
   primaryViewStore.getState().setView(RIVER_VIEW);
   seen.drives.mockReset().mockResolvedValue([{ server: "s", domain: "alpha", drive: "main" }]);
   seen.make.mockReset().mockResolvedValue(undefined);
@@ -44,11 +53,19 @@ afterEach(() => {
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });
 });
 
-it("is not there where the shell has its own bar", async () => {
+it("has no buttons where the shell has its own bar, but the word of the servers", async () => {
   seen.wide = false;
-  const { container } = draw();
+  seen.word = "Offline";
+  draw();
   await act(async () => {});
-  expect(container).toBeEmptyDOMElement();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent("Offline");
+});
+
+it("asks for the word of the drives one stands in, and is silent while there is none", () => {
+  draw();
+  expect(seen.asked).toHaveBeenLastCalledWith(["alpha"]);
+  expect(screen.getByRole("status")).toBeEmptyDOMElement();
 });
 
 it("opens the menu, and has the focus as the map comes and once the menu closes", () => {

@@ -50,6 +50,7 @@
   inset: 58px auto auto clamp(10px, 1.85%, 28px);
   z-index: 5;
   display: flex;
+  align-items: center;
   gap: 8px;
 }
 
@@ -62,6 +63,30 @@
 @container (max-height: 699px) {
   .journey-corner button + button {
     display: none;
+  }
+}
+
+.journey-corner-word {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--journey-ink);
+  font-size: 12px;
+}
+
+/* The word alone: in the corner of a phone; on an upright tablet between the flags of the far bank. */
+.journey-corner:not([data-wide]) {
+  pointer-events: none;
+}
+
+@container (min-width: 631px) {
+  .journey-corner:not([data-wide]) {
+    right: 0;
+    left: 0;
+    justify-content: center;
   }
 }
 
