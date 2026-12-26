@@ -578,7 +578,8 @@ impl Runner {
         for part in &due.files {
             self.put(&part.entry, &media.join(plain(&part.name)?))?;
         }
-        Ok(())
+        // Whoever hears it sees a folder called `media`; its answer and the caller's log get no name.
+        std::fs::write(to.join("title"), &due.name).map_err(|e| later("storage", &e.to_string()))
     }
 
     /// The drive's voices, below `to`.

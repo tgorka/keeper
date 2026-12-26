@@ -37,6 +37,8 @@ pub(super) struct Due {
     pub files: Vec<Part>,
     /// Whether `entry` is a recording's folder.
     pub recording: bool,
+    /// What it is called in the drive.
+    pub name: String,
     /// `yyyymmddhhmm`, from the name where it begins with a time.
     when: String,
 }
@@ -117,6 +119,7 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
                             .map(|row| Part::of(row))
                             .collect(),
                         recording: true,
+                        name: name.to_owned(),
                         when: when(name, document.mtime_ms),
                     });
                 }
@@ -139,6 +142,7 @@ pub(super) fn due(rows: &[Row], roots: &[String], now_ms: i64) -> Vec<Due> {
                         folder: folder.to_owned(),
                         files: vec![Part::of(row)],
                         recording: false,
+                        name: row.name.clone(),
                         when: when(&row.name, row.mtime_ms),
                     });
                 }
