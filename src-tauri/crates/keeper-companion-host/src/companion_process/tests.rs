@@ -125,6 +125,24 @@ fn a_refused_host_is_not_asked_about_again_at_once() {
     assert!(!refused.holds("example.com", start + Duration::from_secs(61)));
 }
 
+/// After a no to what the page asked by itself every host waits, unless the
+/// person clicked something in it; after a no to a click only that host does.
+#[test]
+fn a_page_that_asks_by_itself_is_not_asked_for_with_another_host() {
+    let (start, soon) = (Instant::now(), Duration::from_secs(1));
+    let mut refused = Refused::default();
+    refused.said_no("example.com".to_owned(), false, start);
+    assert!(refused.waits("example.com", true, start + soon));
+    assert!(refused.waits("example.org", false, start + soon));
+    assert!(!refused.waits("example.org", true, start + soon));
+    assert!(!refused.waits("example.org", false, start + Duration::from_secs(61)));
+
+    let mut refused = Refused::default();
+    refused.said_no("example.com".to_owned(), true, start);
+    assert!(refused.waits("example.com", true, start + soon));
+    assert!(!refused.waits("example.org", false, start + soon));
+}
+
 /// keeper's own page is in `inside_linux.rs` alone, which runs one script in it,
 /// for its scale, and hands it to nobody.
 fn keepers_own_page_is_held_in_one_place(module: &Path) {

@@ -2518,7 +2518,10 @@ fn measure_400kib_whole_state_vs_coalesced_delta_push() {
 
     let dir = TempDir::new().expect("dir");
     let src = server.open_sqlite_client(&dir, "person-a", "dev-a", &tok);
-    let (_, sess) = LiveSession::join(src, entry_id, None, DEFAULT_COALESCE_WINDOW, &[]);
+    // A window that cannot run out on a slow machine: what is counted here is pushes and bytes. The times are only printed.
+    assert_eq!(DEFAULT_COALESCE_WINDOW, Duration::from_millis(250));
+    let window = Duration::from_secs(3_600);
+    let (_, sess) = LiveSession::join(src, entry_id, None, window, &[]);
     let mut session = sess.expect("400 KiB session");
 
     let t_delta = Instant::now();
@@ -2531,9 +2534,13 @@ fn measure_400kib_whole_state_vs_coalesced_delta_push() {
             }],
             false,
         );
-        assert!(!ans.flushed, "rapid edits coalesce inside 250 ms window");
+        assert!(ans.accepted, "edit {i} was taken");
+        assert!(
+            !ans.flushed,
+            "edits within the window are not pushed one by one"
+        );
     }
-    // Single flush (e.g. after 250 ms or on blur/save):
+    // Single flush (as when the window is over, or on blur/save):
     let pushed = session.flush_now().expect("flush single coalesced delta");
     let delta_elapsed = t_delta.elapsed();
 
