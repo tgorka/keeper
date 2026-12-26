@@ -54,6 +54,7 @@ describe("a press on the notice that an agent needs the person", () => {
     await press({ threadId: "t1", environmentId: "env-1" });
     await waitFor(() => expect(commands()).toEqual(["companion_forward", "companion_inside_open"]));
     expect(calls[1].input).toEqual({ threadId: "t1", environmentId: "env-1" });
+    expect(companionInsideStore.getState().enters, "the keyboard stays with keeper").toBe(false);
     expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
   });
 

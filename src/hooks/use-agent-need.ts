@@ -1,7 +1,8 @@
 /**
  * A press on keeper's notice that an agent needs the person opens that conversation (A4-REQ-01), the
  * same way as a press on its row and in the same place: here, or in the companion's own window. Only
- * where it opens here does keeper's window come forward. Nothing here answers an agent.
+ * where it opens here does keeper's window come forward. Nothing here answers an agent: the keyboard is
+ * not put into the conversation, for whoever types when a notice is pressed did not mean it for T3.
  */
 import { useEffect } from "react";
 import { toast } from "sonner";
@@ -26,7 +27,7 @@ export async function openNeed(target: CompanionTarget): Promise<void> {
   // Several wait: the list shows who.
   if (target.threadId === undefined) askForNeeds();
   try {
-    if (await openCompanion(target)) return;
+    if (await openCompanion(target, { enters: false })) return;
     toast(NOT_OPENED);
   } catch (raw: unknown) {
     sayFailure("companion.need.open", NOT_OPENED)(raw);
