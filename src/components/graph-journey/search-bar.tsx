@@ -28,8 +28,10 @@ import {
 } from "react";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
-import { domainOf, driveKey } from "./atlas";
+import { type Atlas, domainOf, driveKey } from "./atlas";
+import { CLAUSE, isCommandInput } from "./commands/detect";
 import type { SavedInBar } from "./commands/saved";
 import { useBarCommands } from "./commands/use-commands";
 import type { CypherPanelProps } from "./cypher/contract";
@@ -40,12 +42,13 @@ import { PRIORITY_LABEL, useSearchChordLabel } from "./layout";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyCommandsShell } from "./shell-port";
 import {
+  ASK_PAUSE_MS,
   isQuery,
   MAX_ASKED,
   type Question,
   type SearchAnswer,
   type SearchState,
-  type useCypherHelp,
+  useCypherHelp,
 } from "./use-search";
 import "./search-bar.css";
 
@@ -237,20 +240,34 @@ function Mounted({ then }: { then(): void }) {
   return null;
 }
 
+const NO_HIDDEN: readonly string[] = [];
+
 /**
  * What changed its place or size with `state` slides there from where it was: the pill's ground
  * scales, what is in it moves with its edge. Measured, so it holds in every window's width.
  */
 function useGrowth(bar: RefObject<HTMLElement | null>, state: string, motion: boolean) {
   const last = useRef<{ state: string; boxes: ReadonlyMap<string, DOMRect> } | null>(null);
+  useEffect(() => {
+    if (!motion || typeof window === "undefined") return;
+    const clear = () => {
+      last.current = null;
+    };
+    window.addEventListener("resize", clear);
+    return () => window.removeEventListener("resize", clear);
+  }, [motion]);
   useLayoutEffect(() => {
+    if (!motion) {
+      last.current = null;
+      return;
+    }
     const parts = [...(bar.current?.querySelectorAll<HTMLElement>("[data-grow]") ?? [])];
     const boxes = new Map(
       parts.map((part) => [part.dataset.grow ?? "", part.getBoundingClientRect()]),
     );
     const before = last.current;
     last.current = { state, boxes };
-    if (!motion || before === null || before.state === state) return;
+    if (before === null || before.state === state) return;
     for (const part of parts) {
       const kind = part.dataset.grow ?? "";
       const [from, to] = [before.boxes.get(kind), boxes.get(kind)];
@@ -265,7 +282,7 @@ function useGrowth(bar: RefObject<HTMLElement | null>, state: string, motion: bo
         easing: "ease-in-out",
       });
     }
-  });
+  }, [bar, state, motion]);
 }
 
 /**
@@ -307,13 +324,18 @@ export interface SearchBarProps {
   /** What is searched, in words: the field's name. */
   within: string;
   motion: boolean;
-  help: ReturnType<typeof useCypherHelp>;
+  /** Supplied directly in standalone harnesses; otherwise read here so `RiverView` does not re-render when help loads. */
+  help?: ReturnType<typeof useCypherHelp>;
+  atlas?: Atlas | null;
+  hidden?: readonly string[];
   /** Command handlers from the shell (epic-commands, CV/AD-6). */
   commands?: JourneyCommandsShell;
   /** What the person saved, for the commands of it (MW/AD-4). */
   saved?: SavedInBar;
   /** Navigate to a feature place after a bar command opens its prepared form. */
   onOpenPlace?(id: string): void;
+  /** Called synchronously when the person begins typing in the bar, without re-rendering the map. */
+  onTyping?(): void;
   /** Escape, or Down past the field: where focus goes next is the map's to say. */
   onLeave(to: "answer" | "bar"): void;
 }
@@ -325,10 +347,13 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     current,
     within,
     motion,
-    help,
+    help: givenHelp,
+    atlas,
+    hidden,
     commands: commandShell,
     saved,
     onOpenPlace,
+    onTyping,
     onLeave,
   },
   ref,
@@ -340,7 +365,71 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   const sheet = useId();
   const chord = useSearchChordLabel();
   const cypher = question.how === "cypher";
-  const empty = question.text.trim() === "";
+
+  // Keep the live words field local to `SearchBar` so each keystroke paints synchronously without
+  // re-rendering `RiverView`, and push the text upward only after `ASK_PAUSE_MS` or on explicit
+  // actions (Enter, Escape, blur, tab/chip changes, Cypher clause, clear).
+  const [synced, setSynced] = useState(() => ({
+    revision: search.revision,
+    text: question.text,
+  }));
+  const [draftState, setDraftState] = useState(() => ({ text: question.text, dirty: false }));
+  const extChanged = search.revision !== undefined && search.revision !== synced.revision;
+  const propChanged = search.revision === undefined && question.text !== synced.text;
+  if (extChanged || propChanged) {
+    setSynced({ revision: search.revision, text: question.text });
+    setDraftState({ text: question.text, dirty: false });
+  }
+  const draft = draftState.text;
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(draftState.dirty);
+  const editBaseRevRef = useRef(search.syncRevision?.() ?? search.revision ?? 0);
+  const composingRef = useRef(false);
+  const preComposeRef = useRef(draft);
+  const endCommandsComposition = useRef<() => void>(() => {});
+  const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelDraftTimer = useCallback(() => {
+    if (draftTimer.current !== null) clearTimeout(draftTimer.current);
+    draftTimer.current = null;
+  }, []);
+  useEffect(() => cancelDraftTimer, [cancelDraftTimer]);
+
+  const resetComposition = useCallback(() => {
+    if (!composingRef.current) return;
+    composingRef.current = false;
+    endCommandsComposition.current();
+  }, []);
+
+  // Commit synced external resets to refs and clear any pending debounce timer outside render.
+  useLayoutEffect(() => {
+    cancelDraftTimer();
+    resetComposition();
+    draftRef.current = synced.text;
+    dirtyRef.current = false;
+    editBaseRevRef.current = synced.revision ?? 0;
+  }, [cancelDraftTimer, resetComposition, synced.revision, synced.text]);
+
+  const setLocalDraft = useCallback(
+    (text: string, dirty: boolean) => {
+      draftRef.current = text;
+      dirtyRef.current = dirty;
+      if (dirty) editBaseRevRef.current = search.syncRevision?.() ?? search.revision ?? 0;
+      setDraftState({ text, dirty });
+    },
+    [search.revision, search.syncRevision],
+  );
+
+  const visibleText = cypher ? question.text : draft;
+  const literal = question.literal === true && !draftState.dirty;
+  const empty = visibleText.trim() === "";
+  const ownHelp = useCypherHelp(
+    givenHelp === undefined ? (atlas ?? null) : null,
+    hidden ?? NO_HIDDEN,
+    givenHelp === undefined && unfolded && (cypher || empty),
+    question,
+  );
+  const help = givenHelp ?? ownHelp;
   const standing = answer !== null || waiting;
   /** What the words are searched for in, when that is not everything; the stone says it of an answer. */
   const limited = cypher || !empty ? null : limits(question, drives);
@@ -350,6 +439,58 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   const [notice, setNotice] = useState<string | null>(null);
   useGrowth(bar, `${state} ${cypher}`, motion);
   const veil = useVeil(bar, unfolded);
+
+  /** Push any uncommitted words upward so Escape, blur, tabs and chips never lose them. */
+  const flushDraft = useCallback(
+    (now: boolean) => {
+      cancelDraftTimer();
+      if (cypher || !dirtyRef.current) return;
+      if (search.syncRevision !== undefined && search.syncRevision() !== editBaseRevRef.current) {
+        dirtyRef.current = false;
+        return;
+      }
+      const text = draftRef.current;
+      const live = search.liveText?.() ?? question.text;
+      dirtyRef.current = false;
+      if (text !== live) {
+        search.change({ text }, now ? { now: true } : false);
+      }
+    },
+    [cancelDraftTimer, cypher, question.text, search.change, search.liveText, search.syncRevision],
+  );
+
+  const scheduleDraft = (nextText: string, prevText: string) => {
+    cancelDraftTimer();
+    const commands = shellRegistryStore.getState().registry?.commands ?? [];
+    if (!cypher && isCommandInput(nextText, commands)) return;
+    if (!cypher && help.queries && CLAUSE.test(nextText) && !CLAUSE.test(prevText)) {
+      dirtyRef.current = false;
+      search.change({ text: nextText });
+      return;
+    }
+    const live = search.liveText?.() ?? question.text;
+    if (nextText.trim() === "") {
+      if (live !== nextText) {
+        dirtyRef.current = false;
+        search.change({ text: nextText }, { now: true });
+      }
+      return;
+    }
+    draftTimer.current = setTimeout(() => {
+      draftTimer.current = null;
+      if (!dirtyRef.current) return;
+      if (search.syncRevision !== undefined && search.syncRevision() !== editBaseRevRef.current) {
+        dirtyRef.current = false;
+        return;
+      }
+      const currentText = draftRef.current;
+      const currentLive = search.liveText?.() ?? question.text;
+      dirtyRef.current = false;
+      if (currentText !== currentLive) {
+        search.change({ text: currentText }, { now: true, deferred: true });
+      }
+    }, ASK_PAUSE_MS);
+  };
 
   // A query that was run, or a search asked again, gives its place to the answer: the panel would
   // stand over it. One with a mistake stays, with the cursor in it. `before` is what stood when it
@@ -453,6 +594,8 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     if (event.relatedTarget !== null) {
       // The person has gone on: an answer still on its way does not call them back.
       ran.current = null;
+      resetComposition();
+      flushDraft(false);
       search.fold();
       return;
     }
@@ -472,12 +615,16 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
         return;
       }
       if (nowhere && control === null) {
+        resetComposition();
+        flushDraft(false);
         onLeave("bar");
         return;
       }
       if (!nowhere && root.contains(active)) return;
       ran.current = null;
       if (nowhere) control?.focus({ preventScroll: true });
+      resetComposition();
+      flushDraft(false);
       search.fold();
     });
   };
@@ -489,19 +636,29 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
   };
 
   const barCommands = useBarCommands({
-    text: question.text,
-    cypher: cypher || question.literal === true,
+    text: visibleText,
+    cypher: cypher || literal,
     unfolded,
     shell: commandShell,
     queries: help.queries,
     saved,
     getInput: () => field.current,
     onText: (nextText) => {
-      search.unfold();
-      search.change({ text: nextText });
+      const prevText = draftRef.current;
+      setLocalDraft(nextText, true);
+      if (nextText.trim() !== "") onTyping?.();
+      if (!unfolded) search.unfold();
+      scheduleDraft(nextText, prevText);
     },
-    onCancelSearch: search.stop,
+    onCancelSearch: () => {
+      cancelDraftTimer();
+      dirtyRef.current = false;
+      search.stop();
+    },
     onOpenCypher: () => {
+      cancelDraftTimer();
+      resetComposition();
+      setLocalDraft("", false);
       wanted.current = { query: true };
       search.change({ text: "" });
       search.setHow("cypher");
@@ -509,29 +666,52 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     },
     onOpenPlace,
     onDone: () => {
+      cancelDraftTimer();
+      resetComposition();
+      setLocalDraft("", false);
       search.end();
       search.fold();
     },
   });
 
+  endCommandsComposition.current = barCommands.onCompositionEnd;
+  // Switching to Cypher unmounts the `<input>` without firing `compositionend`.
+  useEffect(() => {
+    if (cypher) resetComposition();
+  }, [cypher, resetComposition]);
+
   const run = () => {
-    if (!empty) search.run();
+    cancelDraftTimer();
+    const text = cypher ? question.text : draftRef.current;
+    if (text.trim() !== "") {
+      dirtyRef.current = false;
+      search.run(cypher ? {} : { text });
+    }
   };
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing || event.key === "Process" || event.keyCode === 229) return;
+    if (
+      composingRef.current ||
+      event.nativeEvent.isComposing ||
+      event.key === "Process" ||
+      event.keyCode === 229
+    )
+      return;
     if (barCommands.onKeyDown(event)) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      flushDraft(false);
       onLeave("bar");
     } else if (event.key === "Enter") {
       event.preventDefault();
-      search.unfold();
+      if (!unfolded) search.unfold();
       run();
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (answer !== null) onLeave("answer");
-      else search.unfold();
+      if (answer !== null) {
+        flushDraft(false);
+        onLeave("answer");
+      } else if (!unfolded) search.unfold();
     }
   };
   // Escape anywhere else in the bar is the field's.
@@ -539,6 +719,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     if (event.key !== "Escape" || event.defaultPrevented) return;
     event.preventDefault();
     event.stopPropagation();
+    flushDraft(false);
     onLeave("bar");
   };
 
@@ -547,19 +728,25 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     if (current === null || waiting || answer === null || answer === current.before) return;
     ran.current = null;
     // Whoever has written since, asks in another way, or opened the bar again, is not done here.
-    const same = question.text === current.text && question.how === current.how;
+    const sameText = (cypher ? question.text : draftRef.current) === current.text;
+    const same = sameText && question.how === current.how;
     if (answer.problem === null && same && !(current.folded && unfolded)) onLeave("answer");
-  }, [waiting, answer, question.text, question.how, unfolded, onLeave]);
+  }, [waiting, answer, cypher, question.text, question.how, unfolded, onLeave]);
 
   // One asked before is asked as anything else outside the bar asks it: the bar folds, and the
   // answer has the cursor when it lands.
   const pick = (next: SearchQuestion) => {
+    cancelDraftTimer();
+    resetComposition();
+    setLocalDraft(next.text, false);
     wanted.current = { query: next.how === "cypher", folded: true };
     ran.current = { before: answer, text: next.text, how: next.how, folded: true };
     search.ask(next);
   };
 
   const how = (id: SearchQuestion["how"], from: "press" | "arrow") => {
+    resetComposition();
+    flushDraft(false);
     if (from === "press") wanted.current = { query: id === "cypher" };
     search.setHow(id);
   };
@@ -574,6 +761,9 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     setNotice(null);
     if (help.queries && isQuery(whole)) {
       event.preventDefault();
+      cancelDraftTimer();
+      resetComposition();
+      setLocalDraft(whole, false);
       wanted.current = { query: true };
       search.unfold();
       search.paste(whole);
@@ -620,6 +810,9 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       aria-label={writing ? "Empty the query" : "Clear search"}
       title={writing ? "Empty the query" : undefined}
       onClick={() => {
+        cancelDraftTimer();
+        resetComposition();
+        setLocalDraft("", false);
         if (writing) search.drop();
         else search.end();
         if (unfolded) wanted.current = { query: writing };
@@ -706,14 +899,38 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
                 maxLength={MAX_ASKED}
                 spellCheck={false}
                 autoComplete="off"
-                value={question.text}
+                value={draft}
                 onChange={(event) => {
-                  search.unfold();
-                  search.change({ text: event.target.value });
+                  const nextText = event.target.value;
+                  const prevText = draftRef.current;
+                  setLocalDraft(nextText, true);
+                  if (nextText.trim() !== "") onTyping?.();
+                  if (!unfolded) search.unfold();
+                  if (
+                    composingRef.current ||
+                    (event.nativeEvent as InputEvent | undefined)?.isComposing === true
+                  ) {
+                    cancelDraftTimer();
+                    return;
+                  }
+                  scheduleDraft(nextText, prevText);
                 }}
                 onKeyDown={onKeyDown}
-                onCompositionStart={barCommands.onCompositionStart}
-                onCompositionEnd={barCommands.onCompositionEnd}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                  preComposeRef.current = draftRef.current;
+                  cancelDraftTimer();
+                  barCommands.onCompositionStart();
+                }}
+                onCompositionEnd={(event) => {
+                  composingRef.current = false;
+                  barCommands.onCompositionEnd();
+                  const finalText = event.currentTarget.value;
+                  if (finalText !== draftRef.current || !dirtyRef.current) {
+                    setLocalDraft(finalText, true);
+                  }
+                  scheduleDraft(finalText, preComposeRef.current);
+                }}
                 onPaste={onPaste}
               />
             )}
@@ -771,7 +988,16 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             current={current}
             notice={notice}
             onNotice={setNotice}
-            onChange={search.change}
+            onChange={(part) => {
+              cancelDraftTimer();
+              if (!cypher && part.text === undefined && dirtyRef.current) {
+                const text = draftRef.current;
+                dirtyRef.current = false;
+                search.change({ text, ...part }, { now: true });
+              } else {
+                search.change(part);
+              }
+            }}
             propertiesCalled={help.propertiesCalled}
           />
           {cypher && <div ref={setBelow} className="journey-cypher" />}
