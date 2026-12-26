@@ -89,6 +89,8 @@ pub enum Act<'a> {
     Say(&'a str),
     /// Say yes, and kill it when it says that so many steps are done.
     Kill(usize),
+    /// Close the terminal at the question.
+    Leave,
     /// There is no question.
     Watch,
 }
@@ -165,6 +167,8 @@ impl Device {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pty");
         grantpt(&master).expect("a pty");
         unlockpt(&master).expect("a pty");
+        // The child must not hold this end: a terminal that closes is closed.
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).expect("a pty");
         let name = ptsname(&master, Vec::new()).expect("a pty's name");
         let slave = File::options()
             .read(true)
@@ -193,9 +197,14 @@ impl Device {
                 asked = true;
                 between();
                 let answer = match act {
+                    Act::Leave => break,
                     Act::Say(answer) => answer,
                     Act::Kill(_) => "yes",
-                    Act::Watch => panic!("it asked: {text}"),
+                    Act::Watch => {
+                        child.kill().expect("kill");
+                        child.wait().expect("keeper-cli ends");
+                        panic!("it asked: {text}")
+                    }
                 };
                 writeln!(master, "{answer}").expect("the answer");
             }
@@ -212,7 +221,19 @@ impl Device {
                 }
             }
         }
-        let status = child.wait().expect("keeper-cli ends");
+        drop(master);
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("keeper-cli") {
+                break status;
+            }
+            if started.elapsed() > LIMIT {
+                child.kill().expect("kill");
+                child.wait().expect("keeper-cli ends");
+                panic!("it did not end: {text}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         Run {
             code: status.code().unwrap_or(-1),
             text: text.replace("\r\n", "\n"),

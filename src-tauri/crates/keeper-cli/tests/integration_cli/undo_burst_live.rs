@@ -389,6 +389,9 @@ fn nothing_changes_without_a_yes() {
         assert_eq!(run.code, DRY, "{answer}: {}", run.text);
         assert!(run.text.contains("Nothing was changed."), "{}", run.text);
     }
+    // The terminal is closed at the question.
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Leave, || {});
+    assert_eq!(run.code, DRY, "{}", run.text);
     // A `yes` through a pipe is nobody's.
     for json in [false, true] {
         let run = scene.piped(&span, json, "yes\n");
