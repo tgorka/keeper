@@ -49,6 +49,9 @@ use super::{guard, theme, Out, Start};
 /// this long.
 const NUDGED: Duration = Duration::from_millis(100);
 
+/// How long the desktop may take to bring a window up.
+const COMES_WITHIN: Duration = Duration::from_secs(10);
+
 /// The script world in which keeper's page is asked for its scale.
 const WORLD: &str = "keeper-placement";
 
@@ -74,6 +77,14 @@ static FACED: LazyLock<watch::Sender<bool>> = LazyLock::new(watch::Sender::defau
 /// Whether the view is before the person, now and at each change.
 pub(crate) fn faced() -> watch::Receiver<bool> {
     FACED.subscribe()
+}
+
+/// Said each time the person presses a key or a button in the view.
+static TOUCHED: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
+
+/// Wakes each time the person presses something in the view.
+pub(crate) fn touched() -> watch::Receiver<()> {
+    TOUCHED.subscribe()
 }
 
 /// Whether the view can be laid inside keeper's window.
@@ -133,6 +144,7 @@ pub fn prepare(main: &WebView) -> bool {
         within: Cell::new(false),
         presses: RefCell::default(),
         keys: RefCell::default(),
+        raising: Cell::default(),
     });
     ground.connect();
     GROUND.with(|here| *here.borrow_mut() = Some(ground));
@@ -216,6 +228,23 @@ pub(crate) fn focus() {
     });
 }
 
+/// keeper's window is to come up over another program, which `act` does, on the
+/// GTK thread: what is held or typed there goes into no page, and the keyboard
+/// is in keeper's page, not in a conversation of the view's.
+pub(crate) fn raise(act: impl FnOnce() + Send + 'static) {
+    if !there() {
+        act();
+        return;
+    }
+    on_ground(move |ground| {
+        ground.main.grab_focus();
+        ground.wanted.set(false);
+        ground.raising.set(Some(Instant::now()));
+        ground.keys.borrow_mut().raised(Instant::now());
+        act();
+    });
+}
+
 /// Let the view's page write down what it holds; `written` is called once it
 /// did, or had its time, or when there is none. The page goes on.
 pub(crate) fn write_down(written: impl FnOnce() + Send + 'static) {
@@ -273,6 +302,8 @@ struct Ground {
     presses: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
     /// The keys that are down, and whose they are.
     keys: RefCell<Keys>,
+    /// When keeper brought up a window that has not had the focus since.
+    raising: Cell<Option<Instant>>,
 }
 
 /// What a key taken before the page does.
@@ -352,7 +383,12 @@ impl Ground {
         self.window
             .connect_unmap(clone!(@weak self as ground => move |_| ground.looked_at()));
         self.window
-            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
+            .connect_is_active_notify(clone!(@weak self as ground => move |window| {
+                if window.is_active() && ground.came() {
+                    ground.keys.borrow_mut().raised(Instant::now());
+                }
+                ground.looked_at();
+            }));
         self.window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();
@@ -366,6 +402,13 @@ impl Ground {
                 Propagation::Proceed
             }),
         );
+    }
+
+    /// The window that has the focus from now on is the one keeper brought up:
+    /// it may take the desktop a while, and only then do keys come here.
+    fn came(&self) -> bool {
+        let since = self.raising.take();
+        since.is_some_and(|since| since.elapsed() < COMES_WITHIN)
     }
 
     fn view(&self) -> Option<WebView> {
@@ -513,6 +556,7 @@ impl Ground {
 
     /// The person pressed in the view: the focus may follow, in this event.
     fn enters(self: &Rc<Self>) {
+        TOUCHED.send_replace(());
         self.entering.set(true);
         glib::idle_add_local_once(clone!(@weak self as ground => move || {
             ground.entering.set(false);
@@ -538,6 +582,7 @@ impl Ground {
         if !self.hears(event, Side::View) {
             return Propagation::Stop;
         }
+        TOUCHED.send_replace(());
         let act = taken(event.keyval(), event.state());
         // In its own window every key is the page's.
         let Some(act) = act.filter(|_| self.inside.get()) else {
@@ -611,8 +656,11 @@ impl Ground {
             self.on_screen() && up && self.window.is_active()
         } else {
             let own = self.own.borrow();
-            own.as_ref()
-                .is_some_and(|own| own.window.is_visible() && own.window.is_active())
+            // There is something in it to see: not a page on its way.
+            self.ready.get()
+                && own
+                    .as_ref()
+                    .is_some_and(|own| own.window.is_visible() && own.window.is_active())
         };
         FACED.send_if_modified(|was| std::mem::replace(was, faced) != faced);
     }
@@ -735,6 +783,7 @@ impl Ground {
         if window.is_visible() {
             return;
         }
+        self.raising.set(Some(Instant::now()));
         self.keys.borrow_mut().brought_up(Instant::now());
         let laid = self.laid.borrow();
         let stood = laid
@@ -751,6 +800,7 @@ impl Ground {
     /// before.
     fn presents(&self, window: &gtk::Window) {
         if !window.is_active() {
+            self.raising.set(Some(Instant::now()));
             self.keys.borrow_mut().brought_up(Instant::now());
         }
         window.present();
@@ -785,8 +835,12 @@ impl Ground {
             clone!(@weak self as ground => @default-return Propagation::Proceed,
                 move |_, event| ground.released(event, Side::View)),
         );
-        window
-            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
+        window.connect_is_active_notify(clone!(@weak self as ground => move |window| {
+            if window.is_active() && ground.came() {
+                ground.keys.borrow_mut().brought_up(Instant::now());
+            }
+            ground.looked_at();
+        }));
         window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();

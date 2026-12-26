@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +14,7 @@ struct Fake(Arc<Inner>);
 struct Inner {
     now: watch::Sender<Result<CompanionNeedsVm, OpError>>,
     rules: Mutex<Rules>,
-    pressed: mpsc::UnboundedSender<Option<Conversation>>,
+    pressed: mpsc::UnboundedSender<Opened>,
     data: tempfile::TempDir,
 }
 
@@ -37,10 +37,13 @@ impl Desk for Fake {
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.0.data.path().to_owned())
     }
-    fn pressed(&self, to: Option<Conversation>) {
-        let _ = self.0.pressed.send(to);
+    fn pressed(&self, to: Option<Conversation>, token: Option<String>) {
+        let _ = self.0.pressed.send((to, token));
     }
 }
+
+/// What a press opens, and the leave that came with it.
+type Opened = (Option<Conversation>, Option<String>);
 
 /// What the desktop was asked.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,27 +54,25 @@ enum Asked {
 
 struct Screen {
     asked: mpsc::UnboundedSender<Asked>,
-    presses: mpsc::UnboundedReceiver<u32>,
-    next: u32,
+    heard: mpsc::UnboundedReceiver<Heard>,
     works: watch::Receiver<bool>,
 }
 
 impl Notifier for Screen {
-    async fn show(&mut self, notice: &Notice) -> Option<u32> {
-        if !*self.works.borrow() {
-            return None;
+    async fn show(&mut self, ticket: u32, notice: &Notice) -> bool {
+        let works = *self.works.borrow();
+        if works {
+            let shown = Asked::Shown(ticket, notice.title.clone(), notice.body.clone());
+            let _ = self.asked.send(shown);
         }
-        self.next += 1;
-        let shown = Asked::Shown(self.next, notice.title.clone(), notice.body.clone());
-        let _ = self.asked.send(shown);
-        Some(self.next)
+        works
     }
-    async fn withdraw(&mut self, id: u32) {
-        let _ = self.asked.send(Asked::Withdrawn(id));
+    async fn withdraw(&mut self, ticket: u32) {
+        let _ = self.asked.send(Asked::Withdrawn(ticket));
     }
-    async fn pressed(&mut self) -> u32 {
-        match self.presses.recv().await {
-            Some(id) => id,
+    async fn heard(&mut self) -> Heard {
+        match self.heard.recv().await {
+            Some(heard) => heard,
             None => std::future::pending().await,
         }
     }
@@ -79,8 +80,8 @@ impl Notifier for Screen {
 
 struct Bench {
     fake: Fake,
-    opened: mpsc::UnboundedReceiver<Option<Conversation>>,
-    before: watch::Sender<Option<Conversation>>,
+    opened: mpsc::UnboundedReceiver<Opened>,
+    before: watch::Sender<Option<Front>>,
     works: watch::Sender<bool>,
     turn: u32,
     runs: Option<Running>,
@@ -88,7 +89,7 @@ struct Bench {
 
 struct Running {
     asked: mpsc::UnboundedReceiver<Asked>,
-    press: mpsc::UnboundedSender<u32>,
+    heard: mpsc::UnboundedSender<Heard>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -144,15 +145,18 @@ impl Bench {
             runs.task.abort();
         }
         let (say, asked) = mpsc::unbounded_channel();
-        let (press, presses) = mpsc::unbounded_channel();
+        let (hears, heard) = mpsc::unbounded_channel();
         let screen = Screen {
             asked: say,
-            presses,
-            next: 0,
+            heard,
             works: self.works.subscribe(),
         };
         let task = tokio::spawn(run(self.fake.clone(), screen, self.before.subscribe()));
-        self.runs = Some(Running { asked, press, task });
+        self.runs = Some(Running {
+            asked,
+            heard: hears,
+            task,
+        });
     }
 
     fn runs(&mut self) -> &mut Running {
@@ -170,6 +174,18 @@ impl Bench {
 
     fn rules(&self, tell: bool, titles: bool) {
         *self.fake.0.rules.lock().expect("rules") = Rules { tell, titles };
+    }
+
+    /// The person has this conversation before them, and saw it or not yet.
+    fn looks(&self, thread: &str, seen: bool) {
+        let at = at(thread);
+        self.before.send_replace(Some(Front { at, seen }));
+    }
+
+    fn press(&mut self, ticket: u32) {
+        let token = Some(format!("leave {ticket}"));
+        let pressed = Heard::Pressed { ticket, token };
+        self.runs().heard.send(pressed).expect("heard");
     }
 
     /// All that the desktop is asked from now until nothing goes on.
@@ -238,9 +254,9 @@ async fn many_at_once_are_one_notice() {
     assert_eq!(bench.asked().await, [one]);
     bench.waits(true, vec![asks(4)]);
     assert_eq!(bench.asked().await, []);
-    bench.runs().press.send(1).expect("pressed");
-    assert_eq!(bench.asked().await, []);
-    assert!(matches!(bench.opened.try_recv(), Ok(None)));
+    bench.press(1);
+    assert_eq!(bench.asked().await, [Asked::Withdrawn(1)]);
+    assert!(matches!(bench.opened.try_recv(), Ok((None, _))));
 }
 
 /// What is before the person is not told, then or later; a notice goes when
@@ -249,13 +265,13 @@ async fn many_at_once_are_one_notice() {
 #[tokio::test(start_paused = true)]
 async fn what_the_person_looks_at_is_not_told() {
     let mut bench = Bench::new();
-    bench.before.send_replace(Some(at("t1")));
+    bench.looks("t1", true);
     bench.waits(true, vec![asks(1), asks(2)]);
     assert_eq!(
         bench.asked().await,
         [shown(1, "“Plan t2” asks for approval")]
     );
-    bench.before.send_replace(Some(at("t2")));
+    bench.looks("t2", true);
     assert_eq!(bench.asked().await, [Asked::Withdrawn(1)]);
     bench.before.send_replace(None);
     assert_eq!(bench.asked().await, [], "they saw both");
@@ -269,7 +285,7 @@ async fn what_the_person_looks_at_is_not_told() {
         environment_id: "env-2".to_owned(),
         ..asks(6)
     };
-    bench.before.send_replace(Some(at("t6")));
+    bench.looks("t6", true);
     bench.waits(true, vec![need("t1", 5, ThreadNeeds::Approval), there]);
     assert_eq!(
         bench.asked().await,
@@ -334,12 +350,107 @@ async fn a_press_opens_the_conversation() {
     bench.works.send_replace(true);
     tokio::time::sleep(Duration::from_secs(26)).await;
     assert_eq!(bench.asked().await.len(), 1);
-    for id in [7, 1, 1] {
-        bench.runs().press.send(id).expect("pressed");
+    let ticket = 2; // The first was not shown.
+    for one in [7, ticket, ticket] {
+        bench.press(one);
     }
-    assert_eq!(bench.asked().await, [], "it waits still");
-    assert!(bench.opened.try_recv().expect("opened") == Some(at("t1")));
+    assert_eq!(
+        bench.asked().await,
+        [Asked::Withdrawn(ticket)],
+        "pressed, it goes; and is not told anew"
+    );
+    let (to, token) = bench.opened.try_recv().expect("opened");
+    assert!(to == Some(at("t1")) && token.as_deref() == Some("leave 2"));
     assert!(bench.opened.try_recv().is_err(), "no other");
+}
+
+/// A conversation keeper comes up at on its way to another was seen by nobody:
+/// its notice stays, and what is asked in it is told once they are past it.
+#[tokio::test(start_paused = true)]
+async fn what_they_only_pass_is_told() {
+    let mut bench = Bench::new();
+    bench.waits(true, vec![asks(1)]);
+    assert_eq!(bench.asked().await.len(), 1);
+    bench.looks("t1", false);
+    assert_eq!(bench.asked().await, [], "the notice stays");
+    bench.looks("t2", false);
+    bench.waits(true, vec![asks(1), asks(2)]);
+    assert_eq!(bench.asked().await, [], "they may be reading it");
+    bench.before.send_replace(None);
+    assert_eq!(
+        bench.asked().await,
+        [shown(2, "“Plan t2” asks for approval")]
+    );
+}
+
+/// Two requests in one conversation each have a notice, and the older one's
+/// stays while it waits.
+#[tokio::test(start_paused = true)]
+async fn an_older_request_keeps_its_notice() {
+    let mut bench = Bench::new();
+    let question = || need("t1", 1, ThreadNeeds::Question);
+    let approval = || need("t1", 2, ThreadNeeds::Approval);
+    bench.waits(true, vec![question()]);
+    bench.asked().await;
+    bench.waits(true, vec![question(), approval()]);
+    assert_eq!(
+        bench.asked().await,
+        [shown(2, "“Plan t1” asks for approval")]
+    );
+    bench.waits(true, vec![question()]);
+    assert_eq!(bench.asked().await, [Asked::Withdrawn(2)]);
+    bench.waits(true, Vec::new());
+    assert_eq!(bench.asked().await, [Asked::Withdrawn(1)]);
+}
+
+/// The one notice of many goes once each was seen or answered, however long
+/// one after another.
+#[tokio::test(start_paused = true)]
+async fn the_notice_of_many_goes_with_the_last_of_them() {
+    let mut bench = Bench::new();
+    bench.waits(true, (1..=4).map(asks).collect());
+    assert_eq!(bench.asked().await.len(), 1);
+    for thread in ["t1", "t2", "t3"] {
+        bench.looks(thread, true);
+        assert_eq!(bench.asked().await, [], "{thread}");
+    }
+    bench.waits(true, (1..=3).map(asks).collect());
+    assert_eq!(bench.asked().await, [Asked::Withdrawn(1)]);
+}
+
+/// A notice the desktop took and then did not show is told again, later.
+#[tokio::test(start_paused = true)]
+async fn a_lost_notice_is_told_again() {
+    let mut bench = Bench::new();
+    bench.waits(true, vec![asks(1)]);
+    assert_eq!(bench.asked().await.len(), 1);
+    bench.runs().heard.send(Heard::Lost(1)).expect("heard");
+    assert_eq!(bench.asked().await, [], "not at once");
+    tokio::time::sleep(Duration::from_secs(26)).await;
+    assert_eq!(
+        bench.asked().await,
+        [shown(2, "“Plan t1” asks for approval")]
+    );
+}
+
+/// The person disconnects: the notices go, and nothing of what was told stays,
+/// in the file or in memory. What was known until then is not told anew.
+#[tokio::test(start_paused = true)]
+async fn disconnected_all_is_forgotten() {
+    let mut bench = Bench::new();
+    let file = bench.fake.0.data.path().join("companion/told");
+    bench.waits(true, vec![asks(1)]);
+    assert_eq!(bench.asked().await.len(), 1);
+    assert!(file.exists());
+    forget(bench.fake.0.data.path().to_owned()).await;
+    assert_eq!(bench.asked().await, [Asked::Withdrawn(1)]);
+    assert!(!file.exists());
+    // Connected again, the same request is news.
+    bench.waits(true, vec![asks(1)]);
+    assert_eq!(
+        bench.asked().await,
+        [shown(2, "“Plan t1” asks for approval")]
+    );
 }
 
 #[test]
@@ -348,6 +459,7 @@ fn a_title_is_one_short_line() {
         ("Plan the picnic", "Plan the picnic"),
         ("a\nb\t c", "a b c"),
         ("a\u{202e}b\u{200b}\u{2066}c", "abc"),
+        ("a\u{ad}b\u{180e}c\u{fffa}d\u{e0041}e", "abcde"),
         (" \n", ""),
     ] {
         assert_eq!(line(title), is, "{title:?}");
@@ -385,12 +497,16 @@ mod on_a_bus {
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
-                .expect("dbus-daemon is installed (docs/linux.md)");
+                .expect("dbus-daemon, which these tests start themselves, is on the PATH");
             let mut address = String::new();
             let said = bus.stdout.take().expect("piped");
             std::io::BufReader::new(said)
                 .read_line(&mut address)
                 .expect("its address");
+            assert!(
+                !address.trim().is_empty(),
+                "dbus-daemon ended: has it its session.conf?"
+            );
             Self(bus, address.trim().to_owned())
         }
     }
@@ -415,6 +531,9 @@ mod on_a_bus {
         said: mpsc::UnboundedSender<Said>,
         closed: mpsc::UnboundedSender<u32>,
         next: u32,
+        /// Each notice is answered for only after this long.
+        slow: Duration,
+        clock: tokio::runtime::Handle,
     }
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -423,7 +542,7 @@ mod on_a_bus {
             self.can.clone()
         }
         #[allow(clippy::too_many_arguments)]
-        fn notify(
+        async fn notify(
             &mut self,
             _app: String,
             _replaces: u32,
@@ -434,6 +553,10 @@ mod on_a_bus {
             hints: std::collections::HashMap<String, OwnedValue>,
             expires: i32,
         ) -> u32 {
+            // Not on the runtime of the test: this runs on the bus's own thread.
+            let slow = self.slow;
+            let sleeps = async move { tokio::time::sleep(slow).await };
+            self.clock.spawn(sleeps).await.expect("slept");
             self.next += 1;
             let _ = self.said.send(Said {
                 id: self.next,
@@ -453,6 +576,12 @@ mod on_a_bus {
             id: u32,
             key: &str,
         ) -> zbus::Result<()>;
+        #[zbus(signal)]
+        async fn activation_token(
+            emitter: &SignalEmitter<'_>,
+            id: u32,
+            token: &str,
+        ) -> zbus::Result<()>;
     }
 
     struct Served {
@@ -462,6 +591,10 @@ mod on_a_bus {
     }
 
     async fn serve(bus: &Bus, can: &[&str]) -> Served {
+        serve_slowly(bus, can, Duration::ZERO).await
+    }
+
+    async fn serve_slowly(bus: &Bus, can: &[&str], slow: Duration) -> Served {
         let (say, said) = mpsc::unbounded_channel();
         let (close, closed) = mpsc::unbounded_channel();
         let service = Service {
@@ -469,6 +602,8 @@ mod on_a_bus {
             said: say,
             closed: close,
             next: 0,
+            slow,
+            clock: tokio::runtime::Handle::current(),
         };
         let connection = zbus::connection::Builder::address(bus.1.as_str())
             .and_then(|on| on.name("org.freedesktop.Notifications"))
@@ -490,12 +625,23 @@ mod on_a_bus {
             let on = SignalEmitter::new(&self.connection, path).expect("a path");
             Service::action_invoked(&on, id, key).await.expect("said");
         }
+
+        async fn leave(&self, id: u32, token: &str) {
+            let path = "/org/freedesktop/Notifications";
+            let on = SignalEmitter::new(&self.connection, path).expect("a path");
+            Service::activation_token(&on, id, token)
+                .await
+                .expect("said");
+        }
     }
 
-    async fn soon<T>(what: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(10), what)
-            .await
-            .expect("in time")
+    /// `$what` within a while; else the test says what it was waiting for.
+    macro_rules! soon {
+        ($what:expr) => {
+            tokio::time::timeout(Duration::from_secs(10), $what)
+                .await
+                .unwrap_or_else(|_| panic!("waited 10 s for `{}`", stringify!($what)))
+        };
     }
 
     fn notice() -> Notice {
@@ -508,46 +654,62 @@ mod on_a_bus {
         )
     }
 
-    /// A4-REQ-02: the notice has one action, itself; its press comes back, and
-    /// another action, another notice's number or another service's word does
-    /// not. Withdrawn it is closed.
+    fn pressed(ticket: u32, token: Option<&str>) -> Heard {
+        Heard::Pressed {
+            ticket,
+            token: token.map(str::to_owned),
+        }
+    }
+
+    async fn quiet(desktop: &mut Desktop) -> bool {
+        let heard = tokio::time::timeout(Duration::from_millis(300), desktop.heard());
+        heard.await.is_err()
+    }
+
+    /// A4-REQ-02: the notice has one action, itself; its press comes back, with
+    /// the desktop's leave to bring a window up, and another action, another
+    /// notice's number, leave or service's word does not. Withdrawn it is
+    /// closed.
     #[tokio::test]
     async fn a_press_comes_back_and_a_withdrawal_closes() {
         let bus = Bus::new();
         let mut served = serve(&bus, &["actions", "body", "body-markup"]).await;
         let mut desktop = Desktop::at(&bus.1);
-        let id = soon(desktop.show(&notice())).await.expect("shown");
-        let said = soon(served.said.recv()).await.expect("said");
-        assert_eq!(said.id, id);
+        assert!(soon!(desktop.show(71, &notice())));
+        let said = soon!(served.said.recv()).expect("said");
+        let id = said.id;
         assert_eq!(said.actions, ["default", "Open"], "and no button");
         assert_eq!(said.body, "“&lt;b&gt;a &amp; b” asks for approval");
         assert!(said.entry && said.expires == -1);
 
         served.press(id, "approve").await;
         served.press(id + 1, "default").await;
-        let quiet = tokio::time::timeout(Duration::from_millis(300), desktop.pressed()).await;
-        assert!(quiet.is_err());
+        assert!(quiet(&mut desktop).await);
+        served.leave(id, "a leave").await;
         served.press(id, "default").await;
-        assert_eq!(soon(desktop.pressed()).await, id);
-
-        let next = soon(desktop.show(&notice())).await.expect("shown");
-        soon(desktop.withdraw(next)).await;
-        assert_eq!(soon(served.closed.recv()).await, Some(next));
+        assert_eq!(soon!(desktop.heard()), pressed(71, Some("a leave")));
+        served.leave(id + 1, "another's").await;
+        served.press(id, "default").await;
+        assert_eq!(soon!(desktop.heard()), pressed(71, None));
+        soon!(desktop.withdraw(71));
+        assert_eq!(soon!(served.closed.recv()), Some(id));
+        served.press(id, "default").await;
+        assert!(quiet(&mut desktop).await, "it is gone");
 
         // The service begins anew and counts from one again: what it shows
         // under an old number is not keeper's.
-        let old = soon(desktop.show(&notice())).await.expect("shown");
+        assert!(soon!(desktop.show(72, &notice())));
+        let old = soon!(served.said.recv()).expect("said").id;
         served.connection.close().await.expect("gone");
         let mut again = serve(&bus, &["actions"]).await;
         again.press(old, "default").await;
-        let quiet = tokio::time::timeout(Duration::from_millis(300), desktop.pressed()).await;
-        assert!(quiet.is_err());
-        soon(desktop.withdraw(old)).await;
+        assert!(quiet(&mut desktop).await);
+        soon!(desktop.withdraw(72));
+        assert!(soon!(desktop.show(73, &notice())));
+        let new = soon!(again.said.recv()).expect("said").id;
+        again.press(new, "default").await;
+        assert_eq!(soon!(desktop.heard()), pressed(73, None));
         assert!(again.closed.try_recv().is_err());
-        let id = soon(desktop.show(&notice())).await.expect("shown");
-        assert_eq!(id, 1);
-        again.press(id, "default").await;
-        assert_eq!(soon(desktop.pressed()).await, id);
     }
 
     /// Without actions, and without markup, the notice still shows; with no
@@ -556,12 +718,51 @@ mod on_a_bus {
     async fn a_plain_desktop_shows_it_too() {
         let bus = Bus::new();
         let mut desktop = Desktop::at(&bus.1);
-        assert_eq!(soon(desktop.show(&notice())).await, None);
+        assert!(!soon!(desktop.show(1, &notice())));
         let mut served = serve(&bus, &["body"]).await;
-        assert_eq!(soon(desktop.show(&notice())).await, Some(1));
-        let said = soon(served.said.recv()).await.expect("said");
+        assert!(soon!(desktop.show(2, &notice())));
+        let said = soon!(served.said.recv()).expect("said");
         assert!(said.actions.is_empty());
         assert_eq!(said.body, "“<b>a & b” asks for approval");
+    }
+
+    /// A service that is slow to answer shows each notice once; its late answer
+    /// names the notice, so that a press of it is known, one that came before
+    /// the answer among them; and one taken back meanwhile is closed then.
+    #[tokio::test]
+    async fn a_slow_service_is_asked_once_and_its_answer_is_known() {
+        let bus = Bus::new();
+        let slow = Duration::from_secs(6);
+        let mut served = serve_slowly(&bus, &["actions"], slow).await;
+        let mut desktop = Desktop::at(&bus.1);
+        assert!(soon!(desktop.show(1, &notice())), "it may come yet");
+        // The number it will give: the press overtakes the answer.
+        served.press(1, "default").await;
+        let first = tokio::time::timeout(Duration::from_secs(5), desktop.heard()).await;
+        assert_eq!(
+            first,
+            Ok(pressed(1, None)),
+            "the press before the late answer"
+        );
+        assert_eq!(served.said.try_recv().expect("said").id, 1);
+
+        assert!(soon!(desktop.show(2, &notice())));
+        soon!(desktop.withdraw(2));
+        let heard = tokio::time::timeout(Duration::from_secs(5), desktop.heard()).await;
+        assert!(heard.is_err());
+        assert_eq!(soon!(served.closed.recv()), Some(2));
+        assert!(served.said.recv().await.is_some() && served.said.try_recv().is_err());
+    }
+
+    /// One that goes without an answer has shown nothing.
+    #[tokio::test]
+    async fn a_service_that_goes_has_lost_the_notice() {
+        let bus = Bus::new();
+        let served = serve_slowly(&bus, &["actions"], Duration::from_secs(600)).await;
+        let mut desktop = Desktop::at(&bus.1);
+        assert!(soon!(desktop.show(5, &notice())));
+        served.connection.close().await.expect("gone");
+        assert_eq!(soon!(desktop.heard()), Heard::Lost(5));
     }
 
     /// The whole of it: told, pressed, told of the next, and that one gone
@@ -575,13 +776,14 @@ mod on_a_bus {
         let before = bench.before.subscribe();
         let runs = tokio::spawn(run(bench.fake.clone(), Desktop::at(&bus.1), before));
         bench.waits(true, vec![asks(1)]);
-        let first = soon(served.said.recv()).await.expect("said");
+        let first = soon!(served.said.recv()).expect("said");
         served.press(first.id, "default").await;
-        assert!(soon(bench.opened.recv()).await == Some(Some(at("t1"))));
+        assert!(soon!(bench.opened.recv()) == Some((Some(at("t1")), None)));
+        assert_eq!(soon!(served.closed.recv()), Some(first.id));
         bench.waits(true, vec![asks(1), asks(2)]);
-        let second = soon(served.said.recv()).await.expect("said");
+        let second = soon!(served.said.recv()).expect("said");
         bench.waits(true, vec![asks(1)]);
-        assert_eq!(soon(served.closed.recv()).await, Some(second.id));
+        assert_eq!(soon!(served.closed.recv()), Some(second.id));
         runs.abort();
     }
 }

@@ -294,6 +294,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                     if lock(pairing).unwanted {
                         return false;
                     }
+                    let was = lock(pairing).place.clone();
                     if !page.ask().await {
                         lock(pairing).unwanted = true;
                         tracing::debug!("companion: the person did not sign the window in");
@@ -301,6 +302,11 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                     }
                     if !page.waits() {
                         tracing::debug!("companion: the window was signed in meanwhile");
+                        // A place asked for while they were asked was only noted.
+                        let place = lock(pairing).place.clone();
+                        if place != was {
+                            page.load(&place);
+                        }
                         return true;
                     }
                     page.sign_in(true).await

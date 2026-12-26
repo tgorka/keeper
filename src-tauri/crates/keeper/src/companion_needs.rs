@@ -44,14 +44,18 @@ pub fn companion_tell_set(state: State<'_, AppState>, on: bool) -> Result<(), Ip
 }
 
 /// keeper's window comes forward: the person pressed a notice whose
-/// conversation opens in it.
+/// conversation opens in it. What they held or typed in another program goes
+/// into no page of keeper's (INV-2).
 #[tauri::command]
 pub fn companion_forward(webview: tauri::Webview) -> Result<(), CoreError> {
     crate::core_ipc::admit_main(webview.label())?;
-    #[cfg(desktop)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use tauri::Manager as _;
-        crate::tray::show_main_window(webview.app_handle());
+        let app = webview.app_handle().clone();
+        keeper_companion_host::companion_window::raise(move || {
+            crate::tray::show_main_window(&app);
+        });
     }
     Ok(())
 }
@@ -94,7 +98,17 @@ mod told {
             DesktopPlatform.data_dir().ok()
         }
 
-        fn pressed(&self, to: Option<Conversation>) {
+        fn pressed(&self, to: Option<Conversation>, token: Option<String>) {
+            // Before the page is told: whichever window comes up uses it.
+            #[cfg(target_os = "linux")]
+            if let Some(token) = token {
+                let handed = move || crate::activation::hand_over(&token);
+                if let Err(error) = self.0.run_on_main_thread(handed) {
+                    tracing::warn!(%error, "companion: the desktop's leave was not taken");
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            drop(token);
             let (thread_id, environment_id) =
                 to.map(|to| (to.thread_id, to.environment_id)).unzip();
             let pressed = CompanionNeedPressVm {
@@ -129,7 +143,7 @@ mod told {
             #[cfg(target_os = "linux")]
             let notifier = keeper_companion_host::companion_notices::desktop::Desktop::default();
             #[cfg(target_os = "macos")]
-            let notifier = plain::Plain::default();
+            let notifier = plain::Plain;
             run(App(app), notifier, before_the_person()).await;
         });
     }
@@ -137,31 +151,26 @@ mod told {
     /// keeper's own way to a notice, which hears no press and takes none back.
     #[cfg(target_os = "macos")]
     mod plain {
-        use keeper_companion_host::companion_notices::{Notice, Notifier};
+        use keeper_companion_host::companion_notices::{Heard, Notice, Notifier};
         use keeper_core::platform::Platform as _;
         use keeper_core::vm::NotifyTarget;
 
         use crate::ipc::DesktopPlatform;
 
-        #[derive(Default)]
-        pub(super) struct Plain {
-            shown: u32,
-        }
+        pub(super) struct Plain;
 
         impl Notifier for Plain {
-            async fn show(&mut self, notice: &Notice) -> Option<u32> {
+            async fn show(&mut self, _: u32, notice: &Notice) -> bool {
                 let shown =
                     DesktopPlatform.notify(&notice.title, &notice.body, &NotifyTarget::None);
                 // The error is the system's; it quotes nothing of the notice.
-                if let Err(error) = shown {
+                if let Err(error) = &shown {
                     tracing::warn!(%error, "companion: a notice could not be shown");
-                    return None;
                 }
-                self.shown = self.shown.wrapping_add(1);
-                Some(self.shown)
+                shown.is_ok()
             }
             async fn withdraw(&mut self, _: u32) {}
-            async fn pressed(&mut self) -> u32 {
+            async fn heard(&mut self) -> Heard {
                 std::future::pending().await
             }
         }

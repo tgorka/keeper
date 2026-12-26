@@ -441,6 +441,9 @@ pub struct ThreadSnapshot {
     pub run_phase: RunPhase,
     pub last_error: Option<String>,
     pub pending: Option<PendingApproval>,
+    /// The ids of every request that waits for the person, of which a row names
+    /// one ([`ThreadRecord::request_id`]) and `pending` one.
+    pub waiting: Vec<String>,
     pub items: Vec<ThreadItem>,
 }
 

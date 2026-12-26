@@ -303,3 +303,30 @@ async fn watch_thread_decodes_snapshot_and_streams_recorded_text_deltas() {
     }
     panic!("thread watch socket stayed open after drop");
 }
+
+/// A4-REQ-01: every request that waits is named, not the one alone that the
+/// row shows; one that was answered is not.
+#[test]
+fn a_snapshot_names_every_request_that_waits() {
+    let frame = json!({
+        "kind": "snapshot",
+        "snapshotSequence": 7,
+        "projection": {
+            "thread": { "id": "t1" },
+            "runtimeRequests": [
+                { "id": "question", "kind": "user_input", "status": "pending" },
+                { "id": "approval", "kind": "command", "status": "pending" },
+                { "id": "answered", "kind": "command", "status": "resolved" },
+                { "kind": "command", "status": "pending" }
+            ],
+            "visibleTurnItems": [
+                { "position": 0, "item": { "id": "card", "type": "secret_request", "status": "waiting" } },
+                { "position": 1, "item": { "id": "given", "type": "secret_request", "status": "completed" } },
+                { "position": 2, "item": { "id": "tool", "type": "command_execution", "status": "waiting" } }
+            ],
+            "turnItems": [{ "id": "card", "type": "secret_request", "status": "waiting" }]
+        }
+    });
+    let snapshot = crate::decode::thread_snapshot("t1", &frame).expect("read");
+    assert_eq!(snapshot.waiting, ["approval", "card", "question"]);
+}

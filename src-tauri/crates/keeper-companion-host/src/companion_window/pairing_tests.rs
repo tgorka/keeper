@@ -180,6 +180,37 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!(page.codes_loaded(), 1);
 }
 
+/// A conversation chosen while the person is asked whether to sign in again,
+/// and the page signed in by itself meanwhile: it goes there all the same.
+#[tokio::test]
+async fn a_place_chosen_during_the_question_is_gone_to() {
+    struct Asks<'a>(&'a Mutex<Pairing>, Option<&'a str>, Mutex<Vec<Url>>);
+    impl Page for Asks<'_> {
+        fn load(&self, url: &Url) {
+            self.2.lock().expect("noted").push(url.clone());
+        }
+        fn waits(&self) -> bool {
+            false
+        }
+        async fn ask(&self) -> bool {
+            let place = self.1.map(at);
+            assert!(lock(self.0).wants_after(Duration::from_secs(60), place));
+            true
+        }
+        async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+            Ok(SignIn::AskFirst)
+        }
+    }
+    for (chosen, goes) in [(Some("/thread/t2"), vec![at("/thread/t2")]), (None, vec![])] {
+        let pairing = window("/thread/t1");
+        let page = Asks(&pairing, chosen, Mutex::default());
+        let mut stands = Stands::default();
+        stands.at(PAIR.to_owned(), Instant::now());
+        assert!(step(&pairing, &stands, &page).await);
+        assert_eq!(*page.2.lock().expect("noted"), goes);
+    }
+}
+
 /// keeper is not connected: no code, no dialog, and nothing loaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disconnected_companion_signs_nothing_in() {

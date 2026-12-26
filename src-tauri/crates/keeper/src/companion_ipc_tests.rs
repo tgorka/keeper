@@ -313,6 +313,9 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
             server.fail_next(method, error);
         }
         process.sign_in();
+        // Which requests the person was told of, in digests: gone as well.
+        let told = process.data_dir.path().join("companion/told");
+        std::fs::write(&told, "0".repeat(32)).expect("written");
         let answer = page(process, "main", DISCONNECT).await;
         match (&answer, reason) {
             (Ok(status), None) => assert_eq!(status["connected"], false, "{status}"),
@@ -320,6 +323,7 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
             _ => panic!("{reason:?}: {answer:?}"),
         }
         assert!(process.forgotten(), "{reason:?}");
+        assert!(!told.exists(), "{reason:?}");
         if reason.is_none() {
             // Whatever is left on this device: a keeper started later is told
             // that its window is a first one.

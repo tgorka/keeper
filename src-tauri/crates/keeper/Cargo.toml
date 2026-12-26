@@ -223,6 +223,10 @@ libc = "0.2"
 # `gtk::gio::AppInfo` for opening a source URI in the person's default handler
 # (`src/source_ipc.rs`). In the tree through Tauri; only the edge is new.
 gtk = { version = "0.18", features = ["v3_24"] }
+# The leave a notice's press brings to bring a window up under Wayland
+# (`src/activation.rs`'s audited function). In the tree through Tauri; only the
+# edge is new.
+gdkwayland-sys = "0.18"
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and

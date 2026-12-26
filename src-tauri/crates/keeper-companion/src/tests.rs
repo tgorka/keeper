@@ -1320,6 +1320,7 @@ async fn transcript_streams_redacted_snapshot_and_live_deltas() {
             run_phase: RunPhase::Running,
             last_error: None,
             pending: None,
+            waiting: Vec::new(),
             items: vec![
                 ThreadItem::Message {
                     id: "u1".to_owned(),
@@ -1449,6 +1450,7 @@ async fn transcript_counts_utf16_offsets_for_polish_and_emoji_chunks() {
             run_phase: RunPhase::Running,
             last_error: None,
             pending: None,
+            waiting: Vec::new(),
             items: Vec::new(),
         },
     );
@@ -1581,6 +1583,7 @@ async fn transcript_redacts_secret_split_across_two_chunks() {
             run_phase: RunPhase::Running,
             last_error: None,
             pending: None,
+            waiting: Vec::new(),
             items: Vec::new(),
         },
     );
@@ -1679,6 +1682,7 @@ async fn transcript_new_stream_after_idle_end_resets_even_with_lower_server_sequ
             run_phase: RunPhase::Idle,
             last_error: None,
             pending: None,
+            waiting: Vec::new(),
             items: Vec::new(),
         },
     );
@@ -1714,6 +1718,7 @@ async fn transcript_new_stream_after_idle_end_resets_even_with_lower_server_sequ
                 run_phase: RunPhase::Completed,
                 last_error: None,
                 pending: None,
+                waiting: Vec::new(),
                 items: vec![ThreadItem::Message {
                     id: "m-fresh".to_owned(),
                     role: Role::Model,
@@ -1762,6 +1767,7 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
             run_phase: RunPhase::Idle,
             last_error: None,
             pending: None,
+            waiting: Vec::new(),
             items: Vec::new(),
         },
     );
