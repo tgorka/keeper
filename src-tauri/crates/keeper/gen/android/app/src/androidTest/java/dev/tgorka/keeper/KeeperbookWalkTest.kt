@@ -395,8 +395,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   }
 
   /**
-   * keeper starts with no server within reach (`scripts/test-android.sh` cuts the way for `h1` and
-   * `h2`): the shelf shows what the device holds and says so, an old page and a new one are written.
+   * keeper starts with no server within reach (`scripts/test-android.sh` cuts the way for `h1`, each
+   * `h2` and `h5`): the shelf shows what the device holds and says so, an old page and a new one are written.
    */
   @Test
   fun h1_startedWithoutAServerOneWrites() {
@@ -447,6 +447,52 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     picture("train-7-old-page-again")
   }
 
+  /**
+   * Still without a server: two strokes and a box of text one right after the other, and keeper's
+   * process is killed with the last letter, `killAfter` milliseconds later if that is given. This case
+   * never answers; `h2l` looks for all three.
+   */
+  @Test
+  fun h2k_keeperIsKilledWithTheLastLetter() {
+    assumeNotNull(link)
+    val after = InstrumentationRegistry.getArguments().getString("killAfter")?.toLong() ?: 0
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    if (penOnly() == "\"true\"") touch("Pen only")
+    val paper = paper()
+    val tool = of("document.querySelector('[data-tool=text]')")
+    drawAt(paper, 0.5f, left = true)
+    drawAt(paper, 0.6f, left = true)
+    touch(tool)
+    val y = paper.top + paper.height() * 0.4f
+    touch(RectF(paper.centerX() - 1, y - 1, paper.centerX() + 1, y + 1))
+    until("a box", 5_000) { js("document.activeElement?.matches('$BOX')") == "true" }
+    instrumentation.sendStringSync(QUICK)
+    until("the last letter", 5_000) { js("document.querySelector('$BOX')?.innerText.trim()") == "\"$QUICK\"" }
+    if (after > 0) SystemClock.sleep(after)
+    Process.killProcess(Process.myPid())
+  }
+
+  @Test
+  fun h2l_bothStrokesAndTheTextAreThere() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    SystemClock.sleep(1_500)
+    picture("killed-1-started-again")
+    quickWorkIsThere()
+  }
+
+  private fun quickWorkIsThere() {
+    val paper = paper()
+    val found = listOf(0.5f, 0.6f).map { "stroke at $it: ${isAtTheLeft(paper, it)}" } + "text: ${says(QUICK)}"
+    assertTrue("$found", found.all { it.endsWith("true") })
+  }
+
   /** The server is back, and nobody opens anything: what waited goes by itself. */
   @Test
   fun h3_withTheServerBackItGoesByItself() {
@@ -468,6 +514,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("both on the shelf", 90_000) { tiles() == 2 }
     openFromTheShelf("Untitled 2")
     assertTrue("the new page's line", isAtTheLeft(paper(), 0.3f))
+    picture("killed-2-another-device")
+    quickWorkIsThere()
     touch("Shelf")
     until("the shelf") { has("New page", enabled = true) }
     openFromTheShelf("Untitled 1")
@@ -731,6 +779,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val QUICK = "quick"
     const val OFFLINE_SHELF = "Offline · Showing what is on this device"
     const val COLOURS =
       "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"

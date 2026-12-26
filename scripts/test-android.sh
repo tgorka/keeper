@@ -60,7 +60,7 @@ CASES=("$@")
 if [ ${#CASES[@]} -eq 0 ]; then
   while read -r name; do CASES+=("$name"); done < <(
     "$ADB" shell am instrument -w -r -e log true -e class "$CLASS" "$RUNNER" </dev/null |
-      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: test=//p' | sort -u
+      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: test=//p' | LC_ALL=C sort -u
   )
 fi
 [ ${#CASES[@]} -gt 0 ] || { echo "no cases found" >&2; exit 1; }
@@ -146,11 +146,18 @@ for name in "${CASES[@]}"; do
   fi
   # Started with no server within reach: the ways to this computer are cut and laid again.
   ways=""
-  if [[ "$name" =~ ^h[125]_ ]]; then
+  if [[ "$name" =~ ^h(1|2[kl]?|5)_ ]]; then
     ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk 'NF == 3 {print $2 "=" $3}')"
     "$ADB" reverse --remove-all </dev/null
   fi
   answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  if [ "$name" = h2k_keeperIsKilledWithTheLastLetter ]; then
+    for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
+    # It dies in the middle, so there is no answer: 1 is "it began", and any other word is a fault of its own.
+    grep -q "STATUS_CODE: -2" <<<"$answer" && { FAILED=$((FAILED + 1)); echo "FAIL  $name"; grep "stack=" <<<"$answer"; } ||
+      echo "done  $name ($((SECONDS - started)) s)"
+    continue
+  fi
   for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
