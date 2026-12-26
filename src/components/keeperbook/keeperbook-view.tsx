@@ -1,13 +1,20 @@
 /** Keeperbook's view: the shelf, or the page that is open over it. */
 import { useNoServer } from "@/hooks/use-no-server";
 import { useShellLayout } from "@/hooks/use-shell-layout";
-import { goToRootView } from "@/lib/go-to-view";
+import { goToRootView, goToView } from "@/lib/go-to-view";
 import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { usePaperTheme } from "./page";
 import { PageView } from "./page-view";
 import { KeeperbookShelf } from "./shelf";
-import { chooseDrive, editNote, keeperbookShelf, openShelfPage, setServer } from "./shelf-host";
+import { chooseDrive, editNote, keeperbookShelf, openShelfPage } from "./shelf-host";
 import { useSystemBack } from "./use-system-back";
+
+/** Where this device is told its agents server. Here, as a page's own window has no Settings. */
+const setServer = (): void => {
+  settingsUiStore.getState().revealSection("agents-server");
+  goToView("settings");
+};
 
 export default function KeeperbookView() {
   const page = useKeeperbook((state) => state.page);
