@@ -96,6 +96,78 @@ describe("the slot's place", () => {
   });
 });
 
+describe("a slot on the map's stone", () => {
+  const least = { width: 640, height: 420 };
+  let stone: HTMLElement;
+  beforeEach(async () => {
+    follower?.stop();
+    const root = document.getElementById("root") as HTMLElement;
+    root.innerHTML = '<div class="plane"><ul><li></li></ul></div>';
+    stone = root.querySelector("li") as HTMLElement;
+    slot = put("section", [350, 230, 685, 503], stone);
+    said = [];
+    follower = followSlot(slot, (place) => said.push(place), undefined, least);
+    follower.wants(true);
+    await frame();
+    expect(last(said)?.shown).toBe(true);
+  });
+
+  it.each([639, 200])("never shows the client %i px wide, nor too low", async (width) => {
+    boxes.set(slot, [350, 230, width, 503]);
+    resized();
+    await frame();
+    expect(last(said)).toMatchObject({ width, shown: false });
+    boxes.set(slot, [350, 230, 640, 419]);
+    resized();
+    await frame();
+    expect(last(said)?.shown).toBe(false);
+    boxes.set(slot, [350, 230, 640, 420]);
+    resized();
+    await frame();
+    expect(last(said)?.shown).toBe(true);
+  });
+
+  it("hides it while the stone lies under a file, or the map is sunk under the search", async () => {
+    const plane = stone.closest(".plane") as HTMLElement;
+    for (const [element, name] of [
+      [stone, "inert"],
+      [plane, "data-sunk"],
+    ] as const) {
+      element.setAttribute(name, "");
+      await frame();
+      expect(last(said)?.shown).toBe(false);
+      element.removeAttribute(name);
+      await frame();
+      expect(last(said)?.shown).toBe(true);
+    }
+  });
+
+  it("follows a stone that is laid elsewhere, though nothing on it changed its size", async () => {
+    boxes.set(slot, [320, 230, 685, 503]);
+    stone.style.left = "141px";
+    await frame();
+    expect(last(said)).toMatchObject({ x: 320, shown: true });
+  });
+
+  it("waits until the stone has risen, and not for what goes on for ever", async () => {
+    let running = [
+      { playState: "running", effect: { getComputedTiming: () => ({ endTime: 320 }) } },
+    ];
+    stone.getAnimations = () => running as unknown as Animation[];
+    resized();
+    await frame();
+    expect(last(said)?.shown).toBe(false);
+    // It asks again by itself: the end of an animation changes nothing on the page.
+    expect(frames).toHaveLength(1);
+    running = [
+      { playState: "running", effect: { getComputedTiming: () => ({ endTime: Infinity }) } },
+    ];
+    await frame();
+    expect(last(said)?.shown).toBe(true);
+    expect(frames).toHaveLength(0);
+  });
+});
+
 describe("something of keeper's over the slot", () => {
   beforeEach(async () => {
     follower?.wants(true);

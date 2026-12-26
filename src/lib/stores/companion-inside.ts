@@ -1,14 +1,18 @@
 /**
- * Where a conversation opens, and what the shell says of the view it opens in (AA/AD-1, AA/AD-4): here,
- * in the view the shell lays over keeper's own page, or in the companion's separate window.
+ * Where a conversation opens, and what the shell says of the view it opens in (AA/AD-1, AA/AD-4): in the
+ * view the shell lays over keeper's own page, which stands on the map's large stone (`stone`, D-122) or
+ * in the whole of keeper's window (`here`), or in the companion's separate window.
  *
  * {@link openCompanion} is the one way in, from the map, a row, the bar, a node or the pinned
- * conversation. A press may name the place, and the place named last is the next one's. "Here" is there
- * only in keeper's main window, which says so with {@link followCompanionInside}, and only where the
- * shell can make the view; anywhere else all stays as it was.
+ * conversation. A press may name the place, and the place named last is the next one's; from the map
+ * that is the stone, where it has the room. Inside keeper it opens only in the main window, which says
+ * so with {@link followCompanionInside}, and only where the shell can make the view; anywhere else all
+ * stays as it was.
  *
- * Nothing here loads T3's page again: the view is made once, and going to the map only hides it.
+ * Nothing here loads T3's page again: the view is made once. Between the stone and the whole window it
+ * is only laid elsewhere, and going to the map only hides it.
  */
+import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
@@ -25,6 +29,8 @@ import {
   NO_VIEW,
 } from "@/lib/ipc/companion-inside";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { CONVERSATION_PLACE_ID, openOnRiver } from "@/lib/places/requested-place";
+import { stoneRoom } from "@/lib/places/stone-room";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
 import { hiddenViews } from "@/lib/stores/hidden-views";
@@ -33,20 +39,29 @@ import {
   type PrimaryView,
   primaryViewStore,
   RIVER_VIEW,
+  usePrimaryView,
 } from "@/lib/stores/primary-view";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export { COMPANION_VIEW };
 
-export type CompanionWhere = "here" | "window";
+export type CompanionWhere = "stone" | "here" | "window";
 
 export const NOT_OPENED = "The conversation did not open.";
 
 /** What this device keeps of the companion view: each `false` until the person did it. */
-const KEPT = ["window", "folded", "pinnedFolded"] as const;
+const KEPT = ["window", "full", "folded", "pinnedFolded"] as const;
 type Kept = Record<(typeof KEPT)[number], boolean>;
 export const COMPANION_COOKIE = "keeper_companion_view";
-const FRESH: Kept = { window: false, folded: false, pinnedFolded: false };
+const FRESH: Kept = { window: false, full: false, folded: false, pinnedFolded: false };
+
+/** The map when it was measured last, and keeper's window then. */
+interface MeasuredRiver {
+  width: number;
+  height: number;
+  inWidth: number;
+  inHeight: number;
+}
 
 export interface CompanionInsideStore extends Kept {
   /** This page is keeper's main window, and it listens. */
@@ -66,6 +81,14 @@ export interface CompanionInsideStore extends Kept {
   needsAsked: number;
   /** The view of keeper's the person came from: shrinking goes back there. */
   cameFrom: PrimaryView | null;
+  /** There the conversation stood on the stone, and it does so again. */
+  fromStone: boolean;
+  /** It stands on the map's stone now. */
+  onStone: boolean;
+  /** In which of the two it stood last: its flag brings it back there. */
+  stood: "stone" | "here";
+  /** `null` until the map was drawn once: whether there is a stone for it nobody knows before. */
+  river: MeasuredRiver | null;
   /** The list stands over the view, in a window too narrow for both; nothing of that is kept. */
   peek: boolean;
 }
@@ -81,6 +104,10 @@ const START = {
   left: null,
   needsAsked: 0,
   cameFrom: null,
+  fromStone: false,
+  onStone: false,
+  stood: "here",
+  river: null,
   peek: false,
 } satisfies CompanionInsideStore;
 
@@ -94,8 +121,8 @@ const { getState, setState } = companionInsideStore;
 
 function keep(change: Partial<Kept>): void {
   setState(change);
-  const { window, folded, pinnedFolded } = getState();
-  persistFold(foldFlagsCookie(COMPANION_COOKIE, KEPT, { window, folded, pinnedFolded }));
+  const { window, full, folded, pinnedFolded } = getState();
+  persistFold(foldFlagsCookie(COMPANION_COOKIE, KEPT, { window, full, folded, pinnedFolded }));
 }
 
 /** The fold the person chose is remembered; in a window without the room for both, only for now. */
@@ -115,20 +142,48 @@ export function useOpensHere(): boolean {
   return useCompanionInside((s) => s.main) && made;
 }
 
+/** How large the map is now, said by its feed while it is drawn; it is remembered when it is not. */
+export const riverMeasured = ({ width, height }: { width: number; height: number }): void =>
+  setState({ river: { width, height, inWidth: innerWidth, inHeight: innerHeight } });
+
+/** Whether the map has the room for a conversation on its stone, by what keeper's window became since. */
+function stoneFits({ river }: Pick<CompanionInsideStore, "river">): boolean {
+  if (river === null || hiddenViews().includes(RIVER_VIEW)) return false;
+  const width = river.width + innerWidth - river.inWidth;
+  const height = river.height + innerHeight - river.inHeight;
+  return stoneRoom({ width, height }) !== null;
+}
+
+type Forms = Pick<CompanionInsideStore, "window" | "full" | "river">;
+
+/** From the map the stone, until the person chose the whole window; from anywhere else that. */
+const insideForm = (state: Forms, view: PrimaryView): "stone" | "here" =>
+  view === RIVER_VIEW && !state.full && stoneFits(state) ? "stone" : "here";
+
 /** Where a press that names no place opens a conversation now. */
 export const companionWhere = (): CompanionWhere =>
-  opensHere() && !getState().window ? "here" : "window";
+  opensHere() && !getState().window
+    ? insideForm(getState(), primaryViewStore.getState().view)
+    : "window";
 
 /** Whether the separate window was the last choice that came to something: what a refusal goes back to. */
 let confirmed = false;
 /** The presses on the separate window that are not answered yet. */
 const asked = new Set<symbol>();
 
-/** A press chose the view here: that stands for the next one, whatever is still on its way. */
-function chooseHere(): void {
+/** Where in keeper the conversation is on the screen now. */
+export const standsNow = (): "stone" | "here" => (getState().onStone ? "stone" : "here");
+
+/**
+ * A press chose the view inside keeper: that stands for the next one, whatever is still on its way. So does
+ * which of its two places it named, when that is another than the one the person looks at.
+ */
+function chooseInside(where: "stone" | "here", conversation: boolean): void {
   asked.clear();
   confirmed = false;
-  keep({ window: false });
+  const { view } = primaryViewStore.getState();
+  const there = where === "stone" ? getState().onStone : view === COMPANION_VIEW;
+  keep({ window: false, ...(conversation && !there ? { full: where === "here" } : {}) });
 }
 
 /**
@@ -162,18 +217,40 @@ export async function chooseWindow(open: () => Promise<boolean>): Promise<boolea
 export const inClient = (): boolean => {
   const { state, place } = getState().vm;
   const stands = place === "inside" && (state === "ready" || state === "starting");
-  return stands && primaryViewStore.getState().view === COMPANION_VIEW;
+  const { view } = primaryViewStore.getState();
+  return stands && (view === COMPANION_VIEW || (view === RIVER_VIEW && getState().onStone));
 };
 
-/** The place a press may choose instead; `null` where there is only the separate window. */
-export function useOtherPlace(): CompanionWhere | null {
+const NO_PLACES: readonly CompanionWhere[] = [];
+
+/** The places a press does not take, the likeliest first; `at` is what it takes. */
+const othersThan = (at: CompanionWhere, state: Forms): readonly CompanionWhere[] => {
+  const inside: CompanionWhere[] = stoneFits(state) ? ["stone", "here"] : ["here"];
+  // From the stone the whole window is one key away, and the separate window is not.
+  const all: CompanionWhere[] = at === "stone" ? ["window", ...inside] : [...inside, "window"];
+  return all.filter((one) => one !== at);
+};
+
+/** As {@link useOtherPlaces}, for a menu that is made at its press. */
+export const otherPlaces = (at: CompanionWhere = companionWhere()): readonly CompanionWhere[] =>
+  opensHere() ? othersThan(at, getState()) : NO_PLACES;
+
+/** The places a press may choose instead; none where there is only the separate window. */
+export function useOtherPlaces(): readonly CompanionWhere[] {
   const here = useOpensHere();
+  const view = usePrimaryView();
   const window = useCompanionInside((s) => s.window);
-  return !here ? null : window ? "here" : "window";
+  const full = useCompanionInside((s) => s.full);
+  const river = useCompanionInside((s) => s.river);
+  return useMemo(() => {
+    const state = { window, full, river };
+    return here ? othersThan(window ? "window" : insideForm(state, view), state) : NO_PLACES;
+  }, [here, view, window, full, river]);
 }
 
 export const PLACE_WORDS: Record<CompanionWhere, string> = {
-  here: "Open here",
+  stone: "Open on the stone",
+  here: "Open in full screen",
   window: "Open in a separate window",
 };
 
@@ -186,6 +263,32 @@ function show(): void {
   leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW));
 }
 
+/** The stone was asked for anew: what a visit kept of it is not what the person wants there now. */
+let anew = false;
+
+/** Whether the stone stands for a press, and not for a step back: asked once, as it comes to stand. */
+export function stoneAnew(): boolean {
+  const now = anew;
+  anew = false;
+  return now;
+}
+
+function toStone(): void {
+  // One that stands there already holds the view, and stays.
+  anew = !getState().onStone;
+  if (openOnRiver(CONVERSATION_PLACE_ID)) return;
+  anew = false;
+  show();
+}
+
+const goTo = (where: "stone" | "here"): void => (where === "stone" ? toStone() : show());
+
+/** The conversation came to stand on the stone; the answer says that it stands there no more. */
+export function standOnStone(): () => void {
+  setState({ onStone: true, stood: "stone" });
+  return () => setState({ onStone: false });
+}
+
 /** T3 keeps a draft it was given, and the person may have changed it: it is never written there twice. */
 function withoutDraft(target: CompanionTarget | null): CompanionTarget | null {
   if (target === null) return null;
@@ -195,7 +298,12 @@ function withoutDraft(target: CompanionTarget | null): CompanionTarget | null {
 
 let turn = 0;
 
-async function goInside(target: CompanionTarget, enters: boolean): Promise<boolean> {
+/** `where` is `null` where the view is on the screen already. */
+async function goInside(
+  target: CompanionTarget,
+  enters: boolean,
+  where: "stone" | "here" | null,
+): Promise<boolean> {
   turn += 1;
   const mine = turn;
   const named = names(target);
@@ -209,7 +317,7 @@ async function goInside(target: CompanionTarget, enters: boolean): Promise<boole
   // The list that covered the last one does not cover this.
   donePicking();
   // Only now: a view that comes up with nothing on its way asks for the companion as it was.
-  show();
+  if (where !== null) goTo(where);
   try {
     const opened = await companionInsideOpen(target);
     if (mine === turn) {
@@ -247,20 +355,27 @@ export async function openCompanion(
   { where, enters = true }: CompanionOpening = {},
 ): Promise<boolean> {
   if (!opensHere()) return await companionOpen(target);
-  if ((where ?? companionWhere()) === "window") {
+  // The companion itself, with its list, is the whole window's; the stone is for a conversation.
+  const by = companionWhere();
+  const at = where ?? (by === "stone" && !names(target) ? "here" : by);
+  if (at === "window") {
     return where === undefined
       ? await companionOpen(target)
       : await chooseWindow(() => companionOpen(target));
   }
-  if (where !== undefined) chooseHere();
+  if (where !== undefined) chooseInside(at, names(target));
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
   if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
-    show();
+    goTo(at);
     return true;
   }
-  return await goInside(target, enters);
+  return await goInside(target, enters, at);
 }
+
+/** A step back to a stone brings the conversation that stood on it: asked for once, and no draft with it. */
+export const standAgain = (target: CompanionTarget): Promise<boolean> =>
+  goInside(target, false, null);
 
 /** Say nothing of a refusal: the view the person looks at says it already. */
 export const inView = (opening: Promise<boolean>): void => void opening.catch(() => false);
@@ -270,11 +385,12 @@ export function bringBack(): Promise<boolean> {
   const { vm, last, refusal } = getState();
   // What was refused never reached the view, and its draft goes along again. With nothing named the
   // shell goes back to the conversation that was there.
-  if (vm.threadId === null || refusal !== null) return openCompanion(last ?? {}, { where: "here" });
+  const where = standsNow();
+  if (vm.threadId === null || refusal !== null) return openCompanion(last ?? {}, { where });
   const { threadId, environmentId } = vm;
   return openCompanion(
     { threadId, ...(environmentId === null ? {} : { environmentId }) },
-    { where: "here" },
+    { where },
   );
 }
 
@@ -299,19 +415,48 @@ const goBackTo = (view: PrimaryView | null): void => {
 /** To the map, which stands where it was left; the view is hidden and keeps its page. */
 export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
 
-/** Put the companion away: back to the view the person came from. Its agents work on. */
-export const shrinkCompanion = (): void => goBackTo(getState().cameFrom);
+/**
+ * Out of the whole window, back to exactly where the person came from: the stone, or the view they were in.
+ * `inside`: the keyboard is in the client, and stays there where the client does.
+ */
+export function shrinkCompanion(inside = false): void {
+  const { cameFrom, fromStone } = getState();
+  if (!fromStone) {
+    goBackTo(cameFrom);
+    return;
+  }
+  keep({ full: false });
+  setState({ enters: inside });
+  toStone();
+}
 
-/** The companion again as it was, wherever its conversations open: the view says where that is. */
-export const returnToCompanion = (): void => show();
+/** The companion in the whole window as it was, wherever its conversations open: the view says where that is. */
+export const showCompanion = (): void => show();
+
+/** From the stone to the whole window: the next press on the map opens there, until they go back. */
+export function fillWindow(inside = false): void {
+  if (getState().onStone) {
+    keep({ full: true });
+    setState({ enters: inside });
+  }
+  show();
+}
+
+/** What its flag does: the conversation put away stands again where it stood last. */
+export const returnToCompanion = (): void => {
+  const state = getState();
+  goTo(state.stood === "stone" && stoneFits(state) ? "stone" : "here");
+};
 
 /** One key for both ways (AA/AD-8): it answers nothing in the companion, as Escape would. */
-export const toggleCompanion = (): void =>
-  primaryViewStore.getState().view === COMPANION_VIEW ? shrinkCompanion() : show();
+export const toggleCompanion = (inside = false): void =>
+  primaryViewStore.getState().view === COMPANION_VIEW
+    ? shrinkCompanion(inside)
+    : fillWindow(inside);
 
 /** It stands somewhere out of sight, with its conversation and its draft. */
 export const useShrunk = (): boolean =>
-  useCompanionInside((s) => s.vm.state !== "none" && s.vm.place === "inside");
+  useCompanionInside((s) => s.vm.state !== "none" && s.vm.place === "inside" && !s.onStone);
 
 const held = new Set<string>();
 let released: (() => void) | null = null;
@@ -392,7 +537,9 @@ export function followCompanionInside(): () => void {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
       if (!shrink) setState({ left: { back }, enters: false });
-      else if (primaryViewStore.getState().view === COMPANION_VIEW) shrinkCompanion();
+      else if (primaryViewStore.getState().view === COMPANION_VIEW || getState().onStone) {
+        toggleCompanion(true);
+      }
     });
     if (!live) {
       unlisten();
@@ -403,14 +550,18 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     // What was heard meanwhile is newer.
     if (!heard) setState({ vm });
-    if (getState().vm.state !== "none" && primaryViewStore.getState().view !== COMPANION_VIEW) {
+    const stands = primaryViewStore.getState().view === COMPANION_VIEW || getState().onStone;
+    if (getState().vm.state !== "none" && !stands) {
       await companionInsidePlace({ x: 0, y: 0, width: 0, height: 0, shown: false });
     }
   };
   follow().catch(logFailure("companion.inside.follow"));
   const offKeys = followKeys();
   const offView = primaryViewStore.subscribe(({ view }, before) => {
-    if (view === COMPANION_VIEW && before.view !== view) setState({ cameFrom: before.view });
+    if (view === COMPANION_VIEW && before.view !== view) {
+      const fromStone = before.view === RIVER_VIEW && getState().onStone;
+      setState({ cameFrom: before.view, fromStone, stood: "here" });
+    }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
   });
   return () => {
@@ -425,6 +576,7 @@ export function followCompanionInside(): () => void {
 /** Test-only: as a window that has heard nothing. */
 export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore> = {}): void {
   turn += 1;
+  anew = false;
   asked.clear();
   confirmed = state.window ?? false;
   setState({ ...START, ...state });

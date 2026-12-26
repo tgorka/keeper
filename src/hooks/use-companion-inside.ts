@@ -1,7 +1,8 @@
 /**
  * keeper's main window says that the companion's client can stand in it, and hears the view the shell
- * lays there (AA/AD-7). Shift+F11 puts the companion away and brings it back; inside its client the shell
- * hears that key. Where the shell cannot make the view, nothing is asked of it.
+ * lays there (AA/AD-7). Shift+F11 gives the companion the whole window and takes the person back to where
+ * they were; inside its client the shell hears that key, and the keyboard then stays in the client.
+ * Where the shell cannot make the view, nothing is asked of it.
  */
 import { useEffect } from "react";
 import { useMedia } from "@/hooks/use-media";

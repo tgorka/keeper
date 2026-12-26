@@ -1,7 +1,7 @@
 /**
  * The slot T3's client stands in: opaque and empty while the client is there, for nothing of keeper's is
- * drawn over a native view; else a sentence and one thing to do. It knows nothing of what stands around
- * it, so another place of keeper's can host it, one at a time.
+ * drawn over a native view; else a sentence and one thing to do. The whole window and the map's stone
+ * (`stone-face.tsx`) host it, one at a time; what it says does not depend on which.
  */
 import { Loader2, Unplug } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useRef } from "react";
@@ -13,14 +13,16 @@ import {
   bringBack,
   companionInsideStore,
   entered,
+  fillWindow,
   inView,
   onceReleased,
   openCompanion,
+  standsNow,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
 import { toCompanionSettings } from "./settings-door";
-import { useCompanionSlot } from "./slot";
-import { type SlotAct, type SlotSays, slotSays } from "./slot-says";
+import { type Least, useCompanionSlot } from "./slot";
+import { type SlotAct, type SlotSays, slotSays, TOO_SMALL } from "./slot-says";
 
 const toClient = () => void companionInsideFocus().catch(logFailure("companion.inside.focus"));
 
@@ -56,14 +58,18 @@ function act(id: SlotAct): void {
         // It asks how T3 Code is and starts nothing; what the person wanted opens once it answers.
         const well = companionStore.getState().status?.connected === true;
         const { vm, last } = companionInsideStore.getState();
-        if (well && vm.state !== "ready") inView(openCompanion(last ?? {}, { where: "here" }));
+        const where = standsNow();
+        if (well && vm.state !== "ready") inView(openCompanion(last ?? {}, { where }));
       }, logFailure("companion.look"));
       return;
     case "back":
       inView(bringBack());
       return;
     case "here":
-      inView(openCompanion({}, { where: "here" }));
+      inView(openCompanion({}, { where: standsNow() }));
+      return;
+    case "full":
+      fillWindow();
   }
 }
 
@@ -94,7 +100,17 @@ function Says({ says }: { says: SlotSays }) {
   );
 }
 
-export function CompanionSlot({ ref }: { ref?: Ref<CompanionSlotHandle> }) {
+export interface CompanionSlotProps {
+  ref?: Ref<CompanionSlotHandle>;
+  /** Only the whole window brings the companion back by itself; the stone stands for one that is there. */
+  brings?: boolean;
+  /** Something of the host's own stands where the client does. */
+  taken?: boolean;
+  /** In less than this it is not shown, and says so. */
+  least?: Least;
+}
+
+export function CompanionSlot({ ref, brings = true, taken = false, least }: CompanionSlotProps) {
   const slot = useRef<HTMLElement>(null);
   const vm = useCompanionInside((s) => s.vm);
   const opening = useCompanionInside((s) => s.opening);
@@ -103,8 +119,10 @@ export function CompanionSlot({ ref }: { ref?: Ref<CompanionSlotHandle> }) {
   const enters = useCompanionInside((s) => s.enters);
   const on = useCompanion((s) => s.on);
   const status = useCompanion((s) => s.status);
-  const says = slotSays({ vm, opening, refusal, window }, { on, status });
-  const shown = useCompanionSlot(slot, says === null);
+  const said = slotSays({ vm, opening, refusal, window }, { on, status });
+  const { shown, small } = useCompanionSlot(slot, said === null && !taken, least);
+  // Why there is none at all comes before why it is not seen.
+  const says = said ?? (small ? TOO_SMALL : null);
   useOwnFocus();
   useImperativeHandle(
     ref,
@@ -140,10 +158,10 @@ export function CompanionSlot({ ref }: { ref?: Ref<CompanionSlotHandle> }) {
   const well = on === true && status?.connected === true;
   const ask = useCallback(() => inView(openCompanion()), []);
   useEffect(() => {
-    if (!idle || !well || asked.current) return;
+    if (!brings || !idle || !well || asked.current) return;
     asked.current = true;
     ask();
-  }, [idle, well, ask]);
+  }, [brings, idle, well, ask]);
 
   return (
     <section

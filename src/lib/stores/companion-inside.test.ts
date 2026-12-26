@@ -1,6 +1,8 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { homeVm } from "@/test/home-vm";
 import { type InsideFake, insideFake } from "../../../dev/companion-inside-fixture";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "./capabilities";
 import {
@@ -8,15 +10,24 @@ import {
   COMPANION_VIEW,
   chooseWindow,
   companionInsideStore,
+  companionWhere,
   detachCompanion,
   followCompanionInside,
+  inClient,
   onceReleased,
   openCompanion,
   opensHere,
+  otherPlaces,
   resetCompanionInsideForTest,
+  returnToCompanion,
+  riverMeasured,
+  showCompanion,
   shrinkCompanion,
+  standOnStone,
+  stoneAnew,
   toggleCompanion,
 } from "./companion-inside";
+import { homeStore } from "./hidden-views";
 import { openPinnedConversation, resetPinnedCompanionForTest } from "./pinned-companion";
 import { primaryViewStore, RIVER_VIEW } from "./primary-view";
 
@@ -191,6 +202,205 @@ describe("going away and coming back", () => {
     await follow();
     await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
     expect(state().vm.threadId).toBe("t-2");
+  });
+});
+
+describe("the map's stone", () => {
+  const measured = (width: number, height = 910) => riverMeasured({ width, height });
+  const place = () => requestedPlaceStore.getState();
+  let leaves = () => {};
+  /** The map stands on it for the request, as the river does. */
+  const stands = () => {
+    expect(place().placeId).toBe("conversation");
+    leaves = standOnStone();
+  };
+  const full = () => document.cookie.includes("full%3A1");
+  beforeEach(() => {
+    resetRequestedPlaceForTest();
+    measured(1368);
+  });
+  afterEach(() => leaves());
+
+  it("takes what is opened from the map where it has the room, and the whole window else", async () => {
+    await follow();
+    measured(1239);
+    expect(companionWhere()).toBe("here");
+    measured(1368, 779);
+    expect(companionWhere()).toBe("here");
+    measured(1240, 780);
+    expect(companionWhere()).toBe("stone");
+    await openCompanion({ threadId: "t-1" });
+    expect(view()).toBe(RIVER_VIEW);
+    stands();
+    expect(fake.vm().threadId).toBe("t-1");
+
+    leaves();
+    primaryViewStore.setState({ view: "files" });
+    expect(companionWhere()).toBe("here");
+    await openCompanion({ threadId: "t-2" });
+    expect(view()).toBe(COMPANION_VIEW);
+    shrinkCompanion();
+    expect(view()).toBe("files");
+    // Nothing of that was a choice: from the map it is the stone still.
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    expect(companionWhere()).toBe("stone");
+  });
+
+  it("is no place before the map was drawn, or in a home that hides it", async () => {
+    resetCompanionInsideForTest();
+    await follow();
+    expect(companionWhere()).toBe("here");
+    expect(otherPlaces()).toEqual(["window"]);
+    measured(1368);
+    expect(otherPlaces()).toEqual(["window", "here"]);
+    homeStore.setState({ home: homeVm({ hiddenViews: [RIVER_VIEW] }) });
+    expect(companionWhere()).toBe("here");
+    homeStore.setState({ home: null });
+  });
+
+  it("knows its room when keeper's window changed while another view stood", async () => {
+    await follow();
+    const was = window.innerWidth;
+    window.innerWidth = was - 200;
+    primaryViewStore.setState({ view: "files" });
+    expect(otherPlaces()).toEqual(["window"]);
+    window.innerWidth = was;
+    expect(otherPlaces()).toEqual(["stone", "window"]);
+  });
+
+  it("goes there and back with one key, and the page is loaded once", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    stands();
+    const { seq } = place();
+    toggleCompanion();
+    expect(view()).toBe(COMPANION_VIEW);
+    expect(state()).toMatchObject({ fromStone: true, enters: false });
+    expect(full()).toBe(true);
+    leaves();
+    toggleCompanion();
+    expect(view()).toBe(RIVER_VIEW);
+    expect(place()).toEqual({ placeId: "conversation", seq: seq + 1 });
+    expect(full()).toBe(false);
+    expect(fake.loads()).toBe(1);
+    expect(fake.calls.filter(({ command }) => command === "open")).toHaveLength(1);
+  });
+
+  it("keeps the keyboard in the client that said the key, both ways, and in keeper else", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" }, { enters: false });
+    stands();
+    fake.leave({ shrink: true });
+    await vi.waitFor(() => expect(view()).toBe(COMPANION_VIEW));
+    expect(state().enters).toBe(true);
+    leaves();
+    companionInsideStore.setState({ enters: false });
+    fake.leave({ shrink: true });
+    await vi.waitFor(() => expect(view()).toBe(RIVER_VIEW));
+    expect(state().enters).toBe(true);
+    // To a view without the client the keyboard goes to keeper, as before.
+    companionInsideStore.setState({ enters: false });
+    primaryViewStore.setState({ view: "files" });
+    toggleCompanion();
+    fake.leave({ shrink: true });
+    await vi.waitFor(() => expect(view()).toBe("files"));
+    expect(state().enters).toBe(false);
+  });
+
+  it("is where its flag brings it back, when it stood there last", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    stands();
+    leaves();
+    const { seq } = place();
+    returnToCompanion();
+    expect(view()).toBe(RIVER_VIEW);
+    expect(place().seq).toBe(seq + 1);
+    // From the menu it is the whole window's, and so it is for the flag then.
+    showCompanion();
+    shrinkCompanion();
+    returnToCompanion();
+    expect(view()).toBe(COMPANION_VIEW);
+  });
+
+  it("is come back to from the whole window however that was reached", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    stands();
+    showCompanion();
+    expect(state().fromStone).toBe(true);
+    // Not a choice of the whole window for the next one.
+    expect(full()).toBe(false);
+    leaves();
+    shrinkCompanion();
+    expect(view()).toBe(RIVER_VIEW);
+    expect(place().placeId).toBe("conversation");
+  });
+
+  it("is chosen by name, and so is the whole window, for the next one", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    expect(full()).toBe(true);
+    shrinkCompanion();
+    expect(companionWhere()).toBe("here");
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
+    expect(full()).toBe(false);
+    expect(view()).toBe(RIVER_VIEW);
+    expect(companionWhere()).toBe("stone");
+  });
+
+  it("is not for the companion itself: its list is the whole window's", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    stands();
+    await openCompanion();
+    expect(view()).toBe(COMPANION_VIEW);
+  });
+
+  it("keeps where the person is when a conversation is refused", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    stands();
+    fake.handlers.companion_inside_open = () =>
+      Promise.reject({
+        code: "UNAVAILABLE",
+        reason: "asleep",
+        message: "Asleep.",
+        retryable: true,
+      });
+    await expect(openCompanion({ threadId: "t-2" })).rejects.toMatchObject({ message: "Asleep." });
+    expect(view()).toBe(RIVER_VIEW);
+    expect(state()).toMatchObject({ onStone: true, full: false, refusal: null });
+  });
+
+  it("tells a press from a step back, once", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    expect(stoneAnew()).toBe(true);
+    expect(stoneAnew()).toBe(false);
+    stands();
+    // It stands there already: the next one that comes to stand may be a step back.
+    await openCompanion({ threadId: "t-2" });
+    expect(stoneAnew()).toBe(false);
+  });
+
+  it("has the person in the client in all three, by what stands on the screen", async () => {
+    await follow();
+    expect(inClient()).toBe(false);
+    await openCompanion({ threadId: "t-1" });
+    expect(inClient()).toBe(false);
+    stands();
+    expect(inClient()).toBe(true);
+    showCompanion();
+    expect(inClient()).toBe(true);
+    leaves();
+    shrinkCompanion();
+    expect(inClient()).toBe(false);
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    expect(inClient()).toBe(true);
+    await detachCompanion();
+    await vi.waitFor(() => expect(state().vm.place).toBe("window"));
+    expect(inClient()).toBe(false);
   });
 });
 
