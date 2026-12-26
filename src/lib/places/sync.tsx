@@ -22,7 +22,7 @@ import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type FollowedOf, followedStore, LateConnections, readingWith, SAID_MS } from "./followed";
-import { SYNC_SIGN } from "./later";
+import { loadingPlace, SYNC_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
@@ -193,7 +193,7 @@ interface SyncStands {
   followed?: FollowedOf | null;
 }
 
-/** `null` where this device keeps no drive in step with a server. */
+/** `null` where this device keeps no drive in step with a server; until that is known it says that it is loading. */
 export function syncVm(
   read: SyncRead,
   runs: readonly SyncRun[],
@@ -201,7 +201,10 @@ export function syncVm(
   { at = [], settings = null, of = null, followed = null }: SyncStands = {},
 ): PlaceVm | null {
   const { vm, failed } = read;
-  if (vm === null ? failed === null : vm.domains.length === 0) return null;
+  if (vm === null && failed === null) {
+    return { ...loadingPlace(SYNC_SIGN), folders: stonesOf(at, []) };
+  }
+  if (vm?.domains.length === 0) return null;
   const drives = listedDrives(read);
   const now = runsIn(runs, of);
   const able = (vm?.domains ?? [])

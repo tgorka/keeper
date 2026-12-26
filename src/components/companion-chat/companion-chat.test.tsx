@@ -555,8 +555,9 @@ describe("CompanionChat (story 2.4)", () => {
 
     await waitFor(() => {
       expect(screen.getByText("First streamed paragraph.")).toBeInTheDocument();
+      // It follows in an effect, which may come after the text is in the page.
+      expect(timeline.scrollTop).toBe(800);
     });
-    expect(timeline.scrollTop).toBe(800);
     expect(screen.queryByTestId("companion-chat-scroll-bottom")).toBeNull();
 
     // User scrolls up away from the bottom.
