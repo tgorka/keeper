@@ -110,8 +110,8 @@ export const WAYS_BACK = pressedPart("the lists", () => import("./places/ways-ba
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
 export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));
 
-/** What a stone is filtered with: its magnifier loads it. */
-export const FACE_FILTER = pressedPart("the filter", () => import("./face-filter"));
+/** The chips a stone is filtered with: its magnifier loads them. */
+export const FACE_FILTER = pressedPart("the filters", () => import("./face-filter"));
 
 /** A topic's list by module: the first topic somebody goes to loads it. */
 export const TOPIC_LIST = pressedPart("this topic's groups", () =>
