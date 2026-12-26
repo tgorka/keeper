@@ -1488,9 +1488,18 @@ impl Files {
             report.left_out.push(path);
             return Ok(());
         }
+        let dest = self.local_path(&listed.entry.drive, &path)?;
+        // Until the first walk after a stop finishes, do not fetch missing files or recreate
+        // missing folders (which would overwrite recorded folder inodes before renamed folders
+        // are recognized). Existing matching files may still be adopted.
+        if from_sweep
+            && self.local.is_unwalked(&listed.entry.drive)?
+            && std::fs::symlink_metadata(&dest).is_err()
+        {
+            return Ok(());
+        }
         // Already here as the manifest names it: nothing to read or fetch.
         if let Some(row) = self.local.row(&entry.id)? {
-            let dest = self.local_path(&listed.entry.drive, &path)?;
             if row.fetch_tmp.is_none()
                 && entry.content_id.as_deref() == Some(row.content_id.as_str())
                 && file_len(&dest) == entry.size
@@ -1546,7 +1555,6 @@ impl Files {
             };
             if drive.drive == DOMAIN_WIDE
                 || only.is_some_and(|only| only != drive.drive)
-                || self.local.is_unwalked(&drive.drive)?
                 || self.generation_of(&drive.drive, folder)?.is_none()
             {
                 continue;
