@@ -124,16 +124,20 @@ fn peak() -> i64 {
 
 /// One database of 200 MB vacuumed, with SQLite's temporary data in `store`.
 pub fn vacuum(home: &Home, store: &str) -> Result<(), Failure> {
-    let db = Connection::open(home.data.join("large.db"))?;
+    let path = home.data.join("large.db");
+    let db = Connection::open(&path)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     let there: i64 = db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
     if there == 0 {
+        // 1900 bytes leaves room for two rows on a 4096-byte page even with
+        // SQLCipher 4's 80-byte reserve, so plain and closed weigh the same.
         db.execute_batch(
             "CREATE TABLE t (n INTEGER PRIMARY KEY, body BLOB);
              WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000)
-             INSERT INTO t SELECT n, randomblob(2000) FROM c;",
+             INSERT INTO t SELECT n, randomblob(1900) FROM c;",
         )?;
     }
+    let db_mb = std::fs::metadata(&path).map_or(0, |m| m.len()) / (1024 * 1024);
     let before = peak();
     if store != "as it is" {
         db.pragma_update(None, "temp_store", store)?;
@@ -141,7 +145,7 @@ pub fn vacuum(home: &Home, store: &str) -> Result<(), Failure> {
     let began = Instant::now();
     db.execute_batch("PRAGMA secure_delete = ON; VACUUM;")?;
     say(
-        &json!({"temp_store": store, "seconds": began.elapsed().as_secs_f64(),
+        &json!({"temp_store": store, "db, MB": db_mb, "seconds": began.elapsed().as_secs_f64(),
         "peak before, MB": before / 1024, "peak after, MB": peak() / 1024})
         .to_string(),
     );

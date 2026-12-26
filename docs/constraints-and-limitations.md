@@ -779,10 +779,12 @@ What the design does not cover, and what is done about it:
   what SQLite sorts stays in memory by default, where the plain build puts it in a file. The files a
   person has are the same to the byte.
 - **A `VACUUM` needs as much memory as the database is large**, for everybody and on every system: SQLite
-  builds the new one as a temporary database. A plain one of 200 MB took 225 MB at its peak on
-  2026-12-26, and 18 MB with a temporary file, as before. A computer bears that. On a phone it is to be
-  decided, with the phones' version of protection, whether a large replica may be vacuumed at all; on
-  Android the plain build kept such data in memory already.
+  builds the new one as a temporary database. On 2026-12-26 a 195 MiB database took 226 MiB at its peak
+  plain and closed alike (against 18 MiB with a temporary file, as before; closed took 1.0 s against
+  0.55 s plain). SQLCipher 4 also keeps 80 bytes per 4,096-byte page for its IV and HMAC, so a closed
+  database holds slightly fewer rows per page. A computer bears that. On a phone it is to be decided,
+  with the phones' version of protection, whether a large replica may be vacuumed at all; on Android
+  the plain build kept such data in memory already.
 - **Speed** (one computer, 2026-12-26, medians): a folder of 80 files opens in 0.12 ms instead of 0.09, a
   search and a first start take as long as before. A question that reads every page of a large table
   takes three times as long (20,000 names: 7 ms instead of 2).
