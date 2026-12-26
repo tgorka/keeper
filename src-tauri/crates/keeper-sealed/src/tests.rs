@@ -3,11 +3,12 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Barrier;
 use std::time::Instant;
 
-use keeper_ports::sealed::{Of, Plain, Store};
+use keeper_ports::sealed::{files, install_plain, Of, Store};
 use keeper_vault::{EntryKey, Platform, Protection, RecoveryKey};
 
 use super::*;
@@ -55,7 +56,11 @@ fn names(folder: &Path) -> Vec<String> {
 fn vault() -> Vault {
     let [envelopes, latches] = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let folder = |dir: &tempfile::TempDir| Dir::open(dir.path()).unwrap();
-    let mut protection = Protection::new(Platform::Linux, folder(&envelopes), folder(&latches));
+    let folders = keeper_vault::Folders {
+        envelopes: folder(&envelopes),
+        latches: folder(&latches),
+    };
+    let mut protection = Protection::new(Platform::Linux, folders);
     let entry = EntryKey::generate().unwrap();
     let recovery = RecoveryKey::generate().unwrap();
     match protection.create(&entry, &recovery, false) {
@@ -99,11 +104,14 @@ fn the_vault_takes_every_name_the_port_gives() {
     let dir = tempfile::tempdir().unwrap();
     let port = open_port();
     let file = "f".repeat(245);
-    // "domains/" and "/" and the file: 4,096 bytes with this server.
-    let server = "s".repeat(4_096 - 8 - 1 - 245);
-    let place = Store::Domains
-        .at(dir.path(), &file, Of::Server(&server))
-        .unwrap();
+    let around = "files-queue/".len() + "/home/ana/".len() + file.len();
+    let server = "s".repeat(4_096 - around);
+    let of = Of::Domain {
+        server: &server,
+        database: "home",
+        actor: "ana",
+    };
+    let place = Store::FilesQueue.at(dir.path(), &file, of).unwrap();
     assert_eq!(place.logical().len(), 4_096);
     assert_eq!(port.write(&place, b"content"), Ok(Kept::Within));
     assert_eq!(answer(port.read(&place)), Ok(Some(b"content".to_vec())));
@@ -167,6 +175,7 @@ fn a_file_that_does_not_open_is_closed_and_stays_as_it_was() {
     stays_closed(&other_actor, Closed::Damaged, "another person");
 
     // And under the root of another installation.
+    assert!(port.lock(LONG));
     port.unlock(&vault()).unwrap();
     stays_closed(&place, Closed::OtherRoot, "another root");
 }
@@ -186,7 +195,11 @@ fn each_purpose_has_its_own_key() {
             DOMAIN,
             keeper_vault::Purpose::Settings,
         ),
-        (Store::LastServer, Of::Device, keeper_vault::Purpose::State),
+        (
+            Store::AgentChoices,
+            Of::Device,
+            keeper_vault::Purpose::State,
+        ),
     ];
     let name = Name::new("one name").unwrap();
     for (store, of, purpose) in stores {
@@ -276,8 +289,9 @@ fn a_device_that_is_protected_no_more_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let place = queue(dir.path());
     let _ = open_port().write(&place, b"sealed").unwrap();
-    assert_eq!(answer(Plain.read(&place)), Err(Closed::StillSealed));
-    assert!(Plain.write(&place, b"[]").is_err());
+    install_plain();
+    assert_eq!(answer(files().read(&place)), Err(Closed::StillSealed));
+    assert!(files().write(&place, b"[]").is_err());
     assert_eq!(names(dir.path()), [SEALED]);
 }
 
@@ -335,6 +349,7 @@ enum Step {
     Write,
     Sync,
     Rename,
+    SyncFile,
     SyncFolder,
 }
 
@@ -351,6 +366,9 @@ struct Log {
     taken: Mutex<Vec<Step>>,
     trouble: Option<(usize, Trouble)>,
     gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// What the disk has of the folder that is watched for a power cut: its
+    /// files as they were when it was last synced.
+    has: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl Log {
@@ -432,15 +450,29 @@ impl Folder for WatchedDir {
         self.1.take(Step::Remove, || self.0.remove(name))
     }
 
+    fn sync_file(&self, name: &str) -> io::Result<bool> {
+        self.1.take(Step::SyncFile, || self.0.sync_file(name))
+    }
+
     fn sync_folder(&self) -> io::Result<()> {
-        self.1.take(Step::SyncFolder, || self.0.sync_folder())
+        self.1.take(Step::SyncFolder, || self.0.sync_folder())?;
+        *held(&self.1.has) = self
+            .0
+            .names()?
+            .into_iter()
+            .map(|name| name.into_string().unwrap())
+            .map(|name| {
+                let bytes = self.0.read(&name, usize::MAX).unwrap().unwrap();
+                (name, bytes)
+            })
+            .collect();
+        Ok(())
     }
 }
 
 #[test]
 fn a_write_ended_anywhere_leaves_the_old_content_or_the_new() {
     let order = [
-        Step::MakeFolder,
         Step::Remove,
         Step::Create,
         Step::Write,
@@ -483,7 +515,7 @@ fn a_write_ended_anywhere_leaves_the_old_content_or_the_new() {
 
                 // As a new process finds it.
                 let expected = match at {
-                    0..=5 => old,
+                    0..=4 => old,
                     _ => Some(&b"what is new"[..]),
                 };
                 let found = answer(port.read(&place)).unwrap();
@@ -503,32 +535,74 @@ fn a_write_ended_anywhere_leaves_the_old_content_or_the_new() {
     }
 }
 
+/// A port over a watched disk, open, whose next rename waits at the gate.
+struct Gated {
+    side: Side<Watched>,
+    keys: std::sync::Weak<Keys>,
+    has_reached: Receiver<()>,
+    go_on: Option<Sender<()>>,
+}
+
+impl Gated {
+    fn new() -> Self {
+        let side = Side::over(Watched::default());
+        side.unlock(&vault()).unwrap();
+        let keys = match &held(&side.state).stage {
+            Stage::Open(keys) => Arc::downgrade(keys),
+            _ => panic!("it is open"),
+        };
+        let (reached, has_reached) = channel();
+        let (go_on, may_go_on) = channel();
+        *held(&side.folders.log.gate) = Some((reached, may_go_on));
+        Self {
+            side,
+            keys,
+            has_reached,
+            go_on: Some(go_on),
+        }
+    }
+}
+
+/// Waits until `is` holds; what it waits for is on its way.
+fn until(is: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is() {
+        assert!(began.elapsed() < LONG, "it never came");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn a_locking_waits_for_a_call_under_way_and_no_longer_than_it_may() {
     let dir = tempfile::tempdir().unwrap();
-    let side = Side::over(Watched::default());
-    side.unlock(&vault()).unwrap();
-    let keys = Arc::downgrade(held(&side.state).keys.as_ref().unwrap());
-    let (reached, has_reached) = channel();
-    let (go_on, may_go_on) = channel();
-    *held(&side.folders.log.gate) = Some((reached, may_go_on));
-
+    let Gated {
+        side,
+        keys,
+        has_reached,
+        mut go_on,
+    } = Gated::new();
     std::thread::scope(|scope| {
         // Ours here, so that a failure below lets the held call go.
-        let go_on = go_on;
+        let go_on = go_on.take().unwrap();
         let first = scope.spawn(|| side.write(&queue(dir.path()), b"first"));
         has_reached.recv_timeout(LONG).unwrap();
         // It waits for the first to end, and must hold no key while it does.
         let second = scope.spawn(|| side.write(&queue(dir.path()), b"second"));
-        std::thread::sleep(Duration::from_millis(100));
+        until(|| side.came.load(Ordering::SeqCst) == 2);
 
+        let within = Duration::from_millis(50);
         let began = Instant::now();
-        assert!(!side.lock(Duration::from_millis(20)), "one is under way");
-        assert!(began.elapsed() < Duration::from_secs(3));
+        assert!(!side.lock(within), "one is under way");
+        let took = began.elapsed();
+        assert!(took >= within, "{took:?}");
+        assert!(took < within * 100, "{took:?}");
         assert!(keys.upgrade().is_some());
         let place = queue(dir.path());
         assert_eq!(answer(side.read(&place)), Err(Closed::Locked));
         assert_eq!(side.list(dir.path()), Err(Closed::Locked));
+        // It is on its way to be locked, and takes no other keys before.
+        assert_eq!(side.unlock(&vault()), Err(NotUnlocked::Draining));
+        assert!(!side.lock(Duration::ZERO));
 
         go_on.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Ok(Kept::Within));
@@ -540,18 +614,22 @@ fn a_locking_waits_for_a_call_under_way_and_no_longer_than_it_may() {
     );
     assert!(side.lock(Duration::ZERO));
     assert_eq!(names(dir.path()), [SEALED]);
+    // Locked, it may be opened, once.
+    side.unlock(&vault()).unwrap();
+    assert_eq!(side.unlock(&vault()), Err(NotUnlocked::Open));
 }
 
 #[test]
 fn a_locking_returns_when_the_last_call_ends() {
     let dir = tempfile::tempdir().unwrap();
-    let side = Side::over(Watched::default());
-    side.unlock(&vault()).unwrap();
-    let keys = Arc::downgrade(held(&side.state).keys.as_ref().unwrap());
-    let (reached, has_reached) = channel();
-    let (go_on, may_go_on) = channel();
-    *held(&side.folders.log.gate) = Some((reached, may_go_on));
+    let Gated {
+        side,
+        keys,
+        has_reached,
+        mut go_on,
+    } = Gated::new();
     std::thread::scope(|scope| {
+        let go_on = go_on.take().unwrap();
         let write = scope.spawn(|| side.write(&queue(dir.path()), b"first"));
         has_reached.recv_timeout(LONG).unwrap();
         let locking = scope.spawn(|| {
@@ -563,13 +641,50 @@ fn a_locking_returns_when_the_last_call_ends() {
             );
             (ended, keys.upgrade().is_none())
         });
-        while held(&side.state).keys.is_some() {
-            std::thread::yield_now();
-        }
+        until(|| held(&side.state).locking == 1);
+        assert!(!locking.is_finished(), "a call is under way");
         go_on.send(()).unwrap();
         assert_eq!(locking.join().unwrap(), (true, true));
         assert!(write.join().unwrap().is_ok());
     });
+}
+
+/// The last call ended, and whoever locked was not told yet: an unlocking in
+/// between would let it say "locked" of a port that is open.
+#[test]
+fn nobody_unlocks_before_the_one_who_locked_was_answered() {
+    let side = Side::over(Watched::default());
+    let vault = vault();
+    side.unlock(&vault).unwrap();
+    // As it stands in that moment.
+    held(&side.state).locking = 1;
+    held(&side.state).stage = Stage::Locked;
+    assert_eq!(side.unlock(&vault), Err(NotUnlocked::Draining));
+    held(&side.state).locking = 0;
+    side.unlock(&vault).unwrap();
+}
+
+/// A write that waits for its turn belongs to the opening it came in. Locked
+/// and unlocked meanwhile, perhaps by somebody else, it writes nothing.
+#[test]
+fn a_change_that_waited_over_a_locking_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let side = Side::over(Watched::default());
+    side.unlock(&vault()).unwrap();
+    std::thread::scope(|scope| {
+        let turn = held(&side.changing);
+        let write = scope.spawn(|| side.write(&queue(dir.path()), b"old words"));
+        let remove = scope.spawn(|| side.remove(&queue(dir.path())));
+        until(|| side.came.load(Ordering::SeqCst) == 2);
+        assert!(side.lock(LONG));
+        side.unlock(&vault()).unwrap();
+        drop(turn);
+        let locked = Refused::Closed(Closed::Locked);
+        assert_eq!(write.join().unwrap(), Err(locked));
+        assert_eq!(remove.join().unwrap(), Err(locked));
+    });
+    assert_eq!(names(dir.path()), [""; 0]);
+    let _ = side.write(&queue(dir.path()), b"new words").unwrap();
 }
 
 #[test]
@@ -579,22 +694,149 @@ fn two_writers_and_a_reader_never_meet_half_a_file() {
     let place = queue(dir.path());
     let contents = [vec![b'a'; 60_000], vec![b'b'; 40_000]];
     let _ = port.write(&place, &contents[0]).unwrap();
-    let writing = AtomicUsize::new(2);
+    let (start, done) = (Barrier::new(3), AtomicBool::new(false));
+    let writer = |content| {
+        start.wait();
+        let mut written = 0;
+        // No fewer than ten, and on until the reader has seen enough.
+        while written < 10 || !done.load(Ordering::Relaxed) {
+            if port.write(&place, content) != Ok(Kept::Within) {
+                return false;
+            }
+            written += 1;
+        }
+        true
+    };
     std::thread::scope(|scope| {
-        for content in &contents {
-            let (port, place, writing) = (&port, &place, &writing);
-            scope.spawn(move || {
-                let kept = (0..20).all(|_| port.write(place, content).is_ok());
-                writing.fetch_sub(1, Ordering::Relaxed);
-                assert!(kept);
-            });
+        let writers = [
+            scope.spawn(|| writer(&contents[0])),
+            scope.spawn(|| writer(&contents[1])),
+        ];
+        start.wait();
+        let mut seen = [0; 2];
+        let mut strange = None;
+        while seen.iter().any(|seen| *seen < 5) && strange.is_none() {
+            let found = answer(port.read(&place));
+            let at = contents
+                .iter()
+                .position(|content| matches!(&found, Ok(Some(found)) if found == content));
+            match at {
+                Some(at) => seen[at] += 1,
+                None => strange = Some(found.map(|found| found.map(|bytes| bytes.len()))),
+            }
+            if writers.iter().any(|writer| writer.is_finished()) {
+                break;
+            }
         }
-        while writing.load(Ordering::Relaxed) > 0 {
-            let found = answer(port.read(&place)).unwrap().unwrap();
-            assert!(contents.contains(&found), "{} bytes", found.len());
-        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(strange, None);
+        assert_eq!(writers.map(|writer| writer.join().unwrap()), [true; 2]);
+        assert!(seen.iter().all(|seen| *seen >= 5), "{seen:?}");
     });
     assert_eq!(names(dir.path()), [SEALED]);
+}
+
+/// Killed between the rename and the sync of the folder; the next process reads
+/// what is there and does something durable because of it; the power goes. What
+/// it built on is still there.
+#[test]
+fn what_was_read_after_a_kill_outlives_a_power_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = queue(dir.path());
+    let vault = vault();
+    // A process on the watched disk, which ends at step `at`.
+    let process = |at: usize| {
+        let side = Side::over(Watched {
+            log: Arc::new(Log {
+                trouble: Some((at, Trouble::Kill)),
+                has: Mutex::new(disk(dir.path())),
+                ..Log::default()
+            }),
+            ..Watched::default()
+        });
+        side.unlock(&vault).unwrap();
+        side
+    };
+    let power_goes = |has: &[(String, Vec<u8>)]| {
+        for name in names(dir.path()) {
+            fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        for (name, bytes) in has {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
+    };
+    let _ = process(usize::MAX).write(&place, b"old").unwrap();
+
+    // The sync of the folder is the sixth step of a write.
+    let killed = process(5);
+    assert!(killed.write(&place, b"new").is_err());
+    let has = held(&killed.folders.log.has).clone();
+    power_goes(&has);
+    let old = Ok(Some(b"old".to_vec()));
+    assert_eq!(
+        answer(process(usize::MAX).read(&place)),
+        old,
+        "it may be gone"
+    );
+
+    let killed = process(5);
+    assert!(killed.write(&place, b"new").is_err());
+    let has = held(&killed.folders.log.has).clone();
+    let next = process(usize::MAX);
+    *held(&next.folders.log.has) = has;
+    let read = answer(next.read(&place));
+    assert_eq!(read, Ok(Some(b"new".to_vec())));
+    // Elsewhere: this is on the disk, and says that the new one was seen.
+    power_goes(&held(&next.folders.log.has));
+    assert_eq!(answer(process(usize::MAX).read(&place)), read);
+
+    // Once alone: what is settled is not synced again.
+    let steps = held(&next.folders.log.taken).len();
+    assert_eq!(answer(next.read(&place)), read);
+    assert_eq!(held(&next.folders.log.taken).len(), steps);
+
+    // A sync that fails promises nothing.
+    let failing = process(0);
+    let refused = Closed::Unreadable(ErrorKind::StorageFull);
+    assert_eq!(answer(failing.read(&place)), Err(refused));
+}
+
+/// The folder of the state is the folder itself, and one that cannot be
+/// reached is not absent.
+#[test]
+fn a_folder_that_is_a_link_is_closed() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let port = open_port();
+    let there = dir.path().join("there");
+    let _ = port.write(&queue(&there), b"content").unwrap();
+    symlink("there", dir.path().join("link")).unwrap();
+    symlink("away", dir.path().join("dangling")).unwrap();
+    for folder in ["link", "dangling", "dangling/state"] {
+        let folder = dir.path().join(folder);
+        assert!(
+            matches!(
+                answer(port.read(&queue(&folder))),
+                Err(Closed::Unreadable(_))
+            ),
+            "{folder:?}"
+        );
+        assert!(port.list(&folder).is_err());
+        assert!(matches!(
+            port.write(&queue(&folder), b"new"),
+            Err(Refused::Closed(Closed::Unreadable(_)))
+        ));
+        assert!(port.remove(&queue(&folder)).is_err());
+    }
+    assert!(!dir.path().join("away").exists());
+    assert_eq!(names(&there), [SEALED]);
+    // The way to it may lead through one.
+    symlink(".", dir.path().join("way")).unwrap();
+    let way = dir.path().join("way/there");
+    assert_eq!(
+        answer(port.read(&queue(&way))),
+        Ok(Some(b"content".to_vec()))
+    );
 }
 
 #[test]

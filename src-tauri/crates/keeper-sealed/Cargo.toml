@@ -15,6 +15,7 @@ workspace = true
 keeper-ports = { path = "../keeper-ports" }
 # The keys and the sealed files.
 keeper-vault = { path = "../keeper-vault" }
+thiserror = { workspace = true }
 # The buffer that is wiped when an opened file is let go of. Already in the
 # lock. MIT OR Apache-2.0.
 zeroize = "1.8"

@@ -8,6 +8,12 @@
 //! listed. What must never happen is that a protected device is taken for one
 //! that was never protected and starts anew with plain files.
 //!
+//! Every folder of this side is the folder itself, never a symbolic link to
+//! one, where the plain side follows it: what is sealed lies where the state
+//! of this installation lies, and a link would let whoever may write beside it
+//! choose another place, an older copy of it perhaps. Such a folder is closed,
+//! and says so. What leads to it may hold links.
+//!
 //! Only programs link this crate; everything else knows the port alone.
 #![cfg(unix)]
 
@@ -17,7 +23,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use keeper_ports::sealed::{
-    plain_names, Closed, Content, Kept, Place, Purpose, Reading, Refused, SmallFiles, MOST_CONTENT,
+    make_folder, open_folder, plain_names, settle_folder, Closed, Content, Kept, LinkedFolder,
+    Place, Purpose, Reading, Refused, Settled, SmallFiles, MOST_CONTENT,
 };
 use keeper_vault::{
     Bounds, Dir, FileName, Folder, Name, SealError, SealedFiles, SealingKey, Vault,
@@ -43,16 +50,11 @@ impl Folders for Dirs {
     type Folder = Dir;
 
     fn open(&self, path: &Path) -> io::Result<Option<Dir>> {
-        match Dir::open(path) {
-            Ok(folder) => Ok(Some(folder)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(open_folder(path, LinkedFolder::Refused)?.map(Dir::from))
     }
 
     fn make(&self, path: &Path) -> io::Result<Dir> {
-        std::fs::create_dir_all(path)?;
-        Dir::open(path)
+        make_folder(path, LinkedFolder::Refused).map(Dir::from)
     }
 }
 
@@ -69,19 +71,33 @@ impl SealedPort {
     ///
     /// # Errors
     ///
-    /// [`Bounds`]: a key could not be made; the port stays as it was.
-    pub fn unlock(&self, vault: &Vault) -> Result<(), Bounds> {
+    /// [`NotUnlocked`]: the port stays as it was.
+    pub fn unlock(&self, vault: &Vault) -> Result<(), NotUnlocked> {
         self.0.unlock(vault)
     }
 
-    /// Every call from now on is answered with [`Closed::Locked`]. Calls that
-    /// are under way go on to their end, and with the last of them the keys
-    /// are wiped. This waits for that, no longer than `within`; `false` says
-    /// that one is still under way.
+    /// Every call from now on is answered with [`Closed::Locked`], and so is a
+    /// change that waits for its turn. Calls that are under way go on to their
+    /// end, and with the last of them the keys are wiped. This waits for that,
+    /// no longer than `within`; `false` says that one is still under way.
+    ///
+    /// Until the last one ended and everybody who waits here was answered, the
+    /// port takes no keys: `true` is never said of a port that is open.
     #[must_use = "a call may still be under way"]
     pub fn lock(&self, within: Duration) -> bool {
         self.0.lock(within)
     }
+}
+
+/// Why the port took no keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotUnlocked {
+    #[error("it is open; lock it first")]
+    Open,
+    #[error("it is being locked, and a call is still under way")]
+    Draining,
+    #[error("a key could not be made")]
+    Keys,
 }
 
 impl SmallFiles for SealedPort {
@@ -133,12 +149,34 @@ impl Keys {
     }
 }
 
+/// The port goes through these in one order: locked, open, draining, locked.
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Locked,
+    Open(Arc<Keys>),
+    /// No call begins, and those under way hold the last of the keys.
+    Draining,
+}
+
 #[derive(Default)]
 struct State {
-    /// `None` while locked.
-    keys: Option<Arc<Keys>>,
+    stage: Stage,
+    /// Which opening this is: raised by every locking. A call that waited over
+    /// one belongs to another opening, whoever unlocked meanwhile.
+    opening: u64,
     /// The calls under way, each of which holds the keys.
     under_way: usize,
+    /// Who waits in [`Side::lock`].
+    locking: usize,
+}
+
+impl State {
+    fn drained(&mut self) {
+        if self.under_way == 0 && matches!(self.stage, Stage::Draining) {
+            self.stage = Stage::Locked;
+        }
+    }
 }
 
 struct Side<F> {
@@ -148,6 +186,10 @@ struct Side<F> {
     changing: Mutex<()>,
     state: Mutex<State>,
     ended: Condvar,
+    settled: Settled,
+    /// How many changes came as far as to wait for their turn.
+    #[cfg(test)]
+    came: std::sync::atomic::AtomicUsize,
 }
 
 /// One call, with the keys it began with.
@@ -162,7 +204,9 @@ impl Drop for Call<'_> {
         // The keys first: whoever is told that the last call ended may rely on
         // it that they are gone.
         self.keys = None;
-        held(self.state).under_way -= 1;
+        let mut state = held(self.state);
+        state.under_way -= 1;
+        state.drained();
         self.ended.notify_all();
     }
 }
@@ -180,29 +224,55 @@ impl<F: Folders> Side<F> {
             changing: Mutex::default(),
             state: Mutex::default(),
             ended: Condvar::new(),
+            settled: Settled::default(),
+            #[cfg(test)]
+            came: std::sync::atomic::AtomicUsize::default(),
         }
     }
 
-    fn unlock(&self, vault: &Vault) -> Result<(), Bounds> {
-        let keys = Keys::of(vault)?;
-        held(&self.state).keys = Some(Arc::new(keys));
-        Ok(())
+    fn unlock(&self, vault: &Vault) -> Result<(), NotUnlocked> {
+        let keys = Keys::of(vault).map_err(|_| NotUnlocked::Keys)?;
+        let mut state = held(&self.state);
+        match state.stage {
+            Stage::Open(_) => Err(NotUnlocked::Open),
+            Stage::Locked if state.locking == 0 => {
+                state.stage = Stage::Open(Arc::new(keys));
+                Ok(())
+            }
+            Stage::Locked | Stage::Draining => Err(NotUnlocked::Draining),
+        }
     }
 
     fn lock(&self, within: Duration) -> bool {
         let mut state = held(&self.state);
-        state.keys = None;
-        let (state, _) = self
+        state.opening += 1;
+        state.stage = Stage::Draining;
+        state.drained();
+        state.locking += 1;
+        let (mut state, _) = self
             .ended
             .wait_timeout_while(state, within, |state| state.under_way > 0)
             .unwrap_or_else(PoisonError::into_inner);
+        state.locking -= 1;
         state.under_way == 0
     }
 
+    /// The opening that a call finds; locked, there is none.
+    fn opening(&self) -> Result<u64, Closed> {
+        let state = held(&self.state);
+        match state.stage {
+            Stage::Open(_) => Ok(state.opening),
+            Stage::Locked | Stage::Draining => Err(Closed::Locked),
+        }
+    }
+
     /// Nothing on the disk is looked at before this answers.
-    fn begin(&self) -> Result<Call<'_>, Closed> {
+    fn begin(&self, opening: u64) -> Result<Call<'_>, Closed> {
         let mut state = held(&self.state);
-        let keys = Arc::clone(state.keys.as_ref().ok_or(Closed::Locked)?);
+        let keys = match &state.stage {
+            Stage::Open(keys) if state.opening == opening => Arc::clone(keys),
+            _ => return Err(Closed::Locked),
+        };
         state.under_way += 1;
         Ok(Call {
             keys: Some(keys),
@@ -211,51 +281,90 @@ impl<F: Folders> Side<F> {
         })
     }
 
+    /// A change's turn, and its call. It holds no key while it waits.
+    fn begin_change(&self) -> Result<(Call<'_>, MutexGuard<'_, ()>), Closed> {
+        let opening = self.opening()?;
+        #[cfg(test)]
+        self.came.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let alone = held(&self.changing);
+        Ok((self.begin(opening)?, alone))
+    }
+
     fn read(&self, place: &Place<'_>) -> Reading {
-        let read = self.begin().and_then(|call| {
-            let sealing = Sealing::of(&call, place)?;
-            match self.folders.open(place.folder()).map_err(unreadable)? {
-                None => Ok(Reading::Absent),
-                Some(folder) => sealing.read(folder),
-            }
-        });
-        read.unwrap_or_else(Reading::Closed)
+        self.answer(place).unwrap_or_else(Reading::Closed)
+    }
+
+    fn answer(&self, place: &Place<'_>) -> Result<Reading, Closed> {
+        let call = self.begin(self.opening()?)?;
+        let sealing = Sealing::of(&call, place)?;
+        let Some(folder) = self.folders.open(place.folder()).map_err(unreadable)? else {
+            return Ok(Reading::Absent);
+        };
+        let files = sealing.files(folder)?;
+        let reading = sealing.read(&files)?;
+        self.settle(place.folder(), &place.path(), || files.settle(sealing.file))
+            .map_err(unreadable)?;
+        Ok(reading)
+    }
+
+    /// Before anything is built on what was seen at `place`, or on that nothing
+    /// is there.
+    fn settle(
+        &self,
+        folder: &Path,
+        place: &Path,
+        sync: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.settled.once(place, sync)?;
+        self.settled.once(folder, || settle_folder(folder))
     }
 
     fn write(&self, place: &Place<'_>, content: &[u8]) -> Result<Kept, Refused> {
-        let _alone = held(&self.changing);
-        let call = self.begin()?;
+        let (call, _alone) = self.begin_change()?;
         let sealing = Sealing::of(&call, place)?;
         if content.len() > MOST_CONTENT {
             return Err(Refused::TooLarge);
         }
-        let folder = self.folders.make(place.folder()).map_err(failed)?;
-        sealing
-            .files(folder)?
+        let folder = match self.folders.open(place.folder()).map_err(unreadable)? {
+            Some(folder) => folder,
+            None => self.folders.make(place.folder()).map_err(failed)?,
+        };
+        let mut files = sealing.files(folder)?;
+        self.settled
+            .once(place.folder(), || settle_folder(place.folder()))
+            .map_err(failed)?;
+        let change = self.settled.change(place.path());
+        files
             .write(sealing.file, sealing.key, sealing.name, content)
             .map_err(refused)?;
+        change.kept();
         Ok(Kept::Within)
     }
 
-    fn list(&self, folder: &Path) -> Result<Vec<String>, Closed> {
-        let _call = self.begin()?;
-        match self.folders.open(folder).map_err(unreadable)? {
-            None => Ok(Vec::new()),
-            Some(folder) => folder.names().map(plain_names).map_err(unreadable),
-        }
+    fn list(&self, path: &Path) -> Result<Vec<String>, Closed> {
+        let _call = self.begin(self.opening()?)?;
+        let Some(folder) = self.folders.open(path).map_err(unreadable)? else {
+            return Ok(Vec::new());
+        };
+        let names = folder.names().map(plain_names).map_err(unreadable)?;
+        self.settle(path, &Settled::listing_of(path), || folder.sync_folder())
+            .map_err(unreadable)?;
+        Ok(names)
     }
 
     fn remove(&self, place: &Place<'_>) -> Result<bool, Refused> {
-        let _alone = held(&self.changing);
-        let call = self.begin()?;
+        let (call, _alone) = self.begin_change()?;
         let sealing = Sealing::of(&call, place)?;
         let Some(folder) = self.folders.open(place.folder()).map_err(unreadable)? else {
             return Ok(false);
         };
-        sealing
-            .files(folder)?
+        let mut files = sealing.files(folder)?;
+        let change = self.settled.change(place.path());
+        let removed = files
             .remove(sealing.file, sealing.key, sealing.name)
-            .map_err(refused)
+            .map_err(refused)?;
+        change.kept();
+        Ok(removed)
     }
 }
 
@@ -294,8 +403,8 @@ impl<'a> Sealing<'a> {
         })
     }
 
-    fn read<F: Folder>(&self, folder: F) -> Result<Reading, Closed> {
-        match self.files(folder)?.read(self.file, self.key, self.name) {
+    fn read<F: Folder>(&self, files: &SealedFiles<F>) -> Result<Reading, Closed> {
+        match files.read(self.file, self.key, self.name) {
             keeper_vault::Reading::Absent => Ok(Reading::Absent),
             keeper_vault::Reading::Open(bytes) => Ok(Reading::Open(wiped_when_dropped(bytes))),
             keeper_vault::Reading::Closed(why) => Err(closed(why)),
@@ -331,6 +440,8 @@ fn refused(error: SealError) -> Refused {
         SealError::Random(_) => Refused::NoRandom,
         SealError::Bounds(_) => Refused::TooLarge,
         SealError::Io(error) => failed(error),
+        // Said of a change of the root alone, which does not go this way.
+        SealError::Keys => Refused::Failed(ErrorKind::InvalidInput),
     }
 }
 
