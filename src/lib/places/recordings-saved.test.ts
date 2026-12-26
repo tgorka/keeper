@@ -295,6 +295,159 @@ describe("where the two do not agree", () => {
     drives = [drive("alpha", [], { unread: true })];
     expect((await both()).doubtful).toEqual([]);
   });
+
+  it("does not doubt a second drive or trigger reconcile when the first drive fills the global top page", async () => {
+    const names = (date: string) =>
+      Array.from(
+        { length: ROWS_READ },
+        (_, n) => `${date} ${String(23 - Math.floor(n / 60)).padStart(2, "0")}${59 - (n % 60)}`,
+      );
+    const alphaNames = names("2026-12-21");
+    const betaNames = names("2026-11-20");
+    const alphaHits = alphaNames.map((name) => hit("alpha", name, { sessionId: `alpha-${name}` }));
+    const betaHits = betaNames.map((name) => hit("beta", name, { sessionId: `beta-${name}` }));
+    const allHits = [...alphaHits, ...betaHits].sort(
+      (a, b) => (b.startedTs ?? 0) - (a.startedTs ?? 0),
+    );
+    const totals = new Map<string | null, number>([
+      [null, 165],
+      ["files-alpha", 70],
+      ["files-beta", 95],
+    ]);
+    device.searchRecordings.mockImplementation(async ({ profileId, limit }) => {
+      const root = PROFILES.find(({ id }) => id === profileId)?.recordingsRoot ?? "";
+      const matched = allHits.filter(({ absolutePath }) => absolutePath.startsWith(root));
+      return {
+        rows: matched.slice(0, limit ?? ROWS_READ),
+        total: totals.get(profileId ?? null) ?? matched.length,
+      };
+    });
+    drives = [
+      drive(
+        "alpha",
+        alphaNames.map((name) => row(name, { here: true })),
+        { total: 70 },
+      ),
+      drive(
+        "beta",
+        betaNames.map((name) => row(name, { here: true })),
+        { total: 95 },
+      ),
+    ];
+
+    const first = await both();
+    expect(first.doubtful).toEqual([]);
+    expect(first.saved.total).toBe(165);
+    expect(first.saved.rows).toHaveLength(ROWS_READ);
+    expect(new Set(first.saved.rows.map(({ sessionId }) => sessionId)).size).toBe(ROWS_READ);
+    expect(new Set(first.saved.rows.map(({ domain }) => domain))).toEqual(new Set(["alpha"]));
+
+    // An older indexed recording of beta pushed below beta's drive page by a newer remote one
+    // stays neither unsent nor doubtful, and total reflects the remote addition.
+    drives = [
+      drives[0],
+      drive(
+        "beta",
+        [
+          row("2026-11-21 1000 elsewhere", { here: false }),
+          ...betaNames.slice(0, ROWS_READ - 1).map((name) => row(name, { here: true })),
+        ],
+        { total: 96 },
+      ),
+    ];
+    const withRemote = await both();
+    expect(withRemote.doubtful).toEqual([]);
+    expect(withRemote.saved.total).toBe(166);
+
+    // Through followSaved: recordingsReconcileNow is never called for this two-drive archive.
+    drives = [
+      drive(
+        "alpha",
+        alphaNames.map((name) => row(name, { here: true })),
+        { total: 70 },
+      ),
+      drive(
+        "beta",
+        betaNames.map((name) => row(name, { here: true })),
+        { total: 95 },
+      ),
+    ];
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    device.recordingsInDrives.mockResolvedValue(drives);
+    device.recordingsReconcileNow.mockClear();
+    calendar.readMeetings.mockResolvedValue([]);
+    let latest: { total: number } | "failed" | null = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        latest = next(latest as never) as typeof latest;
+      },
+    );
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 165 }));
+    expect(device.recordingsReconcileNow).not.toHaveBeenCalled();
+    follow.stop();
+  });
+
+  it("does not mark the drive's trailing page row doubtful when an unsent local row shifts a truncated index page", async () => {
+    // 95 rows in beta's index (1 newest unsent + 49 synced on page 1, plus 45 older);
+    // 94 synced rows on beta's drive (page 1 has the 49 synced + 1 older trailing row).
+    const syncedNames = Array.from(
+      { length: ROWS_READ },
+      (_, n) =>
+        `2026-11-20 ${String(23 - Math.floor(n / 60)).padStart(2, "0")}${String(59 - (n % 60)).padStart(2, "0")}`,
+    );
+    const unsentName = "2026-12-22 1000";
+    // Page 1 of beta's index: the unsent row + the first 49 synced rows; give the oldest
+    // indexed row +30s within its minute to verify minute-granularity boundary handling.
+    const oldestSynced = syncedNames[ROWS_READ - 2];
+    const betaPage = [
+      hit("beta", unsentName, { sessionId: "beta-unsent" }),
+      ...syncedNames.slice(0, ROWS_READ - 1).map((name, i) =>
+        hit("beta", name, {
+          sessionId: `beta-${name}`,
+          ...(i === ROWS_READ - 2 ? { startedTs: at("2026-11-20T23:11") + 30_000 } : {}),
+        }),
+      ),
+    ];
+    expect(oldestSynced).toBe("2026-11-20 2311");
+    device.searchRecordings.mockImplementation(async (filter) => {
+      if (filter.profileId === "files-beta") return { rows: betaPage, total: 95 };
+      if (filter.profileId === "files-alpha") return { rows: [], total: 0 };
+      return { rows: betaPage, total: 95 };
+    });
+    drives = [
+      drive(
+        "beta",
+        syncedNames.map((name) => row(name, { here: true })),
+        { total: 94 },
+      ),
+    ];
+
+    const joinedOne = await both();
+    expect(joinedOne.doubtful).toEqual([`files-beta/media/recordings/2026/${unsentName}`]);
+    expect(joinedOne.saved.total).toBe(95);
+
+    // A row genuinely missing in the middle of the indexed page's time range is still doubtful,
+    // while a same-minute boundary row stays outside the page.
+    const sameMinuteBoundary = `${oldestSynced} extra`;
+    const missingInMiddle = "2026-11-20 2330 missing-here";
+    drives = [
+      drive(
+        "beta",
+        [
+          row(missingInMiddle, { here: true }),
+          ...syncedNames.slice(0, ROWS_READ - 1).map((name) => row(name, { here: true })),
+          row(sameMinuteBoundary, { here: true }),
+        ],
+        { total: 95 },
+      ),
+    ];
+    const joinedTwo = await both();
+    expect(joinedTwo.doubtful).toEqual([
+      `files-beta/media/recordings/2026/${missingInMiddle}`,
+      `files-beta/media/recordings/2026/${unsentName}`,
+    ]);
+  });
 });
 
 describe("where its files are (E03-REQ-09)", () => {
