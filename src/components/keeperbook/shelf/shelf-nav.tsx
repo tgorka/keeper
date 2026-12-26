@@ -7,9 +7,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { placeKey } from "@/lib/keeperbook/last-drive";
 import type { Notebook, ShelfPlace } from "@/lib/keeperbook/shelf";
 import { cn } from "@/lib/utils";
-import { placeKey } from "./use-shelf";
 
 const ROW =
   "flex h-11 shrink-0 items-center gap-2 rounded-sm px-2.5 text-left font-medium text-sm outline-none hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @min-[700px]:w-full";

@@ -310,8 +310,8 @@ separate windows are a computer’s alone (D-116).
 
 On a tablet held sideways the map has the whole screen. Under the breadcrumb are the way to the menu and **New Keeperbook page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
-stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook has
-open, else the first one you may write on.
+stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
+shows, else the first one you may write on.
 
 ## For whoever adds a feature to it
 

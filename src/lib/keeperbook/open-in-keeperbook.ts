@@ -5,6 +5,7 @@ import { goToView } from "@/lib/go-to-view";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { driveUsedLast, placeKey } from "./last-drive";
 import { serverOf } from "./open-place";
 import { pageTitle } from "./page-name";
 import { type Notebook, type Shelf, ShelfFailure, type ShelfPlace } from "./shelf";
@@ -55,7 +56,7 @@ const inside = (path: string, { path: folder }: Notebook) =>
 /**
  * Where a new page goes for a person who stands on `at`, a folder of the map in each drive that has it (none for all
  * drives together): the notebook they stand on or in; else their drive, where the shelf chooses the notebook; else
- * the drive Keeperbook has open, or the first one that can be written. Never a notebook that is only read.
+ * the drive Keeperbook shows, or the first one that can be written. Never a notebook that is only read.
  */
 async function placeFor(
   at: readonly MapFolder[],
@@ -75,7 +76,13 @@ async function placeFor(
     }
   }
   const { page } = keeperbookStore.getState();
-  const [place] = [...at.flatMap(of), ...(page === null ? [] : of(page)), ...drives];
+  const last = driveUsedLast();
+  const [place] = [
+    ...at.flatMap(of),
+    ...(page === null ? [] : of(page)),
+    ...drives.filter((one) => placeKey(one) === last),
+    ...drives,
+  ];
   if (place === undefined) {
     throw new ShelfFailure("no_drive", "Choose a drive to start writing.");
   }

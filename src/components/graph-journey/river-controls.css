@@ -53,6 +53,18 @@
   gap: 8px;
 }
 
+/* An unfolded search takes the middle, and in a low window the flags stand along the top: the way to the
+ * menu stays. */
+.journey-topline[data-search="open"] ~ .journey-corner {
+  visibility: hidden;
+}
+
+@container (max-height: 699px) {
+  .journey-corner button + button {
+    display: none;
+  }
+}
+
 .journey-corner button {
   display: flex;
   align-items: center;

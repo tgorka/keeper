@@ -104,6 +104,7 @@ import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useStaleResumePill } from "@/hooks/use-stale-resume-pill";
+import { useWideMap } from "@/hooks/use-wide-map";
 import { VIEWS } from "@/lib/contributions/views";
 import { logFailure } from "@/lib/failure";
 import { goToRootView } from "@/lib/go-to-view";
@@ -357,7 +358,7 @@ export function PhoneShell() {
   }
   const shownSurface = surface ?? lastSurfaceRef.current;
   // On a tablet held sideways the map has the whole screen, and the way to the menu over its corner.
-  const wideMap = splitLayout && shownSurface === "river";
+  const wideMap = useWideMap() && shownSurface === "river";
   // The Settings category the view level has drilled into, or null for the
   // category list: a sub-level of the Settings view level, owned here so the
   // stack's one back (header, edge swipe, Escape) pops it before the level.

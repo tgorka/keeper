@@ -6,6 +6,7 @@ import { homeStore } from "@/lib/stores/home";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
+import { rememberDrive } from "./last-drive";
 import { newInKeeperbook, openInKeeperbook } from "./open-in-keeperbook";
 import { type Notebook, type PageEntry, ShelfFailure, type ShelfPlace } from "./shelf";
 
@@ -20,6 +21,8 @@ const holding = (...domains: string[]) =>
 const open = () => openInKeeperbook("alpha", "e1", "Tuesday.page.html");
 
 afterEach(() => {
+  // biome-ignore lint/suspicious/noDocumentCookie: the shelf of one test is not the next one's.
+  document.cookie = "keeper_keeperbook_drive=; path=/; max-age=0";
   resetCoreClientForTest();
   keeperbookStore.getState().closePage();
   primaryViewStore.getState().setView("inbox");
@@ -126,6 +129,13 @@ describe("a new page from the map", () => {
     const open = rig(null);
     await newInKeeperbook([folder("gamma")], open.shelf, yes);
     expect(open.createPage).toHaveBeenCalledWith(BETA, null);
+  });
+
+  it("takes the drive the shelf shows, though no page is open any more", async () => {
+    rememberDrive(BETA);
+    const { shelf, createPage } = rig(null);
+    await newInKeeperbook([], shelf, yes);
+    expect(createPage).toHaveBeenCalledWith(BETA, null);
   });
 
   it("says a sentence where no drive can be written", async () => {
