@@ -6,6 +6,7 @@
  * CodeMirror map untouched selections through the change natively and keeps the
  * scroll position pinned where the reader left it.
  */
+import type { Extension } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 
 export interface MinimalTextChange {
@@ -91,3 +92,12 @@ export function applyCodeMirrorExternalContent(view: EditorView, next: string): 
   }
   return true;
 }
+
+/**
+ * The caret's own line stays over the room under the text (its bottom padding), in which a surface may let
+ * the text go out, as the River's stone does. Asked for at each scroll to the caret.
+ */
+export const footRoom = (view: typeof import("@codemirror/view")): Extension =>
+  view.EditorView.scrollMargins.of(({ contentDOM }) => ({
+    bottom: Number.parseFloat(getComputedStyle(contentDOM).paddingBottom) || 0,
+  }));

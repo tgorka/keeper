@@ -79,7 +79,7 @@ import { logFailure } from "@/lib/failure";
 import type { NoteGalleryVm } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
-import { applyCodeMirrorExternalContent } from "./minimal-change";
+import { applyCodeMirrorExternalContent, footRoom } from "./minimal-change";
 
 /**
  * Where an edit goes, for a caller that wants the editable pane (Story 51.5).
@@ -319,6 +319,7 @@ export async function mountMarkdownPreview(
     doc: text,
     extensions: [
       view.EditorView.lineWrapping,
+      footRoom(view),
       liveController === null ? [] : liveController.extension,
       view.EditorView.updateListener.of((update) => {
         if (update.selectionSet) {
