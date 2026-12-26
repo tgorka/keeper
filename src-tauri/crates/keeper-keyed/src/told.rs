@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
+use crate::address;
 use crate::device::{Device, Root};
 use crate::engine::{self, Versions};
 use crate::judge::{self, Open, State, STATE};
@@ -240,7 +241,7 @@ fn looked_at(path: &Path) -> rusqlite::Result<()> {
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let look = || {
-        Connection::open_with_flags(address(path, "immutable=1"), flags)?.query_row(
+        Connection::open_with_flags(address(path, "immutable"), flags)?.query_row(
             "PRAGMA schema_version",
             [],
             |_| Ok(()),
@@ -255,22 +256,4 @@ fn looked_at(path: &Path) -> rusqlite::Result<()> {
         }
     }
     look()
-}
-
-/// `path` as a `file:` address with `parameters`.
-fn address(path: &Path, parameters: &str) -> String {
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
-    #[cfg(not(unix))]
-    let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
-    let mut address = "file:".to_owned();
-    for byte in bytes {
-        match byte {
-            b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
-                address.push(byte.into());
-            }
-            _ => address.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    format!("{address}?{parameters}")
 }

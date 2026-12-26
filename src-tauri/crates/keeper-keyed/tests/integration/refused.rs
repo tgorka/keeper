@@ -38,6 +38,40 @@ fn locked_changes_nothing_and_makes_nothing() {
     assert!(before == files(&home.data), "something changed");
 }
 
+/// Whether a connection is let in is settled before the file is touched, so none
+/// is let in to its first page and not to the next (keeper-search and
+/// keeper-notes promise this). A file nobody may read tells: to touch it would
+/// be another error.
+#[cfg(unix)]
+#[test]
+fn who_is_let_in_is_settled_before_the_file_is_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    let keyed = home.opened();
+    let path = home.data.join("a.db");
+    fill(&path, 3);
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&path, mode).expect("set");
+    };
+    mode(0);
+    // Whoever may read everything learns nothing here.
+    if std::fs::File::open(&path).is_ok() {
+        return;
+    }
+    let looked = format!("file:{}?immutable=1", path.display());
+    for name in [path.display().to_string(), looked] {
+        let touched = Connection::open(&name).expect_err("not readable");
+        assert_eq!(refusal(&touched), None);
+    }
+    keyed.lock();
+    let looked = format!("file:{}?immutable=1", path.display());
+    for name in [path.display().to_string(), looked] {
+        assert_eq!(why(&name), Some(Why::Locked), "{name}");
+    }
+    mode(0o600);
+}
+
 #[test]
 fn an_empty_database_is_damage_and_not_a_new_one() {
     let home = Home::new();

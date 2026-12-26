@@ -70,6 +70,25 @@ fn a_core_database_that_is_missing_empty_or_plain_is_named() {
     refused(Why::PlainFile);
 }
 
+/// SQLite opens an empty file with any key.
+#[test]
+fn an_empty_core_database_proves_no_key() {
+    let home = Home::new();
+    let keyed = begin()
+        .expect("begun")
+        .locked(&home.device())
+        .expect("told");
+    keyed.unlock(key(1), Core::FirstStart).expect("open");
+    drop(Connection::open(home.data.join("keeper.db")).expect("made, never written"));
+    keyed.lock();
+    let error = keyed.unlock(key(2), Core::FirstStart).expect_err("refused");
+    let empty = Why::EmptyFile;
+    assert!(
+        matches!(error, Failed::Core { why, .. } if why == empty),
+        "{error}"
+    );
+}
+
 #[test]
 fn what_is_open_at_the_lock_is_the_callers_to_close() {
     let home = Home::new();

@@ -34,7 +34,9 @@ pub(crate) struct Open {
 pub(crate) static STATE: RwLock<State> = RwLock::new(State::Untold);
 
 /// The files this process has made and not yet seen with a byte in them: two
-/// connections may open a new database before either writes.
+/// connections may open a new database before either writes. One that was
+/// written, closed and cut to nothing before anybody opened it again is taken
+/// for such a file, too; from the next start on it is damage.
 static MADE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 #[derive(Clone)]
@@ -93,6 +95,12 @@ pub(crate) fn may_spill() -> bool {
 
 pub(crate) fn judge(file: &Path, how: How) -> Verdict {
     if let Some(open) = PROVING.with_borrow(Clone::clone) {
+        // An empty database opens with any key, so it proves none.
+        if std::fs::metadata(file).is_ok_and(|told| told.len() == 0) {
+            let store = named(&open, file);
+            let why = Why::EmptyFile;
+            return Verdict::Refused(Refused { why, store });
+        }
         return judge_open(&open, file, how);
     }
     let refused = |why| Verdict::Refused(Refused { why, store: None });

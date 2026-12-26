@@ -34,6 +34,11 @@
 //! (`judge`) first. What it refuses gets a file object that touches no disk,
 //! and the hook then says why.
 //!
+//! So whether a connection is let in is settled before the file is read, and none
+//! is let in to one part of it and not to another. One refusal needs a look: a
+//! plain database among closed ones is told by its first 16 bytes, read as it is
+//! opened. That opening, too, is refused as a whole.
+//!
 //! What they do not cover is `ATTACH`: SQLite calls no hook for it, and from a
 //! connection without a key it would make a plain file. A test forbids the word
 //! in keeper's code (`tests/scans.rs`).
@@ -43,6 +48,8 @@
 //! A database of 0 bytes that was there before is damage, never a new one. Who
 //! makes the file itself, for its mode, opens it with the parameter
 //! [`JUST_MADE`] in a `file:` address; SQLite without this crate ignores it.
+
+use std::path::{Path, PathBuf};
 
 mod device;
 mod engine;
@@ -64,3 +71,28 @@ pub use told::{begin, is_protected, Core, Failed, Keyed, Untold};
 /// The parameter of a `file:` address by which a caller says that it made this
 /// empty file itself, just now: `file:/dir/new.db?keeper_just_made=1`.
 pub const JUST_MADE: &str = "keeper_just_made";
+
+/// The address by which a store opens the empty file at `path` that it made
+/// itself, just now. SQLite is to be told that it is one
+/// (`SQLITE_OPEN_URI`, which rusqlite sets by default).
+pub fn just_made(path: &Path) -> PathBuf {
+    address(path, JUST_MADE).into()
+}
+
+/// `path` as a `file:` address with the parameter `flag` set.
+fn address(path: &Path, flag: &str) -> String {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
+    let mut address = "file:".to_owned();
+    for byte in bytes {
+        match byte {
+            b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                address.push(byte.into());
+            }
+            _ => address.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("{address}?{flag}=1")
+}
