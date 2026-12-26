@@ -12,35 +12,85 @@ import type { SearchQuestion } from "./search-question";
 const stay = () => {};
 
 /** The open file, behind the room: every way off the map's stone goes through both doors, and a key is the room's. */
-export function behindRoom(file: OpenFileState, room: RoomOnRiver | null): OpenFileState {
+export function behindRoom(
+  file: OpenFileState,
+  room: RoomOnRiver | null,
+  leavingForMap?: { current: boolean },
+): OpenFileState {
   if (room === null) return file;
   const { door } = room;
+  const finish = () => {
+    if (leavingForMap !== undefined) leavingForMap.current = false;
+  };
   return {
     ...file,
-    leave: (go, stays) => door.leave(() => file.leave(go, stays), stays),
+    leave: (go, stays) => {
+      if (leavingForMap !== undefined) leavingForMap.current = true;
+      door.leave(
+        () =>
+          file.leave(
+            () => {
+              try {
+                go();
+              } finally {
+                finish();
+              }
+            },
+            () => {
+              finish();
+              stays?.();
+            },
+          ),
+        () => {
+          finish();
+          stays?.();
+        },
+      );
+    },
     first:
       (go, unless) =>
-      (...to) =>
-        door.leave(() => (unless?.(...to) ? go(...to) : file.leave(() => go(...to)))),
+      (...to) => {
+        if (leavingForMap !== undefined) leavingForMap.current = true;
+        door.leave(() => {
+          const run = () => {
+            try {
+              go(...to);
+            } finally {
+              finish();
+            }
+          };
+          if (unless?.(...to)) run();
+          else file.leave(run, finish);
+        }, finish);
+      },
     owns: door.owns,
   };
 }
 
-/** Back leads off the room, to the map as it stands, and Forward off it and on. */
+/**
+ * Back and Forward while a room stands over the river (D-123): Back asks `room.within` first and
+ * then steps to the real previous visit (falling back to leaving the room when history is empty).
+ * Forward and `goStraight` run through `useWalk`'s room leave guard before mutating history.
+ */
 export function walkBehind(walk: Walk, room: RoomOnRiver | null): Walk {
   if (room === null) return walk;
-  const { leave } = room.door;
   return {
     ...walk,
-    back: "river",
-    goBack: room.door.back,
-    goForward: () => leave(walk.goForward),
-    goStraight: (way, chosen) => leave(() => walk.goStraight(way, chosen)),
+    back: walk.back ?? "river",
+    goBack: () => {
+      if (room.door.within?.()) return;
+      if (walk.back !== null) walk.goBack();
+      else room.door.back();
+    },
   };
 }
 
-export const useBehindRoom = (file: OpenFileState, room: RoomOnRiver | null): OpenFileState =>
-  useMemo(() => behindRoom(file, room), [file, room]);
+export const useBehindRoom = (
+  file: OpenFileState,
+  room: RoomOnRiver | null,
+  leavingForMap?: { current: boolean },
+): OpenFileState =>
+  useMemo(() => behindRoom(file, room, leavingForMap), [file, room, leavingForMap]);
 
 /**
  * What of the map takes the stone from the room: the search while it unfolds over the stones, and for good the answer that somebody

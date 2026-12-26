@@ -45,6 +45,7 @@ function AskedDrives({ keys }: { keys: readonly string[] | null }) {
 /** What a visit led to: its icon, that in words, and what it is called. */
 function shown(visit: Visit, { isRoot, placeIcon }: VisitListInput) {
   const { stand, request, title, row, file } = visit;
+  if (stand.at === "room") return { icon: "window" as const, kind: "View", title };
   if (file != null) return { icon: "file" as const, kind: "File", title };
   if (stand.at === "place") {
     return { icon: placeIcon(stand.id) ?? ("pin" as const), kind: "Feature", title };
@@ -80,7 +81,7 @@ export function visitEntries(input: VisitListInput): RiverMenuEntry[] {
       end: (
         <>
           <span className="sr-only">, {kind}</span>
-          {file != null ? (
+          {stand.at === "room" ? null : file != null ? (
             <Marks drives={[file.place.drive]} />
           ) : stand.at === "answer" ? (
             <AskedDrives keys={stand.question.drives} />

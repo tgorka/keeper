@@ -26,18 +26,33 @@ import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { keepQuiet } from "@/lib/quiet";
-import { type RoomDoor, type RoomOnRiver, roomOnStoneStore } from "@/lib/room/ground";
+import {
+  type RoomDoor,
+  type RoomGround,
+  type RoomOnRiver,
+  type RoomWalkHandlers,
+  roomOnStoneStore,
+} from "@/lib/room/ground";
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
+  isRoomView,
   ROOMS,
   type RoomAsked,
   type RoomView,
   UNDER_FULL_SCREEN,
   type UnderFullScreen,
 } from "@/lib/room/rooms";
+import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
-import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { hiddenViews } from "@/lib/stores/hidden-views";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
 type LazyRoom = LazyExoticComponent<ComponentType<RoomProps>>;
@@ -112,6 +127,15 @@ const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
     a.width === b.width &&
     a.height === b.height);
 
+function isRoomHere(view: string): boolean {
+  if (!isRoomView(view)) return false;
+  return presentViews(
+    shellRegistryStore.getState().registry,
+    capabilitiesStore.getState(),
+    hiddenViews(),
+  ).some((entry) => entry.id === view);
+}
+
 function Standing({
   view,
   pane,
@@ -119,9 +143,13 @@ function Standing({
   onFailed,
 }: Required<GroundProps> & { onFailed(failed: boolean): void }) {
   const id = view?.id ?? null;
+  const roomIdRef = useRef<RoomView | null>(id);
+  roomIdRef.current = id;
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
+  const walkHandlers = useRef<RoomWalkHandlers | null>(null);
+  const roomPlaces = useRef(new Map<string, unknown>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
   const [makesWay, setMakesWay] = useState(false);
   const [size, setSize] = useState<RoomSize | null>(null);
@@ -267,9 +295,21 @@ function Standing({
     (focus?: "elsewhere") => leave(focus === undefined ? undefined : () => {}),
     [leave],
   );
+  const open = useCallback(
+    (target: string, stays?: () => void) =>
+      pass(
+        () => {
+          primaryViewStore.setState({ view: target as PrimaryView });
+        },
+        { toMap: false, plain: false, stays },
+      ),
+    [pass],
+  );
   const door = useMemo<RoomDoor>(
     () => ({
       leave,
+      open,
+      within: () => room.current?.within() ?? false,
       back: () => {
         if (room.current === null) leave();
         else room.current.back();
@@ -279,8 +319,31 @@ function Standing({
       place: (next) => setFace((was) => (same(was, next) ? was : next)),
       makeWay: setMakesWay,
     }),
-    [leave],
+    [leave, open],
   );
+  const rooms = useMemo<RoomGround>(
+    () => ({
+      isHere: isRoomHere,
+      mayLeave: (commit, stays) => {
+        if (roomIdRef.current === null) commit();
+        else pass(commit, { toMap: false, plain: false, stays });
+      },
+      show: (target) => {
+        primaryViewStore.setState({ view: target as PrimaryView });
+      },
+      placeOf: (target) => roomPlaces.current.get(target),
+      connect: (handlers) => {
+        walkHandlers.current = handlers;
+      },
+    }),
+    [pass],
+  );
+  const onBack = useCallback(() => {
+    if (!walkHandlers.current?.back()) onLeave();
+  }, [onLeave]);
+  const onForward = useCallback(() => {
+    walkHandlers.current?.forward();
+  }, []);
 
   // ── The map under it ──
 
@@ -328,7 +391,7 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} onFailed={onFailed} />
+          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onFailed} />
         </div>
       )}
       {view !== null && (
@@ -341,6 +404,8 @@ function Standing({
               makesWay={makesWay}
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}
+              onBack={onBack}
+              onForward={onForward}
               onSize={setSize}
               onNeed={(px) =>
                 setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))

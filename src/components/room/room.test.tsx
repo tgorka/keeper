@@ -225,6 +225,62 @@ describe("the ways out", () => {
     expect(onLeave).toHaveBeenCalledOnce();
   });
 
+  it("routes Alt+Left/mouse 3 through within then onBack, Alt+Right/mouse 4 to onForward, keeping Escape/Back-to-river on onLeave", () => {
+    const onBack = vi.fn();
+    const onForward = vi.fn();
+    const { onLeave } = drawn({ onBack, onForward });
+    let inner = 1;
+    act(() => {
+      room.within(() => {
+        if (inner <= 0) return false;
+        inner -= 1;
+        return true;
+      });
+    });
+
+    // First Back runs room.within instead of history Back.
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    expect(onBack).not.toHaveBeenCalled();
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Next Back calls onBack (NOT onLeave), both via keyboard and mouse button 3.
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    fireEvent.mouseUp(title(), { button: 3 });
+    expect(onBack).toHaveBeenCalledTimes(2);
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Forward calls onForward via Alt+Right and mouse button 4 (never while typing or on repeat).
+    const field = screen.getByRole("textbox", { name: "Filter" });
+    field.focus();
+    fireEvent.keyDown(field, { key: "ArrowRight", altKey: true });
+    expect(onForward).not.toHaveBeenCalled();
+    title().focus();
+    fireEvent.keyDown(title(), { key: "ArrowRight", altKey: true, repeat: true });
+    expect(onForward).not.toHaveBeenCalled();
+    fireEvent.keyDown(title(), { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(title(), { button: 4 });
+    expect(onForward).toHaveBeenCalledTimes(2);
+
+    // Modifier + mouse button 3/4 does not step.
+    fireEvent.mouseUp(title(), { button: 3, ctrlKey: true });
+    fireEvent.mouseUp(title(), { button: 4, shiftKey: true });
+    expect(onBack).toHaveBeenCalledTimes(2);
+    expect(onForward).toHaveBeenCalledTimes(2);
+
+    // Back in full screen still calls onBack directly (size is no step), while Escape shrinks first and Back to river calls onLeave.
+    fireEvent.click(button("Full screen"));
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    expect(onBack).toHaveBeenCalledTimes(3);
+    expect(size()).toBe("full");
+    fireEvent.keyDown(title(), { key: "Escape" });
+    expect(size()).toBe("stone");
+    fireEvent.keyDown(title(), { key: "Escape" });
+    expect(onLeave).toHaveBeenCalledTimes(1);
+    fireEvent.click(button("Back to river"));
+    expect(onLeave).toHaveBeenCalledTimes(2);
+    expect(handle.current?.within()).toBe(false);
+  });
+
   it("asks every guard, the last one first, until one says no", async () => {
     drawn();
     expect(handle.current?.ask("leave")).toBeNull();

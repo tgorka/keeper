@@ -77,9 +77,9 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
-import type { RoomOnRiver } from "@/lib/room/ground";
+import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
@@ -1764,6 +1764,8 @@ export interface RiverViewProps {
   shell?: JourneyShell;
   /** A view of keeper's that the shell lays over the map (D-123); the same object while nothing of it changed. */
   room?: RoomOnRiver | null;
+  /** The shell's room ground bridge, present whenever the map stands inside `Ground` (even when `room === null`). */
+  rooms?: RoomGround | null;
 }
 
 export default function RiverView({
@@ -1773,6 +1775,7 @@ export default function RiverView({
   onFocusTitle,
   shell,
   room = null,
+  rooms = null,
 }: RiverViewProps) {
   // The first frame's focus: the window's, else a journey link opened in keeper's window before the
   // view mounted (it switched to this view), once.
@@ -1790,7 +1793,9 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
-  const file = useBehindRoom(useOpenFile(detached), room);
+  const leavingRoomForMap = useRef(false);
+  const rawFile = useOpenFile(detached);
+  const file = useBehindRoom(rawFile, room, leavingRoomForMap);
   const openLeaf = file.leaf;
   const OpenFile = usePressed(OPEN_FILE, openLeaf !== null, {
     close: () => file.open(null),
@@ -2251,7 +2256,7 @@ export default function RiverView({
   useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses);
   const walked = useWalk(
     {
-      ...walkFile(file, filed),
+      ...walkFile(rawFile, filed),
       frame,
       river,
       finder,
@@ -2322,10 +2327,37 @@ export default function RiverView({
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
       placeIsHere: (id) => placesNow.current.has(id),
       drives: atlas?.drives.map(driveKey).join() ?? "",
+      room: room === null ? null : { view: room.view, title: room.title },
+      leavingRoomForMap,
+      isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
+      leaveRoom: (commit, stays) => {
+        if (rooms !== null) rooms.mayLeave(commit, stays);
+        else if (room !== null) room.door.leave(commit, stays);
+        else commit();
+      },
+      showRoom: (target) => {
+        if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
+        else if (target !== null) room?.door.open?.(target);
+      },
+      roomPlace: (view) => rooms?.placeOf(view),
     },
     detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
   const walk = walkBehind(walked, room);
+  const walkedRef = useRef(walked);
+  walkedRef.current = walked;
+  useEffect(() => {
+    if (rooms === null) return;
+    rooms.connect({
+      back: () => {
+        if (walkedRef.current.back === null) return false;
+        walkedRef.current.goBack();
+        return true;
+      },
+      forward: () => walkedRef.current.goForward(),
+    });
+    return () => rooms.connect(null);
+  }, [rooms]);
 
   const focusedId = frame?.focus ?? null;
   const onPlace = walk.standing?.id ?? null;
