@@ -395,3 +395,68 @@ def asked_about(world):
 for one in (stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
     one.world = Stone
 SCENARIOS = [stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
+
+
+def stone_after_window(world):
+    """The separate window was the last choice; it is closed and keeper starts
+    again. What is pressed on the Companion's stone first after that start is
+    done: a row opens the window, "Open on the stone" stands on the stone, also
+    after the row. A press that came too soon after the pointer chooses the row
+    under the button; the next one on the same spot is the button's."""
+    [first] = world.begin(PICNIC)
+    world.opened(first)
+    row = world.map_row("Plan the picnic")
+    act = "[...document.querySelectorAll('.place-stone-act')].find((e) => /^Open on the stone/.test(e.textContent.trim()))"
+
+    def anew():
+        world.tap(world.named("Separate window"))
+        world.state("ready", place="window")
+        wait("the window", lambda: world.windows("Companion"))
+        time.sleep(1)
+        world.close("Companion")
+        world.close("keeper")
+        world.app.wait(20)
+        world.keeper()
+        world.place_on_map("Companion")
+        time.sleep(1)
+
+    def button(rests):
+        world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
+        time.sleep(0.5)
+        left, top = world.corner()
+        x, y, width, height = world.box(row)
+        world.run("xdotool", "mousemove", "--sync", left + round(x + 60), top + round(y + height / 2))
+        time.sleep(1)
+        x, y, width, height = world.box(act)
+        world.run("xdotool", "mousemove", "--sync", left + round(x + width / 2), top + round(y + height / 2))
+        time.sleep(rests)
+        world.run("xdotool", "click", 1)
+
+    def on_stone():
+        world.state("ready", place="inside")
+        wait("the conversation's stone", lambda: world.own(STANDS))
+
+    for turn in ("the button", "the row, then the button", "a hasty press, then another on its spot", "a hasty press, then the button"):
+        print(" ", turn)
+        anew()
+        if turn.startswith("the row"):
+            world.twice(row)
+            world.state("ready", place="window")
+            wait("the window the row opened", lambda: world.windows("Companion"))
+            time.sleep(1)
+        if turn.startswith("a hasty"):
+            button(0)
+            time.sleep(1)
+            said = world.own(f"({row}).closest('.place-row').className + ' | ' + document.activeElement?.textContent")
+            print("  the hasty press:", said, world.state())
+            world.shot("hasty")
+            assert "journey-face-row-selected" in said, said
+        if turn.endswith("spot"):
+            world.run("xdotool", "click", 1)
+        else:
+            button(0.8)
+        on_stone()
+
+
+SCENARIOS.append(stone_after_window)
+stone_after_window.world = Stone

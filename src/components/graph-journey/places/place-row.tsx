@@ -204,6 +204,8 @@ export function ActButton({
 const STAYED_MS = 300;
 /** How far the pointer goes from where it was as the acts were drawn, to have gone to one. */
 const WENT_PX = 8;
+/** Longer than the second press of a double click takes to come. */
+const TWICE_MS = 500;
 
 /**
  * One click opened something: the second of a double click lands on whatever stands there by then, a row of
@@ -227,13 +229,15 @@ function ignoreSecond(): void {
 /**
  * Whose a press over a row's acts is. They are drawn over the row's words once the pointer is on it, so
  * a press meant for the row can land on one: it is an act's only when the pointer went to that act once
- * it was there, and stayed a moment. Any other the row takes, as on its words. The keyboard, a finger
- * and a pen that does not hover find the acts where they are, and press them as ever.
+ * it was there, and stayed a moment. Any other the row takes, as on its words. One that only came too soon
+ * is not lost for good: with the pointer still there the next press is the act's, unless it is the second
+ * of a double click. The keyboard, a finger and a pen that does not hover find the acts where they are, and
+ * press them as ever.
  */
 function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
   /**
-   * Where the pointer was as the acts came to be drawn, or as the row took a press of it; `null` when
-   * they were drawn before it came, for the focus in the row.
+   * Where the pointer was as the acts came to be drawn, or as the row took a press of it; `null` once it
+   * went from there, and when they were drawn before it came, for the focus in the row.
    */
   const from = useRef<{ x: number; y: number } | null>(null);
   const on = useRef<{ act: Element; sinceMs: number } | null>(null);
@@ -247,27 +251,37 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
     const row = event.currentTarget.closest<HTMLElement>(".place-row");
     if (row !== null) take(row, event);
   };
+  const went = ({ clientX, clientY }: PointerEvent) =>
+    from.current === null ||
+    Math.hypot(clientX - from.current.x, clientY - from.current.y) >= WENT_PX;
+  /** From `sinceMs` on the pointer counts as on `act`, however it came there. */
+  const give = (act: Element, sinceMs: number) => {
+    on.current = { act, sinceMs };
+  };
   return {
+    give,
     row: {
       onPointerEnter: ({ currentTarget, clientX: x, clientY: y }: PointerEvent) => {
         from.current = currentTarget.contains(document.activeElement) ? null : { x, y };
         on.current = null;
         hovers.current = false;
       },
-      onPointerMove: ({ buttons }: PointerEvent) => {
-        if (buttons === 0) hovers.current = true;
+      onPointerMove: (event: PointerEvent) => {
+        if (event.buttons === 0) hovers.current = true;
+        // Also when it comes back to the very place it was pressed at.
+        if (went(event)) from.current = null;
       },
     },
     acts: {
       onPointerOut: ({ relatedTarget }: PointerEvent) => {
         if (!on.current?.act.contains(relatedTarget as Node | null)) on.current = null;
       },
-      onPointerMove: ({ target, clientX, clientY }: PointerEvent) => {
-        const act = (target as Element).closest("[data-act]");
-        if (on.current !== null && on.current.act === act) return;
-        const { x, y } = from.current ?? { x: Number.NEGATIVE_INFINITY, y: 0 };
-        const went = Math.hypot(clientX - x, clientY - y) >= WENT_PX;
-        on.current = act !== null && went ? { act, sinceMs: performance.now() } : null;
+      onPointerMove: (event: PointerEvent) => {
+        const act = (event.target as Element).closest("[data-act]");
+        const same = on.current?.act === act ? on.current : null;
+        const now = performance.now();
+        if (same !== null && same.sinceMs <= now) return;
+        on.current = act !== null && went(event) ? { act, sinceMs: now } : same;
       },
       onPointerDownCapture: ({ pointerType, target, clientX: x, clientY: y }: PointerEvent) => {
         const at = on.current;
@@ -279,6 +293,8 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
         // The second press of a double click is the row's too.
         from.current = { x, y };
         on.current = null;
+        if (at?.act.contains(target as Element))
+          give(at.act, performance.now() + TWICE_MS - STAYED_MS);
       },
       onMouseDownCapture: (event: MouseEvent) => {
         // The act does not get the focus: the next key is the row's as well.
@@ -498,9 +514,20 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       open();
     }
   };
+  const late = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(late.current), []);
   const aim = useAim((el, event) => {
     el.querySelector<HTMLElement>("[data-place-row]")?.focus();
     press(event);
+    clearTimeout(late.current);
+    // Chosen already, a press of the row changes nothing: said, and the act is what the next one is for.
+    const on = (event.target as Element).closest("[data-act]");
+    const act = row.acts?.find(({ id }) => `${row.id}/${id}` === on?.getAttribute("data-act"));
+    if (!selected || row.opens || event.detail !== 1 || on === null || act === undefined) return;
+    late.current = setTimeout(() => {
+      aim.give(on, performance.now());
+      acts.refuse(act.off || `“${act.label}” was not pressed yet. Press it once more.`);
+    }, TWICE_MS);
   });
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the whole row takes the pointer; its first button is the control, and takes the keys.

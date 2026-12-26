@@ -148,21 +148,25 @@ describe("a press on a row", () => {
       { id: "archive", label: "Archive", run: archive },
     ],
   };
-  function Rows() {
+  function Rows({ chosen = false }) {
+    const acts = useActs();
     return (
-      <PlaceRows
-        label="Rows"
-        rows={[row]}
-        width={600}
-        returnedTo={null}
-        selected={null}
-        openAt={0}
-        onTop={() => {}}
-        acts={useActs()}
-        driveOf={() => undefined}
-        onSelect={onSelect}
-        onTarget={(target) => target.to === "elsewhere" && target.run()}
-      />
+      <>
+        {acts.refusal && <p role="alert">{acts.refusal.text}</p>}
+        <PlaceRows
+          label="Rows"
+          rows={[row]}
+          width={600}
+          returnedTo={null}
+          selected={chosen ? row.id : null}
+          openAt={0}
+          onTop={() => {}}
+          acts={acts}
+          driveOf={() => undefined}
+          onSelect={onSelect}
+          onTarget={(target) => target.to === "elsewhere" && target.run()}
+        />
+      </>
     );
   }
   const name = () => screen.getByRole("link", { name: "Berths" });
@@ -238,6 +242,58 @@ describe("a press on a row", () => {
     await press(button(), { x: 215 });
     expect(archive).toHaveBeenCalledTimes(1);
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("is an act's the next time, when it only came too soon", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The hand rests where it is: no move tells of it.
+    await wait(1_000);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("is an act's when the pointer went away and back to where it was pressed", async () => {
+    comes(name(), 20);
+    moves(button(), 200);
+    await press(button());
+    fireEvent.pointerOut(button(), { relatedTarget: name(), pointerType: "mouse" });
+    moves(name(), 60);
+    await wait(1_000);
+    moves(button(), 200);
+    await wait(400);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("says so when it changes nothing, and is the act's from then on", async () => {
+    cleanup();
+    render(<Rows chosen />);
+    comes(button(), 200);
+    await wait(2_000);
+    await press(button());
+    // It may be the first of a double click, which opens the row.
+    expect(screen.queryByRole("alert")).toBeNull();
+    await wait(200);
+    await press(button(), { detail: 2 });
+    expect(open).toHaveBeenCalledOnce();
+    await wait(2_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await press(button());
+    await wait(600);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "“Archive” was not pressed yet. Press it once more.",
+    );
+    expect(archive).not.toHaveBeenCalled();
+    await wait(400);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
   });
 
   it("is an act's that was drawn before the pointer came, for the focus in the row", async () => {
