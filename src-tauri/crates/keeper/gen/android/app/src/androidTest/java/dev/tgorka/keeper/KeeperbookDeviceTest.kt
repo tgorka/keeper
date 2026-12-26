@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.Window
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import kotlin.math.abs
@@ -153,25 +155,74 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
    * It answers the questions of a first start, so it runs only when they are
    * asked: `scripts/test-android.sh` clears keeper's data for it on an emulator.
    */
+  @Test fun theWayFromTheFirstStartToTheShelf() = theWay("way")
+
+  /**
+   * The same with Android's three buttons, which a large screen keeps in a taskbar over the
+   * foot of every app: higher than the strip of the gestures.
+   */
   @Test
-  fun theWayFromTheFirstStartToTheShelf() {
+  fun theWayFromTheFirstStartAboveATaskbar() {
+    steeredBy("threebutton")
+    try {
+      theWay("taskbar")
+    } finally {
+      steeredBy("gestural")
+    }
+  }
+
+  private fun steeredBy(mode: String) {
+    shell("cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.$mode")
+    SystemClock.sleep(3_000)
+  }
+
+  private fun theWay(pictures: String) {
     tap(KEEPER)
     page()
     until("the first start's question") { says("Encrypt your Matrix stores at rest") }
+    offTheBars("$pictures-1-encryption")
     press("Continue")
     until("the welcome") { says("Welcome to keeper") }
+    offTheBars("$pictures-2-welcome")
     press("Sign in with an organisation account")
     until("the setup link's field") { says("Paste a setup link") }
     assertTrue("a code can be scanned", says("Scan a QR code"))
-    picture("way-setup-link")
+    offTheBars("$pictures-3-setup-link")
     press("Skip setup")
     until("the question before leaving") { js("!!document.querySelector('[role=alertdialog]')") == "true" }
-    picture("way-skip")
+    offTheBars("$pictures-4-skip")
     js("[...document.querySelectorAll('[role=alertdialog] button')].at(-1).click()")
     until("keeper itself") { !says("Paste a setup link") }
     tap(KEEPERBOOK)
-    until("the shelf") { says("Choose a drive to start writing.") }
-    picture("way-shelf")
+    // It never was told of a server, so there is no drive to choose.
+    until("the shelf") { says("No server is set on this device.") }
+    offTheBars("$pictures-5-shelf")
+    press("Set the server")
+    until("the place where it is set") { says("Server address") }
+    offTheBars("$pictures-6-server")
+  }
+
+  /** A picture, and no button of the page reaches under the system's bar at the foot. */
+  private fun offTheBars(name: String) {
+    painted()
+    SystemClock.sleep(500)
+    picture(name)
+    var bar = 0
+    instrumentation.runOnMainSync {
+      val insets = ViewCompat.getRootWindowInsets(front!!.window.decorView)
+      bar = insets?.getInsets(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
+    }
+    assertTrue("the system has a bar there", bar > 0)
+    val under =
+      js(
+        "(() => { const end = innerHeight - $bar / devicePixelRatio + 0.5;" +
+          " const lies = (b) => { const r = b.getBoundingClientRect(); const x = r.x + r.width / 2;" +
+          " return r.height > 0 && r.bottom > end &&" +
+          " b.contains(document.elementFromPoint(x, Math.min(r.bottom, innerHeight) - 2)) };" +
+          " return [...document.querySelectorAll('button')].filter(lies)" +
+          ".map((b) => b.ariaLabel ?? b.innerText.trim()).join() })()"
+      )
+    assertEquals("under the bar of $bar px on $name", "\"\"", under)
   }
 
   // --- the pen --------------------------------------------------------------

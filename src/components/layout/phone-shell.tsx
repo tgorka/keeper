@@ -292,6 +292,9 @@ function StackLevel({
 /** What the split tablet's room pane says before a room is chosen (UX-DR146). */
 export const TABLET_NO_ROOM_SENTENCE = "Choose a conversation from the list.";
 
+/** What stands under a header ends where the system's own begins: a home indicator, a taskbar, a notch at the side. */
+const OFF_THE_BARS = "pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]";
+
 /** The room levels' box on a split tablet: right of the Inbox column. */
 const ROOM_PANE_SPLIT = "absolute inset-y-0 right-0 left-[var(--tablet-list)] z-10";
 
@@ -966,7 +969,7 @@ export function PhoneShell() {
     <div
       ref={containerRef}
       onKeyDown={onKeyDown}
-      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden [--tablet-list:min(24rem,42%)]"
+      className="relative flex min-h-0 min-w-0 flex-1 overflow-clip [--tablet-list:min(24rem,42%)]"
     >
       {/* Level 0 — always mounted so the Inbox scroll position survives pushes.
           On a split tablet it is the left column, beside the room levels. */}
@@ -999,7 +1002,7 @@ export function PhoneShell() {
         {/* Under the header, which already clears the status bar; the shell
             above the stack has no safe-area padding of its own. */}
         <VerifyBanner />
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className={cn("flex min-h-0 min-w-0 flex-1", OFF_THE_BARS)}>
           {homeIsRoot ? <VIEWS.home /> : <ChatListPane />}
         </div>
       </StackLevel>
@@ -1043,7 +1046,7 @@ export function PhoneShell() {
       >
         {level === 2 && edgeSwipeZone}
         <PhoneHeader level={2} onBack={onBack} backRef={back2Ref} />
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className={cn("flex min-h-0 min-w-0 flex-1", OFF_THE_BARS)}>
           <DetailPanel />
         </div>
       </StackLevel>
@@ -1082,7 +1085,13 @@ export function PhoneShell() {
                 backRef={surfaceBack1Ref}
               />
             )}
-            <div className="flex min-h-0 min-w-0 flex-1">
+            <div
+              className={cn(
+                "flex min-h-0 min-w-0 flex-1",
+                // Keeperbook's paper goes on under them; it keeps its own things off.
+                shownSurface !== "keeperbook" && OFF_THE_BARS,
+              )}
+            >
               {shownSurface === "settings" ? (
                 <SettingsPane
                   owner={{
@@ -1102,12 +1111,8 @@ export function PhoneShell() {
               ) : shownSurface === "keeperbook" ? (
                 <VIEWS.keeperbook />
               ) : shownSurface === "river" ? (
-                // Its stones and the Inspector end at its foot, where the home indicator lies.
                 <div
-                  className={cn(
-                    "flex min-h-0 min-w-0 flex-1 pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]",
-                    wideMap && "pt-[var(--safe-top)]",
-                  )}
+                  className={cn("flex min-h-0 min-w-0 flex-1", wideMap && "pt-[var(--safe-top)]")}
                 >
                   <VIEWS.journey />
                 </div>

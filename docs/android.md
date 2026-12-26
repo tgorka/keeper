@@ -151,6 +151,12 @@ scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
 in through Android's input, as a digitiser's do, and it reads the real page and the
 real screen. Each case has a process of its own. It is not a CI job.
 
+keeper draws to the screen's edges, and Android draws its bars over them: the strip of the
+gestures, the three buttons, or the taskbar a large screen keeps. The page hears how high they
+are (`env(safe-area-inset-*)`, `--safe-*` in `src/index.css`), and whatever a person presses
+stands off them. Two cases walk from the first start to the shelf, one with the gestures and one
+with a taskbar, and find no button under the bar on any step.
+
 With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
 instead: one person's way from a keeper nobody has used, started by that link and paired
 with its server, to a page written with the pen, and to the same page after keeper was

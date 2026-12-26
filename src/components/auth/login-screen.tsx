@@ -27,6 +27,7 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
+import { cn } from "@/lib/utils";
 
 /** Documentation link surfaced for the non-SSS error (Design Notes). */
 const SSS_DOC_URL =
@@ -105,6 +106,8 @@ interface LoginScreenProps {
    * and calls {@link LoginScreenProps.onDone} on success or cancel.
    */
   addMode?: boolean;
+  /** Within the first-run setup, whose step scrolls and whose edges are kept off the system's bars. */
+  inSetup?: boolean;
   /** Called after a successful add, or when the user cancels (add mode only). */
   onDone?: () => void;
 }
@@ -142,7 +145,7 @@ interface SsoStart {
  * (`addAccount`, which gates/extends the shell) and, in `addMode`, calls
  * `onDone`. No token or session material lives in any store.
  */
-export function LoginScreen({ addMode = false, onDone }: LoginScreenProps = {}) {
+export function LoginScreen({ addMode = false, inSetup = false, onDone }: LoginScreenProps = {}) {
   const addAccount = useAccountsStore((s) => s.addAccount);
   // The Matrix accounts the person uses on their other devices (Epic 84,
   // UX-DR118). Offered only when adding — which is also the first-run step —
@@ -176,7 +179,14 @@ export function LoginScreen({ addMode = false, onDone }: LoginScreenProps = {}) 
   };
 
   return (
-    <div className="flex h-dvh items-center justify-center bg-background p-6 text-foreground">
+    <div
+      className={cn(
+        "flex items-center justify-center bg-background p-6 text-foreground",
+        inSetup
+          ? "shrink-0 grow"
+          : "h-dvh pt-[calc(1.5rem+var(--safe-top))] pb-[calc(1.5rem+var(--safe-bottom))]",
+      )}
+    >
       <Card className="w-full max-w-sm">
         <CardHeader>
           <CardTitle>{addMode ? "Add an account" : "Sign in to keeper"}</CardTitle>
