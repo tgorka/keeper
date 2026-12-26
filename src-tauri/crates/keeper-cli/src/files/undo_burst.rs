@@ -19,7 +19,10 @@
 //!   between that look and the step only the server could refuse, and for a
 //!   folder's name it does not: so the end says where each file really is.
 //! - **The mark that a text is its person's own** (D-59) comes off before other
-//!   bytes go into its file, and is looked for once more after.
+//!   bytes go into its file, for one file at a time and right before its own
+//!   step, and is looked for once more after. The gap: a mark that somebody sets
+//!   in the very moment after that second look stays over the older text, and no
+//!   later run guesses at it, as it might take off a rightful one.
 //! - **A later change stays.** Of each file the changes since the span are a
 //!   pile; only what lies on top and is the burst's is taken off, the newest
 //!   first. Whatever else lies there, anybody's, ends it for that file. Each
@@ -44,7 +47,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, LocalResult, NaiveDateTime, TimeZone, Timelike as _};
-use keeper_files::versions::waits_in;
+use keeper_files::versions::Waiting;
 use keeper_files::{Files, FilesError, Layout};
 use keeper_files_api::history::{HistoryFilter, HistoryItem, HistoryParams, LIMIT_MAX};
 use keeper_files_api::ids::{drive_key, EMPTY_CONTENT_ID};
@@ -98,8 +101,11 @@ const NAMES_SHOWN: usize = 4;
 const LEFT_SHOWN: usize = 40;
 /// How many questions the preview asks the server at once.
 const AT_ONCE: usize = 4;
-/// The private state's name begins with this, in the person's.
-const PRIVATE: &str = "undo-burst-";
+/// The folder in the person's state that holds the private ones, and the file by
+/// which each of those is known to be one: nothing without it is ever removed.
+const PRIVATE: &str = "keeper-undo-burst-private";
+const PRIVATE_MARKER: &str = ".made-by-keeper-undo-burst";
+const PRIVATE_SAYS: &str = "A state of one run of files undo-burst; the next run removes it.\n";
 /// How long the rows are waited for to say where the files are at the end.
 const WHERE_WAIT: Duration = Duration::from_secs(20);
 
@@ -352,7 +358,8 @@ fn at_once<I: Sync, T: Send>(
     items: &[I],
     ask: impl Fn(&I) -> Result<T, FilesError> + Sync,
 ) -> Result<Vec<T>, FilesError> {
-    let progress = Progress::new(what, items.len());
+    // A round of a step is not counted, only the steps are.
+    let progress = (!what.is_empty()).then(|| Progress::new(what, items.len()));
     let (next, busy) = (AtomicUsize::new(0), AtomicBool::new(false));
     let answers: Mutex<BTreeMap<usize, T>> = Mutex::new(BTreeMap::new());
     let failed: Mutex<Option<FilesError>> = Mutex::new(None);
@@ -367,7 +374,9 @@ fn at_once<I: Sync, T: Send>(
         match patient(&busy, &|| ask(item)) {
             Ok(answer) => {
                 locked(&answers).insert(at, answer);
-                progress.one_more();
+                if let Some(progress) = &progress {
+                    progress.one_more();
+                }
             }
             Err(error) => {
                 locked(&failed).get_or_insert(error);
@@ -381,7 +390,9 @@ fn at_once<I: Sync, T: Send>(
         }
         lane(0);
     });
-    progress.end();
+    if let Some(progress) = &progress {
+        progress.end();
+    }
     if let Some(error) = locked(&failed).take() {
         return Err(error);
     }
@@ -568,8 +579,6 @@ struct Pile {
     back: usize,
     /// The events that did so.
     undoings: HashSet<String>,
-    /// One of them gave the file other bytes.
-    given_back: bool,
 }
 
 /// A version of a file: the revision that gave it, its content and the device.
@@ -772,7 +781,6 @@ struct Item {
     path: String,
     is_dir: bool,
     did: Vec<Did>,
-    /// None where the file only loses its mark, as one brought back before.
     ops: Vec<WireOp>,
     /// The folders it lies in, by which it is known whether one moved.
     above: Vec<String>,
@@ -827,6 +835,8 @@ struct Plan {
     through: u64,
     /// What was read of the unsent changes of keeper on this computer.
     elsewhere: Option<&'static str>,
+    /// That could not be told, which the person was shown before their yes.
+    untold: bool,
 }
 
 impl Plan {
@@ -839,7 +849,6 @@ impl Plan {
 
     fn entities(&self) -> HashSet<&str> {
         self.coming()
-            .filter(|(_, item)| !item.ops.is_empty())
             .map(|(_, item)| item.entity.as_str())
             .collect()
     }
@@ -993,7 +1002,6 @@ fn read_burst(
                 {
                     pile.layers.pop();
                     pile.back += 1;
-                    pile.given_back |= op.operation == Operation::Replace;
                     pile.undoings.insert(event.id);
                     continue;
                 }
@@ -1130,6 +1138,9 @@ fn next_revision(revision: &str) -> Result<String, FilesError> {
 
 const UNSENT: &str = "this device has a change of it that was not sent yet";
 const UNSENT_ELSEWHERE: &str = "keeper on this computer has a change of it that was not sent yet";
+const NO_LONGER_TOLD: &str =
+    "whether keeper on this computer has a change of it can no longer be told";
+const UNMARKED: &str = "not changed, but no longer marked as a person's own words";
 const FOLDER_MOVED: &str = "its folder was renamed or moved meanwhile";
 const FOLDER_GONE: &str = "its folder is not there";
 const CHANGED_NOW: &str = "it was changed after this list was made";
@@ -1143,17 +1154,23 @@ fn name_taken(name: &str) -> String {
 /// The changes that wait on this computer and are not sent by this command.
 struct Unsent<'a> {
     files: &'a Files,
+    args: &'a Args,
     /// The commits and graph edits of the person's own state, as text: each
-    /// names the entries it writes.
+    /// names the entries it writes. The state is held, so nothing is added.
     waiting: Vec<String>,
-    /// The state of keeper on this computer, where there is another.
-    elsewhere: Option<Layout>,
-    /// Something there could not be read.
-    untold: AtomicBool,
+}
+
+/// What waits, read once for a round of questions about many files.
+struct Round<'a> {
+    unsent: &'a Unsent<'a>,
+    own: Waiting,
+    /// Of keeper on this computer, where it has another state: `Err` where that
+    /// cannot be told.
+    other: Option<Result<Waiting, FilesError>>,
 }
 
 impl<'a> Unsent<'a> {
-    fn read(files: &'a Files, args: &Args) -> Result<Self, FilesError> {
+    fn read(files: &'a Files, args: &'a Args) -> Result<Self, FilesError> {
         let mut waiting = Vec::new();
         for (file, sql) in [
             (
@@ -1171,35 +1188,44 @@ impl<'a> Unsent<'a> {
         }
         Ok(Self {
             files,
+            args,
             waiting,
-            elsewhere: app_files(args),
-            untold: AtomicBool::new(false),
         })
     }
 
+    fn round(&'a self) -> Result<Round<'a>, FilesError> {
+        Ok(Round {
+            unsent: self,
+            own: self.files.waiting()?,
+            other: app_files(self.args).map(|layout| Waiting::read(&layout)),
+        })
+    }
+}
+
+impl Round<'_> {
     /// Why entry `id` is left alone for what waits here; `None` where nothing
-    /// does.
+    /// does, or where that cannot be told of the other keeper.
     fn of(&self, id: &str) -> Result<Option<&'static str>, FilesError> {
-        if self.files.holds_unsent(id)? || self.waiting.iter().any(|text| text.contains(id)) {
+        let files = self.unsent.files;
+        let texts = &self.unsent.waiting;
+        if files.holds_unsent(id, &self.own)? || texts.iter().any(|text| text.contains(id)) {
             return Ok(Some(UNSENT));
         }
-        let (Some(layout), Some(entry)) = (&self.elsewhere, self.files.entry(id)?) else {
+        let (Some(Ok(other)), Some(entry)) = (&self.other, files.entry(id)?) else {
             return Ok(None);
         };
-        match waits_in(layout, &entry) {
-            Ok(waits) => Ok(waits.then_some(UNSENT_ELSEWHERE)),
-            Err(error) => {
-                tracing::info!(%error, "files: the other keeper's state could not be read");
-                self.untold.store(true, Ordering::Relaxed);
-                Ok(None)
-            }
-        }
+        Ok(other.holds(&entry).then_some(UNSENT_ELSEWHERE))
+    }
+
+    /// Whether the other keeper's state is there and cannot be read.
+    fn untold(&self) -> bool {
+        matches!(&self.other, Some(Err(_)))
     }
 
     /// What the preview says of the other keeper's changes.
     fn said(&self) -> Option<&'static str> {
-        self.elsewhere.as_ref()?;
-        Some(if self.untold.load(Ordering::Relaxed) {
+        self.other.as_ref()?;
+        Some(if self.untold() {
             "Whether keeper on this computer has changes of these files that it has not sent yet \
              cannot be told."
         } else {
@@ -1240,9 +1266,10 @@ fn app_files(args: &Args) -> Option<Layout> {
     (there(&state) || there(&at(databases::replica))).then(|| Layout::under(&state))
 }
 
-/// Whether file `entity` has the mark that its text is its person's own. Where
-/// the graph is not this person's to see there is none to take.
-fn is_marked(source: &Source, entity: &str) -> Result<bool, FilesError> {
+/// Whether file `entity` has the mark that its text is its person's own; `None`
+/// where that cannot be told. Where the graph is not this person's to see there
+/// is none to take.
+fn mark_of(source: &Source, entity: &str) -> Result<Option<bool>, FilesError> {
     let client = GraphClient::new(source.clone());
     let answered = |error: GraphClientError| match error {
         error if error.is_unreached() => Err(FilesError::Offline(error.to_string())),
@@ -1251,8 +1278,12 @@ fn is_marked(source: &Source, entity: &str) -> Result<bool, FilesError> {
             retryable: true,
             ..
         }) => Err(FilesError::Offline(message)),
-        // The step asks again, and leaves the file alone where it must.
-        _ => Ok(false),
+        GraphClientError::Replica(error)
+            if matches!(error.class(), ErrorClass::Forbidden | ErrorClass::Revoked) =>
+        {
+            Ok(Some(false))
+        }
+        _ => Ok(None),
     };
     let found = match client.resource_of(entity) {
         Ok(found) => found,
@@ -1271,13 +1302,13 @@ fn is_marked(source: &Source, entity: &str) -> Result<bool, FilesError> {
                         .is_some_and(|value| *value != json!(false))
                 });
                 if marked {
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
             }
             Err(error) => return answered(error),
         }
     }
-    Ok(false)
+    Ok(Some(false))
 }
 
 /// Go through the burst from its newest event to its oldest, as the undoing
@@ -1291,6 +1322,7 @@ fn planned(
     span: Span,
 ) -> Result<Plan, FilesError> {
     let files = unsent.files;
+    let waits = unsent.round()?;
     let Burst {
         mut piles,
         events,
@@ -1392,7 +1424,7 @@ fn planned(
                     continue;
                 }
             }
-            if let Some(why) = unsent.of(entity)? {
+            if let Some(why) = waits.of(entity)? {
                 stays(why.to_owned());
                 continue;
             }
@@ -1493,44 +1525,21 @@ fn planned(
             );
         }
     }
-    // A run that ended between a file's bytes and its mark left that to do.
-    let before: Vec<(String, Pile)> = piles
-        .into_iter()
-        .filter(|(entity, pile)| {
-            pile.given_back && pile.layers.is_empty() && !left.contains_key(entity)
-        })
-        .collect();
     let coming: Vec<String> = steps
         .iter()
         .flat_map(|step: &Step| &step.items)
         .filter(|item| item.gives_bytes())
         .map(|item| item.entity.clone())
-        .chain(before.iter().map(|(entity, _)| entity.clone()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let marked: HashSet<String> = at_once("Looking at files: ", &coming, |entity| {
-        Ok(is_marked(source, entity)?.then(|| entity.clone()))
+        // The step asks again, and leaves the file alone where it must.
+        Ok((mark_of(source, entity)? == Some(true)).then(|| entity.clone()))
     })?
     .into_iter()
     .flatten()
     .collect();
-    for (entity, _) in before.iter().filter(|(entity, _)| marked.contains(entity)) {
-        steps.push(Step {
-            event: String::new(),
-            seq: 0,
-            reverse: false,
-            items: vec![Item {
-                entity: entity.clone(),
-                path: rows.names(entity)?.join("/"),
-                is_dir: false,
-                did: Vec::new(),
-                ops: Vec::new(),
-                above: Vec::new(),
-                made: false,
-            }],
-        });
-    }
     let mut left: Vec<Left> = left.into_values().collect();
     left.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Plan {
@@ -1544,7 +1553,8 @@ fn planned(
         back,
         marks: marked.len(),
         through,
-        elsewhere: unsent.said(),
+        elsewhere: waits.said(),
+        untold: waits.untold(),
     })
 }
 
@@ -1916,13 +1926,7 @@ fn question(drive: &str, plan: &Plan) -> String {
     let what = match what.split_last() {
         Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => {
-            return format!(
-                "\nTake the mark off {}, whose text was brought back before?\nType yes to do it; \
-                 anything else changes nothing: ",
-                counted(plan.marks, "file", "files")
-            )
-        }
+        None => String::new(),
     };
     format!(
         "\nUndo what device {} did to drive {}: {what}?\nType yes to do it; anything else \
@@ -1935,7 +1939,6 @@ fn question(drive: &str, plan: &Plan) -> String {
 fn listed(plan: &Plan) -> Value {
     let comes: Vec<Value> = plan
         .coming()
-        .filter(|(_, item)| !item.ops.is_empty())
         .map(|(step, item)| {
             json!({
                 "path": item.path,
@@ -2113,6 +2116,23 @@ impl Since {
         }
     }
 
+    /// [`Since::look`], again while the server is busy. Nothing is lost by looking
+    /// twice at an event.
+    fn look_patiently(&mut self, undoing: &Undoing<'_>) -> Result<(), FilesError> {
+        let mut waits = AGAIN_MS.iter();
+        loop {
+            match self.look(undoing) {
+                Err(FilesError::Offline(why)) => {
+                    let Some(wait) = waits.next() else {
+                        return Err(FilesError::Offline(why));
+                    };
+                    std::thread::sleep(Duration::from_millis(*wait));
+                }
+                looked => return looked,
+            }
+        }
+    }
+
     fn look(&mut self, undoing: &Undoing<'_>) -> Result<(), FilesError> {
         let client = &undoing.source.client;
         let through = each_event(undoing.files, self.after, None, &mut |item| {
@@ -2155,6 +2175,40 @@ impl Since {
 }
 
 impl Undoing<'_> {
+    /// What the server can be asked that speaks against `step`, which gives
+    /// `item` other bytes and is about to take its mark: why, and whether it is
+    /// that this person may not.
+    fn against(&self, step: &Step, item: &Item) -> Result<Option<(String, bool)>, FilesError> {
+        let judged = self.files.preview_reversal(&step.event)?;
+        let refused = |code: Code| {
+            let forbidden = !matches!(code, Code::Conflict | Code::ContentAbsent);
+            (refusal_said(code, judged.detail.as_ref()), forbidden)
+        };
+        // Of a step that is not the event as it is, the server's judgement of the
+        // event says only whether this person may.
+        if let Some((why, forbidden)) = judged.code.map(refused) {
+            if step.reverse || forbidden {
+                return Ok(Some((why, forbidden)));
+            }
+        }
+        let removed = self.files.removed_of(&item.entity)?;
+        if removed.is_empty() {
+            return Ok(None);
+        }
+        let versions = given(self.files, &item.entity)?;
+        Ok(item.ops.iter().find_map(|op| {
+            let WireOp::Replace { content_id, .. } = op else {
+                return None;
+            };
+            let at_ms = versions
+                .iter()
+                .filter(|(_, content, _)| content == content_id)
+                .find_map(|(revision, ..)| removed.get(revision))?;
+            let why = format!("its earlier content was removed, {}", clock(*at_ms));
+            Some((why, false))
+        }))
+    }
+
     /// Take the mark that its text is its person's own off file `entity`.
     fn mark_off(&self, entity: &str) -> Result<Mark, FilesError> {
         let mut waits = AGAIN_MS.iter();
@@ -2284,6 +2338,9 @@ struct Outcome {
     stopped: Option<String>,
     /// Where each entry that came back is now, where that could be read.
     places: BTreeMap<String, String>,
+    /// The entries whose mark came off and that were not changed, each with
+    /// where it was shown.
+    unmarked: BTreeMap<String, String>,
 }
 
 impl Outcome {
@@ -2363,19 +2420,42 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
     let mut waiting: Vec<(usize, Step)> = plan.steps.iter().cloned().enumerate().rev().collect();
     let progress = Progress::new("", plan.steps.len());
     let mut since = Since::new(plan);
-    let busy = AtomicBool::new(false);
     while let Some((at, mut step)) = waiting.pop() {
         let before = step.items.len();
-        match judged_again(
+        let judged = judged_again(
             undoing,
+            plan,
             &mut since,
-            &busy,
             &mut step,
             &mut held,
             &mut outcome,
-        ) {
-            Ok(None) => {}
-            Ok(Some(why)) => {
+        );
+        match judged {
+            Ok(Judged::Go) => {}
+            Ok(Judged::Apart(marked)) => {
+                // Each file with a mark by itself, after those that have none.
+                let (single, rest): (Vec<Item>, Vec<Item>) = step
+                    .items
+                    .into_iter()
+                    .partition(|item| marked.contains(&item.entity));
+                let part = |items| Step {
+                    event: step.event.clone(),
+                    seq: step.seq,
+                    reverse: false,
+                    items,
+                };
+                one_by_one(&mut waiting, at, part(single));
+                if !rest.is_empty() {
+                    waiting.push((at, part(rest)));
+                }
+                continue;
+            }
+            Ok(Judged::Stop(why)) => {
+                waiting.push((at, step));
+                outcome.stopped = Some(why);
+                break;
+            }
+            Err(FilesError::Offline(why)) => {
                 waiting.push((at, step));
                 outcome.stopped = Some(why);
                 break;
@@ -2394,26 +2474,21 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
             one_by_one(&mut waiting, at, step);
             continue;
         }
-        // Only the mark was still to do, and it is off.
-        let sent = if step.items.iter().all(|item| item.ops.is_empty()) {
-            Ok(Sent::Done)
-        } else {
-            undoing.send(&step)
-        };
-        match sent {
+        match undoing.send(&step) {
             Ok(Sent::Done) => {
                 for item in &step.items {
                     outcome.done.insert(item.entity.clone(), item.path.clone());
-                    if !item.gives_bytes() {
-                        continue;
-                    }
-                    // Another device may have marked it since it was asked.
-                    if !matches!(undoing.mark_off(&item.entity), Ok(Mark::Off)) {
-                        outcome.open.insert(item.entity.clone(), item.path.clone());
-                        outcome.stopped = Some(
-                            "the mark that a text is its person's own, which could not be looked \
-                             for once more"
+                    outcome.unmarked.remove(&item.entity);
+                    // Somebody may have marked it since it was asked.
+                    if item.gives_bytes()
+                        && !matches!(undoing.mark_off(&item.entity), Ok(Mark::Off))
+                    {
+                        outcome.stays(
+                            item,
+                            "whether it was marked as a person's own words in that very moment \
+                             could not be looked at"
                                 .to_owned(),
+                            false,
                         );
                     }
                 }
@@ -2432,7 +2507,11 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
                 let forbidden = !matches!(code, Code::Conflict | Code::ContentAbsent);
                 for item in &step.items {
                     held.insert(item.entity.clone());
-                    outcome.stays(item, refusal_said(code, detail.as_ref()), forbidden);
+                    let mut why = refusal_said(code, detail.as_ref());
+                    if outcome.unmarked.remove(&item.entity).is_some() {
+                        why = format!("{UNMARKED}: {why}");
+                    }
+                    outcome.stays(item, why, forbidden);
                 }
             }
             Ok(Sent::Failed(why)) => {
@@ -2466,67 +2545,116 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
     outcome
 }
 
+/// What becomes of a step in the moment before it is made.
+enum Judged {
+    Go,
+    /// These of its files have a mark, or may have one: each goes by itself.
+    Apart(HashSet<String>),
+    /// The server is away, for this reason.
+    Stop(String),
+}
+
 /// Judge `step` in the moment before it is made: what an earlier step left as it
-/// is, what somebody changed since the preview, what waits on this device, and
-/// the marks, which come off now. The items that stay are taken out of it. `Some`:
-/// the server is away, for this reason.
+/// is, what somebody changed since the preview, and what waits on this computer.
+/// The items that stay are taken out of it. The mark of a file that is a step by
+/// itself comes off now, once nothing that can be asked speaks against the step.
 fn judged_again(
     undoing: &Undoing<'_>,
+    plan: &Plan,
     since: &mut Since,
-    busy: &AtomicBool,
     step: &mut Step,
     held: &mut HashSet<String>,
     outcome: &mut Outcome,
-) -> Result<Option<String>, FilesError> {
-    loop {
-        match since.look(undoing) {
-            Ok(()) => break,
-            Err(FilesError::Offline(why)) => {
-                // Nothing is lost by looking twice at an event.
-                if let Err(FilesError::Offline(_)) =
-                    patient(busy, &|| page(undoing.files, since.after, 1, None))
-                {
-                    return Ok(Some(why));
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
+) -> Result<Judged, FilesError> {
+    let busy = AtomicBool::new(false);
+    since.look_patiently(undoing)?;
+    let waits = undoing.unsent.round()?;
     let before = step.items.len();
-    let mut stays = Vec::new();
-    for (at, item) in step.items.iter().enumerate() {
+    let mut stay = Vec::new();
+    for item in &step.items {
         if held.contains(&item.entity) {
-            stays.push(at);
+            stay.push(item.entity.clone());
             continue;
         }
-        let mut why = match since.stops(item) {
-            Some(why) => Some(why.to_owned()),
-            None => undoing.unsent.of(&item.entity)?.map(str::to_owned),
+        let why = match since.stops(item) {
+            Some(why) => Some(why),
+            // The person said yes to what could be told then.
+            None if waits.untold() && !plan.untold => Some(NO_LONGER_TOLD),
+            None => waits.of(&item.entity)?,
         };
-        if why.is_none() && (item.gives_bytes() || item.ops.is_empty()) {
-            why = match undoing.mark_off(&item.entity)? {
+        if let Some(why) = why {
+            held.insert(item.entity.clone());
+            outcome.stays(item, why.to_owned(), false);
+            stay.push(item.entity.clone());
+        }
+    }
+    step.items.retain(|item| !stay.contains(&item.entity));
+    step.reverse &= step.items.len() == before;
+    if step.items.len() != before && step.items.len() != 1 {
+        return Ok(Judged::Go);
+    }
+
+    let given: Vec<&Item> = step
+        .items
+        .iter()
+        .filter(|item| item.gives_bytes())
+        .collect();
+    let marks = at_once("", &given, |item| mark_of(undoing.source, &item.entity))?;
+    let marked: HashSet<String> = given
+        .iter()
+        .zip(&marks)
+        .filter(|(_, mark)| **mark != Some(false))
+        .map(|(item, _)| item.entity.clone())
+        .collect();
+    if marked.is_empty() {
+        return Ok(Judged::Go);
+    }
+    if step.items.len() > 1 {
+        return Ok(Judged::Apart(marked));
+    }
+    let Some(item) = step.items.first() else {
+        return Ok(Judged::Go);
+    };
+    let mut against = patient(&busy, &|| undoing.against(step, item))?;
+    if against.is_none() {
+        since.look_patiently(undoing)?;
+        against = since.stops(item).map(|why| (why.to_owned(), false));
+    }
+    let why = match against {
+        Some(against) => Some(against),
+        None => {
+            let off = undoing.mark_off(&item.entity)?;
+            let gone = match off {
+                Mark::Off => marks.first() == Some(&Some(true)),
+                // One of several may have gone.
+                Mark::Stays(_) | Mark::Untold => {
+                    marks.first() == Some(&Some(true))
+                        && mark_of(undoing.source, &item.entity).is_ok_and(|m| m == Some(false))
+                }
+            };
+            if gone {
+                let (entity, path) = (item.entity.clone(), item.path.clone());
+                outcome.unmarked.insert(entity, path);
+            }
+            match off {
                 Mark::Off => None,
-                Mark::Stays(why) => Some(why),
+                Mark::Stays(why) => Some((why, false)),
                 Mark::Untold => {
-                    return Ok(Some(
+                    return Ok(Judged::Stop(
                         "the mark that a text is its person's own, which the server did not \
                          answer about"
                             .to_owned(),
                     ))
                 }
-            };
+            }
         }
-        if let Some(why) = why {
-            held.insert(item.entity.clone());
-            outcome.stays(item, why, false);
-            stays.push(at);
-        }
+    };
+    if let Some((why, forbidden)) = why {
+        held.insert(item.entity.clone());
+        outcome.stays(item, why, forbidden);
+        step.items.clear();
     }
-    for at in stays.into_iter().rev() {
-        step.items.remove(at);
-    }
-    step.reverse &= step.items.len() == before;
-    Ok(None)
+    Ok(Judged::Go)
 }
 
 /// Where the entries that came back are now, read from rows that have every
@@ -2603,6 +2731,11 @@ fn report(undo: &UndoArgs, outcome: &Outcome, ends: &Ends) -> String {
     if !ends.left.is_empty() {
         let _ = writeln!(out, "Left alone: {}.", ends.left.len());
         left_lines(&mut out, &ends.left, again);
+    }
+    if !outcome.unmarked.is_empty() {
+        let _ = writeln!(out, "{UNMARKED}: {}.", outcome.unmarked.len());
+        let paths: Vec<&str> = outcome.unmarked.values().map(String::as_str).collect();
+        grouped(&mut out, &paths);
     }
     if ends.open.is_empty() {
         let _ = writeln!(out, "Nothing is open.");
@@ -2847,6 +2980,13 @@ fn opened(args: &Args, undo: &UndoArgs, printer: &Printer) -> Result<Ending, Val
     let ending = with_source(args, undo, printer, &source, device.as_deref(), span, &own);
     source.replica.close();
     source.replica.join();
+    let place = private.path().to_owned();
+    if let Err(error) = private.close() {
+        say(&format!(
+            "The private state of this run could not be removed: {}: {error}",
+            place.display()
+        ));
+    }
     ending
 }
 
@@ -2857,21 +2997,49 @@ fn say(text: &str) {
 
 /// A state of this run's own, in the person's, which this process holds: empty,
 /// so nothing waits in it to be sent, and gone when the run ends. One that a
-/// killed run left goes now.
+/// killed run left goes now, known by its marker; whatever else lies there is
+/// somebody's and stays, and nothing is removed through a link.
 fn private_state(state: &Path) -> Result<tempfile::TempDir, Value> {
     let failed = |error: std::io::Error| failure("storage", &format!("a private state: {error}"));
-    for found in std::fs::read_dir(state).map_err(failed)? {
+    let all = state.join(PRIVATE);
+    match std::fs::create_dir(&all) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(failed(error))
+        }
+        _ => {}
+    }
+    if !std::fs::symlink_metadata(&all).map_err(failed)?.is_dir() {
+        return Err(failure(
+            "config",
+            &format!("{} is no folder; move it away", all.display()),
+        ));
+    }
+    for found in std::fs::read_dir(&all).map_err(failed)? {
         let found = found.map_err(failed)?;
-        let ours = found.file_name().to_string_lossy().starts_with(PRIVATE);
-        // Never through a link: `file_type` is of the name itself.
-        if ours && found.file_type().map_err(failed)?.is_dir() {
-            std::fs::remove_dir_all(found.path()).map_err(failed)?;
+        // `file_type` is of the name itself, never of what a link leads to.
+        if !found.file_type().map_err(failed)?.is_dir() || !is_private(&found.path()) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir_all(found.path()) {
+            say(&format!(
+                "The private state of an earlier run could not be removed: {}: {error}",
+                found.path().display()
+            ));
         }
     }
-    tempfile::Builder::new()
-        .prefix(PRIVATE)
-        .tempdir_in(state)
-        .map_err(failed)
+    let made = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&all)
+        .map_err(failed)?;
+    std::fs::write(made.path().join(PRIVATE_MARKER), PRIVATE_SAYS).map_err(failed)?;
+    Ok(made)
+}
+
+/// Whether the folder `dir` carries the marker this command writes.
+fn is_private(dir: &Path) -> bool {
+    let marker = dir.join(PRIVATE_MARKER);
+    std::fs::symlink_metadata(&marker).is_ok_and(|found| found.is_file())
+        && std::fs::read(&marker).is_ok_and(|says| says == PRIVATE_SAYS.as_bytes())
 }
 
 fn with_source(
@@ -2991,7 +3159,7 @@ fn with_source(
         EXIT_FAILURE
     } else if ends.in_part.is_empty() && ends.left.is_empty() {
         EXIT_OK
-    } else if ends.back.is_empty() && stays.clone().all(|one| one.forbidden) {
+    } else if outcome.done.is_empty() && stays.clone().all(|one| one.forbidden) {
         EXIT_CONFIG
     } else {
         EXIT_LEFT_ALONE

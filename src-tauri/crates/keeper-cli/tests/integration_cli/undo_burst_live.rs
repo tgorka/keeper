@@ -678,6 +678,190 @@ fn the_way_on_leaves_the_list_out() {
     assert_eq!(scene.tree(), before);
 }
 
+/// A killed run leaves its private state, and the next one removes that and
+/// nothing else: not what a person called alike, not what has no marker, and not
+/// what a link leads to.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn only_its_own_private_state_is_removed() {
+    let scene = Scene::new("private", &paths(4, "k"));
+    let old = scene.hand("old");
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Kill(1), || {});
+    assert_eq!(run.code, -1, "{}", run.text);
+    assert_eq!(scene.new.private_states(), 1);
+
+    let place = scene.new.private_place();
+    let killed = std::fs::read_dir(&place).expect("its place").flatten();
+    let marker = ".made-by-keeper-undo-burst";
+    let says = killed
+        .map(|found| std::fs::read(found.path().join(marker)).expect("its marker"))
+        .next()
+        .expect("the killed run's");
+    let far = scene.scratch().join("far");
+    let theirs = [
+        scene.new.state().join("undo-burst-backup"),
+        place.join("run-of-mine"),
+        far.clone(),
+    ];
+    for folder in &theirs {
+        std::fs::create_dir_all(folder).expect("a folder");
+        std::fs::write(folder.join("words"), "a person's").expect("words");
+    }
+    std::fs::write(far.join(marker), says).expect("a marker");
+    std::os::unix::fs::symlink(&far, place.join("run-link")).expect("a link");
+
+    let run = scene.answered(&span, "no");
+    assert_eq!(run.code, DRY, "{}", run.text);
+    for folder in &theirs {
+        let words = std::fs::read_to_string(folder.join("words"));
+        assert_eq!(words.ok().as_deref(), Some("a person's"), "{folder:?}");
+    }
+    assert_eq!(
+        scene.new.private_states(),
+        2,
+        "the person's folder and link"
+    );
+}
+
+/// The mark comes off for one file, once nothing speaks against its step: where
+/// its words are gone already it keeps the mark, whatever becomes of the other
+/// files of its event.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_mark_stays_where_the_words_are_gone() {
+    let scene = Scene::new("markkept", &paths(3, "markkept"));
+    let old = scene.hand("old");
+    let words = scene.contents("all/markkept/");
+    let rows = scene.rows(&old);
+    let entry = |at: usize| rows[&format!("all/markkept/n00{at}.txt")].id.clone();
+    old.mark(&entry(0));
+    old.mark(&entry(1));
+    let span = scene.change(&old, |rows| {
+        Some(
+            (0..3)
+                .map(|at| {
+                    let path = format!("all/markkept/n00{at}.txt");
+                    replace(&rows[&path], EMPTY_CONTENT_ID, 0)
+                })
+                .collect(),
+        )
+    });
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Say("yes"), || {
+        scene.fixture.gone(&words["all/markkept/n000.txt"].0);
+    });
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    let said = "all/markkept/n000.txt: its earlier content was removed";
+    assert!(run.text.contains(said), "{}", run.text);
+    assert!(old.is_marked(&entry(0)), "not changed, so still marked");
+    assert_eq!(scene.text("all/markkept/n000.txt"), "");
+    assert!(!old.is_marked(&entry(1)));
+    for at in [1, 2] {
+        let path = format!("all/markkept/n00{at}.txt");
+        assert_eq!(scene.text(&path), format!("markkept {at}"));
+    }
+}
+
+/// Refused in the moment after its mark came off: that is said by name.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_file_that_only_lost_its_mark_is_named() {
+    let scene = Scene::new("marklost", &paths(1, "marklost"));
+    let old = scene.hand("old");
+    let words = scene.contents("all/marklost/");
+    let entry = scene.rows(&old)["all/marklost/n000.txt"].id.clone();
+    old.mark(&entry);
+    let span = scene.each(&old, "all/marklost/", |row| {
+        replace(row, EMPTY_CONTENT_ID, 0)
+    });
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    let (fixture, id) = (
+        scene.fixture.clone(),
+        words["all/marklost/n000.txt"].0.clone(),
+    );
+    relay.before(1, move || fixture.gone(&id));
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("yes"), || {});
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    let said = "all/marklost/n000.txt: not changed, but no longer marked as a person's own words: \
+                its earlier content was removed";
+    assert!(run.text.contains(said), "{}", run.text);
+    assert!(!old.is_marked(&entry), "it is not put back");
+    assert_eq!(scene.text("all/marklost/n000.txt"), "");
+}
+
+/// Something was changed before the rights went: that is no refused command.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn rights_that_go_after_a_step_are_no_refused_command() {
+    let scene = Scene::new("rightsgo", &paths(1, "k"));
+    let old = scene.hand("old");
+    let a = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let b = scene.burst(&old, &["all/k/n000.txt"]);
+    let relay = Relay::to(&scene.fixture.url);
+    let sam = scene.device("sam").through(&relay.url);
+    let fixture = scene.fixture.clone();
+    relay.before(2, move || fixture.only_reads("sam"));
+    let span = a.to_seq(b.to);
+    let run = scene.at_terminal(&sam, &span, &[], Act::Say("yes"), || {});
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    assert!(
+        run.text
+            .contains("Back only in part, for something of it stays: 1."),
+        "{}",
+        run.text
+    );
+    assert!(run.text.contains("(forbidden)"), "{}", run.text);
+    assert_eq!(scene.text("all/k/n000.txt"), "");
+}
+
+/// The other keeper's queue could be read for the preview and cannot be after:
+/// its files are left alone.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_queue_that_can_no_longer_be_read_keeps_the_files() {
+    let scene = Scene::new("unread", &paths(2, "k"));
+    let old = scene.hand("old");
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let app = scene.new.app_files();
+    std::fs::create_dir_all(&app).expect("its state");
+    let queue = app.join("files-queue.json");
+    std::fs::write(&queue, "[]").expect("its queue");
+    let (head, tree) = (scene.head(), scene.tree());
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Say("yes"), || {
+        std::fs::write(&queue, "cut in the mid").expect("its queue");
+    });
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    let said = "all/k/n000.txt: whether keeper on this computer has a change of it can no longer";
+    assert!(run.text.contains(said), "{}", run.text);
+    assert_eq!((scene.head(), scene.tree()), (head, tree));
+    // Told before the yes, it is the person's to decide.
+    let run = scene.answered(&span, "yes");
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.text.contains("cannot be told"), "{}", run.text);
+}
+
+/// Four questions run side by side, and their count is written.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn the_preview_asks_four_at_once_and_counts() {
+    let scene = Scene::new("four", &paths(12, "k"));
+    let old = scene.hand("old");
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    relay.count("files.preview_reversal");
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("no"), || {});
+    assert_eq!(run.code, DRY, "{}", run.text);
+    assert_eq!(relay.at_most(), 4);
+    for said in [
+        "Looking at changes: 1 of 12",
+        "Looking at changes: 12 of 12",
+    ] {
+        assert!(run.text.contains(said), "{said}\n{}", run.text);
+    }
+}
+
 /// How long the preview and the steps of 3,000 events take. Run by itself, with
 /// `cargo test … -- --ignored --nocapture three_thousand`: it is longer than
 /// nextest lets a test be.

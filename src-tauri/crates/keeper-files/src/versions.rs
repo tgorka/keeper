@@ -559,20 +559,30 @@ impl Files {
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
     }
 
+    /// What waits in this device's own state, read once for many entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`Waiting::read`].
+    pub fn waiting(&self) -> Result<Waiting, FilesError> {
+        Waiting::read(&self.layout)
+    }
+
     /// Whether this device holds something of the entry `entry_id`, or for the
     /// name it has, that the server never had: a put that waits, a draft of its
-    /// text, or a file in the drive's folder that is none of its versions. Also
+    /// text (both by `waiting`, [`Files::waiting`]), or a file in the drive's
+    /// folder that is none of its versions. Also
     /// of an entry that was deleted. The history is asked only where a file
     /// stands in the folder.
     ///
     /// # Errors
     ///
     /// As [`Files::versions`].
-    pub fn holds_unsent(&self, entry_id: &str) -> Result<bool, FilesError> {
+    pub fn holds_unsent(&self, entry_id: &str, waiting: &Waiting) -> Result<bool, FilesError> {
         let entry = self
             .entry(entry_id)?
             .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
-        if waits_in(&self.layout, &entry)? {
+        if waiting.holds(&entry) {
             return Ok(true);
         }
         if entry.kind != Kind::File {
@@ -686,24 +696,49 @@ impl Files {
     }
 }
 
-/// Whether a put or a draft of `entry`, or a put for the name it has, waits in
-/// the state `layout` names. It only reads, takes no lock and links nothing, so
-/// it may be asked of a state another keeper runs on.
-///
-/// # Errors
-///
-/// [`FilesError::Storage`] where that cannot be told.
-pub fn waits_in(layout: &Layout, entry: &Entry) -> Result<bool, FilesError> {
-    let waiting = Queue::new(layout.queue_file.clone()).load()?;
-    let put = waiting.iter().filter(|put| !put.landed).any(|put| {
-        let (parent_id, name) = put.place();
-        put.entry_id() == entry.id
-            || (parent_id == entry.parent_id
-                && keeper_files_api::names::fold(name) == entry.name_fold)
-    });
+/// The puts and drafts that wait in a state. It is only read, without a lock or a
+/// link, so it may be asked of a state another keeper runs on.
+pub struct Waiting {
+    puts: Vec<Pending>,
     #[cfg(feature = "module")]
-    let put = put || LiveDrafts::of(layout).keeps(&entry.id)?;
-    Ok(put)
+    drafts: (LiveDrafts, HashSet<std::ffi::OsString>),
+}
+
+impl Waiting {
+    /// Read what waits in the state `layout` names now.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Storage`] where that cannot be told.
+    pub fn read(layout: &Layout) -> Result<Self, FilesError> {
+        let mut puts = Queue::new(layout.queue_file.clone()).load()?;
+        puts.retain(|put| !put.landed);
+        #[cfg(feature = "module")]
+        let drafts = {
+            let drafts = LiveDrafts::of(layout);
+            let names = drafts.names()?;
+            (drafts, names)
+        };
+        Ok(Self {
+            puts,
+            #[cfg(feature = "module")]
+            drafts,
+        })
+    }
+
+    /// Whether a put or a draft of `entry`, or a put for the name it has, waits.
+    #[must_use]
+    pub fn holds(&self, entry: &Entry) -> bool {
+        let put = self.puts.iter().any(|put| {
+            let (parent_id, name) = put.place();
+            put.entry_id() == entry.id
+                || (parent_id == entry.parent_id
+                    && keeper_files_api::names::fold(name) == entry.name_fold)
+        });
+        #[cfg(feature = "module")]
+        let put = put || self.drafts.0.is_among(&self.drafts.1, &entry.id);
+        put
+    }
 }
 
 /// When the content went that `error` refuses as removed; `None` for any other.

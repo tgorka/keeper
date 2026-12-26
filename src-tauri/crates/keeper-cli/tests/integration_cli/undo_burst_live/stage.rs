@@ -74,15 +74,24 @@ impl Fixture {
 
     /// Content `id` is removed on the server, as an old version is in time.
     pub fn gone(&self, id: &str) {
+        self.told(&format!("gone={id}"));
+    }
+
+    /// `actor` may only read from now on.
+    pub fn only_reads(&self, actor: &str) {
+        self.told(&format!("reader={actor}"));
+    }
+
+    fn told(&self, what: &str) {
         let mut line = std::net::TcpStream::connect(&self.control).expect("the fixture");
         write!(
             line,
-            "GET /?gone={id} HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
+            "GET /?{what} HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
         )
         .expect("the fixture");
         let mut answer = String::new();
         line.read_to_string(&mut answer).expect("the fixture");
-        assert!(answer.starts_with("HTTP/1.1 200"), "{id}: {answer}");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{what}: {answer}");
     }
 
     fn device(&self, name: &str) -> Device {
@@ -159,17 +168,17 @@ impl Device {
         databases::files_state(&data, &server, &self.domain, &self.actor)
     }
 
-    /// The states runs of the command keep to themselves that are there now.
+    /// Where runs of the command keep the states of their own.
+    pub fn private_place(&self) -> PathBuf {
+        self.state.path().join("keeper-undo-burst-private")
+    }
+
+    /// How many of those are there now.
     pub fn private_states(&self) -> usize {
-        std::fs::read_dir(self.state.path())
-            .expect("the state")
+        std::fs::read_dir(self.private_place())
+            .expect("the private states")
             .flatten()
-            .filter(|found| {
-                found
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("undo-burst-")
-            })
+            .filter(|found| found.file_name().to_string_lossy().starts_with("run-"))
             .count()
     }
 

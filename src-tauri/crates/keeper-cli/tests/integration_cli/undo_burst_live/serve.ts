@@ -14,14 +14,14 @@ if (hq === "" || fixture === undefined || adminUrl === "") throw new Error("HQ, 
 const lib = (name: string) => import(join(hq, "e2e/lib", name));
 const { provision, teardown } = await lib("postgres.ts");
 const { Server, Workdir } = await lib("processes.ts");
-const { grantOnMap } = await lib("map.ts");
+const { changeMap, grantOnMap } = await lib("map.ts");
 const { storeOrigin } = await lib("store.ts");
 const { pair, ulid } = await lib("drive-write-fixture.ts");
 const { RawClient } = await lib("raw.ts");
 const profile = JSON.parse(readFileSync(join(hq, "contract/syncular/okf-profile.json"), "utf8"));
 
 const DOMAIN = "tgdrive";
-const people = { ann: "owner", ben: "owner", eve: "editor", rob: "reader" };
+const people = { ann: "owner", ben: "owner", eve: "editor", rob: "reader", sam: "owner" };
 const work = new Workdir();
 const operator = work.token("operator");
 const profiler = work.token("profiler");
@@ -125,6 +125,7 @@ try {
     ["ben", "ben"],
     ["eve", "eve"],
     ["rob", "rob"],
+    ["sam", "sam"],
   ]) {
     const made = await pair(server, work, operator.token, actor, name, "e2e");
     devices[name as string] = { actor, client: made.clientId, token: made.token };
@@ -135,7 +136,14 @@ try {
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
-      const id = new URL(request.url).searchParams.get("gone") ?? "";
+      const asked = new URL(request.url).searchParams;
+      const reader = asked.get("reader");
+      if (reader !== null) {
+        const command = { op: "set_membership", domain: DOMAIN, actor_id: reader, role: "reader" };
+        await changeMap(server as { url: string }, operator.token, command);
+        return new Response("a reader");
+      }
+      const id = asked.get("gone") ?? "";
       const [held] = await sql.unsafe(
         `DELETE FROM ${DOMAIN}.files_objects WHERE content_id = $1 RETURNING size`,
         [id],

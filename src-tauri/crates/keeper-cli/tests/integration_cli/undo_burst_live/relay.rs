@@ -18,6 +18,11 @@ struct Told {
     denied: Option<&'static str>,
     lost: usize,
     open: Vec<TcpStream>,
+    /// What happens right before the change with this number is carried.
+    first: Option<(usize, Box<dyn FnOnce() + Send>)>,
+    /// A question whose answers are held a little, how many are held now, and
+    /// how many were at most.
+    counted: Option<(&'static str, usize, usize)>,
 }
 
 pub struct Relay {
@@ -73,6 +78,21 @@ impl Relay {
         self.told.lock().expect("told").denied = Some(operation);
     }
 
+    /// Do `what` right before the change with `number` (from 1) is carried.
+    pub fn before(&self, number: usize, what: impl FnOnce() + Send + 'static) {
+        self.told.lock().expect("told").first = Some((number, Box::new(what)));
+    }
+
+    /// Count how many requests that name `operation` run at once.
+    pub fn count(&self, operation: &'static str) {
+        self.told.lock().expect("told").counted = Some((operation, 0, 0));
+    }
+
+    pub fn at_most(&self) -> usize {
+        let told = self.told.lock().expect("told");
+        told.counted.expect("a counted question").2
+    }
+
     pub fn lost(&self) -> usize {
         self.told.lock().expect("told").lost
     }
@@ -97,6 +117,7 @@ fn names(bytes: &[u8], name: &[u8]) -> bool {
 
 fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
     let lose = Arc::new(Mutex::new(false));
+    let slow = Arc::new(Mutex::new(false));
     {
         let mut told = told.lock().expect("told");
         told.open.push(client.try_clone().expect("a stream"));
@@ -107,6 +128,7 @@ fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
         upstream.try_clone().expect("a stream"),
     );
     let (shared, losing) = (Arc::clone(told), Arc::clone(&lose));
+    let slowing = Arc::clone(&slow);
     std::thread::spawn(move || {
         let mut bytes = vec![0_u8; 1 << 16];
         while let Ok(read) = from.read(&mut bytes) {
@@ -118,7 +140,22 @@ fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
                 let _ = from.shutdown(Shutdown::Both);
                 break;
             }
+            if let Some((name, now, most)) = &mut shared.lock().expect("told").counted {
+                if names(&bytes[..read], name.as_bytes()) {
+                    *now += 1;
+                    *most = (*most).max(*now);
+                    *slowing.lock().expect("slow") = true;
+                }
+            }
             if changes(&bytes[..read]) {
+                let first = {
+                    let mut told = shared.lock().expect("told");
+                    let number = told.asked + 1;
+                    told.first.take_if(|(at, _)| *at == number)
+                };
+                if let Some((_, what)) = first {
+                    what();
+                }
                 let mut told = shared.lock().expect("told");
                 if told.after.is_some_and(|after| told.asked >= after) {
                     cut(&mut told);
@@ -149,6 +186,12 @@ fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
                 shared.lock().expect("told").lost += 1;
                 let _ = from.shutdown(Shutdown::Both);
                 break;
+            }
+            if std::mem::take(&mut *slow.lock().expect("slow")) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if let Some((_, now, _)) = &mut shared.lock().expect("told").counted {
+                    *now -= 1;
+                }
             }
             if to.write_all(&bytes[..read]).is_err() {
                 break;

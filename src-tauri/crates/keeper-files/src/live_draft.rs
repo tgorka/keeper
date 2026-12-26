@@ -16,6 +16,8 @@
 //! The text of a page is in it, so it is never logged and has no `Debug`. It goes with the
 //! domain's other files state when the person leaves the domain.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -125,12 +127,23 @@ impl LiveDrafts {
         read(&self.path(entry_id)).filter(|draft| draft.entry_id == entry_id)
     }
 
-    /// Whether a draft of `entry_id` is kept, for whoever only looks: nothing is
-    /// opened or taken.
-    pub(crate) fn keeps(&self, entry_id: &str) -> Result<bool, FilesError> {
+    /// The names of the drafts' files, for whoever only looks: none is opened or
+    /// taken. [`LiveDrafts::is_among`] finds an entry's in them.
+    pub(crate) fn names(&self) -> Result<HashSet<OsString>, FilesError> {
+        let failed = |error: std::io::Error| FilesError::storage("live drafts", &error);
+        match std::fs::read_dir(&self.dir) {
+            Ok(found) => found
+                .map(|item| item.map(|item| item.file_name()).map_err(failed))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    pub(crate) fn is_among(&self, names: &HashSet<OsString>, entry_id: &str) -> bool {
         self.path(entry_id)
-            .try_exists()
-            .map_err(|error| FilesError::storage("live drafts", &error))
+            .file_name()
+            .is_some_and(|name| names.contains(name))
     }
 
     /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second
