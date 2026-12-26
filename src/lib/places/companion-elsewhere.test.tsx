@@ -15,7 +15,7 @@ const labels = (docked: boolean) =>
   companionElsewhere(REF, docked).map((entry) => (entry.kind === "item" ? entry.label : ""));
 const has = (companionInside: boolean) =>
   capabilitiesStore.setState({
-    capabilities: { ...DEFAULT_CAPABILITIES, companionInside } as never,
+    capabilities: { ...DEFAULT_CAPABILITIES, companionInside },
   });
 
 beforeEach(() => {

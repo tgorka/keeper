@@ -1516,7 +1516,7 @@ const ANSWERS: Record<string, unknown> = {
         notes: true,
         overlayTitleBar: !MOCK_LINUX,
         companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
-      } satisfies CapabilitiesVm & { companionInside: boolean }),
+      } satisfies CapabilitiesVm),
   /**
    * No agent drafts wait for approval. Without it the Approvals view's
    * `list_pending_drafts` fell through to `undefined` and the pane crashed on

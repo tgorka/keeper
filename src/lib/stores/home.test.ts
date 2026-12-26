@@ -132,7 +132,7 @@ describe("the companion's own view, which no module contributes (D-120)", () => 
     resetCompanionInsideForTest({ main: true });
     capabilitiesStore
       .getState()
-      .applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true, companionInside } as never);
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true, companionInside });
   };
   afterEach(() => resetCompanionInsideForTest());
 

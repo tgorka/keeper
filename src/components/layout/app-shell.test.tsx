@@ -405,6 +405,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
 
@@ -421,6 +422,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
 
@@ -434,6 +436,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
 
@@ -450,6 +453,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
     const columns = document.querySelectorAll("[data-tauri-drag-region]");
@@ -464,6 +468,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
     const band = document.querySelectorAll("[data-tauri-drag-region]")[1];
@@ -486,6 +491,7 @@ describe("AppShell", () => {
     capabilitiesStore.getState().applySnapshot({
       ...DEFAULT_CAPABILITIES,
       overlayTitleBar: true,
+      companionInside: false,
     });
     render(<AppShell />);
     const band = document.querySelectorAll("[data-tauri-drag-region]")[1];

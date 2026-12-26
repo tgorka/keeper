@@ -65,7 +65,7 @@ describe("PinnedCompanionButton (Story 2.3)", () => {
 
   it("offers the other place in its menu, where the companion can stand in this window", async () => {
     capabilitiesStore.setState({
-      capabilities: { ...DEFAULT_CAPABILITIES, companionInside: true } as never,
+      capabilities: { ...DEFAULT_CAPABILITIES, companionInside: true },
     });
     resetCompanionInsideForTest({ main: true });
     resetPinnedCompanionForTest(

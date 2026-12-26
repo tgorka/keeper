@@ -31,7 +31,7 @@ const settle = () => vi.waitFor(() => expect(state().opening).toBeNull());
 const has = (companionInside: boolean) =>
   capabilitiesStore.setState({
     hydrated: true,
-    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside } as never,
+    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside },
   });
 
 const shell = (options?: Parameters<typeof insideFake>[1]) => {

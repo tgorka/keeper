@@ -135,7 +135,7 @@ beforeEach(() => {
   platformStore.getState().applySnapshot(MOCK_LINUX_FACTS);
   capabilitiesStore.setState({
     hydrated: true,
-    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside: true } as never,
+    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside: true },
   });
   primaryViewStore.setState({ view: COMPANION_VIEW });
   inside = insideFake((event, payload) => void emit(event, payload));

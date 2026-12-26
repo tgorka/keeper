@@ -104,8 +104,7 @@ export const foldCompanion = (folded: boolean, narrow = false) =>
 export const foldPinned = (pinnedFolded: boolean) => keep({ pinnedFolded });
 
 /** The shell answers `companionInside` where the view can be made. */
-export const canBeMade = (capabilities: CapabilitiesVm) =>
-  (capabilities as CapabilitiesVm & { companionInside?: boolean }).companionInside === true;
+export const canBeMade = (capabilities: CapabilitiesVm) => capabilities.companionInside;
 
 /** Whether a conversation can open in this window. */
 export const opensHere = (): boolean =>
