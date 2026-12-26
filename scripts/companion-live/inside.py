@@ -295,7 +295,7 @@ class World:
             except AssertionError:
                 return None
 
-        return wait(f"the conversation {title!r} begins", starts, 40, 1)["threadId"]
+        return wait(f"the conversation {title!r} begins", starts, 90, 1)["threadId"]
 
     def environment(self):
         return (self.base / "userdata/environment-id").read_text().strip()

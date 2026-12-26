@@ -31,6 +31,13 @@ class Stone(Whole):
             self.twice(self.map_row(title))
             wait(f"{title} is open", lambda: title in (self.own(MAP) or ""), 20)
 
+    def menu(self, wide):
+        """keeper's menu beside the map, folded to its icons or not."""
+        nav = "document.querySelector('nav[aria-label=Views]')"
+        if (self.own(f"{nav}.getBoundingClientRect().width") > 60) != wide:
+            self.tap(f"{nav}.querySelector('button[aria-expanded]')")
+        wait("the menu", lambda: (self.own(f"{nav}.getBoundingClientRect().width") > 60) == wide)
+
     def from_the_list(self, title, thread):
         """A press on the conversation's row of Companion's stone."""
         self.place_on_map("Companion")
@@ -77,6 +84,7 @@ def stone(world):
     buttons, and are put away and brought back by the flag. Back leads to the list."""
     first, _ = world.begin(("Plan the picnic", LONG), GARDEN)
     world.flag_up()
+    world.menu(False)
     world.from_the_list("Plan the picnic", first)
     world.shows("Line 89")
     world.exactly("wide", 685, 503)
@@ -159,17 +167,9 @@ def stone(world):
 def stone_menu(world):
     """The same size of window with keeper's menu open beside the map."""
     first, _ = world.begin(PICNIC, GARDEN)
-    world.place_on_map("Companion")
-    world.key("ctrl+b")
-    time.sleep(0.6)
-    opens = "document.querySelector('nav[aria-label=Views]').getBoundingClientRect().width"
-    if world.own(opens) < 60:
-        world.tap("document.querySelector('nav[aria-label=Views] [aria-expanded=false], [aria-label=\"Unfold the menu\"]')")
-    wide = world.at_rest(lambda: world.own(opens))
-    print(f"  the menu is {wide} px wide")
-    world.twice(world.map_row("Plan the picnic"))
-    world.state("ready", threadId=first, within=40)
-    world.on_the_stone("beside the menu")
+    world.go("River")
+    world.menu(True)
+    world.from_the_list("Plan the picnic", first)
     world.exactly("menu", 648, 503)
     world.still("menu")
 
@@ -222,6 +222,8 @@ def stone_small(world):
     """The window shrinks and grows: T3 is never shown as a phone's page, and the
     stone says why with one button."""
     first, _ = world.begin(PICNIC, GARDEN)
+    world.go("River")
+    world.menu(False)
     world.from_the_list("Plan the picnic", first)
     world.keep()
     world.view("(window.least = innerWidth, addEventListener('resize', () => { window.least = Math.min(least, innerWidth); }), 1)")
@@ -315,9 +317,8 @@ def asked_about(world):
     """A file's menu begins a conversation with one line that names it: it is in
     the composer, and nothing is sent."""
     first, _ = world.begin(PICNIC, GARDEN)
-    world.place_on_map("Companion")
-    world.go("River")
-    world.to_folder("Harbor", "Tides")
+    # The one drive is the top of its map.
+    world.to_folder("Tides")
     row = world.map_row("Tide tables for the winter")
     x, y, width, height = world.box(row)
     world.press(x + 60, y + height / 2, 3)
