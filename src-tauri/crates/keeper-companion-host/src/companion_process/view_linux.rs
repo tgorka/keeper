@@ -29,18 +29,20 @@ use url::Url;
 use webkit2gtk::{
     AutoplayPolicy, ContextMenuAction, ContextMenuExt as _, ContextMenuItemExt as _,
     CookieManagerExt as _, CookiePersistentStorage, Download, DownloadExt as _,
-    InputMethodContextExt as _, LoadEvent, NavigationAction, NavigationPolicyDecision,
-    NavigationPolicyDecisionExt as _, PermissionRequest, PermissionRequestExt as _, PolicyDecision,
-    PolicyDecisionExt as _, PolicyDecisionType, SettingsExt as _, URIRequestExt as _,
-    URIResponseExt as _, UserContentInjectedFrames, UserContentManager, UserContentManagerExt as _,
-    UserMediaPermissionRequest, UserMediaPermissionRequestExt as _, UserScript,
-    UserScriptInjectionTime, WebContext, WebContextExt as _, WebView, WebViewExt as _,
-    WebsiteDataManager, WebsiteDataManagerExt as _, WebsitePolicies,
+    InputMethodContextExt as _, LoadEvent, MediaCaptureState, NavigationAction,
+    NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PermissionRequest,
+    PermissionRequestExt as _, PolicyDecision, PolicyDecisionExt as _, PolicyDecisionType,
+    SettingsExt as _, URIRequestExt as _, URIResponseExt as _, UserContentInjectedFrames,
+    UserContentManager, UserContentManagerExt as _, UserMediaPermissionRequest,
+    UserMediaPermissionRequestExt as _, UserScript, UserScriptInjectionTime, WebContext,
+    WebContextExt as _, WebView, WebViewExt as _, WebsiteDataManager, WebsiteDataManagerExt as _,
+    WebsitePolicies,
 };
 
 use super::allowed::{self, Allowed, Kind};
 use super::clicks::{self, Asked, How, Seen, Spent, Verdict};
 use super::drops;
+use super::engine::{self, Pages, Serving};
 use super::guard::{self, Way};
 use super::messages::FromWindow;
 use super::paste::{self, Picture};
@@ -82,6 +84,27 @@ dispatchEvent(new PageTransitionEvent("pagehide"));"#;
 const NO_SCREEN: &str =
     "if (globalThis.MediaDevices) delete MediaDevices.prototype.getDisplayMedia;";
 
+/// Stands for every host in [`Refused`]: no address has an empty one.
+const EVERY_HOST: &str = "";
+
+/// Where the page is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stands {
+    /// Nowhere the person sees it: it asks and tells them nothing, and hears
+    /// nothing of them.
+    Hidden,
+    /// Over keeper's own page.
+    Inside,
+    /// In a window of its own.
+    Window,
+}
+
+/// What waits until the person sees the page again.
+enum Later {
+    Save(PathBuf),
+    Say(&'static str, &'static str),
+}
+
 /// What the page is made with.
 pub(super) struct Page {
     /// An address on the origin the page stays on.
@@ -116,6 +139,13 @@ struct Waiting {
 
 struct Held {
     page: WebView,
+    web_data: PathBuf,
+    /// The engine's processes that ran the page.
+    pages: Pages,
+    stands: Cell<Stands>,
+    /// keeper silenced the microphone the page listens to.
+    muted: Cell<bool>,
+    later: RefCell<Vec<Later>>,
     origin: Url,
     out: Out,
     /// The path keeper was told last.
@@ -193,6 +223,7 @@ fn scripts(page: &str) -> UserContentManager {
 impl View {
     /// The page in `into`, empty until it is taken somewhere.
     pub(super) fn new(into: &gtk::Box, page: Page) -> Option<Self> {
+        let pages = Pages::default();
         let web = WebView::builder()
             .web_context(&web_data(&page.web_data))
             .user_content_manager(&scripts(&page.script))
@@ -222,6 +253,11 @@ impl View {
         web.show();
         let held = Rc::new(Held {
             page: web,
+            web_data: page.web_data.clone(),
+            pages,
+            stands: Cell::new(Stands::Window),
+            muted: Cell::new(false),
+            later: RefCell::default(),
             origin: page.origin,
             out: page.out,
             at: RefCell::default(),
@@ -254,6 +290,55 @@ impl View {
         &self.held.page
     }
 
+    /// Put the focus into the page, or into what it asks in a dialog.
+    pub(super) fn focus(&self) {
+        let page = &self.held.page;
+        if !self.held.speaks() || !page.child_focus(gtk::DirectionType::TabForward) {
+            page.grab_focus();
+        }
+    }
+
+    /// What serves the page now, to be gone once it is.
+    pub(super) fn serving(&self) -> Serving {
+        Serving {
+            network: engine::keeping(&self.held.web_data),
+            web: self.held.pages.ids(),
+        }
+    }
+
+    /// The page stands there from now on.
+    pub(super) fn stands(&self, now: Stands) {
+        let held = &self.held;
+        let was = held.stands.replace(now);
+        if was == now {
+            return;
+        }
+        if now == Stands::Hidden {
+            // Nobody sees that it listens.
+            if held.page.microphone_capture_state() == MediaCaptureState::Active {
+                held.page
+                    .set_microphone_capture_state(MediaCaptureState::Muted);
+                held.muted.set(true);
+            }
+            return;
+        }
+        if held.muted.replace(false)
+            && held.page.microphone_capture_state() == MediaCaptureState::Muted
+        {
+            held.page
+                .set_microphone_capture_state(MediaCaptureState::Active);
+        }
+        if was == Stands::Window && now == Stands::Inside {
+            held.tell_world("if (document.fullscreenElement) document.exitFullscreen();");
+        }
+        for later in held.later.take() {
+            match later {
+                Later::Save(from) => held.where_to(from),
+                Later::Say(title, text) => held.tell_person(title, text),
+            }
+        }
+    }
+
     /// Let the page write down what it holds, then do `then`: once, and in a
     /// bounded time whatever the page does.
     pub(super) fn leave(&self, then: impl FnOnce() + 'static) {
@@ -265,21 +350,15 @@ impl View {
         };
         let late = done.clone();
         glib::timeout_add_local_once(LEAVES_WITHIN, late);
-        self.held.page.evaluate_javascript(
-            LEAVE,
-            Some(clicks::WORLD),
-            None,
-            gio::Cancellable::NONE,
-            move |_| {
-                glib::timeout_add_local_once(WRITTEN_AFTER, done);
-            },
-        );
+        self.held.evaluate(LEAVE, Some(clicks::WORLD), move |_| {
+            glib::timeout_add_local_once(WRITTEN_AFTER, done);
+        });
     }
 
     /// Take the page to `url`, moving in place when the client is already loaded.
     pub(super) fn go(&self, url: &Url) {
         let held = &self.held;
-        held.stands();
+        held.tells();
         if held.hangs.replace(false) {
             // It would answer nothing, a move in place among it.
             held.page.terminate_web_process();
@@ -313,13 +392,7 @@ impl View {
             Way::Navigate => {
                 if let Some(script) = guard::navigate_script(url) {
                     *held.wanted.borrow_mut() = None;
-                    held.page.evaluate_javascript(
-                        &script,
-                        None,
-                        None,
-                        gio::Cancellable::NONE,
-                        |_| {},
-                    );
+                    held.evaluate(&script, None, |_| {});
                     held.tell_at(url);
                     held.ping();
                 } else {
@@ -331,15 +404,17 @@ impl View {
                 held.begins();
                 *held.wanted.borrow_mut() = None;
                 *held.next.borrow_mut() = Some(url.clone());
-                held.page.load_uri(EMPTY);
+                held.loads_uri(EMPTY);
             }
         }
     }
 }
 
 impl Drop for View {
-    /// Nothing of the page's is left over: files on their way are given up
-    /// and nobody is asked anything any more.
+    /// Nothing of the page's is left over: files on their way are given up,
+    /// nobody is asked anything any more, and its process ends whatever it
+    /// does. By itself one that never stops working, or has a worker, would go
+    /// on (measured); what it held it wrote down before ([`View::leave`]).
     fn drop(&mut self) {
         let held = &self.held;
         for download in held.arriving.take() {
@@ -357,9 +432,7 @@ impl Drop for View {
             wish.deny();
         }
         drop(held.waiting.take());
-        if held.hangs.get() {
-            held.page.terminate_web_process();
-        }
+        held.page.terminate_web_process();
         let parent = held.page.parent().and_downcast::<gtk::Container>();
         if let Some(parent) = parent {
             parent.remove(&held.page);
@@ -383,7 +456,7 @@ impl Held {
         ));
         page.connect_create(clone!(@weak self as held => @default-return None,
             move |_, action| held.opens(action)));
-        page.connect_uri_notify(clone!(@weak self as held => move |_| held.stands()));
+        page.connect_uri_notify(clone!(@weak self as held => move |_| held.tells()));
         page.connect_load_changed(clone!(@weak self as held => move |page, event| {
             held.loads(page, event);
         }));
@@ -457,6 +530,12 @@ impl Held {
             _ => Propagation::Proceed,
         });
         page.connect_close(move |_| shut());
+        // GTK's print dialog holds up the whole program until it is closed, and
+        // any page may ask for it at any time (measured).
+        page.connect_print(|_, _| true);
+        // It would take keeper's window along.
+        page.connect_enter_fullscreen(clone!(@weak self as held => @default-return true,
+            move |_| held.stands.get() != Stands::Window));
         if let Some(context) = page.context() {
             context.connect_download_started(clone!(@weak self as held => move |_, download| {
                 held.saves(download);
@@ -472,7 +551,41 @@ impl Held {
     fn load(self: &Rc<Self>, url: &Url) {
         self.begins();
         *self.wanted.borrow_mut() = Some((url.clone(), 0));
-        self.page.load_uri(url.as_str());
+        self.loads_uri(url.as_str());
+    }
+
+    fn loads_uri(&self, uri: &str) {
+        self.pages.during(|| self.page.load_uri(uri));
+    }
+
+    /// Run `script` in the page, in a script world of keeper's own or in its.
+    fn evaluate(
+        &self,
+        script: &str,
+        world: Option<&str>,
+        then: impl FnOnce(Result<javascriptcore::Value, glib::Error>) + 'static,
+    ) {
+        let none = gio::Cancellable::NONE;
+        self.pages.during(|| {
+            self.page
+                .evaluate_javascript(script, world, None, none, then);
+        });
+    }
+
+    /// Whether the person sees the page.
+    fn seen(&self) -> bool {
+        self.stands.get() != Stands::Hidden
+    }
+
+    /// Whether the page asks or tells the person something in a dialog of a
+    /// script's (`alert`, `confirm`, `prompt`), which it waits for: WebKitGTK
+    /// draws it as a child of the view.
+    fn speaks(&self) -> bool {
+        let mut speaks = false;
+        self.page.forall(|child| {
+            speaks |= child.type_().name() == "WebKitScriptDialogImpl";
+        });
+        speaks
     }
 
     /// keeper takes the page to another document, which is to be there in
@@ -510,13 +623,14 @@ impl Held {
                 }
             }
             LoadEvent::Finished if at == EMPTY => {
-                if let Some(next) = self.next.borrow_mut().take() {
-                    page.load_uri(next.as_str());
+                let next = self.next.borrow_mut().take();
+                if let Some(next) = next {
+                    self.loads_uri(next.as_str());
                 }
             }
             LoadEvent::Finished if !self.broken.get() && self.wanted.borrow().is_none() => {
                 self.loads.set((this, true));
-                self.stands();
+                self.tells();
                 self.out.say(&FromWindow::Drawn {});
             }
             _ => {}
@@ -535,35 +649,40 @@ impl Held {
     }
 
     /// Ask the page's process for a word. One that says none for
-    /// [`ANSWERS_WITHIN`] hangs; one that says it later goes on.
+    /// [`ANSWERS_WITHIN`] hangs, unless it waits for the person's own word in a
+    /// dialog; one that says it later goes on.
     fn ping(self: &Rc<Self>) {
         if self.broken.get() || self.pinged.replace(true) {
             return;
         }
         let answered = Rc::new(Cell::new(false));
         let heard = Rc::clone(&answered);
-        self.page.evaluate_javascript(
-            "1",
-            Some(clicks::WORLD),
-            None,
-            gio::Cancellable::NONE,
-            clone!(@weak self as held => move |answer| {
-                heard.set(true);
-                held.pinged.set(false);
-                if answer.is_ok() && held.hangs.replace(false) {
-                    held.broken.set(false);
-                    held.stands();
-                    held.out.say(&FromWindow::Drawn {});
-                }
-            }),
-        );
+        let answer = clone!(@weak self as held => move |answer: Result<_, glib::Error>| {
+            heard.set(true);
+            held.pinged.set(false);
+            if answer.is_ok() && held.hangs.replace(false) {
+                held.broken.set(false);
+                held.tells();
+                held.out.say(&FromWindow::Drawn {});
+            }
+        });
+        self.evaluate("1", Some(clicks::WORLD), answer);
+        self.awaits(answered);
+    }
+
+    fn awaits(self: &Rc<Self>, answered: Rc<Cell<bool>>) {
         glib::timeout_add_local_once(
             ANSWERS_WITHIN,
             clone!(@weak self as held => move || {
-                if !answered.get() {
-                    held.hangs.set(true);
-                    held.fails();
+                if answered.get() {
+                    return;
                 }
+                if held.speaks() {
+                    held.awaits(answered);
+                    return;
+                }
+                held.hangs.set(true);
+                held.fails();
             }),
         );
     }
@@ -613,7 +732,7 @@ impl Held {
     fn dragged(&self, drag: &gdk::DragContext, holds: &gtk::SelectionData) {
         let uris = holds.uris();
         // From a page of keeper's own it may name any file at all.
-        if uris.is_empty() || drag.drag_get_source_widget().is_some() {
+        if uris.is_empty() || self.broken.get() || drag.drag_get_source_widget().is_some() {
             return;
         }
         let files = drops::files(uris.iter().map(|uri| uri.as_str()));
@@ -673,13 +792,7 @@ impl Held {
 
     /// Run `script` in keeper's own script world of the page.
     fn tell_world(&self, script: &str) {
-        self.page.evaluate_javascript(
-            script,
-            Some(clicks::WORLD),
-            None,
-            gio::Cancellable::NONE,
-            |_| {},
-        );
+        self.evaluate(script, Some(clicks::WORLD), |_| {});
     }
 
     /// The page wishes to use something of the device: the person says, once
@@ -696,7 +809,7 @@ impl Held {
         };
         let at = self.page.uri().and_then(|at| Url::parse(&at).ok());
         let own = at.is_some_and(|at| guard::same_origin(&at, &self.origin));
-        let Some(kind) = kind.filter(|_| own && self.page.is_mapped()) else {
+        let Some(kind) = kind.filter(|_| own && self.seen()) else {
             wish.deny();
             return;
         };
@@ -763,7 +876,14 @@ impl Held {
         });
     }
 
-    fn tell_person(self: &Rc<Self>, title: &str, text: &str) {
+    fn tell_person(self: &Rc<Self>, title: &'static str, text: &'static str) {
+        if !self.seen() {
+            let mut later = self.later.borrow_mut();
+            if !later.iter().any(|one| matches!(one, Later::Say(..))) {
+                later.push(Later::Say(title, text));
+            }
+            return;
+        }
         let dialog = gtk::MessageDialog::new(
             self.window().as_ref(),
             gtk::DialogFlags::DESTROY_WITH_PARENT,
@@ -800,19 +920,31 @@ impl Held {
         let mut arriving = self.arriving.borrow_mut();
         arriving.retain(|one| one.upgrade().is_some());
         arriving.push(download.downgrade());
-        let saves = Rc::clone(&self.saves);
-        download.connect_decide_destination(move |download, name| {
-            match saves.begin(Path::new(name)) {
-                Some(at) => download.set_destination(&at.to_string_lossy()),
-                None => download.cancel(),
+        // Of a page nobody sees, or one too many at once: not taken, and the
+        // person, who may know of none, is told nothing.
+        let taken = Rc::new(Cell::new(true));
+        let takes = Rc::clone(&taken);
+        download.connect_decide_destination(clone!(@weak self as held => @default-return false,
+            move |download, name| {
+                let at = held.seen().then(|| held.saves.begin(Path::new(name)));
+                match at.flatten() {
+                    Some(at) => download.set_destination(&at.to_string_lossy()),
+                    None => {
+                        takes.set(false);
+                        download.cancel();
+                    }
+                }
+                true
             }
-            true
-        });
+        ));
         let failed = Rc::new(Cell::new(false));
         let said = Rc::clone(&failed);
         download.connect_failed(move |_, _| said.set(true));
         // Said after a failure too.
         download.connect_finished(clone!(@weak self as held => move |download| {
+            if !taken.get() {
+                return;
+            }
             let at = PathBuf::from(download.destination().unwrap_or_default().as_str());
             // A server that stops halfway is no failure to WebKitGTK.
             let promised = download.response().map_or(0, |r| r.content_length());
@@ -826,6 +958,11 @@ impl Held {
     }
 
     fn where_to(self: &Rc<Self>, from: PathBuf) {
+        if !self.seen() {
+            // It arrived after the page was hidden: asked about once it shows.
+            self.later.borrow_mut().push(Later::Save(from));
+            return;
+        }
         let dialog = gtk::FileChooserNative::new(
             Some(saves::ASK_TITLE),
             self.window().as_ref(),
@@ -869,7 +1006,7 @@ impl Held {
             clone!(@weak self as held => move || {
                 let wanted = held.wanted.borrow().as_ref().map(|(url, _)| url.clone());
                 if let Some(url) = wanted {
-                    held.page.load_uri(url.as_str());
+                    held.loads_uri(url.as_str());
                 }
             }),
         );
@@ -878,7 +1015,7 @@ impl Held {
     /// Tell keeper where the page stands: the path alone, when it changed. One
     /// that is broken, or is on its way to where keeper sent it, stands nowhere
     /// until it is there.
-    fn stands(&self) {
+    fn tells(&self) {
         let (_, there) = self.loads.get();
         if self.broken.get() || !there {
             return;
@@ -945,7 +1082,7 @@ impl Held {
                 self.spent.borrow_mut().add(click, Instant::now());
                 self.browser(to);
             }
-            Verdict::Ask => self.ask_person(to),
+            Verdict::Ask => self.ask_person(to, saw.clicked(after)),
             Verdict::Nothing => {}
             Verdict::WhoseWindow => return true,
         }
@@ -959,10 +1096,16 @@ impl Held {
     }
 
     /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago.
-    fn ask_person(self: &Rc<Self>, to: &Url) {
+    /// host they said no to a moment ago. After a no to what the page asked by
+    /// itself, it may ask about no host at all for that long, until the person
+    /// `clicked` something in it again. None of a page they do not see.
+    fn ask_person(self: &Rc<Self>, to: &Url, clicked: bool) {
         let host = clicks::host(to);
-        if self.asking.get() || self.refused.borrow_mut().holds(&host, Instant::now()) {
+        let waits = {
+            let (mut refused, now) = (self.refused.borrow_mut(), Instant::now());
+            refused.holds(&host, now) || (!clicked && refused.holds(EVERY_HOST, now))
+        };
+        if self.asking.get() || waits || !self.seen() {
             return;
         }
         self.asking.set(true);
@@ -976,8 +1119,11 @@ impl Held {
                 if yes {
                     held.browser(&to);
                 } else {
-                    let host = clicks::host(&to);
-                    held.refused.borrow_mut().add(host, Instant::now());
+                    let (mut refused, now) = (held.refused.borrow_mut(), Instant::now());
+                    refused.add(clicks::host(&to), now);
+                    if !clicked {
+                        refused.add(EVERY_HOST.to_owned(), now);
+                    }
                 }
             },
         );
@@ -1019,6 +1165,8 @@ impl Held {
             wish.deny();
             true
         });
+        view.connect_print(|_, _| true);
+        view.connect_enter_fullscreen(|_| true);
         view.connect_close(clone!(@weak self as held => move |_| held.done(id)));
         glib::timeout_add_local_once(
             WAITING_FOR,

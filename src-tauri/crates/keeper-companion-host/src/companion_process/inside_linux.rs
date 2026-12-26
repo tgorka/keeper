@@ -10,7 +10,11 @@
 //! - It is on the screen only while keeper's page shows it and it is there to
 //!   be seen ([`ready`]). Until then it lies beyond the page's edge in its
 //!   true size, so that the client finds the width it will have.
-//! - The focus enters it by a press in it or by [`focus`], never by itself.
+//! - The focus enters it by a press in it or by [`focus`], never by itself: a
+//!   question the page asks (`confirm()`) would take it, and the next Enter
+//!   meant for keeper would say yes to it (measured).
+//! - A key held down goes on being the side's it was pressed in, whatever gets
+//!   the focus ([`super::keys`]).
 //! - Four keys are taken before the page: F6 and Shift+F6, which leave the
 //!   view, Shift+F11, which leaves it to be made smaller, and F11 for full
 //!   screen. No other.
@@ -20,7 +24,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gtk::gdk::{self, keys::constants as key, ModifierType};
@@ -31,20 +35,17 @@ use javascriptcore::ValueExt as _;
 use url::Url;
 use webkit2gtk::{WebView, WebViewExt as _};
 
-use super::engine::{Before, Serving};
+use super::engine::Serving;
+use super::keys::{Keys, Side};
 use super::messages::{FromWindow, Geometry, ToWindow};
 use super::placement::{self, Rect};
-use super::view::{Page, View};
+use super::view::{Page, Stands, View};
 use super::{guard, theme, Out, Start};
 
 /// A moved view paints again once its size changes (measured under X11), and
 /// so does one that comes in from beyond the edge: it is a pixel narrower for
 /// this long.
 const NUDGED: Duration = Duration::from_millis(100);
-
-/// A key pressed again within this is one still held down: longer than any
-/// desktop waits before it repeats one.
-const REPEATS: Duration = Duration::from_millis(700);
 
 /// The script world in which keeper's page is asked for its scale.
 const WORLD: &str = "keeper-placement";
@@ -55,6 +56,14 @@ thread_local! {
 
 /// The ground was made.
 static THERE: AtomicBool = AtomicBool::new(false);
+
+/// The person looks at where the view is, there already or about to be.
+static LOOKED_AT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the person may be asked something for the view's sake.
+pub(crate) fn looked_at() -> bool {
+    LOOKED_AT.load(Ordering::Relaxed)
+}
 
 /// Whether the view can be laid inside keeper's window.
 pub(crate) fn there() -> bool {
@@ -91,6 +100,10 @@ pub fn prepare(main: &WebView) -> bool {
     overlay.show();
     main.show();
     main.grab_focus();
+    // keeper's window has no Alt shortcuts of GTK's, but a question of the
+    // page's (`confirm()`) brings some for its buttons, which would answer to
+    // keeper's own Alt keys: they answer to a key no keyboard has.
+    window.set_mnemonic_modifier(ModifierType::HYPER_MASK);
     let ground = Rc::new(Ground {
         window,
         overlay,
@@ -106,7 +119,9 @@ pub fn prepare(main: &WebView) -> bool {
         seen: Cell::new(false),
         wanted: Cell::new(false),
         entering: Cell::new(false),
-        held: Cell::new(None),
+        within: Cell::new(false),
+        presses: RefCell::default(),
+        keys: RefCell::default(),
     });
     ground.connect();
     GROUND.with(|here| *here.borrow_mut() = Some(ground));
@@ -124,25 +139,49 @@ fn on_ground(act: impl FnOnce(&Rc<Ground>) + Send + 'static) {
     });
 }
 
+/// Which view is meant: what was still to be told to one that ended is not the
+/// next one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Name(u64);
+
+impl Name {
+    fn next() -> Self {
+        static LAID: AtomicU64 = AtomicU64::new(0);
+        Self(LAID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Whether the view that is `there`, if any, is the one meant.
+    fn is(self, there: Option<Self>) -> bool {
+        there == Some(self)
+    }
+}
+
 /// Begin a view as `start` says, which says things to `out`; `ended` is given
-/// what served it once it is gone from the window.
-pub(crate) fn lay(start: Start, out: Out, ended: impl FnOnce(Serving) + Send + 'static) {
+/// what served it once it is gone from the window. Answers its name.
+pub(crate) fn lay(start: Start, out: Out, ended: impl FnOnce(Serving) + Send + 'static) -> Name {
+    let name = Name::next();
     on_ground(move |ground| {
         ground.ready.set(false);
         *ground.laid.borrow_mut() = Some(Laid {
+            name,
             start,
             out,
             view: None,
-            before: None,
             told: Cell::new(None),
             ended: Box::new(ended),
         });
     });
+    name
 }
 
-/// Tell the view.
-pub(crate) fn tell(message: ToWindow) {
-    on_ground(move |ground| ground.hear(message));
+/// Tell the view of that name, if it is there still.
+pub(crate) fn tell(name: Name, message: ToWindow) {
+    on_ground(move |ground| {
+        let there = ground.laid.borrow().as_ref().map(|laid| laid.name);
+        if name.is(there) {
+            ground.hear(message);
+        }
+    });
 }
 
 /// keeper's page shows the view at `rect`, or hides it.
@@ -185,10 +224,10 @@ struct Own {
 
 /// The view that is there, or is about to be.
 struct Laid {
+    name: Name,
     start: Start,
     out: Out,
     view: Option<View>,
-    before: Option<Before>,
     /// The size and place keeper was told last.
     told: Cell<Option<Geometry>>,
     ended: Box<dyn FnOnce(Serving) + Send>,
@@ -215,10 +254,14 @@ struct Ground {
     seen: Cell<bool>,
     /// The keyboard goes into the view once it is on the screen.
     wanted: Cell<bool>,
-    /// The focus may enter the view now.
+    /// The focus may enter the view now, and it is there.
     entering: Cell<bool>,
-    /// The key that was taken, and when it was last heard of.
-    held: Cell<Option<(u16, Instant)>>,
+    within: Cell<bool>,
+    /// The button that Enter presses in what the page asks, while the person is
+    /// not there.
+    presses: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    /// The keys that are down, and whose they are.
+    keys: RefCell<Keys>,
 }
 
 /// What a key taken before the page does.
@@ -262,22 +305,24 @@ impl Ground {
                 (child == ground.holder.upcast_ref::<gtk::Widget>()).then(|| ground.lies())
             }),
         );
-        self.window
-            .connect_set_focus(clone!(@weak self as ground => move |_, to| {
-                let view = ground.view();
-                let enters = to.is_some() && to == view.as_ref().map(|view| view.upcast_ref());
-                if enters && !ground.entering.get() {
-                    // By the page's own act, or by going past the last thing in
-                    // keeper's page: it stays with keeper.
-                    glib::idle_add_local_once(clone!(@weak ground => move || {
-                        ground.main.grab_focus();
-                    }));
-                }
-            }));
-        let main = &self.main;
-        main.connect_key_press_event(
+        // After GTK moved it, so that it is back before another key is heard.
+        self.window.connect_local(
+            "set-focus",
+            true,
+            clone!(@weak self as ground => @default-return None, move |_| {
+                ground.focus_moved();
+                None
+            }),
+        );
+        // Every key of the window comes by here first, whatever in it has the
+        // focus: a question of the page's own is no part of its web view.
+        self.window.connect_key_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, event| {
-                if ground.repeats(event) {
+                if ground.has_focus() {
+                    return ground.pressed(event);
+                }
+                ground.disarm();
+                if !ground.hears(event, Side::Keeper) {
                     return Propagation::Stop;
                 }
                 // The person goes on in keeper: the keyboard stays there.
@@ -285,10 +330,13 @@ impl Ground {
                 Propagation::Proceed
             }),
         );
-        main.connect_key_release_event(
-            clone!(@weak self as ground => @default-return Propagation::Proceed,
-                move |_, event| ground.released(event)),
+        self.window.connect_key_release_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, event| {
+                let side = if ground.has_focus() { Side::View } else { Side::Keeper };
+                ground.released(event, side)
+            }),
         );
+        let main = &self.main;
         main.connect_button_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.wanted.set(false);
@@ -333,7 +381,7 @@ impl Ground {
             }
             ToWindow::Raise {} => {
                 if let Some(own) = self.own.borrow().as_ref().filter(|_| !self.inside.get()) {
-                    own.window.present();
+                    self.presents(&own.window);
                 }
                 self.say(&FromWindow::Raised {});
             }
@@ -354,7 +402,6 @@ impl Ground {
         else {
             return false;
         };
-        let before = Before::now();
         let shut = out.clone();
         let page = Page {
             origin: at.clone(),
@@ -369,14 +416,14 @@ impl Ground {
         };
         self.attend(view.widget());
         if let Some(laid) = &mut *self.laid.borrow_mut() {
-            (laid.view, laid.before) = (Some(view), Some(before));
+            laid.view = Some(view);
         }
         self.settle();
         self.say(&FromWindow::Ready {});
         true
     }
 
-    /// Hear the presses and the keys in the view before its page does.
+    /// Hear the presses in the view before its page does.
     fn attend(self: &Rc<Self>, view: &WebView) {
         view.connect_button_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
@@ -390,14 +437,55 @@ impl Ground {
                 Propagation::Proceed
             }),
         );
-        view.connect_key_press_event(
-            clone!(@weak self as ground => @default-return Propagation::Proceed,
-                move |_, event| ground.pressed(event)),
-        );
-        view.connect_key_release_event(
-            clone!(@weak self as ground => @default-return Propagation::Proceed,
-                move |_, event| ground.released(event)),
-        );
+    }
+
+    /// Whether the focus is in the view: on its page, or on what the page asks
+    /// in a dialog, which lies in the view.
+    fn has_focus(&self) -> bool {
+        let focus = self.window.focused_widget();
+        focus.is_some_and(|focus| self.lies_in_view(&focus))
+    }
+
+    /// The focus went somewhere in keeper's window. Into the view it goes by the
+    /// person's act alone: not by the page's own, a question it asks among it,
+    /// nor by going past the last thing in keeper's page.
+    fn focus_moved(&self) {
+        if self.window.focused_widget().is_none() {
+            // On its way: what was asked is answered.
+            return;
+        }
+        let enters = self.has_focus();
+        if enters && !self.within.get() && !self.entering.get() {
+            self.main.grab_focus();
+            return;
+        }
+        self.within.set(enters);
+        let presses = self.presses.take().and_then(|button| button.upgrade());
+        if let Some(button) = presses {
+            if enters && self.lies_in_view(&button) {
+                self.window.set_default(Some(&button));
+            } else if !enters {
+                *self.presses.borrow_mut() = Some(button.downgrade());
+            }
+        }
+    }
+
+    fn lies_in_view(&self, widget: &gtk::Widget) -> bool {
+        self.view().is_some_and(|view| {
+            widget == view.upcast_ref::<gtk::Widget>() || widget.is_ancestor(&view)
+        })
+    }
+
+    /// Before a key of keeper's goes on: the button of a question the page asks
+    /// makes itself the window's own, which GTK presses for every Enter that
+    /// keeper's page has no use for (measured). It is given back when the person
+    /// goes into the view.
+    fn disarm(&self) {
+        let button = self.window.default_widget();
+        if let Some(button) = button.filter(|button| self.lies_in_view(button)) {
+            self.window.set_default(None::<&gtk::Widget>);
+            *self.presses.borrow_mut() = Some(button.downgrade());
+        }
     }
 
     /// The person pressed in the view: the focus may follow, in this event.
@@ -408,33 +496,23 @@ impl Ground {
         }));
     }
 
-    /// Whether `event` is a taken key that is still held down.
-    fn repeats(&self, event: &gdk::EventKey) -> bool {
-        let (code, now) = (event.hardware_keycode(), Instant::now());
-        let again = self
-            .held
-            .get()
-            .is_some_and(|(held, at)| held == code && now.duration_since(at) < REPEATS);
-        if again {
-            self.held.set(Some((code, now)));
-        }
-        again
+    /// Whether the page on `side`, which has the focus, is to hear the press.
+    fn hears(&self, event: &gdk::EventKey, side: Side) -> bool {
+        let code = event.hardware_keycode();
+        self.keys.borrow_mut().pressed(code, side, Instant::now())
     }
 
-    fn released(&self, event: &gdk::EventKey) -> Propagation {
-        let ends = self
-            .held
-            .get()
-            .is_some_and(|(held, _)| held == event.hardware_keycode());
-        if ends {
-            self.held.set(None);
-            return Propagation::Stop;
+    fn released(&self, event: &gdk::EventKey, side: Side) -> Propagation {
+        let code = event.hardware_keycode();
+        if self.keys.borrow_mut().released(code, side) {
+            Propagation::Proceed
+        } else {
+            Propagation::Stop
         }
-        Propagation::Proceed
     }
 
     fn pressed(&self, event: &gdk::EventKey) -> Propagation {
-        if self.repeats(event) {
+        if !self.hears(event, Side::View) {
             return Propagation::Stop;
         }
         let act = taken(event.keyval(), event.state());
@@ -442,8 +520,7 @@ impl Ground {
         let Some(act) = act.filter(|_| self.inside.get()) else {
             return Propagation::Proceed;
         };
-        self.held
-            .set(Some((event.hardware_keycode(), Instant::now())));
+        self.keys.borrow_mut().take(event.hardware_keycode());
         match act {
             Taken::Leave { back, shrink } => {
                 self.main.grab_focus();
@@ -499,17 +576,31 @@ impl Ground {
 
     /// Show, hide and focus the view as it is to be now.
     fn settle(self: &Rc<Self>) {
+        let looked_at = !self.inside.get() || self.shown.get();
+        LOOKED_AT.store(looked_at, Ordering::Relaxed);
+        if let Some(Laid {
+            view: Some(view), ..
+        }) = &*self.laid.borrow()
+        {
+            view.stands(if !self.inside.get() {
+                Stands::Window
+            } else if self.on_screen() {
+                Stands::Inside
+            } else {
+                Stands::Hidden
+            });
+        }
         let Some(view) = self.view() else { return };
         if !self.inside.get() {
             self.holder.hide();
             if self.wanted.replace(false) {
                 if let Some(own) = &*self.own.borrow() {
-                    own.window.present();
+                    self.presents(&own.window);
                 }
             }
             return;
         }
-        if !self.on_screen() && view.has_focus() {
+        if !self.on_screen() && self.has_focus() {
             // Before it is gone: a window without a focus hears no key.
             self.main.grab_focus();
         }
@@ -527,7 +618,12 @@ impl Ground {
         self.overlay.queue_resize();
         if self.on_screen() && self.wanted.replace(false) {
             self.entering.set(true);
-            view.grab_focus();
+            if let Some(Laid {
+                view: Some(view), ..
+            }) = &*self.laid.borrow()
+            {
+                view.focus();
+            }
             self.entering.set(false);
         }
     }
@@ -580,6 +676,7 @@ impl Ground {
         if window.is_visible() {
             return;
         }
+        self.keys.borrow_mut().brought_up(Instant::now());
         let laid = self.laid.borrow();
         let stood = laid
             .as_ref()
@@ -589,6 +686,15 @@ impl Ground {
             window.move_(x, y);
         }
         window.show();
+    }
+
+    /// Bring the view's own window forward. It hears no key that was held
+    /// before.
+    fn presents(&self, window: &gtk::Window) {
+        if !window.is_active() {
+            self.keys.borrow_mut().brought_up(Instant::now());
+        }
+        window.present();
     }
 
     fn window_of_its_own(self: &Rc<Self>) -> Own {
@@ -612,6 +718,14 @@ impl Ground {
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         holder.show();
         window.add(&holder);
+        window.connect_key_press_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed,
+                move |_, event| ground.pressed(event)),
+        );
+        window.connect_key_release_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed,
+                move |_, event| ground.released(event, Side::View)),
+        );
         // Closed, it gives the view back, unseen until keeper's page shows it.
         window.connect_delete_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
@@ -662,7 +776,7 @@ impl Ground {
     fn end(self: &Rc<Self>) {
         self.say_geometry();
         self.say(&FromWindow::Closed {});
-        if self.view().is_some_and(|view| view.has_focus()) {
+        if self.has_focus() {
             self.main.grab_focus();
         }
         self.holder.hide();
@@ -673,15 +787,16 @@ impl Ground {
         self.wanted.set(false);
         self.inside.set(true);
         let Some(laid) = self.laid.take() else { return };
-        let (Some(view), Some(before)) = (laid.view, laid.before) else {
+        let Some(view) = laid.view else {
             (laid.ended)(Serving::default());
             return;
         };
-        let (web_data, ended) = (laid.start.web_data, laid.ended);
+        let ended = laid.ended;
+        view.stands(Stands::Hidden);
         let view = Rc::new(view);
         let page = Rc::clone(&view);
         page.leave(move || {
-            let serving = before.serving(&web_data);
+            let serving = view.serving();
             drop(view);
             ended(serving);
         });
@@ -713,6 +828,15 @@ fn screens(window: &gtk::Window) -> impl Iterator<Item = (i32, i32, i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was still to be told to a view that ended (its last teller says
+    /// "close") is not told to the next one, nor to none.
+    #[test]
+    fn a_late_word_is_not_the_next_views() {
+        let (first, second) = (Name::next(), Name::next());
+        assert!(first.is(Some(first)) && second.is(Some(second)));
+        assert!(!first.is(Some(second)) && !first.is(None));
+    }
 
     /// Four keys are taken before the page, with the locks on or off, and no
     /// other: neither with another modifier, AltGr among them.

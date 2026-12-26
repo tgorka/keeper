@@ -898,3 +898,24 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     // Once both legs are healthy, the next fresh open succeeds cleanly.
     assert_eq!(windows.open(&shell, &fresh_place, false).await, Ok(true));
 }
+
+/// A laid view is not over while a process that served it runs, its page's own
+/// among them, however long: disconnecting then says what is left instead of
+/// answering well.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_laid_view_is_over_only_with_its_page() {
+    let mut page = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("started");
+    let served = [i32::try_from(page.id()).expect("an id")];
+    let ended = process::ended(&served);
+    tokio::pin!(ended);
+    let early = tokio::time::timeout(Duration::from_secs(3), &mut ended).await;
+    assert!(early.is_err(), "its page still ran");
+    page.kill().expect("ended");
+    page.wait().expect("over");
+    let late = tokio::time::timeout(Duration::from_secs(3), ended).await;
+    assert!(late.is_ok(), "it is over");
+}

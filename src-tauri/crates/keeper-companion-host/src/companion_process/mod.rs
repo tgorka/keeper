@@ -4,9 +4,12 @@
 //!
 //! [`run_if_asked`] is the first statement of `main`: before keeper's data
 //! directory, stores, log, locks, single-instance hand-over or Tauri exist.
-//! The window is `tao`'s and the web view WebKit's own, with no handler for a
-//! page's messages, so no page here can reach a command, a channel or a store
-//! of keeper's: this process holds none.
+//! The window is `tao`'s and the web view WebKit's own. A page here has no way
+//! out of its own web context: nobody listens to its messages and no scheme of
+//! keeper's is known there, so it can reach no command, channel or store of
+//! keeper's. In a process of its own there is none to reach; the same page
+//! inside keeper's window ([`inside`]) has that wall alone, and the process
+//! around it holds all of keeper.
 //!
 //! keeper's window process starts it ([`crate::companion_window`]) and speaks
 //! to it over its standard input and output in the closed list of
@@ -23,7 +26,9 @@
 //!   over keeper's page, or a window beside it (AA/AD-2). It is told and says
 //!   the same.
 //!
-//! This module names nothing of keeper's but its own files
+//! This module names nothing of keeper's but its own files, and no way of
+//! WebKit's for a page to call the program. [`inside`] alone holds keeper's own
+//! page, for the focus, the keys and its scale, and asks it nothing else
 //! (`the_window_process_holds_nothing_of_keepers`).
 
 #[cfg(target_os = "linux")]
@@ -37,6 +42,8 @@ mod guard;
 #[cfg(target_os = "linux")]
 #[path = "inside_linux.rs"]
 pub mod inside;
+#[cfg(target_os = "linux")]
+mod keys;
 pub(crate) mod messages;
 #[cfg(target_os = "linux")]
 mod paste;
@@ -460,6 +467,8 @@ impl App {
             open.window.set_visible(false);
             #[cfg(target_os = "macos")]
             open.view.set_visible(false);
+            #[cfg(target_os = "linux")]
+            open.view.stands(view::Stands::Hidden);
         }
         self.out.say(&FromWindow::Hidden {});
     }
@@ -470,6 +479,8 @@ impl App {
         open.view.set_visible(true);
         open.window.set_minimized(false);
         open.window.set_visible(true);
+        #[cfg(target_os = "linux")]
+        open.view.stands(view::Stands::Window);
     }
 
     fn closed(&mut self) -> Go {

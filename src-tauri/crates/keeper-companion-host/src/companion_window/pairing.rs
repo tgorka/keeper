@@ -112,6 +112,9 @@ pub(crate) struct Pairing {
     signed: bool,
     /// The page was sent on from this path after it was signed in.
     leaving: Option<String>,
+    /// The person did not say yes to signing it in: they are not asked again
+    /// until they take it somewhere, however often its page comes back.
+    unwanted: bool,
 }
 
 impl Pairing {
@@ -124,6 +127,7 @@ impl Pairing {
             asked: false,
             signed: false,
             leaving: None,
+            unwanted: false,
         }
     }
 
@@ -150,6 +154,7 @@ impl Pairing {
     pub(crate) fn want(&mut self, place: Url) {
         self.place = place;
         self.asked = false;
+        self.unwanted = false;
     }
 
     /// The page stands there.
@@ -244,7 +249,11 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
         Step::SignIn => {
             let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
+                    if lock(pairing).unwanted {
+                        return false;
+                    }
                     if !page.ask().await {
+                        lock(pairing).unwanted = true;
                         tracing::debug!("companion: the person did not sign the window in");
                         return false;
                     }

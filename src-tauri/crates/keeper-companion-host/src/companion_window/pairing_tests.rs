@@ -158,13 +158,18 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!(page.loaded(), ["/pair", "/thread/t1"]);
 
     // Taken back again, and this time the person says no: nothing is issued,
-    // nobody is asked again until the page leaves and comes back.
+    // and nobody is asked again however often the page comes back by itself,
+    // until the person takes it somewhere.
     page.will(false);
     through(&pairing, &page, &["/pair", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 2));
+    through(&pairing, &page, &["/", "/pair", "/", "/pair", "/", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 2));
+    lock(&pairing).want(at("/thread/t1"));
     page.will(false);
     through(&pairing, &page, &["/", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 3));
+    lock(&pairing).want(at("/thread/t1"));
 
     // Signed in by hand while the person was being asked: their yes then
     // issues nothing and takes the page nowhere.

@@ -3,6 +3,9 @@
 //! moment lost it. A quit is held once, for so long as the page needs to be told and
 //! to write; then it is asked for again and goes on as it always did.
 //!
+//! T3 Code's page inside keeper's window (AA/AD-2) writes late as well, and is given
+//! its time beside keeper's own.
+//!
 //! A restart cannot be held (Tauri), and a crash asks nobody: there up to 200 ms of
 //! typing in the main window are lost. The messages window writes each change as it is
 //! made, and loses nothing.
@@ -39,7 +42,11 @@ pub(crate) fn hold(app: &AppHandle, code: Option<i32>) -> bool {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(WRITES_WITHIN).await;
+        let own = tokio::time::sleep(WRITES_WITHIN);
+        #[cfg(target_os = "linux")]
+        tokio::join!(own, keeper_companion_host::companion_window::write_down());
+        #[cfg(not(target_os = "linux"))]
+        own.await;
         HAD_ITS_TIME.store(true, Ordering::Relaxed);
         app.exit(code.unwrap_or(0));
     });

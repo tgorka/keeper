@@ -692,6 +692,13 @@ impl<H: Host> pairing::Page for Window<H> {
     }
 
     async fn ask(&self) -> bool {
+        // Nobody is asked about a view they do not look at; opened again, it
+        // asks then.
+        #[cfg(target_os = "linux")]
+        if can_lay() && !crate::companion_process::inside::looked_at() {
+            tracing::debug!("companion: a view nobody looks at is to be signed in");
+            return false;
+        }
         self.host.ask().await
     }
 

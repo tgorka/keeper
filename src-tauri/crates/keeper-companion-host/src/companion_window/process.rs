@@ -73,16 +73,11 @@ impl Default for Waits {
 const LINGER: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(20);
 
-/// How long a laid view's own page may outlive the process that kept its web
-/// data. One that does is a page of keeper's own, which opened meanwhile.
-#[cfg(target_os = "linux")]
-const PAGE_ENDS: Duration = Duration::from_secs(2);
-
 /// What is killed when it does not end by itself.
 enum End {
     Group(Pid),
-    /// The engine's processes that keep a laid view's web data, once it is
-    /// known which.
+    /// The engine's processes that served a laid view, once it is gone and it
+    /// is known which.
     #[cfg(target_os = "linux")]
     Laid(watch::Receiver<Vec<i32>>),
 }
@@ -193,27 +188,23 @@ impl Process {
             heard(message.clone());
         });
         let (gone, left) = tokio::sync::oneshot::channel();
-        inside::lay(start, out, move |serving| {
+        let name = inside::lay(start, out, move |serving| {
             let _ = gone.send(serving);
         });
         tokio::spawn(async move {
             while let Some(message) = told.recv().await {
-                inside::tell(message);
+                inside::tell(name, message);
             }
             // Nobody is left to tell it anything.
-            inside::tell(ToWindow::Close {});
+            inside::tell(name, ToWindow::Close {});
         });
         tokio::spawn(async move {
             // It is gone from the window; one that was never there served nobody.
+            // What ran the page counts as what kept its web data does.
             let serving = left.await.unwrap_or_default();
-            known.send_replace(serving.network.clone());
-            while engine::runs(&serving.network) {
-                tokio::time::sleep(POLL).await;
-            }
-            let until = tokio::time::Instant::now() + PAGE_ENDS;
-            while engine::runs(&serving.web) && tokio::time::Instant::now() < until {
-                tokio::time::sleep(POLL).await;
-            }
+            let served: Vec<i32> = [serving.network, serving.web].concat();
+            known.send_replace(served.clone());
+            ended(&served).await;
             tracing::debug!("companion: the view inside keeper's window is over");
             ends.send_replace(true);
         });
@@ -263,6 +254,15 @@ impl Process {
         let over = self.over.wait_for(|over| *over);
         // An error is a waiter that is gone, after it said so.
         tokio::time::timeout(within, over).await.is_ok()
+    }
+}
+
+/// Wait until nothing of what served a laid view runs, however long that
+/// takes: the page's own process counts as the one that kept its web data.
+#[cfg(target_os = "linux")]
+pub(super) async fn ended(served: &[i32]) {
+    while engine::runs(served) {
+        tokio::time::sleep(POLL).await;
     }
 }
 

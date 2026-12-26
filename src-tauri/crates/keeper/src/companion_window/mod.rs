@@ -35,7 +35,9 @@ pub(crate) struct AppHost(tauri::AppHandle);
 
 #[cfg(target_os = "linux")]
 impl AppHost {
-    /// Tell keeper's main window, and no other.
+    /// Tell keeper's main window. Tauri lets a page of any window of keeper's
+    /// that listens for the event without naming a window hear it, too: it
+    /// holds a state and two ids, and only keeper's own pages can listen.
     fn say(&self, event: &str, what: &(impl serde::Serialize + Clone)) {
         use tauri::Emitter as _;
         if let Err(error) = self.0.emit_to("main", event, what.clone()) {

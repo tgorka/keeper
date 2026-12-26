@@ -249,8 +249,13 @@ class World:
         runtime = self.base / "userdata/server-runtime.json"
 
         def answers():
+            # Not what one that was killed left behind.
+            try:
+                lives = json.loads(runtime.read_text())["pid"] == self.t3_process.pid
+            except (OSError, ValueError, KeyError):
+                return False
             with socket.socket() as one:
-                return runtime.exists() and one.connect_ex(("127.0.0.1", self.port)) == 0
+                return lives and one.connect_ex(("127.0.0.1", self.port)) == 0
 
         wait("the server answers", answers, 90)
 
@@ -689,6 +694,184 @@ def failed(world):
     wait("the text came back", lambda: "Bring the blanket" in world.draft())
 
 
+WORKER = """
+addEventListener("install", () => skipWaiting());
+addEventListener("activate", (event) => event.waitUntil(clients.claim()));
+addEventListener("message", (event) =>
+  event.waitUntil(new Promise(() => setInterval(() => fetch("/beat"), 200))));
+"""
+
+
+def stubborn(world):
+    """Disconnecting ends a page that does not want to end: one with a service
+    worker that goes on, one with a worker that never rests, and one that never
+    rests itself."""
+    # The server's program again, with one script more to serve.
+    program = pathlib.Path(world.t3)
+    own = world.home / "server"
+    shutil.copytree(program.parent, own, symlinks=True)
+    (own / "client/beat.js").write_text(WORKER)
+    world.t3 = own / program.name
+    first = world.ready()
+    for what in ("a service worker", "a worker", "a loop"):
+        if what == "a service worker":
+            made = world.view(
+                "navigator.serviceWorker.register('/beat.js').then(() => navigator.serviceWorker.ready)"
+                ".then((r) => (r.active.postMessage('go'), 'made'), (e) => String(e))"
+            )
+            same(made, "made", "a service worker")
+            time.sleep(1)
+        elif what == "a worker":
+            made = world.view(
+                "(window.busy = new Worker(URL.createObjectURL(new Blob(['for (;;);']))), 'made')"
+            )
+            same(made, "made", "a worker that never rests")
+        else:
+            world.start(
+                [sys.executable, HERE / "page.py", world.inspector, world.origin, "(() => { for (;;); })()"]
+            )
+            time.sleep(1)
+        serving = world.serving()
+        same(len(serving), 2, "two processes serve it")
+        began = time.monotonic()
+        world.operation("companion.disconnect")
+        took = time.monotonic() - began
+        same(world.serving(), {}, f"no process is left of a page with {what}")
+        same([pid for pid in serving if stat(pid) and stat(pid)[1] != "Z"], [], "none at all")
+        assert took < 6, f"disconnecting took {took:.1f} s"
+        print(f"  disconnected in {took:.1f} s from a page with {what}")
+        if what != "a loop":
+            world.operation("companion.connect")
+            world.call("companion_inside_open", threadId=first)
+            world.state("ready", threadId=first)
+
+
+def hostile(world):
+    """What a page does to keeper around it: it cannot hold keeper up, ask or
+    tell the person anything while they do not see it, or take keeper's window."""
+    first = world.ready()
+
+    def goes_on(what):
+        began = time.monotonic()
+        world.call("companion_inside_state")
+        world.call("companion_inside_place", **SLOT, shown=True)
+        # Asked of keeper's own loop, not of its page alone.
+        world.call("window_fullscreen_get")
+        assert time.monotonic() - began < 3, f"keeper was held up by {what}"
+
+    dialogs = lambda: [
+        one
+        for one in world.run("xdotool", "search", "--onlyvisible", "--name", ".", check=False).split()
+        if one not in world.windows("keeper")
+    ]
+    before = dialogs()
+    # Finding 1: printing, seen and unseen.
+    for shown in (True, False):
+        world.place(shown=shown)
+        world.view("(setTimeout(() => print(), 50), 1)")
+        time.sleep(1)
+        goes_on("print()")
+        same(dialogs(), before, "no print dialog")
+
+    # Finding 3: unseen, it asks and tells nothing.
+    world.place(shown=False)
+    time.sleep(0.5)
+    world.view(
+        "(() => { for (let n = 0; n < 8; n++) setTimeout(() => {"
+        " window.open(`http://host${n}.invalid/`, '_blank');"
+        " const a = document.createElement('a'); a.download = `f${n}.txt`;"
+        " a.href = URL.createObjectURL(new Blob(['x'])); a.click(); }, n * 250); return 1; })()"
+    )
+    time.sleep(3)
+    same(dialogs(), before, "nothing is asked for a page nobody sees")
+    world.place()
+    time.sleep(1.5)
+    same(dialogs(), before, "nor afterwards, of what it did unseen")
+    # Seen, a no to what it asked by itself holds for every host.
+    question = "Open this in your browser\\?"
+    world.view("(window.open('http://one.invalid/', '_blank'), 1)")
+    asks = wait("keeper asks", lambda: world.windows(question))
+    world.run("xdotool", "windowactivate", "--sync", asks[-1])
+    world.key("Escape")
+    wait("the question went", lambda: not world.windows(question))
+    world.view("(window.open('http://two.invalid/', '_blank'), 1)")
+    time.sleep(1.2)
+    same(world.windows(question), [], "another host waits as well")
+
+    # Finding 8: its full screen is not keeper's window's.
+    size = world.own("[innerWidth, innerHeight]")
+    world.view(
+        "(addEventListener('mousedown', () => document.documentElement.requestFullscreen(), { once: true }), 1)"
+    )
+    world.press(SLOT["x"] + 500, SLOT["y"] + 300)
+    time.sleep(1)
+    same(world.call("window_fullscreen_get"), False, "keeper's window is not full screen")
+    same(world.own("[innerWidth, innerHeight]"), size, "it kept its size")
+
+    # Finding 7: a question of the page's own is no hang, however long it stands.
+    world.own("(window.heard.length = 0, 1)")
+    world.press(100, 400)
+    wait("the person is in keeper", lambda: world.own("document.hasFocus()"))
+    world.view("(setTimeout(() => { window.said = confirm('Delete it?'); }, 50), 1)")
+    time.sleep(0.7)
+    world.call("companion_inside_open", threadId=first)
+    time.sleep(12)
+    same(world.state()["state"], "ready", "it is there")
+    states = [one["state"] for event, one in world.own("window.heard") if event.endswith("inside")]
+    assert "failed" not in states, f"keeper said {states}"
+    world.shot("confirm")
+    # It did not take the focus either: a key meant for keeper answers nothing.
+    world.own("(window.keys = [], addEventListener('keydown', (e) => keys.push(e.key), true), 1)")
+    same(world.own("document.hasFocus()"), True, "the focus stayed with keeper")
+    # Its OK is the window's own button to GTK, and has a shortcut with Alt.
+    world.key("Return", "alt+o", "alt+c", "KP_Enter", "space")
+    heard_there = [key for key in world.own("window.keys") if key != "Alt"]
+    same(heard_there, ["Enter", "o", "c", "Enter", " "], "keeper hears its keys")
+    # Asked for by the person it does, and is answered by a key.
+    world.call("companion_inside_focus")
+    # The page cannot say so while it waits for the answer; keeper's can.
+    wait("the focus is in the view", lambda: world.own("document.hasFocus()") is False)
+    world.key("Return")
+    wait("OK is still what Enter says there", lambda: world.view("window.said === true"))
+    # The other way round it stays: a question asked while the person is there.
+    world.call("companion_inside_focus")
+    wait("the focus is in the view", lambda: world.view("document.hasFocus()"))
+    world.view("(setTimeout(() => { window.said = confirm('Again?'); }, 50), 1)")
+    time.sleep(0.8)
+    world.key("Escape")
+    wait("a key answers it", lambda: world.view("window.said === false"))
+    world.key("F6")
+    wait("F6 leaves", lambda: world.own("document.hasFocus()"))
+
+    # Finding 5: a key held since keeper's page presses nothing in the view.
+    world.view(
+        "(() => { const b = document.createElement('button'); b.id = 'approve'; b.textContent = 'Approve';"
+        " b.style = 'position:fixed;top:200px;left:200px;z-index:99999'; document.body.append(b);"
+        " window.pressed = 0; b.onclick = () => { window.pressed += 1; }; b.focus(); return 1; })()"
+    )
+    world.own("(document.activeElement?.blur(), 1)")
+    world.press(100, 400)
+    wait("the focus is keeper's", lambda: world.own("document.hasFocus()"))
+    for way in ("companion_inside_focus", "companion_inside_detach"):
+        world.run("xdotool", "keydown", "Return")
+        time.sleep(0.12)
+        world.call(way)
+        time.sleep(1.3)
+        world.run("xdotool", "keyup", "Return")
+        time.sleep(0.2)
+        same(world.view("window.pressed"), 0, f"a held key pressed nothing after {way}")
+        world.view("(document.getElementById('approve').focus(), 1)")
+        if way == "companion_inside_detach":
+            window = world.windows("Companion")[-1]
+            world.run("xdotool", "windowactivate", "--sync", window)
+            wait("the window has the focus", lambda: world.view("document.hasFocus()"))
+        world.key("Return")
+        wait("pressed anew it is a key", lambda: world.view("window.pressed") == 1)
+        world.view("(window.pressed = 0, 1)")
+        world.key("F6")
+        time.sleep(0.3)
+
+
 def ended(world):
     """Disconnecting leaves no process and no data; connected again, the view
     begins as one that was never there."""
@@ -726,6 +909,8 @@ def quit_and_back(world):
     first = world.ready()
     world.press_in(world.COMPOSER)
     world.type("Bring the blanket and the big umbrella")
+    # In the moment the page has the last letter, which T3 writes down later.
+    wait("the page has it", lambda: world.draft().endswith("umbrella"), every=0)
     world.close("keeper")
     try:
         world.app.wait(20)
@@ -806,7 +991,9 @@ def given(world):
     world.call("companion_inside_open", threadId=first)
     world.state("ready", threadId=first)
     world.view("(window.kept = 1)")
-    world.press_in(link.format("the garden"))
+    # T3 writes the conversation's own title there.
+    title = "[...document.querySelectorAll('a, button')].filter((e) => e.textContent.includes('Water the garden')).pop()"
+    world.press_in(title)
     world.state("ready", threadId=other)
     world.shows("The tomatoes first.")
     same(world.view("window.kept"), 1, "in the same page")
@@ -862,6 +1049,34 @@ def asked(world):
         world.view("(window.answer = null, 1)")
 
 
+def heard(world):
+    """The microphone after a yes: silent while the view is not on the screen,
+    and on again when it is."""
+    world.ready()
+    world.view(
+        "(navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => {"
+        " window.track = s.getAudioTracks()[0]; window.was = [];"
+        " for (const n of ['mute', 'unmute', 'ended']) track.addEventListener(n, () => was.push(n)); }), 1)"
+    )
+    dialog = wait("keeper asks", lambda: world.windows("Let T3 Code use the microphone\\?"))
+    world.run("xdotool", "windowactivate", "--sync", dialog[-1])
+    world.key("Tab", "Return")
+    wait("it listens", lambda: world.view("window.track?.readyState") == "live")
+    same(world.view("track.muted"), False, "it hears")
+    for _ in range(2):
+        world.place(shown=False)
+        wait("it hears nothing while hidden", lambda: world.view("track.muted") is True)
+        time.sleep(1)
+        same(world.view("[track.muted, track.readyState]"), [True, "live"], "and goes on hearing nothing")
+        world.place()
+        wait("it hears again", lambda: world.view("track.muted") is False)
+    same(world.view("window.was"), ["mute", "unmute"] * 2, "silenced and back, never ended")
+    # It moves to its own window without a gap: it is seen all along.
+    world.call("companion_inside_detach")
+    world.state("ready", place="window")
+    same(world.view("[track.muted, was.length]"), [False, 4], "it hears in its own window")
+
+
 def soak(world, minutes, out):
     """What the view costs, shown and hidden, while a conversation goes on."""
     world.ready()
@@ -881,7 +1096,7 @@ def soak(world, minutes, out):
 
     half = seconds / 2
     every = min(30.0, max(5.0, seconds / 12))
-    lines = ["second\tshown\tprocess\tpss_mb\tcpu_percent"]
+    lines = ["second\tshown\tprocess\tpss_mb (keeper: rss)\tcpu_percent"]
     began = time.monotonic()
     for shown in (True, False):
         world.place(shown=shown)
@@ -898,20 +1113,20 @@ def soak(world, minutes, out):
                 cost = spent(pid)
                 percent = 100 * (cost - was[name]) / (now - at)
                 was[name] = cost
-                mb = weighs(pid) if name != "keeper" else pss_of_keeper(pid)
-                lines.append(f"{now - began:.0f}\t{int(shown)}\t{name}\t{mb}\t{percent:.1f}")
+                mb = weighs_keeper(pid) if name == "keeper" else weighs(pid)
+                lines.append(f"{now - began:.0f}\t{int(shown)}\t{name}\t{mb:.0f}\t{percent:.1f}")
             at = now
     out.write_text("\n".join(lines) + "\n")
     print(out.read_text())
 
 
-def pss_of_keeper(pid):
+def weighs_keeper(pid):
     """keeper lets nobody look into it: what it has in memory, shared or not."""
     text = pathlib.Path(f"/proc/{pid}/status").read_text()
-    return f"{int(re.search(r'^VmRSS:\\s+(\\d+)', text, re.M).group(1)) / 1024:.0f} (rss)"
+    return int(re.search(r"^VmRSS:\s+(\d+)", text, re.M).group(1)) / 1024
 
 
-SCENARIOS = [signed_in, moved, hidden, failed, ended, quit_and_back, given, asked]
+SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, given, asked, heard]
 
 
 def child(options):
