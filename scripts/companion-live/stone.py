@@ -177,7 +177,7 @@ def stone_menu(world):
 
 def stone_covered(world):
     """What keeper lays over the stone hides T3 for as long as it is there: the
-    search, its answer, Options, a dialog and the list of links."""
+    search, its answer and a dialog; what opens beside it leaves it there."""
     [first] = world.begin(PICNIC)
     world.from_the_list("Plan the picnic", first)
     world.keep()
@@ -193,7 +193,17 @@ def stone_covered(world):
     def over(name, opens, stands, closes):
         opens()
         wait(f"{name} is there", lambda: world.own(f"Boolean({stands})"), 10)
-        world.hidden_now(name)
+        # What stands beside T3 leaves it where it is.
+        lies = world.at_rest(lambda: world.own(
+            f"(() => {{ const t = {stands}.getBoundingClientRect(), s = document"
+            ".querySelector('[data-slot=companion-inside]').getBoundingClientRect();"
+            " return t.left < s.right && t.right > s.left && t.top < s.bottom && t.bottom > s.top; })()"
+        ))
+        print(f"  {name}: over T3 {lies}")
+        if lies:
+            world.hidden_now(name)
+        else:
+            same(world.on_screen(), True, f"T3 stays beside {name}")
         world.still(name)
         closes()
         wait(f"{name} is gone", lambda: not world.own(f"Boolean({stands})"), 10)
@@ -270,6 +280,39 @@ def stone_back(world):
     world.still("back")
 
 
+def stone_away(world):
+    """Put away it stays away: from Files, from the whole window and back, the map
+    stands where the person left it, until the flag brings the conversation."""
+    [first] = world.begin(PICNIC)
+    world.flag_up()
+    world.from_the_list("Plan the picnic", first)
+    world.keep()
+    world.tap(world.one(AWAY))
+    world.hidden_now("put away")
+    wait("the map under it", lambda: not world.own(STANDS))
+    under = world.at_rest(lambda: world.own(MAP))
+
+    def stays(how):
+        wait(f"the map is there, {how}", lambda: world.own(MAP) == under, 15)
+        time.sleep(3)
+        same([world.own(MAP), world.own(STANDS), world.on_screen()], [under, False, False], how)
+
+    world.go("Files")
+    wait("Files", lambda: world.views() == "Files")
+    world.go("River")
+    stays("from Files")
+    world.key("shift+F11")
+    wait("the whole window", lambda: world.views() == "Companion")
+    world.shown_now("the whole window")
+    same(world.text(SHRINK).split("\n")[0], "Shrink to map", "the button")
+    world.tap(world.one(SHRINK))
+    stays("from the whole window")
+    world.still("away")
+    world.tap(world.one(f"{world.FLAG} .place-go"))
+    world.shown_now("by the flag")
+    world.kept()
+
+
 def stone_hears(world):
     """T3's own dictation on the stone: keeper asks for the microphone once, and T3
     hears on the stone and in the whole window, and nothing while put away."""
@@ -340,9 +383,14 @@ def asked_about(world):
     world.still("asked")
     time.sleep(5)
     assert line in world.draft(), "it is there still"
-    same(world.state()["threadId"] in (None, first), True, "no conversation was made of it")
+    same(world.state()["threadId"], None, "no conversation was made of it")
+    # Nor did it go into the one that was there: its page has no word of it.
+    world.call("companion_inside_open", threadId=first)
+    world.state("ready", threadId=first, within=20)
+    world.shows("Pack the sandwiches.")
+    same(world.view("document.body.innerText.includes('Tide tables')"), False, "nothing was sent")
 
 
-for one in (stone, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
+for one in (stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
     one.world = Stone
-SCENARIOS = [stone, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
+SCENARIOS = [stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
