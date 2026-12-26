@@ -18,6 +18,7 @@ export const ROOMS = {
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
   approval: ONE_COLUMN,
+  bridges: ONE_COLUMN,
 } as const satisfies Record<string, RoomAsked>;
 
 export type RoomView = keyof typeof ROOMS;
