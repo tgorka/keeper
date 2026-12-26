@@ -1,0 +1,55 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      "authorization": "Bearer fake-list-token-one",
+      "mcp-session-id": "fake-mcp-session",
+      "mcp-protocol-version": "2025-06-18"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {
+        "name": "t3_environment_links",
+        "arguments": {}
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"environmentId\":\"30000000-0000-4000-8000-00000000000a\",\"links\":[{\"environmentId\":\"30000000-0000-4000-8000-00000000000b\",\"label\":\"birch\",\"status\":\"reachable\",\"access\":\"read-only\",\"expiresAt\":\"2027-01-25T12:36:11.972Z\",\"lastError\":null}],\"notListed\":\"Not listed: not linked yet. Call t3_environment_link with a hint from the user's words.\"}"
+          }
+        ],
+        "structuredContent": {
+          "environmentId": "30000000-0000-4000-8000-00000000000a",
+          "links": [
+            {
+              "environmentId": "30000000-0000-4000-8000-00000000000b",
+              "label": "birch",
+              "status": "reachable",
+              "access": "read-only",
+              "expiresAt": "2027-01-25T12:36:11.972Z",
+              "lastError": null
+            }
+          ],
+          "notListed": "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words."
+        },
+        "isError": false
+      }
+    }
+  }
+}

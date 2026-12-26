@@ -30,6 +30,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 url = { workspace = true }
+# The proof of who asked for the list's token (PKCE), and the session a token is of.
+sha2 = { workspace = true }
+base64 = { workspace = true }
 # A command's id, chosen by the client (protocol note §7).
 uuid = { version = "1", features = ["v4"] }
 tokio = { workspace = true, features = ["net"] }
@@ -42,6 +45,8 @@ rustix = { workspace = true }
 [dev-dependencies]
 # The module over the real provider: the switch-off test (INV-2).
 keeper-companion = { path = "../keeper-companion" }
+# What a page of it says, in the trial with two linked servers.
+keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
 # What the provider logs, captured by the sentinel test (INV-4).

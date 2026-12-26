@@ -20,12 +20,13 @@ use keeper_companion_api::{
     TranscriptItemVm, TranscriptRoleVm,
 };
 use keeper_ports::companion::{
-    CompanionError, CompanionServer, Pending, PendingApproval, Role, RunPhase, ThreadDelta,
-    ThreadItem, ThreadSnapshot, ThreadWatchEvent, ToolCallRecord, ToolCallStatus, THREAD_ID_MAX,
+    CompanionError, CompanionServer, PendingApproval, Role, RunPhase, ThreadDelta, ThreadItem,
+    ThreadSnapshot, ThreadWatchEvent, ToolCallRecord, ToolCallStatus, THREAD_ID_MAX,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::index::state::needs_of;
 use crate::{lock, Companion, Fault};
 
 /// Maximum time an opening `companion.transcript` call waits for the first
@@ -452,6 +453,7 @@ pub async fn transcript(
             detail: "not a conversation's id".to_owned(),
         });
     }
+    companion.only_here(input.environment_id.as_deref())?;
     let server = Arc::clone(companion.server().map_err(Fault::Unavailable)?);
     let (stream, started_new) = companion
         .transcripts()
@@ -731,10 +733,8 @@ fn tool_vm(companion: &Companion, tool: &ToolCallRecord) -> ToolCallVm {
 fn pending_vm(companion: &Companion, pending: &PendingApproval) -> PendingApprovalVm {
     PendingApprovalVm {
         request_id: pending.request_id.clone(),
-        kind: match pending.kind {
-            Pending::Question => ThreadNeeds::Question,
-            Pending::Approval => ThreadNeeds::Approval,
-        },
+        // A conversation of this device's says what it waits for.
+        kind: needs_of(pending.kind).unwrap_or(ThreadNeeds::Approval),
         label: pending.label.as_deref().map(|l| companion.clean(l)),
         prompt: pending.prompt.as_deref().map(|p| companion.clean(p)),
         at_ms: pending.at_ms,

@@ -127,7 +127,37 @@ describe("the companion window's look", () => {
     expect(themes()).toEqual([mine, theme, later]);
   });
 
-  it("leaves a keeper theme the person edited, and still picks it", () => {
+  it("is picked once: what the person chooses in T3 Code stays until keeper's changes", async () => {
+    run(location.origin);
+    localStorage.setItem(PICKED, "mine");
+    localStorage.setItem(MODE, "light");
+    for (let load = 0; load < 3; load += 1) {
+      Storage.prototype.setItem = setItem;
+      run(location.origin);
+      expect([localStorage.getItem(PICKED), localStorage.getItem(MODE)]).toEqual(["mine", "light"]);
+    }
+    // The server's default may take the place of theirs: that is T3 Code's to say.
+    localStorage.setItem(PICKED, "server-default");
+    localStorage.setItem("t3code:default-theme-applied:v2:env-1", "server-default");
+    await flush();
+    expect(localStorage.getItem(PICKED)).toBe("server-default");
+    // Another keeper comes with another theme.
+    Storage.prototype.setItem = setItem;
+    run(location.origin, { ...theme, label: "keeper 2" });
+    expect(localStorage.getItem(PICKED)).toBe("keeper");
+  });
+
+  it("is theirs from the moment they choose, also before the next load", async () => {
+    run(location.origin);
+    localStorage.setItem(PICKED, "mine");
+    await flush();
+    localStorage.setItem(PICKED, "server-default");
+    localStorage.setItem("t3code:default-theme-applied:v2:env-1", "server-default");
+    await flush();
+    expect(localStorage.getItem(PICKED)).toBe("server-default");
+  });
+
+  it("leaves a keeper theme the person edited, and picks it", () => {
     run(location.origin);
     // T3 Code writes the edited theme back whole, its keys in an order of its own.
     const { colors, ...rest } = theme;

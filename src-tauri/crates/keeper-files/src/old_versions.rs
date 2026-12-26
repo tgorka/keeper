@@ -165,6 +165,9 @@ impl Files {
         let request_id = ulid::Ulid::new().to_string();
         let payload: Value = json!(shown);
         match self.deliver(START_REMOVAL, &request_id, payload)? {
+            Delivered::NotSent => Err(FilesError::Offline(format!(
+                "{START_REMOVAL}: replica is not syncing"
+            ))),
             // The server may have heard it and not been heard.
             Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
             Delivered::Receipt(receipt) => match receipt.outcome {

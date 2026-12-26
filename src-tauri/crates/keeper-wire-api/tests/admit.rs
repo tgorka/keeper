@@ -221,3 +221,34 @@ fn a_holder_line_written_on_acquire_is_never_read_empty() {
     assert!(taking.join().unwrap() > 0);
     assert!(seen > 0, "the reader met the other holder at least once");
 }
+
+/// M4: `keeperd` and `keeperd --keep-key` preparing `wire/` at the exact same
+/// moment both succeed and leave `wire/` at mode `0700`.
+#[test]
+fn concurrent_wire_dir_preparation_tolerates_already_exists() {
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().to_path_buf();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut threads = Vec::new();
+    for idx in 0..8 {
+        let (data, barrier) = (data.clone(), std::sync::Arc::clone(&barrier));
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            if idx % 2 == 0 {
+                keeper_wire_api::place::prepare_wire_dir(&data)
+            } else {
+                keeper_wire_api::place::prepare_wire_dir_for_key(&data)
+            }
+        }));
+    }
+    for handle in threads {
+        assert!(handle.join().unwrap().is_ok());
+    }
+    let mode = fs::metadata(data.join("wire"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+}

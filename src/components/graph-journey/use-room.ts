@@ -17,7 +17,7 @@ export function behindRoom(file: OpenFileState, room: RoomOnRiver | null): OpenF
   const { door } = room;
   return {
     ...file,
-    leave: (go) => door.leave(() => file.leave(go)),
+    leave: (go, stays) => door.leave(() => file.leave(go, stays), stays),
     first:
       (go, unless) =>
       (...to) =>

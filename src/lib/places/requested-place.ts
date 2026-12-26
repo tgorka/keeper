@@ -8,6 +8,7 @@
 import { useEffect, useRef } from "react";
 import { createStore } from "zustand/vanilla";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -140,11 +141,12 @@ const LANDED = { current: null };
  * Follow requested places in the main river window once each requested place is published. `landing`: the
  * step the map is on its way with, as one that is mounted anew goes back to where it was left; what is asked
  * for waits for that, or the way back would take its place. `null`: the map has drawn no frame yet.
- * Each is answered once, whichever map does it: one that is mounted later stands where it was left.
+ * Each is answered once, whichever map does it: one that is mounted later stands where it was left. When
+ * `goPlace` says that the person stayed, as in a file they would not leave, the request is nobody's any more.
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
-  goPlace: (id: string) => unknown,
+  goPlace: (id: string) => Promise<boolean>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
 ): void {
@@ -159,7 +161,10 @@ export function useRequestedPlace(
       const { placeId, seq } = requestedPlaceStore.getState();
       if (placeId === null || !placesById.has(placeId)) return;
       requestedPlaceStore.setState({ placeId: null, seq });
-      void goPlaceRef.current(placeId);
+      void goPlaceRef.current(placeId).then((went) => {
+        if (!went && requestedPlaceStore.getState().seq === seq)
+          requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
+      }, logFailure("places.requested"));
     };
     tryOpen();
     return requestedPlaceStore.subscribe(tryOpen);

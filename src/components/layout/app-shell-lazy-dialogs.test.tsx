@@ -223,6 +223,8 @@ describe("AppShell lazy-loaded closed dialogs (E02-REQ-07, E02-REQ-09)", () => {
       expect(evaluated.cheatSheetOverlay).toBe(0);
 
       fireEvent.keyDown(paletteInput, { key: "Escape" });
+      // The focus goes back once the key is up.
+      fireEvent.keyUp(window, { key: "Escape" });
       await waitFor(() => {
         expect(commandPaletteStore.getState().isOpen).toBe(false);
         expect(screen.queryByRole("combobox")).not.toBeInTheDocument();

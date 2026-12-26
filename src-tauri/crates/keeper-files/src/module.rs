@@ -999,16 +999,16 @@ pub fn call_read(
 }
 
 /// Synchronous-flush variant of [`call_read`] for one-shot standalone CLI
-/// processes ([`FilesModule::flush_on_read`]): flushes pending puts when the
-/// queue is non-empty (filtering log puts per D-94) and still skips
-/// `files.on_round()`.
+/// processes ([`FilesModule::flush_on_read`]): flushes pending puts and/or
+/// pending mark-cleanup obligations when either is present (filtering log puts
+/// per D-94) and still skips `files.on_round()`.
 fn call_read_flushing(
     files: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
-    let (flushed, flush_error) = match files.pending() {
-        Ok(pending) if pending.is_empty() => (Vec::new(), None),
-        Ok(pending) => {
+    let (flushed, flush_error) = match (files.pending(), files.has_mark_cleanups()) {
+        (Ok(pending), Ok(false)) if pending.is_empty() => (Vec::new(), None),
+        (Ok(pending), _) => {
             // A log that goes with them is told to nobody (D-94).
             let logs: HashSet<String> = pending
                 .into_iter()
@@ -1025,7 +1025,12 @@ fn call_read_flushing(
                 Err(e) => (Vec::new(), Some(failure_answer(&e))),
             }
         }
-        Err(e) => (Vec::new(), Some(failure_answer(&e))),
+        (Err(e), has_cleanups) => {
+            if !matches!(has_cleanups, Ok(false)) {
+                let _ = files.flush();
+            }
+            (Vec::new(), Some(failure_answer(&e)))
+        }
     };
     let at = json!(files.at());
     let mut answer = verb(files)?;

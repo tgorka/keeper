@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use keeper_files_api::history::{HistoryFilter, HistoryPage, HistoryParams, LIMIT_MAX};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
 use keeper_files_api::refusal::Code;
-use keeper_files_api::reversal::Preview;
+use keeper_files_api::reversal::{Preview, PreviewStatus};
 use keeper_files_api::review::{
     DecideItem, DecideReceipt, ProposalsPage, ProposedDetail, UnreviewedPage, PAGE_MAX,
 };
-use keeper_files_api::rows::{Entry, Kind, Outcome, Proposal};
+use keeper_files_api::rows::{Entry, Kind, Op, Operation, Outcome, Proposal};
 use keeper_files_api::wire::{Decision, ProposedChange, Reviewers, WireOp};
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_ports::transfer::DownloadReference;
@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::command::{code_of, refusal, unreachable, Delivered};
+use crate::local::MarkCleanup;
 use crate::put::{mtime_ms, place};
 use crate::queue::PendingOp;
 use crate::{Files, FilesError, Target};
@@ -329,7 +330,7 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         match self.deliver("files.propose", &request_id, payload)? {
-            Delivered::Unreached => Err(FilesError::Offline(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.propose could not reach server".to_owned(),
             )),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
@@ -494,7 +495,7 @@ impl Files {
             &request_id,
             json!({ "decisions": decisions }),
         )? {
-            Delivered::Unreached => Err(FilesError::Offline(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.decide could not reach server".to_owned(),
             )),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
@@ -625,13 +626,195 @@ impl Files {
             .map_err(|error| FilesError::Row(format!("files.preview_reversal: {error}")))
     }
 
-    /// Reverse `event_id` through `files.reverse`.
+    /// Reverse `event_id` through `files.reverse`. A file that gets other bytes
+    /// by it loses the mark that its text is its person's own, before they go
+    /// and once more after, as in [`Files::restore`]; nothing is sent while one
+    /// stays. Per-target cleanup obligations are persisted before sending so a
+    /// lost response, timeout or slow server commit never drops mark cleanup.
+    ///
+    /// # Errors
+    /// The server's refusal; [`FilesError::Marked`] when a mark stays,
+    /// [`FilesError::Offline`] when nobody could tell or the server was not
+    /// reached, [`FilesError::Unanswered`] when it may have been done, and
+    /// [`FilesError::Row`] on a mismatched or empty preview.
     pub fn reverse(&self, event_id: &str) -> Result<Committed, FilesError> {
-        self.reverse_as(event_id, &ulid::Ulid::new().to_string())
+        self.guard_left()?;
+        let _queue_guard = self.lock_queue();
+        // What the server would write says which files get other bytes.
+        let preview = self.preview_reversal(event_id)?;
+        if preview.target_event_id != event_id {
+            return Err(FilesError::Row(format!(
+                "files.preview_reversal: target {} does not match {event_id}",
+                preview.target_event_id
+            )));
+        }
+        if preview.status != PreviewStatus::Ready {
+            // Refused as it stands, so no mark is taken and nothing is sent.
+            return Err(FilesError::Refused {
+                code: preview.code.unwrap_or(Code::InvalidChange),
+                detail: preview.detail,
+            });
+        }
+        if preview.plan.is_empty() {
+            return Err(FilesError::Row(
+                "files.preview_reversal: ready preview has an empty plan".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut given: Vec<&WireOp> = Vec::new();
+        for op in &preview.plan {
+            let WireOp::Replace {
+                id,
+                expected_revision,
+                content_id,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            if self.keeps_same_content(event_id, id, expected_revision, content_id) {
+                continue;
+            }
+            if seen.insert(id.as_str()) {
+                given.push(op);
+            }
+        }
+        for op in &given {
+            if !self.take_mark(op.id())? {
+                return Err(FilesError::Offline(
+                    "files.reverse: the note's mark could not be asked about".to_owned(),
+                ));
+            }
+        }
+        let request_id = ulid::Ulid::new().to_string();
+        let obligations: Vec<MarkCleanup> = given
+            .iter()
+            .filter_map(|op| {
+                let WireOp::Replace {
+                    id,
+                    expected_revision,
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                Some(Self::staged_obligation(
+                    id,
+                    "files.reverse",
+                    &request_id,
+                    expected_revision,
+                ))
+            })
+            .collect();
+        self.local.stage_mark_cleanups(&obligations)?;
+        let retire = || {
+            let ids: Vec<String> = obligations.iter().map(|ob| ob.id.clone()).collect();
+            if let Err(error) = self.local.delete_mark_cleanups(&ids) {
+                tracing::warn!(%error, "files.reverse: staged cleanup retirement deferred");
+            }
+        };
+        let done = match self.deliver(
+            "files.reverse",
+            &request_id,
+            json!({ "event_id": event_id }),
+        )? {
+            // Refused locally before any network dispatch: nothing reached the
+            // server, so retire staged obligations immediately.
+            Delivered::NotSent => {
+                retire();
+                return Err(FilesError::Offline(
+                    "files.reverse could not reach server".to_owned(),
+                ));
+            }
+            // Ambiguous outcome: keep staged obligations in the local store for
+            // `flush` to reconcile against `files_receipts` under `request_id`.
+            Delivered::Unreached => {
+                return Err(FilesError::Offline(
+                    "files.reverse could not reach server".to_owned(),
+                ));
+            }
+            Delivered::Unseen => return Err(FilesError::Unanswered(request_id)),
+            Delivered::Receipt(row) => match row.outcome {
+                Outcome::Accepted => Committed {
+                    request_id,
+                    event_id: row.event_id,
+                    seq: row.seq,
+                },
+                Outcome::Conflict => {
+                    retire();
+                    return Err(FilesError::Refused {
+                        code: Code::Conflict,
+                        detail: row.detail,
+                    });
+                }
+                Outcome::Rejected => {
+                    retire();
+                    return Err(refusal(row.reason.as_deref(), row.detail));
+                }
+                Outcome::Proposed => {
+                    retire();
+                    return Err(FilesError::Row(
+                        "files.reverse receipt outcome proposed".to_owned(),
+                    ));
+                }
+            },
+        };
+        self.finish_staged(&obligations)?;
+        Ok(done)
+    }
+
+    /// Whether authoritative `files.history` establishes that reversing
+    /// `expected_revision` of `entry_id` in `event_id` keeps the file's
+    /// content bytes identical (`before_content_id == after_content_id ==
+    /// content_id`). Unknown or unreadable history returns `false`
+    /// (conservative).
+    fn keeps_same_content(
+        &self,
+        event_id: &str,
+        entry_id: &str,
+        expected_revision: &str,
+        content_id: &str,
+    ) -> bool {
+        let filter = HistoryFilter {
+            entity_id: Some(entry_id.to_owned()),
+            ..HistoryFilter::default()
+        };
+        let mut after = "0".to_owned();
+        loop {
+            let Ok(page) = self.history(&HistoryParams {
+                version: 1,
+                after: after.clone(),
+                limit: LIMIT_MAX,
+                filter: filter.clone(),
+            }) else {
+                return false;
+            };
+            if let Some(item) = page.events.iter().find(|item| item.event.id == event_id) {
+                let replaces: Vec<&Op> = item
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        op.entity_id == entry_id
+                            && op.operation == Operation::Replace
+                            && op.after_revision.as_deref() == Some(expected_revision)
+                    })
+                    .collect();
+                return !replaces.is_empty()
+                    && replaces.iter().all(|op| {
+                        op.before_content_id.as_deref() == Some(content_id)
+                            && op.after_content_id.as_deref() == Some(content_id)
+                    });
+            }
+            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+                return false;
+            }
+            after = page.scanned_through;
+        }
     }
 
     /// [`Files::reverse`] under a request id of the caller's (a ULID): sent again
     /// under the same one it is answered from its receipt and done once.
+    /// Marks are the caller's to take ([`Files::take_mark`]).
     ///
     /// # Errors
     /// As [`Files::reverse`].
@@ -758,7 +941,7 @@ impl Files {
         payload: Value,
     ) -> Result<Committed, FilesError> {
         match self.deliver(descriptor, &request_id, payload)? {
-            Delivered::Unreached => Err(FilesError::Offline(format!(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(format!(
                 "{descriptor} could not reach server"
             ))),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
