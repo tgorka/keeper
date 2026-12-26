@@ -175,8 +175,12 @@ let confirmed = false;
 /** The presses on the separate window that are not answered yet. */
 const asked = new Set<symbol>();
 
+/** It stands on the stone and nothing of keeper's over it: under a view (D-123) its face stays, and nobody is at it. */
+const stoneInSight = (): boolean =>
+  getState().onStone && primaryViewStore.getState().view === RIVER_VIEW;
+
 /** Where in keeper the conversation is on the screen now. */
-export const standsNow = (): "stone" | "here" => (getState().onStone ? "stone" : "here");
+export const standsNow = (): "stone" | "here" => (stoneInSight() ? "stone" : "here");
 
 /**
  * A press chose the view inside keeper: that stands for the next one, whatever is still on its way. So does
@@ -186,7 +190,7 @@ function chooseInside(where: "stone" | "here", conversation: boolean): void {
   asked.clear();
   confirmed = false;
   const { view } = primaryViewStore.getState();
-  const there = where === "stone" ? getState().onStone : view === COMPANION_VIEW;
+  const there = where === "stone" ? stoneInSight() : view === COMPANION_VIEW;
   keep({ window: false, ...(conversation && !there ? { full: where === "here" } : {}) });
 }
 
@@ -224,7 +228,7 @@ export const inClient = (): boolean => {
   const { state, place } = getState().vm;
   const stands = place === "inside" && (state === "ready" || state === "starting");
   const { view } = primaryViewStore.getState();
-  return stands && (view === COMPANION_VIEW || (view === RIVER_VIEW && getState().onStone));
+  return stands && (view === COMPANION_VIEW || stoneInSight());
 };
 
 const NO_PLACES: readonly CompanionWhere[] = [];
@@ -283,7 +287,8 @@ export function stoneAnew(): boolean {
 }
 
 function toStone(): void {
-  const opens = primaryViewStore.getState().view !== RIVER_VIEW;
+  // Under a view of keeper's it stands there still, and nothing comes to stand.
+  const opens = primaryViewStore.getState().view !== RIVER_VIEW && !getState().onStone;
   anew = opens ? requestedPlaceStore.getState().seq + 1 : null;
   if (openOnRiver(CONVERSATION_PLACE_ID)) return;
   anew = null;
@@ -444,7 +449,7 @@ export const showCompanion = (): void => show();
 
 /** From the stone to the whole window: the next press on the map opens there, until they go back. */
 export function fillWindow(inside = false): void {
-  if (getState().onStone) {
+  if (stoneInSight()) {
     keep({ full: true });
     setState({ enters: inside });
   }
@@ -464,8 +469,12 @@ export const toggleCompanion = (inside = false): void =>
     : fillWindow(inside);
 
 /** It stands somewhere out of sight, with its conversation and its draft. */
-export const useShrunk = (): boolean =>
-  useCompanionInside((s) => s.vm.state !== "none" && s.vm.place === "inside" && !s.onStone);
+export const useShrunk = (): boolean => {
+  const onMap = usePrimaryView() === RIVER_VIEW;
+  return useCompanionInside(
+    (s) => s.vm.state !== "none" && s.vm.place === "inside" && !(s.onStone && onMap),
+  );
+};
 
 const held = new Set<string>();
 let released: (() => void) | null = null;
@@ -546,7 +555,7 @@ export function followCompanionInside(): () => void {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
       if (!shrink) setState({ left: { back }, enters: false });
-      else if (primaryViewStore.getState().view === COMPANION_VIEW || getState().onStone) {
+      else if (primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight()) {
         toggleCompanion(true);
       }
     });
@@ -559,7 +568,7 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     // What was heard meanwhile is newer.
     if (!heard) setState({ vm });
-    const stands = primaryViewStore.getState().view === COMPANION_VIEW || getState().onStone;
+    const stands = primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight();
     if (getState().vm.state !== "none" && !stands) {
       await companionInsidePlace({ x: 0, y: 0, width: 0, height: 0, shown: false });
     }
