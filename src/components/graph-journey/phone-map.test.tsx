@@ -170,6 +170,9 @@ describe("the bar where no query is answered", () => {
 
 describe("what a phone's map is pressed with", () => {
   it("is a finger: a feature's rows are 44 px high at least", async () => {
+    // As wide as an iPhone: a wider stone has rows as high by itself.
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(430);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(800);
     rig();
     const places = placesFixture(0).map((place) =>
       place.id === "messages"
@@ -186,6 +189,7 @@ describe("what a phone's map is pressed with", () => {
     goToFlag("Messages");
     const list = await screen.findByRole("list", { name: "Messages entries" });
     const rows = within(list).getAllByRole("listitem");
+    expect(list.closest("[data-lines]")).toHaveAttribute("data-lines", "1");
     expect(Number.parseFloat(rows[0].style.height)).toBeGreaterThanOrEqual(44);
   });
 
