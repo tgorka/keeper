@@ -883,13 +883,14 @@ async fn a_saved_panel_leaves_as_outside_content() {
             entry(8_004, 8_003, "trip.panel.md", false, true),
             entry(8_005, 8_003, "Later.PANEL.md", false, true),
             entry(8_006, 8_003, "packing.md", false, true),
-            entry(8_007, 8_003, "my.panel.json.md", false, true),
+            entry(8_007, 8_003, "solar.panels.md", false, true),
+            entry(8_009, 8_003, "trip.panel 2.md", false, true),
             entry(8_008, 8_003, "before.panel.json", false, true),
         ]);
         s.ops.extend(written_by_ana(E + MAIL));
         replica.mutate(s.ops).expect("saved panels");
     });
-    for n in [E + MAIL, 8_004, 8_005, 8_006, 8_007, 8_008] {
+    for n in [E + MAIL, 8_004, 8_005, 8_006, 8_007, 8_008, 8_009] {
         w.shelf.put(n, b"Words.");
     }
     let (answer, bundle) = w.export(DRIVE).await;
@@ -901,7 +902,8 @@ async fn a_saved_panel_leaves_as_outside_content() {
         ("panels/Later.PANEL.md", true),
         ("panels/before.panel.json.md", true),
         ("panels/packing.md", false),
-        ("panels/my.panel.json.md", false),
+        ("panels/trip.panel 2.md", true),
+        ("panels/solar.panels.md", false),
     ] {
         assert_eq!(outside(path), is.then_some(Yaml::Bool(true)), "{path}");
     }

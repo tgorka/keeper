@@ -671,7 +671,8 @@ async fn a_saved_panel_is_only_placed() {
         ("trip.panel.md", true),
         ("Trip.PANEL.MD", true),
         ("before.panel.json", true),
-        ("my.panel.json.md", false),
+        ("Trip.panel.outside.md", true),
+        ("solar.panels.md", false),
         ("packing.md", false),
     ] {
         let w = world(LinkState::Offline, None);

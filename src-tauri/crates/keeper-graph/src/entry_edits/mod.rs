@@ -37,7 +37,6 @@ use std::collections::BTreeSet;
 
 use keeper_files_api::drive_file::{in_a_zone, is_an_inbox, is_untrusted, DEFAULT_UNTRUSTED};
 use keeper_files_api::names::fold;
-use keeper_files_api::outside::is_a_saved_panel;
 use keeper_graph_api::EntryText;
 use keeper_runtime_api::FileAt;
 use serde_json::{json, Map, Value};
@@ -387,9 +386,8 @@ impl Graph<'_> {
         }
     }
 
-    /// Whether what lies at `path` is outside content: a saved panel by its
-    /// name, what lies in a zone every drive has, and for an item being filed
-    /// ([`Item`]) in one of the drive's own too. A
+    /// Whether `path` lies in outside content: in a zone every drive has, and
+    /// for an item being filed ([`Item`]) in one of the drive's own too. A
     /// drive's own list only adds zones; elsewhere the import marks what lies in
     /// those.
     pub(super) fn outside(&self, path: &str) -> bool {
@@ -624,12 +622,8 @@ pub(super) fn path_of(lineage: &[Entry]) -> String {
     names.join("/")
 }
 
-/// Whether what lies at `path` is outside content in every drive: a saved panel
-/// by its name, anything else by the zone it lies in.
+/// Whether `path` lies in an outside-content zone every drive has.
 fn outside(path: &str) -> bool {
-    if is_a_saved_panel(path) {
-        return true;
-    }
     let globs: Vec<String> = DEFAULT_UNTRUSTED
         .iter()
         .map(|glob| (*glob).to_owned())

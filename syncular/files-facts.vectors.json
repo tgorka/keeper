@@ -294,6 +294,204 @@
       "configured": ["{a,b}*.eml"],
       "path": "10-notes/ax.eml",
       "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-1",
+      "configured": [],
+      "path": "10-notes/Trip.panel.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-2",
+      "configured": [],
+      "path": "10-notes/Trip.panel.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-3",
+      "configured": [],
+      "path": "10-notes/before.panel.md.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-4",
+      "configured": [],
+      "path": "10-notes/before.panel.md.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-5",
+      "configured": [],
+      "path": "10-notes/Trip.panel.sync-conflict-20261226-041500-laptop.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-6",
+      "configured": [],
+      "path": "10-notes/Trip.panel.sync-conflict-20261226-041500-laptop.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-7",
+      "configured": [],
+      "path": "10-notes/Trip.panel.outside.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-8",
+      "configured": [],
+      "path": "10-notes/Trip.panel.outside.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-9",
+      "configured": [],
+      "path": "10-notes/Trip.panel.2.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-10",
+      "configured": [],
+      "path": "10-notes/Trip.panel.2.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-11",
+      "configured": [],
+      "path": "10-notes/before.panel.json.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-12",
+      "configured": [],
+      "path": "10-notes/before.panel.json.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-13",
+      "configured": [],
+      "path": "10-notes/Trip.panel (2).md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-14",
+      "configured": [],
+      "path": "10-notes/Trip.panel (2).json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-15",
+      "configured": [],
+      "path": "10-notes/Trip.panel 2.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-16",
+      "configured": [],
+      "path": "10-notes/Trip.panel 2.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-17",
+      "configured": [],
+      "path": "10-notes/Trip.panel evening.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-18",
+      "configured": [],
+      "path": "10-notes/Trip.panel evening.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-19",
+      "configured": [],
+      "path": "10-notes/Trip.panel-2.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-20",
+      "configured": [],
+      "path": "10-notes/Trip.panel-2.json",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-name-21",
+      "configured": [],
+      "path": "10-notes/panel.md",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-22",
+      "configured": [],
+      "path": "10-notes/panel.json",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-23",
+      "configured": [],
+      "path": "10-notes/side-panel.md",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-24",
+      "configured": [],
+      "path": "10-notes/side-panel.json",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-25",
+      "configured": [],
+      "path": "10-notes/solar.panels.md",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-26",
+      "configured": [],
+      "path": "10-notes/solar.panels.json",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-27",
+      "configured": [],
+      "path": "10-notes/graph.panel.tsx",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-name-28",
+      "configured": [],
+      "path": "10-notes/Trip.panel.txt",
+      "untrusted": false
+    },
+    {
+      "id": "untrusted-panel-in-another-case",
+      "configured": [],
+      "path": "10-notes/Trip.PANEL.Md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-at-the-top",
+      "configured": [],
+      "path": "Trip.panel.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-whatever-the-drive-lists",
+      "configured": ["90-archive/**"],
+      "path": "10-notes/Trip.panel.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-a-later-panel-of-a-name",
+      "configured": [],
+      "path": "10-notes/solar.panels.panel.md",
+      "untrusted": true
+    },
+    {
+      "id": "untrusted-panel-is-the-files-own-name",
+      "configured": [],
+      "path": "10-notes/Trip.panel.md/a.md",
+      "untrusted": false
     }
   ],
   "listing": [

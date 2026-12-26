@@ -18,7 +18,6 @@ use std::sync::{Arc, LazyLock};
 
 use keeper_files_api::drive_file;
 use keeper_files_api::facts::{self, Catalogue, EntryFacts, Status, StoredFacts};
-use keeper_files_api::outside::is_a_saved_panel;
 use keeper_files_api::rows::{Entry, Kind, Lifecycle};
 use keeper_ports::Unit;
 use serde_json::{json, Value};
@@ -67,12 +66,8 @@ impl Untrusted {
         Self::Globs(drive_file::untrusted_globs(&[]))
     }
 
-    /// Whether the drive-relative path `rel` is outside content: a saved
-    /// panel by its name, any other file by the drive's globs.
+    /// Whether the drive-relative path `rel` is outside content.
     fn covers(&self, rel: &str) -> bool {
-        if is_a_saved_panel(rel) {
-            return true;
-        }
         match self {
             Self::Globs(globs) => drive_file::is_untrusted(globs, rel),
             Self::All => true,

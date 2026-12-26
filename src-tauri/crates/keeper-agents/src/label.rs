@@ -22,7 +22,7 @@ use ts_rs::TS;
 
 use crate::drive::DriveDecl;
 use crate::tier::Tier;
-use keeper_files_api::outside::is_a_saved_panel;
+use keeper_files_api::drive_file::is_a_saved_panel;
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::okf;
 
