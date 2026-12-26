@@ -87,6 +87,16 @@ fn recorded_digest(catalog: &Catalog) -> Option<String> {
 }
 
 impl Definition {
+    /// Its text as a row keeps it, within `a2uiBatchMaxBytes`: the next start
+    /// reads it under that bound ([`stored_definition`]) and evicts a surface
+    /// past it, so nothing larger is accepted. It may be larger than the input
+    /// it came with, by the digest it records.
+    fn stored(&self) -> Result<String, A2uiError> {
+        let text = serde_json::to_string(self).map_err(|e| A2uiError::internal(e.to_string()))?;
+        batch_bytes(text.len())?;
+        Ok(text)
+    }
+
     /// The digest of the catalog it was validated at: its own, or the
     /// baseline.
     fn digest<'a>(&'a self, catalog: &'a Catalog) -> &'a str {
@@ -1147,6 +1157,15 @@ impl Store {
             validate::scan(&Value::String(title.clone()), false)?;
         }
         validator.definition(&input.catalog_id, &input.components)?;
+        // The digest of the catalog that validated it; none at v1's
+        // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
+        let definition = Definition {
+            catalog_id: input.catalog_id.clone(),
+            components: input.components.clone(),
+            catalog_digest: recorded_digest(validator.catalog()),
+            slot: input.slot.clone(),
+        };
+        let definition_text = definition.stored()?;
 
         let key = Key::of(caller, input.owner_token.as_deref());
         let mut inner = self.write()?;
@@ -1195,16 +1214,6 @@ impl Store {
             None => Some(new_token()?),
             Some(_) => None,
         };
-        // The digest of the catalog that validated it; none at v1's
-        // baseline (E03-REQ-30, E03-REQ-31), always for a graph one.
-        let definition = Definition {
-            catalog_id: input.catalog_id.clone(),
-            components: input.components.clone(),
-            catalog_digest: recorded_digest(validator.catalog()),
-            slot: input.slot.clone(),
-        };
-        let definition_text =
-            serde_json::to_string(&definition).map_err(|e| A2uiError::internal(e.to_string()))?;
         let row = SurfaceRow {
             surface_id: id.to_owned(),
             title: input.title.clone(),
@@ -1433,7 +1442,8 @@ impl Store {
     /// `a2ui.surface_delete`. The person dismisses: the definition and the
     /// state go, the token hash and the action log stay (until eviction),
     /// and the log gains one `surface_dismissed` action from keeper's
-    /// chrome. An agent deletes: row, state, token hash and actions.
+    /// chrome; a surface no agent here holds a token of goes whole. An agent
+    /// deletes: row, state, token hash and actions.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -1463,36 +1473,17 @@ impl Store {
         let mut inner = self.write()?;
         match caller {
             Caller::Agent => {
-                let live = Self::reach(&inner, key, id, true)?;
-                let was_live = live.is_live();
-                let revision = live.row.revision + 1;
-                // The last row is a tombstone over a new document (as a
-                // dismissal is): every device orders it above whatever any
-                // of them wrote of the old one, offline or not, and the
-                // floor it leaves outlives the surface (Review 2 (Neon),
-                // finding 9).
-                let tombstone = SurfaceRow {
-                    title: None,
-                    definition: None,
-                    definition_rev: next_definition_rev(live.row.definition_rev)?,
-                    epoch: inner.next_epoch(id)?,
-                    ..live.row.clone()
-                };
-                self.backend.commit(&[
-                    Change::PutSurface(tombstone.clone()),
-                    Change::DeleteSurface {
-                        surface_id: id.to_owned(),
-                    },
-                ])?;
-                inner.surfaces.remove(id);
-                inner.removed(&tombstone, true);
-                if was_live {
-                    self.emit(&delete_batch(id, revision), true);
-                }
-                Ok(revision)
+                Self::reach(&inner, key, id, true)?;
+                self.remove(&mut inner, id)
             }
             Caller::Person => {
                 let live = Self::reach(&inner, key, id, false)?;
+                if live.row.owner_token_sha256.is_none() {
+                    // Restored here or adopted from another device: nobody here
+                    // could poll what a dismissed row keeps, and it would hold a
+                    // place for nothing.
+                    return self.remove(&mut inner, id);
+                }
                 let now = self.clock.now_ms();
                 let action = ActionRecord {
                     seq: live.row.action_seq + 1,
@@ -1545,6 +1536,39 @@ impl Store {
                 Ok(revision)
             }
         }
+    }
+
+    /// Remove the held surface `id` whole, its row, state, token and actions. The
+    /// last row is a tombstone over a new document (as a dismissal is): every
+    /// device orders it above whatever any of them wrote of the old one, offline
+    /// or not, and the floor it leaves outlives the surface (Review 2 (Neon),
+    /// finding 9). The revision its removal is told at.
+    fn remove(&self, inner: &mut Inner, id: &str) -> Result<u64, A2uiError> {
+        let live = inner
+            .surfaces
+            .get(id)
+            .ok_or_else(A2uiError::unknown_surface)?;
+        let was_live = live.is_live();
+        let revision = live.row.revision + 1;
+        let tombstone = SurfaceRow {
+            title: None,
+            definition: None,
+            definition_rev: next_definition_rev(live.row.definition_rev)?,
+            epoch: inner.next_epoch(id)?,
+            ..live.row.clone()
+        };
+        self.backend.commit(&[
+            Change::PutSurface(tombstone.clone()),
+            Change::DeleteSurface {
+                surface_id: id.to_owned(),
+            },
+        ])?;
+        inner.surfaces.remove(id);
+        inner.removed(&tombstone, true);
+        if was_live {
+            self.emit(&delete_batch(id, revision), true);
+        }
+        Ok(revision)
     }
 
     /// Drop the oldest actions past `a2uiMaxRetainedActions`.

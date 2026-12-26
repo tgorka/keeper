@@ -2969,8 +2969,9 @@ definition or title read as empty: the greater wins on every device. A deletion 
 person's dismissal) writes a tombstone over a new `epoch`, so it outlives anything any device wrote
 of the old document offline; a device that deleted a surface keeps its tombstone's key, takes no
 definition ordered at or below it, and writes the tombstone again over one the domain holds lower.
-A device that only adopted a surface drops it under a tombstone; the device that created it keeps it
-dismissed (its owner token and action log) until it is evicted.
+A device that only adopted a surface drops it under a tombstone, and at its person's own dismissal; the device
+that created it keeps it dismissed (its owner token and action log) until it is evicted. A surface restored from
+a saved state has no owner token, so its dismissal removes it at once, with a tombstone.
 
 **What a writer guarantees.** keeper refuses, and never takes again until the row changes, a row
 another actor wrote, an `a2ui_surfaces` row that breaks its id, tombstone or size rule, and a blob
@@ -3026,6 +3027,7 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
 - A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal:
   a digest anybody can compute vouches for nothing, and the checks above are what keeps a file harmless.
 - `origin` and `typed` are ignored where the panel is drawn.
+- One byte order mark before the text is passed over. Of two members of one name the last counts.
 
 To an agent the text of such a file is outside content wherever it lies (*Whose text in `inbox` an agent may
 read*). `a2ui-saved.vectors.json` pins all of this but the bounds of a drawing, which `a2ui.vectors.json` has.

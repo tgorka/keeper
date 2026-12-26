@@ -27,7 +27,8 @@ says of such a text whether it may be drawn, and draws it again.
   can compute one, so a wrong one is a notice and not a refusal.
 - **Beside, and nobody listens.** A restored panel is a new one, with an id of keeper's own and in no slot. No agent has a token of it, so a click on it is
   refused rather than kept for nobody. It counts as an agent's work: it travels to another device only where an agent's panels may. In a full store
-  it takes the place of a dismissed panel, and never of one that is open, however long that one has rested.
+  it takes the place of a dismissed panel, and never of one that is open, however long that one has rested. Dismissing a panel no agent here can
+  hear of, a restored one or one from another device, removes it at once, so that looking back fills no store.
 - **The person's alone.** `a2ui.state_check` and `a2ui.surface_restore` are `decide`: to an agent's door they do not exist.
 - **Exact numbers.** `keeper-a2ui` asks for `serde_json`'s `float_roundtrip`: without it a number of 17 digits could come back changed in its last one.
   Loro, which holds a panel's state, turns it on already; it is asked for by name so that a saved state does not lose it with a change of Loro.

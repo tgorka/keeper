@@ -765,6 +765,32 @@ impl StateBackend for LocalSqliteBackend {
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
+/// Take a store's file back to schema v5, with everything in it: what a keeper
+/// of before v6 left. Its columns are held against those v5's own steps make.
+#[cfg(test)]
+pub(crate) fn back_to_v5(data_dir: &Path) {
+    let columns = |conn: &Connection| -> Vec<(String, String)> {
+        let sql = "SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c \
+                   WHERE m.type = 'table' ORDER BY m.name, c.cid";
+        let mut stmt = conn.prepare(sql).expect("a query");
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("columns")
+    };
+    let v5 = Connection::open_in_memory().expect("a database");
+    for step in &MIGRATIONS[..5] {
+        v5.execute_batch(step).expect("a step");
+    }
+    let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
+    conn.execute_batch(
+        "ALTER TABLE surface DROP COLUMN restored; ALTER TABLE surface DROP COLUMN panel_id; \
+         PRAGMA user_version = 5;",
+    )
+    .expect("back to v5");
+    assert_eq!(columns(&conn), columns(&v5));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

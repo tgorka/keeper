@@ -1047,6 +1047,208 @@ fn a_restored_panel_out_of_reach_stays_home() {
     }
 }
 
+/// What `a2ui.db` of `device` holds of `id`: its panel's id and its mark.
+fn panel_of(device: &Device, id: &str) -> (String, bool) {
+    Connection::open(device.dir.path().join("a2ui/a2ui.db"))
+        .expect("db")
+        .query_row(
+            "SELECT panel_id, restored FROM surface WHERE surface_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("row")
+}
+
+/// `id` of `device`, restored beside itself: the copy's surface id.
+fn restored_beside(device: &Device, id: &str) -> String {
+    let exported = device.store.state_export(Caller::Person, input(id, None));
+    let text = exported.expect("exported").text;
+    let restored = device.store.surface_restore(&SurfaceRestoreInput { text });
+    restored.expect("restored").surface_id
+}
+
+/// D-125: another device redraws a restored copy. Here it is still the restored
+/// one: its panel's id and its mark stay, the batch says so, and a click on it is
+/// refused, after a restart too.
+#[test]
+fn a_redraw_elsewhere_leaves_the_restored_mark() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, true);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    let copy = restored_beside(&a, "orders");
+    settle(&clock, &[&a, &b]);
+    let was = panel_of(&a, &copy);
+    assert!(was.1);
+    let mut rx = a.watch();
+    drain(&mut rx);
+
+    let redraw = redrawn(&copy);
+    let components = redraw.components.clone();
+    b.store
+        .surface_upsert(Caller::Person, redraw)
+        .expect("redrawn on B");
+    settle(&clock, &[&a, &b]);
+    let now = a
+        .store
+        .state_snapshot(Caller::Person, input(&copy, None))
+        .expect("live on A");
+    assert_eq!(now.components, components, "the redraw arrived");
+    let drawn: Vec<A2uiBatchVm> = drain(&mut rx);
+    let drawn: Vec<&A2uiBatchVm> = drawn.iter().filter(|b| updates_components(b)).collect();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    assert_eq!(drawn[0].restored, Some(true));
+    for reopened in [false, true] {
+        if reopened {
+            a.reopen(&clock);
+        }
+        assert_eq!(panel_of(&a, &copy), was, "reopened {reopened}");
+        let click = a.store.action_emit(ActionEmitInput {
+            surface_id: copy.clone(),
+            action_id: ulid(1),
+            source_component_id: "note".to_owned(),
+            event: "send".to_owned(),
+            context: Map::new(),
+        });
+        let refused = click.expect_err("nobody listens").reason();
+        assert_eq!(refused, Some(reason::RESTORED));
+    }
+}
+
+/// A copy the person dismisses is gone here at once, and the replica learns of
+/// it: the other device drops it too, and nothing brings it back. The same where
+/// a device dismisses what it only adopted; the one that holds its token keeps it
+/// dismissed, for the agent there.
+#[test]
+fn a_dismissal_without_a_token_removes_the_panel_everywhere() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, true);
+    adopted(&clock, &a, &b, "orders", json!({"title": "x"}));
+    let copy = restored_beside(&a, "orders");
+    settle(&clock, &[&a, &b]);
+    assert_eq!((stored_count(&a), stored_count(&b)), (2, 2));
+
+    a.store
+        .surface_delete(Caller::Person, input(&copy, None))
+        .expect("dismissed");
+    assert_eq!(stored_count(&a), 1, "gone at once");
+    settle(&clock, &[&a, &b]);
+    assert!(definition_row(&hub, &copy)["definition"].is_null());
+    assert_eq!(surface_rows(&hub, "a2ui_snapshots", &copy), 0);
+    assert_eq!(stored_count(&b), 1, "B dropped it");
+    a.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!((stored_count(&a), stored_count(&b)), (1, 1));
+
+    b.store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismissed where it was adopted");
+    assert_eq!(stored_count(&b), 0, "gone at once");
+    settle(&clock, &[&a, &b]);
+    assert!(definition_row(&hub, "orders")["definition"].is_null());
+    assert!(a.store.state_get(Caller::Person, get("orders")).is_err());
+    assert_eq!(stored_count(&a), 1, "A keeps it dismissed, with its token");
+    assert_eq!(stored_count(&b), 0, "and B does not take it back");
+}
+
+/// The step to schema v6 on a store as a keeper before it left one: a live panel
+/// with a snapshot and deltas, a dismissed one and one that arrived from another
+/// device. Cut off inside the step, the file is as it was, and the next start
+/// takes the whole step. Then every panel is there, with an id of its own.
+#[test]
+fn a_store_of_before_opens_whole_after_a_step_cut_off() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    adopted(&clock, &a, &b, "adopted_one", json!({"title": "theirs"}));
+    let draw = |id: &str| {
+        let created = b.store.surface_upsert(Caller::Agent, upsert(id));
+        created.expect("drawn").owner_token.expect("a token")
+    };
+    let (live, gone) = (draw("live_one"), draw("gone_one"));
+    for n in 0..3 {
+        b.store
+            .state_patch(
+                Caller::Agent,
+                patch("live_one", Some(&live), &format!("/state/n{n}"), json!(n)),
+            )
+            .expect("patched");
+    }
+    b.store
+        .surface_delete(Caller::Person, input("gone_one", None))
+        .expect("dismissed");
+    let ids = ["live_one", "adopted_one"];
+    let was = ids.map(|id| (b.state(id), b.revision(id)));
+    let Device {
+        dir, store, sync, ..
+    } = b;
+    drop((store, sync));
+    crate::sqlite::back_to_v5(dir.path());
+
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    conn.execute_batch(
+        "CREATE TRIGGER cut BEFORE UPDATE ON surface BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+    )
+    .expect("a trigger");
+    let open = || {
+        let clock: Arc<dyn Clock> = clock.clone();
+        Store::open_local(dir.path(), clock)
+    };
+    assert!(open().is_err(), "cut off inside the step");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .expect("a version");
+    assert_eq!(version, 5);
+    let columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('surface') WHERE name IN ('panel_id', 'restored')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("columns");
+    assert_eq!(columns, 0, "nothing of the step is left");
+    conn.execute_batch("DROP TRIGGER cut").expect("dropped");
+    drop(conn);
+
+    let store = open().expect("the next start takes the step");
+    let snapshot = |id: &str| store.state_snapshot(Caller::Person, input(id, None));
+    for (id, (state, revision)) in ids.into_iter().zip(was) {
+        let now = snapshot(id).expect("live");
+        assert_eq!((Value::Object(now.state), now.revision), (state, revision));
+    }
+    let mut rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("watch");
+    let opening = drain(&mut rx);
+    assert_eq!(opening.len(), 2);
+    assert!(opening.iter().all(|batch| batch.restored.is_none()));
+    let heard = store.action_poll(
+        Caller::Agent,
+        keeper_a2ui_api::op::ActionPollInput {
+            surface_id: "gone_one".to_owned(),
+            owner_token: Some(gone),
+            cursor: None,
+            limit: None,
+        },
+    );
+    let heard = heard.expect("its agent still hears").actions;
+    assert_eq!(heard[0].event, keeper_a2ui_api::DISMISSED_EVENT);
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    let mut rows = conn
+        .prepare("SELECT panel_id FROM surface WHERE length(panel_id) = 32 AND restored = 0")
+        .expect("a query");
+    let panels: BTreeSet<String> = rows
+        .query_map([], |r| r.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("ids");
+    assert_eq!(panels.len(), 3, "an id of its own for each");
+}
+
 /// splitmix64.
 struct Rng(u64);
 

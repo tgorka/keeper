@@ -20,9 +20,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    batch_bytes, canonical_json, check_definition, full_batch, next_definition_rev, path_error,
-    random, recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live,
-    Store,
+    canonical_json, check_definition, full_batch, next_definition_rev, path_error, random,
+    recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live, Store,
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
@@ -156,6 +155,8 @@ impl Reading {
                 "a saved state larger than a2uiKeptFileMaxBytes",
             ));
         }
+        // A mark an editor put there is no part of the text.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let Ok(file) = serde_json::from_str::<Map<String, Value>>(text) else {
             return Self::refused(damaged());
         };
@@ -190,14 +191,17 @@ impl Reading {
     }
 }
 
-/// `panel` as a definition that may be drawn: checked as an upsert's is, its
-/// `/state` too, which may be as large as patches could make it.
-fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<Definition, A2uiError> {
-    let definition = Definition {
+/// `panel` as the definition a surface drawn from it will store, with its text:
+/// checked as an upsert's is, its `/state` too, which may be as large as patches
+/// could make it. It is drawn now, so it records the catalog that draws it now,
+/// and it has no slot, for a slot shows one panel. That text is what the bound
+/// holds: it is what the next start reads.
+fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, String), A2uiError> {
+    let mut definition = Definition {
         catalog_id: panel.catalog_id.clone(),
         components: panel.components.clone(),
         catalog_digest: panel.catalog_digest.clone(),
-        slot: panel.slot.clone(),
+        slot: None,
     };
     if let Some(digest) = &definition.catalog_digest {
         validate::catalog_digest(digest)?;
@@ -210,13 +214,17 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<Definition, A2u
     {
         return Err(newer());
     }
-    let text =
-        serde_json::to_string(&definition).map_err(|e| A2uiError::internal(e.to_string()))?;
-    batch_bytes(text.len())?;
+    definition.catalog_digest = catalogs
+        .catalog(&definition.catalog_id)
+        .and_then(recorded_digest);
+    let text = definition.stored()?;
+    if let Some(slot) = &panel.slot {
+        validate::slot_id(slot)?;
+    }
     check_definition(&definition, panel.title.as_deref())?;
     validate::scan_map(&panel.state, false)?;
     validate::post_state(&panel.state, &panel.components)?;
-    Ok(definition)
+    Ok((definition, text))
 }
 
 /// The values that differ between two states, each once: a value is a scalar
@@ -457,18 +465,7 @@ impl Store {
             return Err(refused);
         }
         let panel = reading.panel.ok_or_else(damaged)?;
-        let checked = drawable(&panel, self.catalogs)?;
-        // Drawn now, so recorded at the catalog that drew it now.
-        let definition = Definition {
-            catalog_digest: self
-                .catalogs
-                .catalog(&checked.catalog_id)
-                .and_then(recorded_digest),
-            slot: None,
-            ..checked
-        };
-        let definition_text =
-            serde_json::to_string(&definition).map_err(|e| A2uiError::internal(e.to_string()))?;
+        let (definition, definition_text) = drawable(&panel, self.catalogs)?;
         let mut doc = self.codec.empty(self.peer)?;
         self.codec
             .set(&mut doc, "/state", &Value::Object(panel.state))
@@ -477,6 +474,7 @@ impl Store {
             bytes: self.codec.snapshot(&doc)?,
             version: self.codec.version(&doc)?,
         };
+        let state = LoroCodec::state(&doc);
 
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
@@ -523,7 +521,7 @@ impl Store {
             actions: Vec::new(),
         };
         let revision = live.row.revision;
-        let batch = full_batch(&live, LoroCodec::state(&live.doc), self.catalogs);
+        let batch = full_batch(&live, state, self.catalogs);
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
         Ok(SurfaceRestoreOutput {

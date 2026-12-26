@@ -316,6 +316,9 @@ fn text_of(case: &Value, base: &Value) -> String {
         file.insert("digest".to_owned(), json!(sha256_of(&file)));
     }
     let mut text = Value::Object(file).to_string();
+    if case.get("bom") == Some(&Value::Bool(true)) {
+        text.insert(0, '\u{feff}');
+    }
     if let Some(pad) = case.get("pad") {
         let to = bound(pad);
         text.push_str(&" ".repeat(to.checked_sub(text.len()).expect("room")));
@@ -503,6 +506,138 @@ fn a_saved_state_keeps_the_bounds_of_a_drawn_one() {
     assert_eq!(live(dir.path()), before, "nothing was drawn");
 }
 
+/// A member given twice counts as it is given last, for the drawing and for the
+/// digest alike.
+#[test]
+fn the_last_of_two_members_of_one_name_counts() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+    let text = vectors["base"].to_string();
+    let twice = text.replacen('{', "{\"title\": \"Another trip\", ", 1);
+    let said = check(&store, &twice);
+    assert_eq!((said.drawable, said.changed), (true, false));
+    let title = said.saved.and_then(|saved| saved.title);
+    assert_eq!(title.as_deref(), Some("Harbour trip"));
+}
+
+/// Components of `catalog_id` whose stored definition, with `digest` where one
+/// is recorded, is exactly `bytes` long.
+fn components_filling(
+    bytes: usize,
+    catalog_id: &str,
+    digest: Option<&str>,
+) -> Vec<Map<String, Value>> {
+    let stored = |components: &[Map<String, Value>]| {
+        let mut definition = json!({"catalog_id": catalog_id, "components": components});
+        if let Some(digest) = digest {
+            definition["catalog_digest"] = json!(digest);
+        }
+        definition.to_string().len()
+    };
+    let text = |n: usize, length: usize| {
+        object(json!({"id": format!("t{n}"), "component": "Text", "text": "y".repeat(length)}))
+    };
+    let mut components = vec![object(
+        json!({"id": "root", "component": "Column", "children": []}),
+    )];
+    components.extend((0..7).map(|n| text(n, 8_000)));
+    components.push(text(7, 0));
+    let left = bytes - stored(&components);
+    components.pop();
+    components.push(text(7, left.min(8_000)));
+    if left > 8_000 {
+        components.push(text(8, 0));
+        let left = bytes - stored(&components);
+        components.pop();
+        components.push(text(8, left));
+    }
+    assert_eq!(stored(&components), bytes);
+    components
+}
+
+fn graph_digest() -> String {
+    keeper_a2ui_api::Catalog::graph_v1()
+        .expect("the graph catalog")
+        .digest
+}
+
+/// A definition is held against `a2uiBatchMaxBytes` as it is stored, for as it is
+/// stored it is read again: a graph one grows by its digest. What is accepted at
+/// the bound opens again; one byte more is refused, not evicted at the next start.
+#[test]
+fn an_accepted_definition_opens_again() {
+    let bound = usize::try_from(LIMITS.batch_max_bytes).expect("n");
+    let graph = keeper_a2ui_api::GRAPH_CATALOG_ID;
+    for (over, accepted) in [(0, true), (1, false)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        let mut input = upsert("edge");
+        input.title = None;
+        input.catalog_id = graph.to_owned();
+        input.components = components_filling(bound + over, graph, Some(&graph_digest()));
+        let sent = serde_json::to_string(&input).expect("JSON").len();
+        assert!(sent <= bound, "the input itself is within a batch: {sent}");
+        let drawn = store.surface_upsert(Caller::Agent, input);
+        let refused = drawn.err().and_then(|error| error.reason());
+        assert_eq!(
+            refused,
+            (!accepted).then_some(reason::BATCH_BYTES),
+            "{over}"
+        );
+        drop(store);
+        let store = open(dir.path(), &clock);
+        let opened = store.state_snapshot(Caller::Person, surface("edge", None));
+        assert_eq!(opened.is_ok(), accepted, "{over}");
+    }
+}
+
+/// The same for a saved state, in the check and in restoring alike: a file is
+/// held against the bound as its definition will be stored. One that is larger
+/// only by its slot and the baseline's digest, which are not stored, is drawn;
+/// one that says no digest grows by it.
+#[test]
+fn a_saved_definition_is_bound_as_it_will_be_stored() {
+    let bound = usize::try_from(LIMITS.batch_max_bytes).expect("n");
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+    let v1 = keeper_a2ui_api::CATALOG_ID;
+    let graph = keeper_a2ui_api::GRAPH_CATALOG_ID;
+    for (over, accepted) in [(0, true), (1, false)] {
+        for (catalog_id, stored_digest) in [(v1, None), (graph, Some(graph_digest()))] {
+            let at = format!("{catalog_id} at the bound + {over}");
+            let mut file = object(vectors["base"].clone());
+            let components = components_filling(bound + over, catalog_id, stored_digest.as_deref());
+            file.insert("components".to_owned(), json!(components));
+            file.insert("catalog_id".to_owned(), json!(catalog_id));
+            if catalog_id == v1 {
+                file.insert("slot".to_owned(), json!(FINDER_SLOT));
+            } else {
+                file.remove("catalog_digest");
+            }
+            let text = Value::Object(file).to_string();
+            let dir = tempfile::tempdir().expect("dir");
+            let clock = ManualClock::at(T0);
+            let store = open(dir.path(), &clock);
+            let why = (!accepted).then_some(reason::BATCH_BYTES);
+            assert_eq!(check(&store, &text).reason.as_deref(), why, "{at}");
+            let restored = restore(&store, &text);
+            assert_eq!(
+                restored.as_ref().err().and_then(A2uiError::reason),
+                why,
+                "{at}"
+            );
+            drop(store);
+            let store = open(dir.path(), &clock);
+            assert_eq!(live(dir.path()).len(), usize::from(accepted), "{at}");
+            if let Ok(drawn) = restored {
+                let now = store.state_snapshot(Caller::Person, surface(&drawn.surface_id, None));
+                assert_eq!(now.expect("open again").components, components, "{at}");
+            }
+        }
+    }
+}
+
 /// A file never passes its bound: one whose readable lines would is written
 /// without them, and is read all the same.
 #[test]
@@ -606,6 +741,62 @@ fn no_live_panel_gives_way_to_a_restored_one() {
     for copy in [&first.surface_id, &second.surface_id] {
         assert_eq!(row(dir.path(), copy).0, panel, "copies of one panel");
     }
+}
+
+/// A panel nobody holds a token of leaves nothing to be polled, so dismissing it
+/// takes it away at once: a person who looks back fifteen times fills no store,
+/// and an agent's next panel is taken. A panel with a token stays dismissed, for
+/// its agent to hear of it.
+#[test]
+fn a_dismissed_copy_holds_no_place() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = store
+        .surface_upsert(Caller::Agent, upsert("orders"))
+        .expect("drawn")
+        .owner_token;
+    let text = export(&store, "orders");
+    let held = || -> i64 {
+        db(dir.path())
+            .query_row("SELECT COUNT(*) FROM surface", [], |r| r.get(0))
+            .expect("count")
+    };
+    let mut rx = watch(&store);
+    drain(&mut rx);
+    for n in 0..15 {
+        let copy = restore(&store, &text).expect("restored");
+        store
+            .surface_delete(Caller::Person, surface(&copy.surface_id, None))
+            .expect("dismissed");
+        let said = drain(&mut rx);
+        let [_, gone] = &said[..] else {
+            panic!("drawn and gone: {said:?}");
+        };
+        assert!(is_delete(gone) && gone.revision == copy.revision + 1);
+        assert_eq!(held(), 1, "{n}: only the first is left");
+        let again = store.surface_delete(Caller::Person, surface(&copy.surface_id, None));
+        let unknown = again.expect_err("gone").reason();
+        assert_eq!(unknown, Some(reason::UNKNOWN_SURFACE));
+    }
+    store
+        .surface_upsert(Caller::Agent, upsert("next"))
+        .expect("an agent's new panel is taken");
+
+    store
+        .surface_delete(Caller::Person, surface("orders", None))
+        .expect("dismissed");
+    assert_eq!(held(), 2, "one with a token stays");
+    let heard = store.action_poll(
+        Caller::Agent,
+        keeper_a2ui_api::op::ActionPollInput {
+            surface_id: "orders".to_owned(),
+            owner_token: token,
+            cursor: None,
+            limit: None,
+        },
+    );
+    assert_eq!(heard.expect("polled").actions.len(), 1);
 }
 
 /// A restore whose commit fails draws nothing and takes nobody's place.
@@ -819,4 +1010,23 @@ fn a_check_says_what_differs_now() {
         ]
     );
     assert_eq!(now.values_differ, 6);
+}
+
+/// What is shown now is what is live: a dismissed panel, whose row waits for its
+/// agent, is not compared with, though it has the file's id.
+#[test]
+fn a_dismissed_panel_is_not_shown_now() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Agent, upsert("orders"))
+        .expect("drawn");
+    let text = export(&store, "orders");
+    assert_eq!(check(&store, &text).now.len(), 1);
+    store
+        .surface_delete(Caller::Person, surface("orders", None))
+        .expect("dismissed");
+    let panel = check(&store, &text).saved.expect("read").panel_id;
+    assert_eq!(row(dir.path(), "orders").0, panel, "its row is there");
+    assert!(check(&store, &text).now.is_empty());
 }
