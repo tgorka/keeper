@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "160a445105f217438cdd0f7eb20663875ce7c7aadd723e088e16746a812da693";
+export const MODULE_DIGEST = "e38891c74cd80846184cf1f825549b992eba6f35b28306f82d0821df9c8bb13b";
 
 export type { A2uiBatchVm };
 
@@ -256,6 +256,13 @@ export type SavedPanel = {
    * The whole `/state`.
    */
   state: Record<string, unknown>;
+  /**
+   * The tags the person gave the file, each in its canonical text; absent when
+   * there are none. They are the file's and no panel's: a kept state has none,
+   * and a panel restored from the file gets none. What an agent writes under
+   * `/state/tags` is no tag.
+   */
+  tags?: Array<string> | null;
   title?: string | null;
   /**
    * What the person had typed and not sent. keeper writes none yet.
@@ -330,6 +337,20 @@ export type StateCheckOutput = {
    * What is in it, wherever that could be read.
    */
   saved?: SavedPanel | null;
+};
+
+/**
+ * `a2ui.state_export`'s input.
+ */
+export type StateExportInput = {
+  owner_token?: string | null;
+  surface_id: string;
+  /**
+   * The tags the file gets, the person's alone to say: at most
+   * `a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in
+   * their canonical text, each once.
+   */
+  tags?: Array<string> | null;
 };
 
 /**
@@ -436,8 +457,8 @@ export type SurfaceDeleteOutput = {
 };
 
 /**
- * The input of an operation on one surface: `a2ui.surface_delete`,
- * `a2ui.state_snapshot` and `a2ui.state_export`.
+ * The input of an operation on one surface: `a2ui.surface_delete` and
+ * `a2ui.state_snapshot`.
  */
 export type SurfaceInput = {
   owner_token?: string | null;
@@ -592,7 +613,7 @@ export interface A2uiOperations {
   "a2ui.state_export": {
     kind: "query";
     effect: "read";
-    input: SurfaceInput;
+    input: StateExportInput;
     output: StateExportOutput;
   };
   "a2ui.state_get": {

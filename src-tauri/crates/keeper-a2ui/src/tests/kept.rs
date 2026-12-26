@@ -111,7 +111,7 @@ fn restore(
 
 fn export(store: &Store, id: &str) -> String {
     store
-        .state_export(Caller::Person, surface(id, None))
+        .state_export(Caller::Person, surface(id, None).into())
         .expect("exported")
         .text
 }
@@ -1568,7 +1568,7 @@ fn a_dismissed_panel_comes_back_in_its_place() {
             .expect("back");
         assert_eq!((back.surface_id.as_str(), back.undo), ("orders", None));
         let slot = store
-            .state_export(Caller::Agent, surface("orders", Some(&token)))
+            .state_export(Caller::Agent, surface("orders", Some(&token)).into())
             .map(|out| out.text.contains(FINDER_SLOT));
         assert_eq!(slot, Ok(!declared.is_empty()), "with its agent's token");
         assert!(!whys(&store).contains(&KeptWhy::RestoredOver));

@@ -100,6 +100,9 @@ pub const OTHER_PANEL: &str = "a2ui_other_panel";
 /// and has not read that yet: what it sends was thought for the other state.
 pub const RESTORED_SINCE: &str = "a2ui_restored_since";
 
+/// `INVALID_ARGUMENT`: a tag for a saved state's file that is none by the drives'
+/// policy or has more levels than theirs, or more than `a2uiKeptFileMaxTags`.
+pub const TAGS: &str = "a2ui_tags";
 /// `RESOURCE_EXHAUSTED`: the present state is too large to be kept, so nothing
 /// takes its place: there would be no undo.
 pub const KEPT_BYTES: &str = "a2ui_kept_bytes";
@@ -150,6 +153,7 @@ pub const ALL: &[(&str, &str)] = &[
     (UNKNOWN_KEPT, NOT_FOUND),
     (OTHER_PANEL, INVALID_ARGUMENT),
     (RESTORED_SINCE, CONFLICT),
+    (TAGS, INVALID_ARGUMENT),
     (KEPT_BYTES, RESOURCE_EXHAUSTED),
     (RESERVED, CONFLICT),
 ];

@@ -1002,7 +1002,8 @@ fn a_restored_panel_out_of_reach_stays_home() {
                 SurfaceInput {
                     surface_id: "orders".to_owned(),
                     owner_token: None,
-                },
+                }
+                .into(),
             )
             .expect("exported")
             .text;
@@ -1064,7 +1065,9 @@ fn panel_of(device: &Device, id: &str) -> (String, bool) {
 
 /// `id` of `device`, restored beside itself: the copy's surface id.
 fn restored_beside(device: &Device, id: &str) -> String {
-    let exported = device.store.state_export(Caller::Person, input(id, None));
+    let exported = device
+        .store
+        .state_export(Caller::Person, input(id, None).into());
     let text = exported.expect("exported").text;
     let restored = device.store.surface_restore(&SurfaceRestoreInput {
         text: Some(text),

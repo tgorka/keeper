@@ -12,10 +12,11 @@ pub const FORMAT: u64 = 1;
 
 /// Every member of a file of format [`FORMAT`]. One with any other member was
 /// written by a newer keeper.
-pub const MEMBERS: [&str; 12] = [
+pub const MEMBERS: [&str; 13] = [
     "format",
     "panel_id",
     "title",
+    "tags",
     "saved_at_ms",
     "catalog_id",
     "catalog_digest",
@@ -40,6 +41,12 @@ pub struct SavedPanel {
     pub panel_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The tags the person gave the file, each in its canonical text; absent when
+    /// there are none. They are the file's and no panel's: a kept state has none,
+    /// and a panel restored from the file gets none. What an agent writes under
+    /// `/state/tags` is no tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// When it was saved, in ms since the epoch.
     pub saved_at_ms: u64,
     pub catalog_id: String,
@@ -167,6 +174,7 @@ mod tests {
             format: FORMAT,
             panel_id: "0".repeat(32),
             title: Some("Harbour trip".to_owned()),
+            tags: Some(vec!["private".to_owned()]),
             saved_at_ms: 1,
             catalog_id: crate::CATALOG_ID.to_owned(),
             catalog_digest: Some("0".repeat(64)),

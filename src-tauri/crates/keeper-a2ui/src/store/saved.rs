@@ -12,12 +12,13 @@
 use std::collections::BTreeSet;
 
 use keeper_a2ui_api::op::{
-    PanelNow, SavedParts, StateCheckInput, StateCheckOutput, StateExportOutput, SurfaceInput,
+    PanelNow, SavedParts, StateCheckInput, StateCheckOutput, StateExportInput, StateExportOutput,
     SurfaceRestoreInput, SurfaceRestoreOutput, ValueChange, ValueDifference,
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{reason, Change, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS};
+use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -52,6 +53,23 @@ pub(super) fn new_panel_id() -> Result<String, A2uiError> {
 /// Whether `id` is a panel's id: 32 lowercase hex characters.
 fn is_a_panel_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `tags` as a file has them: each in the canonical text the drives' one policy
+/// gives it, once, with no more levels than a drive's tag; `None` inside where
+/// there are none. `None`: one of them is no tag, or there are too many.
+fn tags_of(tags: &[String]) -> Option<Option<Vec<String>>> {
+    if u64::try_from(tags.len()).unwrap_or(u64::MAX) > LIMITS.kept_file_max_tags {
+        return None;
+    }
+    let mut read: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag::normalise(tag).filter(|tag| okf::admits_tag(&Value::from(tag.as_str())))?;
+        if !read.contains(&tag) {
+            read.push(tag);
+        }
+    }
+    Some(Some(read).filter(|read| !read.is_empty()))
 }
 
 fn past_the_files_bound(bytes: usize) -> bool {
@@ -198,7 +216,11 @@ impl Reading {
             .collect();
         let panel = serde_json::from_value::<SavedPanel>(Value::Object(known))
             .ok()
-            .filter(|panel| is_a_panel_id(&panel.panel_id));
+            .filter(|panel| is_a_panel_id(&panel.panel_id))
+            .and_then(|panel| {
+                let tags = tags_of(panel.tags.as_deref().unwrap_or_default())?;
+                Some(SavedPanel { tags, ..panel })
+            });
         let refused = if from_newer {
             Some(newer())
         } else {
@@ -380,14 +402,29 @@ impl Store {
     /// owner token, no action, nothing typed.
     ///
     /// # Errors
-    /// As [`Store::state_get`]; `a2ui_json_depth` for a state nested deeper
+    /// As [`Store::state_get`]; `a2ui_tags`; `a2ui_json_depth` for a state nested deeper
     /// than a file can be read.
     pub fn state_export(
         &self,
         caller: Caller,
-        input: SurfaceInput,
+        input: StateExportInput,
     ) -> Result<StateExportOutput, A2uiError> {
         validate::surface_id(&input.surface_id)?;
+        if caller == Caller::Agent && input.tags.is_some() {
+            return Err(A2uiError::refuse(
+                reason::TAGS,
+                "only the person names a saved state's tags",
+            ));
+        }
+        let tags = match &input.tags {
+            Some(tags) => tags_of(tags).ok_or_else(|| {
+                A2uiError::refuse(
+                    reason::TAGS,
+                    "a tag of at most two levels, and at most a2uiKeptFileMaxTags of them",
+                )
+            })?,
+            None => None,
+        };
         let key = Key::of(caller, input.owner_token.as_deref());
         let (panel, revision) = {
             let inner = self.read()?;
@@ -406,6 +443,7 @@ impl Store {
                 format: FORMAT,
                 panel_id: live.row.panel_id.clone(),
                 title: live.row.title.clone(),
+                tags,
                 saved_at_ms: self.clock.now_ms(),
                 catalog_id: definition.catalog_id.clone(),
                 catalog_digest: digest,

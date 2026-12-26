@@ -38,8 +38,8 @@ use std::task::{Context, Poll};
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
     ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
-    StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput,
-    SurfaceUpsertInput,
+    StateExportInput, StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
@@ -516,7 +516,7 @@ impl Module for A2uiModule {
         let source = self.source.clone();
         bindings.read(
             "a2ui.state_export",
-            move |context: CallContext<Read>, input: SurfaceInput| {
+            move |context: CallContext<Read>, input: StateExportInput| {
                 let store = source.get();
                 let who = caller(context.caller());
                 async move {

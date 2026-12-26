@@ -18,6 +18,8 @@ workspace = true
 # catalog and LIMITS.
 [dependencies]
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+# The one tag policy, for the tags of a saved state's file (D-125).
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The replica port E04's SyncularBackend writes through (a `port`); the
 # composition root injects keeper-replica's handle.
 keeper-ports = { path = "../keeper-ports" }

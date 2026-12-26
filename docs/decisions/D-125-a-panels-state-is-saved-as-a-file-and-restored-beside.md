@@ -30,6 +30,9 @@ says of such a text whether it may be drawn, and draws it again.
   it takes the place of a dismissed panel, and never of one that is open, however long that one has rested. Dismissing a panel no agent here can
   hear of, a restored one or one from another device, removes it at once, so that looking back fills no store.
 - **The person's alone.** `a2ui.state_check` and `a2ui.surface_restore` are `decide`: to an agent's door they do not exist.
+- **The file has tags of its own.** `tags` at the top level is the person's word on the file, for a drive's server keeps what is tagged `private` from every
+  agent and a JSON file has no other place for a tag. Only `a2ui.state_export` from keeper's window writes them, a door refuses them. They are no part of the panel: neither a
+  copy drawn from the file nor a kept state has any.
 - **Or here, in its own place.** `a2ui.surface_restore` with `here` puts a state in the place of a panel of the same `panel_id`, and of no other. It
   is a new document, so that no change made of the present state, here or on another device, enters it. The present state is kept first, in the
   same commit, and that is the undo; where it cannot be kept, nothing takes its place. A kept state that is drawn here is kept no more, so undo pressed to and fro pushes

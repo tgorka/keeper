@@ -661,6 +661,16 @@
                 "description": "The whole `/state`.",
                 "type": "object"
               },
+              "tags": {
+                "description": "The tags the person gave the file, each in its canonical text; absent when\nthere are none. They are the file's and no panel's: a kept state has none,\nand a panel restored from the file gets none. What an agent writes under\n`/state/tags` is no tag.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
               "title": {
                 "type": [
                   "string",
@@ -889,7 +899,7 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "The input of an operation on one surface: `a2ui.surface_delete`,\n`a2ui.state_snapshot` and `a2ui.state_export`.",
+        "description": "`a2ui.state_export`'s input.",
         "properties": {
           "owner_token": {
             "type": [
@@ -899,12 +909,22 @@
           },
           "surface_id": {
             "type": "string"
+          },
+          "tags": {
+            "description": "The tags the file gets, the person's alone to say: at most\n`a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in\ntheir canonical text, each once.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
           "surface_id"
         ],
-        "title": "SurfaceInput",
+        "title": "StateExportInput",
         "type": "object"
       },
       "input_enums": {},
@@ -938,11 +958,13 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "a panel as the text of one *.panel.json file; writes none, leaves out unsent typing",
+      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
-      "wire_forbid": [],
+      "wire_forbid": [
+        "/tags"
+      ],
       "wire_gate": false,
       "wire_refuse": false
     },
@@ -1136,7 +1158,7 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "The input of an operation on one surface: `a2ui.surface_delete`,\n`a2ui.state_snapshot` and `a2ui.state_export`.",
+        "description": "The input of an operation on one surface: `a2ui.surface_delete` and\n`a2ui.state_snapshot`.",
         "properties": {
           "owner_token": {
             "type": [
@@ -1456,7 +1478,7 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "The input of an operation on one surface: `a2ui.surface_delete`,\n`a2ui.state_snapshot` and `a2ui.state_export`.",
+        "description": "The input of an operation on one surface: `a2ui.surface_delete` and\n`a2ui.state_snapshot`.",
         "properties": {
           "owner_token": {
             "type": [

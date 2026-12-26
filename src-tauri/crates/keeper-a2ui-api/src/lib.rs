@@ -132,6 +132,8 @@ pub struct Limits {
     /// `a2uiKeptFileMaxBytes`: the most bytes of one saved state's file
     /// ([`saved`]); a larger one is neither written nor read.
     pub kept_file_max_bytes: u64,
+    /// `a2uiKeptFileMaxTags`: the most tags such a file has.
+    pub kept_file_max_tags: u64,
     /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of.
     pub kept_max_panels: u64,
     /// `a2uiKeptMaxStates`: the most states it keeps of one panel.
@@ -148,7 +150,7 @@ pub struct Limits {
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 20] {
+    pub fn entries(&self) -> [(&'static str, u64); 21] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -165,6 +167,7 @@ impl Limits {
             ("a2uiBlobMaxBytes", self.blob_max_bytes),
             ("a2uiJsonMaxDepth", self.json_max_depth),
             ("a2uiKeptFileMaxBytes", self.kept_file_max_bytes),
+            ("a2uiKeptFileMaxTags", self.kept_file_max_tags),
             ("a2uiKeptMaxPanels", self.kept_max_panels),
             ("a2uiKeptMaxStates", self.kept_max_states),
             ("a2uiKeptMaxBytes", self.kept_max_bytes),
@@ -200,6 +203,7 @@ pub const LIMITS: Limits = Limits {
     blob_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiBlobMaxBytes\""),
     json_max_depth: contract_number(LIMITS_JSON, b"\"a2uiJsonMaxDepth\""),
     kept_file_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptFileMaxBytes\""),
+    kept_file_max_tags: contract_number(LIMITS_JSON, b"\"a2uiKeptFileMaxTags\""),
     kept_max_panels: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxPanels\""),
     kept_max_states: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxStates\""),
     kept_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxBytes\""),

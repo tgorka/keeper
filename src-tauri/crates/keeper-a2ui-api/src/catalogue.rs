@@ -1,5 +1,6 @@
 //! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): thirteen
-//! device-scoped operations, none with a proposal form or a wire rule.
+//! device-scoped operations, none with a proposal form, and one wire rule: a door
+//! may not name the tags of a saved state's file.
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
 //!   they change only what an agent-authored surface shows on this device
@@ -25,9 +26,9 @@ use keeper_runtime_api::{
 use crate::op::{
     ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, KeptListInput,
     KeptListOutput, KeptRemoveInput, KeptRemoveOutput, StateCheckInput, StateCheckOutput,
-    StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput, StatePatchOutput,
-    StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput, SurfaceRestoreInput,
-    SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
+    StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput,
+    StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -156,15 +157,20 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["a2ui", "emit"],
         SURFACE,
     ),
-    op(
-        "a2ui.state_export",
-        (Kind::Query, Effect::Read),
-        "a panel as the text of one *.panel.json file; writes none, leaves out unsent typing",
-        (schema::<SurfaceInput>, schema::<StateExportOutput>),
-        None,
-        &["a2ui", "export"],
-        SURFACE,
-    ),
+    OperationSpec {
+        // Tags say who may read the file: no agent says that.
+        wire_forbid: &["/tags"],
+        ..op(
+            "a2ui.state_export",
+            (Kind::Query, Effect::Read),
+            "a panel as the text of one *.panel.json file, with the tags the person gives it; \
+             writes none, leaves out unsent typing",
+            (schema::<StateExportInput>, schema::<StateExportOutput>),
+            None,
+            &["a2ui", "export"],
+            SURFACE,
+        )
+    },
     op(
         "a2ui.state_check",
         (Kind::Query, Effect::Decide),
@@ -245,14 +251,15 @@ mod tests {
             ]
         );
         for spec in OPERATIONS {
+            let forbidden: &[&str] = match spec.id {
+                "a2ui.state_export" => &["/tags"],
+                _ => &[],
+            };
+            assert_eq!(spec.wire_forbid, forbidden, "{}", spec.id);
             assert_eq!(spec.module(), MODULE, "{}", spec.id);
             assert_eq!(spec.scope, Scope::App, "{}", spec.id);
             assert_eq!(spec.proposal, ProposalForm::None, "{}", spec.id);
-            assert!(
-                spec.wire_forbid.is_empty() && spec.wire_fix.is_empty(),
-                "{}",
-                spec.id
-            );
+            assert!(spec.wire_fix.is_empty(), "{}", spec.id);
             assert!(
                 spec.wire_refuse.is_none()
                     && spec.wire_gate.is_none()

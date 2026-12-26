@@ -62,8 +62,8 @@ pub struct SurfaceUpsertOutput {
     pub owner_token: Option<String>,
 }
 
-/// The input of an operation on one surface: `a2ui.surface_delete`,
-/// `a2ui.state_snapshot` and `a2ui.state_export`.
+/// The input of an operation on one surface: `a2ui.surface_delete` and
+/// `a2ui.state_snapshot`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -232,6 +232,31 @@ pub struct ActionEmitInput {
 pub struct ActionEmitOutput {
     pub action_id: String,
     pub at_ms: u64,
+}
+
+/// `a2ui.state_export`'s input.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateExportInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    /// The tags the file gets, the person's alone to say: at most
+    /// `a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in
+    /// their canonical text, each once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+impl From<SurfaceInput> for StateExportInput {
+    fn from(input: SurfaceInput) -> Self {
+        Self {
+            surface_id: input.surface_id,
+            owner_token: input.owner_token,
+            tags: None,
+        }
+    }
 }
 
 /// `a2ui.state_export`'s answer.

@@ -247,6 +247,23 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
         .await
         .expect("its own panel");
     let text = json!({"text": exported["text"]});
+    // Tags are the person's word: a door refuses them as it does every input that
+    // is keeper's to set, also where they say nothing.
+    for (call, tags) in [("t1", json!(["private"])), ("t2", json!(null))] {
+        let named = json!({"surface_id": "orders", "owner_token": token, "tags": tags});
+        for door in [Door::Mcp, Door::Cli] {
+            let refused = wire
+                .call(door, call, "a2ui.state_export", named.clone())
+                .await
+                .expect_err("not an agent's to say");
+            assert_eq!(refused.code, ErrorCode::InvalidArgument);
+            assert_eq!(refused.reason, "/tags");
+        }
+    }
+    let tagged = json!({"surface_id": "orders", "tags": ["private"]});
+    let tagged = local.call("a2ui.state_export", tagged).await;
+    let tagged = tagged.expect("the person says it")["text"].clone();
+    assert!(tagged.as_str().expect("text").contains("\"tags\""));
     for door in [Door::Mcp, Door::Cli] {
         let unknown = wire
             .call(door, "n1", "a2ui.nope", text.clone())

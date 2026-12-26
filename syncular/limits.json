@@ -36,6 +36,7 @@
   "a2uiBlobMaxBytes": 4194304,
   "a2uiJsonMaxDepth": 64,
   "a2uiKeptFileMaxBytes": 2097152,
+  "a2uiKeptFileMaxTags": 16,
   "a2uiKeptMaxPanels": 20,
   "a2uiKeptMaxStates": 10,
   "a2uiKeptMaxBytes": 33554432,

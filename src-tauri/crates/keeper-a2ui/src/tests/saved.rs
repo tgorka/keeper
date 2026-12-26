@@ -29,7 +29,7 @@ fn surface(id: &str, token: Option<&str>) -> SurfaceInput {
 
 fn export(store: &Store, id: &str) -> String {
     store
-        .state_export(Caller::Person, surface(id, None))
+        .state_export(Caller::Person, surface(id, None).into())
         .expect("exported")
         .text
 }
@@ -269,10 +269,11 @@ fn a_file_holds_no_token_no_action_and_nothing_typed() {
         assert!(!text.contains(word), "{word} in {text}");
     }
 
-    let asked = |token: Option<&str>| store.state_export(Caller::Agent, surface("orders", token));
+    let asked =
+        |token: Option<&str>| store.state_export(Caller::Agent, surface("orders", token).into());
     assert_eq!(asked(Some(&token)).expect("its own").text, text);
     let nobody = store
-        .state_export(Caller::Agent, surface("nobody", None))
+        .state_export(Caller::Agent, surface("nobody", None).into())
         .expect_err("unknown");
     for wrong in [None, Some("not-the-token")] {
         assert_eq!(asked(wrong).expect_err("not its own"), nobody);
@@ -380,6 +381,9 @@ fn every_saved_vector_is_answered_as_it_says() {
         assert_eq!(json!(said.drawable), answer["drawable"], "{why}: {said:?}");
         assert_eq!(said.reason.as_deref(), answer["reason"].as_str(), "{why}");
         assert_eq!(json!(said.changed), answer["changed"], "{why}");
+        let said_whole = serde_json::to_value(&said).expect("JSON");
+        let tags = said_whole.pointer("/saved/tags").cloned();
+        assert_eq!(tags.unwrap_or_default(), answer["tags"], "{why}");
         match restore(&store, &text) {
             Ok(drawn) => {
                 assert!(said.drawable, "{why}");
@@ -688,7 +692,7 @@ fn a_state_too_deep_to_be_read_is_not_saved() {
         .state_patch(Caller::Person, set("orders", None, &inside, deep(100)))
         .expect("patched deeper than any one input");
     let refused = store
-        .state_export(Caller::Person, surface("orders", None))
+        .state_export(Caller::Person, surface("orders", None).into())
         .expect_err("nobody could read it");
     assert_eq!(refused.reason(), Some(reason::JSON_DEPTH));
 }
@@ -855,7 +859,7 @@ fn nobody_listens_to_a_restored_panel() {
         over.owner_token = token.map(str::to_owned);
         let drawn = store.surface_upsert(Caller::Agent, over);
         assert_eq!(drawn.map(|_| ()).map_err(|e| e.reason()), unknown);
-        let read = store.state_export(Caller::Agent, surface(&copy, token));
+        let read = store.state_export(Caller::Agent, surface(&copy, token).into());
         assert_eq!(read.map(|_| ()).map_err(|e| e.reason()), unknown);
     }
     let mut rx = watch(&store);
@@ -1031,4 +1035,69 @@ fn a_dismissed_panel_is_not_shown_now() {
     let panel = check(&store, &text).saved.expect("read").panel_id;
     assert_eq!(row(dir.path(), "orders").0, panel, "its row is there");
     assert!(check(&store, &text).now.is_empty());
+}
+
+/// `a2ui.state_export` as the window calls it.
+fn exported_with(store: &Store, tags: Value) -> Result<Value, Option<&'static str>> {
+    let input = json!({"surface_id": "orders", "tags": tags});
+    let input = serde_json::from_value(input).expect("an input it takes");
+    let text = store.state_export(Caller::Person, input);
+    let text = text.map_err(|error| error.reason())?.text;
+    Ok(serde_json::from_str(&text).expect("JSON"))
+}
+
+/// The person's tags stand at the top level of the file, in their canonical text
+/// and each once, and count into its digest; without any the file has no such
+/// member. What is no tag, or one too many, is refused.
+#[test]
+fn a_file_has_the_tags_the_person_gives_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let created = store
+        .surface_upsert(Caller::Agent, upsert("orders"))
+        .expect("drawn");
+    let token = created.owner_token.expect("a token");
+    let file = exported_with(&store, json!(["Private ", "#harbour/trip", "private"]));
+    let mut file = object(file.expect("exported"));
+    assert_eq!(file["tags"], json!(["private", "harbour/trip"]));
+    assert_eq!(file["digest"], json!(sha256_of(&file)));
+    file.insert("tags".to_owned(), json!(["harbour/trip"]));
+    let text = Value::Object(file).to_string();
+    assert!(check(&store, &text).changed, "a tag taken out by hand");
+    for none in [json!([]), Value::Null] {
+        let file = exported_with(&store, none).expect("exported");
+        assert_eq!(file.get("tags"), None);
+    }
+    let many: Vec<String> = (0..17).map(|n| format!("tag{n}")).collect();
+    for wrong in [json!(["#---"]), json!([""]), json!(["a/b/c"]), json!(many)] {
+        let refused = exported_with(&store, wrong.clone());
+        assert_eq!(refused, Err(Some("a2ui_tags")), "{wrong}");
+    }
+    // An agent calling the store directly cannot name tags either.
+    let agent_tagged = serde_json::from_value(json!({
+        "surface_id": "orders",
+        "owner_token": token,
+        "tags": ["private"],
+    }))
+    .expect("an input it takes");
+    let refused = store
+        .state_export(Caller::Agent, agent_tagged)
+        .expect_err("only the person names tags");
+    assert_eq!(refused.reason(), Some(reason::TAGS));
+}
+
+/// Tags are the file's: a panel restored from it has none, and saying nothing of
+/// them gives a file without.
+#[test]
+fn a_restored_panel_has_no_tags() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert(Caller::Agent, upsert("orders"))
+        .expect("drawn");
+    let file = exported_with(&store, json!(["private"])).expect("exported");
+    let copy = restore(&store, &file.to_string()).expect("restored");
+    let again: Value = serde_json::from_str(&export(&store, &copy.surface_id)).expect("JSON");
+    assert_eq!(again.get("tags"), None);
+    assert_eq!(again["panel_id"], file["panel_id"]);
 }

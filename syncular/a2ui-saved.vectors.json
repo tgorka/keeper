@@ -1,5 +1,5 @@
 {
-  "about": "The file of a saved state of a panel, `*.panel.json` (syncular/README.md, A2UI, Saved states; D-125). `base` is one as keeper writes it, its `digest` right. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; where `seal` is true its digest is made anew after that, else it stays the one of `base`. Where `bom` is true a byte order mark stands before the text. `pad` adds spaces at the end until the text has that many bytes, a bound of limits.json written as `{\"limit\", \"plus\"}`. A case with `text` is that text alone. `answer` is what a2ui.state_check says of it: whether it may be drawn, the `a2ui_` reason why not, and whether it is another text than keeper wrote. a2ui.surface_restore draws exactly the drawable ones and refuses any other with that reason. Hand-written, never generated; keeper's keeper-a2ui reproduces every case.",
+  "about": "The file of a saved state of a panel, `*.panel.json` (syncular/README.md, A2UI, Saved states; D-125). `base` is one as keeper writes it, its `digest` right. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; where `seal` is true its digest is made anew after that, else it stays the one of `base`. Where `bom` is true a byte order mark stands before the text. `pad` adds spaces at the end until the text has that many bytes, a bound of limits.json written as `{\"limit\", \"plus\"}`. A case with `text` is that text alone. `answer` is what a2ui.state_check says of it: whether it may be drawn, the `a2ui_` reason why not, and whether it is another text than keeper wrote. `tags` is what it answers of the file's tags, where there are any. a2ui.surface_restore draws exactly the drawable ones and refuses any other with that reason. Hand-written, never generated; keeper's keeper-a2ui reproduces every case.",
   "base": {
     "format": 1,
     "panel_id": "5e0f3c1ab27d4968a1c4e7d20b96f835",
@@ -402,6 +402,168 @@
     {
       "why": "a byte order mark an editor put before the text",
       "bom": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "the tags the person gave the file",
+      "with": {
+        "tags": ["private", "harbour/trip"]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "tags": ["private", "harbour/trip"]
+      }
+    },
+    {
+      "why": "a tag written by hand counts by its canonical text, once",
+      "with": {
+        "tags": ["#Private", "private "]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "tags": ["private"]
+      }
+    },
+    {
+      "why": "sixteen tags",
+      "with": {
+        "tags": [
+          "tag0",
+          "tag1",
+          "tag2",
+          "tag3",
+          "tag4",
+          "tag5",
+          "tag6",
+          "tag7",
+          "tag8",
+          "tag9",
+          "tag10",
+          "tag11",
+          "tag12",
+          "tag13",
+          "tag14",
+          "tag15"
+        ]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false,
+        "tags": [
+          "tag0",
+          "tag1",
+          "tag2",
+          "tag3",
+          "tag4",
+          "tag5",
+          "tag6",
+          "tag7",
+          "tag8",
+          "tag9",
+          "tag10",
+          "tag11",
+          "tag12",
+          "tag13",
+          "tag14",
+          "tag15"
+        ]
+      }
+    },
+    {
+      "why": "one tag more than a file may have",
+      "with": {
+        "tags": [
+          "tag0",
+          "tag1",
+          "tag2",
+          "tag3",
+          "tag4",
+          "tag5",
+          "tag6",
+          "tag7",
+          "tag8",
+          "tag9",
+          "tag10",
+          "tag11",
+          "tag12",
+          "tag13",
+          "tag14",
+          "tag15",
+          "tag16"
+        ]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "tags that are no list",
+      "with": {
+        "tags": "private"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a tag that is no text",
+      "with": {
+        "tags": ["private", 7]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a tag that is none by the drives' policy",
+      "with": {
+        "tags": ["#---"]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a tag of more levels than two",
+      "with": {
+        "tags": ["harbour/trip/evening"]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a tags in the state is the agent's word and no tag of the file",
+      "with": {
+        "state": {
+          "tags": ["private"],
+          "title": "Harbour trip"
+        }
+      },
+      "seal": true,
       "answer": {
         "drawable": true,
         "changed": false

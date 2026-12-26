@@ -140,6 +140,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
             format: FORMAT,
             panel_id: kept.row.panel_id,
             title,
+            tags: None,
             saved_at_ms: kept.row.kept_at_ms,
             catalog_id: definition.catalog_id,
             catalog_digest: definition.catalog_digest,

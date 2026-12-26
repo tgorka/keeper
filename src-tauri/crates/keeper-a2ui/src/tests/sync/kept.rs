@@ -42,7 +42,9 @@ fn here(device: &Device, text: Option<String>, kept_id: Option<String>) -> Optio
 }
 
 fn export(device: &Device, id: &str) -> String {
-    let exported = device.store.state_export(Caller::Person, input(id, None));
+    let exported = device
+        .store
+        .state_export(Caller::Person, input(id, None).into());
     exported.expect("exported").text
 }
 
