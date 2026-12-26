@@ -1,7 +1,7 @@
 /** The viewer of a page of Keeperbook whose name does not say it is one, for a host that has the HTML it reads. */
 
 import { saysPage } from "@/lib/keeperbook/page-name";
-import { resolveViewerComponent } from "@/lib/viewers";
+import { resolveViewerComponent } from "./components";
 import { KEEPERBOOK_ENTRY } from "./registry";
 import type { ViewerComponent, ViewerEntry } from "./types";
 
