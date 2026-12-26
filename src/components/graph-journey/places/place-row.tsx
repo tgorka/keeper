@@ -226,6 +226,15 @@ function ignoreSecond(): void {
   window.addEventListener("dblclick", hear, true);
 }
 
+/** The longest a page is behind the hand. */
+const BEHIND_MOST_MS = 5_000;
+
+/** When the hand made a press, by the page's clock: a time of another clock's says nothing, and it is now. */
+function madeAt(timeStamp: number): number {
+  const now = performance.now();
+  return timeStamp <= now && now - timeStamp <= BEHIND_MOST_MS ? timeStamp : now;
+}
+
 /**
  * Whose a press over a row's acts is. They are drawn over the row's words once the pointer is on it, so
  * a press meant for the row can land on one: it is an act's only when they had been in sight a moment and
@@ -280,7 +289,8 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
         // Also when it comes back to the very place it was pressed at.
         if (went(event)) from.current = null;
       },
-      onPointerDown: ({ target, clientX: x, clientY: y, timeStamp: atMs }: PointerEvent) => {
+      onPointerDown: ({ target, clientX: x, clientY: y, timeStamp }: PointerEvent) => {
+        const atMs = madeAt(timeStamp);
         // On the words, too: the second of a double click may land beside them, on an act.
         const act = (target as Element).closest("[data-act]");
         if (act === null || rows.current) first.current = { x, y, atMs };
@@ -288,7 +298,8 @@ function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
     },
     acts: {
       onPointerDownCapture: (event: PointerEvent) => {
-        const { pointerType, target, clientX: x, clientY: y, timeStamp: now } = event;
+        const { pointerType, target, clientX: x, clientY: y } = event;
+        const now = madeAt(event.timeStamp);
         const act = (target as Element).closest("[data-act]");
         const before = first.current;
         const second = before !== null && now - before.atMs < TWICE_MS && !far(event, before);

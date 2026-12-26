@@ -262,6 +262,26 @@ describe("a press on a row", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it.each([
+    ["behind", 4_294_967_296],
+    ["ahead", -4_294_967_296],
+  ])("is an act's the first time by a clock far %s of the page's, too", async (_, by) => {
+    late = by;
+    comes(name(), 20);
+    await wait(400);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    // And one that came too soon is the row's still.
+    comes(name(), 20);
+    await wait(50);
+    moves(button(), 200);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
+
   it("is an act's as soon as the pointer comes from another act", async () => {
     comes(name(), 20);
     await wait(1_000);
