@@ -358,6 +358,7 @@ export function KeeperbookShelf({
                       page={page}
                       theme={theme}
                       draw={draw}
+                      offline={offline}
                       tabStop={page.id === stop}
                       onOpen={openPage}
                       onRename={renamePage}
