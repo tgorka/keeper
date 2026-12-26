@@ -120,13 +120,16 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
     let active = text(value, "activeRunId").is_some()
         || text(value, "activityRunStatus").is_some()
         || ACTIVE.contains(&status.as_str());
-    let pending = value
+    let request = value
         .get("pendingRuntimeRequest")
-        .filter(|request| request.is_object())
-        .map(|request| match text(request, "kind") {
-            Some("user_input") => Pending::Question,
-            _ => Pending::Approval,
-        });
+        .filter(|request| request.is_object());
+    let pending = request.map(|request| match text(request, "kind") {
+        Some("user_input") => Pending::Question,
+        _ => Pending::Approval,
+    });
+    let request_id = request
+        .and_then(|request| owned(request, "id"))
+        .filter(|id| !id.is_empty());
     let finished = match (
         owned(value, "latestRunId"),
         time(value, "latestRunCompletedAt"),
@@ -152,6 +155,7 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
         status,
         active,
         pending,
+        request_id,
         last_error: owned(value, "lastError"),
         archived_at_ms: time(value, "archivedAt"),
         settled: text(value, "settledOverride") == Some("settled"),

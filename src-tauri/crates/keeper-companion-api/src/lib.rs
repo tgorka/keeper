@@ -20,13 +20,14 @@
 //! | `companion.keep` | decide | no |
 //! | `companion.save` | decide | yes |
 //! | `companion.settings` | secret | no |
-//! | `companion.window`, `companion.window_sign_in` | secret | never, and not the main window either |
+//! | `companion.window`, `companion.window_sign_in`, `companion.needs` | secret | never, and not the main window either |
 //!
 //! A `secret` or `decide` operation is never reachable from a door (the
 //! command line, MCP, the browser): it answers there as an unknown id does.
-//! The last two are keeper's own native opener's, in its own process
+//! The last three are keeper's own native code's, in its own process
 //! ([`NATIVE_ONLY`]): where the companion window goes, which issues nothing,
-//! and the one-time code that signs it in. No webview ever receives either.
+//! the one-time code that signs it in, and which conversations wait for the
+//! person, for the notices keeper shows. No webview ever receives any.
 
 use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
 use schemars::JsonSchema;
@@ -83,6 +84,9 @@ pub const WINDOW: &str = "companion.window";
 /// The address with the one-time code that signs the companion window in:
 /// keeper's own native opener's.
 pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
+/// Which conversations wait for the person now, a long poll: for the notices
+/// keeper's own native code shows.
+pub const NEEDS: &str = "companion.needs";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
 /// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
@@ -105,7 +109,7 @@ pub const DETACHED_ATLAS: &[&str] = &[
 
 /// The operations no webview may dispatch, keeper's main window included:
 /// their answers stay in keeper's own process (CO/AD-4, CO/AD-8).
-pub const NATIVE_ONLY: &[&str] = &[WINDOW, WINDOW_SIGN_IN];
+pub const NATIVE_ONLY: &[&str] = &[WINDOW, WINDOW_SIGN_IN, NEEDS];
 
 /// The reason of the refusal of a sign-in the person was not asked about
 /// ([`WINDOW_SIGN_IN`], CO/AD-8): ask, then send `confirmed`.
@@ -1286,6 +1290,68 @@ impl std::fmt::Debug for WindowSignInVm {
     }
 }
 
+/// `companion.needs`' input: answer once what waits is not what `seen` names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct NeedsInput {
+    /// The last answer's `seen`; without it the answer comes at once.
+    #[serde(default)]
+    #[ts(optional)]
+    pub seen: Option<String>,
+}
+
+/// One request of an agent's that waits for the person, in keeper's own
+/// process only. It says that something is asked, never what: the companion
+/// is where the person reads and answers it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedVm {
+    /// This request of this conversation in this environment, and no other:
+    /// a digest, from which none of the three can be read.
+    pub key: String,
+    /// The environment that holds the conversation: this device's own.
+    pub environment_id: String,
+    pub thread_id: String,
+    /// The conversation's title. It has passed the redactor.
+    pub title: String,
+    pub needs: ThreadNeeds,
+}
+
+impl std::fmt::Debug for CompanionNeedVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A title is the person's.
+        f.debug_struct("CompanionNeedVm")
+            .field("key", &self.key)
+            .field("needs", &self.needs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.needs`' answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedsVm {
+    /// Names this answer: `companion.needs` waits until another one is due.
+    pub seen: String,
+    /// Whether keeper follows the server now. Without it `needs` is what
+    /// waited when it was last heard, and may have been answered since.
+    pub live: bool,
+    pub needs: Vec<CompanionNeedVm>,
+}
+
+/// The person pressed a notice of keeper's: which conversation it was of, for
+/// keeper's page to open. Of several it names none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionNeedPressVm {
+    pub thread_id: Option<String>,
+    pub environment_id: Option<String>,
+}
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -1514,6 +1580,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<WindowSignInInput>,
         schema::<WindowSignInVm>,
         &["companion", "window-sign-in"],
+    ),
+    op(
+        NEEDS,
+        Kind::Query,
+        Effect::Secret,
+        "which conversations wait for the person now, or a long poll for a change, for the \
+         notices keeper's own native code shows; never what is asked",
+        schema::<NeedsInput>,
+        schema::<CompanionNeedsVm>,
+        &["companion", "needs"],
     ),
 ];
 

@@ -16,11 +16,13 @@ use keeper_ports::companion::{Cursor, ThreadRecord};
 
 use crate::{lock, Companion, Fault};
 
+mod needs;
 mod place;
 mod run;
 mod shelf;
 pub mod state;
 
+pub use needs::needs;
 use place::Mark;
 pub use run::run;
 

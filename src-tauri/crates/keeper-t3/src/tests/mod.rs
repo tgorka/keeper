@@ -1239,6 +1239,10 @@ fn the_recorded_states_decode() {
             Some(_) => assert_eq!(row.pending, Some(Pending::Approval)),
             None => assert_eq!(row.pending, None),
         }
+        assert_eq!(
+            row.request_id.as_deref(),
+            raw["pendingRuntimeRequest"]["id"].as_str()
+        );
         assert_eq!(row.settled, raw["settledOverride"] == "settled");
         if row.active || raw["latestRunCompletedAt"].is_null() {
             assert_eq!(row.finished, None);

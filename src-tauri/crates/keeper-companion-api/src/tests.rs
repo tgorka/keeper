@@ -31,6 +31,7 @@ fn every_operation_has_its_effect() {
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
+        (NEEDS, Effect::Secret),
     ];
     assert_eq!(OPERATIONS.len(), expected.len());
     for (id, effect) in expected {
@@ -75,7 +76,15 @@ fn the_atlas_list_is_the_five_marked_operations() {
             WORKFLOW_START,
         ]
     );
-    for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {
+    for id in [
+        WINDOW,
+        WINDOW_SIGN_IN,
+        NEEDS,
+        SETTINGS,
+        CONNECT,
+        DISCONNECT,
+        KEEP,
+    ] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
     }
     for id in DETACHED_ATLAS.iter().chain(NATIVE_ONLY) {
@@ -165,7 +174,33 @@ fn every_window_operation_is_native_only() {
         })
         .map(|spec| spec.id)
         .collect();
-    assert_eq!(addressed, NATIVE_ONLY);
+    assert_eq!(addressed, [WINDOW, WINDOW_SIGN_IN]);
+    assert!(addressed.iter().all(|id| NATIVE_ONLY.contains(id)));
+}
+
+/// A4-REQ-02: what keeper's notices are made of says who waits, not what is
+/// asked, and holds nothing an answer could be sent with; and it prints no title.
+#[test]
+fn a_need_says_that_something_is_asked_and_not_what() {
+    let need = CompanionNeedVm {
+        key: "k".to_owned(),
+        environment_id: "e".to_owned(),
+        thread_id: "t".to_owned(),
+        title: "SENTINEL".to_owned(),
+        needs: ThreadNeeds::Approval,
+    };
+    assert!(!format!("{need:?}").contains("SENTINEL"));
+    let value = serde_json::to_value(&need).expect("json");
+    let fields: BTreeSet<&str> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["environmentId", "key", "needs", "threadId", "title"])
+    );
 }
 
 /// The window's answers print no code and nothing the person wrote.
