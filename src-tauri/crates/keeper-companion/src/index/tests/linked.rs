@@ -2,7 +2,8 @@
 //! scripted server and a clock that stands still until somebody waits for it.
 
 use keeper_companion_api::{
-    MachineState, OtherMachinesAccess, OtherMachinesInput, SaveInput, SendInput, StopInput,
+    CompanionReason, MachineState, OtherMachinesAccess, OtherMachinesInput, SaveInput, SendInput,
+    StopInput,
 };
 use keeper_ports::companion::{History as _, LinkState, ListAccess, Written};
 use keeper_testkit::companion::FakeMachine;
@@ -921,4 +922,190 @@ async fn a_cut_list_leaves_no_ended_conversation_waiting() {
     assert_eq!(state("b2"), Some(("b2", ThreadState::Working)));
     assert_eq!(state("b1"), Some(("b1", ThreadState::Idle)));
     bench.companion.stop(running).await;
+}
+
+/// Core-B1: queuing switch-on while disconnect is revoking the list credential
+/// cannot leave a new list grant stored or restore the list on reconnect.
+#[tokio::test(start_paused = true)]
+async fn disconnect_and_concurrent_switch_on_leave_list_off_after_reconnect() {
+    let (bench, running) = shown(vec![row("t1", 1)], vec![("birch", vec![row("b1", 1)])]).await;
+    once(&bench.companion, |page| page.rows.len() == 2).await;
+
+    let hold = bench.fake.hold("revoke_list");
+    let c1 = Arc::clone(&bench.companion);
+    let disconnecting = tokio::spawn(async move { connect::disconnect(&c1).await });
+    // Let disconnect enter `revoke_list` and park on `hold`.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let c2 = Arc::clone(&bench.companion);
+    let switching_on = tokio::spawn(async move { machines::other_machines(&c2, ON).await });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    hold.release();
+    disconnecting
+        .await
+        .expect("disconnect joined")
+        .expect("disconnected");
+    let switch_result = switching_on.await.expect("switch joined");
+    assert_eq!(
+        switch_result,
+        Err(Fault::Unavailable(CompanionReason::NotConnected)),
+        "queued switch-on must observe the completed disconnect"
+    );
+
+    connect::connect(&bench.companion)
+        .await
+        .expect("reconnected");
+    let settings_state = machines::access(&bench.companion).await;
+    assert_eq!(settings_state.access, OtherMachinesAccess::Off);
+    assert!(all(&bench.companion).await.machines.is_empty());
+    bench.companion.stop(running).await;
+}
+
+/// Core-S2: healthy polling revisits `list_access` when the stored expiry enters
+/// the renewal window without waiting for a restart or Settings visit.
+#[tokio::test(start_paused = true)]
+async fn healthy_polling_revisits_renewal_window_without_settings() {
+    let day = 24 * 60 * 60 * 1000;
+    let bench = world(vec![], vec![("birch", vec![row("b1", 1)])]);
+    bench.clock.set(10 * day);
+    bench.fake.script(|script| {
+        script.list = ListAccess::Holds {
+            expires_at_ms: 14 * day,
+        };
+    });
+    let running = following(&bench).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+
+    let checks = || {
+        bench
+            .fake
+            .linked_calls()
+            .into_iter()
+            .filter(|(call, _)| *call == "list_access")
+            .count()
+    };
+    let before = checks();
+    // Advance clock to 12 days (2 days before 14-day expiry -> inside 3-day renewal window)
+    // and have the server return a renewed expiry at 42 days.
+    bench.clock.set(12 * day);
+    bench.fake.script(|script| {
+        script.list = ListAccess::Holds {
+            expires_at_ms: 42 * day,
+        };
+    });
+    tokio::time::sleep(LINKS_EVERY * 2).await;
+    assert!(
+        checks() > before,
+        "healthy polling must call list_access upon crossing the renewal threshold"
+    );
+    let after = checks();
+    // Once renewed to 42 days, subsequent healthy ticks do not spam list_access.
+    tokio::time::sleep(LINKS_EVERY * 2).await;
+    assert_eq!(checks(), after);
+    bench.companion.stop(running).await;
+}
+
+/// Core-S3: a late `linked_threads` reply that completes after a links refresh
+/// marked the machine expired must not overwrite the expired state or freshness.
+#[tokio::test(start_paused = true)]
+async fn late_reply_after_expiry_keeps_machine_expired_and_old() {
+    let (bench, running) = shown(vec![], vec![("birch", vec![row("b1", 1)])]).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+    assert_eq!(all(&bench.companion).await.rows[0].machine.old_ms, None);
+
+    // Hold the next poll of birch while it is still answering.
+    let hold = bench.fake.hold("linked_threads:birch");
+    let calls_before = asked_of(&bench, "birch");
+    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(5)).await;
+    assert!(
+        asked_of(&bench, "birch") > calls_before,
+        "poll started and parked on hold"
+    );
+
+    // While the poll is in flight, links refresh marks birch expired.
+    change(&bench, "birch", |machine| {
+        machine.state = LinkState::Expired;
+    });
+    bench.clock.set(100_000);
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    let mid = all(&bench.companion).await;
+    assert_eq!(mid.machines[0].state, MachineState::Expired);
+    assert_eq!(mid.rows[0].machine.old_ms, Some(1_000));
+
+    // Now release the stale in-flight reply: state and heard time must stay expired/old.
+    bench.clock.set(200_000);
+    hold.release();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let after = all(&bench.companion).await;
+    assert_eq!(after.machines[0].state, MachineState::Expired);
+    assert_eq!(after.rows[0].machine.old_ms, Some(1_000));
+    bench.companion.stop(running).await;
+}
+
+/// Core-S4: remote `companion.transcript` (initial and incremental) and cold-path
+/// mutations naming a remote environment refuse with `OTHER_MACHINE` and zero server calls.
+#[tokio::test(start_paused = true)]
+async fn remote_transcript_and_cold_mutations_refuse_without_server_call() {
+    // Cold companion: neither listing nor probe has established local identity yet.
+    let bench = world(vec![row("x", 1)], vec![("birch", vec![row("x", 1)])]);
+    let companion = &bench.companion;
+    let before = (bench.fake.commands(), bench.fake.calls());
+
+    let org = OrganizeInput {
+        thread_id: "x".to_owned(),
+        environment_id: Some("birch".to_owned()),
+        change: OrganizeChange::Pin,
+        snoozed_until_ms: None,
+    };
+    assert_eq!(
+        organize::organize(companion, org).await,
+        Err(Fault::OtherMachine)
+    );
+    let save = SaveInput {
+        thread_id: "x".to_owned(),
+        environment_id: Some("birch".to_owned()),
+    };
+    assert_eq!(
+        history::save(companion, save).await,
+        Err(Fault::OtherMachine)
+    );
+    let send_in = SendInput {
+        thread_id: "x".to_owned(),
+        environment_id: Some("birch".to_owned()),
+        text: "hello".to_owned(),
+        command_id: "c1".to_owned(),
+        message_id: None,
+    };
+    assert_eq!(
+        send::send(companion, send_in).await,
+        Err(Fault::OtherMachine)
+    );
+    let stop_in = StopInput {
+        thread_id: "x".to_owned(),
+        environment_id: Some("birch".to_owned()),
+        command_id: None,
+    };
+    assert_eq!(
+        send::stop(companion, stop_in).await,
+        Err(Fault::OtherMachine)
+    );
+    for after_sequence in [None, Some(1)] {
+        let tx = keeper_companion_api::TranscriptInput {
+            thread_id: "x".to_owned(),
+            environment_id: Some("birch".to_owned()),
+            after_sequence,
+        };
+        assert_eq!(
+            crate::transcript::transcript(companion, tx).await,
+            Err(Fault::OtherMachine)
+        );
+    }
+    assert_eq!(
+        (bench.fake.commands(), bench.fake.calls()),
+        before,
+        "no server call may occur before refusing a remote environment"
+    );
 }

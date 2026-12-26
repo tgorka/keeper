@@ -172,6 +172,22 @@ struct Open {
     word: watch::Receiver<Word>,
     /// What [`Board`] calls it, when it is a view in keeper's own process.
     view: Option<u64>,
+    /// Persistence tasks (`signing` / `geometry`) drained when the window ends.
+    writers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Open {
+    /// Stop the window process and drain its persistence workers so no delayed
+    /// write can publish stale state after a close or reopen.
+    async fn stop(&mut self) -> bool {
+        if !self.process.stop().await {
+            return false;
+        }
+        for task in self.writers.drain(..) {
+            let _ = task.await;
+        }
+        true
+    }
 }
 
 /// The window's last word of itself; said again, it is a new one.
@@ -191,6 +207,9 @@ enum Word {
 pub struct Windows {
     state: tokio::sync::Mutex<State>,
     sweeping: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes persistence reads/writes of `last` and `geometry` across
+    /// consecutive windows.
+    writes: Arc<tokio::sync::Mutex<()>>,
     waits: Waits,
     board: Board,
     own: Arc<watch::Sender<Own>>,
@@ -360,7 +379,7 @@ impl Windows {
             }
             // It ended or is about to, hangs, is another connection's, or stays
             // on another origin (the server moved).
-            if !now.process.stop().await {
+            if !now.stop().await {
                 tracing::warn!("companion: the earlier window did not end");
                 return Err(window_failed());
             }
@@ -370,6 +389,7 @@ impl Windows {
         let fresh = *anew || place.fresh;
         if !fresh && place.is_home() {
             // As it was, when keeper ran before: at that address from the start.
+            let _writes = self.writes.lock().await;
             place.url = stood(host, &place.origin).await.unwrap_or(place.url);
         }
         let (now, there) = match self.start(host, place, fresh, inside).await {
@@ -386,7 +406,7 @@ impl Windows {
         if !matches!(there, Ok(Ok(()))) {
             tracing::warn!("companion: the window did not open");
             // Kept until it is known to be over: no other starts beside it.
-            if now.process.stop().await {
+            if now.stop().await {
                 *open = None;
             }
             self.board.turn(host, CompanionInsideVm::default());
@@ -567,17 +587,18 @@ impl Windows {
             at: at.clone(),
             word,
             view,
+            writers: Vec::new(),
         };
         let go_url = match first_go {
             Ok(url) => url,
             Err(error) => {
-                let lingering = (!open.process.stop().await).then_some(open);
+                let lingering = (!open.stop().await).then_some(open);
                 return Err(Box::new((lingering, error)));
             }
         };
         if let Some(url) = go_url {
             if !open.process.tell(ToWindow::Go { url }) {
-                let lingering = (!open.process.stop().await).then_some(open);
+                let lingering = (!open.stop().await).then_some(open);
                 return Err(Box::new((lingering, window_failed())));
             }
         }
@@ -596,7 +617,15 @@ impl Windows {
             });
         }
         let kept = (data_dir, web_data);
-        follow(window, pairing, kept, said, open.process.over(), board);
+        open.writers = follow(
+            window,
+            pairing,
+            kept,
+            said,
+            open.process.over(),
+            board,
+            Arc::clone(&self.writes),
+        );
         Ok((open, there))
     }
 
@@ -612,13 +641,14 @@ impl Windows {
             tracing::warn!(%error, "companion: the window's web data could not be let go of");
         }
         if let Some(open) = &mut state.open {
-            if !open.process.stop().await {
+            if !open.stop().await {
                 tracing::warn!("companion: the window did not end; what it kept stays");
                 return Err(data_left());
             }
             state.open = None;
             self.board.turn(host, CompanionInsideVm::default());
         }
+        let _writes = self.writes.lock().await;
         let _guard = self.sweeping.lock().await;
         if !sweep(host, &data_dir, None).await {
             return Err(data_left());
@@ -920,7 +950,8 @@ fn follow<H: Host>(
     said: Said,
     mut over: watch::Receiver<bool>,
     board: Option<(Board, u64)>,
-) {
+    writes: Arc<tokio::sync::Mutex<()>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let Said {
         mut stands,
         mut geometry,
@@ -954,11 +985,22 @@ fn follow<H: Host>(
             host.browse(&url);
         }
     });
-    tokio::spawn(async move {
-        while geometry.changed().await.is_ok() {
+    let mut geom_over = over.clone();
+    let geom_writes = Arc::clone(&writes);
+    let geom_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = geom_over.wait_for(|over| *over) => break,
+                changed = geometry.changed() => if changed.is_err() { break },
+            }
             let Some(now) = *geometry.borrow_and_update() else {
                 continue;
             };
+            let _guard = geom_writes.lock().await;
+            if *geom_over.borrow() {
+                break;
+            }
             let at = data_dir.clone();
             if let Err(error) = blocking(move || data::remember(&at, &now)).await {
                 tracing::debug!(%error, "companion: how the window stands was not kept");
@@ -967,7 +1009,7 @@ fn follow<H: Host>(
     });
     let told = board.clone();
     let ends = window.host.clone();
-    let signing = async move {
+    let signing_task = tokio::spawn(async move {
         let mut starting = board.is_some();
         let mut last = inside::Last::Same;
         loop {
@@ -979,7 +1021,9 @@ fn follow<H: Host>(
                 }
             };
             tokio::select! {
-                changed = stands.changed() => if changed.is_err() { return },
+                biased;
+                _ = over.wait_for(|over| *over) => break,
+                changed = stands.changed() => if changed.is_err() { break },
                 () = late => {
                     starting = false;
                     if let Some((board, view)) = &board {
@@ -993,11 +1037,19 @@ fn follow<H: Host>(
                 }
             }
             let now = stands.borrow_and_update().clone();
-            let signed = pairing::step(&pairing, &now, &window).await;
+            let signed = tokio::select! {
+                biased;
+                _ = over.wait_for(|over| *over) => break,
+                signed = pairing::step(&pairing, &now, &window) => signed,
+            };
             // What it stands at by now: a question may have taken a while.
             let now = stands.borrow().clone();
             let there = inside::last(&now, &pairing::lock(&pairing));
             if there != inside::Last::Same && there != last {
+                let _guard = writes.lock().await;
+                if *over.borrow() {
+                    break;
+                }
                 let at = web_data.clone();
                 let ids = match &there {
                     inside::Last::Conversation(ids) => Some(ids.clone()),
@@ -1023,17 +1075,11 @@ fn follow<H: Host>(
                 (vm.thread_id, vm.environment_id) = inside::conversation(&at);
             });
         }
-    };
-    // When it is over nothing more is done for it.
-    tokio::spawn(async move {
-        tokio::select! {
-            () = signing => {}
-            _ = over.wait_for(|over| *over) => {}
-        }
         if let Some((board, view)) = told {
             board.change(&ends, view, |vm| *vm = CompanionInsideVm::default());
         }
     });
+    vec![geom_task, signing_task]
 }
 
 /// The program this process runs. On Linux one that was replaced while it

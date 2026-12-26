@@ -207,14 +207,17 @@ fn text(value: &Value, field: &str) -> Result<String, CompanionError> {
         .ok_or(CompanionError::Protocol)
 }
 
-fn scopes(value: &Value) -> Vec<String> {
-    value
-        .get("scopes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+fn scopes(value: &Value) -> Result<Vec<String>, CompanionError> {
+    let Some(items) = value.get("scopes").and_then(Value::as_array) else {
+        return Err(CompanionError::Protocol);
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or(CompanionError::Protocol)
+        })
         .collect()
 }
 
@@ -222,7 +225,7 @@ fn pairing_of(value: &Value) -> Result<Pairing, CompanionError> {
     Ok(Pairing {
         id: text(value, "id")?,
         code: Token::new(text(value, "credential")?),
-        scopes: scopes(value),
+        scopes: scopes(value)?,
     })
 }
 
@@ -300,7 +303,7 @@ impl Cli {
         Ok(Issued {
             token: Token::new(text(&value, "token")?),
             session_id: text(&value, "sessionId")?,
-            scopes: scopes(&value),
+            scopes: scopes(&value)?,
             expires_at_ms,
         })
     }
@@ -376,7 +379,15 @@ impl Cli {
                 "--json",
             ])
             .await?;
-        pairing_of(&value)
+        let parsed = pairing_of(&value);
+        if parsed.is_err() {
+            if let Ok(id) = text(&value, "id") {
+                if self.unpair(&id).await.is_err() {
+                    tracing::warn!("companion: a malformed one-time code could not be ended");
+                }
+            }
+        }
+        parsed
     }
 
     /// `auth pairing create`: a one-time code for the list's token, for reading
@@ -388,7 +399,15 @@ impl Cli {
                 LIST_LABEL, "--json",
             ])
             .await?;
-        pairing_of(&value)
+        let parsed = pairing_of(&value);
+        if parsed.is_err() {
+            if let Ok(id) = text(&value, "id") {
+                if self.unpair(&id).await.is_err() {
+                    tracing::warn!("companion: a malformed one-time code could not be ended");
+                }
+            }
+        }
+        parsed
     }
 
     /// `auth pairing revoke <id>`: a code nobody used is worth nothing.

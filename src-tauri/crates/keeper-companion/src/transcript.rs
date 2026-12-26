@@ -453,6 +453,7 @@ pub async fn transcript(
             detail: "not a conversation's id".to_owned(),
         });
     }
+    companion.only_here(input.environment_id.as_deref())?;
     let server = Arc::clone(companion.server().map_err(Fault::Unavailable)?);
     let (stream, started_new) = companion
         .transcripts()

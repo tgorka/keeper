@@ -1255,6 +1255,9 @@ impl CompanionServer for FakeCompanionServer {
     fn issue_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
         self.command(Command::IssueList);
         self.quietly("issue_list", |script| {
+            if !matches!(script.grant, GrantState::Valid { .. }) {
+                return Err(CompanionError::NotConnected);
+            }
             script.list = ListAccess::Holds {
                 expires_at_ms: HOLDS_UNTIL_MS,
             };

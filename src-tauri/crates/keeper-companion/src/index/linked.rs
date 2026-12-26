@@ -108,6 +108,9 @@ struct Machine {
     link: LinkState,
     /// When its link runs out: another time is another link, or a renewed one.
     expires_at_ms: Option<u64>,
+    /// Rises whenever its link state or expiry changes so a late reply from
+    /// before an expiry cannot overwrite the expired state (Core-S3).
+    generation: u64,
     projects: BTreeMap<String, ProjectRecord>,
     /// Its rows as it gave them, no subagent's among them.
     threads: BTreeMap<String, ThreadRecord>,
@@ -125,6 +128,7 @@ impl Machine {
             state: link.state,
             link: link.state,
             expires_at_ms: link.expires_at_ms,
+            generation: 0,
             projects: BTreeMap::new(),
             threads: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -206,18 +210,20 @@ impl Machine {
         stopped
     }
 
-    /// Keep the newest [`ROWS_MAX`] rows.
+    /// Keep the newest [`ROWS_MAX`] rows, breaking timestamp ties by id so a
+    /// newer conversation is never evicted ahead of a cutoff tie (Core-M4).
     fn cut(&mut self) {
         if self.threads.len() <= ROWS_MAX {
             return;
         }
-        let mut times: Vec<u64> = self.threads.values().map(|row| row.updated_at_ms).collect();
-        times.sort_unstable_by(|a, b| b.cmp(a));
-        let oldest = times[ROWS_MAX - 1];
-        self.threads.retain(|_, row| row.updated_at_ms >= oldest);
-        while self.threads.len() > ROWS_MAX {
-            self.threads.pop_last();
-        }
+        let mut order: Vec<(u64, String)> = self
+            .threads
+            .values()
+            .map(|row| (row.updated_at_ms, row.id.clone()))
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let keep: BTreeSet<String> = order.into_iter().take(ROWS_MAX).map(|(_, id)| id).collect();
+        self.threads.retain(|id, _| keep.contains(id));
         self.complete = false;
     }
 }
@@ -344,6 +350,9 @@ impl Linked {
                         LinkState::Answers => had.state,
                         other => other,
                     };
+                    if had.link != link.state || had.expires_at_ms != link.expires_at_ms {
+                        had.generation = had.generation.wrapping_add(1);
+                    }
                     news |= had.state != state || had.label != link.label;
                     had.state = state;
                     had.link = link.state;
@@ -361,34 +370,46 @@ impl Linked {
         news
     }
 
-    /// How a machine stands: as shown, by its link, and which link that is.
-    fn standing(&self, id: &str) -> Option<(LinkState, LinkState, Option<u64>)> {
+    /// How a machine stands: as shown, by its link, which link that is, and its
+    /// link generation.
+    fn standing(&self, id: &str) -> Option<(LinkState, LinkState, Option<u64>, u64)> {
         let machines = self.machines();
         let machine = machines.of.get(id)?;
-        Some((machine.state, machine.link, machine.expires_at_ms))
+        Some((
+            machine.state,
+            machine.link,
+            machine.expires_at_ms,
+            machine.generation,
+        ))
     }
 
     fn ids(&self) -> Vec<String> {
         self.machines().of.keys().cloned().collect()
     }
 
-    /// A machine gave no list; whether that is news.
-    fn set_state(&self, epoch: u64, id: &str, state: LinkState) -> bool {
+    /// A machine gave no list; whether that is news. Ignores stale replies from
+    /// an earlier link generation or a link that has since expired.
+    fn set_state(&self, epoch: u64, generation: u64, id: &str, state: LinkState) -> bool {
         let mut machines = self.machines();
         if machines.epoch != epoch {
             return false;
         }
-        machines
-            .of
-            .get_mut(id)
-            .is_some_and(|machine| std::mem::replace(&mut machine.state, state) != state)
+        let Some(machine) = machines.of.get_mut(id) else {
+            return false;
+        };
+        if machine.generation != generation || machine.link == LinkState::Expired {
+            return false;
+        }
+        std::mem::replace(&mut machine.state, state) != state
     }
 
     /// Take a machine's list: whether a page shows another thing for it, and
-    /// whether something stopped going on there.
+    /// whether something stopped going on there. Ignores stale replies from an
+    /// earlier link generation or a link that has since expired.
     fn take(
         &self,
         epoch: u64,
+        generation: u64,
         id: &str,
         list: LinkedThreads,
         live: bool,
@@ -401,6 +422,9 @@ impl Linked {
         let Some(machine) = machines.of.get_mut(id) else {
             return (false, false);
         };
+        if machine.generation != generation || machine.link == LinkState::Expired {
+            return (false, false);
+        }
         let before = machine.clone();
         let stopped = machine.take(list, live);
         let news = *machine != before;
@@ -565,11 +589,11 @@ async fn follow(companion: &Companion) {
         changed.await;
     }
     let linked = slot(companion);
-    let access = match asked(companion, |server| server.list_access()).await {
+    let (access, expires_at_ms) = match asked(companion, |server| server.list_access()).await {
         None => return,
-        Some(Ok(ListAccess::Holds { .. })) => Access::On,
-        Some(Ok(ListAccess::None)) => Access::Off,
-        Some(Ok(ListAccess::Revoked)) => Access::TakenBack,
+        Some(Ok(ListAccess::Holds { expires_at_ms })) => (Access::On, expires_at_ms),
+        Some(Ok(ListAccess::None)) => (Access::Off, 0),
+        Some(Ok(ListAccess::Revoked)) => (Access::TakenBack, 0),
         // Nothing is known of it now: what was read stands, with its age.
         Some(Err(CompanionError::Refused(_))) => {
             return tokio::time::sleep(about(ASK_AGAIN)).await;
@@ -586,7 +610,7 @@ async fn follow(companion: &Companion) {
     let epoch = linked.epoch();
     let at_once = Semaphore::new(AT_ONCE);
     let (met, mut to_follow) = mpsc::unbounded_channel();
-    let mut looking = pin!(look(companion, epoch, met));
+    let mut looking = pin!(look(companion, epoch, met, expires_at_ms));
     let mut followed = BTreeSet::new();
     let mut each = FuturesUnordered::new();
     loop {
@@ -604,11 +628,31 @@ async fn follow(companion: &Companion) {
     }
 }
 
+/// How early before expiry healthy polling revisits `list_access` to renew
+/// the list credential without waiting for a restart or Settings visit (Core-S2).
+const RENEW_WITHIN_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+
 /// Read the links again and again, and say which machines are `met`. It ends
 /// once keeper has no access to the list any more.
-async fn look(companion: &Companion, epoch: u64, met: mpsc::UnboundedSender<String>) {
+async fn look(
+    companion: &Companion,
+    epoch: u64,
+    met: mpsc::UnboundedSender<String>,
+    mut expires_at_ms: u64,
+) {
     let linked = slot(companion);
     loop {
+        if expires_at_ms <= companion.now_ms().saturating_add(RENEW_WITHIN_MS) {
+            match asked(companion, |server| server.list_access()).await {
+                None | Some(Ok(ListAccess::None | ListAccess::Revoked)) => return,
+                Some(Ok(ListAccess::Holds {
+                    expires_at_ms: next,
+                })) => {
+                    expires_at_ms = next;
+                }
+                Some(Err(_)) => {}
+            }
+        }
         let pause = match asked(companion, |server| server.links()).await {
             None => return,
             Some(Ok(links)) => {
@@ -662,7 +706,7 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
     loop {
         links.mark_unchanged();
         let window = *seen.borrow_and_update();
-        let Some((state, link, expires_at_ms)) = linked.standing(&id) else {
+        let Some((state, link, expires_at_ms, generation)) = linked.standing(&id) else {
             return id;
         };
         let now = Instant::now();
@@ -705,6 +749,14 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         let Ok(_turn) = at_once.acquire().await else {
             return id;
         };
+        // Recheck standing after waiting for a permit: the link may have expired
+        // or rotated while queued (Core-S3).
+        let Some((_, link_now, _, gen_now)) = linked.standing(&id) else {
+            return id;
+        };
+        if link_now == LinkState::Expired || gen_now != generation {
+            continue;
+        }
         let live = well && tried.is_some() && Instant::now() < whole_at;
         let environment = id.as_str();
         let answer = asked(companion, |server| server.linked_threads(environment, live)).await;
@@ -713,7 +765,8 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         let error = match answer {
             None => return id,
             Some(Ok(list)) => {
-                let (news, stopped) = linked.take(epoch, &id, list, live, companion.now_ms());
+                let (news, stopped) =
+                    linked.take(epoch, generation, &id, list, live, companion.now_ms());
                 failures = 0;
                 if !live {
                     whole_at = now + about(WHOLE_EVERY);
@@ -749,7 +802,7 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
             continue;
         }
         tracing::info!(?state, "companion: a linked machine gave no list");
-        moved(companion, linked.set_state(epoch, &id, state));
+        moved(companion, linked.set_state(epoch, generation, &id, state));
     }
 }
 
@@ -766,5 +819,48 @@ fn state_of(error: &CompanionError, here: bool) -> Option<LinkState> {
             Some(LinkState::TooOld)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// Core-M4: a timestamp tie at the 400-row cutoff must never evict a newer
+    /// row whose id sorts last.
+    #[test]
+    fn cutoff_tie_never_evicts_a_newer_conversation() {
+        let make_row = |id: String, updated_at_ms: u64| ThreadRecord {
+            id,
+            updated_at_ms,
+            ..ThreadRecord::default()
+        };
+        let mut rows = Vec::with_capacity(ROWS_MAX + 1);
+        for i in 0..(ROWS_MAX - 1) {
+            rows.push(make_row(format!("z-{i:04}"), 200));
+        }
+        rows.push(make_row("a-tie-1".to_owned(), 100));
+        rows.push(make_row("a-tie-2".to_owned(), 100));
+        let mut machine = Machine::new(ServerLink {
+            environment_id: "birch".to_owned(),
+            label: "birch".to_owned(),
+            state: LinkState::Answers,
+            expires_at_ms: None,
+        });
+        machine.take(
+            LinkedThreads {
+                threads: rows,
+                projects: Vec::new(),
+                complete: true,
+            },
+            false,
+        );
+        assert_eq!(machine.threads.len(), ROWS_MAX);
+        for i in 0..(ROWS_MAX - 1) {
+            assert!(
+                machine.threads.contains_key(&format!("z-{i:04}")),
+                "newer row z-{i:04} was evicted"
+            );
+        }
     }
 }

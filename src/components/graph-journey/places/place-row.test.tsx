@@ -324,6 +324,22 @@ describe("a press on a row", () => {
     expect(archive).toHaveBeenCalledOnce();
   });
 
+  it("cancels the aim reminder when the pointer leaves before it fires", async () => {
+    cleanup();
+    render(<Rows chosen />);
+    comes(button(), 200);
+    await press(button(), { x: 200 });
+    expect(archive).not.toHaveBeenCalled();
+    // Leave at 450 ms before the 500 ms reminder fires, then re-enter and press stationary at 510 ms.
+    await wait(450);
+    fireEvent.pointerLeave(button(), { pointerType: "mouse", clientX: 200, clientY: 20 });
+    comes(button(), 200);
+    await wait(60);
+    await press(button(), { x: 200 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("is the row's when the row came under a pointer that rests, as by scrolling", async () => {
     comes(name(), 20);
     await wait(1_000);

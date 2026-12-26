@@ -194,6 +194,7 @@ impl Pairing {
             if stands.arrivals != self.arrival {
                 self.arrival = stands.arrivals;
                 (self.asked, self.signed) = (false, false);
+                self.leaving = None;
                 let from = stands.from.as_deref();
                 if let Some(from) = from.filter(|from| *from != self.place.path()) {
                     if let Ok(place) = self.origin.join(from) {
@@ -215,6 +216,9 @@ impl Pairing {
             let moves = self.place.path() != stands.path;
             self.leaving = moves.then(|| stands.path.clone());
             return Step::Go(self.place.clone());
+        }
+        if self.leaving.as_deref() != Some(stands.path.as_str()) {
+            self.leaving = None;
         }
         Step::Nothing
     }

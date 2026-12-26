@@ -9,6 +9,7 @@ use crate::{Companion, Connection, Fault};
 
 /// `companion.connect`: find the server, then take a credential from it.
 pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> {
+    let _gate = companion.access_gate.lock().await;
     let facts = companion.probe().await?;
     if facts.protocol != PROTOCOL {
         return Err(Fault::Unavailable(CompanionReason::WrongVersion));
@@ -22,6 +23,7 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
 /// Each is asked whatever the others answer, and none is held here after it; what
 /// could not be told to the server is the answer.
 pub async fn disconnect(companion: &Companion) -> Result<CompanionStatusVm, Fault> {
+    let _gate = companion.access_gate.lock().await;
     companion.server().map_err(Fault::Unavailable)?;
     let window = companion.ask(|server| server.window_revoke()).await;
     // Before keeper's first, which it is never used without.

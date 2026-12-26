@@ -535,11 +535,15 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
     }
   };
   const late = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelLate = () => {
+    clearTimeout(late.current);
+    late.current = undefined;
+  };
   useEffect(() => () => clearTimeout(late.current), []);
   const aim = useAim((el, event) => {
     el.querySelector<HTMLElement>("[data-place-row]")?.focus();
     press(event);
-    clearTimeout(late.current);
+    cancelLate();
     // Chosen already, a press of the row changes nothing: said, and the act is what the next one is for.
     const on = (event.target as Element).closest("[data-act]");
     const act = row.acts?.find(({ id }) => `${row.id}/${id}` === on?.getAttribute("data-act"));
@@ -560,7 +564,12 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       data-inset={row.inset ? "" : undefined}
       onClick={press}
       onDoubleClick={press}
+      onPointerLeave={cancelLate}
       {...aim.row}
+      onPointerEnter={(event) => {
+        cancelLate();
+        aim.row.onPointerEnter(event);
+      }}
     >
       <button
         type="button"

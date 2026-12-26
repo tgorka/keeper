@@ -19,6 +19,7 @@ pub async fn other_machines(
     companion: &Companion,
     input: OtherMachinesInput,
 ) -> Result<OtherMachinesVm, Fault> {
+    let _gate = companion.access_gate.lock().await;
     let linked = companion.index().linked();
     let done = if input.on {
         companion.ask(|server| server.issue_list()).await
@@ -54,17 +55,19 @@ impl Companion {
     /// Refuse what names another environment than this device's own, before the
     /// server is asked anything of it: a bare id would be looked for here, and
     /// two machines may hold the same one. Naming none means this device.
-    pub(crate) async fn only_here(&self, environment_id: Option<&str>) -> Result<(), Fault> {
+    /// Uses only already-known local identity (listing or cached probe) so a
+    /// cold listing never makes a server call before refusing an unverified target.
+    pub(crate) fn only_here(&self, environment_id: Option<&str>) -> Result<(), Fault> {
         let Some(named) = environment_id else {
             return Ok(());
         };
         let listed = self.listing(|listing| listing.environment().to_owned());
-        let here = if listed.is_empty() {
-            self.probe().await?.environment_id
+        let here = if !listed.is_empty() {
+            Some(listed)
         } else {
-            listed
+            self.environment()
         };
-        if named == here {
+        if here.as_deref() == Some(named) {
             Ok(())
         } else {
             Err(Fault::OtherMachine)

@@ -105,15 +105,20 @@ pub(super) fn state(stands: &Stands, pairing: &Pairing, signed: bool) -> Compani
 /// The conversation an address of the companion server's shows, and the
 /// environment that holds it.
 pub(super) fn conversation(at: &Url) -> (Option<String>, Option<String>) {
-    let parts: Vec<String> = at
+    let Some(parts): Option<Vec<String>> = at
         .path_segments()
         .into_iter()
         .flatten()
-        .filter_map(|part| {
-            let part = percent_encoding::percent_decode_str(part).decode_utf8();
-            part.ok().map(|part| part.into_owned())
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()
+                .map(|part| part.into_owned())
         })
-        .collect();
+        .collect()
+    else {
+        return (None, None);
+    };
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let (environment, thread) = match parts[..] {
         ["linked", _, environment, thread] | ["threads", environment, thread] => {
@@ -355,6 +360,8 @@ mod tests {
             ("/env-1/", (None, None)),
             ("//t1", (None, None)),
             ("/a/b/c/d/e", (None, None)),
+            ("/env-1/%ff/t1", (None, None)),
+            ("/%ff/env-1/t1", (None, None)),
         ] {
             let at = Url::parse(&format!("http://127.0.0.1:3773{path}")).expect(path);
             assert_eq!(conversation(&at), shows, "{path}");

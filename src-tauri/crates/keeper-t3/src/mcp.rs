@@ -30,8 +30,6 @@ const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
 const VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
 /// The longest session id keeper sends back.
 const SESSION_MAX: usize = 512;
-/// The id of a request: one connection carries one.
-const REQUEST: u64 = 1;
 
 /// The statuses of a conversation in which something goes on, for a list of
 /// those alone: one that waits for the person runs.
@@ -80,13 +78,13 @@ pub(crate) struct Session {
     id: String,
 }
 
-/// The JSON-RPC answer to [`REQUEST`] in `answer`: JSON, or one of the events of
-/// an event stream.
-fn answered(answer: &Answer) -> Result<Value, CompanionError> {
+/// The JSON-RPC answer matching `expected_id` in `answer`: JSON, or one of the
+/// events of an event stream.
+fn answered(answer: &Answer, expected_id: u64) -> Result<Value, CompanionError> {
     let ours = |text: &str| {
         serde_json::from_str::<Value>(text)
             .ok()
-            .filter(|value| value.get("id").and_then(Value::as_u64) == Some(REQUEST))
+            .filter(|value| value.get("id").and_then(Value::as_u64) == Some(expected_id))
     };
     let text = std::str::from_utf8(&answer.body).map_err(|_| CompanionError::Protocol)?;
     let streams = answer
@@ -183,14 +181,15 @@ impl T3Server {
     }
 
     /// A new session of `/mcp`, kept for the calls after it.
-    async fn mcp_initialize(
+    pub(crate) async fn mcp_initialize(
         &self,
         found: &Found,
         credential: &Credential,
     ) -> Result<String, CompanionError> {
+        let req_id = self.inner().next_mcp_id();
         let hello = json!({
             "jsonrpc": "2.0",
-            "id": REQUEST,
+            "id": req_id,
             "method": "initialize",
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -202,7 +201,7 @@ impl T3Server {
             .mcp_post(found, &credential.token, None, &hello)
             .await?
             .checked()?;
-        reply_of_initialize(&answer)?;
+        reply_of_initialize(&answer, req_id)?;
         let id = answer
             .headers
             .get(&SESSION)
@@ -229,29 +228,37 @@ impl T3Server {
         tool: Tool,
         arguments: &Value,
     ) -> Result<Reply, CompanionError> {
-        let call = json!({
-            "jsonrpc": "2.0",
-            "id": REQUEST,
-            "method": "tools/call",
-            "params": { "name": tool.name(), "arguments": arguments },
-        });
         let had = self.mcp_session(found, credential);
         let kept = had.is_some();
         let mut session = match had {
             Some(session) => session,
             None => self.mcp_initialize(found, credential).await?,
         };
+        let mut req_id = self.inner().next_mcp_id();
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": { "name": tool.name(), "arguments": arguments },
+        });
         let mut answer = self
             .mcp_post(found, &credential.token, Some(&session), &call)
             .await?;
         // T3 keeps its sessions in memory: after a restart it knows none.
         if answer.status == 404 && kept {
             session = self.mcp_initialize(found, credential).await?;
+            req_id = self.inner().next_mcp_id();
+            let retry = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": tool.name(), "arguments": arguments },
+            });
             answer = self
-                .mcp_post(found, &credential.token, Some(&session), &call)
+                .mcp_post(found, &credential.token, Some(&session), &retry)
                 .await?;
         }
-        reply(&answered(&answer.checked()?)?)
+        reply(&answered(&answer.checked()?, req_id)?)
     }
 
     /// Call `tool` with the list's credential.
@@ -371,9 +378,9 @@ impl T3Server {
     }
 }
 
-/// `initialize` was answered, and not with an error.
-fn reply_of_initialize(answer: &Answer) -> Result<(), CompanionError> {
-    answered(answer)?
+/// `initialize` was answered for `expected_id`, and not with an error.
+fn reply_of_initialize(answer: &Answer, expected_id: u64) -> Result<(), CompanionError> {
+    answered(answer, expected_id)?
         .get("result")
         .filter(|result| result.is_object())
         .map(drop)

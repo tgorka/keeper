@@ -29,8 +29,15 @@ const CURRENT: &str = "companion/window.current";
 const LAST: &str = "last";
 /// The longest it is kept or read: two ids and no more.
 const LAST_MOST: u64 = 1024;
+/// The longest `window.current` is read (a 32-char hex store id plus newline).
+const CURRENT_MOST: u64 = 128;
 /// How the window stood last.
 const GEOMETRY: &str = "companion/window.json";
+/// The longest `window.json` is read.
+const GEOMETRY_MOST: u64 = 4096;
+
+/// Sequence for unique same-directory staging files in [`whole`].
+static TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One connection's web data, by its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -92,14 +99,33 @@ fn private(at: &Path) -> io::Result<()> {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Read a regular file (never following a symlink) up to `limit` bytes;
+/// `Ok(None)` when it is not a regular file or exceeds `limit`.
+fn read_bounded(at: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(at)?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut text = Vec::new();
+    let file = std::fs::File::open(at)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut text)?;
+    Ok((text.len() as u64 <= limit).then_some(text))
+}
+
 /// The web data in use, private; `None` when there is none.
 pub fn current(data_dir: &Path) -> io::Result<Option<Store>> {
     if stores(data_dir)?.is_none() {
         return Ok(None);
     }
-    let name = match std::fs::read_to_string(data_dir.join(CURRENT)) {
+    let bytes = match read_bounded(&data_dir.join(CURRENT), CURRENT_MOST) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        name => name?,
+        Ok(None) => return Ok(None),
+        Ok(Some(bytes)) => bytes,
+        Err(error) => return Err(error),
+    };
+    let Ok(name) = String::from_utf8(bytes) else {
+        return Ok(None);
     };
     let Some(store) = Store::named(name.trim_end()) else {
         return Ok(None);
@@ -178,7 +204,10 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
 
 /// How the window stood last, if it ever did.
 pub(crate) fn geometry(data_dir: &Path) -> Option<Geometry> {
-    let text = std::fs::read(data_dir.join(GEOMETRY)).ok()?;
+    if !folder(data_dir).ok()? {
+        return None;
+    }
+    let text = read_bounded(&data_dir.join(GEOMETRY), GEOMETRY_MOST).ok()??;
     serde_json::from_slice(&text).ok()
 }
 
@@ -190,10 +219,7 @@ pub(crate) fn remember(data_dir: &Path, geometry: &Geometry) -> io::Result<()> {
 /// The ids of the conversation that stood in the window of this web data last,
 /// its environment's first.
 pub(super) fn last(web_data: &Path) -> Option<(String, String)> {
-    use std::io::Read as _;
-    let mut text = Vec::new();
-    let file = std::fs::File::open(web_data.join(LAST)).ok()?;
-    file.take(LAST_MOST).read_to_end(&mut text).ok()?;
+    let text = read_bounded(&web_data.join(LAST), LAST_MOST).ok()??;
     serde_json::from_slice(&text).ok()
 }
 
@@ -207,15 +233,20 @@ pub(super) fn stands(web_data: &Path, now: Option<&(String, String)>) -> io::Res
     }
 }
 
-/// `text` at `to`: whole, or what was there.
+/// `text` at `to`: whole, or what was there. Uses a unique same-directory
+/// staging name so overlapping writers never clobber each other's temp file.
 fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
+    let seq = TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut new = to.as_os_str().to_owned();
-    new.push(".new");
-    // What an earlier one left, or a link in its place, is not written to.
-    gone(std::fs::remove_file(&new))?;
-    std::fs::File::create_new(&new)?.write_all(text)?;
-    std::fs::rename(&new, to)
+    new.push(format!(".{}.{seq}.new", std::process::id()));
+    let written = std::fs::File::create_new(&new)
+        .and_then(|mut file| file.write_all(text))
+        .and_then(|()| std::fs::rename(&new, to));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    written
 }
 
 /// `text` at `name` of the folder all of it is in, when that is the person's
@@ -369,5 +400,34 @@ mod tests {
         assert_eq!(geometry(dir.path()), Some(stood));
         std::fs::write(dir.path().join(GEOMETRY), "{").expect("written");
         assert_eq!(geometry(dir.path()), None);
+
+        // Overflow past the size limit and symlinked files are rejected cleanly.
+        let store = make(dir.path()).expect("store");
+        let at = store.at(dir.path());
+        let mut padded = br#"["env-1","t1"]"#.to_vec();
+        padded.resize(usize::try_from(LAST_MOST).expect("usize"), b' ');
+        padded.extend_from_slice(b"trailing-garbage");
+        std::fs::write(at.join(LAST), &padded).expect("padded");
+        assert_eq!(last(&at), None, "overflow past LAST_MOST rejected");
+
+        // Concurrent writers use unique staging names and leave no temp files behind.
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let at = &at;
+                s.spawn(move || {
+                    for j in 0..5 {
+                        let pair = (format!("env-{i}"), format!("t-{j}"));
+                        stands(at, Some(&pair)).expect("write");
+                    }
+                });
+            }
+        });
+        assert!(last(&at).is_some());
+        let leftover: Vec<_> = std::fs::read_dir(&at)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".new"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
     }
 }

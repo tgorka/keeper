@@ -153,6 +153,23 @@ fn after_a_no_each_click_brings_one_question() {
     assert!(!refused.waits("example.net", Some("c2"), soon), "a new one");
     let later = start + Duration::from_secs(62);
     assert!(!refused.waits("example.org", None, later), "not for ever");
+
+    // After Yes (no refusal recorded), the same click still cannot ask again.
+    let mut accepted = Refused::default();
+    assert!(!accepted.waits("example.com", Some("c1"), start));
+    accepted.asks(Some("c1"), start);
+    assert!(
+        accepted.waits("example.org", Some("c1"), soon),
+        "same click after Yes"
+    );
+    assert!(
+        accepted.waits("example.com", Some("c1"), soon),
+        "same click and host after Yes"
+    );
+    assert!(
+        !accepted.waits("example.org", Some("c2"), soon),
+        "a new click after Yes"
+    );
 }
 
 /// keeper's own page is in `inside_linux.rs` alone, which runs one script in it,

@@ -486,3 +486,31 @@ async fn a_place_chosen_while_a_code_is_asked_for_waits_for_it() {
     let after = lock(&pairing).signs(Duration::from_secs(60));
     assert!(!after, "the person said no: the next open tries again");
 }
+
+/// After sign-in passes briefly through `A` on its way to `B`, reaching `B`
+/// clears the transition marker so a later return to `A` settles normally.
+#[test]
+fn leaving_marker_clears_once_another_path_is_reached() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    for first in ["/draft/d1", "/env-1/t1"] {
+        let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/env-1/t2"));
+        assert!(pairing.pre_sign(&good).is_some());
+        let mut stands = Stands::default();
+        stands.at(first.to_owned(), Instant::now());
+        stands.drew();
+        assert_eq!(pairing.seen(&stands), Step::Go(at("/env-1/t2")));
+        assert!(!pairing.settled(&stands), "{first}: still leaving");
+
+        stands.at("/env-1/t2".to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(pairing.settled(&stands), "{first}: reached target");
+
+        stands.at(first.to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(pairing.settled(&stands), "{first}: genuine return settles");
+        assert_eq!(pairing.is_at(&stands), at(first));
+    }
+}

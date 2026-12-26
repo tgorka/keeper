@@ -429,7 +429,7 @@ pub async fn save(companion: &Companion, input: SaveInput) -> Result<SavedVm, Fa
             detail: "names no conversation".to_owned(),
         });
     }
-    companion.only_here(input.environment_id.as_deref()).await?;
+    companion.only_here(input.environment_id.as_deref())?;
     environment(companion).await?;
     let thread = found(companion, &id).await?;
     if thread.subagent_of.is_some() {

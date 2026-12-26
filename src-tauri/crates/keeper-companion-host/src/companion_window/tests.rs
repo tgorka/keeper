@@ -1034,7 +1034,7 @@ async fn a_failed_last_conversation_write_or_clear_is_retried() {
             ..CompanionInsideVm::default()
         },
     );
-    follow(
+    let writers = follow(
         Window {
             host: shell.clone(),
             to,
@@ -1045,6 +1045,7 @@ async fn a_failed_last_conversation_write_or_clear_is_retried() {
         said,
         over,
         Some((board.clone(), view)),
+        Arc::new(tokio::sync::Mutex::new(())),
     );
 
     // First conversation stored cleanly.
@@ -1054,17 +1055,19 @@ async fn a_failed_last_conversation_write_or_clear_is_retried() {
     heard(FromWindow::Drawn {});
     until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
 
-    // Replacement fails while `last.new` cannot be replaced; the next report of
+    // Replacement fails while `web_data` is read-only; the next report of
     // the same conversation retries once the folder is writable again.
-    let blocked = web_data.join("last.new");
-    std::fs::create_dir(&blocked).expect("blocked");
+    let mode = |bits| {
+        std::fs::set_permissions(&web_data, std::fs::Permissions::from_mode(bits)).expect("mode");
+    };
+    mode(0o500);
     heard(FromWindow::At {
         path: "/env-1/t2".into(),
     });
     until(|| board.vm().thread_id.as_deref() == Some("t2")).await;
     assert_eq!(data::last(&web_data), Some(("env-1".into(), "t1".into())));
 
-    std::fs::remove_dir(&blocked).expect("unblocked");
+    mode(0o700);
     heard(FromWindow::At {
         path: "/env-1/t2".into(),
     });
@@ -1072,9 +1075,6 @@ async fn a_failed_last_conversation_write_or_clear_is_retried() {
 
     // Clearing for a new draft fails while `web_data` is read-only; the next
     // report of the draft clears it once writable again.
-    let mode = |bits| {
-        std::fs::set_permissions(&web_data, std::fs::Permissions::from_mode(bits)).expect("mode");
-    };
     mode(0o500);
     heard(FromWindow::At {
         path: "/draft/d1".into(),
@@ -1088,4 +1088,62 @@ async fn a_failed_last_conversation_write_or_clear_is_retried() {
     });
     until(|| data::last(&web_data).is_none()).await;
     over_tx.send_replace(true);
+    for task in writers {
+        task.await.expect("drained");
+    }
+}
+
+/// Stopping a window drains its persistence workers and suppresses any queued
+/// stale write before the next window reads `stood()` or opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_window_drains_and_suppresses_queued_writers_before_reopen() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = Arc::new(windows());
+    assert_eq!(open(&windows, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+    let web_data = shell.web_data();
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
+
+    // Pause window A's writer before it can publish `/draft/d1`, then close A
+    // and open window B on another origin (forcing `now.stop().await`).
+    let hold = Arc::clone(&windows.writes).lock_owned().await;
+    assert_eq!(open(&windows, &shell, ORIGIN, "/DRAFT").await, Ok(true));
+    let (mut at, open_pairing) = {
+        let state = windows.state.lock().await;
+        let open = state.open.as_ref().expect("open");
+        (open.at.clone(), Arc::clone(&open.pairing))
+    };
+    at.wait_for(|at| pairing::lock(&open_pairing).is_at(at).path() == "/draft/d1")
+        .await
+        .expect("saw draft");
+
+    let reopening = tokio::spawn({
+        let windows = Arc::clone(&windows);
+        let shell = shell.clone();
+        async move { open(&windows, &shell, "http://127.0.0.1:3774", "/").await }
+    });
+    // Wait until window A's process has closed and `now.stop()` is draining A's writer.
+    let over = windows
+        .state
+        .try_lock()
+        .ok()
+        .and_then(|s| s.open.as_ref().map(|o| o.process.over()));
+    if let Some(mut over) = over {
+        let _ = over.wait_for(|v| *v).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !reopening.is_finished(),
+        "reopen waits for window A's writers to drain"
+    );
+
+    // Releasing the write lock lets A's drained writer exit without overwriting
+    // `last` after close, and lets window B open cleanly.
+    drop(hold);
+    assert_eq!(reopening.await.expect("joined"), Ok(true));
+    assert_eq!(
+        data::last(&web_data),
+        Some(("env-1".into(), "t1".into())),
+        "stale queued write from closed window A did not publish after close"
+    );
+    assert_eq!(shell.starts(), 2);
 }

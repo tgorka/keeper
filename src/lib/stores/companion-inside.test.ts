@@ -598,6 +598,28 @@ describe("a key that is held", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps other modifiers and a second Command key held on a Mac until they go up", () => {
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "ShiftLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Shift is still down").not.toHaveBeenCalled();
+    key("keyup", "ShiftLeft");
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const run2 = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "MetaRight", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run2);
+    key("keyup", "MetaLeft");
+    expect(run2, "the other Command key is still down").not.toHaveBeenCalled();
+    key("keyup", "MetaRight");
+    expect(run2).toHaveBeenCalledTimes(1);
+  });
+
   it("went down with the logo key on Linux, which says when each is up", () => {
     platformStore.setState({
       desktop: { chord: "linux" } as NonNullable<

@@ -484,14 +484,19 @@ const refocus = (to: HTMLElement): void => {
  * main window knows the keys that are down from now on, until the answer is called, on every system.
  */
 export function followKeys(): () => void {
-  /** Those that went down while Command was: a Mac says nothing of their release. */
+  /** Non-modifiers that went down while Command was: a Mac says nothing of their release. */
   const withCommand = new Set<string>();
+  const isModifier = (code: string) =>
+    code.startsWith("Meta") ||
+    code.startsWith("Shift") ||
+    code.startsWith("Control") ||
+    code.startsWith("Alt");
   // A repeat of a key that went down in the client has no release here, and Caps Lock has one on a Mac
   // only when it is switched off.
   const down = ({ code, repeat, metaKey }: KeyboardEvent) => {
     if (repeat || code === "CapsLock") return;
     held.add(code);
-    if (metaKey) withCommand.add(code);
+    if (metaKey && !isModifier(code)) withCommand.add(code);
   };
   const done = () => {
     if (held.size > 0) return;
@@ -504,7 +509,8 @@ export function followKeys(): () => void {
   const up = ({ code }: KeyboardEvent) => {
     held.delete(code);
     withCommand.delete(code);
-    if (code.startsWith("Meta") && !linuxChords()) {
+    const metaStillHeld = held.has("MetaLeft") || held.has("MetaRight");
+    if (code.startsWith("Meta") && !metaStillHeld && !linuxChords()) {
       for (const one of withCommand) held.delete(one);
       withCommand.clear();
     }

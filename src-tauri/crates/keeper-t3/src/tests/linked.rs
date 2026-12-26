@@ -91,6 +91,45 @@ fn in_session(mut resp: Resp) -> Resp {
     resp
 }
 
+/// Echo the JSON-RPC `id` from `req` into a 200 JSON or SSE response so each
+/// call verifies its own allocated request id (Core-S8).
+fn echo_id(mut resp: Resp, id: &Value) -> Resp {
+    if resp.status != 200 || id.is_null() {
+        return resp;
+    }
+    let is_sse = resp
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("text/event-stream"));
+    if is_sse {
+        if let Ok(text) = std::str::from_utf8(&resp.body) {
+            let patched: Vec<String> = text
+                .lines()
+                .map(|line| {
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        if let Ok(mut value) = serde_json::from_str::<Value>(rest.trim()) {
+                            if value.get("id") == Some(&json!(1)) {
+                                value["id"] = id.clone();
+                                return format!("data: {value}");
+                            }
+                        }
+                    }
+                    line.to_owned()
+                })
+                .collect();
+            resp.body = format!("{}\n", patched.join("\n")).into_bytes();
+        }
+        return resp;
+    }
+    if let Ok(mut value) = serde_json::from_slice::<Value>(&resp.body) {
+        if value.get("jsonrpc").is_some() && value.get("id") == Some(&json!(1)) {
+            value["id"] = id.clone();
+            resp.body = value.to_string().into_bytes();
+        }
+    }
+    resp
+}
+
 /// The recorded answers, `tool` before them where it says one.
 fn script(
     scene: &Scene,
@@ -119,8 +158,9 @@ fn script(
             ),
             "/oauth/mcp/revoke" => Resp::empty(200),
             "/mcp" => {
+                let req_id = sent(req)["id"].clone();
                 if sent(req)["method"] == "initialize" {
-                    return in_session(Resp::json(200, &body("mcp-initialize")));
+                    return in_session(echo_id(Resp::json(200, &body("mcp-initialize")), &req_id));
                 }
                 let Some((name, arguments)) = called(req) else {
                     return Resp::empty(202);
@@ -128,14 +168,15 @@ fn script(
                 if req.header("mcp-session-id") != Some(MCP_SESSION) {
                     return Resp::recorded("mcp-404-session-gone");
                 }
-                tool(&name, &arguments).unwrap_or_else(|| match name.as_str() {
+                let resp = tool(&name, &arguments).unwrap_or_else(|| match name.as_str() {
                     "t3_environment_links" => Resp::recorded("mcp-links"),
                     "t3_project_list" => Resp::recorded("mcp-project-list"),
                     _ if arguments.get("statuses").is_some() => {
                         Resp::recorded("mcp-thread-list-live")
                     }
                     _ => Resp::recorded("mcp-thread-list"),
-                })
+                });
+                echo_id(resp, &req_id)
             }
             _ => others(req),
         }
@@ -914,7 +955,7 @@ async fn an_answer_is_read_in_each_of_its_forms() {
 
     // The answer to another request is none.
     let mut other = text;
-    other["id"] = json!(2);
+    other["id"] = json!(999);
     for resp in [
         Resp::json(200, &other),
         stream(&other),
@@ -1060,4 +1101,288 @@ fn every_claim_of_the_recording_held() {
     let claims = claims.as_array().expect("claims");
     assert!(claims.len() >= 26);
     assert!(claims.iter().all(|claim| claim["held"] == true));
+}
+
+/// Core-S1: cancelling a revocation mid-write must not leave the old active
+/// credential cached once the blocking store write finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_revocation_write_does_not_leave_stale_cache() {
+    use std::sync::Barrier;
+
+    struct PausedSecrets {
+        inner: Arc<keeper_testkit::companion::MemorySecrets>,
+        pause_delete: AtomicUsize,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl Secrets for PausedSecrets {
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+            if self.pause_delete.load(Ordering::SeqCst) > 0 && key.ends_with("/list") {
+                self.pause_delete.fetch_sub(1, Ordering::SeqCst);
+                self.entered.wait();
+                self.release.wait();
+            }
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<(), SecretError> {
+            if self.pause_delete.load(Ordering::SeqCst) > 0 && key.ends_with("/list") {
+                self.pause_delete.fetch_sub(1, Ordering::SeqCst);
+                self.entered.wait();
+                self.release.wait();
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    let scene = Scene::new();
+    let code = fixture("mcp-cli-pairing-create")["stdout"].to_string();
+    scene.cli_says("pairing", &code, 0);
+    let said = Arc::new(Mutex::new(Said::default()));
+    script(&scene, &said, |_, _| None);
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let paused = Arc::new(PausedSecrets {
+        inner: Arc::clone(&scene.secrets),
+        pause_delete: AtomicUsize::new(0),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let mut cfg = scene.config(scene.environment());
+    cfg.secrets = Arc::clone(&paused) as Arc<dyn Secrets>;
+    let provider = T3Server::with(
+        cfg,
+        fake::timing(),
+        Some(fake::me()),
+        Arc::new(crate::peer::System),
+    );
+    provider.issue().await.expect("first");
+    provider.issue_list().await.expect("list");
+    assert!(matches!(
+        provider.list_access().await,
+        Ok(ListAccess::Holds { .. })
+    ));
+
+    // Pause the first write inside `revoke_list`, then drop the caller future mid-write.
+    scene.cli_says("revoke", "", 1);
+    let list = json!([{ "sessionId": LIST_SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    paused.pause_delete.store(1, Ordering::SeqCst);
+
+    let revoking = tokio::spawn({
+        let provider = provider.clone();
+        async move { provider.revoke_list().await }
+    });
+    tokio::task::spawn_blocking(move || entered.wait())
+        .await
+        .expect("entered");
+    revoking.abort();
+    let _ = revoking.await;
+    tokio::task::spawn_blocking(move || release.wait())
+        .await
+        .expect("released");
+
+    // Once the owned write completes and releases the lock, reading on the same
+    // provider sees `None` (owed-only record) and never the dropped active token.
+    assert_eq!(provider.list_access().await, Ok(ListAccess::None));
+    let record = kept(&scene).expect("owed record stored");
+    assert_eq!(record["token"], Value::Null);
+    assert_eq!(record["owed"][0]["sessionId"], LIST_SESSION);
+}
+
+/// Core-S2: an unobserved revocation in T3 during the renewal window is recorded
+/// as `Revoked` instead of being replaced; an inconclusive check defers renewal.
+#[tokio::test]
+async fn unobserved_revocation_in_t3_is_recorded_and_not_replaced_by_renewal() {
+    let (scene, provider, said) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    let expires_at_ms = at(fake::NOW) + 30 * day;
+
+    // First, an inconclusive 503 during the renewal window defers without renewing.
+    let status = Arc::new(AtomicUsize::new(503));
+    let status_cb = Arc::clone(&status);
+    let others = fake::replay_http_of(None);
+    let said_cb = Arc::clone(&said);
+    scene.server.on_http(move |req| {
+        if req.path() == "/mcp" && sent(req)["method"] == "initialize" {
+            let code = status_cb.load(Ordering::SeqCst);
+            return if code == 401 {
+                Resp::recorded("mcp-401-revoked")
+            } else {
+                Resp::empty(u16::try_from(code).expect("u16"))
+            };
+        }
+        if req.path() == "/oauth/mcp/token" {
+            let s = lock(&said_cb).clone();
+            return Resp::json(
+                200,
+                &json!({ "access_token": token_of(&s.session), "token_type": "Bearer",
+                         "expires_in": s.expires_in, "scope": s.scope }),
+            );
+        }
+        others(req)
+    });
+    scene.clock.advance(28 * day);
+    let before = scene.argv().len();
+    assert_eq!(
+        provider.list_access().await,
+        Ok(ListAccess::Holds { expires_at_ms })
+    );
+    assert_eq!(
+        scene.argv().len(),
+        before,
+        "no pairing CLI on inconclusive check"
+    );
+
+    // Next try after backoff: T3 answers 401 -> tombstone recorded, no replacement.
+    status.store(401, Ordering::SeqCst);
+    scene.clock.advance(11 * 60 * 1000);
+    assert_eq!(provider.list_access().await, Ok(ListAccess::Revoked));
+    assert_eq!(scene.argv().len(), before, "revoked session never renewed");
+    let record = kept(&scene).expect("tombstone");
+    assert_eq!(record["revoked"], json!(true));
+    assert_eq!(record["token"], Value::Null);
+}
+
+/// Core-S7: malformed scopes arrays, missing pairing credentials, and zero or
+/// missing token lifetimes are rejected and cleaned up without replacing a live grant.
+#[tokio::test]
+async fn malformed_issuance_replies_are_rejected_and_cleaned_up() {
+    // 1. `scopes` containing a non-string (`null`) alongside `orchestration:read`.
+    let (scene, provider, _) = linked().await;
+    let bad_scopes = json!({
+        "id": "pair-bad-scope",
+        "credential": "BADSCOPESCODE",
+        "scopes": ["orchestration:read", null],
+    });
+    scene.cli_says("pairing", &bad_scopes.to_string(), 0);
+    assert_eq!(provider.issue_list().await, Err(CompanionError::Protocol));
+    assert!(
+        scene.argv().iter().any(|a| a.starts_with(&[
+            "auth".into(),
+            "pairing".into(),
+            "revoke".into(),
+            "pair-bad-scope".into()
+        ])),
+        "malformed scopes pairing must be unpaired: {:?}",
+        scene.argv()
+    );
+    assert_eq!(kept(&scene), None);
+
+    // 2. Valid pairing `id` with missing `credential` -> still unpaired.
+    let (scene, provider, _) = linked().await;
+    let missing_cred = json!({
+        "id": "pair-no-cred",
+        "scopes": ["orchestration:read"],
+    });
+    scene.cli_says("pairing", &missing_cred.to_string(), 0);
+    assert_eq!(provider.issue_list().await, Err(CompanionError::Protocol));
+    assert!(
+        scene.argv().iter().any(|a| a.starts_with(&[
+            "auth".into(),
+            "pairing".into(),
+            "revoke".into(),
+            "pair-no-cred".into()
+        ])),
+        "missing credential pairing must be unpaired: {:?}",
+        scene.argv()
+    );
+
+    // 3. Zero or missing `expires_in` during renewal: rejected, token returned,
+    //    and the existing working list grant stays intact.
+    let (scene, provider, said) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    let expires_at_ms = at(fake::NOW) + 30 * day;
+    lock(&said).session = "list-session-zero".to_owned();
+    lock(&said).expires_in = 0;
+    scene.clock.advance(28 * day);
+    let revokes_before = asked(&scene, "/oauth/mcp/revoke").len();
+    assert_eq!(
+        provider.list_access().await,
+        Ok(ListAccess::Holds { expires_at_ms }),
+        "working grant holds when zero-lifetime renewal is rejected"
+    );
+    assert!(
+        asked(&scene, "/oauth/mcp/revoke").len() > revokes_before,
+        "zero-lifetime token must be given back via /oauth/mcp/revoke"
+    );
+    assert_eq!(
+        kept(&scene).expect("kept")["sessionId"],
+        LIST_SESSION,
+        "previous session must not be replaced by an immediately expired token"
+    );
+}
+
+/// Core-S8: MCP calls allocate unique JSON-RPC request IDs across overlapping
+/// calls and reject mismatched response IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_request_ids_are_unique_and_verified() {
+    let (scene, provider, _said) = listing().await;
+    let seen_ids: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let seen_cb = Arc::clone(&seen_ids);
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        if req.path() != "/mcp" {
+            return others(req);
+        }
+        let body_json = sent(req);
+        let id = body_json["id"].clone();
+        if let Some(n) = id.as_u64() {
+            lock(&seen_cb).push(n);
+        }
+        if body_json["method"] == "initialize" {
+            return in_session(echo_id(Resp::json(200, &body("mcp-initialize")), &id));
+        }
+        let Some((name, arguments)) = called(req) else {
+            return Resp::empty(202);
+        };
+        let resp = match name.as_str() {
+            "t3_environment_links" => Resp::recorded("mcp-links"),
+            "t3_project_list" => Resp::recorded("mcp-project-list"),
+            _ if arguments.get("statuses").is_some() => Resp::recorded("mcp-thread-list-live"),
+            _ => Resp::recorded("mcp-thread-list"),
+        };
+        echo_id(resp, &id)
+    });
+
+    // Establish session, then run overlapping MCP calls.
+    provider.links().await.expect("init + links");
+    let (r1, r2, r3) = tokio::join!(
+        provider.links(),
+        provider.linked_threads(BIRCH, true),
+        provider.linked_threads(BIRCH, false),
+    );
+    r1.expect("links");
+    r2.expect("live");
+    r3.expect("whole");
+
+    let ids = lock(&seen_ids).clone();
+    let unique: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+    assert!(
+        ids.len() >= 5,
+        "expected initialize + multiple tool calls: {ids:?}"
+    );
+    assert_eq!(
+        ids.len(),
+        unique.len(),
+        "every MCP request ID must be unique: {ids:?}"
+    );
+
+    // Mismatched response ID is rejected as a protocol error.
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        if req.path() != "/mcp" {
+            return others(req);
+        }
+        if called(req).is_some() {
+            let mut wrong = body("mcp-links");
+            wrong["id"] = json!(999_999);
+            return Resp::json(200, &wrong);
+        }
+        Resp::empty(202)
+    });
+    assert_eq!(provider.links().await, Err(CompanionError::Protocol));
 }

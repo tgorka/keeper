@@ -233,6 +233,8 @@ pub(crate) struct Inner {
     renew_list_at_ms: AtomicU64,
     /// The session of `/mcp` keeper uses. No credential.
     mcp: std::sync::Mutex<Option<mcp::Session>>,
+    /// Monotonic JSON-RPC request id for `/mcp` calls within this provider.
+    mcp_next_id: AtomicU64,
     /// What is owed an end and the store did not keep, by environment id. No
     /// credential.
     unkept: std::sync::Mutex<BTreeMap<String, Vec<credential::Owed>>>,
@@ -264,6 +266,10 @@ impl Inner {
 
     fn mcp(&self) -> MutexGuard<'_, Option<mcp::Session>> {
         self.mcp.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn next_mcp_id(&self) -> u64 {
+        self.mcp_next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     fn unkept(&self) -> MutexGuard<'_, BTreeMap<String, Vec<credential::Owed>>> {
@@ -341,6 +347,7 @@ impl T3Server {
                 owed_at_ms: Default::default(),
                 renew_list_at_ms: AtomicU64::new(0),
                 mcp: std::sync::Mutex::default(),
+                mcp_next_id: AtomicU64::new(1),
                 unkept: std::sync::Mutex::default(),
             }),
         }

@@ -2946,6 +2946,14 @@
               "null"
             ]
           },
+          "environmentId": {
+            "default": null,
+            "description": "The environment that holds the conversation: another than this device's\nown is refused ([`OTHER_MACHINE`]); without it this device's is meant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "threadId": {
             "type": "string"
           }

@@ -58,6 +58,7 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
     };
     let read_transcript = TranscriptInput {
         thread_id: "t1".to_owned(),
+        environment_id: None,
         after_sequence: None,
     };
     let send_msg = SendInput {
@@ -1360,6 +1361,7 @@ async fn transcript_streams_redacted_snapshot_and_live_deltas() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t1".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1374,6 +1376,7 @@ async fn transcript_streams_redacted_snapshot_and_live_deltas() {
             &bench.companion,
             TranscriptInput {
                 thread_id: "t1".to_owned(),
+                environment_id: None,
                 after_sequence: Some(cur.sequence),
             },
         ))
@@ -1390,6 +1393,7 @@ async fn transcript_streams_redacted_snapshot_and_live_deltas() {
             &companion,
             TranscriptInput {
                 thread_id: "t1".to_owned(),
+                environment_id: None,
                 after_sequence: Some(after_open),
             },
         )
@@ -1430,6 +1434,7 @@ async fn transcript_streams_redacted_snapshot_and_live_deltas() {
             &companion,
             TranscriptInput {
                 thread_id: "t1".to_owned(),
+                environment_id: None,
                 after_sequence: Some(after),
             },
         )
@@ -1473,6 +1478,7 @@ async fn transcript_counts_utf16_offsets_for_polish_and_emoji_chunks() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-utf16".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1545,6 +1551,7 @@ async fn transcript_counts_utf16_offsets_for_polish_and_emoji_chunks() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-utf16".to_owned(),
+            environment_id: None,
             after_sequence: Some(opening.sequence),
         },
     ))
@@ -1567,6 +1574,7 @@ async fn transcript_counts_utf16_offsets_for_polish_and_emoji_chunks() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-utf16".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1607,6 +1615,7 @@ async fn transcript_redacts_secret_split_across_two_chunks() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-secret".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1648,6 +1657,7 @@ async fn transcript_redacts_secret_split_across_two_chunks() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-secret".to_owned(),
+            environment_id: None,
             after_sequence: Some(opening.sequence),
         },
     ))
@@ -1709,6 +1719,7 @@ async fn transcript_new_stream_after_idle_end_resets_even_with_lower_server_sequ
         &bench.companion,
         TranscriptInput {
             thread_id: "t-idle".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1749,6 +1760,7 @@ async fn transcript_new_stream_after_idle_end_resets_even_with_lower_server_sequ
         &bench.companion,
         TranscriptInput {
             thread_id: "t-idle".to_owned(),
+            environment_id: None,
             after_sequence: Some(opening.sequence),
         },
     ))
@@ -1790,6 +1802,7 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-live".to_owned(),
+            environment_id: None,
             after_sequence: None,
         },
     )
@@ -1801,6 +1814,7 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
             &bench.companion,
             TranscriptInput {
                 thread_id: "t-live".to_owned(),
+                environment_id: None,
                 after_sequence: Some(cur.sequence),
             },
         ))
@@ -1817,6 +1831,7 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
             &companion,
             TranscriptInput {
                 thread_id: "t-live".to_owned(),
+                environment_id: None,
                 after_sequence: Some(after_live),
             },
         )
@@ -1840,6 +1855,7 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
         &bench.companion,
         TranscriptInput {
             thread_id: "t-live".to_owned(),
+            environment_id: None,
             after_sequence: Some(lost.sequence),
         },
     ))

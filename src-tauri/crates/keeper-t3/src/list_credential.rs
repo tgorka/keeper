@@ -164,11 +164,16 @@ impl T3Server {
             self.give_token_back(found, &token).await;
             return Err(CompanionError::Protocol);
         };
-        let holds_ms = granted
+        let Some(holds_secs) = granted
             .get("expires_in")
             .and_then(Value::as_u64)
-            .map_or(0, |seconds| seconds.saturating_mul(1000))
-            .min(HOLDS_MAX_MS);
+            .filter(|&seconds| seconds > 0)
+        else {
+            // An immediately expired or malformed grant must never replace a working one.
+            self.give_token_back(found, &token).await;
+            return Err(CompanionError::Protocol);
+        };
+        let holds_ms = holds_secs.saturating_mul(1000).min(HOLDS_MAX_MS);
         Ok(Issued {
             token: Token::new(token),
             session_id,
@@ -282,6 +287,29 @@ impl T3Server {
                 ))
             };
             return (false, access);
+        }
+        // While the stored list session is still unexpired on the clock, verify
+        // its standing before renewing so an unobserved revocation in T3 is
+        // recorded rather than replaced.
+        if holds {
+            if let Ok(current) = record.clone().credential(now) {
+                match bounded(timing.check / 4, self.mcp_initialize(found, &current)).await {
+                    Ok(_) => {}
+                    Err(CompanionError::Revoked) => {
+                        let list_home = home(&found.facts.environment_id);
+                        self.tombstone(held, &list_home, &current.session_id).await;
+                        return (false, Ok(ListAccess::Revoked));
+                    }
+                    Err(_) => {
+                        self.inner()
+                            .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
+                        tracing::warn!(
+                            "companion: keeper's access to the list could not be checked before renewal"
+                        );
+                        return (false, Ok(ListAccess::Holds { expires_at_ms }));
+                    }
+                }
+            }
         }
         let renewed = async {
             // It stands on keeper's first, and is not renewed without it.

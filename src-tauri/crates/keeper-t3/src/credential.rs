@@ -259,15 +259,6 @@ impl T3Server {
         });
     }
 
-    fn update_cache(&self, environment_id: &str, record: Record) {
-        with_server_cache(&self.inner().credentials, |cache| {
-            cache.generation = cache.generation.wrapping_add(1);
-            cache
-                .records
-                .insert(environment_id.to_owned(), Some(record));
-        });
-    }
-
     pub(crate) fn invalidate_cache(&self, environment_id: &str) {
         with_server_cache(&self.inner().credentials, |cache| {
             cache.generation = cache.generation.wrapping_add(1);
@@ -341,23 +332,38 @@ impl T3Server {
         } else {
             Some(serde_json::to_string(record).map_err(|_| CompanionError::Protocol)?)
         };
+        // Invalidate before writing so concurrent readers do not observe the
+        // pre-write record while the blocking store call runs.
+        self.invalidate_cache(environment_id);
         let held = held.clone();
-        let result = self
-            .secrets(move |secrets| {
-                let _held = held;
-                match text {
-                    Some(text) => secrets.set(&key, &text),
-                    None => secrets.delete(&key),
+        let credentials = Arc::clone(&self.inner().credentials);
+        let env = environment_id.to_owned();
+        let next = (!empty).then(|| record.clone());
+        let secrets = Arc::clone(&self.inner().config.secrets);
+        // Publish or invalidate the cache inside the blocking task before `_held`
+        // drops so caller cancellation cannot leave stale active credentials cached.
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            let result = match text {
+                Some(text) => secrets.set(&key, &text),
+                None => secrets.delete(&key),
+            };
+            with_server_cache(&credentials, |cache| {
+                cache.generation = cache.generation.wrapping_add(1);
+                match (&result, next) {
+                    (Ok(()), Some(record)) => {
+                        cache.records.insert(env, Some(record));
+                    }
+                    _ => {
+                        cache.records.remove(&env);
+                    }
                 }
-            })
-            .await
-            .map_err(|_| store_refused());
-        match (&result, empty) {
-            (Ok(()), false) => self.update_cache(environment_id, record.clone()),
-            // Invalidate on delete or failed write so the next load reads the store cleanly.
-            (Ok(()), true) | (Err(_), _) => self.invalidate_cache(environment_id),
-        }
-        result
+            });
+            result
+        })
+        .await
+        .unwrap_or_else(|_| Err(SecretError("the store's call did not finish".to_owned())))
+        .map_err(|_| store_refused())
     }
 
     /// Forget the window's session kept for `environment_id`.
@@ -372,7 +378,12 @@ impl T3Server {
 
     /// The server said session `session_id` was revoked: when it is the one
     /// kept, drop its token and keep the tombstone. Whether it was.
-    async fn tombstone(&self, held: &Held, environment_id: &str, session_id: &str) -> bool {
+    pub(crate) async fn tombstone(
+        &self,
+        held: &Held,
+        environment_id: &str,
+        session_id: &str,
+    ) -> bool {
         self.invalidate_cache(environment_id);
         let record = match self.load(environment_id).await {
             Ok(Some(record)) if record.session_id.as_deref() == Some(session_id) => record,

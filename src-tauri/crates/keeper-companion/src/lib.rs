@@ -129,6 +129,10 @@ impl Fault {
 /// The module's state, one per data directory.
 pub struct Companion {
     lent: Lent,
+    /// Serializes `connect`, `disconnect`, and `other_machines` across their
+    /// credential and state transitions so concurrent calls cannot interleave
+    /// a list switch-on between list and primary revocation (Core-B1).
+    access_gate: tokio::sync::Mutex<()>,
     /// What the server said of itself last, since the switch went on.
     facts: Mutex<Option<ServerFacts>>,
     listing: Mutex<Listing>,
@@ -149,6 +153,7 @@ impl Companion {
     pub fn new(lent: Lent) -> Arc<Self> {
         Arc::new(Self {
             lent,
+            access_gate: tokio::sync::Mutex::new(()),
             facts: Mutex::default(),
             listing: Mutex::default(),
             notices: Notices::default(),

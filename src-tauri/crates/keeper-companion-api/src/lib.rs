@@ -860,6 +860,11 @@ impl std::fmt::Debug for TranscriptTextVm {
 #[ts(export)]
 pub struct TranscriptInput {
     pub thread_id: String,
+    /// The environment that holds the conversation: another than this device's
+    /// own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// When omitted, returns the full current transcript snapshot. When set,
     /// waits for live protocol updates past this sequence (long poll).
     #[serde(default)]

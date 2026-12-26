@@ -21,7 +21,7 @@ pub const SHOWN_WITHIN: Duration = Duration::from_secs(2);
 pub async fn organize(companion: &Companion, input: OrganizeInput) -> Result<OrganizedVm, Fault> {
     companion.server().map_err(Fault::Unavailable)?;
     let change = change(companion, &input)?;
-    companion.only_here(input.environment_id.as_deref()).await?;
+    companion.only_here(input.environment_id.as_deref())?;
     let thread_id = input.thread_id.as_str();
     companion
         .ask(|server| server.organize(thread_id, change))

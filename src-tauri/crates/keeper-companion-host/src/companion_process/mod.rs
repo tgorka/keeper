@@ -723,12 +723,15 @@ impl Refused {
     /// Stands for every host: no address has an empty one.
     const EVERY: &str = "";
 
-    /// Whether the person is not to be asked about `host` now. They said no to
-    /// it a moment ago; or to another one, and since then clicked nothing in
-    /// the page they were not asked about yet: `click` is their last one, if it
-    /// was a moment ago.
+    /// Whether the person is not to be asked about `host` now. A click that
+    /// already brought a question never brings another (even after Yes); a
+    /// host they said no to waits; and after any no, no other host is asked
+    /// until a fresh click arrives.
     fn waits(&mut self, host: &str, click: Option<&str>, now: Instant) -> bool {
-        let anew = click.is_some_and(|click| !self.asked.holds(click));
+        if click.is_some_and(|click| self.asked.holds(click)) {
+            return true;
+        }
+        let anew = click.is_some();
         self.holds(host, now) || (!anew && self.holds(Self::EVERY, now))
     }
 
