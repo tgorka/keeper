@@ -1,5 +1,6 @@
 /** The shelf's data over the fake drive (KB/AD-13; K3-REQ-01, K3-REQ-02, OKR-2). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { withPrivacy } from "@/lib/notes/one/notes-index";
 import type { Notebook, Shelf } from "../shelf";
 import { FakeDrive, TARGET } from "./fake-drive";
 import { ownerOf } from "./journal-store";
@@ -152,6 +153,32 @@ describe("what lies on the shelf", () => {
     const found = await shelf.notes(PLACE);
     expect(found.map((one) => one.title).sort()).toEqual(["One", "Two"]);
     expect(await shelf.noteText(found[0])).toMatch(/^# /);
+  });
+
+  it("marks what the notes index knows to be private, and waits for a vault that is still read", async () => {
+    drive.folders.add("wiki/deep");
+    drive.file("n1", "wiki/One.md", "# One");
+    drive.file("n2", "wiki/deep/Two.md", "#private");
+    drive.file("n3", "README.md", "");
+    drive.graph = true;
+    drive.tags.set("n1", ["walk"]);
+    const vault = { id: "v", profileId: "p", subfolder: "Wiki" };
+    let indexed = false;
+    const index = {
+      vaults: async () => [{ vault, place: PLACE, indexed }],
+      privatePaths: async () => new Set(["deep/Two.md"]),
+    };
+    const shelf = shelfOf({
+      markPrivate: (notes, place) => withPrivacy(notes, place, index),
+    });
+    const tags = async () =>
+      Object.fromEntries((await shelf.notes(PLACE)).map((one) => [one.title, one.tags]));
+    expect(await tags()).toEqual({ README: undefined });
+    indexed = true;
+    expect(await tags()).toEqual({ README: undefined, One: ["walk"], Two: ["private"] });
+    // Rather no notes than one too many.
+    index.privatePaths = () => Promise.reject(new Error("the index is broken"));
+    await expect(shelf.notes(PLACE)).rejects.toThrow();
   });
 });
 

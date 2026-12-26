@@ -138,7 +138,7 @@ file-controlled instead, and says which file.
 | `ui.start_fullscreen` | user-global | boolean (`1`/`0`) | `1` | `"ui.start_fullscreen" = false` |
 | | | | | Whether keeper starts full screen on desktops (epic-open-and-read, C1-REQ-08). Absent means full screen. |
 | `ui.start_view` | user-global | one of `journey`, `inbox`, `home`, `agents` | `journey` | `"ui.start_view" = "inbox"` |
-| | | | | Which primary view keeper starts on when the person has not moved yet on desktops (epic-open-and-read, C1-REQ-08, C1-REQ-10). Absent means the river (`journey`). |
+| | | | | Which primary view keeper starts on when the person has not moved yet, on a desktop and on a tablet (epic-open-and-read, C1-REQ-08, C1-REQ-10, D-116). A phone starts on its chats. Absent means the river (`journey`). |
 | `undo_send.agent_window` | user-global | integer 0..=60 | `0` | `"undo_send.agent_window" = 0` |
 | | | | | How long a message to an agent is held before it dispatches, in seconds. |
 | `undo_send.window` | user-global | integer 0..=60 | `2` | `"undo_send.window" = 2` |

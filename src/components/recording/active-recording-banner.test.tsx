@@ -418,7 +418,7 @@ describe("ActiveRecordingBanner", () => {
   it("renders no durability line when the snapshot carries no durability", () => {
     // Defensive: `recording_status` is polled at ~1 Hz, so a snapshot from
     // before the field existed can land mid-update. No field, no line — never a
-    // guessed "on this Mac".
+    // guessed "on this device".
     mockReducedMotion(false);
     const { durability: _absent, ...older } = LIVE;
     render(

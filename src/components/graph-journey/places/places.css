@@ -1913,7 +1913,7 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 17em), 1fr));
   gap: 1px 14px;
   min-width: 0;
-  /* On a low map they give way to the folder's own list, and scroll: two and a half are in sight. */
+  /* On a low map they give way to the folder's own list, and scroll: two and a half short ones are in sight. */
   max-height: max(68px, 40cqh - 184px);
   overflow-y: auto;
   margin: 0;
@@ -1924,11 +1924,12 @@
 
 .place-strip-part {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5em;
   width: 100%;
   min-width: 0;
   min-height: 27px;
+  padding-block: calc((27px - 1.35em) / 2);
   border-radius: 4px;
   color: var(--journey-ink);
   line-height: 1.35;
@@ -1936,16 +1937,26 @@
   cursor: pointer;
 }
 
-.place-strip-part-name {
-  flex: none;
+.place-strip-part > .place-stone-act-icon {
+  margin-top: 1.5px;
 }
 
+/* A long name, as a model's, leaves its words their room. */
+.place-strip-part-name {
+  flex: none;
+  max-width: 60%;
+  overflow-wrap: anywhere;
+}
+
+/* Two abreast, half of a sentence has room: it goes on below. Nobody is to guess what was cut off. */
 .place-strip-part-says {
+  display: -webkit-box;
   min-width: 0;
   overflow: hidden;
   color: var(--face-mist);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 .place-strip-part[data-tone="warn"] :is(.place-stone-act-icon, .place-strip-part-says) {
