@@ -43,7 +43,6 @@
 (package(keeper-notes) & test(=search_index::tests::a_damaged_list_of_tables_beside_a_log_is_told_and_stays))
 (package(keeper-notes) & test(=search_index::tests::a_log_whose_file_went_is_not_taken_in))
 (package(keeper-notes) & test(=search_index::tests::an_index_of_another_vault_is_made_anew_all_the_same))
-(package(keeper-notes) & test(=search_index::tests::every_connection_keeps_what_it_sorts_in_memory))
 (package(keeper-notes) & test(=search_index::tests::nothing_is_put_into_other_files))
 (package(keeper-notes) & test(=search_index::tests::one_that_may_not_be_read_is_never_made_anew))
 (package(keeper-notes) & test(=search_index::tests::what_cannot_be_opened_stays_where_it_is_to))

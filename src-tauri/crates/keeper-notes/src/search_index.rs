@@ -915,7 +915,7 @@ const SIDES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 /// here: while keeper's data is locked none is (`keeper-keyed`, D-118), and what
 /// is there has to stay. The name asked for is never made.
 fn may_be_made(path: &Path) -> Result<(), SearchIndexError> {
-    match Connection::open_with_flags(beside(path, "-new"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    match connect(&beside(path, "-new"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Err(error)
             if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) =>
         {
