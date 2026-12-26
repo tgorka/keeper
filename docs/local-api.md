@@ -201,7 +201,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   launch embeds.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
-  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 10 s for
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 15 s for
   the windows it started to exit (story E03 S1: under the service manager they share its unit, and what outlives
   keeperd there is killed), unlinks the socket, releases the lock and exits `0`.
 

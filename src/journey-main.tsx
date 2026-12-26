@@ -19,6 +19,7 @@ import { Database } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { SystemTheme } from "@/components/system-theme";
+import { useLastWords } from "@/hooks/use-last-words";
 import { DesktopJourneyFileWindow, DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -101,6 +102,7 @@ export function Crumb({ text }: { text: string }) {
 }
 
 export function JourneyWindow({ search }: { search: string }) {
+  useLastWords();
   const [resolved, setResolved] = useState<Resolved>({ kind: "resolving" });
 
   useEffect(() => {

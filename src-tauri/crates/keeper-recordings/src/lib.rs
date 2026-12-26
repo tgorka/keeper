@@ -6,6 +6,7 @@
 
 pub mod archive_recordings;
 pub mod recording;
+pub mod session_lock;
 pub mod transcription;
 pub mod voice;
 pub mod voice_reach;

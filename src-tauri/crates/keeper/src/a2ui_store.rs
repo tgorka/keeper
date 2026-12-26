@@ -297,7 +297,7 @@ pub(crate) fn stop_for_quit() {
     task.abort();
     let flushed = tauri::async_runtime::block_on(async move {
         tokio::time::timeout(
-            QUIT_FLUSH,
+            crate::quitting::left(QUIT_FLUSH),
             tauri::async_runtime::spawn_blocking(move || backend.flush_all()),
         )
         .await

@@ -547,14 +547,20 @@ pub type FilesOpener = Arc<dyn Fn(&Hq, &str) -> Result<Files, String> + Send + S
 
 /// Follow `hq` for changes to the person's `settings/keeper.toml`, installing
 /// the resolved [`DriveLayers`] into `keeper_core::config` whenever it changes
-/// and calling `on_update` with the new snapshot.
-pub async fn follow(
+/// and calling `on_update` with the new snapshot; what that begins is part of this task,
+/// and nothing of it goes on without it. Ends once `quit` settles: it begins nothing
+/// after that, and what it has begun by then it waits for, a reading and a change of the
+/// service alike. Both run on threads that nobody can stop, so dropping them would only
+/// lose sight of them.
+pub async fn follow<Done: std::future::Future<Output = ()> + Send>(
     hq: Arc<Hq>,
     class: DeviceClass,
     open_files: FilesOpener,
     open_files_here: FilesOpener,
-    mut on_update: impl FnMut(&Option<DriveLayers>) + Send + 'static,
+    mut on_update: impl FnMut(&Option<DriveLayers>) -> Done + Send + 'static,
+    quit: impl std::future::Future<Output = ()> + Send + 'static,
 ) {
+    let mut quit = std::pin::pin!(quit);
     let mut changes = hq.changes();
     let mut account_moved = hq.account_moved.subscribe();
     let mut installed: Option<Option<DriveLayers>> = None;
@@ -577,8 +583,13 @@ pub async fn follow(
             Evaluation::KeepCurrent { retry } => retry,
             Evaluation::Install { layers, retry } => {
                 if installed.as_ref() != Some(&layers) {
+                    tokio::select! {
+                        biased;
+                        () = &mut quit => return,
+                        () = std::future::ready(()) => {}
+                    }
                     config::install_drive_layers(layers.clone());
-                    on_update(&layers);
+                    on_update(&layers).await;
                     installed = Some(layers);
                 }
                 retry
@@ -589,9 +600,13 @@ pub async fn follow(
             changed = changes.changed() => if changed.is_err() { return },
             changed = account_moved.changed() => if changed.is_err() { return },
             () = tokio::time::sleep(RETRY), if retry => continue,
+            () = &mut quit => return,
         }
         if installed.is_some() {
-            tokio::time::sleep(SETTLE).await;
+            tokio::select! {
+                () = tokio::time::sleep(SETTLE) => {}
+                () = &mut quit => return,
+            }
         }
     }
 }

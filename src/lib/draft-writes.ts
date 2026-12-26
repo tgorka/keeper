@@ -15,19 +15,19 @@ import * as core from "@/lib/ipc/client";
 export const DraftsAtOnce = createContext(false);
 
 /** What writes the draft a composer still waits to write, by composer. */
-const waiting = new Set<() => void>();
+const waiting = new Set<() => unknown>();
 
 /** `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. */
-export function writesWhenAsked(write: () => void): () => void {
+export function writesWhenAsked(write: () => unknown): () => void {
   waiting.add(write);
   return () => {
     waiting.delete(write);
   };
 }
 
-/** Hand everything over that still waits: keeper quits. */
-export function writeAllNow(): void {
-  for (const write of waiting) write();
+/** Hand everything over that still waits: keeper quits. Settles once each that answers with a promise is over. */
+export async function writeAllNow(): Promise<void> {
+  await Promise.allSettled([...waiting].map((write) => write()));
 }
 
 type Write = () => Promise<void>;
