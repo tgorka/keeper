@@ -22,7 +22,7 @@ export function SessionAttachments({ attachments }: { attachments: AgentAttachme
         "mt-2 grid min-w-0 gap-2",
         attachments.some((attachment) => attachment.thumbnailUrl)
           ? "grid-cols-2"
-          : "sm:grid-cols-2",
+          : "pane-sm:grid-cols-2",
       )}
     >
       {attachments.map((attachment) => (
