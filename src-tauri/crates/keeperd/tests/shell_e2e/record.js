@@ -8,6 +8,7 @@
     e2e.invoke(name, args).catch((error) => `error ${JSON.stringify(error)}`);
   const file = { domain: "alpha", entryId: "e-1", nodeId: "n-1", name: "plan.md", baseText: "" };
   let texts = [];
+  let asked = null;
   const channel = window.__TAURI_INTERNALS__.transformCallback(async (raw) => {
     const { page, token, keep } = raw.message ?? raw;
     if (E2E.silent) return;
@@ -34,8 +35,12 @@
       answer("recording_audio_start", {
         start: { profileId: "test", title: null, sourceId: null, systemAudio: false },
       }),
-    // A start that hangs never answers.
-    ask_to_record: async () => void steps.record(),
+    // A start that hangs never answers; what this one does comes with `asked`.
+    ask_to_record: async () => {
+      asked = steps.record();
+    },
+    asked: () => asked,
+    stop: () => answer("recording_stop"),
     wait: ({ ms }) => e2e.wait(ms),
   };
   for (const step of E2E.steps ?? []) {

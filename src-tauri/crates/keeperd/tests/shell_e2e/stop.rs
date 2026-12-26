@@ -446,7 +446,8 @@ fn a_start_that_hangs_does_not_hold_a_stop() {
     std::thread::sleep(Duration::from_secs(1));
     rig.shell.signal("TERM");
     let (_, how) = rig.window_ends();
-    assert!(how.contains("exit status: 0"), "{how}");
+    let ended = how.contains("exit status: 0");
+    assert!(ended, "{how}: {:#?}", rig.daemon.lines());
     let made = files(&rig.recordings(), "manifest.json");
     assert_eq!(made, Vec::<PathBuf>::new());
     rig.the_text_is_kept();
@@ -600,6 +601,91 @@ fn a_microphone_that_is_found_after_the_stop_is_not_heard() {
     assert_eq!(files(&rig.recordings(), ""), Vec::<PathBuf>::new());
     let remembered = rig.home.data().join("unfinished-recordings");
     assert_eq!(files(&remembered, ""), Vec::<PathBuf>::new());
+    rig.keeperd_ends();
+}
+
+/// A person stops a start that has not begun to record: the answer to the start says that
+/// it did not begin, and carries no id that somebody could write down; and nothing of it is
+/// left. The next one records.
+#[test]
+fn a_start_that_is_stopped_before_it_hears_answers_that_it_did_not_begin() {
+    let Some(keeper) = keeper() else { return };
+    let does = |what: &str| json!({ "do": what });
+    let wait = json!({"do": "wait", "ms": 1_000});
+    let all = [
+        does("ask_to_record"),
+        wait.clone(),
+        does("stop"),
+        does("asked"),
+        wait,
+        record(),
+    ];
+    let mut rig = Rig::stalled(&keeper, "lookup", &steps(&all));
+    let said = rig.page("asked=");
+    assert!(
+        said.contains("Stopped before anything was recorded") && !said.contains("sessionId"),
+        "{said}"
+    );
+    rig.records();
+    let made = files(&rig.recordings(), "manifest.json");
+    assert_eq!(made.len(), 1, "{made:?}");
+    rig.shell.signal("TERM");
+    rig.window_ends_well();
+    rig.the_recording_is_finished();
+    rig.keeperd_ends();
+}
+
+/// A start that cannot open its microphone did not begin either: it says why, and nothing
+/// of it is left.
+#[test]
+fn a_start_that_opens_no_microphone_leaves_nothing() {
+    let Some(keeper) = keeper() else { return };
+    let mut rig = Rig::stalled(&keeper, "deaf", &steps(&[record()]));
+    let said = rig.page("record=");
+    assert!(
+        said.contains("this microphone cannot be opened") && !said.contains("sessionId"),
+        "{said}"
+    );
+    let left = || files(&rig.recordings(), "");
+    assert!(
+        until(Duration::from_secs(5), || left().is_empty()),
+        "{:?}",
+        left()
+    );
+    let remembered = rig.home.data().join("unfinished-recordings");
+    assert_eq!(files(&remembered, ""), Vec::<PathBuf>::new());
+    rig.keeperd_ends();
+}
+
+/// The same, and meanwhile somebody moved the session's folder and put another one in its
+/// place, which is unfinished too: taking the start back is none of that one's business.
+#[test]
+fn what_lies_in_the_place_of_a_start_that_is_taken_back_is_not_touched() {
+    let Some(keeper) = keeper() else { return };
+    let ask = json!({"do": "ask_to_record"});
+    let mut rig = Rig::stalled(&keeper, "lookup", &steps(&[ask]));
+    let made = || files(&rig.recordings(), "manifest.json");
+    assert!(until(Duration::from_secs(60), || !made().is_empty()));
+    std::thread::sleep(Duration::from_secs(1));
+    let folder = made()[0].parent().unwrap().to_owned();
+    let aside = rig.home.home.path().join("aside");
+    std::fs::rename(&folder, &aside).unwrap();
+    let mut other: Value =
+        serde_json::from_slice(&std::fs::read(aside.join("manifest.json")).unwrap()).unwrap();
+    other["meta"]["sessionId"] = json!("another-session");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("manifest.json"), other.to_string()).unwrap();
+    // By the rule for a crash this one would be removed.
+    std::fs::write(folder.join("audio-0000.ogg.partial"), "OggS").unwrap();
+    let bytes = |name: &str| std::fs::read(folder.join(name)).unwrap();
+    let before = [bytes("manifest.json"), bytes("audio-0000.ogg.partial")];
+    rig.shell.signal("TERM");
+    rig.window_ends_well();
+    assert_eq!(
+        [bytes("manifest.json"), bytes("audio-0000.ogg.partial")],
+        before
+    );
+    assert_eq!(files(&folder, "").len(), 2);
     rig.keeperd_ends();
 }
 
