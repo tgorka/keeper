@@ -941,6 +941,7 @@ class Desktop:
     """The scenario's own bus with a stand-in for the desktop's notices on it."""
 
     def __init__(self, world):
+        self.world = world
         bus = f"unix:path={world.home}/run/bus"
         # Of rules of its own: a system's are not where the program looks on every one.
         rules = world.home / "bus.conf"
@@ -972,8 +973,16 @@ class Desktop:
     def closed(self, one, what):
         wait(what, lambda: {"closed": one["id"]} in self.said("closed"), 15)
 
-    def press(self, one):
-        self.presses.write(f"press {one['id']}\n")
+    def press(self, one, by=None):
+        """Press a notice. `by` is the program of the desktop's that has the focus: under
+        Wayland it gets the leave to bring keeper up, for a press of the pointer's."""
+        token = ""
+        if by is not None and self.world.wayland:
+            left, top = self.world.corner("elsewhere")
+            self.world.run("xdotool", "mousemove", "--sync", left + 150, top + 70, "click", 1)
+            token = by.stdout.readline().decode().strip()
+            assert token, "the compositor gave no token"
+        self.presses.write(f"press {one['id']} {token}\n")
         self.presses.flush()
 
 
@@ -1000,7 +1009,7 @@ def told(world):
     world.place_on_map("Companion")
     world.hidden_now("the map is shown")
     # Somebody writes in another program.
-    other = world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1019,7 +1028,7 @@ def told(world):
     world.shot("map")
 
     # The press on the first: keeper comes, at that conversation, and nothing is answered.
-    desktop.press(one)
+    desktop.press(one, other)
     world.state("ready", threadId=shed, within=20)
     wait("keeper came forward", lambda: front() == "keeper")
     world.shown_now("the notice was pressed")
@@ -1129,7 +1138,7 @@ def told_keys(world):
     world.press_in("[...document.querySelectorAll('*')].findLast((e) => e.innerText === 'Which colour for the north side?')")
     wait("the keyboard is in the question", world.in_view)
     world.view("(window.keys = [], addEventListener('keydown', (e) => keys.push(e.key), true), 1)")
-    world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1141,7 +1150,7 @@ def told_keys(world):
     one = desktop.shown(had + 1, "a notice of the second")
     assert "Tidy the shed" in one["body"], one["body"]
     world.run("xdotool", "keydown", "1")
-    desktop.press(one)
+    desktop.press(one, other)
     wait("keeper came forward", lambda: front() == "keeper", 15)
     world.run("xdotool", "key", "Return")
     time.sleep(1.5)
@@ -1177,7 +1186,7 @@ def told_keys_apart(world):
     world.state("ready", place="inside")
     wait("the window is gone", lambda: not world.windows("Companion"))
     world.place_on_map("Companion")
-    world.start(["python3", "-c", OTHER])
+    other = world.start(["python3", "-c", OTHER], stdout=subprocess.PIPE)
     wait("another program's window", lambda: world.windows("elsewhere"))
     world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
     front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
@@ -1186,7 +1195,7 @@ def told_keys_apart(world):
     fence = world.conversation("Paint the fence", "QUESTION: 0", until_done=False)
     one = desktop.shown(1, "a notice of the question")
     world.run("xdotool", "keydown", "1")
-    desktop.press(one)
+    desktop.press(one, other)
     wait("the separate window came forward", lambda: front() == "Companion", 15, 0.02)
     # Before its page is there.
     world.run("xdotool", "key", "2")
@@ -1236,11 +1245,30 @@ def told_two(world):
     same(len(desktop.said("id")), 2, "and is not told anew")
 
 
-# A window of another program, for the focus to be in.
-OTHER = (
-    "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk;"
-    " w = Gtk.Window(title='elsewhere'); w.add(Gtk.Entry()); w.set_default_size(300, 80); w.show_all(); Gtk.main()"
-)
+# A window of another program, for the focus to be in. Pressed at its lower edge under
+# Wayland it says the token the compositor gives for that press, as the one that shows
+# the notices does on a real desktop.
+OTHER = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, Gtk
+def pressed(*_):
+    if "Wayland" in type(Gdk.Display.get_default()).__name__:
+        flags = Gio.AppInfoCreateFlags.SUPPORTS_STARTUP_NOTIFICATION
+        keeper = Gio.AppInfo.create_from_commandline("keeper", None, flags)
+        print(Gdk.Display.get_default().get_app_launch_context().get_startup_notify_id(keeper, []), flush=True)
+window = Gtk.Window(title="elsewhere")
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+edge = Gtk.EventBox()
+edge.set_size_request(300, 30)
+edge.connect("button-press-event", pressed)
+box.pack_start(Gtk.Entry(), True, True, 0)
+box.pack_start(edge, False, False, 0)
+window.add(box)
+window.set_default_size(300, 80)
+window.show_all()
+Gtk.main()
+"""
 
 
 def apart(world):
