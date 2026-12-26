@@ -52,6 +52,11 @@ export function useWhose(
       if (target instanceof Node && (root.contains(target) || rock?.contains(target) === true)) {
         return true;
       }
+      // Around the page and still in its box: the frame gives the focus there, and there is nothing else to press a key for.
+      const box = framed ? root.closest(FILE_BOX) : null;
+      if (target instanceof Node && target.contains(root) && box?.contains(target) === true) {
+        return box.closest("[inert]") === null;
+      }
       const nowhere =
         target === document.body || target === document.documentElement || target === document;
       return nowhere && root.closest("[inert]") === null && (!framed || pointing.current);

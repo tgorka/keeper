@@ -219,6 +219,20 @@ describe("a page beside what else there is", () => {
     await waitFor(() => expect(strokes()).toHaveLength(0));
   }, 20_000);
 
+  it("answers them with the focus on what the frame puts around it, wherever the pointer is", async () => {
+    await atBook();
+    await openPage();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    nowhere("map");
+    // The frame gives it the focus there when an answer over it went and nothing in it had it before.
+    const around = box()?.querySelector<HTMLElement>(".journey-viewer") as HTMLElement;
+    act(() => around.focus());
+    expect(around).toHaveFocus();
+    fireEvent.keyDown(around, { key: "z", ctrlKey: true });
+    await waitFor(() => expect(strokes()).toHaveLength(0));
+  }, 20_000);
+
   it("does not take the focus from where somebody went while it opened", async () => {
     await atBook();
     fireEvent.click(row(idOf("north")) as HTMLElement);
