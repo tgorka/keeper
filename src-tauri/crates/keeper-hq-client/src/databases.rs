@@ -564,6 +564,7 @@ mod tests {
             open: vec!["alpha".to_owned()],
             replaced: vec!["github.com/org/drive".to_owned()],
             delegated: BTreeMap::from([("alpha".to_owned(), vec!["drive/card.toml".to_owned()])]),
+            waiting_stale: vec!["beta".to_owned()],
         };
         said.save(dir.path(), &a).expect("saves");
         assert_eq!(Authorization::load(dir.path(), &a), said);
