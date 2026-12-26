@@ -11,8 +11,8 @@ import {
 } from "@/components/ui/dialog";
 import { followEdits, keptDrafts } from "@/lib/close-edits";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
-import { dropDraft, type Unsaved } from "@/lib/kept-drafts";
-import { keptTextsStore, letGo, typedAt } from "@/lib/kept-texts";
+import { discardDraft, type KeptDraft } from "@/lib/kept-drafts";
+import { keptTextsStore, letGo, typedAt, UNKNOWN } from "@/lib/kept-texts";
 import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 
@@ -25,15 +25,18 @@ const labels = {
 
 /** A link may have left an editor whose session or file will never open again. */
 export function KeptText() {
-  const drafts = useSyncExternalStore(followEdits, keptDrafts);
+  const turn = useStore(keptTextsStore, (state) => state.turn);
+  const allDrafts = useSyncExternalStore(followEdits, keptDrafts);
   // What an earlier run left here: its file may be gone, and this is where it is read then.
   const offers = useStore(keptTextsStore, (state) => state.offers);
   const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
+  const activeTurn = turn ?? UNKNOWN;
+  const drafts = allDrafts.filter((draft) => draft.turn === activeTurn);
   // Nothing of keeper's lies over the companion's client (AA/AD-5): it is there again on any other view.
   const onCompanion = usePrimaryView() === COMPANION_VIEW;
   const besideClient = useOpensHere() && onCompanion;
   if (besideClient || drafts.length + offers.length === 0) return null;
-  return <Recovery drafts={drafts} offers={offers} ofNobody={ofNobody} />;
+  return <Recovery key={activeTurn} drafts={drafts} offers={offers} ofNobody={ofNobody} />;
 }
 
 function Recovery({
@@ -41,11 +44,11 @@ function Recovery({
   offers,
   ofNobody,
 }: {
-  drafts: readonly Unsaved[];
+  drafts: readonly KeptDraft[];
   offers: readonly KeptTextVm[];
   ofNobody: boolean;
 }) {
-  const [confirm, setConfirm] = useState<Unsaved | KeptTextVm | null>(null);
+  const [confirm, setConfirm] = useState<KeptDraft | KeptTextVm | null>(null);
   return (
     <Dialog onOpenChange={() => setConfirm(null)}>
       <DialogTrigger asChild>
@@ -71,7 +74,7 @@ function Recovery({
             draft,
             key: draft.key,
             title: labels[draft.kind ?? "session"],
-            discard: () => dropDraft(draft.key, draft.text),
+            discard: () => discardDraft(draft),
           })),
           ...offers.map((offer) => ({
             draft: offer,

@@ -20,6 +20,7 @@ import {
   NOTE_STUB_TAKE_THEIRS,
   RecordingNoteStub,
 } from "@/components/recording/recording-note-stub";
+import { writeAllNow } from "@/lib/draft-writes";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
   recordingNoteStub,
@@ -27,6 +28,7 @@ import {
   recordingNoteStubSave,
 } from "@/lib/ipc/client";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 
 const mockResolve = vi.mocked(recordingNoteStub);
 const mockSave = vi.mocked(recordingNoteStubSave);
@@ -557,5 +559,55 @@ describe("RecordingNoteStub", () => {
         "Kept in your notes as recordings/2026-08-08-quarterly-review.md",
       ),
     );
+  });
+
+  it("rescues exact failed version on blur failure, settles on success, and flushes on writeAllNow (Blocker 7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    mockSave.mockRejectedValueOnce({ code: "io", message: "disk full" });
+    const { unmount } = render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}Meeting action items.` } });
+    fireEvent.blur(field);
+    await waitFor(() =>
+      expect(screen.getByTestId(NOTE_STUB_FAULT_TESTID)).toHaveTextContent("disk full"),
+    );
+    // Rescued immediately to Rust recovery storage on blur failure!
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}Meeting action items.` })] },
+    ]);
+    const rescuedId = untold()[0].texts[0].id;
+
+    // Retrying via writeAllNow succeeds and settles the rescued copy!
+    mockSave.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      await writeAllNow();
+    });
+    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId }] }]);
+
+    // Type new words and unmount in the same turn: immediately persisted to Rust recovery storage!
+    fireEvent.change(field, { target: { value: `${BODY}Typed before unmount.` } });
+    unmount();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ text: `${BODY}Typed before unmount.` })],
+      },
+    ]);
+    const unmountedId = untold()[0].texts[0].id;
+
+    // Reopen over a changed note on disk and choose "Take the changed note" -> settles rescued draft!
+    mockResolve.mockResolvedValueOnce(stub({ contents: `${FRONT}${BODY}Changed outside.` }));
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const takeTheirs = await screen.findByRole("button", { name: "Take the changed note" });
+    fireEvent.click(takeTheirs);
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [],
+        ended: expect.arrayContaining([expect.objectContaining({ id: unmountedId })]),
+      },
+    ]);
   });
 });

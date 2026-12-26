@@ -157,14 +157,15 @@ it("holds nothing of one turn in the next, and tells it still as that turn's", (
   answer(BO);
   expect(editors()).toBe(before + 1);
   expect([store().drafts, store().comments]).toEqual([{}, {}]);
-  const [hers] = of(ANA).texts;
+  const [hers] = of(ANA).texts.filter((t) => t.domain === "alpha");
   expect(hers).toMatchObject({ version: 1, text: "ana's" });
+  expect(of(ANA).texts.some((t) => t.domain === "comments:alpha")).toBe(true);
   expect(of(ANA).ended).toEqual([]);
   // Her editor closes late: the same text one version on, and it stays in no window of his.
   held.write("ana's last word", "before");
   held.comments = [comment];
   const last = { ...hers, version: 2, text: "ana's last word", at: expect.any(Number) };
-  expect(of(ANA).texts).toEqual([last]);
+  expect(of(ANA).texts.filter((t) => t.domain === "alpha")).toEqual([last]);
   expect([store().drafts, store().comments]).toEqual([{}, {}]);
   expect(offers()).toEqual([]);
   // The same file by him is a text of his.
@@ -231,7 +232,13 @@ it("goes on under the entry that a save made anew, with what is beside it", () =
   expect(store().getDraft("alpha", "a")).toBeNull();
   expect(store().getDraft("alpha", "b")).toMatchObject({ draft: "typed on", nodeId: "n-b" });
   expect([held.comments, store().getComments("alpha", "a")]).toEqual([[comment], []]);
-  expect(of(ANA)).toMatchObject({ ended: [], texts: [{ entryId: "b", version: 2 }] });
+  expect(of(ANA)).toMatchObject({
+    ended: [],
+    texts: expect.arrayContaining([
+      expect.objectContaining({ domain: "alpha", entryId: "b", version: 2 }),
+      expect.objectContaining({ domain: "comments:alpha", entryId: "b" }),
+    ]),
+  });
 });
 
 it("gives what was typed before Rust answered at all to nobody", () => {
@@ -308,7 +315,7 @@ it("gives the first word of an editor that is gone to nobody, and not to who is 
 });
 
 it("has a text in one place: who had it before the person took it up says no more of it", () => {
-  const closed = note("a");
+  const closed = new HeldWords("alpha", "a", (text) => `Note: ${text}`);
   closed.rescue("typed", 1, false);
   const [offer] = offers();
   const editor = hold("a");
@@ -339,4 +346,76 @@ it("offers no older state of a text while the later words are still to be told",
   // And one that is shown is taken back as they come.
   hers.write("one two three", "before");
   expect(offers()).toEqual([]);
+});
+
+it("refuses putBack from a closed or overtaken HeldFile, or when base/entry differs (Blocker 3)", () => {
+  const old = offered("t1", "old draft");
+  answer(ANA, [old]);
+  const first = hold("e-t1");
+  first.close();
+  expect(first.putBack(old, "before")).toBe(false);
+  expect(store().getDraft("alpha", "e-t1")).toBeNull();
+
+  // Reopen and type newer words: first is neither open nor present, so putBack cannot clobber second.
+  const second = hold("e-t1");
+  second.wrote = true;
+  second.write("newer words", "before");
+  expect(first.putBack(old, "before")).toBe(false);
+  expect(second.draft?.draft).toBe("newer words");
+
+  // Clean present editor with mismatched base also refuses.
+  const third = hold("e-other");
+  expect(third.putBack({ ...old, entryId: "e-other" }, "changed base")).toBe(false);
+  expect(third.putBack({ ...old, entryId: "e-other" }, "before")).toBe(true);
+});
+
+it("persists passage comments on an owned value and clears them only when emptied (Blocker 7)", () => {
+  const held = hold("a");
+  held.comments = [
+    {
+      ...comment,
+      quote: "important clause",
+      note: "check deadline",
+      anchor: { kind: "line", line: 12 },
+    },
+  ];
+  const [keptComment] = of(ANA).texts;
+  expect(keptComment).toMatchObject({
+    domain: "comments:alpha",
+    entryId: "a",
+    name: "Comments on a.md",
+  });
+  expect(keptComment.text).toContain("important clause");
+  expect(keptComment.text).toContain("check deadline");
+  hearAll();
+
+  // Turn reset clears store comments for the next person, but does NOT end ANA's persisted comments.
+  answer(BO);
+  expect(store().getComments("alpha", "a")).toEqual([]);
+  expect(of(ANA).ended).toEqual([]);
+
+  // Clearing comments in BO's own editor settles BO's comments only.
+  const his = hold("a");
+  his.comments = [{ ...comment, quote: "bo quote", note: "bo note" }];
+  const [boComment] = of(BO).texts;
+  hearAll();
+  his.comments = [];
+  expect(of(BO).ended).toEqual([{ id: boComment.id, version: 1 }]);
+});
+
+it("resets pre-answer passage comments and note edits when the first turn arrives (Blocker 2)", () => {
+  resetKeptTextsForTest();
+  const held = hold("a");
+  held.comments = [{ ...comment, quote: "before answer", note: "pre-answer note" }];
+  const before = editors();
+  answer(BO);
+  expect(editors()).toBe(before + 1);
+  expect(store().getComments("alpha", "a")).toEqual([]);
+  expect(of(UNKNOWN).texts).toMatchObject([
+    expect.objectContaining({
+      domain: "comments:alpha",
+      text: expect.stringContaining("pre-answer note"),
+    }),
+  ]);
+  expect(of(BO).texts).toEqual([]);
 });

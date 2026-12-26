@@ -479,13 +479,16 @@ export function applyBodyBatch(
  *  to what Rust holds is clean again, and the diff bar clears with it. */
 export function editBuffer(vaultId: string, noteId: string, text: string): void {
   // With the first word it is decided whose they are.
-  void readNoteDocument(vaultId, noteId).held?.turn;
+  const current = readNoteDocument(vaultId, noteId);
+  void current.held?.turn;
+  const nextEdit = current.edit + 1;
   mutate(vaultId, noteId, (document) => ({
     text,
-    edit: document.edit + 1,
+    edit: nextEdit,
     dirty: text !== document.base,
     pending: text === document.base ? null : document.pending,
   }));
+  if (text === current.base) current.held?.saved(nextEdit);
 }
 
 /** Take the arrived revision: its body becomes the buffer and the new base, and

@@ -15,7 +15,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
-import { HeldWords, turnNow } from "./kept-texts";
+import { HeldWords, type Turn, turnNow } from "./kept-texts";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
 export interface Unsaved {
@@ -26,11 +26,18 @@ export interface Unsaved {
   base?: string;
   /** Whether it is this device's own, of no account and no drive. */
   device?: boolean;
+  /** Human-readable name when rescued to disk. */
+  name?: string;
 }
 
-const kept = new Map<string, Unsaved & { words: HeldWords }>();
-/** What this device kept as its author's when their turn was over, by key: it may be saved yet. */
-const rescued = new Map<string, { text: string; words: HeldWords }>();
+/** One kept draft owned by its opening's recovery value and turn. */
+export interface KeptDraft extends Unsaved {
+  readonly turn: Turn;
+  readonly words: HeldWords;
+  readonly version: number;
+}
+
+const kept = new Map<string, KeptDraft>();
 let leaving = false;
 
 /** Runs `go`, which takes the person to another view, without losing what they were typing. */
@@ -50,7 +57,10 @@ export function leaveKeepingDrafts(go: () => void): void {
  * Keeps what `unsaved` answers when the editor goes away: while the person is taken elsewhere, or
  * with `always` however it goes.
  */
-export function useKeptDraft(unsaved: () => Unsaved | null, always = false): void {
+export function useKeptDraft(
+  unsaved: () => (Unsaved & { words?: HeldWords; version?: number }) | null,
+  always = false,
+): void {
   const latest = useRef(unsaved);
   // Of whoever works here as this editor begins, however late it speaks.
   const words = useRef<HeldWords>(null);
@@ -59,35 +69,67 @@ export function useKeptDraft(unsaved: () => Unsaved | null, always = false): voi
   useLayoutEffect(
     () => () => {
       const left = always || leaving ? latest.current() : null;
-      if (left !== null) keepDraft(left, words.current ?? undefined);
+      if (left !== null) {
+        const { words: own, version, ...rest } = left;
+        keepDraft(rest, own ?? words.current ?? undefined, version);
+      }
     },
     [always],
   );
 }
 
-const wordsFromHere = () => new HeldWords("recording", "note", () => "Recording note");
+const wordsFromHere = (unsaved?: Pick<Unsaved, "kind" | "key" | "name">) =>
+  new HeldWords(
+    unsaved?.kind === "file" ? "file:embed" : "recording",
+    unsaved?.key ?? "note",
+    () => unsaved?.name ?? (unsaved?.kind === "file" ? "File" : "Recording note"),
+  );
 
-/** Keeps `unsaved` though its editor stays, because it shows something else from now on. */
-export function keepDraft(unsaved: Unsaved, words = wordsFromHere()): void {
-  // An editor of a turn that is over speaks last: these are not the next person's to see.
-  if (words.turn !== turnNow()) {
-    rescue({ ...unsaved, words });
-    return;
-  }
-  kept.set(unsaved.key, { ...unsaved, words });
-  keptDraftsChanged(kept.values());
+/** Whether any draft currently waits in this window's in-memory kept map. */
+export function hasKeptDrafts(): boolean {
+  return kept.size > 0;
 }
 
-/** What is this device's own is kept on its disk for its author, and what is of a drive or an account goes. */
-function rescue({ key, text, device, words }: Unsaved & { words: HeldWords }) {
-  if (device !== true) return;
-  rescued.set(key, { text, words });
-  words.rescue(text, 1, false);
+/** Whether `words` is currently held in this window's in-memory kept drafts map. */
+export function isHeldInDrafts(words: HeldWords): boolean {
+  for (const entry of kept.values()) {
+    if (entry.words === words) return true;
+  }
+  return false;
+}
+
+/** Keeps `unsaved` though its editor stays, because it shows something else from now on. */
+export function keepDraft(
+  unsaved: Unsaved,
+  words = wordsFromHere(unsaved),
+  version = 1,
+): KeptDraft {
+  const turn = words.turn;
+  const entry: KeptDraft = { ...unsaved, turn, words, version };
+  // An editor of a turn that is over speaks last: these are not the next person's to see.
+  if (turn !== turnNow()) {
+    rescue(entry, false);
+    return entry;
+  }
+  kept.set(unsaved.key, entry);
+  // Device drafts (recording notes) and files must survive a kill even within the same turn:
+  // persist to disk as held so they are not duplicated in `offers` while shown in `drafts`.
+  if (unsaved.device === true || unsaved.kind === "file") {
+    rescue(entry, true);
+  }
+  keptDraftsChanged(kept.values());
+  return entry;
+}
+
+/** What is this device's own (or a file buffer) is kept on disk for its author. */
+function rescue({ text, base, device, kind, words, version }: KeptDraft, held: boolean) {
+  if (device !== true && kind !== "file") return;
+  words.rescue(text, version, held, base ?? "");
 }
 
 /** Somebody else may work here from now on: nothing that was kept is shown to them. */
 export function turnIsOver(): void {
-  for (const draft of kept.values()) rescue(draft);
+  for (const draft of kept.values()) rescue(draft, false);
   kept.clear();
   keptDraftsChanged(kept.values());
 }
@@ -96,7 +138,7 @@ export function turnIsOver(): void {
  * What was kept for `key`, once: it is the editor's again. (A strict render runs an effect twice, so
  * it goes after the turn that asked.)
  */
-export function takeDraft(key: string): Unsaved | null {
+export function takeDraft(key: string): KeptDraft | null {
   const draft = kept.get(key);
   if (!draft) return null;
   queueMicrotask(() => {
@@ -105,11 +147,25 @@ export function takeDraft(key: string): Unsaved | null {
   return draft;
 }
 
-/** `text` of `key` was saved after its editor went away: nothing is unsaved. */
-export function dropDraft(key: string, text: string): void {
-  if (kept.get(key)?.text === text && kept.delete(key)) keptDraftsChanged(kept.values());
-  const late = rescued.get(key);
-  if (late?.text === text && rescued.delete(key)) late.words.saved(1);
+/** Settle the draft owned by `words` up to `version`: never touches another opening's draft by key. */
+export function settleDraft(words: HeldWords, version: number): void {
+  words.saved(version);
+  let removed = false;
+  for (const [key, entry] of kept) {
+    if (entry.words === words && entry.version <= version) {
+      kept.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) keptDraftsChanged(kept.values());
+}
+
+/** Discard one exact draft object shown in the recovery dialog. */
+export function discardDraft(draft: KeptDraft): void {
+  draft.words.saved(draft.version);
+  if (kept.get(draft.key) === draft && kept.delete(draft.key)) {
+    keptDraftsChanged(kept.values());
+  }
 }
 
 /**
@@ -117,6 +173,11 @@ export function dropDraft(key: string, text: string): void {
  * are still here. A drive that comes back under the same name may be another person's.
  */
 export function purgeDrafts(): void {
-  for (const { key, device } of kept.values()) if (device !== true) kept.delete(key);
+  for (const draft of kept.values()) {
+    if (draft.device !== true) {
+      if (draft.kind === "file") draft.words.loosen();
+      kept.delete(draft.key);
+    }
+  }
   keptDraftsChanged(kept.values());
 }

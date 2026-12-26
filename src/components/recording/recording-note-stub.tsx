@@ -52,6 +52,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnkeptFile } from "@/lib/close-edits";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
@@ -59,7 +61,8 @@ import {
   recordingNoteStubDismiss,
   recordingNoteStubSave,
 } from "@/lib/ipc/client";
-import { dropDraft, keepDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { keepDraft, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { HeldWords } from "@/lib/kept-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** The stub's heading — names what the box is for, in the recording voice. */
@@ -163,6 +166,15 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   const askedOf = useRef<string | null>(null);
   const words = useRef(draft);
   words.current = draft;
+  const outcomeRef = useRef(outcome);
+  outcomeRef.current = outcome;
+  const changedRef = useRef(changed);
+  changedRef.current = changed;
+  const folderRef = useRef(folder);
+  folderRef.current = folder;
+  /** Owned recovery value for the currently opened recording session note, and its edit version. */
+  const heldRef = useRef<HeldWords | null>(null);
+  const editVersion = useRef(0);
   // The folder whose stub has already been dismissed, so the resolve effect
   // does not re-fetch a note the user just closed — while a DIFFERENT folder
   // still resolves normally.
@@ -170,6 +182,12 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   // Focus is offered once. If something else already holds it, this surface
   // does not chase it on the next render.
   const offeredFocus = useRef(false);
+
+  useUnkeptFile(
+    stub !== null && outcome === null && draft !== committedBody.current,
+    stub !== null ? draftKey(stub.sessionId) : undefined,
+    "note",
+  );
 
   useKeptDraft(
     () =>
@@ -181,6 +199,9 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
             text: draft,
             base: base.current,
             device: true,
+            name: `Recording note: ${stub.filename}`,
+            words: heldRef.current ?? undefined,
+            version: editVersion.current || 1,
           },
     true,
   );
@@ -216,9 +237,33 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       const foreign = before !== null && before.sessionId !== resolved.sessionId;
       if (foreign && words.current !== committedBody.current) {
         const key = draftKey(before.sessionId);
-        keepDraft({ key, kind: "note", text: words.current, base: base.current, device: true });
+        keepDraft(
+          {
+            key,
+            kind: "note",
+            text: words.current,
+            base: base.current,
+            device: true,
+            name: `Recording note: ${before.filename}`,
+          },
+          heldRef.current ?? undefined,
+          editVersion.current || 1,
+        );
       }
       const kept = takeDraft(draftKey(resolved.sessionId));
+      if (foreign || heldRef.current === null) {
+        if (kept !== null) {
+          heldRef.current = kept.words;
+          editVersion.current = kept.version;
+        } else {
+          heldRef.current = new HeldWords(
+            "recording",
+            resolved.sessionId,
+            () => `Recording note: ${resolved.filename}`,
+          );
+          editVersion.current = 0;
+        }
+      }
       if (foreign || !touched.current) {
         committedBody.current = body;
         base.current = kept?.base ?? body;
@@ -274,9 +319,18 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
    * nowhere and edits never — so what Rust receives round-trips exactly as it
    * composed it, and its byte-identity check keeps meaning what it says.
    */
-  const write = async (stubNow: RecordingNoteStubVm, body: string, still: () => boolean) => {
-    await recordingNoteStubSave(folder, stubNow.contents.slice(0, stubNow.bodyOffset) + body);
-    dropDraft(draftKey(stubNow.sessionId), body);
+  const write = async (
+    stubNow: RecordingNoteStubVm,
+    body: string,
+    version: number,
+    held: HeldWords | null,
+    still: () => boolean,
+  ) => {
+    await recordingNoteStubSave(
+      folderRef.current,
+      stubNow.contents.slice(0, stubNow.bodyOffset) + body,
+    );
+    if (held !== null) settleDraft(held, version);
     if (still()) {
       committedBody.current = body;
       base.current = body;
@@ -296,6 +350,44 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
     return () => shown.current === mine;
   };
 
+  // On system stop / quit / turn switch while still open, try to write or rescue exact version.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reads latest values from refs so registration stays stable.
+  useEffect(
+    () =>
+      writesWhenAsked(async () => {
+        const stubNow = stubRef.current;
+        const body = words.current;
+        const held = heldRef.current;
+        if (stubNow === null || outcomeRef.current !== null || body === committedBody.current) {
+          return;
+        }
+        const version = editVersion.current || 1;
+        const still = stillShown();
+        const canSave =
+          !changedRef.current &&
+          askedOf.current === folderRef.current &&
+          !inFlight.current.has(stubNow.sessionId);
+        if (!canSave) {
+          held?.rescue(body, version, still(), base.current);
+          return;
+        }
+        inFlight.current.add(stubNow.sessionId);
+        setBusy(true);
+        setFault(null);
+        try {
+          await write(stubNow, body, version, held, still);
+          if (still()) setSaved(true);
+        } catch (raw) {
+          logFailure("recording.noteStubSave")(raw);
+          held?.rescue(body, version, still(), base.current);
+          if (still()) setFault(syncErrorMessage(raw, NOTE_STUB_UNKNOWN_ERROR));
+        } finally {
+          landed(stubNow.sessionId);
+        }
+      }),
+    [],
+  );
+
   /**
    * Blur commits a dirty draft — the approval editor's idiom. Over a note that
    * changed meanwhile only `pressed`, the person's own word for it, does.
@@ -308,16 +400,21 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       return;
     }
     const still = stillShown();
+    const version = editVersion.current || 1;
+    const held = heldRef.current;
+    const body = draft;
     inFlight.current.add(stub.sessionId);
     setBusy(true);
     setFault(null);
     try {
-      await write(stub, draft, still);
+      await write(stub, body, version, held, still);
       if (still()) {
         setSaved(true);
       }
     } catch (raw) {
       logFailure("recording.noteStubSave")(raw);
+      // Rescue the exact failed version immediately so a kill later cannot lose it.
+      held?.rescue(body, version, still(), base.current);
       if (!still()) {
         return;
       }
@@ -355,12 +452,16 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       return;
     }
     const still = stillShown();
+    const version = editVersion.current || 1;
+    const held = heldRef.current;
+    const body = draft;
+    const dirtyNow = body !== committedBody.current;
     inFlight.current.add(stub.sessionId);
     setBusy(true);
     setFault(null);
     try {
-      if (draft !== committedBody.current) {
-        await write(stub, draft, still);
+      if (dirtyNow) {
+        await write(stub, body, version, held, still);
       }
       const deleted = await recordingNoteStubDismiss(folder);
       if (!still()) {
@@ -370,6 +471,9 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       setOutcome(deleted ? "deleted" : "kept");
     } catch (raw) {
       logFailure("recording.noteStubDismiss")(raw);
+      if (dirtyNow && body !== committedBody.current) {
+        held?.rescue(body, version, still(), base.current);
+      }
       if (!still()) {
         return;
       }
@@ -428,7 +532,13 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
         value={draft}
         onChange={(event) => {
           touched.current = true;
-          setDraft(event.target.value);
+          editVersion.current += 1;
+          void heldRef.current?.turn;
+          const next = event.target.value;
+          setDraft(next);
+          if (next === committedBody.current && heldRef.current !== null) {
+            settleDraft(heldRef.current, editVersion.current);
+          }
           // "Saved" describes text that stopped existing the moment it changed,
           // and a refusal is about the words that were sent — retract both as
           // the user types toward something else.
@@ -460,6 +570,8 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
             variant="ghost"
             disabled={busy}
             onClick={() => {
+              editVersion.current += 1;
+              if (heldRef.current !== null) settleDraft(heldRef.current, editVersion.current);
               setDraft(committedBody.current);
               base.current = committedBody.current;
               touched.current = false;

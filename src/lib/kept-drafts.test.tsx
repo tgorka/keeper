@@ -2,13 +2,15 @@ import { act, render, screen } from "@testing-library/react";
 import { type FocusEvent, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
-  dropDraft,
+  discardDraft,
   keepDraft,
   leaveKeepingDrafts,
   purgeDrafts,
+  settleDraft,
   takeDraft,
   useKeptDraft,
 } from "./kept-drafts";
+import { HeldWords, resetKeptTextsForTest, setOffers, untold } from "./kept-texts";
 
 let show: (shown: boolean) => void;
 function Editor({ name, always, device, onBlur }: Parameters<typeof Page>[0]) {
@@ -65,13 +67,29 @@ describe("unsaved text", () => {
     expect(takeDraft("stubborn")?.text).toBe("but this");
   });
 
-  it("is not kept once it was saved, and a newer text is", async () => {
-    render(<Page name="saved" />);
-    await typed("saved", "one");
-    leave();
-    dropDraft("saved", "none of it");
-    dropDraft("saved", "one");
+  it("is not kept once its owned value was settled, and a newer opening's draft stays", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const firstWords = new HeldWords("recording", "s1", () => "Recording note");
+    const first = keepDraft(
+      { key: "saved", kind: "note", text: "one", device: true },
+      firstWords,
+      1,
+    );
+    // Persisted immediately on same-turn unmount/keep so a kill does not lose it (Blocker 7).
+    expect(untold()).toMatchObject([{ turn: 3, texts: [{ text: "one" }] }]);
+    // A second opening replaces the key; settling the first opening must NOT delete the second.
+    const secondWords = new HeldWords("recording", "s1", () => "Recording note");
+    const second = keepDraft(
+      { key: "saved", kind: "note", text: "one", device: true },
+      secondWords,
+      1,
+    );
+    settleDraft(firstWords, 1);
+    expect(takeDraft("saved")).toBe(second);
+    discardDraft(second);
     expect(takeDraft("saved")).toBeNull();
+    expect(first.turn).toBe(3);
   });
 
   it("keeps a replacement handed back before the first take finishes", async () => {
@@ -83,6 +101,10 @@ describe("unsaved text", () => {
   });
 
   it("goes with the account and the drive it belongs to; this device's own stays", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const fileWords = new HeldWords("file:v1", "a.md", () => "a.md");
+    keepDraft({ key: "file-key", kind: "file", text: "file draft", name: "a.md" }, fileWords, 1);
     render(<Page name="theirs" />);
     await typed("theirs", "of a drive");
     leave();
@@ -91,6 +113,8 @@ describe("unsaved text", () => {
     leave();
     purgeDrafts();
     expect(takeDraft("theirs")).toBeNull();
+    expect(takeDraft("file-key")).toBeNull();
+    expect(untold()).toMatchObject([{ turn: 3, loose: [expect.any(String)] }]);
     expect(takeDraft("here")?.text).toBe("of this device");
   });
 

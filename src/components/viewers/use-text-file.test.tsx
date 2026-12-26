@@ -28,6 +28,7 @@ vi.mock("@/lib/ipc/client", () => ({
 }));
 
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { CHANGED_MEANWHILE, useTextFile } from "./use-text-file";
 
 /** An ordinary, editable text file. */
@@ -527,5 +528,66 @@ describe("useTextFile, reloading", () => {
     });
 
     expect(hook.result.current.content).toBe("second file");
+  });
+
+  it("persists edits of an embedded/text file on an owned recovery value and settles saved version (Blocker 7)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("a,b\n1,2\n"));
+    let finishSave: () => void = () => {};
+    syncWriteEntry.mockImplementationOnce(() => new Promise<void>((done) => (finishSave = done)));
+
+    const { result, unmount } = await mounted("vault-1", "data/table.csv");
+    act(() => result.current.setContent("a,b\n1,9\n"));
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [
+          expect.objectContaining({
+            domain: "file:vault-1",
+            entryId: "data/table.csv",
+            text: "a,b\n1,9\n",
+            version: 1,
+          }),
+        ],
+      },
+    ]);
+    const id = untold()[0].texts[0].id;
+
+    // Start saving v1, then type v2 while save is in flight: v1 save must NOT clear v2!
+    let savePromise: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      savePromise = result.current.save();
+    });
+    act(() => result.current.setContent("a,b\n1,99\n"));
+    await act(async () => {
+      finishSave();
+      await savePromise;
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ id, text: "a,b\n1,99\n", version: 2 })],
+      },
+    ]);
+
+    // Saving v2 settles it cleanly.
+    syncWriteEntry.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      expect(await result.current.save()).toBe(true);
+    });
+    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id, version: 2 }] }]);
+
+    // Unmounting while dirty loosens the text so it is offered for recovery.
+    act(() => result.current.setContent("a,b\n1,777\n"));
+    unmount();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        loose: [expect.any(String)],
+        texts: [expect.objectContaining({ text: "a,b\n1,777\n" })],
+      },
+    ]);
   });
 });

@@ -19,14 +19,15 @@ function sources(dir = src): string[] {
   });
 }
 
-/** What writes the drafts and comments of files, or tells Rust that a text is over. */
+/** What writes the drafts and comments of files, deletes drafts by string key, or tells Rust that a text is over. */
 const BY_NAME = [
   /leafDraftsStore\s*\.setState\(/,
   /leafDraftsStore\s*\.getState\(\)\s*\.(?!getDraft|listDrafts|getComments|drafts|comments|setOpenLeaf|renameOpenLeaf|restorableOpenLeaf|openLeaf)\w+/,
   /\b(windowReportEdits)\(/,
+  /\bdropDraft\s*\(/,
 ];
 
-it("writes and clears no text of a file by its name", () => {
+it("writes and clears no text of a file, note or recording by its name", () => {
   const ALSO = {
     // The empty store of a test.
     "lib/stores/leaf-drafts.ts": BY_NAME[0],
@@ -44,6 +45,51 @@ it("writes and clears no text of a file by its name", () => {
       ]);
     });
   expect(places).toEqual([]);
+});
+
+it("exports no key-based draft deletion and owns embedded files and recording notes", () => {
+  const drafts = readFileSync(join(src, "lib/kept-drafts.ts"), "utf8");
+  expect(drafts).not.toMatch(/export\s+function\s+dropDraft\b/);
+  expect(drafts).toMatch(/export\s+function\s+settleDraft\s*\(\s*words:\s*HeldWords/);
+  expect(drafts).toMatch(/export\s+function\s+discardDraft\s*\(\s*draft:\s*KeptDraft/);
+
+  const textFile = readFileSync(join(src, "components/viewers/use-text-file.ts"), "utf8");
+  expect(textFile).toContain("new HeldWords(");
+  expect(textFile).toContain(".rescue(");
+  expect(textFile).toContain("settleDraft(");
+
+  const recordingNote = readFileSync(
+    join(src, "components/recording/recording-note-stub.tsx"),
+    "utf8",
+  );
+  expect(recordingNote).toContain("new HeldWords(");
+  expect(recordingNote).toContain(".rescue(");
+  expect(recordingNote).toContain("settleDraft(");
+});
+
+it("guards stale calls inside HeldFile and persists passage comments on an owned value", () => {
+  const kept = readFileSync(join(src, HERE), "utf8");
+  const heldClass = kept.slice(
+    kept.indexOf("export class HeldFile"),
+    kept.indexOf("export const holdFile"),
+  );
+  // Passage comments must reach Rust through an owned HeldWords instance.
+  expect(heldClass).toContain("#comments: HeldWords");
+  expect(heldClass).toContain("this.#comments.rescue(");
+  expect(heldClass).toContain("this.#comments.saved(");
+
+  // putBack must guard against closed and non-present editors.
+  const putBack = heldClass.slice(heldClass.indexOf("putBack("));
+  expect(putBack).toContain("this.#closed");
+  expect(putBack).toContain("!this.#isPresent");
+
+  // Every direct leafDraftsStore write inside HeldFile must sit in a method guarded by `#isPresent` or `this.draft`.
+  const methods = heldClass.split(/\n {2}(?=(?:get |set )?\w+\()/g).slice(1);
+  for (const method of methods) {
+    if (/\b(changeDraft|changeComments)\(/.test(method)) {
+      expect(method).toMatch(/this\.#isPresent|this\.draft|wasPresent/);
+    }
+  }
 });
 
 it("has no way to write or clear one in the store that everybody reads", () => {

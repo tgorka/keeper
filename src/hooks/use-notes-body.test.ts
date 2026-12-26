@@ -210,3 +210,24 @@ it("says to a note that is open now nothing of an earlier opening's late save", 
     dirty: true,
   });
 });
+
+it("rescues exact failed version immediately when ordinary save fails and settles on later success (Blocker 7)", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  dropNoteDocument(VAULT, NOTE);
+  const unmount = opens("base", "sub-fail");
+  editBuffer(VAULT, NOTE, "important unsaved note");
+  notesSave.mockRejectedValueOnce(new Error("disk full"));
+  expect(await saveNote(VAULT, NOTE)).toBe(false);
+  // Rescued immediately without waiting for quit or close!
+  expect(untold()).toMatchObject([
+    { turn: 3, texts: [expect.objectContaining({ text: "important unsaved note", version: 1 })] },
+  ]);
+  const rescuedId = untold()[0].texts[0].id;
+
+  // Later save succeeds -> settles the rescued version.
+  notesSave.mockResolvedValueOnce(written("rev-ok"));
+  expect(await saveNote(VAULT, NOTE)).toBe(true);
+  expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId, version: 1 }] }]);
+  unmount();
+});

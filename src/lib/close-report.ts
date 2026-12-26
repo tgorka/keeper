@@ -33,16 +33,17 @@ import {
   setOffers,
   type Turn,
   turnNow,
+  UNKNOWN,
   untold,
 } from "@/lib/kept-texts";
 
 export const WORDS_AFTER_MS = 400;
 export const WORDS_AT_LEAST_MS = 1_500;
 export const ANSWERED_WITHIN_MS = 5_000;
+/** Bound for an immediate shutdown flush, inside Rust's 3 s `WRITTEN_WITHIN`. */
+export const STOP_ANSWERED_WITHIN_MS = 2_000;
 const AGAIN_MS = 250;
 const AGAIN_LATER_MS = 5_000;
-/** How long the last turn has to write what waits, before its editors go down. */
-const WRITTEN_WITHIN_MS = 1_500;
 const KEPT_TOAST = "kept-text";
 const UNREAD_TOAST = "kept-text-unread";
 const STRANGERS_TOAST = "kept-text-strangers";
@@ -58,7 +59,7 @@ const same = (a: Counts | null, b: Counts) =>
   a.kinds.join() === b.kinds.join();
 
 /** `answer`, or a failure once it is not there in time. */
-function inTime<T>(answer: Promise<T>): Promise<T> {
+function inTime<T>(answer: Promise<T>, within = ANSWERED_WITHIN_MS): Promise<T> {
   let late: ReturnType<typeof setTimeout>;
   const over = new Promise<never>((_, fail) => {
     late = setTimeout(
@@ -67,7 +68,7 @@ function inTime<T>(answer: Promise<T>): Promise<T> {
           message:
             "keeper cannot keep your unsaved text on this computer: the disk does not answer. Save the file, or copy your text.",
         }),
-      ANSWERED_WITHIN_MS,
+      within,
     );
   });
   return Promise.race([answer, over]).finally(() => clearTimeout(late));
@@ -76,6 +77,8 @@ function inTime<T>(answer: Promise<T>): Promise<T> {
 export interface CloseReport {
   /** Everything there is to tell, told: settles once Rust has it, or could not take it. */
   tell(): Promise<void>;
+  /** Immediate, version-safe send of the current snapshot bypassing any stuck report. */
+  flushNow(within?: number): Promise<void>;
   /** The offered text, for this window alone from now on; `null` where another one has it, or it is not as it was offered. */
   claim(offer: KeptTextVm, turn: Turn): Promise<KeptTextVm | null>;
   /** It is of no use here after all, and is offered again. */
@@ -86,6 +89,7 @@ export interface CloseReport {
 export function startCloseReport(): CloseReport {
   let stopped = false;
   let seq = 0;
+  let lastSeq = 0;
   let last: Counts | null = null;
   let failures = 0;
   let running: Promise<void> | null = null;
@@ -142,65 +146,96 @@ export function startCloseReport(): CloseReport {
   const take = (answer: OpenedEditsVm, asked: number) => {
     // Turns only grow: one of an earlier turn was on its way when the next began.
     if (stopped || asked !== answers || answer.turn < turnNow()) return;
+    const before = keptTextsStore.getState().turn;
     setOffers(answer);
     if (answer.strangers) strangers();
     else toast.dismiss(STRANGERS_TOAST);
     clearTimeout(again);
     if (answer.unread === null) {
       toast.dismiss(UNREAD_TOAST);
-      return;
+    } else {
+      toast.error(answer.unread, { id: UNREAD_TOAST, duration: Number.POSITIVE_INFINITY });
+      lookLater();
     }
-    toast.error(answer.unread, { id: UNREAD_TOAST, duration: Number.POSITIVE_INFINITY });
-    lookLater();
+    // Report counts for a new turn or fresh page number, without cancelling an active retry backoff.
+    if ((before !== answer.turn || last === null) && failures === 0 && !same(last, countsNow())) {
+      tellSoon();
+    }
   };
   const lookLater = (after = AGAIN_LATER_MS) => {
     clearTimeout(again);
     if (!stopped) again = setTimeout(look, after);
   };
-  /** Ask what waits here; asked again until it is answered. */
+  /** Ask what waits here; asked again until it is answered. Independent of retry backoff. */
   const look = async () => {
     try {
       const of = await number();
       const asked = nextAnswer();
       const answer = await inTime(windowEditsLook(of));
-      await turnTo(answer.turn);
-      take(answer, asked);
+      if (stopped || asked !== answers) return;
+      if (turnTo(answer.turn)) {
+        take(answer, answers);
+      } else {
+        take(answer, asked);
+      }
     } catch (error) {
       logFailure("closeReport.look")(error);
       lookLater();
     }
-    await tell().catch(logFailure("closeReport.tell"));
   };
 
   /**
-   * It is `turn` now. The last one's editors go down whatever becomes of any answer: whose turn it is, is
-   * known. What they still wait to write is written before, and told as their own turn's: a disk that hangs
-   * holds them no longer than this.
+   * It is `turn` now. Conceal old recovery UI and tear down old editors synchronously before any
+   * `await`, while snapshotting and flushing old-turn work in the background. Also invalidates
+   * pending open/look replies from before this turn transition (including while initial open is pending).
    */
-  const turnTo = async (turn: Turn) => {
+  const turnTo = (turn: Turn): boolean => {
     const { turn: before } = keptTextsStore.getState();
-    if (before === null || turn <= before) return;
-    await Promise.race([
-      Promise.allSettled([writeAllNow().then(draftsWritten), tell()]).then(tell),
-      new Promise((done) => setTimeout(done, WRITTEN_WITHIN_MS)),
-    ]).catch(logFailure("closeReport.turn"));
-    if (stopped || turn <= turnNow()) return;
+    if (before !== null && turn <= before) return false;
+    if (before === null && turn <= UNKNOWN) return false;
+    // Invalidate any pending open or earlier look reply.
+    nextAnswer();
+    // Kick off old-turn writers synchronously BEFORE bumping editors so each captures its snapshot.
+    const flushing = writeAllNow().then(draftsWritten);
+    // Synchronously switch turn, bump editors key, clear offers/drafts and run turnIsOver().
     setOffers({ turn, texts: [] });
+    // Flush old-turn untold work and new-turn counts in the background.
+    tellSoon();
+    void flushing.finally(() => {
+      if (!stopped) tellSoon();
+    });
+    return true;
   };
 
   const word = async (said: EditsWordVm) => {
     if (stopped) return;
     if (said.kind === "look") {
-      await turnTo(said.turn);
+      turnTo(said.turn);
       return await look();
     }
     numbered(said);
-    // Every write is waited for, and none hangs on another: keeper ends once this page has said that it is
-    // done. Whether all of it was written Rust hears too, and a person who quits is asked where not.
-    const [drafts] = await Promise.allSettled([writeAllNow().then(draftsWritten), tell()]);
-    // A note that takes no words has them kept by now, and that is to be told.
-    await tell().catch(logFailure("closeReport.tell"));
-    const all = drafts.status === "fulfilled" && drafts.value && untold().length === 0;
+    // Shutdown/quit gets its own immediate, version-safe send of the current snapshot so a hung
+    // ordinary report (5 s timeout) cannot block shutdown inside Rust's 3 s budget.
+    const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
+    const flushTexts = () =>
+      sendSnapshot(said.page, Math.max(100, deadline - Date.now())).catch((error) => {
+        logFailure("closeReport.tell")(error);
+        return false;
+      });
+    const [drafts, firstFlush] = await Promise.allSettled([
+      writeAllNow().then(draftsWritten),
+      flushTexts(),
+    ]);
+    // A note or recording note that failed to write during writeAllNow() was rescued by now.
+    const flushedBefore = firstFlush.status === "fulfilled" && firstFlush.value;
+    const flushedAfter =
+      untold().length === 0
+        ? flushedBefore
+        : flushedBefore && Date.now() < deadline
+          ? await flushTexts()
+          : false;
+    const all =
+      drafts.status === "fulfilled" && drafts.value && flushedAfter && untold().length === 0;
     await windowEditsTold(said.page, said.token, all);
   };
 
@@ -211,7 +246,7 @@ export function startCloseReport(): CloseReport {
     if (!stopped) retry = setTimeout(tellSoon, failures === 1 ? AGAIN_MS : AGAIN_LATER_MS);
   };
 
-  const one = async (page: number) => {
+  const sendSnapshot = async (currentPage: number, within: number): Promise<boolean> => {
     lookAtTexts();
     const counts = countsNow();
     const { turn } = counts;
@@ -224,28 +259,37 @@ export function startCloseReport(): CloseReport {
     let isAll = true;
     for (const of of told) {
       seq += 1;
+      const mySeq = seq;
       // Rust goes by the counts of the present turn alone.
-      const report = { page, seq, ...counts, ...of };
+      const report = { page: currentPage, seq: mySeq, ...counts, ...of };
       const anything = of.texts.length + of.ended.length + of.refused.length > 0;
       try {
-        await inTime(windowReportEdits(report));
+        await inTime(windowReportEdits(report), within);
       } catch (error) {
         logFailure("closeReport.report")(error);
         if (anything) notKept(error);
         isAll = false;
         continue;
       }
-      if (of.turn === turn) last = counts;
+      if (of.turn === turn && mySeq >= lastSeq) {
+        lastSeq = mySeq;
+        last = counts;
+      }
       heard(of);
       // They may be of whoever is here again, and are to be offered as they are now.
       if (of.turn !== turn && of.texts.length > 0) lookLater(0);
     }
-    if (!isAll) return tellAgain();
-    failures = 0;
-    if (told.length > 0 && keptTextsStore.getState().failure !== null) {
+    if (isAll && told.length > 0 && keptTextsStore.getState().failure !== null) {
       keptTextsStore.setState({ failure: null });
       toast.dismiss(KEPT_TOAST);
     }
+    return isAll;
+  };
+
+  const one = async (currentPage: number) => {
+    const isAll = await sendSnapshot(currentPage, ANSWERED_WITHIN_MS);
+    if (!isAll) return tellAgain();
+    failures = 0;
   };
 
   const tell = (): Promise<void> => {
@@ -274,6 +318,15 @@ export function startCloseReport(): CloseReport {
     tell().catch(logFailure("closeReport.tell"));
   };
 
+  const flushNow = async (within = STOP_ANSWERED_WITHIN_MS): Promise<void> => {
+    if (stopped) return;
+    if (page !== null) {
+      await sendSnapshot(page, within);
+      return;
+    }
+    await tell();
+  };
+
   // The first report also where there is nothing: until it comes the window is unknown.
   tellSoon();
 
@@ -300,6 +353,7 @@ export function startCloseReport(): CloseReport {
 
   return {
     tell,
+    flushNow,
     claim: async ({ id, version }, turn) => {
       // It may be one of this page's own that Rust has not heard of yet.
       if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
@@ -363,7 +417,7 @@ export async function unclaimText(text: KeptTextVm, turn: Turn): Promise<void> {
 export async function tellBeforeClosing(within = 2_000): Promise<void> {
   if (here === null) return;
   await Promise.race([
-    here.tell().catch(logFailure("closeReport.closing")),
+    here.flushNow(within).catch(logFailure("closeReport.closing")),
     new Promise((done) => setTimeout(done, within)),
   ]);
 }

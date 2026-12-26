@@ -22,7 +22,7 @@ import { createStore } from "zustand/vanilla";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import type { TextEndVm } from "@/lib/ipc/gen/TextEndVm";
-import { turnIsOver } from "@/lib/kept-drafts";
+import { hasKeptDrafts, turnIsOver } from "@/lib/kept-drafts";
 import { type KeptLeafDraft, leafDraftKey, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import type { PassageComment } from "@/lib/viewers/comment-types";
 
@@ -57,6 +57,9 @@ export const keptTextsStore = createStore<KeptTextsState>()(() => NOBODY_YET);
 /** The turn it is, for what begins now. */
 export const turnNow = (): Turn => keptTextsStore.getState().turn ?? UNKNOWN;
 
+/** Whether any text holder locked a turn before Rust's first answer arrived. */
+let typedBeforeAnswer = false;
+
 /**
  * The turn of what begins here and now, whenever it is asked for. Before Rust's first answer it is decided
  * by the first word: the editors stand through that answer where nothing was typed.
@@ -65,7 +68,15 @@ export function turnFromHere(): () => Turn {
   const { turn, editors } = keptTextsStore.getState();
   let mine = turn;
   return () => {
-    mine ??= keptTextsStore.getState().editors === editors ? turnNow() : UNKNOWN;
+    if (mine === null) {
+      const state = keptTextsStore.getState();
+      if (state.turn === null) {
+        typedBeforeAnswer = true;
+        mine = UNKNOWN;
+      } else {
+        mine = state.editors === editors ? state.turn : UNKNOWN;
+      }
+    }
     return mine;
   };
 }
@@ -189,6 +200,11 @@ class OneText {
     inEditors.add(text.id);
   }
 
+  /** Transfer an owned text between two instances inside this module. */
+  protected static transfer(from: OneText, to: OneText) {
+    from.handTo(to);
+  }
+
   /** Whoever has the text of this id has it no more: the person put it elsewhere, or gave it up. */
   static takeAway(id: string) {
     const holder = holders.get(id);
@@ -216,10 +232,30 @@ const changeComments = (key: string, of: HeldFile, items: readonly PassageCommen
     return { comments: { ...others, [key]: { domain, entryId, nodeId, items } } };
   });
 
+/** Plain-text summary of passage comments persisted to Rust recovery storage. */
+function formatKeptComments(items: readonly PassageComment[]): string {
+  return items
+    .map(({ quote, anchor, note }) => {
+      const where =
+        anchor.kind === "line"
+          ? anchor.endLine && anchor.endLine !== anchor.line
+            ? `Lines ${anchor.line}-${anchor.endLine}`
+            : `Line ${anchor.line}`
+          : anchor.selector;
+      return `${where}: "${quote}"\n${note}`;
+    })
+    .join("\n\n");
+}
+
 /** One editor's text of a file. */
 export class HeldFile extends OneText {
   /** The person wrote here since it was last saved: what others write in a live file is not theirs to save. */
   wrote = false;
+  /** Set when the editor unmounts or switches away: a closed value may never put a claimed text back. */
+  #closed = false;
+  /** Owned recovery value for passage comments waiting beside this file. */
+  #comments: HeldWords;
+  #commentVersion = 0;
 
   constructor(
     readonly domain: string,
@@ -228,8 +264,19 @@ export class HeldFile extends OneText {
     public name: string,
   ) {
     super();
+    this.#comments = new HeldWords(
+      `comments:${domain}`,
+      entryId,
+      () => `Comments on ${this.name}`,
+      nodeId,
+    );
     // What was left unsaved in this file goes on here, and whoever had it has it no more.
-    present.get(this.#key)?.handTo(this);
+    const previous = present.get(this.#key);
+    if (previous !== undefined) {
+      previous.handTo(this);
+      OneText.transfer(previous.#comments, this.#comments);
+      this.#commentVersion = previous.#commentVersion;
+    }
     present.set(this.#key, this);
     this.wrote = this.draft !== null && this.draft.others !== true;
   }
@@ -239,6 +286,11 @@ export class HeldFile extends OneText {
   }
   get #isPresent() {
     return present.get(this.#key) === this;
+  }
+
+  /** This editor unmounted or moved to another file: refuse any late claim/putBack from it. */
+  close() {
+    this.#closed = true;
   }
 
   /** The unsaved words of the file in this window, if it has any. */
@@ -286,21 +338,24 @@ export class HeldFile extends OneText {
     const { draft, comments } = this;
     const wasPresent = this.#isPresent;
     if (wasPresent) {
-      this.comments = [];
+      changeComments(this.#key, this, []);
       changeDraft(this.#key, null);
       present.delete(this.#key);
     }
     [this.entryId, this.nodeId] = [entryId, nodeId];
+    this.#comments.entryId = entryId;
+    this.#comments.nodeId = nodeId;
     if (!wasPresent) return;
     if (!present.has(this.#key)) present.set(this.#key, this);
-    this.comments = comments;
+    if (comments.length > 0) this.comments = comments;
     if (draft !== null) this.write(draft.draft, draft.baseText);
   }
 
   renamed(name: string) {
     this.name = name;
-    const { draft } = this;
+    const { draft, comments } = this;
     if (draft !== null) this.write(draft.draft, draft.baseText);
+    if (comments.length > 0) this.comments = comments;
   }
 
   get comments(): readonly PassageComment[] {
@@ -308,12 +363,38 @@ export class HeldFile extends OneText {
   }
   /** A late word of an editor that is no more says nothing of the comments that are there now. */
   set comments(items: readonly PassageComment[]) {
-    if (this.#isPresent) changeComments(this.#key, this, items);
+    const isNow = this.turn === turnNow();
+    if (this.#isPresent && isNow) changeComments(this.#key, this, items);
+    if (items.length === 0) {
+      if (this.#isPresent && isNow) {
+        this.#commentVersion += 1;
+        this.#comments.saved(this.#commentVersion);
+      }
+      return;
+    }
+    this.#commentVersion += 1;
+    this.#comments.rescue(
+      formatKeptComments(items),
+      this.#commentVersion,
+      this.#isPresent && isNow,
+    );
   }
 
   /** The person goes on with an offered text here, which is this window's alone by now. Whether it is still as it was offered. */
-  putBack(text: KeptTextVm): boolean {
-    if (isOld(text)) return false;
+  putBack(text: KeptTextVm, expectedBase?: string): boolean {
+    if (
+      this.#closed ||
+      !this.#isPresent ||
+      this.turn !== turnNow() ||
+      this.draft !== null ||
+      this.kept !== null ||
+      this.domain !== text.domain ||
+      this.entryId !== text.entryId ||
+      (expectedBase !== undefined && text.baseText !== expectedBase) ||
+      isOld(text)
+    ) {
+      return false;
+    }
     withdraw(text.id);
     OneText.takeAway(text.id);
     // Rust gave it to this window: it is on the disk as it is here.
@@ -336,26 +417,28 @@ export const isUntouched = (file: string): boolean => present.get(file)?.untouch
 
 /**
  * Words that are written where they belong as they are typed, and kept here only where that failed: one
- * opened note, or what was typed beside a recording. `version` counts the changes of those words.
+ * opened note, an embedded text file, passage comments, or what was typed beside a recording.
+ * `version` counts the changes of those words.
  */
 export class HeldWords extends OneText {
   constructor(
     readonly domain: string,
-    readonly entryId: string,
+    public entryId: string,
     readonly nameOf: (text: string) => string,
+    public nodeId: string = entryId,
   ) {
     super();
   }
 
   /** These could not be written. `held`: an editor has them still. */
-  rescue(text: string, version: number, held: boolean) {
+  rescue(text: string, version: number, held: boolean, baseText = "") {
     if (this.kept !== null && this.kept.version >= version) {
       if (!held) this.loosen();
       return;
     }
-    const { domain, entryId } = this;
+    const { domain, entryId, nodeId } = this;
     const name = this.nameOf(text);
-    this.keep({ version, domain, entryId, nodeId: entryId, name, text, baseText: "" }, held);
+    this.keep({ version, domain, entryId, nodeId, name, text, baseText }, held);
   }
 
   /** What was typed up to `version` is written after all; what is newer stays kept. */
@@ -391,8 +474,8 @@ export function untold(): Untold[] {
 export function heard(told: Untold) {
   for (const text of told.texts) if (texts.get(text.id)?.text === text) texts.delete(text.id);
   // An ended text has no later end: what is typed in its file next is another one.
-  for (const { id } of told.ended) ended.delete(id);
-  for (const { id } of told.refused) refused.delete(id);
+  for (const end of told.ended) if (ended.get(end.id)?.end === end) ended.delete(end.id);
+  for (const end of told.refused) if (refused.get(end.id)?.end === end) refused.delete(end.id);
   for (const id of told.loose) if (!inEditors.has(id)) loosened.delete(id);
 }
 
@@ -431,8 +514,17 @@ export function setOffers({
 }: Pick<OpenedEditsVm, "turn" | "texts"> & Partial<Pick<OpenedEditsVm, "ofNobody">>) {
   const { turn: before, editors } = keptTextsStore.getState();
   if (before !== turn) {
-    // Before the first answer the turn is {@link UNKNOWN}, and what was typed by then stays that.
-    const wrote = before !== null || Object.keys(leafDraftsStore.getState().drafts).length > 0;
+    // Before the first answer the turn is {@link UNKNOWN}, and anything typed or kept in any
+    // holder by then stays that and must not survive into the first confirmed turn.
+    const { drafts, comments } = leafDraftsStore.getState();
+    const wrote =
+      before !== null ||
+      typedBeforeAnswer ||
+      texts.size > 0 ||
+      Object.keys(drafts).length > 0 ||
+      Object.keys(comments).length > 0 ||
+      hasKeptDrafts();
+    typedBeforeAnswer = false;
     keptTextsStore.setState({ turn, editors: editors + Number(wrote), offers: [] });
     if (wrote) {
       present.clear();
@@ -473,5 +565,6 @@ export function resetKeptTextsForTest() {
   for (const all of [texts, ended, refused, loosened, inEditors, holders, present, followers])
     all.clear();
   news = "nothing";
+  typedBeforeAnswer = false;
   keptTextsStore.setState(NOBODY_YET, true);
 }

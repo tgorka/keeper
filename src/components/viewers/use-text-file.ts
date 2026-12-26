@@ -58,9 +58,11 @@
  * for the same reason `tracing::debug!` does not reach a packaged app's log.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { syncReadText, syncWriteEntry, type TextFileVm } from "@/lib/ipc/client";
-import { dropDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { HeldWords } from "@/lib/kept-texts";
 
 /** Over unsaved text that came back to a file someone else changed meanwhile. */
 export const CHANGED_MEANWHILE =
@@ -240,18 +242,48 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   /** What the file was when the person's text was begun: another base only once it is saved. */
   const base = useRef("");
+  const persistedRef = useRef(persisted);
+  persistedRef.current = persisted;
+  const dirtyRef = useRef(false);
+  dirtyRef.current = content !== persisted;
+  /** Owned recovery value for this opened file buffer, and its monotonic edit counter. */
+  const heldRef = useRef<HeldWords | null>(null);
+  const editVersion = useRef(0);
+  useUnkeptFile(content !== persisted && loadedKey === draftKey, draftKey, "file");
   useKeptDraft(() =>
     loading || loadedKey !== draftKey || content === persisted
       ? null
-      : { key: draftKey, text: content, base: base.current },
+      : {
+          key: draftKey,
+          kind: "file",
+          text: content,
+          base: base.current,
+          name: source.label,
+          words: heldRef.current ?? undefined,
+          version: editVersion.current || 1,
+        },
   );
   /** The buffer is a draft over a file that changed since: the next save says so, and no more. */
   const overChanged = useRef(false);
+
+  const setContent = useCallback((next: string) => {
+    setContentState(next);
+    const held = heldRef.current;
+    if (held === null) return;
+    editVersion.current += 1;
+    if (next !== persistedRef.current) {
+      held.rescue(next, editVersion.current, true, base.current);
+    } else if (!overChanged.current) {
+      settleDraft(held, editVersion.current);
+    }
+  }, []);
 
   const read = useCallback(async (): Promise<void> => {
     const mine = ++generation.current;
     setLoading(true);
     if (source.unreachable !== null) {
+      heldRef.current = null;
+      editVersion.current = 0;
       setVm(null);
       setContentState("");
       setPersisted("");
@@ -268,10 +300,27 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       setLoadedKey(draftKey);
       const text = next.text ?? "";
       const draft = next.binary || next.oversize ? null : takeDraft(draftKey);
+      if (next.binary || next.oversize) {
+        heldRef.current = null;
+        editVersion.current = 0;
+      } else if (draft !== null) {
+        heldRef.current = draft.words;
+        editVersion.current = draft.version;
+      } else {
+        heldRef.current = new HeldWords(
+          `file:${source.profileOrVaultId ?? "local"}`,
+          source.label,
+          () => source.label,
+        );
+        editVersion.current = 0;
+      }
       base.current = draft?.base ?? text;
       overChanged.current = base.current !== text && draft?.text !== text;
       setContentState(draft?.text ?? text);
       setPersisted(text);
+      if (draft !== null && draft.text !== text) {
+        draft.words.rescue(draft.text, draft.version, true, base.current);
+      }
       // `detail` is not an error — an oversize file opened fine, it just cannot
       // be edited — so only the refusal becomes one. The banner reads `detail`
       // off the VM itself.
@@ -281,6 +330,8 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       if (generation.current !== mine) {
         return;
       }
+      heldRef.current = null;
+      editVersion.current = 0;
       setVm(null);
       setContentState("");
       setPersisted("");
@@ -296,6 +347,10 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
     void read();
     return () => {
       generation.current += 1;
+      const prev = heldRef.current;
+      if (dirtyRef.current && prev !== null && !isHeldInDrafts(prev)) {
+        prev.loosen();
+      }
     };
   }, [read]);
 
@@ -331,17 +386,20 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       // Another file may be shown by the time this one is written: nothing of that one is this
       // save's to say.
       const mine = generation.current;
+      const written = content;
+      const version = editVersion.current || 1;
+      const held = heldRef.current;
       try {
-        await source.write(content);
-        dropDraft(draftKey, content);
+        await source.write(written);
+        if (held !== null) settleDraft(held, version);
         if (generation.current !== mine) {
           return true;
         }
-        base.current = content;
+        base.current = written;
         // Only now. A rejection must leave the file dirty so the next save tries
         // again, and must never roll the buffer back: losing what someone typed
         // is worse than showing text the disk does not have yet.
-        setPersisted(content);
+        setPersisted(written);
         setError(null);
         return true;
       } catch (failure) {
@@ -367,7 +425,7 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
   return {
     vm,
     content,
-    setContent: setContentState,
+    setContent,
     dirty: content !== persisted,
     persisted,
     save,

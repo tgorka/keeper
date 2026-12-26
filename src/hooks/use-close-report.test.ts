@@ -17,7 +17,7 @@ import {
 } from "@/lib/ipc/client";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
-import { dropDraft, keepDraft } from "@/lib/kept-drafts";
+import { discardDraft, keepDraft } from "@/lib/kept-drafts";
 import {
   type HeldFile,
   HeldWords,
@@ -128,12 +128,15 @@ it("reports counts, including comments and an initial zero, without repeating on
   });
   await settle();
   // In one render from the file to the composer: the zero between them is told to nobody.
+  let keptSession: ReturnType<typeof keepDraft> | undefined;
   await act(async () => {
     editor().discard();
-    keepDraft(session);
+    keptSession = keepDraft(session);
   });
   await settle();
-  await act(async () => dropDraft(session.key, session.text));
+  await act(async () => {
+    if (keptSession) discardDraft(keptSession);
+  });
   await settle();
   expect(counts()).toEqual([
     [0, 0, []],
@@ -317,20 +320,28 @@ it("goes by the answer it asked for last, whichever comes last", async () => {
   unmount();
 });
 
-it("tells the last turn's words as that one's, and holds none of them", async () => {
+it("conceals the old turn synchronously on Look(BO) and still flushes its words under ANA (Blocker 2)", async () => {
   vi.mocked(windowEditsLook).mockResolvedValue(opened({ turn: BO }));
   const { unmount } = renderHook(useCloseReport);
   await settle();
   await act(async () => write("hers"));
-  // A word that waits for its pause as somebody else comes is told before the editors go down.
+  // A word that waits for its pause as somebody else comes is still sent under ANA.
   await act(async () => write("hers, on"));
   const order: string[] = [];
   send.mockImplementation(async ({ turn, texts }) => {
     for (const { text } of texts) order.push(`${turn} ${text}, ${keptTextsStore.getState().turn}`);
   });
-  look(BO);
+  // Before any await or timer, Look(BO) must synchronously flip turn, bump editors, and clear drafts!
+  const beforeEditors = keptTextsStore.getState().editors;
+  act(() => look(BO));
+  expect(keptTextsStore.getState()).toMatchObject({
+    turn: BO,
+    editors: beforeEditors + 1,
+    offers: [],
+  });
+  expect(store.listDrafts()).toEqual([]);
   await settle();
-  expect(order).toEqual([`${ANA} hers, on, ${ANA}`]);
+  expect(order).toEqual([`${ANA} hers, on, ${BO}`]);
   const { id } = reports().flatMap(({ texts }) => texts)[0];
   // Her editor closes late, and says its last word.
   await act(async () => write("hers, and more"));
@@ -341,6 +352,83 @@ it("tells the last turn's words as that one's, and holds none of them", async ()
   // The counts of his time are zero.
   const his = reports().filter(({ turn }) => turn === BO);
   expect(his[his.length - 1]).toMatchObject({ files: 0, texts: [] });
+  unmount();
+});
+
+it("clears a pre-answer recording draft and invalidates pending open reply on Look(BO) (Blocker 2)", async () => {
+  let resolveOpen = (_: OpenedEditsVm) => {};
+  vi.mocked(windowEditsOpen).mockImplementationOnce(async (hears) => {
+    say = hears;
+    return await new Promise<OpenedEditsVm>((done) => {
+      resolveOpen = done;
+    });
+  });
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: BO, texts: [] }));
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  expect(keptTextsStore.getState().turn).toBeNull();
+  // Keep a recording draft before the initial windowEditsOpen resolves.
+  keepDraft({ key: "recording-note s1", kind: "note", text: "pre-answer note", device: true });
+  // Look(BO) arrives while open is still pending: must synchronously advance turn, clear kept, rescue under UNKNOWN.
+  act(() => look(BO));
+  expect(keptTextsStore.getState()).toMatchObject({ turn: BO, editors: 1, offers: [] });
+  expect(untold()).toMatchObject([
+    { turn: UNKNOWN, texts: [expect.objectContaining({ text: "pre-answer note" })] },
+  ]);
+  // Late stale open reply for ANA must be ignored!
+  resolveOpen(opened({ page: 7, turn: ANA, texts: [kept] }));
+  await settle();
+  expect(keptTextsStore.getState()).toMatchObject({ turn: BO, offers: [] });
+  unmount();
+});
+
+it("flushes latest words immediately on shutdown within 3 s even when an earlier report hangs (Blocker 4a)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // First report hangs forever (lost reply).
+  send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => write("one"));
+  await settle();
+  // User types newer words right after, then SIGTERM / Quitting arrives 1.7 s later.
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  await act(async () => write("one two"));
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  // Shutdown send succeeds immediately when Rust receives it.
+  send.mockResolvedValue(undefined);
+  say({ kind: "quitting", page: 7, token: 9 });
+  // Advance only 100 ms (well inside Rust's 3 s stop budget, NOT waiting for the 5 s timeout!).
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  await settle();
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 9, true);
+  expect(reports().some((r) => r.texts.some((t) => t.text === "one two" && t.version === 2))).toBe(
+    true,
+  );
+  expect(untold()).toEqual([]);
+  unmount();
+});
+
+it("keeps Look refresh independent of retry backoff on full disk with a loose text (Blocker 4b)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: ANA, texts: [] }));
+  const full = { code: "internal", message: "this computer's disk is full" };
+  send.mockRejectedValue(full);
+  const loose = new HeldWords("note:v", "n1", () => "Note: loose");
+  await act(async () => loose.rescue("stuck on full disk", 1, false));
+  await settle();
+  const afterFirst = send.mock.calls.length;
+  // Simulate repeated Look broadcasts on the same turn while backoff is active.
+  for (let i = 0; i < 5; i += 1) {
+    act(() => look(ANA));
+    await settle();
+  }
+  // Look refreshed offers without cancelling backoff or triggering extra immediate report retries!
+  expect(send.mock.calls.length).toBe(afterFirst);
+  // Backoff retry still fires on its own schedule (250 ms for first retry, then 5 000 ms).
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(send.mock.calls.length).toBe(afterFirst + 1);
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(send.mock.calls.length).toBe(afterFirst + 1);
   unmount();
 });
 

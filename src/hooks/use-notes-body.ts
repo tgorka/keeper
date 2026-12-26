@@ -218,18 +218,21 @@ async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
     // being held back by any buffer in this webview.
     return true;
   }
-  const { text: written, generation } = document;
+  const { text: written, generation, edit, held } = document;
   beginSave(vaultId, noteId, generation);
   try {
     const write = await notesSave(document.subscriptionId, written, document.rev);
     markSaved(vaultId, noteId, written, write, generation);
-    document.held?.saved(document.edit);
+    held?.saved(edit);
     return true;
   } catch (error: unknown) {
     // The editor says it inline (the save bar); the log says it too (R387).
     logFailure("notes.save")(error);
     const why = isIpcError(error) ? error.message : String(error);
     markSaveFailed(vaultId, noteId, why, generation);
+    // Rescue the exact failed version immediately so a kill minutes later does not lose it.
+    const stillOpen = readNoteDocument(vaultId, noteId).generation === generation;
+    held?.rescue(written, edit, stillOpen);
     return false;
   }
 }
@@ -274,10 +277,15 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
   useEffect(
     () =>
       writesWhenAsked(async () => {
-        await save();
         if (vaultId === null || noteId === null) return;
-        const { dirty, text, held, edit } = readNoteDocument(vaultId, noteId);
-        if (dirty) held?.rescue(text, edit, true);
+        const snap = readNoteDocument(vaultId, noteId);
+        await save();
+        const now = readNoteDocument(vaultId, noteId);
+        if (now.generation === snap.generation) {
+          if (now.dirty) now.held?.rescue(now.text, now.edit, true);
+        } else if (snap.dirty && snap.subscriptionId === null) {
+          snap.held?.rescue(snap.text, snap.edit, false);
+        }
       }),
     [save, vaultId, noteId],
   );

@@ -1,6 +1,6 @@
 /** Per webview. Only counts and the quit question's fixed categories leave it. */
 import { useLayoutEffect, useRef } from "react";
-import type { Unsaved } from "@/lib/kept-drafts";
+import type { KeptDraft } from "@/lib/kept-drafts";
 import { followTexts, isUntouched } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
@@ -20,7 +20,7 @@ export type EditKind =
 
 const held = new Map<symbol, { key: string | symbol; kind: EditKind }>();
 const sessions = new Map<symbol, string>();
-let kept: readonly Unsaved[] = [];
+let kept: readonly KeptDraft[] = [];
 let newSession = false;
 let threads = 0;
 const listeners = new Set<() => void>();
@@ -61,7 +61,7 @@ export function useSessionDraft(key: string) {
   };
 }
 
-export function keptDraftsChanged(values: Iterable<Unsaved>) {
+export function keptDraftsChanged(values: Iterable<KeptDraft>) {
   kept = [...values];
   changed();
 }

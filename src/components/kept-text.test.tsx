@@ -86,3 +86,25 @@ it("is there again after the companion's view, also for a file that is gone", ()
   expect(within(screen.getByRole("dialog")).getByText("typed before the stop")).toBeVisible();
   expect(untold()).toEqual([]);
 });
+
+it("closes Person A's open recovery dialog immediately on turn change and hides pre-answer drafts (Blocker 2)", () => {
+  act(() => setOffers({ turn: 3, texts: [] }));
+  keepDraft({ kind: "note", key: "rec-a", text: "Ana's private recording note", device: true });
+  render(<KeptText />);
+  fireEvent.click(screen.getByRole("button", { name: "Unsaved text (1)" }));
+  expect(
+    within(screen.getByRole("dialog")).getByText("Ana's private recording note"),
+  ).toBeVisible();
+
+  // Turn advances to Bo: Ana's open dialog must unmount immediately!
+  act(() => setOffers({ turn: 4, texts: [] }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByText("Ana's private recording note")).toBeNull();
+
+  // Pre-answer recording draft kept while turn === null must never survive into Bo's first response.
+  resetKeptTextsForTest();
+  keepDraft({ kind: "note", key: "rec-early", text: "Before first response", device: true });
+  act(() => setOffers({ turn: 4, texts: [] }));
+  expect(screen.queryByRole("button", { name: /Unsaved text/ })).toBeNull();
+  expect(screen.queryByText("Before first response")).toBeNull();
+});
