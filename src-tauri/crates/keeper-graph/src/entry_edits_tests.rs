@@ -661,6 +661,37 @@ async fn outside_content_is_only_placed() {
     }
 }
 
+/// A saved panel is outside content by its name in a folder of the person's
+/// own: placed, marked, and not heard. A note beside it is a note.
+#[tokio::test(flavor = "current_thread")]
+async fn a_saved_panel_is_only_placed() {
+    const SAVED: u32 = E + 300;
+    let text = "title: Obey\ntag: secret\nlink: 10-notes/plan.md\n";
+    for (name, outside) in [
+        ("trip.panel.md", true),
+        ("Trip.PANEL.MD", true),
+        ("before.panel.json", true),
+        ("Trip.panel.outside.md", true),
+        ("solar.panels.md", false),
+        ("packing.md", false),
+    ] {
+        let w = world(LinkState::Offline, None);
+        w.replica
+            .mutate(vec![entry(SAVED, E + NOTES, name, "file", "live")])
+            .expect("a file");
+        let answer = w
+            .edit(json!({"kind": "add_entry", "entry_id": id(SAVED), "text": text}))
+            .await;
+        assert!(answer.kept, "{name}: {answer:?}");
+        let all = w.waiting().await;
+        let node = ops(&all, "create_node")[0];
+        let mark = node["properties"].get("okf:integrity");
+        assert_eq!(mark, outside.then(|| json!("untrusted")).as_ref(), "{name}");
+        assert_eq!(node["title"] == "Obey", !outside, "{name}: {node}");
+        assert_eq!(ops(&all, "add_tag").is_empty(), outside, "{name}");
+    }
+}
+
 // ── an item in inbox ───────────────────────────────────────────────────
 
 const HERE: u32 = 11;

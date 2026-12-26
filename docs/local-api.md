@@ -841,7 +841,8 @@ it asks for the text itself ([D-98](decisions.md)):
   Every program reaching that node's socket gets this text, not one workflow alone; everything else in the group's domain, and every
   other host or door, stays refused. The logs of your devices are not found, as everywhere.
 - `outside_content` is true for what came from outside: a file in `inbox` that is not a note you wrote in keeper yourself, one in the
-  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted. Then
+  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted; and a
+  saved panel (`Trip.panel.json`, `Trip.panel.md` and their copies) in any folder, for you saved it and an agent wrote what is in it. Then
   `read_as` says so in words. What cannot be judged on this device counts as such.
 - It sends nothing, proposes nothing and is the same in every write mode. `keeper-cli files text` does it on the command line.
 - Through the MCP door a `concise` page holds 7,000 bytes. Where a page of yours is longer, `next_cursor` gives the rest of it first,

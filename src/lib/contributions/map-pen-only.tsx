@@ -114,7 +114,7 @@ function usePenSettings(
         className={place === "bar" ? IN_BAR : undefined}
       >
         <SlidersHorizontal className="size-5" strokeWidth={1.65} aria-hidden />
-        <span className={place === "bar" ? "sr-only" : "journey-corner-word"}>Pen settings</span>
+        <span className={place === "bar" ? "sr-only" : "journey-corner-name"}>Pen settings</span>
       </button>
     ),
     panel: open && Panel !== null && (
@@ -149,7 +149,7 @@ export function useMapPenOnly(place: "corner" | "bar", onRefuse: (sentence: stri
         )}
       >
         <Icon name="penOnly" className="size-5" />
-        <span className="journey-corner-word max-[30rem]:sr-only">Pen only</span>
+        <span className="journey-corner-name max-[30rem]:sr-only">Pen only</span>
         {on && <Check className="size-4" aria-hidden />}
       </button>
       <span role="status" className="sr-only">

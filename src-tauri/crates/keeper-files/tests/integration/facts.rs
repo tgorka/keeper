@@ -149,6 +149,35 @@ fn facts_of<'l>(listing: &'l Listing, name: &str) -> Option<&'l EntryFacts> {
         .as_ref()
 }
 
+/// A listing says of a saved panel what a read of it says: outside content by
+/// its name, in the person's own folder, and nothing of the file beside it.
+#[test]
+fn a_saved_panels_facts_are_outside_content_in_any_folder() {
+    let world = World::new();
+    for name in [
+        "trip.panel.json",
+        "Trip.PANEL.md",
+        "Trip.panel (2).md",
+        "solar.panels.md",
+    ] {
+        world
+            .server
+            .create_file("owner", &world.notes, name, JPEG, 70_000);
+    }
+    world.record(contract(), image_upsert()).expect("recorded");
+    let dev = device(&world, None, None);
+    let listing = list(&dev, "10-notes");
+    for (name, outside) in [
+        ("trip.panel.json", true),
+        ("Trip.PANEL.md", true),
+        ("Trip.panel (2).md", true),
+        ("solar.panels.md", false),
+    ] {
+        let facts = facts_of(&listing, name).expect("facts");
+        assert_eq!(facts.outside_content, outside, "{name}");
+    }
+}
+
 #[test]
 fn one_row_shows_under_two_paths_marked_only_through_the_inbox_entry() {
     let world = World::new();
