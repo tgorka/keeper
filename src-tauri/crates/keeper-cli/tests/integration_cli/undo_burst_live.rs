@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! KEEPER_UNDO_BURST_FIXTURE=<file> cargo nextest run -p keeper-cli \
-//!   --run-ignored only -j 1 undo_burst_live
+//!   --run-ignored only -j 1 undo_burst_live   # but for three_thousand_events
 //! ```
 //!
 //! Every test has a drive of its own in one domain, so each also shows that
@@ -21,7 +21,9 @@ mod stage;
 
 use std::time::Duration;
 
+use keeper_files::queue::{Pending, PendingOp, Queue};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
+use keeper_files_api::wire::WireOp;
 use serde_json::Value;
 
 use relay::Relay;
@@ -287,6 +289,7 @@ fn a_change_after_the_preview_stays() {
         scene.write(&ben, "all/k/n000.txt", "ben zero");
         scene.write(&ben, "all/k/n004.txt", "ben four");
     });
+    assert!(run.text.contains("Left alone: 2."), "{}", run.text);
     assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
     for path in ["all/k/n000.txt", "all/k/n004.txt"] {
         let said = format!("{path}: it was changed after this list was made");
@@ -297,6 +300,432 @@ fn a_change_after_the_preview_stays() {
     for at in [1, 2, 3, 5] {
         assert_eq!(scene.text(&format!("all/k/n00{at}.txt")), format!("k {at}"));
     }
+}
+
+/// A newer file takes the name of one of several that one event deleted, after
+/// the preview: only the server tells, and the others come back.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_name_taken_after_the_preview_stays() {
+    let scene = Scene::new("taken", &paths(4, "k"));
+    let old = scene.hand("old");
+    let ben = scene.hand("ben");
+    let span = scene.change(&old, |rows| {
+        Some(
+            (0..4)
+                .flat_map(|at| deletes(rows, &format!("all/k/n00{at}.txt")))
+                .collect(),
+        )
+    });
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Say("yes"), || {
+        scene.write(&ben, "all/k/N002.txt", "newer");
+    });
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    let said = "all/k/n002.txt: something newer has its name";
+    assert!(run.text.contains(said), "{}", run.text);
+    assert_eq!(scene.text("all/k/N002.txt"), "newer");
+    assert_eq!(scene.undoings(&span), 3);
+    for at in [0, 1, 3] {
+        assert_eq!(scene.text(&format!("all/k/n00{at}.txt")), format!("k {at}"));
+    }
+}
+
+/// The folder of a file is renamed between the preview and the step, or one
+/// above it: the file does not turn up where nobody was told.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_folder_renamed_after_the_preview_keeps_its_files_away() {
+    let scene = Scene::new("renamed", &[paths(3, "k/deep"), paths(2, "m")].concat());
+    let old = scene.hand("old");
+    let ben = scene.hand("ben");
+    let a = scene.each(&old, "all/k/deep/n000", delete);
+    scene.each(&old, "all/k/deep/n001", |row| {
+        replace(row, EMPTY_CONTENT_ID, 0)
+    });
+    let b = scene.each(&old, "all/m/n000", delete);
+    let span = a.to_seq(b.to);
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Say("yes"), || {
+        scene.rename(&ben, "all/k", "k-new");
+    });
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    for name in ["n000", "n001"] {
+        let said = format!("all/k/deep/{name}.txt: its folder was renamed or moved meanwhile");
+        assert!(run.text.contains(&said), "{said}\n{}", run.text);
+    }
+    assert!(!scene.lines().contains_key("all/k-new/deep/n000.txt"));
+    assert_eq!(scene.text("all/k-new/deep/n001.txt"), "");
+    assert_eq!(scene.text("all/m/n000.txt"), "m 0");
+    // A second preview shows the new place, and there they come back.
+    let run = scene.answered(&span, "yes");
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(
+        run.text.contains("all/k-new/deep/: n000.txt"),
+        "{}",
+        run.text
+    );
+    assert_eq!(scene.text("all/k-new/deep/n000.txt"), "k/deep 0");
+    assert_eq!(scene.text("all/k-new/deep/n001.txt"), "k/deep 1");
+}
+
+/// What waits on this device is not sent by any form of the command.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn nothing_that_waits_goes_out() {
+    let scene = Scene::new("waits", &paths(3, "k"));
+    let old = scene.hand("old");
+    let span = scene.burst(&old, &["all/k/n000.txt"]);
+    let ls = scene.new.files(&["ls", "--drive", &scene.drive]);
+    assert_eq!(ls.code, 0, "{}", ls.text);
+    scene.new.leave_a_commit();
+    let list = scene
+        .new
+        .files(&["undo-burst", "--drive", &scene.drive, "--list"]);
+    assert_eq!(list.code, 0, "{}", list.text);
+    assert_eq!(scene.new.waiting_commits(), 1, "after --list");
+    scene.piped(&span, true, "");
+    assert_eq!(scene.new.waiting_commits(), 1, "after --json");
+    scene.piped(&span, false, "yes\n");
+    assert_eq!(scene.new.waiting_commits(), 1, "after a pipe");
+    scene.answered(&span, "no");
+    assert_eq!(scene.new.waiting_commits(), 1, "after a no");
+    let run = scene.answered(&span, "yes");
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(scene.new.waiting_commits(), 1, "after a yes");
+    assert_eq!(scene.new.private_states(), 0);
+    // It would go out by a verb that links the state.
+    scene.new.files(&["ls", "--drive", &scene.drive]);
+    assert_eq!(scene.new.waiting_commits(), 0, "the commit was one to send");
+}
+
+/// A text that comes back is not passed for its person's own words: the mark
+/// goes, whether the event goes back whole or its files singly, and the preview
+/// says so. A file that was deleted keeps its bytes and its mark.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn the_mark_of_a_persons_own_words_comes_off() {
+    let scene = Scene::new("marks", &paths(5, "k"));
+    let old = scene.hand("old");
+    let ben = scene.hand("ben");
+    let rows = scene.rows(&old);
+    let entry = |at: usize| rows[&format!("all/k/n00{at}.txt")].id.clone();
+    for at in 0..4 {
+        old.mark(&entry(at));
+    }
+    let a = scene.each(&old, "all/k/n000", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    scene.change(&old, |rows| {
+        Some(
+            [1, 2, 4]
+                .map(|at| replace(&rows[&format!("all/k/n00{at}.txt")], EMPTY_CONTENT_ID, 0))
+                .to_vec(),
+        )
+    });
+    let b = scene.each(&old, "all/k/n003", delete);
+    let span = a.to_seq(b.to);
+    scene.each(&ben, "all/k/n002", |row| {
+        let mut op = replace(row, EMPTY_CONTENT_ID, 0);
+        if let WireOp::Replace { mtime_ms, .. } = &mut op {
+            *mtime_ms = Some(1);
+        }
+        op
+    });
+    let run = scene.answered(&span, "no");
+    assert!(
+        run.text
+            .contains("The mark that its text is its person's own is taken off 2 files"),
+        "{}",
+        run.text
+    );
+    assert!(old.is_marked(&entry(0)), "a no changes nothing");
+    let run = scene.answered(&span, "yes");
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    for at in [0, 1] {
+        assert!(!old.is_marked(&entry(at)), "{at}");
+        assert_eq!(scene.text(&format!("all/k/n00{at}.txt")), format!("k {at}"));
+    }
+    assert!(old.is_marked(&entry(2)), "a file left alone is left alone");
+    assert!(old.is_marked(&entry(3)), "the same bytes, the same mark");
+    assert_eq!(scene.text("all/k/n003.txt"), "k 3");
+}
+
+/// A mark that nobody can take off keeps its file as it is.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn no_other_bytes_under_a_mark_that_stays() {
+    let scene = Scene::new("markstays", &paths(2, "k"));
+    let old = scene.hand("old");
+    let entry = scene.rows(&old)["all/k/n000.txt"].id.clone();
+    old.mark(&entry);
+    let span = scene.each(&old, "all/k/n000", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("yes"), || {
+        relay.deny("files.resource_of");
+    });
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert!(run.text.contains("Still open: 1 file"), "{}", run.text);
+    assert_eq!(scene.text("all/k/n000.txt"), "");
+    relay.up();
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("yes"), || {});
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(scene.text("all/k/n000.txt"), "k 0");
+    assert!(!old.is_marked(&entry));
+}
+
+/// Emptied, then deleted, and the words are gone from the server: the file comes
+/// back empty, and is counted once, as back in part.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_file_back_in_part_is_counted_once() {
+    let scene = Scene::new("part", &paths(4, "part"));
+    let old = scene.hand("old");
+    let words = scene.contents("all/part/");
+    let a = scene.each(&old, "all/part/n00", |row| {
+        replace(row, EMPTY_CONTENT_ID, 0)
+    });
+    let b = scene.burst(
+        &old,
+        &[
+            "all/part/n000.txt",
+            "all/part/n001.txt",
+            "all/part/n002.txt",
+        ],
+    );
+    let span = a.to_seq(b.to);
+    // One is gone before the preview, one between it and the step.
+    scene.fixture.gone(&words["all/part/n000.txt"].0);
+    let run = scene.at_terminal(&scene.new, &span, &[], Act::Say("yes"), || {
+        scene.fixture.gone(&words["all/part/n001.txt"].0);
+    });
+    let (shown, done) = run
+        .text
+        .split_once("changes nothing: yes")
+        .expect("a question");
+    assert!(
+        shown.contains("Back only in part, for something of it stays: 1."),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("all/part/n000.txt: its earlier content was removed"),
+        "{shown}"
+    );
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    assert!(done.contains("Back: 2 files and folders."), "{done}");
+    assert!(
+        done.contains("Back only in part, for something of it stays: 2."),
+        "{done}"
+    );
+    assert!(!done.contains("Left alone"), "{done}");
+    for name in ["n000", "n001"] {
+        let said = format!("all/part/{name}.txt: its earlier content was removed");
+        assert!(done.contains(&said), "{done}");
+        assert_eq!(scene.text(&format!("all/part/{name}.txt")), "");
+    }
+    for at in [2, 3] {
+        assert_eq!(
+            scene.text(&format!("all/part/n00{at}.txt")),
+            format!("part {at}")
+        );
+    }
+}
+
+/// What the running keeper of this computer has not sent yet, as far as it can
+/// be read; and where it cannot, that is said.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn unsent_changes_of_the_other_keeper_keep_their_file() {
+    let scene = Scene::new("elsewhere", &paths(3, "k"));
+    let old = scene.hand("old");
+    let rows = scene.rows(&old);
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let run = scene.answered(&span, "no");
+    assert!(
+        !run.text.contains("keeper on this computer"),
+        "{}",
+        run.text
+    );
+
+    let app = scene.new.app_files();
+    std::fs::create_dir_all(app.join("live-drafts")).expect("its state");
+    std::fs::write(app.join("files-queue.json"), "not a queue").expect("its queue");
+    let run = scene.answered(&span, "no");
+    assert!(run.text.contains("cannot be told"), "{}", run.text);
+
+    let put = |entry: &str| Pending {
+        request_id: "r".to_owned(),
+        drive: scene.drive.clone(),
+        op: PendingOp::Replace {
+            entry_id: entry.to_owned(),
+            expected_revision: "1".to_owned(),
+            parent_id: "p".to_owned(),
+            name: "n".to_owned(),
+        },
+        content_id: EMPTY_CONTENT_ID.to_owned(),
+        size: 0,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: false,
+        landed: false,
+    };
+    let queue = Queue::new(app.join("files-queue.json"));
+    queue
+        .save([&put(&rows["all/k/n001.txt"].id)])
+        .expect("its queue");
+    let draft = stage::sha256(rows["all/k/n002.txt"].id.as_bytes());
+    std::fs::write(app.join(format!("live-drafts/{draft}.json")), "{}").expect("a draft");
+    let before = std::fs::read(app.join("files-queue.json")).expect("its queue");
+    let run = scene.answered(&span, "yes");
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    assert!(run.text.contains("other changes are not seen here"));
+    for name in ["n001", "n002"] {
+        let said = format!("all/k/{name}.txt: keeper on this computer has a change of it");
+        assert!(run.text.contains(&said), "{said}\n{}", run.text);
+        assert_eq!(scene.text(&format!("all/k/{name}.txt")), "");
+    }
+    assert_eq!(scene.text("all/k/n000.txt"), "k 0");
+    let after = std::fs::read(app.join("files-queue.json")).expect("its queue");
+    assert!(before == after, "its state is only read");
+}
+
+/// The list and the preview go by where a file was when it was changed, and name
+/// only the events of this drive.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_file_counts_where_it_was_then() {
+    let scene = Scene::new("then", &paths(12, "k"));
+    let other = Scene::new("later", &paths(12, "o"));
+    let old = scene.hand("old");
+    other.burst(&old, &["all/o/n000.txt"]);
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let last = other.burst(&old, &["all/o/n001.txt"]);
+    // At this revision the server takes such a move only from the device that
+    // wrote the rows last.
+    scene.move_to(&old, "all/k/", &other);
+
+    let list = |of: &Scene| {
+        let run = of
+            .new
+            .files(&["undo-burst", "--drive", &of.drive, "--list"]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        run.text
+    };
+    let words = format!("--from-seq {} --to-seq {}", span.from, span.to);
+    let here = list(&scene);
+    assert!(here.contains("0 deleted, 12 emptied"), "{here}");
+    assert!(here.contains(&words), "{words}\n{here}");
+    assert!(list(&other).contains("times in America/Los_Angeles: 0"));
+
+    let wide = stage::Did {
+        from: span.from - 1,
+        to: last.to,
+    };
+    let run = scene.answered(&wide, "yes");
+    assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
+    let bounds = format!("Its events there: {} to {}.", span.from, span.to);
+    assert!(run.text.contains(&bounds), "{bounds}\n{}", run.text);
+    assert!(run.text.contains("Left alone: 12."), "{}", run.text);
+    assert!(run.text.contains("moved or renamed afterwards"));
+}
+
+/// A file the device made and deleted in the span comes back, named as such.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_file_made_and_deleted_in_the_span_is_named_so() {
+    let scene = Scene::new("made", &paths(2, "k"));
+    let old = scene.hand("old");
+    let first = scene.each(&old, "all/k/n000", delete);
+    scene.write(&old, "all/k/made.txt", "short");
+    let last = scene.burst(&old, &["all/k/made.txt"]);
+    let run = scene.answered(&first.to_seq(last.to), "yes");
+    assert_eq!(run.code, 0, "{}", run.text);
+    let said = "Of these made and deleted in this time: 1\n    all/k/: made.txt";
+    assert!(run.text.contains(said), "{}", run.text);
+    assert_eq!(scene.text("all/k/made.txt"), "short");
+}
+
+/// The command that goes on does not fail on the list the first one wrote.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn the_way_on_leaves_the_list_out() {
+    let scene = Scene::new("wayon", &paths(6, "k"));
+    let before = scene.tree();
+    let old = scene.hand("old");
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    let mut args = scene.args(&span);
+    let file = scene.scratch().join("list.txt");
+    args.extend([
+        "--list-to".to_owned(),
+        file.to_str().expect("a path").to_owned(),
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    relay.down_after(2);
+    let run = new.terminal(&args, Act::Say("yes"), &|| {});
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert!(
+        run.text
+            .contains("Run the same command without --list-to, or with a new file for it"),
+        "{}",
+        run.text
+    );
+    relay.up();
+    let run = new.terminal(&args[..args.len() - 2], Act::Say("yes"), &|| {});
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(scene.tree(), before);
+}
+
+/// How long the preview and the steps of 3,000 events take. Run by itself, with
+/// `cargo test … -- --ignored --nocapture three_thousand`: it is longer than
+/// nextest lets a test be.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts, and minutes"]
+fn three_thousand_events() {
+    let scene = Scene::new("many", &paths(3000, "k"));
+    let before = scene.tree();
+    let old = scene.hand("old");
+    let rows = scene.rows(&old);
+    let files: Vec<_> = rows
+        .values()
+        .filter(|row| row.path.starts_with("all/k/"))
+        .collect();
+    let mut dids = Vec::new();
+    std::thread::scope(|scope| {
+        let lanes: Vec<_> = files
+            .chunks(files.len().div_ceil(8))
+            .map(|chunk| {
+                let old = &old;
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|row| old.sent(vec![replace(row, EMPTY_CONTENT_ID, 0)]))
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        for lane in lanes {
+            dids.extend(lane.join().expect("a lane"));
+        }
+    });
+    let span = stage::Did {
+        from: *dids.iter().min().expect("events"),
+        to: *dids.iter().max().expect("events"),
+    };
+    assert_eq!(dids.len(), 3000);
+    let started = std::time::Instant::now();
+    let run = scene.answered(&span, "no");
+    eprintln!("preview: {:?}", started.elapsed());
+    assert_eq!(run.code, DRY, "{}", run.text);
+    if std::env::var_os("KEEPER_UNDO_BURST_PREVIEW_ONLY").is_some() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let run = scene.answered(&span, "yes");
+    eprintln!("preview and steps: {:?}", started.elapsed());
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(scene.tree(), before);
 }
 
 /// A burst whose files were changed twice, some in one event: every step is
@@ -316,12 +745,14 @@ fn a_run_killed_after_any_step_goes_on() {
         // Kill the first run after `kill_after` steps, and the next after one.
         let run = scene.at_terminal(&scene.new, &span, &[], Act::Kill(kill_after), || {});
         assert_eq!(run.code, -1, "killed: {}", run.text);
+        assert_eq!(scene.new.private_states(), 1, "killed with its state there");
         steps = steps.max(run.of);
         let run = scene.at_terminal(&scene.new, &span, &[], Act::Kill(1), || {});
         if run.code == -1 {
             let run = scene.answered(&span, "yes");
             assert_eq!(run.code, 0, "{}", run.text);
         }
+        assert_eq!(scene.new.private_states(), 0, "the next run removed it");
         assert_eq!(scene.tree(), before, "killed after {kill_after}");
         assert_eq!(scene.undoings(&span), steps, "killed after {kill_after}");
         kill_after += 1;
@@ -576,6 +1007,10 @@ fn a_device_that_set_back_its_own_words_is_not_undone() {
     let first = scene.contents("all/k/");
     let old = scene.hand("old");
     scene.write(&old, "all/k/n000.txt", "its own second");
+    // The same bytes once more, by somebody else, are no version of theirs.
+    scene.each(&scene.hand("ben"), "all/k/", |row| {
+        replace(row, &row.content, row.size)
+    });
     let span = scene.each(&old, "all/k/", |row| {
         let (content, size) = &first[&row.path];
         replace(row, content, *size)
@@ -606,7 +1041,7 @@ fn the_server_decides_who_may() {
     let (head, tree) = (scene.head(), scene.tree());
     for who in ["eve", "rob"] {
         let run = scene.at_terminal(&scene.device(who), &span, &[], Act::Say("yes"), || {});
-        assert_ne!(run.code, 0, "{who}: {}", run.text);
+        assert_eq!(run.code, 2, "{who}: {}", run.text);
         assert!(run.text.contains("forbidden"), "{who}: {}", run.text);
     }
     assert_eq!((scene.head(), scene.tree()), (head, tree));

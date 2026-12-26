@@ -18,7 +18,12 @@ use keeper_files_api::ids::drive_key;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::Kind;
 use keeper_files_api::wire::WireOp;
-use keeper_ports::{Link, ReplicaSpec, Source, StoreSlot};
+use keeper_graph::client::GraphClient;
+use keeper_graph::protocol::change::ChangeOp;
+use keeper_graph::protocol::okf::WRITTEN;
+use keeper_hq_client::databases;
+use keeper_ports::server::ServerUrl;
+use keeper_ports::{Link, Replica, ReplicaSpec, RowOp, Source, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_replica::SyncularReplica;
 use serde_json::{json, Value};
@@ -29,6 +34,14 @@ const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
 const LIMIT: Duration = Duration::from_secs(60);
 const TOKEN: &str = "UNDO_BURST_TOKEN";
 
+pub fn sha256(bytes: &[u8]) -> String {
+    let mut digest = String::new();
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
 fn ulid() -> String {
     ulid::Ulid::new().to_string()
 }
@@ -36,6 +49,7 @@ fn ulid() -> String {
 #[derive(Clone)]
 pub struct Fixture {
     pub url: String,
+    control: String,
     domain: String,
     devices: Value,
 }
@@ -52,9 +66,23 @@ impl Fixture {
         );
         Self {
             url,
+            control: all["control"].as_str().expect("control").to_owned(),
             domain: all["domain"].as_str().expect("domain").to_owned(),
             devices: all["devices"].clone(),
         }
+    }
+
+    /// Content `id` is removed on the server, as an old version is in time.
+    pub fn gone(&self, id: &str) {
+        let mut line = std::net::TcpStream::connect(&self.control).expect("the fixture");
+        write!(
+            line,
+            "GET /?gone={id} HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n"
+        )
+        .expect("the fixture");
+        let mut answer = String::new();
+        line.read_to_string(&mut answer).expect("the fixture");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{id}: {answer}");
     }
 
     fn device(&self, name: &str) -> Device {
@@ -119,6 +147,79 @@ impl Device {
         self.state.path()
     }
 
+    /// Where a keeper with a window would keep its data on this computer.
+    fn app_home(&self) -> PathBuf {
+        self.state.path().join("data")
+    }
+
+    /// That keeper's files state of the domain.
+    pub fn app_files(&self) -> PathBuf {
+        let server = ServerUrl::parse(&self.url).expect("a url").expect("a url");
+        let data = self.app_home().join("dev.tgorka.keeper");
+        databases::files_state(&data, &server, &self.domain, &self.actor)
+    }
+
+    /// The states runs of the command keep to themselves that are there now.
+    pub fn private_states(&self) -> usize {
+        std::fs::read_dir(self.state.path())
+            .expect("the state")
+            .flatten()
+            .filter(|found| {
+                found
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("undo-burst-")
+            })
+            .count()
+    }
+
+    fn replica_file(&self) -> PathBuf {
+        self.state.path().join(format!("{}.sqlite", self.domain))
+    }
+
+    /// Leave a commit in this device's own replica that waits to be sent.
+    pub fn leave_a_commit(&self) {
+        let replica = SyncularReplica::open(ReplicaSpec {
+            database: self.domain.clone(),
+            path: self.replica_file(),
+            client_id: Some(self.client.clone()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("the replica");
+        let row = json!({
+            "id": ulid(), "session_id": "local.1", "page_key": "local.1/2026-10",
+            "role": "person", "body": "waits", "created_at_ms": 1_792_000_000_000_i64,
+            "author_actor": self.actor, "author_client": self.client,
+        });
+        let Value::Object(values) = row else {
+            unreachable!("an object")
+        };
+        let source: Arc<dyn Replica> = Arc::new(replica);
+        source
+            .mutate(vec![RowOp::Upsert {
+                table: "messages".to_owned(),
+                values,
+                base_version: None,
+            }])
+            .expect("a commit");
+        source.close();
+        source.join();
+        assert_eq!(self.waiting_commits(), 1);
+    }
+
+    /// How many commits of this device's own replica wait.
+    pub fn waiting_commits(&self) -> i64 {
+        rusqlite::Connection::open(self.replica_file())
+            .and_then(|db| {
+                db.query_row("SELECT count(*) FROM _syncular_outbox", [], |row| {
+                    row.get(0)
+                })
+            })
+            .expect("the outbox")
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         command
@@ -131,6 +232,7 @@ impl Device {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.state.path())
+            .env("XDG_DATA_HOME", self.app_home())
             .env("TZ", "America/Los_Angeles")
             .env(TOKEN, &self.token);
         command
@@ -178,8 +280,8 @@ impl Device {
         let mut child = self
             .command(args)
             .stdin(slave.try_clone().expect("the pty"))
-            .stdout(slave)
-            .stderr(Stdio::null())
+            .stdout(slave.try_clone().expect("the pty"))
+            .stderr(slave)
             .spawn()
             .expect("keeper-cli runs");
         let mut master = File::from(master);
@@ -295,6 +397,53 @@ impl Hand {
         .expect("files")
         .with_receipt_wait(LIMIT);
         Self { source, files, dir }
+    }
+
+    /// One event made of `ops`, whose revisions stand; its number.
+    pub fn sent(&self, ops: Vec<WireOp>) -> u64 {
+        let done = self
+            .files
+            .change_as(&ops, &ulid(), &ulid())
+            .expect("a change");
+        done.seq.expect("a number").parse().expect("a number")
+    }
+
+    /// Make the note of file `entry`, marked as its person's own words.
+    pub fn mark(&self, entry: &str) {
+        let client = GraphClient::new(self.source.clone());
+        let node = json!({
+            "$locator": {
+                "kind": "internal", "management": "managed",
+                "locator": format!("files:{}/{entry}", self.source.database),
+                "selector": null, "version": null, "format": null,
+            },
+            WRITTEN: true,
+        });
+        let Value::Object(properties) = node else {
+            unreachable!("an object")
+        };
+        let change = client
+            .change(
+                vec![ChangeOp::CreateNode {
+                    id: ulid(),
+                    kind: "Resource".to_owned(),
+                    title: "a note".to_owned(),
+                    description: None,
+                    properties,
+                }],
+                None,
+            )
+            .expect("a change");
+        let done = client.apply(&change).expect("an answer");
+        assert!(self.is_marked(entry), "{done:?}");
+    }
+
+    pub fn is_marked(&self, entry: &str) -> bool {
+        let client = GraphClient::new(self.source.clone());
+        let found = client.resource_of(entry).expect("the note");
+        let id = found[0]["node_id"].as_str().expect("a note").to_owned();
+        let node = client.get_node(&id, true).expect("the note").expect("it");
+        node.image["properties"].get(WRITTEN) == Some(&json!(true))
     }
 
     /// Every event after `after`.
@@ -660,6 +809,26 @@ impl Scene {
         });
     }
 
+    /// `hand` moves every file whose path begins with `under` into the folder
+    /// `all` of another drive.
+    pub fn move_to(&self, hand: &Hand, under: &str, other: &Self) {
+        let to = other.rows(hand)["all"].id.clone();
+        self.change(hand, |rows| {
+            Some(
+                rows.values()
+                    .filter(|row| !row.dir && row.path.starts_with(under))
+                    .map(|row| WireOp::Move {
+                        id: row.id.clone(),
+                        expected_revision: row.revision.clone(),
+                        parent_id: to.clone(),
+                        name: row.path.replace('/', "-"),
+                        provenance: None,
+                    })
+                    .collect(),
+            )
+        });
+    }
+
     pub fn rename(&self, hand: &Hand, path: &str, name: &str) -> u64 {
         let (parent, _) = path.rsplit_once('/').expect("a file in a folder");
         self.change(hand, |rows| {
@@ -743,7 +912,7 @@ impl Scene {
 
     // ------------------------------------------------------- the command
 
-    fn args(&self, did: &Did) -> Vec<String> {
+    pub fn args(&self, did: &Did) -> Vec<String> {
         [
             "undo-burst",
             "--drive",

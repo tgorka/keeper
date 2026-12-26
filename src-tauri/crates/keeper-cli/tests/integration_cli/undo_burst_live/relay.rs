@@ -14,6 +14,8 @@ struct Told {
     /// Requests that changed something and were carried.
     asked: usize,
     losing: HashSet<usize>,
+    /// A question that is never carried.
+    denied: Option<&'static str>,
     lost: usize,
     open: Vec<TcpStream>,
 }
@@ -58,11 +60,17 @@ impl Relay {
         let mut told = self.told.lock().expect("told");
         told.down = false;
         told.after = None;
+        told.denied = None;
     }
 
     /// Carry the changes with these numbers (from 1) and lose their answers.
     pub fn lose(&self, numbers: &[usize]) {
         self.told.lock().expect("told").losing = numbers.iter().copied().collect();
+    }
+
+    /// Carry no request that names `operation` any more.
+    pub fn deny(&self, operation: &'static str) {
+        self.told.lock().expect("told").denied = Some(operation);
     }
 
     pub fn lost(&self) -> usize {
@@ -80,7 +88,11 @@ fn cut(told: &mut Told) {
 fn changes(bytes: &[u8]) -> bool {
     [&b"files.reverse"[..], b"files.change"]
         .iter()
-        .any(|name| bytes.windows(name.len()).any(|at| at == *name))
+        .any(|name| names(bytes, name))
+}
+
+fn names(bytes: &[u8], name: &[u8]) -> bool {
+    bytes.windows(name.len()).any(|at| at == name)
 }
 
 fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
@@ -99,6 +111,11 @@ fn carry(client: TcpStream, upstream: TcpStream, told: &Arc<Mutex<Told>>) {
         let mut bytes = vec![0_u8; 1 << 16];
         while let Ok(read) = from.read(&mut bytes) {
             if read == 0 {
+                break;
+            }
+            let denied = shared.lock().expect("told").denied;
+            if denied.is_some_and(|name| names(&bytes[..read], name.as_bytes())) {
+                let _ = from.shutdown(Shutdown::Both);
                 break;
             }
             if changes(&bytes[..read]) {

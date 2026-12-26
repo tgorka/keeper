@@ -60,6 +60,22 @@ fn a_span_has_two_ends() {
 }
 
 #[test]
+fn a_time_goes_by_whole_seconds() {
+    for at in [
+        "2026-12-20T12:00:00.900Z",
+        "2026-12-20T12:00:00.000Z",
+        "2026-12-20 12:00:00.5",
+    ] {
+        let args = ["--device", "d", "--from", "2026-12-20 10:00", "--to", at];
+        let said = refused(&args);
+        assert!(
+            said.contains("--to: ") && said.contains("write it"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
 fn an_hour_that_came_twice_or_never_is_refused() {
     let to = ["--to", "2026-11-02 10:00", "--device", "d"];
     for (from, why) in [
