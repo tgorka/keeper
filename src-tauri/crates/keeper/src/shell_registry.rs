@@ -283,6 +283,7 @@ fn flag_of(capabilities: &CapabilitiesVm, flag: CapabilityFlag) -> bool {
         CapabilityFlag::Notes => capabilities.notes,
         CapabilityFlag::OverlayTitleBar => capabilities.overlay_title_bar,
         CapabilityFlag::Transcription => capabilities.transcription,
+        CapabilityFlag::CompanionInside => capabilities.companion_inside,
     }
 }
 

@@ -35,11 +35,12 @@ pub enum CapabilityFlag {
     Notes,
     OverlayTitleBar,
     Transcription,
+    CompanionInside,
 }
 
 impl CapabilityFlag {
     /// Every flag, in `CapabilitiesVm`'s field order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::TrayIcon,
         Self::GlobalHotkey,
         Self::LaunchAtLogin,
@@ -52,6 +53,7 @@ impl CapabilityFlag {
         Self::Notes,
         Self::OverlayTitleBar,
         Self::Transcription,
+        Self::CompanionInside,
     ];
 }
 
