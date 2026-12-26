@@ -14,13 +14,11 @@ import { CompanionBar, detach } from "./companion-bar";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import "./companion-view.css";
 import { startNew, useCompanionKeys } from "./keys";
+import { goRound, RAIL, type Region } from "./regions";
 import { useNotice } from "./sidebar/acts";
 import { AgentsSidebar, type AgentsSidebarHandle } from "./sidebar/agents-sidebar";
 import { showList } from "./sidebar/list-state";
 import { NoticeLine } from "./sidebar/notice-line";
-
-const RAIL = "nav[data-companion-menu]";
-const ENTRY = "[data-slot='companion-entry']";
 
 /** One that begins to need the person is said once, politely: nothing else moves. */
 function Announced() {
@@ -130,51 +128,30 @@ export default function CompanionView() {
   }, [asked, toNeeds]);
 
   /** Rail, then list or bar, then client, and round again; what is not there is passed over. */
-  const regions = useCallback(
-    () => [
-      {
-        holds: () => document.querySelector(RAIL)?.contains(document.activeElement) === true,
-        enter: () => {
-          const entry = document.querySelector<HTMLElement>(ENTRY);
-          entry?.focus();
-          return entry !== null;
-        },
+  const regions = useRef<readonly Region[]>([
+    RAIL,
+    {
+      holds: () => middle.current?.contains(document.activeElement) === true,
+      enter: () => {
+        if (sidebar.current === null) toggle.current?.focus();
+        else sidebar.current.focus();
+        return true;
       },
-      {
-        holds: () => middle.current?.contains(document.activeElement) === true,
-        enter: () => {
-          if (sidebar.current === null) toggle.current?.focus();
-          else sidebar.current.focus();
-          return true;
-        },
-      },
-      {
-        holds: () => slot.current?.holds() === true,
-        enter: () => slot.current?.enter() === true,
-      },
-    ],
-    [],
-  );
-  const goRound = useCallback(
-    (from: number | null, back: boolean) => {
-      const all = regions();
-      const at = from ?? all.findIndex(({ holds }) => holds());
-      for (let step = 1; step <= all.length; step += 1) {
-        const next = (at + (back ? -step : step) + 2 * all.length) % all.length;
-        if (all[next].enter()) return;
-      }
     },
-    [regions],
-  );
+    {
+      holds: () => slot.current?.holds() === true,
+      enter: () => slot.current?.enter() === true,
+    },
+  ]).current;
   const left = useCompanionInside((s) => s.left);
   const heard = useRef(left);
   useEffect(() => {
-    if (left !== heard.current && left !== null) goRound(2, left.back);
+    if (left !== heard.current && left !== null) goRound(regions, left.back, 2);
     heard.current = left;
-  }, [left, goRound]);
+  }, [left, regions]);
 
   useCompanionKeys({
-    round: (back) => goRound(null, back),
+    round: (back) => goRound(regions, back),
     b: () => foldCompanion(!folded, narrow),
     o: detach,
     t: startNew,

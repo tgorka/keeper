@@ -1,0 +1,132 @@
+/* The conversation on the map's stone (D-122): keeper's bar on the rock's crest, and what the client is laid
+ * over. The river's colours are one in both themes, and so is what keeper says there. */
+.place-drawn .journey-face {
+  gap: 0;
+}
+.stone-bar {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 46px;
+  border-radius: 10px 10px 0 0;
+  padding-inline: 14px 8px;
+  container-type: inline-size;
+}
+.stone-title {
+  flex: 0 1 auto;
+  min-width: 3ch;
+  overflow: hidden;
+  border-radius: 5px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  outline: none;
+}
+.stone-title:focus-visible {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: 2px;
+}
+.companion-bar .stone-count {
+  border-color: transparent;
+  background: none;
+}
+.stone-count svg {
+  color: var(--river-lantern);
+}
+/* In sight while keeper's bar has the keyboard, in the room the title leaves; the title is cut last. */
+.stone-hint {
+  flex: 1 100000 0;
+  min-width: 0;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--river-edge-contains) 80%, var(--river-jade));
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0;
+}
+.stone-bar:focus-within .stone-hint {
+  opacity: 1;
+}
+/* The key is written where there is room for it beside the title; it is said either way. */
+@container (max-width: 860px) {
+  .stone-bar .companion-key {
+    display: none;
+  }
+}
+
+.stone-slot {
+  --background: var(--place-dark);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-on-lantern);
+  --foreground: var(--river-edge-contains);
+  --muted-foreground: color-mix(in srgb, var(--river-edge-contains) 80%, var(--river-jade));
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  color: var(--foreground);
+}
+
+.stone-links {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px;
+  background: var(--place-dark);
+}
+.stone-links ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.stone-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 15px;
+  text-align: start;
+}
+.stone-link:hover {
+  background: var(--river-row-selected);
+}
+.stone-link:focus-visible {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: -2px;
+}
+.stone-link :is(svg, .stone-link-icon) {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--river-lantern);
+}
+.stone-link-verb,
+.stone-link-detail {
+  flex: none;
+  max-width: 34%;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.stone-link-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.stone-link-detail {
+  margin-inline-start: auto;
+}

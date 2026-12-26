@@ -112,6 +112,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Ways back", module: /\/graph-journey\/places\/ways-back\.tsx$/ },
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "Pinned conversation", module: /\/src\/lib\/places\/pinned-companion\.tsx$/ },
+  { name: "The conversation's stone", module: /\/src\/lib\/places\/conversation\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
@@ -143,6 +144,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/places\/(recordings|logs|sync|old-versions|rooms)-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
+  // T3 Code's client on the river's stone, under keeper's bar (D-122).
+  /\/src\/components\/agents-inside\/stone-face\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).
