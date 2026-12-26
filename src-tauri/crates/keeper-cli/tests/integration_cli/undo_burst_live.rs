@@ -476,7 +476,7 @@ fn a_name_in_another_form_is_in_the_way() {
     let run = scene.answered(&span, "yes");
     assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
     assert!(
-        run.text.contains("something newer has its name"),
+        run.text.contains("something newer has its name: ZAz"),
         "{}",
         run.text
     );
