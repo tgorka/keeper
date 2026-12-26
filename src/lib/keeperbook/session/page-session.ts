@@ -36,7 +36,7 @@ import {
 } from "../types";
 import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
-import { type FollowLink, followStatus, OFFLINE_AFTER_MS } from "./link";
+import { type FollowLink, followStatus, type Link, OFFLINE_AFTER_MS } from "./link";
 import { pageMap } from "./on-the-map";
 import {
   type CacheReads,
@@ -244,7 +244,7 @@ export class Page {
   private offline = false;
   private wasOffline = false;
   /** Whether this device is linked with the page's server, as keeper says; `null` while nobody knows. */
-  private linked: boolean | null = null;
+  private linked: Link = null;
   private unfollow: (() => void) | null = null;
   private linkGone: ReturnType<typeof setTimeout> | null = null;
   private overLive = false;
@@ -471,6 +471,7 @@ export class Page {
       late:
         this.live === null &&
         (this.noPlace || (!this.liveHere && performance.now() - this.othersMs < TIMES.others)),
+      waits: this.waits,
     };
   }
 
@@ -523,6 +524,7 @@ export class Page {
       next.notice === was.notice &&
       next.message === was.message &&
       next.late === was.late &&
+      next.waits === was.waits &&
       JSON.stringify(next.peers) === JSON.stringify(was.peers);
     if (same) return;
     this.told = next;
@@ -1529,17 +1531,27 @@ export class Page {
     });
   }
 
-  private hearLink(now: boolean | null): void {
+  private hearLink(now: Link): void {
     if (now === this.linked || this.closed) return;
-    const back = this.linked === false && now === true;
+    const was = this.linked;
+    // The server answers again, or all of the drive is here now.
+    const back =
+      (now === true && was !== null) || (now === "reading" && (was === false || was === "apart"));
     this.linked = now;
     if (now === false && this.hasUnsent) this.wasOffline = true;
     this.tell();
     if (back) void this.look();
   }
 
+  /** Whether the page is with this device alone for now, whatever the reason. */
   private get isOffline(): boolean {
-    return this.offline || this.linked === false;
+    if (this.offline || this.linked === false) return true;
+    return this.waits && this.live === null && this.hasUnsent;
+  }
+
+  /** The drive is still being read here, or no server is asked: what this device's core calls offline then is not. */
+  private get waits(): boolean {
+    return this.linked === "reading" || this.linked === "apart";
   }
 
   private readonly onOnline = (): void => {

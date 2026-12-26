@@ -256,4 +256,6 @@ export interface PageSessionState {
   readonly message: string | null;
   /** What others write comes a little later: this page has no live place, or the server has none. */
   readonly late?: boolean;
+  /** With `offline`: no server is out of reach. This device still reads the drive, or is not linked with a server at all. */
+  readonly waits?: boolean;
 }

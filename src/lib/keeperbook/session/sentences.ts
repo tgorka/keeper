@@ -40,7 +40,7 @@ export function lampWords(state: PageSessionState): string | null {
     case "unsaved":
       return "Saving…";
     case "offline":
-      return "Offline · Saved on this device";
+      return state.waits === true ? "Saved on this device" : "Offline · Saved on this device";
     case "read_only":
       return "Read only";
     case "saved":

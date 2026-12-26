@@ -26,6 +26,8 @@ export function ipc(real: object) {
       return "status";
     }),
     hqStatusUnsubscribe: vi.fn(async () => {}),
+    hqDomainsSubscribe: vi.fn(async () => "domains"),
+    hqDomainsUnsubscribe: vi.fn(async () => {}),
   };
 }
 

@@ -13,8 +13,8 @@ export const NAME_MISSING = "Enter a name.";
 export const NAME_TAKEN = "This name is already in use.";
 export const NAME_REFUSED = "This name can’t be used.";
 export const SHELF_OFFLINE = "Offline · Showing what is on this device";
-/** Offline before anything of the drive was read. */
-export const SHELF_NOT_HERE = "Offline · This drive isn’t on this device yet.";
+/** Before anything of the drive was read, whether its server is silent or the reading goes on. */
+export const SHELF_NOT_HERE = "This drive isn’t on this device yet.";
 export const SHELF_UNREAD = "Couldn’t read this drive.";
 /** Below a page that keeper kept because two versions of it clashed. */
 export const CONFLICT_COPY = "Second version. This page was changed in two places at once.";
@@ -47,9 +47,11 @@ export const PAGE_STATES: Readonly<
 > = {
   saving: { lamp: "working", words: "Saving…" },
   unsaved: { lamp: "working", words: "Syncing…" },
-  offline: { lamp: "idle", words: "Offline · Saved on this device" },
+  offline: { lamp: "idle", words: "Saved on this device" },
   failed: { lamp: "fault", words: "Couldn’t save on this device." },
 };
+/** The same of a page the drive does not have while its server does not answer. */
+export const PAGE_OFFLINE = { lamp: "idle", words: "Offline · Saved on this device" } as const;
 
 const plain = (text: string) =>
   text

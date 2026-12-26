@@ -68,7 +68,8 @@ async function isLinked(domain: string, follow: FollowLink): Promise<boolean> {
       const now = linked(domain);
       if (now === null) return;
       clearTimeout(timer);
-      resolve(now);
+      // Of a drive that is still being read nobody can say here what its graph lacks.
+      resolve(now === true);
     });
   });
   try {

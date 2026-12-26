@@ -17,6 +17,7 @@ import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inkColor } from "@/lib/keeperbook/page-style";
+import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type {
   PageView,
@@ -673,6 +674,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
+  const hereWords = saveState === "offline" ? lampWords(state) : null;
   // What the session has to tell comes first; the page's own waits behind it.
   const said = pageNotice(state);
   const told =
@@ -692,8 +694,8 @@ function OpenPage(props: KeeperbookPageProps) {
       : { ...found, actions: found.actions.filter(can) };
 
   useEffect(() => {
-    if (saveState === "offline") say("Offline · Saved on this device");
-  }, [saveState, say]);
+    if (hereWords !== null) say(hereWords);
+  }, [hereWords, say]);
 
   /** Runs what a button promises; when it fails, the page says so and stays as it is. */
   const attempt = async (work: () => void | Promise<void>) => {

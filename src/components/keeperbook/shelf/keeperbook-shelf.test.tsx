@@ -276,7 +276,9 @@ describe("what lies on the shelf", () => {
       page("Alone (2)", 1, { conflictCopy: true }),
     ];
     await show(shelf);
-    expect(tile("Alone")).toHaveAccessibleName(/Offline · Saved on this device/);
+    // Its server may well be there: that the drive does not have it yet is no sign.
+    expect(tile("Alone")).toHaveAccessibleName(/Saved on this device/);
+    expect(tile("Alone")).not.toHaveAccessibleName(/Offline/);
     expect(tile("Alone (2)")).toHaveAccessibleName(
       /Second version\. This page was changed in two places at once\./,
     );
@@ -288,7 +290,7 @@ describe("a new page", () => {
     const shelf = filled();
     shelf.pages = () => Promise.reject(new ShelfFailure("offline", "no network"));
     const { onOpenPage } = await show(shelf);
-    expect(await screen.findByText("Offline · This drive isn’t on this device yet.")).toBeVisible();
+    expect(await screen.findByText("This drive isn’t on this device yet.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "New page" }));
     await waitFor(() => expect(onOpenPage).toHaveBeenCalled());
   });

@@ -94,6 +94,21 @@ describe("a page closed without a connection", () => {
     expect(followers).toBe(0);
   });
 
+  it("goes where the server answers and no link comes to stand, as behind a wall that lets no socket through", async () => {
+    start();
+    lineGoes();
+    await drawnOffline("p1", "mine");
+    drive.calls.length = 0;
+    tell(() => "apart");
+    await pass(5 * MINUTE);
+    expect(drive.calls).toEqual([]);
+    drive.back();
+    tell(() => "reading");
+    await pass(3_000);
+    expect(text("p1")).toContain(stroke("mine"));
+    expect(await state("p1")).toBe("saved");
+  });
+
   it("goes beside what somebody else wrote on it meanwhile", async () => {
     start();
     lineGoes();
