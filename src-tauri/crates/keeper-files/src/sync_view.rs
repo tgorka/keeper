@@ -557,6 +557,7 @@ mod tests {
             refused: refused.map(str::to_owned),
             written: false,
             landed: false,
+            landed_after: None,
         }
     }
 

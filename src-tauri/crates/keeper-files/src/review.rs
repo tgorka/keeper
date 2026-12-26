@@ -16,7 +16,7 @@ use keeper_files_api::reversal::{Preview, PreviewStatus};
 use keeper_files_api::review::{
     DecideItem, DecideReceipt, ProposalsPage, ProposedDetail, UnreviewedPage, PAGE_MAX,
 };
-use keeper_files_api::rows::{Entry, Kind, Outcome, Proposal};
+use keeper_files_api::rows::{Entry, Kind, Op, Operation, Outcome, Proposal};
 use keeper_files_api::wire::{Decision, ProposedChange, Reviewers, WireOp};
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_ports::transfer::DownloadReference;
@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 
 use crate::command::{code_of, refusal, unreachable, Delivered};
 use crate::put::{mtime_ms, place};
-use crate::queue::PendingOp;
+use crate::queue::{Pending, PendingOp};
 use crate::{Files, FilesError, Target};
 
 /// A change a caller asks to apply directly or submit as a proposal.
@@ -628,28 +628,54 @@ impl Files {
     /// Reverse `event_id` through `files.reverse`. A file that gets other bytes
     /// by it loses the mark that its text is its person's own, before they go
     /// and once more after, as in [`Files::restore`]; nothing is sent while one
-    /// stays.
+    /// stays. Per-target cleanup obligations are persisted before sending so a
+    /// lost response, timeout or slow server commit never drops mark cleanup.
     ///
     /// # Errors
     /// The server's refusal; [`FilesError::Marked`] when a mark stays,
     /// [`FilesError::Offline`] when nobody could tell or the server was not
-    /// reached, and [`FilesError::Unanswered`] when it may have been done.
+    /// reached, [`FilesError::Unanswered`] when it may have been done, and
+    /// [`FilesError::Row`] on a mismatched or empty preview.
     pub fn reverse(&self, event_id: &str) -> Result<Committed, FilesError> {
         let _queue_guard = self.lock_queue();
         // What the server would write says which files get other bytes.
         let preview = self.preview_reversal(event_id)?;
-        let given: Vec<&WireOp> = preview
-            .plan
-            .iter()
-            .filter(|op| matches!(op, WireOp::Replace { .. }))
-            .collect();
-        if !given.is_empty() && preview.status != PreviewStatus::Ready {
-            // Refused as it stands, so no mark is taken for it. It is not sent
-            // either: were it accepted by now, the bytes would go under the mark.
+        if preview.target_event_id != event_id {
+            return Err(FilesError::Row(format!(
+                "files.preview_reversal: target {} does not match {event_id}",
+                preview.target_event_id
+            )));
+        }
+        if preview.status != PreviewStatus::Ready {
+            // Refused as it stands, so no mark is taken and nothing is sent.
             return Err(FilesError::Refused {
                 code: preview.code.unwrap_or(Code::InvalidChange),
                 detail: preview.detail,
             });
+        }
+        if preview.plan.is_empty() {
+            return Err(FilesError::Row(
+                "files.preview_reversal: ready preview has an empty plan".to_owned(),
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut given: Vec<&WireOp> = Vec::new();
+        for op in &preview.plan {
+            let WireOp::Replace {
+                id,
+                expected_revision,
+                content_id,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            if self.keeps_same_content(event_id, id, expected_revision, content_id) {
+                continue;
+            }
+            if seen.insert(id.as_str()) {
+                given.push(op);
+            }
         }
         for op in &given {
             if !self.take_mark(op.id())? {
@@ -658,46 +684,141 @@ impl Files {
                 ));
             }
         }
-        let done = self.reverse_as(event_id, &ulid::Ulid::new().to_string())?;
-        for op in given {
-            let WireOp::Replace {
-                id,
-                expected_revision,
-                content_id,
-                size,
-                mtime_ms,
-                ..
-            } = op
-            else {
-                continue;
-            };
-            // Another device may have marked it since it was asked.
-            if matches!(self.take_mark(id), Ok(true)) {
-                continue;
+        let request_id = ulid::Ulid::new().to_string();
+        let obligations: Vec<Pending> = given
+            .iter()
+            .filter_map(|op| {
+                let WireOp::Replace {
+                    id,
+                    expected_revision,
+                    content_id,
+                    size,
+                    mtime_ms,
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                let (drive, parent_id, name) = match self.entry(id).ok().flatten() {
+                    Some(entry) => {
+                        let drive = self
+                            .path_of(&entry)
+                            .map(|(drive, _)| drive)
+                            .unwrap_or_default();
+                        (drive, entry.parent_id, entry.name)
+                    }
+                    None => (String::new(), String::new(), id.clone()),
+                };
+                Some(Self::staged_obligation(
+                    drive,
+                    PendingOp::Replace {
+                        entry_id: id.clone(),
+                        expected_revision: expected_revision.clone(),
+                        parent_id,
+                        name,
+                    },
+                    ("files.reverse", &request_id),
+                    ulid::Ulid::new().to_string(),
+                    (content_id, *size, *mtime_ms),
+                ))
+            })
+            .collect();
+        self.stage_landed(&obligations)?;
+        let retire = || {
+            let ids: Vec<String> = obligations.iter().map(|ob| ob.request_id.clone()).collect();
+            if let Err(error) = self.retire_staged(&ids) {
+                tracing::warn!(%error, "files.reverse: staged cleanup retirement deferred");
             }
-            let (drive, parent_id, name) = match self.entry(id).ok().flatten() {
-                Some(entry) => {
-                    let drive = self
-                        .path_of(&entry)
-                        .map(|(drive, _)| drive)
-                        .unwrap_or_default();
-                    (drive, entry.parent_id, entry.name)
-                }
-                None => (String::new(), String::new(), id.clone()),
-            };
-            self.keep_landed(
-                drive,
-                PendingOp::Replace {
-                    entry_id: id.clone(),
-                    expected_revision: expected_revision.clone(),
-                    parent_id,
-                    name,
+        };
+        let done = match self.deliver(
+            "files.reverse",
+            &request_id,
+            json!({ "event_id": event_id }),
+        )? {
+            // Ambiguous outcome: keep staged obligations for `flush` to
+            // reconcile against `files_receipts` under `request_id`.
+            Delivered::Unreached => {
+                return Err(FilesError::Offline(
+                    "files.reverse could not reach server".to_owned(),
+                ));
+            }
+            Delivered::Unseen => return Err(FilesError::Unanswered(request_id)),
+            Delivered::Receipt(row) => match row.outcome {
+                Outcome::Accepted => Committed {
+                    request_id,
+                    event_id: row.event_id,
+                    seq: row.seq,
                 },
-                ulid::Ulid::new().to_string(),
-                (content_id, *size, *mtime_ms),
-            )?;
-        }
+                Outcome::Conflict => {
+                    retire();
+                    return Err(FilesError::Refused {
+                        code: Code::Conflict,
+                        detail: row.detail,
+                    });
+                }
+                Outcome::Rejected => {
+                    retire();
+                    return Err(refusal(row.reason.as_deref(), row.detail));
+                }
+                Outcome::Proposed => {
+                    retire();
+                    return Err(FilesError::Row(
+                        "files.reverse receipt outcome proposed".to_owned(),
+                    ));
+                }
+            },
+        };
+        self.finish_staged(&obligations)?;
         Ok(done)
+    }
+
+    /// Whether authoritative `files.history` establishes that reversing
+    /// `expected_revision` of `entry_id` in `event_id` keeps the file's
+    /// content bytes identical (`before_content_id == after_content_id ==
+    /// content_id`). Unknown or unreadable history returns `false`
+    /// (conservative).
+    fn keeps_same_content(
+        &self,
+        event_id: &str,
+        entry_id: &str,
+        expected_revision: &str,
+        content_id: &str,
+    ) -> bool {
+        let filter = HistoryFilter {
+            entity_id: Some(entry_id.to_owned()),
+            ..HistoryFilter::default()
+        };
+        let mut after = "0".to_owned();
+        loop {
+            let Ok(page) = self.history(&HistoryParams {
+                version: 1,
+                after: after.clone(),
+                limit: LIMIT_MAX,
+                filter: filter.clone(),
+            }) else {
+                return false;
+            };
+            if let Some(item) = page.events.iter().find(|item| item.event.id == event_id) {
+                let replaces: Vec<&Op> = item
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        op.entity_id == entry_id
+                            && op.operation == Operation::Replace
+                            && op.after_revision.as_deref() == Some(expected_revision)
+                    })
+                    .collect();
+                return !replaces.is_empty()
+                    && replaces.iter().all(|op| {
+                        op.before_content_id.as_deref() == Some(content_id)
+                            && op.after_content_id.as_deref() == Some(content_id)
+                    });
+            }
+            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+                return false;
+            }
+            after = page.scanned_through;
+        }
     }
 
     /// [`Files::reverse`] under a request id of the caller's (a ULID): sent again

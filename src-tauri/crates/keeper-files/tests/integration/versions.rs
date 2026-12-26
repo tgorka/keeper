@@ -5,23 +5,30 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use keeper_accounts_api::Role;
 use keeper_files::local::Probes;
 use keeper_files::writeback::WriteBack;
 use keeper_files::{Copied, Files, FilesError, Layout, Restored, Target};
+use keeper_files_api::caller::Caller;
+use keeper_files_api::names::FileMode;
 use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::OriginClass;
 use keeper_files_api::versions::{FileVersion, VersionChange};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_ports::written::{MarkStays, WrittenMarks};
-use keeper_ports::{Replica, StoreSlot};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+    ReplicaState, RowOp, RowWrites, Source, StoreSlot, Unit, UploadRefusal, WindowBase,
+    WindowState,
+};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_testkit::files::{FilesReplica, FilesServer};
 use keeper_testkit::store::StandIn;
+use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
 const DOMAIN: &str = "alpha";
@@ -67,6 +74,90 @@ impl World {
     fn save(&self, actor: &str, id: &str, body: &[u8]) {
         let cid = self.store.seed(body);
         self.server.replace_file(actor, id, &cid, body.len() as u64);
+    }
+
+    /// Replace only file `id`'s mode without changing its bytes; returns the
+    /// committed event's id.
+    fn replace_mode(&self, actor: &str, id: &str, mode: FileMode) -> String {
+        let entry = self.server.entry(id).expect("the file");
+        let cid = entry.content_id.expect("content");
+        let size = entry.size.expect("size");
+        let params = json!({
+            "version": 1,
+            "request_id": ulid::Ulid::new().to_string(),
+            "context_id": null,
+            "payload": {
+                "operation": {
+                    "op": "replace",
+                    "id": id,
+                    "expected_revision": entry.revision,
+                    "content_id": cid,
+                    "size": size,
+                    "mode": mode,
+                }
+            }
+        });
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        self.server
+            .apply(&caller, "seed", "files.put", params)
+            .expect("replace_mode");
+        self.server.events().last().expect("event").0.id.clone()
+    }
+
+    /// Replace multiple files in one atomic `files.change` event. Each entry
+    /// specifies `(id, optional new bytes, optional mode)`. Returns the
+    /// committed event's id.
+    #[allow(clippy::type_complexity)]
+    fn replace_many(
+        &self,
+        actor: &str,
+        changes: &[(&str, Option<&[u8]>, Option<FileMode>)],
+    ) -> String {
+        let mut ops = Vec::with_capacity(changes.len());
+        for &(id, body, mode) in changes {
+            let entry = self.server.entry(id).expect("the file");
+            let (cid, size) = match body {
+                Some(bytes) => {
+                    let cid = self.store.seed(bytes);
+                    self.server.add_object(&cid);
+                    (cid, bytes.len() as u64)
+                }
+                None => (
+                    entry.content_id.expect("content"),
+                    entry.size.expect("size"),
+                ),
+            };
+            let mut op = json!({
+                "op": "replace",
+                "id": id,
+                "expected_revision": entry.revision,
+                "content_id": cid,
+                "size": size,
+            });
+            if let Some(mode) = mode {
+                op["mode"] = json!(mode);
+            }
+            ops.push(op);
+        }
+        let params = json!({
+            "version": 1,
+            "request_id": ulid::Ulid::new().to_string(),
+            "context_id": null,
+            "payload": { "operations": ops }
+        });
+        let caller = Caller::Person {
+            actor_id: actor.to_owned(),
+            role: Role::Editor,
+            domain_person: false,
+        };
+        self.server
+            .apply(&caller, "seed", "files.change", params)
+            .expect("replace_many");
+        self.server.events().last().expect("event").0.id.clone()
     }
 
     fn holds(&self, id: &str) -> Vec<u8> {
@@ -569,33 +660,770 @@ fn the_mark_of_a_persons_own_text_goes_before_a_reversal() {
 }
 
 /// A mark that comes with the reversal is kept at until it is off, with nothing
-/// more sent.
+/// more sent — including when the local replica lacks the entry row and across
+/// multi-file reversals.
 #[test]
 fn a_mark_set_during_a_reversal_is_taken_away_later() {
-    /// Off at the first asking, there at the second, off from then on.
-    struct Late(AtomicI64);
-    impl WrittenMarks for Late {
-        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
-            match self.0.fetch_add(1, Ordering::SeqCst) {
-                1 => Err(MarkStays::Waiting),
-                _ => Ok(()),
+    /// Records every `entry_id` asked for, and fails once with `Waiting` on the
+    /// specified `(entry_id, occurrence)` pairs.
+    struct RecordedLate {
+        calls: Mutex<Vec<String>>,
+        wait_on: Vec<(String, usize)>,
+    }
+    impl RecordedLate {
+        fn new(wait_on: Vec<(String, usize)>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                wait_on,
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+    impl WrittenMarks for RecordedLate {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            let mut calls = self.calls.lock().expect("calls");
+            let seen = calls.iter().filter(|id| id.as_str() == entry_id).count();
+            calls.push(entry_id.to_owned());
+            if self
+                .wait_on
+                .iter()
+                .any(|(id, at)| id == entry_id && *at == seen)
+            {
+                Err(MarkStays::Waiting)
+            } else {
+                Ok(())
             }
         }
     }
+
+    // 1. Single-file reversal: exact entry_id + verified 3rd mark call on flush.
     let world = World::new();
     let id = world.file("Idea.md", &[b"one", b"two"]);
-    let dev = device_with(&world, Some(Arc::new(Late(AtomicI64::new(0)))));
+    let marks = Arc::new(RecordedLate::new(vec![(id.clone(), 1)]));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
     dev.files
         .reverse(&newest_event(&dev, &id))
         .expect("reversed");
     assert_eq!(world.holds(&id), b"one");
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone()]);
     let waiting = dev.files.pending().expect("queue");
-    assert!(waiting.len() == 1 && waiting[0].landed, "{waiting:?}");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].landed);
+    assert_eq!(waiting[0].entry_id(), id);
+    assert!(waiting[0].landed_after.is_none());
     let events = world.server.events().len();
     dev.files.flush().expect("flush");
     assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone(), id.clone()]);
     assert_eq!(world.server.events().len(), events);
     assert_eq!(world.holds(&id), b"one");
+
+    // 2. Missing-local-row fallback: fresh replica without files_entries still
+    // persists and retries the landed mark cleanup by entry_id.
+    let world = World::new();
+    let id = world.file("Fresh.md", &[b"one", b"two"]);
+    let event = world.server.events().last().expect("event").0.id.clone();
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.2", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.2") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let marks = Arc::new(RecordedLate::new(vec![(id.clone(), 1)]));
+    let files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    assert!(files.entry(&id).expect("query").is_none());
+    files.reverse(&event).expect("reversed without local row");
+    assert_eq!(world.holds(&id), b"one");
+    let waiting = files.pending().expect("queue");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].landed);
+    assert_eq!(waiting[0].entry_id(), id);
+    let events = world.server.events().len();
+    files.flush().expect("flush");
+    assert!(files.pending().expect("queue").is_empty());
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone(), id.clone()]);
+    assert_eq!(world.server.events().len(), events);
+
+    // 3. Multi-replacement target handling: one target clears immediately while
+    // the other stays queued and clears on flush.
+    let world = World::new();
+    let a = world.file("A.md", &[b"a1"]);
+    let b = world.file("B.md", &[b"b1"]);
+    let event = world.replace_many("ana", &[(&a, Some(b"a2"), None), (&b, Some(b"b2"), None)]);
+    let marks = Arc::new(RecordedLate::new(vec![(a.clone(), 1)]));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files.reverse(&event).expect("reversed both");
+    assert_eq!(world.holds(&a), b"a1");
+    assert_eq!(world.holds(&b), b"b1");
+    let waiting = dev.files.pending().expect("queue");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].landed);
+    assert_eq!(waiting[0].entry_id(), a);
+    assert_eq!(
+        marks.calls().iter().filter(|id| id.as_str() == b).count(),
+        2
+    );
+    let events = world.server.events().len();
+    dev.files.flush().expect("flush");
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(
+        marks.calls().iter().filter(|id| id.as_str() == a).count(),
+        3
+    );
+    assert_eq!(
+        marks.calls().iter().filter(|id| id.as_str() == b).count(),
+        2
+    );
+    assert_eq!(world.server.events().len(), events);
+}
+
+/// A concurrent mark set while `reverse` or `restore` ends in `Unanswered`
+/// (withheld receipt) is never dropped early and is cleared once the receipt
+/// arrives and `flush` reconciles it, without replaying bytes.
+#[test]
+fn a_late_mark_survives_an_unanswered_reversal_and_restore_until_flush() {
+    struct ToggleMarks {
+        marked: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl ToggleMarks {
+        fn new() -> Self {
+            Self {
+                marked: AtomicBool::new(false),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+    impl WrittenMarks for ToggleMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.calls.lock().expect("calls").push(entry_id.to_owned());
+            self.marked.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 1. Files::reverse with withheld receipt -> Unanswered.
+    let world = World::new();
+    let id = world.file("UnseenRev.md", &[b"one", b"two"]);
+    let marks = Arc::new(ToggleMarks::new());
+    let mut dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files = dev.files.with_receipt_wait(Duration::from_millis(60));
+    let event = newest_event(&dev, &id);
+    dev.replica.step_rounds();
+    let req_id = match dev.files.reverse(&event).expect_err("withheld receipt") {
+        FilesError::Unanswered(req_id) => req_id,
+        other => panic!("expected Unanswered, got {other}"),
+    };
+    assert_eq!(world.holds(&id), b"one");
+    let waiting = dev.files.pending().expect("queue");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].landed);
+    assert_eq!(waiting[0].entry_id(), id);
+    let after = waiting[0].landed_after.as_ref().expect("staged obligation");
+    assert_eq!(
+        (after.descriptor.as_str(), after.request_id.as_str()),
+        ("files.reverse", req_id.as_str())
+    );
+
+    // Early flush before receipt arrives must NOT retire the obligation.
+    dev.files.flush().expect("early flush");
+    assert_eq!(dev.files.pending().expect("queue").len(), 1);
+    assert_eq!(marks.calls(), vec![id.clone()]);
+
+    // Late concurrent mark arrives while receipt is still withheld.
+    marks.marked.store(true, Ordering::SeqCst);
+    let events = world.server.events().len();
+    dev.replica.pull();
+    dev.files.flush().expect("reconciling flush");
+    assert!(!marks.marked.load(Ordering::SeqCst), "late mark cleared");
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone()]);
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events, "no replayed bytes");
+
+    // 2. Files::restore with withheld receipt -> Unanswered.
+    let world = World::new();
+    let id = world.file("UnseenRest.md", &[b"one", b"two"]);
+    let marks = Arc::new(ToggleMarks::new());
+    let mut dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files = dev.files.with_receipt_wait(Duration::from_millis(60));
+    dev.replica.step_rounds();
+    let req_id = match dev
+        .files
+        .restore(&at(&id), "1", "2")
+        .expect_err("withheld receipt")
+    {
+        FilesError::Unanswered(req_id) => req_id,
+        other => panic!("expected Unanswered, got {other}"),
+    };
+    assert_eq!(world.holds(&id), b"one");
+    let waiting = dev.files.pending().expect("queue");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].landed);
+    assert_eq!(waiting[0].entry_id(), id);
+    let after = waiting[0].landed_after.as_ref().expect("staged obligation");
+    assert_eq!(
+        (after.descriptor.as_str(), after.request_id.as_str()),
+        ("files.put", req_id.as_str())
+    );
+
+    dev.files.flush().expect("early flush");
+    assert_eq!(dev.files.pending().expect("queue").len(), 1);
+    assert_eq!(marks.calls(), vec![id.clone()]);
+
+    marks.marked.store(true, Ordering::SeqCst);
+    let events = world.server.events().len();
+    dev.replica.pull();
+    dev.files.flush().expect("reconciling flush");
+    assert!(!marks.marked.load(Ordering::SeqCst), "late mark cleared");
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone()]);
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events, "no replayed bytes");
+}
+
+/// A slow server commit (`FilesReplica::slow_next`, returning `Offline` /
+/// `Unanswered` immediately while committing in the background) keeps its
+/// pre-send obligation until the receipt arrives, clears a late concurrent mark
+/// on `flush` when accepted, and retires without stripping a rightful mark when
+/// the slow command ends in conflict.
+#[test]
+fn a_late_mark_survives_a_slow_reversal_and_restore_until_flush() {
+    struct ToggleMarks {
+        marked: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl ToggleMarks {
+        fn new() -> Self {
+            Self {
+                marked: AtomicBool::new(false),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+    impl WrittenMarks for ToggleMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.calls.lock().expect("calls").push(entry_id.to_owned());
+            self.marked.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // 1. Slow accepted Files::reverse (Offline while server commits in background).
+    let world = World::new();
+    let id = world.file("SlowRev.md", &[b"one", b"two"]);
+    let marks = Arc::new(ToggleMarks::new());
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    let event = newest_event(&dev, &id);
+    dev.replica.slow_next(Duration::from_millis(250));
+    match dev.files.reverse(&event).expect_err("slow_next offline") {
+        FilesError::Offline(_) => {}
+        other => panic!("expected Offline, got {other}"),
+    }
+    assert_eq!(world.holds(&id), b"two", "commit still in flight");
+    assert_eq!(dev.files.pending().expect("queue").len(), 1);
+
+    // An immediate flush while the slow commit is still in flight must NOT
+    // retire the obligation early (otherwise the mark set next would survive).
+    dev.files.flush().expect("in-flight flush");
+    assert_eq!(dev.files.pending().expect("queue").len(), 1);
+    assert_eq!(marks.calls(), vec![id.clone()]);
+
+    marks.marked.store(true, Ordering::SeqCst);
+    wait_until("slow reverse commit", || world.holds(&id) == b"one");
+    assert!(marks.marked.load(Ordering::SeqCst));
+    let events = world.server.events().len();
+    dev.files.flush().expect("post-commit flush");
+    assert!(!marks.marked.load(Ordering::SeqCst), "late mark cleared");
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone()]);
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events, "no replayed bytes");
+
+    // 2. Slow accepted Files::restore (Unanswered while server commits in background).
+    let world = World::new();
+    let id = world.file("SlowRest.md", &[b"one", b"two"]);
+    let marks = Arc::new(ToggleMarks::new());
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.replica.slow_next(Duration::from_millis(250));
+    match dev
+        .files
+        .restore(&at(&id), "1", "2")
+        .expect_err("slow_next unanswered")
+    {
+        FilesError::Unanswered(_) => {}
+        other => panic!("expected Unanswered, got {other}"),
+    }
+    assert_eq!(world.holds(&id), b"two");
+    dev.files.flush().expect("in-flight flush");
+    assert_eq!(dev.files.pending().expect("queue").len(), 1);
+    assert_eq!(marks.calls(), vec![id.clone()]);
+
+    marks.marked.store(true, Ordering::SeqCst);
+    wait_until("slow restore commit", || world.holds(&id) == b"one");
+    let events = world.server.events().len();
+    dev.files.flush().expect("post-commit flush");
+    assert!(!marks.marked.load(Ordering::SeqCst), "late mark cleared");
+    assert_eq!(marks.calls(), vec![id.clone(), id.clone()]);
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events, "no replayed bytes");
+
+    // 3. Slow conflicted Files::reverse: once the Conflict receipt arrives,
+    // flush retires the obligation WITHOUT stripping the new writer's mark.
+    let world = World::new();
+    let id = world.file("SlowConflict.md", &[b"one", b"two"]);
+    let marks = Arc::new(ToggleMarks::new());
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    let event = newest_event(&dev, &id);
+    dev.replica.slow_next(Duration::from_millis(250));
+    assert!(matches!(
+        dev.files.reverse(&event),
+        Err(FilesError::Offline(_))
+    ));
+    world.save("bea", &id, b"three");
+    marks.marked.store(true, Ordering::SeqCst);
+    wait_until("conflict receipt retired", || {
+        dev.files.flush().expect("flush");
+        dev.files.pending().expect("queue").is_empty()
+    });
+    assert!(
+        marks.marked.load(Ordering::SeqCst),
+        "refused reversal must not strip rightful mark"
+    );
+    assert_eq!(marks.calls(), vec![id.clone()]);
+    assert_eq!(world.holds(&id), b"three");
+}
+
+/// On a multi-file accepted reversal, a queue-update error never aborts
+/// post-checks for remaining targets; the error is returned only after all
+/// targets have been post-checked, and pre-send obligations preserve recovery.
+#[test]
+fn a_multi_file_reversal_post_checks_every_target_even_if_queue_update_fails() {
+    struct BreakQueueOnFirstPost {
+        queue_file: std::path::PathBuf,
+        saved_queue: Mutex<Option<Vec<u8>>>,
+        calls: Mutex<Vec<String>>,
+        broke: AtomicBool,
+    }
+    impl WrittenMarks for BreakQueueOnFirstPost {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            let mut calls = self.calls.lock().expect("calls");
+            let seen = calls.iter().filter(|id| id.as_str() == entry_id).count();
+            calls.push(entry_id.to_owned());
+            if seen == 1 && !self.broke.swap(true, Ordering::SeqCst) {
+                let bytes = fs::read(&self.queue_file).expect("pre-send queue persisted");
+                *self.saved_queue.lock().expect("saved") = Some(bytes);
+                fs::write(&self.queue_file, b"not valid json").expect("corrupt queue");
+                return Err(MarkStays::Waiting);
+            }
+            Ok(())
+        }
+    }
+
+    let world = World::new();
+    let a = world.file("First.md", &[b"a1"]);
+    let b = world.file("Second.md", &[b"b1"]);
+    let event = world.replace_many("ana", &[(&a, Some(b"a2"), None), (&b, Some(b"b2"), None)]);
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let layout = Layout::under(state.path());
+    let marks = Arc::new(BreakQueueOnFirstPost {
+        queue_file: layout.queue_file.clone(),
+        saved_queue: Mutex::new(None),
+        calls: Mutex::new(Vec::new()),
+        broke: AtomicBool::new(false),
+    });
+    let files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &layout,
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+
+    let err = files.reverse(&event).expect_err("queue update fails");
+    assert!(matches!(err, FilesError::Storage(_)), "{err}");
+    assert_eq!(world.holds(&a), b"a1");
+    assert_eq!(world.holds(&b), b"b1");
+    let calls = marks.calls.lock().expect("calls").clone();
+    assert_eq!(
+        calls.iter().filter(|id| id.as_str() == a).count(),
+        2,
+        "first target post-checked: {calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|id| id.as_str() == b).count(),
+        2,
+        "second target still post-checked despite queue failure: {calls:?}"
+    );
+
+    // Pre-send obligations contained both targets and reconcile cleanly once
+    // queue storage is back.
+    let saved = marks
+        .saved_queue
+        .lock()
+        .expect("saved")
+        .clone()
+        .expect("pre-send queue");
+    fs::write(&layout.queue_file, saved).expect("restore pre-send queue");
+    let pending = files.pending().expect("queue");
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    let events = world.server.events().len();
+    files.flush().expect("flush");
+    assert!(files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events);
+}
+
+/// Delegating `Replica` wrapper that can override specific `remote_query`
+/// answers for deterministic negative testing.
+struct OverrideQuery {
+    inner: Arc<FilesReplica>,
+    #[allow(clippy::type_complexity)]
+    hook: Box<
+        dyn Fn(&str, &Value) -> Option<Result<Vec<Map<String, Value>>, ReplicaError>> + Send + Sync,
+    >,
+}
+
+impl Replica for OverrideQuery {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.inner.query(sql, params)
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.inner.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if let Some(answer) = (self.hook)(operation_id, &params) {
+            return answer;
+        }
+        self.inner.remote_query(operation_id, params)
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+    fn close(&self) {
+        self.inner.close();
+    }
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+fn files_with_query_override(
+    world: &World,
+    marks: Arc<dyn WrittenMarks>,
+    hook: impl Fn(&str, &Value) -> Option<Result<Vec<Map<String, Value>>, ReplicaError>>
+        + Send
+        + Sync
+        + 'static,
+) -> (Files, TempDir) {
+    let inner = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        inner.subscribe(unit).expect("subscribe");
+    }
+    inner.pull();
+    let wrapped: Arc<dyn Replica> = Arc::new(OverrideQuery {
+        inner: Arc::clone(&inner),
+        hook: Box::new(hook),
+    });
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: wrapped,
+        actor: "ana".to_owned(),
+        client: "ana.1".to_owned(),
+    };
+    let state = TempDir::new().expect("state");
+    let files = Files::new(
+        "http://stand-in",
+        source,
+        Some(transfer(world, state.path())),
+        &Layout::under(state.path()),
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_marks(marks);
+    files.subscribe_drives().expect("drives");
+    inner.pull();
+    (files, state)
+}
+
+/// Reversing a metadata-only `Replace` (same content bytes before and after)
+/// preserves the mark; mixed events clear only byte-changed files, and
+/// unreadable history stays conservative and clears the mark.
+#[test]
+fn a_metadata_only_reversal_keeps_the_mark() {
+    struct Seen(Mutex<Vec<String>>);
+    impl WrittenMarks for Seen {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.0.lock().expect("seen").push(entry_id.to_owned());
+            Ok(())
+        }
+    }
+
+    // 1. Metadata-only Replace preserves mark.
+    let world = World::new();
+    let id = world.file("run.sh", &[b"#!/bin/sh\necho hi\n"]);
+    let meta_event = world.replace_mode("ana", &id, FileMode::Executable);
+    assert_eq!(
+        world.server.entry(&id).expect("entry").mode,
+        FileMode::Executable
+    );
+    let marks = Arc::new(Seen(Mutex::new(Vec::new())));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files.reverse(&meta_event).expect("reversed mode");
+    assert_eq!(
+        world.server.entry(&id).expect("entry").mode,
+        FileMode::Normal
+    );
+    assert!(marks.0.lock().expect("seen").is_empty());
+    assert!(dev.files.pending().expect("queue").is_empty());
+
+    // 2. Mixed event: metadata-only file keeps mark, byte-changed file loses it.
+    let world = World::new();
+    let meta_id = world.file("meta.sh", &[b"same"]);
+    let bytes_id = world.file("body.md", &[b"one"]);
+    let mixed = world.replace_many(
+        "ana",
+        &[
+            (&meta_id, None, Some(FileMode::Executable)),
+            (&bytes_id, Some(b"two"), None),
+        ],
+    );
+    let marks = Arc::new(Seen(Mutex::new(Vec::new())));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files.reverse(&mixed).expect("reversed mixed");
+    assert_eq!(world.holds(&bytes_id), b"one");
+    let seen = marks.0.lock().expect("seen").clone();
+    assert_eq!(seen, vec![bytes_id.clone(), bytes_id.clone()]);
+
+    // 3. Unreadable files.history stays conservative and clears the mark.
+    let world = World::new();
+    let id = world.file("unknown.sh", &[b"same"]);
+    let meta_event = world.replace_mode("ana", &id, FileMode::Executable);
+    let marks = Arc::new(Seen(Mutex::new(Vec::new())));
+    let (files, _state) = files_with_query_override(
+        &world,
+        Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+        |op, _| {
+            (op == "files.history").then(|| {
+                Err(ReplicaError::Remote {
+                    code: "unavailable".to_owned(),
+                    message: "history unavailable".to_owned(),
+                    retryable: true,
+                })
+            })
+        },
+    );
+    files.reverse(&meta_event).expect("reversed conservatively");
+    let seen = marks.0.lock().expect("seen").clone();
+    assert_eq!(seen, vec![id.clone(), id.clone()]);
+}
+
+/// Mismatched preview target IDs and all non-ready or empty previews are
+/// rejected without touching marks or submitting `files.reverse`.
+#[test]
+fn a_mismatched_or_non_ready_preview_sends_no_reversal() {
+    struct Counted(AtomicI64);
+    impl WrittenMarks for Counted {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 1. Real server: absent event yields Conflict with empty plan -> rejected
+    // before sending files.reverse.
+    let world = World::new();
+    let id = world.file("Idea.md", &[b"one", b"two"]);
+    let event = world.server.events().last().expect("event").0.id.clone();
+    let marks = Arc::new(Counted(AtomicI64::new(0)));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    let before = world.server.commands();
+    let absent = ulid::Ulid::new().to_string();
+    match dev.files.reverse(&absent).expect_err("absent event") {
+        FilesError::Refused { code, .. } => assert_eq!(code, Code::Conflict),
+        other => panic!("expected Conflict, got {other}"),
+    }
+    assert_eq!(world.server.commands(), before, "no files.reverse sent");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
+
+    let fake_row = |value: Value| -> Vec<Map<String, Value>> {
+        vec![value.as_object().expect("object").clone()]
+    };
+
+    // 2. Mismatched target_event_id in Ready preview -> Row error, nothing sent.
+    let other_event = ulid::Ulid::new().to_string();
+    let mismatched = fake_row(json!({
+        "target_event_id": other_event,
+        "status": "ready",
+        "plan": [{
+            "op": "move",
+            "id": id,
+            "expected_revision": "2",
+            "parent_id": world.root,
+            "name": "Idea.md"
+        }]
+    }));
+    let (files, _state) = files_with_query_override(
+        &world,
+        Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+        move |op, _| (op == "files.preview_reversal").then(|| Ok(mismatched.clone())),
+    );
+    let before = world.server.commands();
+    assert!(matches!(files.reverse(&event), Err(FilesError::Row(_))));
+    assert_eq!(world.server.commands(), before, "no files.reverse sent");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
+
+    // 3. Ready preview with empty plan -> Row error, nothing sent.
+    let empty_ready = fake_row(json!({
+        "target_event_id": event,
+        "status": "ready",
+        "plan": []
+    }));
+    let (files, _state) = files_with_query_override(
+        &world,
+        Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+        move |op, _| (op == "files.preview_reversal").then(|| Ok(empty_ready.clone())),
+    );
+    let before = world.server.commands();
+    assert!(matches!(files.reverse(&event), Err(FilesError::Row(_))));
+    assert_eq!(world.server.commands(), before, "no files.reverse sent");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
+
+    // 4. Rejected preview with empty plan and no code -> Refused, nothing sent.
+    let empty_rejected = fake_row(json!({
+        "target_event_id": event,
+        "status": "rejected",
+        "plan": []
+    }));
+    let (files, _state) = files_with_query_override(
+        &world,
+        Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+        move |op, _| (op == "files.preview_reversal").then(|| Ok(empty_rejected.clone())),
+    );
+    let before = world.server.commands();
+    match files.reverse(&event).expect_err("rejected preview") {
+        FilesError::Refused { code, .. } => assert_eq!(code, Code::InvalidChange),
+        other => panic!("expected InvalidChange, got {other}"),
+    }
+    assert_eq!(world.server.commands(), before, "no files.reverse sent");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
 }
 
 /// No mark is asked for where no bytes change, nor where the server refuses the

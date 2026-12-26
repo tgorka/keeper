@@ -150,7 +150,7 @@ impl Files {
         Ok(Value::Object(first))
     }
 
-    fn receipt_row(
+    pub(crate) fn receipt_row(
         &self,
         descriptor: &str,
         request_id: &str,

@@ -28,6 +28,7 @@ fn put(name: &str, refused: bool, sent: bool) -> Pending {
         refused: refused.then(|| ANSWER.to_owned()),
         written: false,
         landed: false,
+        landed_after: None,
     }
 }
 

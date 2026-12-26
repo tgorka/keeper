@@ -33,7 +33,7 @@ use crate::editor::Unmarked;
 use crate::live_draft::LiveDrafts;
 #[cfg(feature = "module")]
 use crate::outside::Side;
-use crate::queue::{Pending, PendingOp, Queue};
+use crate::queue::{LandedAfter, Pending, PendingOp, Queue};
 use crate::tree::Listed;
 use crate::{Fetched, Files, FilesError, Layout, Target};
 
@@ -627,11 +627,7 @@ impl Files {
         content_id: &str,
         size: u64,
     ) -> Result<Restored, FilesError> {
-        let _queue_guard = self
-            .locks
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue_guard = self.lock_queue();
         if self.unmark(&entry.id)? != Unmarked::Done {
             return Err(FilesError::Offline(
                 "files.put: the note's mark could not be asked about".to_owned(),
@@ -639,6 +635,19 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         let now = self.now();
+        let obligation = Self::staged_obligation(
+            drive,
+            PendingOp::Replace {
+                entry_id: entry.id.clone(),
+                expected_revision: present.to_owned(),
+                parent_id: entry.parent_id.clone(),
+                name: entry.name.clone(),
+            },
+            ("files.put", &request_id),
+            request_id.clone(),
+            (content_id, size, Some(now)),
+        );
+        self.stage_landed(std::slice::from_ref(&obligation))?;
         let operation = json!({
             "op": "replace",
             "id": entry.id,
@@ -649,15 +658,29 @@ impl Files {
         });
         let payload = json!({ "operation": operation });
         match self.deliver("files.put", &request_id, payload)? {
-            // The server may have heard it and not been heard.
+            // The server may have heard it and not been heard: the staged
+            // obligation stays in the queue until the receipt settles it.
             Delivered::Unreached | Delivered::Unseen => {
                 return Err(FilesError::Unanswered(request_id))
             }
             Delivered::Receipt(receipt) => match receipt.outcome {
                 Outcome::Accepted => {}
-                // Somebody was faster by a moment, or the file went.
-                Outcome::Conflict => return Ok(Restored::Changed),
+                // Somebody was faster by a moment, or the file went: nothing
+                // landed, so retire the staged obligation.
+                Outcome::Conflict => {
+                    if let Err(error) =
+                        self.retire_staged(std::slice::from_ref(&obligation.request_id))
+                    {
+                        tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
+                    }
+                    return Ok(Restored::Changed);
+                }
                 Outcome::Rejected | Outcome::Proposed => {
+                    if let Err(error) =
+                        self.retire_staged(std::slice::from_ref(&obligation.request_id))
+                    {
+                        tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
+                    }
                     let error = refusal(receipt.reason.as_deref(), receipt.detail);
                     return match removed_by(&error) {
                         Some(at_ms) => Ok(Restored::Removed { at_ms }),
@@ -666,37 +689,23 @@ impl Files {
                 }
             },
         }
-        // Another device may have marked it since it was asked: then the queue
-        // keeps this as a put that landed, until the mark is off.
-        if !matches!(self.unmark(&entry.id), Ok(Unmarked::Done)) {
-            self.keep_landed(
-                drive,
-                PendingOp::Replace {
-                    entry_id: entry.id.clone(),
-                    expected_revision: present.to_owned(),
-                    parent_id: entry.parent_id.clone(),
-                    name: entry.name.clone(),
-                },
-                request_id,
-                (content_id, size, Some(now)),
-            )?;
-        }
+        // Another device may have marked it since it was asked: post-check and
+        // retire if clear, or promote to confirmed-landed until the mark is off.
+        self.finish_staged(std::slice::from_ref(&obligation))?;
         Ok(Restored::Restored)
     }
 
-    /// Keep in the queue, as a put that landed, that a file got other bytes and
-    /// may have its mark: nothing is sent any more, and every flush asks for the
-    /// mark until it is off. The bytes are their content id, size and time. The
-    /// caller holds the queue's lock.
-    pub(crate) fn keep_landed(
-        &self,
+    /// Build a pre-send mark-cleanup obligation tied to `(descriptor,
+    /// command_request_id)`.
+    pub(crate) fn staged_obligation(
         drive: String,
         op: PendingOp,
-        request_id: String,
+        (descriptor, command_request_id): (&str, &str),
+        obligation_id: String,
         (content_id, size, mtime_ms): (&str, u64, Option<i64>),
-    ) -> Result<(), FilesError> {
-        let landed = Pending {
-            request_id,
+    ) -> Pending {
+        Pending {
+            request_id: obligation_id,
             drive,
             op,
             content_id: content_id.to_owned(),
@@ -708,10 +717,70 @@ impl Files {
             refused: None,
             written: false,
             landed: true,
-        };
+            landed_after: Some(LandedAfter {
+                descriptor: descriptor.to_owned(),
+                request_id: command_request_id.to_owned(),
+            }),
+        }
+    }
+
+    /// Persist durable pre-send mark-cleanup obligations before sending the
+    /// command, so a crash, lost response or slow commit never drops cleanup.
+    /// The caller holds the queue's lock.
+    pub(crate) fn stage_landed(&self, obligations: &[Pending]) -> Result<(), FilesError> {
+        if obligations.is_empty() {
+            return Ok(());
+        }
         let waiting = self.queue.load()?;
-        self.queue
-            .save(waiting.iter().chain(std::iter::once(&landed)))
+        self.queue.save(waiting.iter().chain(obligations.iter()))
+    }
+
+    /// Retire staged obligations whose `request_id` is in `ids`, once the
+    /// command is known not to have landed. The caller holds the queue's lock.
+    pub(crate) fn retire_staged(&self, ids: &[String]) -> Result<(), FilesError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let drop: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let waiting = self.queue.load()?;
+        let kept: Vec<&Pending> = waiting
+            .iter()
+            .filter(|put| !drop.contains(put.request_id.as_str()))
+            .collect();
+        if kept.len() == waiting.len() {
+            return Ok(());
+        }
+        self.queue.save(kept)
+    }
+
+    /// After an accepted command, post-check every staged target without
+    /// short-circuiting: targets whose mark is now off are retired, and any
+    /// whose mark still stands (or could not be asked) are promoted to
+    /// confirmed-landed (`landed_after = None`) so `flush` retries them until
+    /// clear. If updating the queue fails, every target has already been
+    /// post-checked and the pre-send obligations remain safely on disk. The
+    /// caller holds the queue's lock.
+    pub(crate) fn finish_staged(&self, staged: &[Pending]) -> Result<(), FilesError> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut cleared: HashSet<&str> = HashSet::new();
+        let mut keep: HashSet<&str> = HashSet::new();
+        for obligation in staged {
+            if matches!(self.unmark(obligation.entry_id()), Ok(Unmarked::Done)) {
+                cleared.insert(obligation.request_id.as_str());
+            } else {
+                keep.insert(obligation.request_id.as_str());
+            }
+        }
+        let mut waiting = self.queue.load()?;
+        waiting.retain(|put| !cleared.contains(put.request_id.as_str()));
+        for put in &mut waiting {
+            if keep.contains(put.request_id.as_str()) {
+                put.landed_after = None;
+            }
+        }
+        self.queue.save(waiting.iter())
     }
 }
 
