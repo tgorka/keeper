@@ -130,10 +130,10 @@ impl Files {
             Some(HandedOver::Answer(answer)) => return (*answer, None),
             None => {}
         }
-        let alone =
-            LiveDrafts::of(&self.layout).alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT);
+        let alone = LiveDrafts::of(self).alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT);
         let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
         drop((alone, held));
+        self.copies_beside();
         let Some(session) = session else {
             return (answer, None);
         };
@@ -143,6 +143,14 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .join_answer();
         (answer, Some(session))
+    }
+
+    /// With no lock held that somebody has who holds the queue's.
+    fn copies_beside(&self) -> usize {
+        self.place_copies().unwrap_or_else(|error| {
+            tracing::warn!(%error, "files: words that were set aside still wait");
+            0
+        })
     }
 
     /// After a session is there for them, and with its lock free: a waiting put whose base went by
@@ -204,7 +212,7 @@ impl Files {
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
         if drafts {
             // Before the server is asked, which may have closed the draft's opening by now.
-            self.note_arrivals(&LiveDrafts::of(&self.layout), entry_id);
+            self.note_arrivals(&LiveDrafts::of(self), entry_id);
         }
         let (answer, session) = LiveSession::join(
             self.source.clone(),
@@ -217,7 +225,7 @@ impl Files {
             return (answer, None);
         };
         if drafts {
-            session.keep_drafts_in(LiveDrafts::of(&self.layout));
+            session.keep_drafts_in(LiveDrafts::of(self));
         }
         let session = Arc::new(Mutex::new(session));
         self.open_live()
@@ -230,7 +238,7 @@ impl Files {
     /// whose commits are still on their way is left to them.
     pub fn settle_live_drafts(&self) -> Result<usize, FilesError> {
         self.guard_left()?;
-        let drafts = LiveDrafts::of(&self.layout);
+        let drafts = LiveDrafts::of(self);
         let mut waiting = 0;
         let actor = &self.source.actor;
         let owed = |entry_id: &str| usize::from(!drafts.of_actor(entry_id, actor).is_empty());
@@ -297,7 +305,7 @@ impl Files {
             self.leave_live(&draft.entry_id, &session, Duration::ZERO);
             waiting += owed(&draft.entry_id);
         }
-        Ok(waiting)
+        Ok(waiting + self.copies_beside())
     }
 
     /// Leave a session nobody looks at. The file is not closed for it: the person may be opening
@@ -366,7 +374,7 @@ impl Files {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_in(&base, &mine);
         }
-        let drafts = LiveDrafts::of(&self.layout);
+        let drafts = LiveDrafts::of(self);
         let Ok(_alone) = drafts.alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT) else {
             return false;
         };

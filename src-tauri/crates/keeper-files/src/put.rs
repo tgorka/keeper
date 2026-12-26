@@ -1126,7 +1126,7 @@ impl Files {
     /// against the folder's live children, `None` from it being this put's
     /// refusal. Deleted on the server: a change beats a delete, so a new
     /// entry at the original's own name and folder.
-    fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
+    pub(crate) fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
         let (planned_parent, planned_name) = pending.place();
         let original_id = pending
             .conflict_of

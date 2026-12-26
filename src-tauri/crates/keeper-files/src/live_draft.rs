@@ -13,10 +13,16 @@
 //!   when the server took every commit. It takes a delta of an opening that is gone whenever the
 //!   file has a row, and the new document has no place for it.
 //!
+//! Texts are merged only over a ground that is known to have been both sides'. Where it is not, the
+//! draft's whole text goes beside the file as a conflict copy ([`Files::place_copies`]): nobody can
+//! see that 100 and 200 became 2100, but a person can read two versions.
+//!
 //! The text of a page is in it, so it is never logged and has no `Debug`. It goes with the
 //! domain's other files state when the person leaves the domain.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +31,9 @@ use sha2::{Digest as _, Sha256};
 use keeper_files_api::live_file::LiveTextSplice;
 
 use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops, Sent};
-use crate::{FilesError, Layout};
+use crate::local::LocalStore;
+use crate::queue::{Pending, PendingBody, PendingOp};
+use crate::{Files, FilesError, Layout, LayoutLocks};
 
 /// One live file's unsent work.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +46,10 @@ pub(crate) struct LiveDraft {
     pub opened_by_actor: String,
     /// The text the server and this device last agreed on.
     pub synced_text: String,
+    /// `synced_text` was read from the server's own document, so it is the common ground. A keeper
+    /// that does not say so may have called a refused edit agreed.
+    #[serde(default)]
+    pub ground_is_sure: bool,
     /// The edits on their way, oldest first: the text after one is the ground of the next. Some
     /// may have arrived before the opening ended.
     #[serde(default)]
@@ -105,17 +117,45 @@ pub(crate) struct HeldElsewhere;
 /// that cannot be read, is at the file's own; more only where that happens again.
 const PLACES: usize = 8;
 
+/// The ending of a draft whose words go beside the file ([`Files::place_copies`]).
+const ASIDE: &str = "copy";
+/// The ending of those words as a file, while they wait to be sent.
+const WORDS: &str = "words";
+
 /// The drafts of one domain on this device.
 #[derive(Clone)]
 pub(crate) struct LiveDrafts {
     dir: PathBuf,
+    store: Arc<LocalStore>,
+    locks: Arc<LayoutLocks>,
+    /// The departures there had been when this began ([`LayoutLocks::departures`]).
+    departures: u64,
 }
 
 impl LiveDrafts {
-    pub(crate) fn of(layout: &Layout) -> Self {
+    pub(crate) fn of(files: &Files) -> Self {
+        Self::new(&files.layout, &files.local, &files.locks)
+    }
+
+    fn new(layout: &Layout, store: &Arc<LocalStore>, locks: &Arc<LayoutLocks>) -> Self {
         Self {
             dir: dir_of(layout),
+            store: Arc::clone(store),
+            locks: Arc::clone(locks),
+            departures: locks.departures.load(Ordering::SeqCst),
         }
+    }
+
+    /// The person left the domain since this began, here or in another process: nothing of it is
+    /// written any more. A store that cannot be read says nothing of the kind.
+    pub(crate) fn left(&self) -> bool {
+        self.locks.departures.load(Ordering::SeqCst) != self.departures
+            || self.store.left().is_ok_and(|left| left.is_some())
+    }
+
+    /// The domain is held again, and what is open in it goes on.
+    pub(crate) fn held_again(&mut self) {
+        self.departures = self.locks.departures.load(Ordering::SeqCst);
     }
 
     /// An entry id comes from the server, so it is no part of a path.
@@ -132,12 +172,43 @@ impl LiveDrafts {
             .chain((1..=PLACES).map(move |n| self.dir.join(format!("{beside:x}-{n}.json"))))
     }
 
-    /// The drafts of `actor` for `entry_id`, each with its place. One that cannot be read, or is
-    /// somebody else's, stays where it is.
+    /// The drafts of `actor` for `entry_id`, each with its place, the one written last first. One
+    /// that cannot be read, or is somebody else's, stays where it is.
     pub(crate) fn of_actor(&self, entry_id: &str, actor: &str) -> Vec<(PathBuf, LiveDraft)> {
-        self.places(entry_id, actor)
+        let mut found: Vec<(PathBuf, LiveDraft)> = self
+            .places(entry_id, actor)
             .filter_map(|path| read(&path).map(|draft| (path, draft)))
             .filter(|(_, draft)| draft.entry_id == entry_id && draft.actor == actor)
+            .collect();
+        if found.len() > 1 {
+            found.sort_by_key(|(path, _)| std::cmp::Reverse(crate::put::mtime_ms(path)));
+        }
+        found
+    }
+
+    /// The words of the draft at `path` go beside the file. Decided for good: from here on it is no
+    /// draft that anybody merges.
+    pub(crate) fn set_aside(path: &Path) -> Result<(), FilesError> {
+        let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+        let mut n = 0;
+        let aside = loop {
+            let aside = path.with_extension(format!("{n}.{ASIDE}"));
+            if !aside.try_exists().map_err(fail)? {
+                break aside;
+            }
+            n += 1;
+        };
+        std::fs::rename(path, aside).map_err(fail)
+    }
+
+    fn with_ending(&self, ending: &str) -> Vec<PathBuf> {
+        let Ok(items) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        items
+            .flatten()
+            .map(|item| item.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == ending))
             .collect()
     }
 
@@ -191,27 +262,28 @@ impl LiveDrafts {
     }
 
     pub(crate) fn all(&self) -> Vec<LiveDraft> {
-        let Ok(items) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        items
-            .flatten()
-            .map(|item| item.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|path| read(&path))
-            .collect()
+        let drafts = self.with_ending("json");
+        drafts.iter().filter_map(|path| read(path)).collect()
     }
 
     /// Keep `draft` at `path`, whole or not at all, and on the disk when this returns.
     pub(crate) fn save(&self, path: &Path, draft: &LiveDraft) -> Result<(), FilesError> {
-        use std::io::Write as _;
-        let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
-        std::fs::create_dir_all(&self.dir).map_err(fail)?;
-        let staging = path.with_extension("tmp");
         let bytes = serde_json::to_vec(draft)
             .map_err(|_| FilesError::Storage("live draft: not written".to_owned()))?;
+        self.write(path, &bytes)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
+        use std::io::Write as _;
+        let gone = || FilesError::Storage("live draft: the domain was left".to_owned());
+        let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+        if self.left() {
+            return Err(gone());
+        }
+        std::fs::create_dir_all(&self.dir).map_err(fail)?;
+        let staging = path.with_extension("tmp");
         let mut file = std::fs::File::create(&staging).map_err(fail)?;
-        file.write_all(&bytes).map_err(fail)?;
+        file.write_all(bytes).map_err(fail)?;
         file.sync_all().map_err(fail)?;
         drop(file);
         std::fs::rename(&staging, path).map_err(fail)?;
@@ -219,6 +291,11 @@ impl LiveDrafts {
         std::fs::File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
             .map_err(fail)?;
+        if self.left() {
+            // Left while this was written: the folder may have been taken away just before.
+            Self::remove(path);
+            return Err(gone());
+        }
         Ok(())
     }
 
@@ -259,10 +336,122 @@ pub(crate) fn dir_of(layout: &Layout) -> PathBuf {
 #[must_use]
 pub fn any_kept(layout: &Layout) -> bool {
     std::fs::read_dir(dir_of(layout)).is_ok_and(|items| {
-        items
-            .flatten()
-            .any(|item| item.path().extension().is_some_and(|ext| ext == "json"))
+        items.flatten().any(|item| {
+            let path = item.path();
+            path.extension()
+                .is_some_and(|ext| ext == "json" || ext == ASIDE)
+        })
     })
+}
+
+/// An id for what is made of `draft`, the same whenever it is asked for: made twice, it is one.
+fn id_of(draft: &LiveDraft, what: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [what, &draft.entry_id, &draft.actor, &draft.text] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let mut random = [0; 16];
+    random[6..].copy_from_slice(&hash.finalize()[..10]);
+    let at = u64::try_from(draft.opened_at_ms).unwrap_or_default();
+    ulid::Ulid::from_parts(at, u128::from_be_bytes(random)).to_string()
+}
+
+impl Files {
+    /// Put the words that were set aside beside their files, as the conflict copies of this person:
+    /// each once, however often this is begun. A draft goes when its copy is in the queue, which
+    /// keeps it until the drive has it. Answers how many still wait: for a file that is not on this
+    /// device yet, or for a disk. Takes the queue's lock.
+    pub(crate) fn place_copies(&self) -> Result<usize, FilesError> {
+        let drafts = LiveDrafts::of(self);
+        let mut waiting = 0;
+        for path in drafts.with_ending(ASIDE) {
+            let Some(draft) = read(&path).filter(|draft| draft.actor == self.source.actor) else {
+                continue;
+            };
+            match self.place_copy(&drafts, &path, &draft) {
+                Ok(true) => LiveDrafts::remove(&path),
+                Ok(false) => waiting += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "files: the words of a live draft were not put beside its file");
+                    waiting += 1;
+                }
+            }
+        }
+        self.sweep_words(&drafts)?;
+        Ok(waiting)
+    }
+
+    fn place_copy(
+        &self,
+        drafts: &LiveDrafts,
+        path: &Path,
+        draft: &LiveDraft,
+    ) -> Result<bool, FilesError> {
+        let (entry_id, request_id) = (id_of(draft, "entry"), id_of(draft, "request"));
+        let _queue_guard = self.lock_queue();
+        let queue = self.queue.load()?;
+        let known = |waiting: &Pending| waiting.request_id == request_id;
+        if queue.iter().any(known) || self.entry(&entry_id)?.is_some() {
+            return Ok(true);
+        }
+        let Some(original) = self.entry(&draft.entry_id)? else {
+            return Ok(false);
+        };
+        let (drive, _) = self.path_of(&original)?;
+        // Beside the draft, so that it goes with the domain; until the store has it, nobody else
+        // has these bytes.
+        let words = path.with_extension(WORDS);
+        drafts.write(&words, draft.text.as_bytes())?;
+        let (hex, size) = crate::cache::digest_file(&words)
+            .map_err(|error| FilesError::storage("live draft", &error))?;
+        let refused = Pending {
+            request_id: request_id.clone(),
+            drive,
+            op: PendingOp::Replace {
+                entry_id: draft.entry_id.clone(),
+                expected_revision: String::new(),
+                parent_id: original.parent_id.clone(),
+                name: original.name.clone(),
+            },
+            content_id: format!("sha256:{hex}"),
+            size,
+            mtime_ms: crate::put::mtime_ms(path),
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+        };
+        let mut copy = self.conflict_copy(&refused)?;
+        copy.request_id = request_id;
+        copy.body = Some(PendingBody::Source(words));
+        if let PendingOp::Create { entry_id: id, .. } = &mut copy.op {
+            id.clone_from(&entry_id);
+        }
+        self.queue
+            .save(queue.iter().chain(std::iter::once(&copy)))?;
+        Ok(true)
+    }
+
+    /// The words nobody in the queue needs any more go.
+    fn sweep_words(&self, drafts: &LiveDrafts) -> Result<(), FilesError> {
+        let words = drafts.with_ending(WORDS);
+        if words.is_empty() {
+            return Ok(());
+        }
+        let _queue_guard = self.lock_queue();
+        let queue = self.queue.load()?;
+        for path in words {
+            let source = PendingBody::Source(path);
+            let needed = queue.iter().any(|one| one.body.as_ref() == Some(&source));
+            if let (false, PendingBody::Source(path)) = (needed, &source) {
+                LiveDrafts::remove(path);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +465,7 @@ mod tests {
             opened_at_ms: 1,
             opened_by_actor: "ana".to_owned(),
             synced_text: "one\n".to_owned(),
+            ground_is_sure: true,
             sent: Vec::new(),
             text: "one\ntwo\n".to_owned(),
             crdt: "00".to_owned(),
@@ -283,11 +473,36 @@ mod tests {
         }
     }
 
+    fn drafts_of(layout: &Layout) -> LiveDrafts {
+        let store = LocalStore::open(&layout.local_db, "https://hq.example/", "alpha");
+        let locks = crate::layout_locks(&layout.local_db);
+        LiveDrafts::new(layout, &Arc::new(store.expect("a store")), &locks)
+    }
+
+    /// The domain is left: nothing of it is written any more, not even once its mark is off, and
+    /// nothing of what was being written stays.
+    #[test]
+    fn nothing_is_written_of_a_domain_that_was_left() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let mut drafts = drafts_of(&layout);
+        let place = drafts.free_place("e", "ana").expect("free");
+        drafts.save(&place, &draft("e")).expect("saved");
+        crate::local::leave(&layout, "https://hq.example/", "alpha").expect("left");
+        assert!(drafts.save(&place, &draft("e")).is_err());
+        crate::local::clear_left(&layout, "https://hq.example/", "alpha").expect("cleared");
+        assert!(drafts.save(&place, &draft("e")).is_err());
+        assert!(!any_kept(&layout));
+        drafts.held_again();
+        drafts.save(&place, &draft("e")).expect("saved");
+        assert!(any_kept(&layout));
+    }
+
     #[test]
     fn a_draft_is_kept_replaced_and_removed_under_no_path_of_the_servers() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
-        let drafts = LiveDrafts::of(&layout);
+        let drafts = drafts_of(&layout);
         assert!(!any_kept(&layout));
         assert!(drafts.all().is_empty());
 
@@ -314,7 +529,7 @@ mod tests {
     fn a_draft_that_does_not_read_stays_where_it_is() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(dir.path());
-        let drafts = LiveDrafts::of(&layout);
+        let drafts = drafts_of(&layout);
         let path = drafts.path("e");
         drafts.save(&path, &draft("e")).expect("saved");
         std::fs::write(&path, b"{\"entry_id\":").expect("damaged");

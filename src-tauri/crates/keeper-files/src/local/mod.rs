@@ -453,6 +453,10 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
     store.mark_left()?;
+    // Before anything goes: what is written from here on is taken away by its writer.
+    crate::layout_locks(&layout.local_db)
+        .departures
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
     remove_tree(&layout.live_drafts_dir())?;

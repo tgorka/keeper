@@ -6,12 +6,14 @@
 //! The live files are those of `live_editor.rs`: real `SyncularReplica`s over real sockets.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use futures_core::Stream;
 use keeper_files::live_join::SharedSession;
 use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::writeback::WriteBack;
 use keeper_files::{Files, Layout, PutOutcome, Target};
+use keeper_files_api::live_file::DRAFT_NOT_KEPT_LIVE_MESSAGE;
 use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::roles::DeviceUse;
 use keeper_ports::{
@@ -3929,54 +3931,6 @@ fn of_many_edits_the_last_ones_arrive_together_or_not_at_all() {
     );
 }
 
-/// A draft of a keeper that called a refused edit agreed: its words are the server's by its own
-/// account, and are not there.
-#[test]
-fn a_draft_that_says_nothing_of_what_arrived_is_brought_whole() {
-    let server = world();
-    let tablet = Tablet::new(&server, "person-a", "tab-1");
-    let files = tablet.start(&server);
-    let page = open(&files);
-    server.state.lock().expect("state").edits_say = Some("sync.forbidden");
-    append(&page, "REFUSED");
-    let replica = Arc::clone(&page.lock().expect("page").source().replica);
-    until("refused", || {
-        replica.sync_now();
-        replica
-            .row_writes("files_live", PAGE, None)
-            .is_ok_and(|w| !w.refused.is_empty())
-    });
-    page.lock().expect("page").suspend();
-    kill(page, files);
-    drop(replica);
-    let dir = tablet.dir.path().join("files").join("live-drafts");
-    let path = std::fs::read_dir(dir)
-        .expect("dir")
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "json"))
-        .expect("draft");
-    let mut snapshot: Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("json");
-    // ba46dd5b7 lines 4101–4103 after a refused write and an unanswered status query.
-    snapshot["synced_text"] = snapshot["text"].clone();
-    snapshot["sent"] = json!([]);
-    std::fs::write(path, serde_json::to_vec(&snapshot).expect("encode")).expect("fixture");
-    server.state.lock().expect("state").edits_say = None;
-    reap(&server);
-    let other = Tablet::new(&server, "person-b", "tab-2");
-    let theirs_files = other.start(&server);
-    let _theirs = open(&theirs_files);
-    let fresh = Tablet::new(&server, "person-a", "tab-9");
-    let files = tablet.over(fresh.source(&server));
-    let page = open(&files);
-    assert!(
-        text(&page).contains("REFUSED") || tablet.keeps_a_draft(),
-        "text {:?}, draft removed",
-        text(&page)
-    );
-}
-
 /// Asleep for less than a round of the server's timer, and awake before the save made meanwhile is
 /// heard of.
 #[test]
@@ -4046,69 +4000,6 @@ fn two_people_write_the_same_and_one_of_them_in_a_window_that_is_behind() {
     assert_eq!(editor.text(), "startZZ\nend\n");
 }
 
-/// What lies where a file's draft belongs may be another person's, or not be readable now: it stays
-/// as it is, and what this person owes is kept beside it. Each comes home.
-#[test]
-fn a_draft_takes_the_place_of_none_that_must_stay() {
-    for theirs in [true, false] {
-        let server = world();
-        let tablet = Tablet::new(&server, "person-a", "tab-1");
-        let files = tablet.start(&server);
-        let page = open(&files);
-        away(&server, &tablet, &page);
-        append(&page, "FIRST");
-        page.lock().expect("session").suspend();
-        kill(page, files);
-        let folder = tablet.dir.path().join("files").join("live-drafts");
-        let drafts = || {
-            let items = std::fs::read_dir(&folder).expect("dir").flatten();
-            let mut paths: Vec<_> = items
-                .map(|item| item.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .collect();
-            paths.sort();
-            paths
-        };
-        let first = drafts().pop().expect("a draft");
-        let whole = std::fs::read(&first).expect("read");
-        let lies = if theirs {
-            String::from_utf8_lossy(&whole).replace("\"person-a\"", "\"person-b\"")
-        } else {
-            "{\"entry_id\":".to_owned()
-        };
-        std::fs::write(&first, &lies).expect("written");
-
-        // Without the outbox, which would bring the first by itself.
-        reap(&server);
-        let fresh = Tablet::new(&server, "person-a", "tab-9");
-        let files = tablet.over(fresh.source(&server));
-        let page = open(&files);
-        assert!(!text(&page).contains("FIRST"));
-        away(&server, &fresh, &page);
-        append(&page, "SECOND");
-        page.lock().expect("session").suspend();
-        kill(page, files);
-        assert_eq!(std::fs::read_to_string(&first).expect("there"), lies);
-        assert_eq!(drafts().len(), 2);
-
-        // It can be read again, and is this person's: both are brought, and both go.
-        std::fs::write(&first, &whole).expect("written");
-        reap(&server);
-        let last = Tablet::new(&server, "person-a", "tab-10");
-        let files = tablet.over(last.source(&server));
-        let page = open(&files);
-        until("the server has both", || {
-            tick(&page);
-            let live = server.live_text(PAGE).unwrap_or_default();
-            live.contains("FIRST") && live.contains("SECOND") && drafts().is_empty()
-        });
-        let live = server.live_text(PAGE).expect("open");
-        for line in ["FIRST", "SECOND"] {
-            once(&live, line);
-        }
-    }
-}
-
 /// Of a page that is left, what is told as saved has no word in it that still waits on this device.
 /// It may have words of others that are with the server and not in the file yet.
 #[test]
@@ -4135,4 +4026,482 @@ fn what_is_told_as_saved_holds_no_word_that_waits_here() {
     let left = page.lock().expect("session").leave(true, &[]);
     assert!(left.dirty && left.text.contains("MINE") && left.text.contains("THEIRS"));
     assert!(!left.saved_text.contains("MINE"), "{}", left.saved_text);
+}
+
+impl Tablet {
+    /// The drafts of live files in this tablet's folder, and what else lies there by its ending.
+    fn drafts(&self, ending: &str) -> Vec<PathBuf> {
+        drafts_in(&self.dir.path().join("files"), ending)
+    }
+}
+
+fn drafts_in(state: &std::path::Path, ending: &str) -> Vec<PathBuf> {
+    let items = std::fs::read_dir(state.join("live-drafts"));
+    let mut paths: Vec<_> = items
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|item| item.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == ending))
+        .collect();
+    paths.sort();
+    paths
+}
+
+impl Drive {
+    fn drafts(&self, ending: &str) -> Vec<PathBuf> {
+        drafts_in(self.state.path(), ending)
+    }
+
+    /// The process is gone and another began, over a file that was closed and is open again.
+    fn another_opening(&self, replica: &Arc<dyn Replica>) {
+        let now = {
+            let mut server = self.live.state.lock().expect("server");
+            server.close_live("ana", &self.page, None).expect("closed");
+            server.now_ms += 1_000;
+            server.open_live("ana", &self.page).expect("opened anew");
+            server.now_ms
+        };
+        // This device has heard of it: over the row of the one before, the documents themselves
+        // would be merged.
+        until("the next opening is here", || {
+            replica.sync_now();
+            let row = replica.served_row("files_live", &self.page).ok().flatten();
+            row.and_then(|row| row.values.get("opened_at_ms")?.as_i64()) == Some(now)
+        });
+    }
+
+    /// An edit that only a draft has: nothing can be written into the outbox.
+    fn left_in_a_draft(&self, line: &str) -> Arc<dyn Replica> {
+        self.faults.no_writes.store(true, Ordering::SeqCst);
+        let page = joined(self);
+        append(&page, line);
+        page.lock().expect("session").suspend();
+        self.faults.no_writes.store(false, Ordering::SeqCst);
+        let replica = Arc::clone(&page.lock().expect("session").source().replica);
+        replica
+    }
+
+    /// The page is opened until no draft of it waits, as keeper does it in the background.
+    fn brought_home(&self) -> SharedSession {
+        let page = joined(self);
+        until("brought home", || {
+            tick(&page);
+            self.replica.pull();
+            self.files.settle_live_drafts().expect("looks");
+            let _ = self.files.flush();
+            self.drafts("json").is_empty()
+                && self.drafts("copy").is_empty()
+                && self.drafts("words").is_empty()
+        });
+        page
+    }
+
+    /// What every conflict copy of the page in the drive holds.
+    fn copies(&self) -> Vec<String> {
+        let entries = self.world.server.entries();
+        let original = self.world.server.entry(&self.page).expect("the page");
+        let copies = entries.iter().filter(|entry| {
+            entry.parent_id == original.parent_id && entry.name.contains(".sync-conflict-")
+        });
+        copies
+            .map(|entry| entry.content_id.clone().expect("a file"))
+            .collect()
+    }
+}
+
+/// What comes of a draft of "Pay 100" that says `agreed` and `mine`, whose file is `now` by the
+/// next opening: the file's text, and the copies beside it. `sure`: whether the draft says of its
+/// ground that it is.
+fn brought_home(agreed: &str, mine: &str, now: &str, sure: Option<bool>) -> (String, Vec<String>) {
+    let drive = Drive::new();
+    drive.saved("Pay 100\n");
+    let replica = drive.left_in_a_draft("old");
+    let path = drive.drafts("json").pop().expect("a draft");
+    let mut draft: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+    draft["text"] = json!(mine);
+    draft["synced_text"] = json!(agreed);
+    draft["sent"] = json!([]);
+    let doc = LiveCrdtDoc::from_seed_text(mine).encode_full_state();
+    draft["crdt"] = json!(hex::encode(doc));
+    match sure {
+        Some(sure) => draft["ground_is_sure"] = json!(sure),
+        // As a keeper before this one wrote it.
+        None => drop(
+            draft
+                .as_object_mut()
+                .expect("json")
+                .remove("ground_is_sure"),
+        ),
+    }
+    let draft = serde_json::to_vec(&draft).expect("encode");
+    std::fs::write(&path, &draft).expect("written");
+    if now != "Pay 100\n" {
+        drive.saved(now);
+    }
+    drive.another_opening(&replica);
+    drop(drive.brought_home());
+    let copies = drive.copies();
+    if !copies.is_empty() {
+        // Killed before the draft was let go of: it is the same copy.
+        std::fs::write(path.with_extension("0.copy"), &draft).expect("written");
+        drop(drive.brought_home());
+        assert_eq!(drive.copies(), copies);
+    }
+    (drive.live.live_text(&drive.page).expect("open"), copies)
+}
+
+/// Text nobody wrote is not made of a draft whose ground is not known: it goes beside the file
+/// whole, once. Where the file is as the draft's ground says, or as the draft itself, nothing is
+/// doubtful.
+#[test]
+fn a_draft_over_an_unknown_ground_goes_beside_the_file() {
+    let (old, base, new) = ("Pay 100\n", "Pay 200\n", "Pay 250\n");
+    // A refused edit called agreed, alone, and with one more after it.
+    for mine in [base, new] {
+        let (file, copies) = brought_home(base, mine, old, None);
+        assert_eq!(
+            (file.as_str(), copies),
+            (old, vec![sha256_content_id(mine)])
+        );
+    }
+    let (file, copies) = brought_home(old, base, old, None);
+    assert_eq!(
+        (file.as_str(), copies.len()),
+        (base, 0),
+        "nobody else changed it"
+    );
+    let (file, copies) = brought_home(old, base, base, None);
+    assert_eq!((file.as_str(), copies.len()), (base, 0), "it is there");
+    // This keeper's own drafts say that they are sure, and are merged.
+    let mine = "Hello\nPay 100\n";
+    let (file, copies) = brought_home(old, mine, "Pay 100\nthanks\n", Some(true));
+    assert_eq!(
+        (file.as_str(), copies.len()),
+        ("Hello\nPay 100\nthanks\n", 0)
+    );
+}
+
+/// What lies where a file's draft belongs may be another person's, or not be readable now: it stays
+/// as it is, and what this person owes is kept beside it. Can it be read again, there are two of one
+/// person: the last goes on, and the first goes beside the file.
+#[test]
+fn a_draft_takes_the_place_of_none_that_must_stay() {
+    for theirs in [true, false] {
+        let drive = Drive::new();
+        let replica = drive.left_in_a_draft("<p id=d>FIRST</p>");
+        let first = drive.drafts("json").pop().expect("a draft");
+        let whole = std::fs::read(&first).expect("read");
+        let lies = if theirs {
+            String::from_utf8_lossy(&whole).replace("\"actor\":\"ana\"", "\"actor\":\"ben\"")
+        } else {
+            "{\"entry_id\":".to_owned()
+        };
+        std::fs::write(&first, &lies).expect("written");
+        drive.another_opening(&replica);
+        drive.left_in_a_draft("<p id=e>SECOND</p>");
+        assert_eq!(std::fs::read_to_string(&first).expect("there"), lies);
+        assert_eq!(drive.drafts("json").len(), 2);
+
+        std::fs::write(&first, &whole).expect("written");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(3_600);
+        let file = std::fs::File::options().write(true).open(&first);
+        file.and_then(|file| file.set_modified(long_ago))
+            .expect("older");
+        drive.another_opening(&replica);
+        let page = drive.brought_home();
+        delivered(&drive, &page);
+        let live = text(&page);
+        once(&live, "SECOND");
+        assert!(!live.contains("FIRST"));
+        let whole = format!("{TEXT}<p id=d>FIRST</p>\n");
+        assert_eq!(drive.copies(), vec![sha256_content_id(&whole)]);
+    }
+}
+
+/// Handed over to a page without a connection, and the process is killed before anything else.
+#[test]
+fn words_handed_over_offline_are_kept_at_once() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    kill(page, files);
+    let files = tablet.start_away(&server);
+    let (answer, session) = files.join_live(
+        PAGE,
+        Some(LiveUnsavedDraft {
+            base_text: TEXT.into(),
+            draft_text: format!("{TEXT}HANDOVER\n"),
+        }),
+        Duration::ZERO,
+    );
+    assert_eq!(answer.status, LiveJoinStatus::Live);
+    let page = session.expect("live");
+    assert!(text(&page).contains("HANDOVER"));
+    let kept = tablet.keeps_a_draft();
+    kill(page, files);
+    reap(&server);
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let other_files = other.start(&server);
+    let _other_page = open(&other_files);
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let page = open(&files);
+    assert!(
+        text(&page).contains("HANDOVER") || tablet.keeps_a_draft(),
+        "kept {kept} reopened {:?}",
+        text(&page)
+    );
+}
+
+/// The connection stands, but nothing can be written into the outbox: no edit is on its way.
+#[test]
+fn an_edit_the_outbox_did_not_take_is_kept_at_once() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    faults.no_writes.store(true, Ordering::SeqCst);
+    faults.no_outbox.store(true, Ordering::SeqCst);
+    append(&page, "MYWORD");
+    kill(page, files);
+    let files = tablet.start(&server);
+    let page = open(&files);
+    assert!(
+        text(&page).contains("MYWORD") || tablet.keeps_a_draft(),
+        "reopened {:?}",
+        text(&page)
+    );
+}
+
+/// The first draft could not be read for a while, and the next one has its words from the outbox.
+#[test]
+fn of_two_drafts_the_one_that_has_the_other_in_it_goes_on() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "FIRST");
+    kill(page, files);
+    let folder = tablet.dir.path().join("files/live-drafts");
+    let first = std::fs::read_dir(&folder)
+        .expect("dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("first");
+    let bytes = std::fs::read(&first).expect("first");
+    std::fs::write(&first, b"?").expect("unreadable");
+    let files = tablet.start_away(&server);
+    let page = open(&files);
+    once(&text(&page), "FIRST");
+    append(&page, "SECOND");
+    kill(page, files);
+    std::fs::write(&first, bytes).expect("readable again");
+    reap(&server);
+    server.set_offline(&tablet.token, false);
+    let source = tablet.source(&server);
+    until("old answered", || {
+        source.replica.sync_now();
+        source
+            .replica
+            .row_writes("files_live", PAGE, None)
+            .is_ok_and(|w| w.pending.is_empty())
+    });
+    let files = tablet.over(source);
+    let page = open(&files);
+    until("drafts settled", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+    let live = server.live_text(PAGE).expect("live");
+    once(&live, "SECOND");
+    once(&live, "FIRST");
+}
+
+/// Written and taken back: the draft says what it always said, and the file is another by now.
+#[test]
+fn a_draft_of_nothing_brings_nothing() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, "Pay 100\n");
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    faults.no_writes.store(true, Ordering::SeqCst);
+    append(&page, "cancelled");
+    assert!(page.lock().expect("page").undo().0);
+    assert_eq!(text(&page), "Pay 100\n");
+    page.lock().expect("page").suspend();
+    assert!(tablet.keeps_a_draft());
+    kill(page, files);
+    reap(&server);
+    server.outside_put(PAGE, "Pay 200\n");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    until("settled", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+    assert_eq!(server.live_text(PAGE).expect("page"), "Pay 200\n");
+}
+
+/// As the client leaves a domain: the replica ends, the state of its files goes, and only then does
+/// the page hear of it. Its edits still wait in the outbox.
+#[test]
+fn nothing_is_kept_of_a_domain_that_was_left() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "MYWORD");
+    let mut session = page.lock().expect("session");
+    let replica = Arc::clone(&session.source().replica);
+    replica.close();
+    replica.join();
+    files.leave().expect("remove files after retiring replica");
+    assert!(!tablet.keeps_a_draft());
+    session.end();
+    assert!(!tablet.keeps_a_draft(), "left domain has a fresh draft");
+}
+
+/// The same with an edit that is in the session alone, and the replica's file is gone, too.
+#[test]
+fn nothing_is_kept_of_a_domain_that_was_left_without_an_outbox() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let (_, page) = files.join_live(PAGE, None, Duration::from_millis(250));
+    let page = page.expect("session");
+    let mut session = page.lock().expect("session");
+    let answer = session.edit(&[splice_at(0, "MYWORD")], false);
+    assert!(answer.accepted && !answer.flushed);
+    let replica = Arc::clone(&session.source().replica);
+    replica.close();
+    replica.join();
+    assert_eq!(replica.state().outbox, 0);
+    files.leave().expect("left domain");
+    std::fs::remove_file(tablet.dir.path().join("tab-1.sqlite")).expect("delete empty copy");
+    assert!(!tablet.keeps_a_draft());
+    let outbox_unreadable = replica.row_writes("files_live", PAGE, None).is_err();
+    session.end();
+    assert!(
+        !tablet.keeps_a_draft(),
+        "left domain has a fresh draft, outbox unreadable {outbox_unreadable}"
+    );
+}
+
+/// Two people have the file open over one folder before either has a draft.
+#[test]
+fn two_people_on_one_folder_have_a_draft_each() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let files = tablet.start(&server);
+    let second = tablet.over(other.source(&server));
+    let a = open(&files);
+    let b = open(&second);
+    away(&server, &tablet, &a);
+    away(&server, &other, &b);
+    append(&a, "ONE");
+    append(&b, "TWO");
+    let count = std::fs::read_dir(tablet.dir.path().join("files/live-drafts"))
+        .expect("dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .count();
+    assert_eq!(count, 2, "drafts of both writers");
+}
+
+/// The disk takes no draft: the person hears so, and not that their edits stay here.
+#[test]
+fn a_draft_that_cannot_be_written_is_told() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "ONE");
+    let first = std::fs::read_dir(tablet.dir.path().join("files/live-drafts"))
+        .expect("dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("first");
+    let old = std::fs::read(&first).expect("read");
+    std::fs::create_dir(first.with_extension("tmp")).expect("block staging");
+    let mut session = page.lock().expect("session");
+    let answer = session.edit(&[splice_at(0, "TWO")], true);
+    assert_eq!(std::fs::read(first).expect("read"), old);
+    assert!(answer.accepted && answer.flushed && answer.outbox_pending > 0);
+    assert_eq!(answer.message.as_deref(), Some(DRAFT_NOT_KEPT_LIVE_MESSAGE));
+    let told = |open: &mut LiveSession| open.sync_from_replica(now_ms()).message;
+    assert_eq!(
+        told(&mut session).as_deref(),
+        Some(DRAFT_NOT_KEPT_LIVE_MESSAGE)
+    );
+    // It is over once one is written.
+    let tmp = tablet.drafts("tmp").pop().expect("in the way");
+    std::fs::remove_dir(tmp).expect("out of the way");
+    session.suspend();
+    assert_ne!(
+        told(&mut session).as_deref(),
+        Some(DRAFT_NOT_KEPT_LIVE_MESSAGE)
+    );
+}
+
+/// Of many edits on their way a draft says the same, whether each was added to the one before or
+/// all of them are laid over the server's text again: brought into another opening, all are there,
+/// once and in their order.
+#[test]
+fn a_draft_of_many_edits_has_each_of_them_once() {
+    for edits in [3, 70] {
+        let server = world();
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        away(&server, &tablet, &page);
+        for n in 1..=edits {
+            append(&page, &format!("line {n}."));
+            if n % 7 == 0 {
+                // And one that takes away.
+                let mut open = page.lock().expect("session");
+                let at = open.text().find("line").expect("there");
+                let from = u32::try_from(at).expect("length");
+                let insert = "LINE".to_owned();
+                let to = from + 4;
+                assert!(
+                    open.edit(&[LiveTextSplice { from, to, insert }], true)
+                        .accepted
+                );
+            }
+        }
+        let mine = text(&page);
+        kill(page, files);
+        let path = tablet.drafts("json").pop().expect("a draft");
+        let draft: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        let mut said = draft["synced_text"].as_str().expect("text").to_owned();
+        for step in draft["sent"].as_array().expect("steps") {
+            let splices: Vec<LiveTextSplice> =
+                serde_json::from_value(step["splices"].clone()).expect("splices");
+            said = keeper_files::live_editor::apply_splices_to_str(&said, &splices).expect("lays");
+        }
+        assert_eq!(said, mine);
+        assert_eq!(
+            draft["sent"].as_array().expect("steps").len(),
+            64.min(edits + edits / 7)
+        );
+        reap(&server);
+        let fresh = Tablet::new(&server, "person-a", "tab-2");
+        let files = tablet.over(fresh.source(&server));
+        assert_eq!(text(&open(&files)), mine);
+    }
 }

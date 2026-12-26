@@ -299,6 +299,9 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// How often this process has left the domain ([`local::leave`]). Whoever keeps something of it
+    /// on the disk stops when this moves: the mark in the store goes with the next opening.
+    pub(crate) departures: std::sync::atomic::AtomicU64,
     /// True while a non-blocking read-triggered background flush is scheduled or
     /// running for this layout so concurrent reads never spawn duplicate tasks.
     #[cfg(feature = "module")]
@@ -327,6 +330,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                departures: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "module")]
                 bg_flush: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "module")]
@@ -355,7 +359,7 @@ pub struct Files {
     queue: Queue,
     receipt_wait: Duration,
     layout: Layout,
-    local: LocalStore,
+    local: Arc<LocalStore>,
     probes: Probes,
     locks: Arc<LayoutLocks>,
     /// The most bytes of fetched files that are not pinned this device keeps
@@ -399,7 +403,7 @@ impl Files {
             },
             cache: Cache::open(&layout.cache_dir)?,
             queue: Queue::new(layout.queue_file.clone()),
-            local,
+            local: Arc::new(local),
             layout: layout.clone(),
             source,
             transfer,
