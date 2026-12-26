@@ -436,6 +436,17 @@ describe("what goes wrong", () => {
     expect(last(fake.calls)?.input).toEqual(asked);
   });
 
+  it("forgets a refusal once a conversation opened in the separate window", async () => {
+    shell({ scene: "refused" });
+    await follow();
+    await expect(openCompanion({ threadId: "t-1" })).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().refusal).toContain("asleep");
+    expect(await chooseWindow(async () => false)).toBe(false);
+    expect(state().refusal).toContain("asleep");
+    expect(await chooseWindow(async () => true)).toBe(true);
+    expect(state().refusal).toBeNull();
+  });
+
   it("keeps to the live conversation when another one was refused", async () => {
     await follow();
     await openCompanion({ threadId: "t-1" });

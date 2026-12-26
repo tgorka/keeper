@@ -204,6 +204,8 @@ export async function chooseWindow(open: () => Promise<boolean>): Promise<boolea
   let opened = false;
   try {
     opened = await open();
+    // What was refused here before is over: the person went on elsewhere.
+    if (opened) setState({ refusal: null });
     return opened;
   } finally {
     // Gone already, it was overruled by a press that chose here.
