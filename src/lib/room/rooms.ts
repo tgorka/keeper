@@ -22,6 +22,7 @@ const TWO_COLUMNS: RoomAsked = { width: 768, height: 420 };
 export const ROOMS = {
   inbox: TWO_COLUMNS,
   archive: TWO_COLUMNS,
+  agents: { width: 720, height: 420 },
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
   approval: ONE_COLUMN,

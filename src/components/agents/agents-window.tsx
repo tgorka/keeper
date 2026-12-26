@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { MENU_TARGET_RING, useMenuTarget } from "@/components/ui/menu-target";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { formatRoomTimestamp } from "@/lib/format-time";
+import { useRoom } from "@/lib/room/room";
 import {
   agentSessionsStore,
   useAgentSessionsStore,
@@ -64,6 +65,15 @@ export function AgentsWindow() {
     agentSessionsStore.getState().keepNewDraft(null);
     back();
   }, [back]);
+  const room = useRoom();
+  // Inside a room, Escape/Back cancels New session before closing the whole Agents room.
+  useEffect(() => {
+    if (!newOpen) return;
+    return room.within(() => {
+      cancel();
+      return true;
+    });
+  }, [room, newOpen, cancel]);
   useEffect(() => {
     if (!phone || !showingDetail) return;
     const onKey = (event: KeyboardEvent) => {

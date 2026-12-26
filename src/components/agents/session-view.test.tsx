@@ -10,7 +10,11 @@ import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 
 const mock = vi.hoisted(() => ({
   view: null as ((vm: AgentSessionViewVm) => void) | null,
-  drop: null as ((event: { payload: { type: string; paths: string[] } }) => void) | null,
+  drop: null as
+    | ((event: {
+        payload: { type: string; paths: string[]; position?: { x: number; y: number } };
+      }) => void)
+    | null,
   release: vi.fn(),
   path: vi.fn(),
   bytes: vi.fn(),
@@ -574,6 +578,41 @@ describe("session composer attachments", () => {
     );
     expect(mock.send).not.toHaveBeenCalled();
     expect(mock.releaseHandles).not.toHaveBeenCalled();
+  });
+
+  it("ignores a file dropped outside the session box and attaches one dropped inside (census [12])", async () => {
+    await draw();
+    const session = screen.getByRole("region", { name: "Agent session" });
+    const rectSpy = vi.spyOn(session, "getBoundingClientRect").mockReturnValue({
+      x: 420,
+      y: 140,
+      left: 420,
+      top: 140,
+      right: 920,
+      bottom: 640,
+      width: 500,
+      height: 500,
+      toJSON: () => ({}),
+    } as DOMRect);
+    try {
+      // Dropped on the River beside the Agents stone (x = 90 < 420): ignored.
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/on-river.md"], position: { x: 90, y: 300 } },
+        }),
+      );
+      expect(screen.queryByRole("button", { name: "Remove on-river.md" })).not.toBeInTheDocument();
+
+      // Dropped inside the SessionView box: attached.
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/in-session.md"], position: { x: 600, y: 300 } },
+        }),
+      );
+      expect(await screen.findByRole("button", { name: "Remove in-session.md" })).toBeVisible();
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it("commits nothing when a later file is refused at staging, releases what was staged, and retries whole", async () => {

@@ -53,6 +53,25 @@ import {
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /**
+ * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)
+ * landed inside `box`. A drop without coordinates is kept; a drop outside `box`'s rectangle or over
+ * an unrelated element (such as the River beside an Agents stone) is ignored (census [12]).
+ */
+function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | undefined): boolean {
+  if (at === undefined || box === null) return true;
+  const rect = box.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (at.x < rect.left || at.x > rect.right || at.y < rect.top || at.y > rect.bottom) {
+    return false;
+  }
+  const under = document.elementFromPoint?.(at.x, at.y);
+  if (under == null || under === document.body || under === document.documentElement) {
+    return true;
+  }
+  return box.contains(under) || under.contains(box);
+}
+
+/**
  * Mount keyed by (database, sessionId): no old page, draft or action can leak across databases.
  * `onSession` hears the session a command (`/clean`, `/new`) started, for a host such as the
  * Notes Assistant dock that holds its own choice: given one, the command moves that host and
@@ -88,6 +107,7 @@ export function SessionView({
   const [decidedFromBanner, setDecidedFromBanner] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [stores] = useState(createConversationStores);
+  const rootRef = useRef<HTMLElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   /** The archived session's read-only bar, folded as the composer's is (R601-01). */
@@ -245,6 +265,7 @@ export function SessionView({
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
           if (!active || event.payload.type !== "drop") return;
+          if (!droppedInside(rootRef.current, event.payload.position)) return;
           stores.attachments.getState().addMany(
             event.payload.paths.map((path) => ({
               id: attachmentId(),
@@ -501,6 +522,7 @@ export function SessionView({
 
   return (
     <section
+      ref={rootRef}
       aria-label="Agent session"
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
