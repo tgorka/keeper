@@ -3,9 +3,8 @@
 
 use std::collections::HashMap;
 
-use keeper_recordings::transcription::{
-    refresh_clips, Speaker, Transcript, TranscriptionLanguage, Utterance,
-};
+use keeper_recordings::transcription::assemble::refresh_clips;
+use keeper_recordings::transcription::{Speaker, Transcript, TranscriptionLanguage, Utterance};
 
 /// A line surer than this is written. Of 2 757 words of public speech, read, on the
 /// phone and at a meeting, 4 stand in lines below it.
