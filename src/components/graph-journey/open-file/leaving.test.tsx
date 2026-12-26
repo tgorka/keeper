@@ -183,6 +183,7 @@ describe("whether a text may be left", () => {
         width={532}
         title="Harbor walk"
         back="Back to list"
+        isDown={() => false}
         onBack={() => {}}
         onRoom={() => {}}
         onViews={() => {}}

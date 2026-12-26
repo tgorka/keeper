@@ -60,6 +60,7 @@ provideDictationCapture(async (options) =>
   (await import("@/components/voice/dictation-capture")).startDictationCapture(options),
 );
 
+const MapCorner = lazy(() => import("./map-corner"));
 const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
 
 const LazyStandaloneFileWindow = lazy(
@@ -230,6 +231,11 @@ export const phoneJourneyShell: JourneyShell = {
   changes: false,
   queries: false,
   touch: true,
+  Corner: (props) => (
+    <Suspense fallback={null}>
+      <MapCorner {...props} />
+    </Suspense>
+  ),
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,

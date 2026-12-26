@@ -665,6 +665,37 @@
   white-space: nowrap;
 }
 
+/* A long name in two: the start gives way, the end stays. */
+.journey-title-text[data-start] {
+  position: relative;
+  display: flex;
+}
+
+.journey-title-text[data-start]::before {
+  content: attr(data-start);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.journey-title-text[data-start]::after {
+  content: attr(data-end);
+  flex: none;
+  white-space: pre;
+}
+
+/* Not read aloud beside the name itself. A WebKit before 17.4 cannot be told so, and only draws them. */
+@supports (content: "a" / "") {
+  .journey-title-text[data-start]::before {
+    content: attr(data-start) / "";
+  }
+
+  .journey-title-text[data-start]::after {
+    content: attr(data-end) / "";
+  }
+}
+
 .journey-names,
 .journey-counts {
   overflow: hidden;
@@ -1915,6 +1946,27 @@
   }
   .journey-plane .journey-stone[data-place="source"] .journey-label {
     max-height: 54px;
+  }
+}
+
+/* Upright, or on a small map, a stone on the bank is narrow: where the drives have marks on it, its name comes first
+ * on a line of its own, and they go under it. */
+@container (max-width: 940px) {
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button:has(.journey-drive-marks) {
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 0;
+  }
+
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button:has(.journey-drive-marks)
+    .journey-title-text {
+    flex: 0 0 100%;
+    order: -2;
+    justify-content: center;
   }
 }
 

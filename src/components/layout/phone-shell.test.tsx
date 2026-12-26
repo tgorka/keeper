@@ -20,7 +20,7 @@ import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { pinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { platformStore } from "@/lib/stores/platform";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 import { accountVm } from "@/test/account-fixture";
@@ -1814,6 +1814,32 @@ describe("PhoneShell on an Android tablet", () => {
     render(<Phone />);
     expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
     expect(screen.queryByText(TABLET_NO_ROOM_SENTENCE)).toBeNull();
+  });
+
+  it("gives the river map the whole screen on its side, and keeps its bar upright", () => {
+    const viewport = mockViewportWidth(1280, { height: 800 });
+    const screenIs = (width: number, height: number) => {
+      vi.spyOn(window.screen, "width", "get").mockReturnValue(width);
+      vi.spyOn(window.screen, "height", "get").mockReturnValue(height);
+    };
+    screenIs(1280, 800);
+    onDevice(true);
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    const back = () => within(stackLevel(1)).queryByRole("button", { name: "Back to Inbox" });
+    expect(back()).toBeNull();
+    // The way back by the edge stays.
+    expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
+    // A keyboard on the screen takes from the window and brings no bar back.
+    act(() => viewport.resize(1280, 450));
+    expect(back()).toBeNull();
+    act(() => viewport.resize(800, 1280));
+    expect(back()).not.toBeNull();
+    // A screen too low for the wide map keeps the bar too: the flags stand along the top there.
+    screenIs(1024, 600);
+    act(() => viewport.resize(1024, 600));
+    expect(back()).not.toBeNull();
+    vi.restoreAllMocks();
   });
 
   it("on its side, keeps the rooms list live beside the open room and offers the dock", async () => {

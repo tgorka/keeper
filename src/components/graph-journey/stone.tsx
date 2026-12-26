@@ -20,6 +20,7 @@ import type {
   GraphRiverStoneVm,
   GraphStoneMode,
 } from "@/lib/core/gen/operations";
+import { graphemes } from "@/lib/truncate";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
@@ -36,6 +37,38 @@ import { ReferenceMark, referenceWords } from "./reference";
 import { Said } from "./said";
 
 export type StonePlace = "river" | "parent" | "right" | "source";
+
+/** A name shorter than this is left whole. */
+const LONG_NAME = 12;
+/** The letters of a long name's end that always stand. */
+const NAME_END = 7;
+/** A name with a letter written from right to left: in two halves side by side it would be out of order. */
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+
+/**
+ * A name on one line, cut in its middle where it is long: neighbours often begin alike and differ at the end. Only
+ * the drawing is in two (`river.css`); the name itself is whole, for whoever listens and on hover.
+ */
+function LineName({ name }: { name: string }) {
+  const letters = [...graphemes(name)];
+  if (letters.length <= LONG_NAME || RIGHT_TO_LEFT.test(name)) {
+    return (
+      <span className="journey-title-text" title={name}>
+        {name}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="journey-title-text"
+      title={name}
+      data-start={letters.slice(0, -NAME_END).join("")}
+      data-end={letters.slice(-NAME_END).join("")}
+    >
+      <span className="sr-only">{name}</span>
+    </span>
+  );
+}
 
 /** The river motif marks the current location on compact and expanded stones. */
 export function LocationFlag({ expanded = false }: { expanded?: boolean }) {
@@ -345,13 +378,11 @@ export function Stone(props: StoneProps) {
             {!marked && (
               <KindIcon root={(root && current) || atlas?.isRoot(stone.node.id) === true} />
             )}
-            <span
-              className="journey-title-text"
-              // A bank or source title is one line, ellipsed when long: the whole name on hover.
-              title={place === "right" || place === "source" ? stone.node.title : undefined}
-            >
-              {stone.node.title}
-            </span>
+            {place === "right" || place === "source" ? (
+              <LineName name={stone.node.title} />
+            ) : (
+              <span className="journey-title-text">{stone.node.title}</span>
+            )}
             <ReferenceMark node={stone.node} />
             <NodeDrives id={stone.node.id} />
             {!current && !parent && count > 0 && (

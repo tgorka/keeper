@@ -68,6 +68,8 @@ interface SidebarPaneProps {
    * and the symptom is a button that does nothing.
    */
   onToggleFold: (() => void) | null;
+  /** In the phone's drawer: as wide as that is. */
+  fills?: boolean;
 }
 
 /** Exact offline-pill copy (UX-DR18) — kept verbatim. Exported so the phone
@@ -196,7 +198,7 @@ function beside(views: readonly SidebarView[], rows: ReactNode[], entry: ReactNo
   return [...rows.slice(0, at), entry, ...rows.slice(at)];
 }
 
-export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
+export function SidebarPane({ collapsed, onToggleFold, fills = false }: SidebarPaneProps) {
   const offline = useShellOffline();
   // Controlled state for the Settings dialog (Story 2.6). Only the Settings view
   // button opens it.
@@ -272,7 +274,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
       data-fold-strip={collapsed ? FOLD_STRIP_SLOT : undefined}
       className={cn(
         "flex h-full min-h-0 shrink-0 flex-col border-border border-r bg-sidebar last:border-r-0",
-        collapsed ? SIDEBAR_WIDTH_CLASS.collapsed : SIDEBAR_WIDTH_CLASS.expanded,
+        fills ? "w-full" : collapsed ? SIDEBAR_WIDTH_CLASS.collapsed : SIDEBAR_WIDTH_CLASS.expanded,
       )}
     >
       {/* The drawer's name, and the control that folds it (Story 45.20,

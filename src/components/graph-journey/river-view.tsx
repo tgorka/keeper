@@ -3536,6 +3536,8 @@ export default function RiverView({
     const map = mapRef.current;
     if (map === null) return;
     const target = event.target instanceof HTMLElement ? event.target : null;
+    // What the shell has over the corner is not the map's: Escape there leads out of it.
+    if (target?.closest(".journey-corner") != null) return;
     // On the breadcrumb or Options, only the keys that mean one thing anywhere are the map's.
     if (
       target?.closest(".journey-topline") != null &&
@@ -4405,6 +4407,15 @@ export default function RiverView({
                   <span>Options</span>
                 </button>
               </div>
+              {shell?.Corner !== undefined && (
+                <shell.Corner
+                  at={(current === null || (atlas?.several && atlas.isRoot(current.node.id))
+                    ? []
+                    : onMap(atlas?.placesOf(current.node.id) ?? [])
+                  ).map(({ drive: { server, domain }, id: node }) => ({ server, domain, node }))}
+                  onRefuse={setRefusal}
+                />
+              )}
               {status === "no-domain" && (
                 <Absent sentence="No drive is on this device." settings={!detached} />
               )}

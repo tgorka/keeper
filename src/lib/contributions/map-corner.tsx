@@ -1,0 +1,111 @@
+/**
+ * What a tablet held sideways has over the map's corner, where the phone shell draws no bar of its own (the owner's
+ * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. The map stays read only (D-116): the page
+ * is made and written in Keeperbook.
+ */
+import { Loader2, Menu, SquarePen } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { MapCornerProps } from "@/components/graph-journey/shell-port";
+import { keeperbookShelf } from "@/components/keeperbook/shelf-host";
+import { useWideMap } from "@/hooks/use-wide-map";
+import { logFailure } from "@/lib/failure";
+import { newInKeeperbook } from "@/lib/keeperbook/open-in-keeperbook";
+import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { phoneSurfaceFor } from "@/lib/phone-surfaces";
+import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+
+const NOT_MADE = "keeper could not make a page.";
+
+const logMayWrite = logFailure("journey.mayWrite");
+
+/** Whether the person may write in some drive here; asked again as the shelf has news, as a drive that came. */
+function useMayWrite(asked: boolean): boolean {
+  const [may, setMay] = useState(false);
+  useEffect(() => {
+    if (!asked) return;
+    let live = true;
+    const shelf = keeperbookShelf();
+    const look = () =>
+      void shelf.drives().then((drives) => {
+        if (live) setMay(drives.length > 0);
+      }, logMayWrite);
+    look();
+    const stop = shelf.subscribe(look);
+    return () => {
+      live = false;
+      stop();
+    };
+  }, [asked]);
+  return asked && may;
+}
+
+/** The menu's button has the focus when the map comes with none, and again once the menu closes. */
+function useMenuFocus(there: boolean) {
+  const button = useRef<HTMLButtonElement>(null);
+  const open = useLeadingDrawerStore((s) => s.isOpen);
+  const was = useRef(open);
+  useEffect(() => {
+    const closed = was.current && !open;
+    was.current = open;
+    if (!there || open) return;
+    // The shell gives it to its own menu button, which is out of reach under the map.
+    if (closed || document.activeElement === document.body) {
+      button.current?.focus({ preventScroll: true });
+    }
+  }, [there, open]);
+  return button;
+}
+
+export default function MapCorner({ at, onRefuse }: MapCornerProps) {
+  const wide = useWideMap();
+  const menu = useMenuFocus(wide);
+  const shown = useCapabilitiesStore((s) => phoneSurfaceFor("keeperbook", s.capabilities) !== null);
+  const mayWrite = useMayWrite(wide && shown);
+  const [making, setMaking] = useState(false);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  if (!wide) return null;
+  // The level goes a moment after the person has: where they are is the view's to say.
+  const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
+  const make = async () => {
+    if (making) return;
+    setMaking(true);
+    try {
+      await newInKeeperbook(at, keeperbookShelf(), onMap);
+    } catch (error: unknown) {
+      logFailure("journey.newPage")(error);
+      if (here.current) onRefuse(error instanceof ShelfFailure ? error.message : NOT_MADE);
+    } finally {
+      if (here.current) setMaking(false);
+    }
+  };
+  return (
+    <div className="journey-corner">
+      <button
+        ref={menu}
+        type="button"
+        aria-label="Open the menu"
+        onClick={() => leadingDrawerStore.getState().open()}
+      >
+        <Menu className="size-5" aria-hidden />
+      </button>
+      {mayWrite && (
+        <button type="button" aria-busy={making} onClick={() => void make()}>
+          {making ? (
+            <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />
+          ) : (
+            <SquarePen className="size-4" aria-hidden />
+          )}
+          New Keeperbook page
+        </button>
+      )}
+    </div>
+  );
+}
