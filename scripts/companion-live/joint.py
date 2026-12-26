@@ -466,6 +466,10 @@ def ways(world):
     world.shows("Pack the sandwiches.")
     same(world.stands("wide"), (336, 40, 1080, 870), "beside the list")
     wait("the keyboard is in T3", world.in_view)
+    # From the map it stands on the stone (`stone.py`); the bar's button gives it the window.
+    same(world.own("document.querySelector('[data-place-stone=conversation]') !== null"), True, "on the stone")
+    world.tap(world.one("[data-slot=companion-fill]"))
+    same(world.stands("wide"), (336, 40, 1080, 870), "beside the list")
     world.keep()
 
     # The list away and back, by its button.
@@ -858,6 +862,10 @@ def keys(world):
     same(held_in, False, "the keyboard waits until the key is up")
     world.shown_now("the conversation")
     wait("then it goes in", world.in_view, 8)
+    # It went in on the stone; the key in T3 gives it the window, and the keyboard stays.
+    world.key("shift+F11")
+    wait("the whole window", lambda: world.views() == "Companion")
+    wait("the keyboard stayed in T3", world.in_view, 8)
     same([world.draft(), messages()], [word, before], "the held key sent nothing")
 
     # Alt+T: a new conversation, in T3's own page.

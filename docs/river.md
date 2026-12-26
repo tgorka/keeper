@@ -61,6 +61,7 @@ together on the right bank.
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
+| Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
@@ -405,6 +406,19 @@ itself never asks for a module's fill. What stands for something outside keeper 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### A place that draws its own face
+
+What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the stone asks for it when somebody stands there
+([D-122](decisions/D-122-a-place-may-draw-its-own-face-and-a-conversation-is-one.md)). The conversation of the companion is the one that does
+(`src/lib/places/conversation.tsx`, drawn by `src/components/agents-inside/stone-face.tsx`).
+
+- It is given its title, its links, `onTarget`, and which conversation stood there when a step back brings somebody (`kept`, `onKept`).
+- It puts `data-focus-home` on what has the keyboard when somebody comes, and leaves Escape to the map: that leads off the stone.
+  `{to: "under"}` is the same for a button.
+- The rock is wider under it where the map has the room (`wide` in `places/place-stone.tsx`, its numbers in `src/lib/places/stone-room.ts`).
+- It has no pin and no line in the kept history, and the map's own conversation gives way to it.
+- Its feed and its face are named in `AFTER_MAP` and `PRESSED_PLACES` of the chunk check.
 
 ### An open file
 

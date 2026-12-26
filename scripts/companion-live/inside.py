@@ -1159,11 +1159,14 @@ SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_an
 
 def scenarios():
     """Those of the shell alone, over a page of one colour, then those of the
-    whole keeper (`joint.py`), each with the world it runs in."""
+    whole keeper (`joint.py`) and its map's stone (`stone.py`), each with the
+    world it runs in."""
     import joint
+    import stone
 
     alone = {one.__name__: (World, one) for one in SCENARIOS}
-    return alone | {one.__name__: (joint.Whole, one) for one in joint.SCENARIOS}
+    whole = {one.__name__: (joint.Whole, one) for one in joint.SCENARIOS}
+    return alone | whole | {one.__name__: (one.world, one) for one in stone.SCENARIOS}
 
 
 def child(options):

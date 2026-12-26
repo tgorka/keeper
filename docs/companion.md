@@ -46,6 +46,9 @@ On Linux T3 Code's client can stand **inside keeper's window** (D-120). keeper l
 nothing on it; a page of keeper's never learns its address, a code or a title from it. Where keeper cannot do that (a Mac, for now) the
 separate window opens as before.
 
+- **On the stone, or in the whole window** (D-122). Opened from the map a conversation stands on the river's large stone, where that has
+  the room: a map of about 1240 by 780 px. Opened from anywhere else, or from Companion in the menu, it has the whole window. Going from
+  one to the other loads nothing: draft, scroll and what runs stay.
 - **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
   the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other place. What
   you chose last is what a plain press does next.
@@ -53,7 +56,11 @@ separate window opens as before.
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
   **What an agent asks you is answered in the conversation alone**, never in the list.
-- **Shrink to map** (Shift+F11) goes back to the view you came from. The map stands at the same stone, row, file or search; an open
+- **Put away** on the stone leads to the map under it, and the Companion flag brings the conversation back. While it stands there the map's
+  own small conversation gives way; it is there again afterwards, as you left it.
+- **Ask about this…** in a stone's or a file's menu and in its Inspector begins a new conversation with one line in the draft: its name and
+  its link. Nothing of what is in it goes along, and nothing is sent until you send it.
+- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an open
   Inspector is closed, and another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
   stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
@@ -63,7 +70,8 @@ separate window opens as before.
 | Key | |
 | --- | --- |
 | F6, Shift+F6 | From the menu to the list, into T3 Code, and round again; back |
-| Shift+F11 | Shrink to map, and back to the conversation |
+| Shift+F11 | Between the whole window and where you came from, both ways |
+| F6 on the stone | Out of T3 Code to keeper's bar, and in again; Escape on the bar leads to the map |
 | Alt+B | Show or fold the list |
 | Alt+T, Alt+/, Alt+J | New conversation, search, who needs you |
 | Alt+O | Separate window |
