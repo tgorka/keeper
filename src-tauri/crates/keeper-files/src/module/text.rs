@@ -10,7 +10,9 @@ use keeper_accounts_api::DomainKind;
 use keeper_files_api::catalogue::{FileTextState, TextInput, READ_AS_OUTSIDE, TEXT_PAGE_MAX_CHARS};
 use keeper_files_api::drive_file::{in_a_zone, is_an_inbox, is_untrusted};
 use keeper_files_api::ids::drive_key;
-use keeper_files_api::outside::{outside_for_an_agent, Domain, Facts, Node, Write};
+use keeper_files_api::outside::{
+    is_a_saved_panel, outside_for_an_agent, Domain, Facts, Node, Write,
+};
 use keeper_files_api::rows::{Entry, Operation};
 use keeper_files_api::versions::TEXT_MAX_BYTES;
 use keeper_files_api::MAX_DEPTH;
@@ -200,6 +202,10 @@ fn unreadable(error: &FilesError) -> String {
 /// alone.
 fn is_outside(files: &Files, file: &Listed) -> Result<bool, FilesError> {
     let path = &file.path;
+    // By its name alone: nothing below, nor the server, is asked.
+    if is_a_saved_panel(path) {
+        return Ok(true);
+    }
     if !rows_are_here(files, &file.entry.drive)? || of_a_connection(files, path)? {
         return Ok(true);
     }

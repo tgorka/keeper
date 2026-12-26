@@ -683,8 +683,9 @@ impl Bundle<'_> {
         Ok(drive)
     }
 
-    /// Whether it is somebody else's text or file: its node says so, or the
-    /// folder it lies in does and it is not its person's own note (D-59).
+    /// Whether it is somebody else's text or file: it is a saved panel by its
+    /// name, its node says so, or the folder it lies in does and it is not its
+    /// person's own note (D-59).
     fn outside(
         &mut self,
         known: Option<&Known>,
@@ -692,6 +693,9 @@ impl Bundle<'_> {
         lies: Option<&Lies>,
         drive: &Drive,
     ) -> Result<bool, ReadError> {
+        if lies.is_some_and(|lies| outside::is_a_saved_panel(&lies.path)) {
+            return Ok(true);
+        }
         let said = known.and_then(|known| known.property(INTEGRITY));
         if said.and_then(Value::as_str) == Some(UNTRUSTED) {
             return Ok(true);
