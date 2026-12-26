@@ -180,28 +180,71 @@ fn create_private(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Narrows an existing file at `path` to 0600, never through a link, only if
-/// its mode is not already 0600. Called only after SQLite and `keeper-keyed`
-/// have authorized opening the store.
-fn narrow_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+/// Opens the parent directory of `path` with `O_DIRECTORY | O_NOFOLLOW` and
+/// returns `(dir_fd, file_name)`.
+fn open_parent(path: &Path) -> std::io::Result<(rustix::fd::OwnedFd, &std::ffi::OsStr)> {
+    use rustix::fs::{open, Mode, OFlags};
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state store has no parent",
+        )
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "state store has no name")
+    })?;
+    let dir_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok((dir_fd, name))
+}
+
+/// Stats `name` inside `dir_fd` without following symlinks, refusing anything
+/// other than a regular file.
+fn regular_stat(
+    dir_fd: &rustix::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<rustix::fs::Stat> {
+    use rustix::fs::{statat, AtFlags, FileType};
+    let st = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "state store is a symbolic link",
+            "state store is not a regular file",
         ));
     }
-    if (meta.permissions().mode() & 0o777) == 0o600 {
+    Ok(st)
+}
+
+/// Narrows an existing file at `path` to 0600 without opening or closing any
+/// file descriptor on the database file itself (on POSIX, closing any fd
+/// referring to an already-open SQLite DB drops all process-owned `fcntl`
+/// locks on that inode). Verifies symlink safety and inode identity through a
+/// directory fd on the parent directory (`O_DIRECTORY | O_NOFOLLOW`) and calls
+/// `chmodat` only if the mode is not already 0600.
+fn narrow_private(path: &Path, expected: Option<&rustix::fs::Stat>) -> std::io::Result<()> {
+    use rustix::fs::{chmodat, AtFlags, Mode};
+    let (dir_fd, name) = open_parent(path)?;
+    let st = regular_stat(&dir_fd, name)?;
+    if let Some(before) = expected {
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "state store changed identity while opening",
+            ));
+        }
+    }
+    if (st.st_mode & 0o777) == 0o600 {
         return Ok(());
     }
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    let file = options.open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    #[cfg(target_os = "macos")]
+    let flags = AtFlags::SYMLINK_NOFOLLOW;
+    #[cfg(not(target_os = "macos"))]
+    let flags = AtFlags::empty();
+    chmodat(&dir_fd, name, Mode::from_raw_mode(0o600), flags).map_err(std::io::Error::from)
 }
 
 impl StateStore {
@@ -238,6 +281,21 @@ impl StateStore {
             path: path.clone(),
             error,
         })?;
+        // For an existing store, capture its identity via `statat(SYMLINK_NOFOLLOW)`
+        // before opening SQLite so `narrow_private` can verify the inode without
+        // ever opening or closing a second fd on the database file.
+        let before_stat = if made {
+            None
+        } else {
+            let (dir_fd, name) = open_parent(&path).map_err(|error| StateError::Io {
+                path: path.clone(),
+                error,
+            })?;
+            Some(regular_stat(&dir_fd, name).map_err(|error| StateError::Io {
+                path: path.clone(),
+                error,
+            })?)
+        };
         store::opened(STATE_DB);
         // On a device whose data is protected an empty database is damage,
         // unless whoever made it says so.
@@ -262,7 +320,7 @@ impl StateStore {
         .and_then(|()| conn.execute_batch(crate::drive_readers::TABLES))
         .map_err(sqlite)?;
         if !made {
-            narrow_private(&path).map_err(|error| StateError::Io {
+            narrow_private(&path, before_stat.as_ref()).map_err(|error| StateError::Io {
                 path: path.clone(),
                 error,
             })?;
@@ -784,5 +842,56 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"not a database");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644, "never narrowed through the link");
+    }
+
+    /// Important #4: narrowing an already-open existing store must never open
+    /// and close an independent fd on the database file, which on POSIX drops
+    /// all process-owned `fcntl` locks held by SQLite on that inode.
+    #[test]
+    fn narrowing_existing_store_preserves_sqlite_posix_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wire = tmp.path().join("wire");
+        private(&wire);
+        let path = wire.join("state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t (n);").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (dir_fd, name) = open_parent(&path).unwrap();
+        let before = regular_stat(&dir_fd, name).unwrap();
+        drop(dir_fd);
+
+        // Acquire a real POSIX `fcntl` EXCLUSIVE lock through SQLite.
+        conn.execute_batch("BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);")
+            .unwrap();
+
+        narrow_private(&path, Some(&before)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing file narrowed to 0600");
+
+        // Probe from a separate process: if `narrow_private` opened and closed
+        // an independent fd on `state.db`, SQLite's POSIX `fcntl` lock was
+        // dropped and the child acquires `LOCK_EX | LOCK_NB` (exit 0).
+        const PROBE: &str = "
+import fcntl, sys
+with open(sys.argv[1], 'r+b') as f:
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        sys.exit(42)
+";
+        let out = std::process::Command::new("python3")
+            .args(["-c", PROBE])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "narrow_private dropped SQLite's POSIX fcntl lock! stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        conn.execute_batch("COMMIT;").unwrap();
     }
 }
