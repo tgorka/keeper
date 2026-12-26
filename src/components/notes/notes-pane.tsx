@@ -53,6 +53,7 @@ import { NoteFilterBar, SAVE_UNION_REFUSED } from "@/components/notes/note-filte
 import { NoteList } from "@/components/notes/note-list";
 import { NotesAgentDock } from "@/components/notes/notes-agent-dock";
 import { type NotesEmptyKind, NotesEmptyState } from "@/components/notes/notes-empty-state";
+import { useNotesRoom } from "@/components/notes/notes-room";
 import { PhysicalTree } from "@/components/notes/physical-tree";
 import { SpaceList } from "@/components/notes/space-list";
 import { SpaceNamePopover } from "@/components/notes/space-name-popover";
@@ -588,6 +589,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
   // column has a width is a surface with a gap in it. Called here rather than
   // at the top of the component because a column's rail is made of the same
   // state its body is.
+  useNotesRoom();
   const rail = useSurfaceColumn("notes-rail", { rail: railRail });
   const list = useSurfaceColumn("notes-list", { rail: listRail });
 
