@@ -154,7 +154,12 @@ fn facts_of<'l>(listing: &'l Listing, name: &str) -> Option<&'l EntryFacts> {
 #[test]
 fn a_saved_panels_facts_are_outside_content_in_any_folder() {
     let world = World::new();
-    for name in ["trip.panel.json", "Trip.PANEL.md", "my.panel.json.md"] {
+    for name in [
+        "trip.panel.json",
+        "Trip.PANEL.md",
+        "Trip.panel (2).md",
+        "solar.panels.md",
+    ] {
         world
             .server
             .create_file("owner", &world.notes, name, JPEG, 70_000);
@@ -165,7 +170,8 @@ fn a_saved_panels_facts_are_outside_content_in_any_folder() {
     for (name, outside) in [
         ("trip.panel.json", true),
         ("Trip.PANEL.md", true),
-        ("my.panel.json.md", false),
+        ("Trip.panel (2).md", true),
+        ("solar.panels.md", false),
     ] {
         let facts = facts_of(&listing, name).expect("facts");
         assert_eq!(facts.outside_content, outside, "{name}");

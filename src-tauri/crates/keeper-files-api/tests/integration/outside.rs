@@ -5,10 +5,8 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use keeper_files_api::drive_file::{DEFAULT_UNTRUSTED, INBOX_ZONES};
-use keeper_files_api::outside::{
-    granted_outside, is_a_saved_panel, judge, outside_for_an_agent, Facts, Verdict,
-};
+use keeper_files_api::drive_file::{is_a_saved_panel, DEFAULT_UNTRUSTED, INBOX_ZONES};
+use keeper_files_api::outside::{granted_outside, judge, outside_for_an_agent, Facts, Verdict};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -159,6 +157,16 @@ fn a_saved_panel_is_told_by_its_name_alone() {
         "inbox/new/before.Panel.Json",
         "a.b.panel.json",
         ".panel.json",
+        // A copy keeper or a connection makes, or a person, keeps the rule.
+        "Trip.panel.sync-conflict-20261226-041500-laptop.md",
+        "Trip.panel.outside.md",
+        "Trip.panel (2).JSON",
+        "Trip.panel evening.md",
+        "Trip.panel_2.md",
+        "Trip.panel\u{2014}2.md",
+        "files/panels/Trip/my.panel.json.md",
+        // Any `.panel` of the name counts, not only its first.
+        "solar.panels.panel.md",
     ] {
         assert!(is_a_saved_panel(path), "{path}");
     }
@@ -166,8 +174,11 @@ fn a_saved_panel_is_told_by_its_name_alone() {
         "",
         "files/panels/Trip/panel.md",
         "files/panels/Trip/panel.json",
-        "files/panels/Trip/my.panel.json.md",
         "files/panels/Trip/trip-panel.json",
+        "files/panels/Trip/solar.panels.md",
+        "files/panels/Trip/a.panel2.md",
+        "files/panels/Trip/graph.panel.tsx",
+        "Trip.panel",
         "files/panels/Trip/a.panel.jsonl",
         "files/panels/Trip/a.panel.txt",
         "files/Trip.panel.json/notes.md",
