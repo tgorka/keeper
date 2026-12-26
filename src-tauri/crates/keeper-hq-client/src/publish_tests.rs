@@ -1067,5 +1067,108 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "discovery departure cleanup must not delete waiting files through symlinked db ancestor"
         );
         hq.shutdown().await;
+
+        // 10. P1 (INV-2 across device removal): departure with unreadable
+        //     waiting file + failed `domains.json`, followed by `Unauthorized`,
+        //     restart, and re-pairing MUST NOT reopen `crew` on restart and
+        //     MUST drain the stale waiting file before re-authorization.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
+            State::Waiting
+        );
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let domains_staged =
+            databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
+        std::fs::create_dir(&domains_staged).expect("block domains.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew");
+        hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
+            .await
+            .expect("device removed after departure");
+        hq.shutdown().await;
+
+        // Restart as a removed device: `crew` was NOT in `authorization.open`,
+        // so it must stay unopened even though `removed == true`.
+        server.online.store(false, Ordering::SeqCst);
+        let removed_hq = device(&world, &server, None).await;
+        assert!(
+            !removed_hq
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "removed-device restart must honour previous open list and skip departed crew"
+        );
+        // Re-pairing while still unreadable defers `crew`; once readable it wipes stale waiting.
+        let mut repair_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        removed_hq.drain_rejoining_before_auth_save(
+            &world.data_dir(),
+            &address,
+            "ana",
+            &mut repair_auth,
+        );
+        assert!(
+            !repair_auth.open.contains(&"crew".to_owned()),
+            "re-pairing after removal must defer crew while waiting file is unreadable"
+        );
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        let mut repair_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        removed_hq.drain_rejoining_before_auth_save(
+            &world.data_dir(),
+            &address,
+            "ana",
+            &mut repair_auth,
+        );
+        assert!(repair_auth.open.contains(&"crew".to_owned()));
+        assert!(
+            !waiting_file.exists(),
+            "re-pairing after removal must wipe stale waiting doc before saving authorization.json"
+        );
+        std::fs::remove_dir(&domains_staged).expect("cleanup");
+        removed_hq.shutdown().await;
+
+        // 11. P2: `drop_waiting_settings` returns immediately when
+        //     `drop_waiting_under` rejects a symlinked server ancestor, so an
+        //     external empty directory at `waiting.parent()` is NOT removed.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        let outside_server = tempfile::tempdir().expect("outside server dir");
+        let outside_empty_db = outside_server.path().join("crew");
+        std::fs::create_dir(&outside_empty_db).expect("mkdir outside empty db");
+        let real_server_dir = databases::server_dir(&world.data_dir(), &address);
+        hq.shutdown().await;
+        std::fs::remove_dir_all(&real_server_dir).expect("replace server dir");
+        symlink(outside_server.path(), &real_server_dir).expect("symlink server dir");
+        let linked_hq = device(&world, &server, None).await;
+        let symlinked_waiting =
+            databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        linked_hq.drop_waiting_settings(&world.data_dir(), &symlinked_waiting);
+        assert!(
+            outside_empty_db.exists(),
+            "drop_waiting_settings must not remove_dir an external empty dir through symlinked server ancestor"
+        );
+        linked_hq.shutdown().await;
     }
 }

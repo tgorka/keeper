@@ -1136,9 +1136,10 @@ impl Hq {
         }
         // A kept copy of a domain the person left is not opened (114.5): it
         // waits, with its writes, for a discovery that lists it again. Also
-        // honour persisted `authorization.json` when present (and not removed)
-        // so a departed domain whose `domains.json` failed to persist still
-        // cannot reopen on an offline restart (INV-2).
+        // honour persisted `authorization.json` when present (including across
+        // device removal, which preserves the last-listed `open` set) so a
+        // departed domain whose `domains.json` failed to persist still cannot
+        // reopen on an offline restart (INV-2).
         let held: Vec<String> = match (&holding, &pairing) {
             (Some(holding), Some(pairing)) => {
                 let has_auth = databases::has_authorization(&data_dir, holding);
@@ -1147,9 +1148,7 @@ impl Hq {
                     .into_iter()
                     .filter(|name| {
                         !inner.domains.is_kept(name)
-                            && (!has_auth
-                                || inner.authorization.removed
-                                || inner.authorization.open.contains(name))
+                            && (!has_auth || inner.authorization.open.contains(name))
                     })
                     .collect()
             }
@@ -2582,7 +2581,7 @@ impl Hq {
             .filter(|name| {
                 mem_left.contains(*name)
                     || prev_domains.left.iter().any(|left| left.name == **name)
-                    || (has_prev_auth && !prev_auth.removed && !prev_auth.open.contains(*name))
+                    || (has_prev_auth && !prev_auth.open.contains(*name))
                     || !open_dbs.contains(*name)
             })
             .cloned()

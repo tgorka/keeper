@@ -220,6 +220,7 @@ impl Hq {
         let _one = lock(&self.publishing);
         if let Err(error) = drop_waiting_under(data_dir, waiting) {
             tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
+            return;
         }
         if let Some(directory) = waiting.parent() {
             // A copy that is kept, or another actor's, is still there.
