@@ -78,8 +78,8 @@ a Gradle `processUniversalReleaseMainManifest` run on 2026-10-12) asks for:
 - `INTERNET` — needed: Matrix, sync, sign-in.
 - `POST_NOTIFICATIONS` (the notification plugin) — needed: keeper's
   notifications. On Android 13 and later it is a runtime permission, which
-  keeper asks for at start whenever it is not granted yet (the same startup
-  thread that asks on every other target).
+  keeper asks for once an account is on the device: at start with one there, or
+  after signing in or pairing (`notify_permission.rs`), never on the first screen.
 - `RECEIVE_BOOT_COMPLETED` and `WAKE_LOCK` (the notification plugin) — idle:
   the plugin's `LocalNotificationRestoreReceiver` (`BOOT_COMPLETED`,
   `LOCKED_BOOT_COMPLETED`, `QUICKBOOT_POWERON`, not exported) puts back

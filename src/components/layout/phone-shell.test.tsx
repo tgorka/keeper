@@ -1210,6 +1210,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     recording: false,
     notes: false,
     overlayTitleBar: false,
+    companionInside: false,
     transcription: false,
   };
 

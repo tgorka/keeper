@@ -10,13 +10,14 @@ import { SIDEBAR_WIDTH_CLASS, SidebarPane } from "@/components/layout/sidebar-pa
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { readCookies } from "@/components/ui/cookie-writer";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { SystemHints, TooltipProvider } from "@/components/ui/tooltip";
 import { useAccountStatuses } from "@/hooks/use-account-statuses";
 import { useApprovalShortcut } from "@/hooks/use-approval-shortcut";
 import { useBridgeHealthSubscription } from "@/hooks/use-bridge-health";
 import { useBridgesShortcut } from "@/hooks/use-bridges-shortcut";
 import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
+import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
 import { useFullscreenControl } from "@/hooks/use-fullscreen";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
@@ -35,11 +36,13 @@ import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
+import { LazyCompanionView } from "@/lib/contributions/companion-view";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
 import { useCommandPaletteStore } from "@/lib/stores/command-palette";
+import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
 import { useDetailStore } from "@/lib/stores/detail-ui";
 import { useExportStore } from "@/lib/stores/export";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
@@ -159,6 +162,8 @@ export function AppShell() {
   useFullscreenControl(!phone);
   // Hydrate the device's pinned companion conversation and surface shortcut/deep-link refusals (Story 2.3).
   usePinnedCompanionSync(!phone);
+  // This window is the one the companion's own client can stand in, where the shell can lay it (D-120).
+  useCompanionInsideHere();
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).
@@ -251,6 +256,10 @@ export function AppShell() {
   const menuFolded = useSidebarFold((s) => s.menu);
   const sidebarCollapsed = narrow || menuFolded;
   const toggleFold = useCallback(() => sidebarFoldStore.getState().toggleMenu(), []);
+  // Beside the companion the menu is its rail, whatever it is elsewhere: the room is the
+  // conversation's. Opened there, it is open for that time alone.
+  const [menuBeside, setMenuBeside] = useState(false);
+  const toggleBeside = useCallback(() => setMenuBeside((open) => !open), []);
   // Which primary view the shell renders: the present view of the shell
   // registry whose id is the primary view, drawn by the pane `views.tsx` binds
   // to its component (MA/AD-9). A view whose condition fails is not present, so
@@ -269,8 +278,11 @@ export function AppShell() {
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
   // still always use PhoneShell (AD-189).
+  // The companion's own view takes the menu's place too, so no module contributes it (D-120).
+  const companionHere = useOpensHere() && primaryView === COMPANION_VIEW;
   const phoneLayout =
-    phone && (isReducedCapabilityPlatform(capabilityState) || view?.id !== "journey");
+    phone &&
+    (isReducedCapabilityPlatform(capabilityState) || (view?.id !== "journey" && !companionHere));
   // Whether ANY panel is holding something (Story 59.13).
   //
   // It decides whether the strip is mounted at all beside a view whose
@@ -455,8 +467,15 @@ export function AppShell() {
                   the control is absent rather than present-and-inert. A
                   disabled button whose only answer is "your window is too
                   narrow" is a worse answer than no button. */}
-              <SidebarPane collapsed={sidebarCollapsed} onToggleFold={narrow ? null : toggleFold} />
-              {view === undefined ? (
+              <SystemHints.Provider value={companionHere}>
+                <SidebarPane
+                  collapsed={companionHere ? !menuBeside : sidebarCollapsed}
+                  onToggleFold={narrow ? null : companionHere ? toggleBeside : toggleFold}
+                />
+              </SystemHints.Provider>
+              {companionHere ? (
+                <LazyCompanionView />
+              ) : view === undefined ? (
                 <>
                   <ChatListPane />
                   <ConversationPane

@@ -12,12 +12,13 @@ import { toast } from "sonner";
 import { coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { companionOpen, type JobsPlacementVm, jobsPlacement } from "@/lib/ipc/client";
+import { type JobsPlacementVm, jobsPlacement } from "@/lib/ipc/client";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { WorkflowQuestionVm } from "@/lib/ipc/gen/WorkflowQuestionVm";
 import { cancelJob } from "@/lib/jobs-cancel";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
+import { openCompanion } from "@/lib/stores/companion-inside";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { WORKFLOWS_SIGN } from "./later";
 import { publishPlace } from "./published";
@@ -439,7 +440,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
 
       async openRemoteWorkflow(target: RemoteWorkflowTarget): Promise<string | null> {
         try {
-          await companionOpen({
+          await openCompanion({
             environmentId: target.environmentId,
             workflowRunId: target.runId,
             ...(target.questionId !== undefined ? { workflowQuestionId: target.questionId } : {}),
@@ -454,7 +455,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
 
       async openLocalRun(runId: string, questionId?: string): Promise<string | null> {
         try {
-          await companionOpen({
+          await openCompanion({
             workflowRunId: runId,
             ...(questionId !== undefined ? { workflowQuestionId: questionId } : {}),
           });

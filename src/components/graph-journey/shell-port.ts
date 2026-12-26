@@ -123,6 +123,7 @@ export interface JourneyConversationShell {
   canChat(): boolean;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
   chat?(): Promise<ComponentType<ConversationChatProps>>;
 }

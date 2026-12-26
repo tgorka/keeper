@@ -158,13 +158,18 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!(page.loaded(), ["/pair", "/thread/t1"]);
 
     // Taken back again, and this time the person says no: nothing is issued,
-    // nobody is asked again until the page leaves and comes back.
+    // and nobody is asked again however often the page comes back by itself,
+    // until the person takes it somewhere.
     page.will(false);
     through(&pairing, &page, &["/pair", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 2));
+    through(&pairing, &page, &["/", "/pair", "/", "/pair", "/", "/pair"]).await;
+    assert_eq!((codes(&server), page.asked()), (2, 2));
+    lock(&pairing).want(at("/thread/t1"));
     page.will(false);
     through(&pairing, &page, &["/", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (2, 3));
+    lock(&pairing).want(at("/thread/t1"));
 
     // Signed in by hand while the person was being asked: their yes then
     // issues nothing and takes the page nowhere.
@@ -344,4 +349,62 @@ fn pre_signed_first_open_skips_second_code_and_navigates_to_target() {
     assert!(fast.code(&good).is_some());
     fast_stands.at("/".to_owned(), after(10_200));
     assert_eq!(fast.seen(&fast_stands), Step::Go(at("/thread/t4")));
+}
+
+/// The person chooses a conversation while the page is being signed in: it is
+/// not sent away from the code, no second code is asked for, and it ends at
+/// what was chosen last.
+#[test]
+fn a_place_chosen_while_signing_in_waits_for_it() {
+    let start = Instant::now();
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let long = Duration::from_secs(60);
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/"));
+    assert!(!pairing.signs(long), "nothing is on its way");
+    assert!(pairing.pre_sign(&good).is_some());
+    assert!(pairing.signs(long));
+    pairing.want_after(at("/thread/t1"));
+    pairing.want_after(at("/thread/t2"));
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), start);
+    assert_eq!(pairing.seen(&stands), Step::Nothing, "no second code");
+    assert!(pairing.signs(long), "still on its way");
+    stands.at("/".to_owned(), start);
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t2")));
+    assert!(!pairing.signs(long), "signed in");
+
+    // One that came to nothing does not hold the page for ever.
+    assert!(pairing.code(&good).is_some());
+    assert!(!pairing.signs(Duration::ZERO));
+}
+
+/// So it is while the companion module is still asked for the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_while_a_code_is_asked_for_waits_for_it() {
+    struct Slow<'a>(&'a Mutex<Pairing>, Mutex<Vec<bool>>);
+    impl Page for Slow<'_> {
+        fn load(&self, _: &Url) {}
+        fn waits(&self) -> bool {
+            true
+        }
+        async fn ask(&self) -> bool {
+            false
+        }
+        async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+            let signs = lock(self.0).signs(Duration::from_secs(60));
+            self.1.lock().expect("noted").push(signs);
+            Ok(SignIn::AskFirst)
+        }
+    }
+    let pairing = Mutex::new(Pairing::new(Url::parse(ORIGIN).expect("o"), at("/")));
+    let page = Slow(&pairing, Mutex::default());
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), Instant::now());
+    assert!(!step(&pairing, &stands, &page).await);
+    assert_eq!(*page.1.lock().expect("noted"), [true]);
+    let after = lock(&pairing).signs(Duration::from_secs(60));
+    assert!(!after, "the person said no: the next open tries again");
 }

@@ -15,12 +15,13 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import { Toaster } from "@/components/ui/sonner";
+import { UNDO_MS } from "@/lib/companion-rows";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { companionOpen, frontendErrorReport } from "@/lib/ipc/client";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import { resetCompanionForTest } from "@/lib/stores/companion";
 import { companionFake } from "../../../dev/companion-fixture";
-import { CompanionPlace, UNDO_MS } from "./companion";
+import { CompanionPlace } from "./companion";
 import { publishedStore, showPlaces } from "./published";
 
 const later = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));

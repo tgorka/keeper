@@ -191,7 +191,7 @@ async fn open_first(windows: &Windows, shell: &Shell) -> Result<bool, &'static s
         fresh: true,
         ..place(ORIGIN, "/")
     };
-    let opened = windows.open(shell, &place).await;
+    let opened = windows.open(shell, &place, false).await;
     opened.map_err(|error| reason(&error))
 }
 
@@ -203,7 +203,7 @@ async fn open(
     path: &str,
 ) -> Result<bool, &'static str> {
     let place = place(origin, path);
-    let opened = windows.open(shell, &place).await;
+    let opened = windows.open(shell, &place, false).await;
     opened.map_err(|error| reason(&error))
 }
 
@@ -756,7 +756,7 @@ async fn a_place_off_its_origin_opens_nothing() {
             origin: origin.to_owned(),
             fresh: true,
         };
-        let error = windows().open(&shell, &place).await.expect_err(url);
+        let error = windows().open(&shell, &place, false).await.expect_err(url);
         assert!(!format!("{error:?}").contains("SECRET"), "{url}");
     }
     assert_eq!(shell.starts(), 0);
@@ -804,7 +804,7 @@ done
                 origin: ORIGIN.to_owned(),
                 fresh: true,
             };
-            windows.open(&shell, &target).await
+            windows.open(&shell, &target, false).await
         })
     };
 
@@ -851,7 +851,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     *shell.sign_in_answer.lock().expect("sign_in") =
         Err(OpError::new(ErrorCode::Refused, "not_yours", "port taken"));
     let err = windows
-        .open(&shell, &fresh_place)
+        .open(&shell, &fresh_place, false)
         .await
         .expect_err("sign_in failed");
     assert_eq!(err.reason, "not_yours");
@@ -865,7 +865,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         origin: ORIGIN.to_owned(),
     }));
     let err = windows
-        .open(&shell, &fresh_place)
+        .open(&shell, &fresh_place, false)
         .await
         .expect_err("foreign origin refused");
     assert_eq!(err.reason, "window_failed");
@@ -885,7 +885,7 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         ..shell.clone()
     };
     let err = windows
-        .open(&missing, &fresh_place)
+        .open(&missing, &fresh_place, false)
         .await
         .expect_err("missing program");
     assert_eq!(err.reason, "window_failed");
@@ -896,5 +896,47 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     );
 
     // Once both legs are healthy, the next fresh open succeeds cleanly.
-    assert_eq!(windows.open(&shell, &fresh_place).await, Ok(true));
+    assert_eq!(windows.open(&shell, &fresh_place, false).await, Ok(true));
+}
+
+/// A laid view is not over while a process that served it runs, its page's own
+/// among them, however long: disconnecting then says what is left instead of
+/// answering well.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_laid_view_is_over_only_with_its_page() {
+    let mut page = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("started");
+    let served = [i32::try_from(page.id()).expect("an id")];
+    let ended = process::ended(&served);
+    tokio::pin!(ended);
+    let early = tokio::time::timeout(Duration::from_secs(3), &mut ended).await;
+    assert!(early.is_err(), "its page still ran");
+    page.kill().expect("ended");
+    page.wait().expect("over");
+    let late = tokio::time::timeout(Duration::from_secs(3), ended).await;
+    assert!(late.is_ok(), "it is over");
+}
+
+/// A conversation chosen right after the first open, while the one-time code is
+/// on its way to the page: the page is not told to go anywhere else, which would
+/// lose the code; the window comes forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_during_the_first_sign_in_does_not_replace_it() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    assert_eq!(open_first(&windows, &shell).await, Ok(true));
+    shell.noted("told", "PRE-MINTED").await;
+    for path in ["/thread/t1", "/"] {
+        assert_eq!(open(&windows, &shell, ORIGIN, path).await, Ok(true));
+    }
+    let told = shell.noted("told", "raise\"}\n{\"do\":\"raise\"}\n").await;
+    assert_eq!(told.matches(r#""do":"go""#).count(), 1, "{told}");
+    let state = windows.state.lock().await;
+    let open = state.open.as_ref().expect("open");
+    let place = pairing::lock(&open.pairing).is_at(&Stands::default());
+    assert_eq!(place.path(), "/thread/t1", "it goes there after");
+    assert_eq!(shell.sign_in_calls.load(Ordering::SeqCst), 1);
 }

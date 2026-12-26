@@ -75,6 +75,31 @@ describe("a flag on the bank (E06-REQ-01, 02)", () => {
     expect(within(river()).getByText("Ferry office")).toBeInTheDocument();
   });
 
+  it("does its own press from cloth, words and key, and its menu leads to the stone", async () => {
+    rig();
+    const press = vi.fn();
+    const places = placesFixture(0);
+    const at = places.findIndex(({ title }) => title === "Messages");
+    const text = "3 working · 1 needs you";
+    places[at] = { ...places[at], reading: { tone: "warn", text, press } };
+    await opened({ places });
+    fireEvent.click(within(flags()).getByRole("button", { name: "Go to Messages" }));
+    fireEvent.click(within(flags()).getByRole("button", { name: /3 working · 1 needs you/ }));
+    const slot = within(flags())
+      .getByRole("button", { name: "Go to Messages" })
+      .getAttribute("aria-keyshortcuts")
+      ?.slice(-1);
+    fireEvent.keyDown(river(), { key: slot, code: `Digit${slot}`, altKey: true });
+    expect(press).toHaveBeenCalledTimes(3);
+    expect(crumbs()).toEqual(["All drives"]);
+    fireEvent.contextMenu(within(flags()).getByRole("button", { name: "Go to Messages" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Go to Messages/ }));
+    expect(await screen.findByRole("heading", { name: "Messages" })).toBeInTheDocument();
+    // Standing there, where most conversations are opened, one press leads back as well.
+    fireEvent.click(within(flags()).getByRole("button", { name: "Go to Messages" }));
+    expect(press).toHaveBeenCalledTimes(4);
+  });
+
   it("does its act where the person is, and that is no visit (E06-REQ-07)", async () => {
     rig();
     const places = placesFixture(0);

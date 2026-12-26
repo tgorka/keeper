@@ -4,9 +4,12 @@
 //!
 //! [`run_if_asked`] is the first statement of `main`: before keeper's data
 //! directory, stores, log, locks, single-instance hand-over or Tauri exist.
-//! The window is `tao`'s and the web view `wry`'s, with no handler for a
-//! page's messages, so no page here can reach a command, a channel or a store
-//! of keeper's: this process holds none.
+//! The window is `tao`'s and the web view WebKit's own. A page here has no way
+//! out of its own web context: nobody listens to its messages and no scheme of
+//! keeper's is known there, so it can reach no command, channel or store of
+//! keeper's. In a process of its own there is none to reach; the same page
+//! inside keeper's window ([`inside`]) has that wall alone, and the process
+//! around it holds all of keeper.
 //!
 //! keeper's window process starts it ([`crate::companion_window`]) and speaks
 //! to it over its standard input and output in the closed list of
@@ -19,12 +22,33 @@
 //!   where it goes.
 //! - [`view`] is the page itself, on each platform's WebKit.
 //!
-//! This module names nothing of keeper's but its own files
+//! - [`inside`] is the same page on Linux without a process of its own: a view
+//!   over keeper's page, or a window beside it (AA/AD-2). It is told and says
+//!   the same.
+//!
+//! This module names nothing of keeper's but its own files, and no way of
+//! WebKit's for a page to call the program. [`inside`] alone holds keeper's own
+//! page, for the focus, the keys and its scale, and asks it nothing else
 //! (`the_window_process_holds_nothing_of_keepers`).
 
+#[cfg(target_os = "linux")]
+mod allowed;
 mod clicks;
+#[cfg(target_os = "linux")]
+mod drops;
+#[cfg(target_os = "linux")]
+pub(crate) mod engine;
 mod guard;
+#[cfg(target_os = "linux")]
+#[path = "inside_linux.rs"]
+pub mod inside;
+#[cfg(target_os = "linux")]
+mod keys;
 pub(crate) mod messages;
+#[cfg(target_os = "linux")]
+mod paste;
+#[cfg(target_os = "linux")]
+pub(crate) mod placement;
 mod saves;
 mod theme;
 #[cfg(target_os = "linux")]
@@ -60,6 +84,10 @@ pub(crate) const TITLE: &str = "Companion";
 /// icon.
 #[cfg(target_os = "linux")]
 pub(crate) const APP_ID: &str = "dev.tgorka.keeper.companion";
+
+/// keeper's icon.
+#[cfg(target_os = "linux")]
+const ICON: &[u8] = include_bytes!("../../../keeper/icons/128x128.png");
 
 /// A new window's size, and the least it may be resized to. With its list of threads
 /// folded T3 Code docks a conversation's details from 1012 pixels on, and gives the
@@ -193,22 +221,31 @@ fn channel() -> std::io::Result<(File, File)> {
     Ok((input.into(), output.into()))
 }
 
-/// Says things to keeper; what is longer than keeper reads is not said. When
-/// keeper no longer listens, this process's input is at its end too, and that
-/// ends it.
+/// Says things to keeper, from any thread.
 #[derive(Clone)]
-struct Out(Arc<Mutex<File>>);
+pub(crate) struct Out(Arc<dyn Fn(&FromWindow) + Send + Sync>);
 
 impl Out {
+    /// To the process that reads `to`; what is longer than keeper reads is not
+    /// said. When keeper no longer listens, this process's input is at its end
+    /// too, and that ends it.
     fn new(to: File) -> Self {
-        Self(Arc::new(Mutex::new(to)))
+        let to = Mutex::new(to);
+        Self::with(move |message| {
+            if let Ok(line) = messages::line(message) {
+                let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = to.write_all(&line);
+            }
+        })
+    }
+
+    /// To `heard`, which must not wait.
+    pub(crate) fn with(heard: impl Fn(&FromWindow) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(heard))
     }
 
     fn say(&self, message: &FromWindow) {
-        if let Ok(line) = messages::line(message) {
-            let mut to = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = to.write_all(&line);
-        }
+        (self.0)(message);
     }
 }
 
@@ -222,6 +259,9 @@ enum Told {
     /// The page closed itself.
     #[cfg(target_os = "linux")]
     Shut,
+    /// The page wrote down what it held, to end now.
+    #[cfg(target_os = "linux")]
+    Left,
     /// Look where the page stands, and at what was asked of it (macOS, whose
     /// WebKit tells neither through `wry`).
     #[cfg(target_os = "macos")]
@@ -298,8 +338,7 @@ fn desktop() -> bool {
     }
     // GTK has made one of the name by now, its first letter a capital.
     gdk::set_program_class(APP_ID);
-    let icon: &[u8] = include_bytes!("../../../keeper/icons/128x128.png");
-    if let Ok(icon) = gdk_pixbuf::Pixbuf::from_read(icon) {
+    if let Ok(icon) = gdk_pixbuf::Pixbuf::from_read(ICON) {
         gtk::Window::set_default_icon(&icon);
     }
     true
@@ -393,6 +432,8 @@ impl App {
             } => return Go::End,
             #[cfg(target_os = "linux")]
             Event::UserEvent(Told::Shut) => self.hide(),
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(Told::Left) => return self.closed(),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -426,6 +467,8 @@ impl App {
             open.window.set_visible(false);
             #[cfg(target_os = "macos")]
             open.view.set_visible(false);
+            #[cfg(target_os = "linux")]
+            open.view.stands(view::Stands::Hidden);
         }
         self.out.say(&FromWindow::Hidden {});
     }
@@ -436,6 +479,8 @@ impl App {
         open.view.set_visible(true);
         open.window.set_minimized(false);
         open.window.set_visible(true);
+        #[cfg(target_os = "linux")]
+        open.view.stands(view::Stands::Window);
     }
 
     fn closed(&mut self) -> Go {
@@ -479,6 +524,15 @@ impl App {
                     follow(window, look, was);
                 }
             }
+            // It has no other place to stand.
+            ToWindow::Stand { .. } => {}
+            #[cfg(target_os = "linux")]
+            ToWindow::Close {} if self.open.is_some() => {
+                if let Some(open) = &self.open {
+                    let wake = self.wake.clone();
+                    open.view.leave(move || wake.tell(Told::Left));
+                }
+            }
             ToWindow::Close {} => return self.closed(),
         }
         Go::On
@@ -516,8 +570,23 @@ impl App {
             script: theme::init_script(&at.origin().ascii_serialization()),
             web_data: self.start.web_data.clone(),
             out: self.out.clone(),
+            #[cfg(target_os = "linux")]
+            shut: {
+                let wake = self.wake.clone();
+                Rc::new(move || wake.tell(Told::Shut))
+            },
+            #[cfg(target_os = "macos")]
             wake: self.wake.clone(),
         };
+        #[cfg(target_os = "linux")]
+        let view = {
+            use gtk::prelude::WidgetExt as _;
+            use tao::platform::unix::WindowExtUnix as _;
+            let view = view::View::new(window.default_vbox()?, page)?;
+            view.widget().grab_focus();
+            view
+        };
+        #[cfg(target_os = "macos")]
         let view = view::View::new(&window, page)?;
         Some(Open {
             view,
@@ -538,25 +607,40 @@ impl App {
             return;
         };
         let was = self.told.or(self.start.geometry);
-        let now = match (window.is_maximized(), was) {
-            (true, Some(was)) => Geometry {
-                maximized: true,
-                ..was
-            },
-            (maximized, _) => {
-                let (width, height, place) = stands(window);
-                Geometry {
-                    width,
-                    height,
-                    place,
-                    maximized,
-                }
-            }
+        #[cfg(target_os = "linux")]
+        let at = {
+            use gtk::prelude::Cast as _;
+            use tao::platform::unix::WindowExtUnix as _;
+            stands(window.gtk_window().upcast_ref())
         };
+        #[cfg(target_os = "macos")]
+        let at = stands(window);
+        let now = geometry(at, window.is_maximized(), was);
         if Some(now) != self.told {
             self.told = Some(now);
             self.out.say(&FromWindow::Geometry(now));
         }
+    }
+}
+
+/// How a window stands that is so large and there. A maximized one keeps the
+/// size it goes back to.
+fn geometry(
+    (width, height, place): (u32, u32, Option<(i32, i32)>),
+    maximized: bool,
+    was: Option<Geometry>,
+) -> Geometry {
+    match was {
+        Some(was) if maximized => Geometry {
+            maximized: true,
+            ..was
+        },
+        _ => Geometry {
+            width,
+            height,
+            place,
+            maximized,
+        },
     }
 }
 
@@ -580,12 +664,10 @@ fn shows((x, y): (i32, i32), screens: impl Iterator<Item = (i32, i32, i32, i32)>
 
 /// The window's size and place, as asked for when it is built again.
 #[cfg(target_os = "linux")]
-fn stands(window: &Window) -> (u32, u32, Option<(i32, i32)>) {
+fn stands(window: &gtk::Window) -> (u32, u32, Option<(i32, i32)>) {
     use gtk::gdk::prelude::DisplayExtManual as _;
     use gtk::prelude::{GtkWindowExt as _, WidgetExt as _};
-    use tao::platform::unix::WindowExtUnix as _;
     // What GTK takes back: `tao`'s own sizes count the title bar GTK draws.
-    let window = window.gtk_window();
     let (width, height) = window.size();
     let place = (!window.display().backend().is_wayland()).then(|| window.position());
     (

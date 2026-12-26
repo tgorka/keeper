@@ -125,9 +125,54 @@ fn a_refused_host_is_not_asked_about_again_at_once() {
     assert!(!refused.holds("example.com", start + Duration::from_secs(61)));
 }
 
+/// keeper's own page is in `inside_linux.rs` alone, which runs one script in it,
+/// for its scale, and hands it to nobody.
+fn keepers_own_page_is_held_in_one_place(module: &Path) {
+    let read = |name: &str| std::fs::read_to_string(module.join(name)).expect(name);
+    let inside = read("inside_linux.rs");
+    let code: String = inside
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default().trim())
+        .collect();
+    let runs: Vec<&str> = code.split("evaluate_javascript(").skip(1).collect();
+    assert_eq!(runs.len(), 1, "one script");
+    assert!(
+        runs[0].starts_with("\"devicePixelRatio\",Some(WORLD),"),
+        "{}",
+        &runs[0][..60]
+    );
+    for (at, _) in code.match_indices("main.") {
+        let used = &code[at + "main.".len()..];
+        let known = [
+            "parent()",
+            "toplevel()",
+            "show()",
+            "clone()",
+            "grab_focus()",
+            "scale_factor()",
+            "connect_button_press_event(",
+            "evaluate_javascript(",
+        ];
+        assert!(
+            known.iter().any(|one| used.starts_with(one)),
+            "{}",
+            &used[..40]
+        );
+    }
+    for name in ["view_linux.rs", "engine.rs", "keys.rs", "placement.rs"] {
+        assert!(
+            !read(name).contains("inside::"),
+            "{name} knows of the ground"
+        );
+    }
+}
+
 /// This module is the process that holds nothing of keeper's (E01-REQ-13):
 /// its sources name no crate of keeper's, no Tauri, no log and no module of
-/// the shell but this one; and `main` reaches it before anything else.
+/// the shell but this one, and nothing by which a page could call the program:
+/// no listener to its messages, no scheme, and no web context but its own. Its
+/// page inside keeper's window rests on that alone (AA/AD-2). And `main`
+/// reaches it before anything else.
 #[test]
 fn the_window_process_holds_nothing_of_keepers() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -155,6 +200,11 @@ fn the_window_process_holds_nothing_of_keepers() {
                 "println!",
                 "dbg!",
                 "ipc_handler",
+                "script_message",
+                "uri_scheme",
+                "WebContext::default",
+                "send_message_to",
+                "connect_user_message",
             ] {
                 assert!(!code.contains(named), "{name}:{}: {named}", at + 1);
             }
@@ -167,6 +217,7 @@ fn the_window_process_holds_nothing_of_keepers() {
         }
     }
     assert!(read >= 5, "{read}");
+    keepers_own_page_is_held_in_one_place(&src.join("companion_process"));
 
     let main = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper/src/main.rs"),

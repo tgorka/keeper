@@ -93,6 +93,9 @@ pub(crate) fn capabilities_of(_state: &AppState) -> CapabilitiesVm {
         // probe — Apple silicon and macOS ≥ 15 on the Mac, `Unsupported`
         // everywhere else. The models are a separate state.
         transcription: crate::transcribe_ipc::transcription_supported(),
+        // T3 Code's page over keeper's own (AA/AD-7): Linux alone, once `setup`
+        // made room for it.
+        companion_inside: crate::companion_ipc::inside_there(),
     }
 }
 

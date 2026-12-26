@@ -65,6 +65,16 @@ describe("a path longer than its room", () => {
     expect(onJump).toHaveBeenLastCalledWith(PATH[3], 4);
   });
 
+  it("says that a file is its last, whose name is cut before its folder's", () => {
+    room = 420;
+    const { rerender } = render(show());
+    const nav = screen.getByRole("navigation", { name: "Breadcrumb" });
+    expect(nav).toHaveAttribute("data-tight");
+    expect(nav).toHaveAttribute("data-file");
+    rerender(show(PATH, null));
+    expect(nav).not.toHaveAttribute("data-file");
+  });
+
   it("unfolds on a press with the focus on the first name it stood for, until the path changes", async () => {
     room = 420;
     const { rerender } = render(show());
