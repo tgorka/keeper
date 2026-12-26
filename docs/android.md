@@ -157,6 +157,13 @@ are (`env(safe-area-inset-*)`, `--safe-*` in `src/index.css`), and whatever a pe
 stands off them. Two cases walk from the first start to the shelf, one with the gestures and one
 with a taskbar, and find no button under the bar on any step.
 
+A person can also set a larger display and a larger text (Samsung: Screen zoom, Font size), and
+keeper has less room then. A third case walks the first start at the largest display with a large
+text, and the walk's `f3` looks at a page, Settings, the map and the shelf at each of `SIZES`
+(display densities and text sizes, `320:1.0,360:1.3`), sideways and upright: nothing may be cut,
+covered or out of a finger's reach (`assets/whole.js`). The map is the smaller one, without *New
+Keeperbook page*, where the wide one does not fit (`use-wide-map.ts`).
+
 With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
 instead: one person's way from a keeper nobody has used, started by that link and paired
 with its server, to a page written with the pen, and to the same page after keeper was
@@ -165,6 +172,10 @@ throwaway server with one drive the person may write and no page in it, and it c
 keeper's data, so it runs on an emulator only. A server on this computer is within its reach
 at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
 the same way.
+
+A throwaway server makes no river map. Before the first case that needs one the script therefore puts
+the drive's own folders and pages on the device's map, and sixty made-up notes
+(`scripts/android-map-rows.py`, an emulator only).
 
 ## The system's bars
 

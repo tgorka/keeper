@@ -13,6 +13,7 @@
 #                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
 #                   emulator only, because it begins with keeper's data cleared
 #   WALK_LINK_2     a second such link, for the walk's other device (`h4`)
+#   SIZES           for the walk's `f3`: display densities and text sizes, "320:1.0,400:1.3"
 #   UPDATE_FROM     with WALK_LINK: an earlier keeper APK. It is paired and written with
 #                   first, then <keeper apk> goes over it, and all of it must be there
 #
@@ -41,6 +42,7 @@ if [ -n "${WALK_LINK:-}" ]; then
 fi
 # The word `h2k` writes, `h2l` and `h4` look for: another one where they run again on the same page.
 [ -z "${WORD:-}" ] || RUNNER="-e word $WORD $RUNNER"
+[ -z "${SIZES:-}" ] || RUNNER="-e sizes $SIZES $RUNNER"
 
 if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
   "$ADB" uninstall dev.tgorka.keeper </dev/null
@@ -132,6 +134,11 @@ for name in "${CASES[@]}"; do
       "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
       ;;
   esac
+  if [[ "$name" =~ ^f[3-8] ]] && [ -z "${ROWS:-}" ]; then
+    # A throwaway server makes no map: the drive's own folders and pages are put on the device's.
+    ADB="$ADB" python3 "$(dirname "$0")/android-map-rows.py"
+    ROWS=there
+  fi
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
   if [ "$name" = g1_keeperStandsStillAfterALine ]; then
     # It never answers: its verdict is what `g2` finds.
@@ -153,7 +160,7 @@ for name in "${CASES[@]}"; do
     "$ADB" reverse --remove-all </dev/null
   fi
   answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
-  if [ "$name" = h2k_keeperIsKilledWithTheLastLetter ]; then
+  if [[ "$name" =~ ^(h2k|f8a)_ ]]; then
     for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
     # It dies in the middle, so there is no answer: 1 is "it began", and any other word is a fault of its own.
     grep -q "STATUS_CODE: -2" <<<"$answer" && { FAILED=$((FAILED + 1)); echo "FAIL  $name"; grep "stack=" <<<"$answer"; } ||
