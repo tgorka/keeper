@@ -118,34 +118,35 @@ impl SmallFiles for SealedPort {
     }
 }
 
-/// One key for each purpose that goes through the port.
-struct Keys {
-    queue: SealingKey,
-    plan: SealingKey,
-    draft: SealingKey,
-    settings: SealingKey,
-    state: SealingKey,
-}
+/// The keys of the purposes that go through the port. Each says what it is for,
+/// and is found by that alone.
+struct Keys([SealingKey; 5]);
 
 impl Keys {
     fn of(vault: &Vault) -> Result<Self, Bounds> {
-        Ok(Self {
-            queue: vault.sealing_key(keeper_vault::Purpose::Queue)?,
-            plan: vault.sealing_key(keeper_vault::Purpose::Plan)?,
-            draft: vault.sealing_key(keeper_vault::Purpose::Draft)?,
-            settings: vault.sealing_key(keeper_vault::Purpose::Settings)?,
-            state: vault.sealing_key(keeper_vault::Purpose::State)?,
-        })
+        let key = |purpose| vault.sealing_key(in_the_vault(purpose));
+        Ok(Self([
+            key(Purpose::Queue)?,
+            key(Purpose::Plan)?,
+            key(Purpose::Draft)?,
+            key(Purpose::Settings)?,
+            key(Purpose::State)?,
+        ]))
     }
 
-    fn for_place(&self, place: &Place<'_>) -> &SealingKey {
-        match place.store().purpose() {
-            Purpose::Queue => &self.queue,
-            Purpose::Plan => &self.plan,
-            Purpose::Draft => &self.draft,
-            Purpose::Settings => &self.settings,
-            Purpose::State => &self.state,
-        }
+    fn for_place(&self, place: &Place<'_>) -> Option<&SealingKey> {
+        let purpose = in_the_vault(place.store().purpose());
+        self.0.iter().find(|key| key.purpose() == purpose)
+    }
+}
+
+fn in_the_vault(purpose: Purpose) -> keeper_vault::Purpose {
+    match purpose {
+        Purpose::Queue => keeper_vault::Purpose::Queue,
+        Purpose::Plan => keeper_vault::Purpose::Plan,
+        Purpose::Draft => keeper_vault::Purpose::Draft,
+        Purpose::Settings => keeper_vault::Purpose::Settings,
+        Purpose::State => keeper_vault::Purpose::State,
     }
 }
 
@@ -307,7 +308,8 @@ impl<F: Folders> Side<F> {
 
     /// Before anything is built on what was seen in the folder, or on that
     /// something is not there. The folder alone: the vault syncs a file before
-    /// it gets its name, so what stands there is whole ([`Settled`]).
+    /// it gets its name, so what stands there is whole ([`Settled`]). That is
+    /// why this is not the vault's `read_settled`, which syncs both each time.
     fn settle(&self, path: &Path, folder: &F::Folder) -> io::Result<()> {
         self.settled
             .once(&Settled::listing_of(path), || folder.sync_folder())?;
@@ -374,10 +376,11 @@ impl<'a> Sealing<'a> {
     fn of(call: &'a Call<'_>, place: &'a Place<'_>) -> Result<Self, Closed> {
         // The port refuses every name that the vault would.
         let bad = |_: Bounds| Closed::Unreadable(ErrorKind::InvalidInput);
+        let keys = call.keys.as_ref().ok_or(Closed::Locked)?;
         Ok(Self {
             file: FileName::new(place.file()).map_err(bad)?,
             name: Name::new(place.logical()).map_err(bad)?,
-            key: call.keys.as_ref().ok_or(Closed::Locked)?.for_place(place),
+            key: keys.for_place(place).ok_or_else(|| bad(Bounds))?,
             plain: place.file(),
         })
     }

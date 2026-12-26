@@ -204,15 +204,14 @@ fn each_purpose_has_its_own_key() {
     let name = Name::new("one name").unwrap();
     for (store, of, purpose) in stores {
         let place = store.at(folder, "a.json", of).unwrap();
+        let key = keys.for_place(&place).unwrap();
+        assert!(key.purpose() == purpose, "{store:?}");
         let sealed = vault
             .sealing_key(purpose)
             .unwrap()
             .seal(name, b"content", &mut keeper_vault::SystemRandom)
             .unwrap();
-        assert!(
-            keys.for_place(&place).open(name, &sealed).is_ok(),
-            "{store:?}"
-        );
+        assert!(key.open(name, &sealed).is_ok(), "{store:?}");
     }
 }
 
@@ -798,6 +797,11 @@ fn what_was_read_after_a_kill_outlives_a_power_cut() {
     assert_eq!(answer(next.read(&other)), Ok(None));
     assert_eq!(next.list(dir.path()).unwrap(), [PLAIN]);
     assert_eq!(*held(&next.folders.log.taken), [Step::SyncFolder]);
+
+    // A list alone promises as much.
+    let lister = process(usize::MAX);
+    assert_eq!(lister.list(dir.path()).unwrap(), [PLAIN]);
+    assert_eq!(*held(&lister.folders.log.taken), [Step::SyncFolder]);
 
     // A sync that fails promises nothing.
     let failing = process(0);
