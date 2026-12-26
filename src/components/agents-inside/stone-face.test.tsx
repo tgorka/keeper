@@ -14,6 +14,7 @@ import type {
   PlaceTarget,
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
+import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -67,6 +68,7 @@ function Stone(props: Partial<DrawnFaceProps>) {
         <StoneFace
           title="Restore map position"
           links={LINKS}
+          Glyph={PlaceGlyph}
           onTarget={onTarget}
           kept={null}
           onKept={(at) => kept.push(at)}

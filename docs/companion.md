@@ -91,12 +91,16 @@ What an agent asks keeper to show waits in keeper's own line while the conversat
 When an agent asks you a question or for approval, keeper shows one notice on this computer: "An agent needs you", with the conversation's
 title and whether it asks a question or for approval. It never says what is asked, and it has no button: **you answer in the conversation**.
 
-- **A press opens that conversation**, where your conversations opened last: in keeper's window or in the separate one. On Linux the desktop
-  has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in the menu shows how many need you.
-- **Once for each request**, after a restart too. More than three at once are one notice; its press shows the list.
-- **You get none** of a conversation you have before you, in the window that has the focus: keeper takes it that you saw it, also when you
-  leave it unanswered. Nor under Do Not Disturb; what still waits when that ends is told then.
-- **It goes away** on Linux once you answered, wherever you did, or opened the conversation. A Mac keeps it until you clear it.
+- **A press opens that conversation**, where your conversations opened last: in keeper's window or in the separate one. In keeper's window
+  the keyboard stays with keeper until you press in the conversation or F6, so that nothing you type meanwhile answers an agent. On Linux
+  the desktop has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in the menu shows how many need you.
+- **Once for each request**, after a restart too. More than three at once are one notice; its press opens the companion, where keeper's
+  list shows who waits.
+- **You get none** of a conversation you have before you, in the window that has the focus: after two seconds, or once you press something in
+  it, keeper takes it that you saw it, also when you leave it unanswered. Nor under Do Not Disturb; what still waits when that ends is told then.
+- **It goes away** on Linux once you answered, wherever you did, or opened the conversation. A Mac keeps it until you clear it. When keeper
+  ends, some desktops keep its notices; a press on one then does nothing, and keeper does not tell the same again.
+- **Disconnect** in Settings, and keeper forgets which requests it told you.
 - With message previews off (Settings › Notifications) it does not name the conversation.
 - It is about this computer's conversations, while keeper runs, its window open or not.
 

@@ -421,7 +421,8 @@ What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the
   `{to: "under"}` is the same for a button.
 - The rock is wider under it where the map has the room (`wide` in `places/place-stone.tsx`, its numbers in `src/lib/places/stone-room.ts`).
 - It has no pin and no line in the kept history, and the map's own conversation gives way to it.
-- Its feed and its face are named in `AFTER_MAP` and `PRESSED_PLACES` of the chunk check.
+- Its face is named in `PRESSED_PLACES` of the chunk check, and imports nothing of the map's own: what both use would leave the map's first
+  chunk for one of its own. The stone hands it `Glyph` for that reason.
 
 ### An open file
 

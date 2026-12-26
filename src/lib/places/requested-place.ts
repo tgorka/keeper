@@ -127,27 +127,25 @@ registerLegacySessionsRedirect(() => {
 });
 
 /**
- * Follow requested places in the main river window once each requested place is published. `busy`: the map
- * is on its way still, as one that is mounted anew goes back to where it was left; what is asked for waits
- * for that, or the way back would take its place.
+ * Follow requested places in the main river window once each requested place is published. `landing`: the
+ * step the map is on its way with, as one that is mounted anew goes back to where it was left; what is asked
+ * for waits for that, or the way back would take its place. `idle`: this map follows none, or none yet.
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
   goPlace: (id: string) => unknown,
-  detached: boolean,
-  busy: () => boolean = () => false,
+  idle: boolean,
+  landing?: { readonly current: unknown },
 ): void {
   const handledSeq = useRef(0);
   const goPlaceRef = useRef(goPlace);
   goPlaceRef.current = goPlace;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
 
   // At every drawing: the map says nothing else when it has come.
   useEffect(() => {
-    if (detached) return;
+    if (idle) return;
     const tryOpen = () => {
-      if (busyRef.current()) return;
+      if (landing != null && landing.current !== null) return;
       const { placeId, seq } = requestedPlaceStore.getState();
       if (placeId === null || seq <= handledSeq.current) return;
       if (!placesById.has(placeId)) return;

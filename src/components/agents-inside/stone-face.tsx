@@ -20,7 +20,6 @@ import type {
   PlaceLink,
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
-import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { underDialog } from "@/lib/chord";
 import { sayFailure } from "@/lib/failure";
 import { LEAST_VIEW } from "@/lib/places/stone-room";
@@ -54,9 +53,10 @@ const linksWords = (count: number) => `${count} ${count === 1 ? "link" : "links"
 /** Every neighbour, by the keys of a list; Escape and its first line lead back to the conversation. */
 function Links({
   links,
+  Glyph,
   onTarget,
   onBack,
-}: Pick<DrawnFaceProps, "links" | "onTarget"> & { onBack(): void }) {
+}: Pick<DrawnFaceProps, "links" | "Glyph" | "onTarget"> & { onBack(): void }) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => list.current?.querySelector("button")?.focus({ preventScroll: true }), []);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -83,7 +83,7 @@ function Links({
         {links.map((link: PlaceLink) => (
           <li key={link.id}>
             <button type="button" className="stone-link" onClick={() => onTarget(link.target)}>
-              <PlaceGlyph icon={link.icon} className="stone-link-icon" />
+              <Glyph icon={link.icon} className="stone-link-icon" />
               <span className="stone-link-verb">{link.verb}</span>{" "}
               <span className="stone-link-title" dir="auto">
                 {link.title}
@@ -97,7 +97,7 @@ function Links({
   );
 }
 
-export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFaceProps) {
+export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
   const hint = useId();
   const [listing, setListing] = useState(false);
   const slot = useRef<CompanionSlotHandle>(null);
@@ -225,7 +225,9 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
       </header>
       <div className="stone-slot">
         <CompanionSlot ref={slot} brings={false} taken={listing} least={LEAST_VIEW} />
-        {listing && <Links links={links} onTarget={onTarget} onBack={toConversation} />}
+        {listing && (
+          <Links links={links} Glyph={Glyph} onTarget={onTarget} onBack={toConversation} />
+        )}
       </div>
     </>
   );

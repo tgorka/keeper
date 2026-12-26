@@ -46,7 +46,7 @@ use url::Url;
 use crate::companion_process::messages::{FromWindow, Geometry, Look, ToWindow};
 use crate::companion_process::Start;
 use data::Store;
-pub use eyes::Conversation;
+pub use eyes::{Conversation, Front};
 use eyes::{Eyes, Own};
 use inside::Board;
 use pairing::{Pairing, SignIn, Stands};
@@ -214,8 +214,8 @@ static WINDOWS: std::sync::LazyLock<Windows> = std::sync::LazyLock::new(Windows:
 /// No page is laid in keeper's own process here, ever: kept, since a channel
 /// whose sender went would end who listens.
 #[cfg(not(target_os = "linux"))]
-static NOT_LAID: std::sync::LazyLock<watch::Sender<bool>> =
-    std::sync::LazyLock::new(watch::Sender::default);
+static NOT_LAID: std::sync::LazyLock<(watch::Sender<bool>, watch::Sender<()>)> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Show `place` in the companion window: whether it is open.
 pub async fn open(host: &impl Host, place: &WindowPlaceVm) -> Result<bool, OpError> {
@@ -242,9 +242,18 @@ pub fn inside() -> CompanionInsideVm {
     WINDOWS.board.vm()
 }
 
+/// Bring keeper's window up over another program for a notice the person
+/// pressed, which `act` does: no key held or typed there reaches a page.
+pub fn raise(act: impl FnOnce() + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    crate::companion_process::inside::raise(act);
+    #[cfg(not(target_os = "linux"))]
+    act();
+}
+
 /// The conversation before the person: on the screen, in the window that has
 /// the focus. Now and at each change.
-pub fn before_the_person() -> watch::Receiver<Option<Conversation>> {
+pub fn before_the_person() -> watch::Receiver<Option<Front>> {
     let (said, before) = watch::channel(None);
     tokio::spawn(WINDOWS.eyes().follow(said));
     before
@@ -292,9 +301,14 @@ pub fn focus_inside() {
     crate::companion_process::inside::focus();
 }
 
-/// The person disconnected the companion ([`Windows::disconnected`]).
+/// The person disconnected the companion ([`Windows::disconnected`]): what they
+/// were told of it is forgotten too.
 pub async fn disconnected(host: &impl Host) -> Result<(), OpError> {
-    WINDOWS.disconnected(host).await
+    let done = WINDOWS.disconnected(host).await;
+    if let Some(data_dir) = host.data_dir() {
+        crate::companion_notices::forget(data_dir).await;
+    }
+    done
 }
 
 /// keeper connected to the companion anew ([`Windows::connected`]).
@@ -310,12 +324,16 @@ pub async fn tidy(host: &impl Host) {
 impl Windows {
     fn eyes(&self) -> Eyes {
         #[cfg(target_os = "linux")]
-        let faced = crate::companion_process::inside::faced();
+        let (faced, touched) = {
+            use crate::companion_process::inside;
+            (inside::faced(), inside::touched())
+        };
         #[cfg(not(target_os = "linux"))]
-        let faced = NOT_LAID.subscribe();
+        let (faced, touched) = (NOT_LAID.0.subscribe(), NOT_LAID.1.subscribe());
         Eyes {
             laid: self.board.follow(),
             faced,
+            touched,
             own: self.own.subscribe(),
         }
     }
@@ -831,8 +849,16 @@ fn listener(
                 own.send_modify(|own| own.focused = on);
             }
         }
-        FromWindow::Drawn {} => stood.send_modify(Stands::drew),
+        FromWindow::Drawn {} => {
+            if let Some(own) = &own {
+                own.send_modify(|own| own.drawn = true);
+            }
+            stood.send_modify(Stands::drew);
+        }
         FromWindow::Failed {} => {
+            if let Some(own) = &own {
+                own.send_modify(|own| own.drawn = false);
+            }
             tracing::warn!("companion: the window's page ended, hangs or did not load");
             stood.send_modify(Stands::fails);
         }

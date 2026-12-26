@@ -324,6 +324,8 @@ export interface DrawnFaceProps {
   /** The place's own title, which may change while the person stands there. */
   title: string;
   links: readonly PlaceLink[];
+  /** Draws a link's icon as the map does. Given, for a face that imports it splits the map's first load. */
+  Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
   onTarget(target: PlaceTarget): void;
   /** What stood there when the person left it, as a step back or the end of an answer brings them again. */
   kept: ThreadAt | null;

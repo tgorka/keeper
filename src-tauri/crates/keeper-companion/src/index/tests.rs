@@ -9,7 +9,7 @@ use keeper_companion_api::{
 };
 use keeper_ports::companion::{
     Change, Clock, CompanionError, Cursor, FinishedRun, GrantState, Organize, Pending,
-    ProjectRecord, Refusal, Snapshot, ThreadGroup, ThreadRecord, WatchEvent,
+    ProjectRecord, Refusal, Snapshot, ThreadGroup, ThreadRecord, ThreadSnapshot, WatchEvent,
 };
 use keeper_testkit::companion::{
     Command, FakeCompanionServer, FakeSwitch, FixedDrives, MemoryHistory, Script, ENVIRONMENT,
@@ -1701,6 +1701,14 @@ async fn each_request_is_told_apart_and_goes_once_it_is_answered() {
     settle().await;
     assert!(!waits.is_finished());
 
+    // The first is answered: the server's own snapshot names the second alone.
+    let snapshot = ThreadSnapshot {
+        waiting: vec!["r2".to_owned()],
+        ..ThreadSnapshot::default()
+    };
+    bench.fake.script(|script| {
+        script.thread_snapshots.insert("t1".to_owned(), snapshot);
+    });
     bench
         .fake
         .send(Change::Row(Box::new(asking("t1", "r2", Pending::Question))));
@@ -1768,5 +1776,69 @@ async fn a_lost_server_is_no_answer_and_a_closed_door_is() {
         soon(waits).await.expect("joined"),
         Err(Fault::Unavailable(CompanionReason::Off))
     );
+    bench.companion.stop(running).await;
+}
+
+/// The threads that wait, and each request's kind.
+fn asked(needs: &CompanionNeedsVm) -> Vec<ThreadNeeds> {
+    needs.needs.iter().map(|need| need.needs).collect()
+}
+
+/// A4-REQ-01: a row names one request, approvals before questions. The question
+/// a parallel approval hides waits still, and goes when it does; and the server
+/// is asked about one conversation only when its row names another request.
+#[tokio::test]
+async fn an_older_request_stays_while_it_waits() {
+    let bench = Bench::new(script(vec![asking("t1", "q", Pending::Question)]));
+    let waits = |ids: &[&str]| {
+        let snapshot = ThreadSnapshot {
+            thread_id: "t1".to_owned(),
+            waiting: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..ThreadSnapshot::default()
+        };
+        bench.fake.script(|script| {
+            script.thread_snapshots.insert("t1".to_owned(), snapshot);
+        });
+    };
+    let reads = || {
+        let calls = bench.fake.calls();
+        calls.iter().filter(|call| **call == "watch_thread").count()
+    };
+    let running = following(&bench).await;
+    let question = needs_after(&bench.companion, None).await;
+    assert_eq!(asked(&question), [ThreadNeeds::Question]);
+    assert_eq!(reads(), 0);
+
+    waits(&["a", "q"]);
+    let names = |id: &str, pending| Change::Row(Box::new(asking("t1", id, pending)));
+    bench.fake.send(names("a", Pending::Approval));
+    let both = needs_after(&bench.companion, Some(&question.seen)).await;
+    assert_eq!(asked(&both), [ThreadNeeds::Question, ThreadNeeds::Approval]);
+    assert_eq!(both.needs[0].key, question.needs[0].key);
+    assert_eq!(reads(), 1);
+
+    // The approval ends without the person: the question is what it was.
+    waits(&["q"]);
+    bench.fake.send(names("q", Pending::Question));
+    let left = needs_after(&bench.companion, Some(&both.seen)).await;
+    assert_eq!(left.needs, question.needs);
+
+    // Answered, and another asked at once: the first is over.
+    waits(&["q2"]);
+    bench.fake.send(names("q2", Pending::Question));
+    let next = needs_after(&bench.companion, Some(&left.seen)).await;
+    assert_eq!(asked(&next), [ThreadNeeds::Question]);
+    assert_ne!(next.needs[0].key, question.needs[0].key);
+
+    // The server does not say: nothing is taken for answered until the row is.
+    bench
+        .fake
+        .fail_next("watch_thread", CompanionError::Unreachable);
+    bench.fake.send(names("a2", Pending::Approval));
+    let unsaid = needs_after(&bench.companion, Some(&next.seen)).await;
+    assert_eq!(unsaid.needs.len(), 2);
+    bench.fake.send(Change::Row(Box::new(row("t1", 9))));
+    let none = needs_after(&bench.companion, Some(&unsaid.seen)).await;
+    assert_eq!(none.needs, []);
     bench.companion.stop(running).await;
 }
