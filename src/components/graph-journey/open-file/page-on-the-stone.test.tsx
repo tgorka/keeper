@@ -364,6 +364,8 @@ describe("a page beside what else there is", () => {
         name: "Stay",
       }),
     );
+    // Until the answer is through, another press is one more way out of the same question.
+    await settle(0);
     expect(closeWindow).not.toHaveBeenCalled();
     act(() => close());
     fireEvent.click(

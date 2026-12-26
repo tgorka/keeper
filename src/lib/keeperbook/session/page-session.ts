@@ -427,8 +427,9 @@ export class Page {
     if (this.journal.failed && unsent) return "device_failed";
     if (this.unread) return "device_unread";
     if (this.still) return "still";
-    if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
+    // First of the two: a deleted page counts as unsent, and whoever only reads it lost no right.
     if (this.trouble === "gone") return "deleted";
+    if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
     if (this.tooLarge) return "too_large";
     if (this.trouble === "not_held") return unsent ? "not_held" : null;
     if (this.trouble === "outdated") return "outdated";
@@ -463,7 +464,10 @@ export class Page {
       peers: this.isOffline ? [] : this.peers(),
       bytes: this.bytes,
       notice,
-      message: notice === null ? null : noticeSentence(notice, this.journal.kept),
+      message:
+        notice === null
+          ? null
+          : noticeSentence(notice, this.journal.kept, !this.reads || this.hasOwn),
       late:
         this.live === null &&
         (this.noPlace || (!this.liveHere && performance.now() - this.othersMs < TIMES.others)),
@@ -488,8 +492,12 @@ export class Page {
 
   /** Whether something written here is not known to be with the others. */
   get hasUnsent(): boolean {
-    const { unborn, gone } = this.journal.head;
-    return unborn || gone || this.actsToSend || this.picturesWait;
+    return this.journal.head.gone || this.hasOwn;
+  }
+
+  /** The same without a page that was deleted: all of that one is only here, whoever wrote it. */
+  private get hasOwn(): boolean {
+    return this.journal.head.unborn || this.actsToSend || this.picturesWait;
   }
 
   private get actsToSend(): boolean {

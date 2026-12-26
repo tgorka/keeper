@@ -96,6 +96,14 @@ describe("with work this device has not sent", () => {
     return { drive: { domain: "alpha", entryId } };
   };
 
+  /** The same, and the page was deleted meanwhile. */
+  const gone = async (entryId: string) => {
+    const file = await written(entryId);
+    drive.offline = false;
+    drive.files.delete(entryId);
+    return file;
+  };
+
   it("is shown on a map that is only read, with no way to make another page of it", async () => {
     show(fileOf(await written("p2")), false);
     // Without a connection the page waits a moment for the drive first.
@@ -105,6 +113,14 @@ describe("with work this device has not sent", () => {
     expect(screen.getByRole("button", { name: "Rename page, One" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Save a copy" })).toBeNull();
     expect(screen.queryByText(/You can no longer edit/)).toBeNull();
+  });
+
+  it("says that the page was deleted where it is only shown, and offers nothing", async () => {
+    show(fileOf(await gone("p4")), false);
+    expect(
+      await screen.findByText(/^This page was deleted\./, {}, { timeout: 8_000 }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Save a copy" })).toBeNull();
   });
 
   it("offers the copy where the right to write is gone, as in Files", async () => {

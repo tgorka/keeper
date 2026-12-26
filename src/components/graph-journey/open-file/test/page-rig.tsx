@@ -198,7 +198,7 @@ export function draw(id: number) {
 export function nowhere(where: "map" | "file") {
   const file = box() as HTMLElement;
   if (where === "file") fireEvent.pointerMove(file);
-  else fireEvent.pointerLeave(file);
+  else fireEvent.pointerLeave(file, { pointerType: "mouse" });
   act(() => (document.activeElement as HTMLElement | null)?.blur());
   expect(document.activeElement).toBe(document.body);
 }
