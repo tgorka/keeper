@@ -887,7 +887,10 @@ pub fn is_catalog_translated(bare: &str) -> bool {
 fn is_secret_material(key: &str, value: Option<&str>) -> bool {
     let lower = key.to_ascii_lowercase();
     if is_credential_choice(key) {
-        return value.is_some_and(|v| credential_shaped(v).is_some());
+        // Only valid choices (`"own"`, `"account"`) are non-secret; any
+        // refused/arbitrary string stored under a credential-choice key may be
+        // a pasted secret and must be redacted in every mode.
+        return value.is_some_and(|v| check_value(key, v).is_err());
     }
     if SECRET_KEY_FRAGMENTS.iter().any(|frag| lower.contains(frag)) {
         return true;
@@ -2583,28 +2586,33 @@ mod tests {
             .insert("recording.fps".to_owned(), "45".to_owned());
         local.pending_changed.insert("recording.fps".to_owned());
 
-        // 1. Absent on account (`AccountWinsDefault`): all three refused!
-        let rep_absent = diff(
-            &local,
-            &[],
-            FirstSyncPolicy::AccountWinsDefault,
-            RedactionMode::Strict,
-        );
-        let by_absent: BTreeMap<&str, &DiffOutcome> = rep_absent
-            .entries
-            .iter()
-            .map(|e| (e.key.as_str(), &e.outcome))
-            .collect();
-        assert_eq!(by_absent["favorites_collapsed"], &DiffOutcome::Refused);
-        assert_eq!(by_absent["recording.fps"], &DiffOutcome::Refused);
-        assert!(
-            rep_absent
+        // 1. Absent on account (`AccountWinsDefault`): all three refused, and
+        //    invalid credential-choice text (`raw-token-value`) NEVER leaks in
+        //    either Strict or OwnerScreen output!
+        for mode in [RedactionMode::Strict, RedactionMode::OwnerScreen] {
+            let rep_absent = diff(&local, &[], FirstSyncPolicy::AccountWinsDefault, mode);
+            let by_absent: BTreeMap<&str, &DiffOutcome> = rep_absent
                 .entries
                 .iter()
-                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
-            "no invalid pending value may predict WouldPushToAccount: {:?}",
-            rep_absent.entries
-        );
+                .map(|e| (e.key.as_str(), &e.outcome))
+                .collect();
+            assert_eq!(by_absent["favorites_collapsed"], &DiffOutcome::Refused);
+            assert_eq!(by_absent["recording.fps"], &DiffOutcome::Refused);
+            assert!(
+                rep_absent
+                    .entries
+                    .iter()
+                    .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+                "no invalid pending value may predict WouldPushToAccount: {:?}",
+                rep_absent.entries
+            );
+            let rendered = rep_absent.render_table(true);
+            let json_out = serde_json::to_string(&rep_absent).expect("json");
+            assert!(
+                !rendered.contains("raw-token-value") && !json_out.contains("raw-token-value"),
+                "refused invalid credential choice leaked under {mode:?}:\n{rendered}"
+            );
+        }
 
         // 2. Conflicting remote record (`LocalPendingWins`): still refused!
         let rep_conflict = diff(

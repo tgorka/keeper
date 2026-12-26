@@ -1428,6 +1428,16 @@ impl Hq {
                         .cloned()
                         .collect();
                     inner.domains.discovered(&found.entries, sessions::now_ms());
+                    // INV-2: keep each rejoining domain's departure marker in
+                    // `domains.left` until its stale `settings_waiting` files
+                    // are actually drained below, so any intermediate
+                    // `self.publish()` (e.g. a simultaneous departure) or
+                    // crash-restart cannot lose the marker before cleanup.
+                    for departed in &was_left {
+                        if !inner.domains.left.iter().any(|l| l.name == departed.name) {
+                            inner.domains.left.insert(0, departed.clone());
+                        }
+                    }
                     for name in &found.databases {
                         let origin = found
                             .entries
@@ -1680,6 +1690,8 @@ impl Hq {
         // domain; if draining still fails, defer reopening and keep the domain
         // in `domains.left` for the next discovery round.
         if !authorization.removed && !was_left.is_empty() {
+            let mut cleared_rejoins: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             let mut blocked_rejoins: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut deferred_left = Vec::new();
@@ -1694,38 +1706,49 @@ impl Hq {
                     let _one = lock(&self.publishing);
                     keeper_settings::publish::drop_waiting(&waiting)
                 };
-                if let Err(error) = cleared {
-                    tracing::warn!(
-                        %error,
-                        database = %departed.name,
-                        "a rejoined domain's stale waiting settings could not be deleted; deferring rejoin"
-                    );
-                    blocked_rejoins.insert(departed.name.clone());
-                    deferred_left.push(departed.clone());
+                match cleared {
+                    Ok(()) => {
+                        cleared_rejoins.insert(departed.name.clone());
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            database = %departed.name,
+                            "a rejoined domain's stale waiting settings could not be deleted; deferring rejoin"
+                        );
+                        blocked_rejoins.insert(departed.name.clone());
+                        deferred_left.push(departed.clone());
+                    }
                 }
             }
-            if !deferred_left.is_empty() {
-                {
-                    let mut inner = lock(&self.inner);
-                    if inner.generation != generation {
-                        return Ok(());
-                    }
-                    for departed in deferred_left {
-                        inner.domains.domains.retain(|d| d.name != departed.name);
-                        inner
-                            .authorization
-                            .open
-                            .retain(|open| open != &departed.name);
-                        if !inner.domains.left.iter().any(|l| l.name == departed.name) {
-                            inner.domains.left.insert(0, departed);
-                        }
+            {
+                let mut inner = lock(&self.inner);
+                if inner.generation != generation {
+                    return Ok(());
+                }
+                if !cleared_rejoins.is_empty() {
+                    inner
+                        .domains
+                        .left
+                        .retain(|l| !cleared_rejoins.contains(&l.name));
+                }
+                for departed in deferred_left {
+                    inner.domains.domains.retain(|d| d.name != departed.name);
+                    inner
+                        .authorization
+                        .open
+                        .retain(|open| open != &departed.name);
+                    if !inner.domains.left.iter().any(|l| l.name == departed.name) {
+                        inner.domains.left.insert(0, departed);
                     }
                 }
+            }
+            if !blocked_rejoins.is_empty() {
                 reopen.retain(|(name, _)| !blocked_rejoins.contains(name));
                 let retry = self.rediscovery();
                 next_retry = Some(next_retry.map_or(retry, |w| w.min(retry)));
-                self.publish();
             }
+            self.publish();
         }
         // A domain the person rejoined serves files again; clear any left marker
         // from an earlier departure before readers check it (119.1).

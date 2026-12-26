@@ -850,23 +850,54 @@ fn has_pulled_settings_owner(
             path: path.display().to_string(),
             error,
         })?;
-        let Ok(scopes) = serde_json::from_str::<BTreeMap<String, String>>(&scopes_raw) else {
-            continue;
-        };
-        let revoked = echo_raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
-            .is_some_and(|list| {
-                list.iter().any(|rec| {
-                    rec.get("table").and_then(Value::as_str) == Some("settings_values")
-                        && rec.get("status").and_then(Value::as_str) == Some("revoked")
-                })
-            });
-        if revoked {
+        let scopes =
+            serde_json::from_str::<BTreeMap<String, String>>(&scopes_raw).map_err(|error| {
+                InspectError::MalformedMetadata {
+                    path: path.display().to_string(),
+                    key: "_syncular_units.scopes".to_owned(),
+                    detail: error.to_string(),
+                }
+            })?;
+        // Match `keeper_replica`'s `Replica::granted`: `settings_values`
+        // declares ONLY `settings_owner`, so units carrying any undeclared
+        // scope variable never grant `settings_values`.
+        if !scopes.keys().all(|held| held == "settings_owner") {
             continue;
         }
-        if scopes.get("settings_owner").map(String::as_str) == Some(owner_actor) {
-            return Ok(true);
+        // Fail closed on malformed `echo` JSON rather than treating it as
+        // unrevoked (mirrors `keeper_replica`'s `json_column`).
+        let echo: Vec<Value> = match echo_raw.as_deref() {
+            None => Vec::new(),
+            Some(raw) => serde_json::from_str::<Option<Vec<Value>>>(raw)
+                .map_err(|error| InspectError::MalformedMetadata {
+                    path: path.display().to_string(),
+                    key: "_syncular_units.echo".to_owned(),
+                    detail: error.to_string(),
+                })?
+                .unwrap_or_default(),
+        };
+        let fenced = echo
+            .iter()
+            .find(|rec| rec.get("table").and_then(Value::as_str) == Some("settings_values"));
+        if fenced
+            .and_then(|rec| rec.get("status"))
+            .and_then(Value::as_str)
+            == Some("revoked")
+        {
+            continue;
+        }
+        match scopes.get("settings_owner").map(String::as_str) {
+            Some(actor) if actor == owner_actor => return Ok(true),
+            Some(_) => {}
+            None => {
+                if fenced
+                    .and_then(|rec| rec.pointer("/scopes/settings_owner"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|vals| vals.iter().any(|v| v.as_str() == Some(owner_actor)))
+                {
+                    return Ok(true);
+                }
+            }
         }
     }
     Ok(false)
@@ -1363,6 +1394,43 @@ mod tests {
             unpulled.account_state,
             AccountState::UnknownNotSynced(_)
         ));
+
+        // Grant validation must fail closed on malformed `echo` JSON and reject
+        // undeclared extra scope variables (matching `keeper-replica::granted`).
+        let bad_scope_db = external_replica_dir.path().join("bad-scope.db");
+        {
+            let conn = Connection::open(&bad_scope_db).expect("bad-scope.db");
+            conn.execute_batch(
+                "CREATE TABLE _syncular_units(id TEXT, status TEXT, scopes TEXT, cursor INTEGER, bootstrap_state TEXT, echo TEXT);
+                 CREATE TABLE settings_values(id TEXT PRIMARY KEY, owner_actor TEXT, device TEXT, key TEXT, value TEXT, value_blob TEXT, revision INTEGER, updated_at_ms INTEGER, updated_by_client TEXT);
+                 INSERT INTO _syncular_units VALUES ('u1', 'active', '{\"settings_owner\":\"ana\",\"extra\":\"x\"}', 1, NULL, NULL);",
+            )
+            .expect("seed undeclared scope");
+        }
+        let bad_scope =
+            inspect_replica_readonly(&bad_scope_db, dir.path(), "ana").expect("inspect bad scope");
+        assert!(
+            matches!(bad_scope.account_state, AccountState::UnknownNotSynced(_)),
+            "undeclared scope variable must not grant Synced"
+        );
+
+        let bad_echo_db = external_replica_dir.path().join("bad-echo.db");
+        {
+            let conn = Connection::open(&bad_echo_db).expect("bad-echo.db");
+            conn.execute_batch(
+                "CREATE TABLE _syncular_units(id TEXT, status TEXT, scopes TEXT, cursor INTEGER, bootstrap_state TEXT, echo TEXT);
+                 CREATE TABLE settings_values(id TEXT PRIMARY KEY, owner_actor TEXT, device TEXT, key TEXT, value TEXT, value_blob TEXT, revision INTEGER, updated_at_ms INTEGER, updated_by_client TEXT);
+                 INSERT INTO _syncular_units VALUES ('u1', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, '{malformed echo');",
+            )
+            .expect("seed malformed echo");
+        }
+        assert!(
+            matches!(
+                inspect_replica_readonly(&bad_echo_db, dir.path(), "ana"),
+                Err(InspectError::MalformedMetadata { .. })
+            ),
+            "malformed echo JSON must fail closed instead of looking unrevoked"
+        );
 
         // Concurrent preview lock protection: an active preview holding
         // StagingLock MUST NOT have its working directory deleted by a second
