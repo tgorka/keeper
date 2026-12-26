@@ -5,6 +5,7 @@
 # server of the test's, real pointer and key events.
 #
 #   scripts/companion-inside-live.sh --keeper <keeper> --server <t3>
+#       --seed <seed_drive>
 #       [--shots <dir>] [--only <scenario>[,<scenario>…]] [--jobs <n>]
 #       [--soak <minutes>]
 #
@@ -13,6 +14,13 @@
 #
 #   bunx vite build
 #   cargo build -p keeper --bin keeper --features tauri/custom-protocol
+#
+# The scenarios of `companion-live/inside.py` try the shell alone, over a page
+# of one colour that covers keeper's. Those of `companion-live/joint.py` try the
+# whole keeper: its own menu, map, list and slot, pressed as a person presses
+# them. Their map needs a drive, which <seed_drive> writes without a server:
+#
+#   cargo build -p keeper-replica --example seed_drive
 #
 # Each scenario has a keeper, a server, a display and a home of its own and
 # needs none of the others, so --jobs of them run at once. --soak runs no

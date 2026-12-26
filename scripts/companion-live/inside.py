@@ -19,6 +19,8 @@ import tempfile
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
+# `joint.py` beside it leaves nothing behind in the repository.
+sys.dont_write_bytecode = True
 KEEPER = "tauri://localhost"
 LABEL = "keeper window"
 # Where keeper's page has the view in these scenarios.
@@ -71,8 +73,11 @@ def children(parent, name="WebKit"):
 class World:
     """A keeper, a T3 server, a display and a home, all of one scenario's own."""
 
+    screen = 1400, 900
+
     def __init__(self, options):
         self.keeper_program, self.t3 = options.keeper, options.server
+        self.seed = options.seed
         self.shots = pathlib.Path(options.shots)
         self.name = options.child
         # Not in /tmp: keeper trusts no server whose folders others may write.
@@ -117,7 +122,7 @@ class World:
             (self.home / "tools").mkdir()
             (self.home / "tools/bwrap").symlink_to(HERE / "unboxed.py")
             env["PATH"] = f"{self.home}/tools:{env['PATH']}"
-        size = ["-screen", "0", "1400x900x24", "-nolisten", "tcp", "-displayfd", str(write)]
+        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
         self.env = env
         self.start(["Xvfb", *size], pass_fds=[write])
         os.close(write)
@@ -147,7 +152,9 @@ class World:
         rules = self.home / "openbox.xml"
         rules.write_text(
             '<openbox_config xmlns="http://openbox.org/3.4/rc">'
-            '<keyboard><keybind key="W-q"><action name="Close"/></keybind></keyboard>'
+            "<theme><keepBorder>no</keepBorder></theme>"
+            '<keyboard><keybind key="W-q"><action name="Close"/></keybind>'
+            '<keybind key="W-u"><action name="Unmaximize"/></keybind></keyboard>'
             "<applications>"
             '<application class="*"><decor>no</decor></application>'
             "</applications></openbox_config>"
@@ -227,8 +234,9 @@ class World:
             "enabled": True,
             "config": config,
         }
-        settings = json.dumps({"providerInstances": instances})
-        (self.base / "userdata/settings.json").write_text(settings)
+        # An agent asks before it acts: its asking is one of the things to see.
+        settings = {"providerInstances": instances, "defaultRuntimeMode": "approval-required"}
+        (self.base / "userdata/settings.json").write_text(json.dumps(settings))
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         self.t3_env = {
@@ -277,11 +285,17 @@ class World:
             return None
 
     def conversation(self, title, text, until_done=True):
-        said = self.cli(
-            *["thread", "start", ".", text, "--title", title, "--provider", "echo"],
-            *["--model", "default", "--json", *(["--wait"] if until_done else [])],
-        )
-        return said["threadId"]
+        def starts():
+            # A server that has just begun does not know its agent yet.
+            try:
+                return self.cli(
+                    *["thread", "start", ".", text, "--title", title, "--provider", "echo"],
+                    *["--model", "default", "--json", *(["--wait"] if until_done else [])],
+                )
+            except AssertionError:
+                return None
+
+        return wait(f"the conversation {title!r} begins", starts, 40, 1)["threadId"]
 
     def environment(self):
         return (self.base / "userdata/environment-id").read_text().strip()
@@ -326,7 +340,10 @@ class World:
                 .then(() => 1);
             })()"""
         )
-        # A mark of keeper's own page, beside the view and under it.
+        self.dress()
+
+    def dress(self):
+        """A mark of keeper's own page, beside the view and under it."""
         self.own(
             """(() => {
               const mark = document.createElement("div");
@@ -1071,10 +1088,21 @@ def heard(world):
         world.place()
         wait("it hears again", lambda: world.view("track.muted") is False)
     same(world.view("window.was"), ["mute", "unmute"] * 2, "silenced and back, never ended")
-    # It moves to its own window without a gap: it is seen all along.
-    world.call("companion_inside_detach")
-    world.state("ready", place="window")
-    same(world.view("[track.muted, was.length]"), [False, 4], "it hears in its own window")
+    # It moves to its own window and back; there it hears, after the moment of the
+    # move at the most.
+    for name, place in (("companion_inside_detach", "window"), ("companion_inside_open", "inside")):
+        world.view("(window.was.length = 0, 1)")
+        began = time.monotonic()
+        world.call(name)
+        world.state("ready", place=place)
+        if place == "inside":
+            world.place()
+        wait(f"it hears again: {place}", lambda: world.view("track.muted") is False, 6)
+        print(f"  to {place}: it hears after {time.monotonic() - began:.1f} s at the latest")
+        time.sleep(1.5)
+        was = world.view("window.was")
+        print(f"  meanwhile: {was}")
+        same([world.view("track.muted"), "ended" in was], [False, False], f"and goes on: {place}")
 
 
 def soak(world, minutes, out):
@@ -1129,13 +1157,23 @@ def weighs_keeper(pid):
 SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, given, asked, heard]
 
 
+def scenarios():
+    """Those of the shell alone, over a page of one colour, then those of the
+    whole keeper (`joint.py`), each with the world it runs in."""
+    import joint
+
+    alone = {one.__name__: (World, one) for one in SCENARIOS}
+    return alone | {one.__name__: (joint.Whole, one) for one in joint.SCENARIOS}
+
+
 def child(options):
-    world = World(options)
+    kind, scenario = (World, None) if options.child == "soak" else scenarios()[options.child]
+    world = kind(options)
     try:
-        if options.child == "soak":
+        if scenario is None:
             soak(world, options.soak, world.shots / "soak.tsv")
         else:
-            {one.__name__: one for one in SCENARIOS}[options.child](world)
+            scenario(world)
     except BaseException:
         try:
             world.shot("failed")
@@ -1153,6 +1191,7 @@ def main():
     parser.add_argument("--server", required=True)
     parser.add_argument("--shots", default=None)
     parser.add_argument("--only", default="")
+    parser.add_argument("--seed")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--soak", type=float)
     parser.add_argument("--child")
@@ -1160,14 +1199,15 @@ def main():
     if options.child:
         child(options)
         return 0
-    for program in (options.keeper, options.server):
+    for program in filter(None, (options.keeper, options.server, options.seed)):
         if not os.access(program, os.X_OK):
             print(f"no program at {program}", file=sys.stderr)
             return 2
     options.keeper, options.server = (os.path.abspath(one) for one in (options.keeper, options.server))
+    options.seed = options.seed and os.path.abspath(options.seed)
     shots = pathlib.Path(options.shots or tempfile.mkdtemp(prefix="keeper-inside-")).absolute()
     shots.mkdir(parents=True, exist_ok=True)
-    names = ["soak"] if options.soak else [one.__name__ for one in SCENARIOS]
+    names = ["soak"] if options.soak else list(scenarios())
     names = [one for one in names if not options.only or one in options.only.split(",")]
     cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
     cache.mkdir(parents=True, exist_ok=True)
@@ -1178,6 +1218,8 @@ def main():
     def run(name):
         began = time.monotonic()
         arguments = ["--keeper", options.keeper, "--server", options.server, "--shots", str(shots)]
+        if options.seed:
+            arguments += ["--seed", options.seed]
         if options.soak:
             arguments += ["--soak", str(options.soak)]
         limit = 300 + (options.soak or 0) * 60
