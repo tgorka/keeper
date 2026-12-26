@@ -28,7 +28,7 @@ fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f32> {
         .fold((0.0_f32, 0_u32), |(sum, n), word| {
             (sum + word.confidence, n + 1)
         });
-    (count > 0).then(|| sum / count as f32)
+    (count > 0).then_some(sum / count as f32)
 }
 
 /// Take out what the model made of noise; answers how many words that was. Speakers
