@@ -61,3 +61,16 @@ it.each(Object.entries(PANES))("%s asks its box", (path, { kept, on }) => {
     expect(text.slice(Math.max(0, each.index - 160), each.index + 40)).toContain(on);
   }
 });
+
+/** What gives way in a narrow box alone, and stays as it is in the window. */
+it.each([
+  ["components/layout/chat-list-pane.tsx", "@max-[768px]/pane:max-w-60"],
+  ["components/agents/agents-window.tsx", "@max-[768px]/pane:w-60"],
+])("%s narrows its list in a narrow box", (path, narrow) => {
+  expect(source(path)).toContain(narrow);
+});
+
+it("holds a panel and the strip around it to the box's floor", () => {
+  const strip = source("components/layout/panel-strip.tsx");
+  expect(strip.match(/PANEL_MIN_WIDTH_CLASS,\s*PANEL_BOX_MIN_WIDTH_CLASS/g)).toHaveLength(2);
+});

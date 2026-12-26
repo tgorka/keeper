@@ -11,7 +11,7 @@
  * back when there is room again or the pane is left, and none of it is written down: a visit to a
  * narrow box does not fold the columns of the whole window.
  */
-import { useContext, useLayoutEffect, useRef } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { DOCK_FOLDS_RAIL_BELOW_PX } from "@/components/notes/notes-agent-dock";
 import { columnMinWidth, type SurfaceColumnId } from "@/lib/column-widths";
@@ -48,31 +48,62 @@ export function notesAway(fold: ColumnFold, width: number, opened: SurfaceColumn
   return away;
 }
 
-export function useNotesRoom(): void {
-  const boxed = useContext(PaneWidthContext) !== null;
-  const width = usePaneWidth();
-  const { columns: fold, away, opened, putAway, toggleColumn } = useColumnFold((state) => state);
+/** The window's rule: at every resize, and as the assistant is opened. */
+function useWindowRoom(boxed: boolean): void {
+  const dockFolded = useColumnFold((state) => state.columns["notes-agent"]);
+  const wasFolded = useRef(dockFolded);
+  useEffect(() => {
+    const opened = wasFolded.current && !dockFolded;
+    wasFolded.current = dockFolded;
+    if (boxed || dockFolded) return;
+    const makeRoom = () => {
+      const fold = columnFoldStore.getState();
+      if (window.innerWidth < DOCK_FOLDS_RAIL_BELOW_PX && !fold.columns["notes-rail"])
+        fold.toggleColumn("notes-rail");
+    };
+    if (opened) makeRoom();
+    window.addEventListener("resize", makeRoom);
+    return () => window.removeEventListener("resize", makeRoom);
+  }, [boxed, dockFolded]);
+}
 
-  const before = useRef<{ dock: boolean; width: number } | null>(null);
-  useLayoutEffect(() => {
-    const last = before.current;
-    before.current = { dock: fold["notes-agent"], width };
-    if (boxed || last === null) return;
-    const asked = (last.dock && !fold["notes-agent"]) || last.width !== width;
-    if (asked && width < DOCK_FOLDS_RAIL_BELOW_PX && !fold["notes-agent"] && !fold["notes-rail"])
-      toggleColumn("notes-rail");
-  }, [boxed, width, fold, toggleColumn]);
+/**
+ * The boxed Notes that says what gives way. The columns are one store for the document: were there two,
+ * in boxes of different widths, each would undo the other's answer for ever.
+ */
+let decides: symbol | null = null;
+
+function useBoxRoom(boxed: boolean): void {
+  const width = usePaneWidth();
+  const { columns: fold, away, opened, putAway } = useColumnFold((state) => state);
+  const [me] = useState(() => Symbol("notes"));
 
   // Before the paint, so a narrow box never shows a frame of columns running out of it.
   useLayoutEffect(() => {
     if (!boxed) return;
+    decides ??= me;
+    if (decides !== me) return;
     const chosen = { ...fold };
     for (const id of away) chosen[id] = false;
     const next = notesAway(chosen, width, opened);
     if (next.join() !== away.join()) putAway(next);
-  }, [boxed, width, fold, away, opened, putAway]);
+  }, [boxed, width, fold, away, opened, putAway, me]);
 
   useLayoutEffect(() => {
-    if (boxed) return () => columnFoldStore.getState().putAway([]);
-  }, [boxed]);
+    if (!boxed) return;
+    return () => {
+      if (decides !== me) return;
+      decides = null;
+      // Told to all who follow the columns, so another boxed Notes takes over.
+      columnFoldStore.getState().putAway([]);
+    };
+  }, [boxed, me]);
+}
+
+/** Draws nothing: a component of its own, so that a resize renders this and not all of Notes. */
+export function NotesRoom() {
+  const boxed = useContext(PaneWidthContext) !== null;
+  useWindowRoom(boxed);
+  useBoxRoom(boxed);
+  return null;
 }

@@ -2,7 +2,7 @@ import { act, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PANEL_BOX_MIN_WIDTH_CLASS } from "@/components/layout/panel-strip";
-import { NOTE_FLOOR_PX, notesAway, notesFloor, useNotesRoom } from "@/components/notes/notes-room";
+import { NOTE_FLOOR_PX, NotesRoom, notesAway, notesFloor } from "@/components/notes/notes-room";
 import { PaneWidthContext } from "@/lib/room/pane-width";
 import {
   COLUMN_FOLD_COOKIE,
@@ -32,13 +32,9 @@ afterEach(() => {
   resizeWindow(windowWidth);
 });
 
-function Room() {
-  useNotesRoom();
-  return null;
-}
 const boxed = (width: number | null) => (
   <PaneWidthContext value={width}>
-    <Room />
+    <NotesRoom />
   </PaneWidthContext>
 );
 const folded = () => {
@@ -94,6 +90,20 @@ describe("in a box", () => {
     expect(folded()).toEqual(["notes-list", "notes-agent"]);
   });
 
+  it("lets one of two boxes decide, and the other when that one is gone", () => {
+    const two = (first: boolean) => (
+      <>
+        {first && <div key="a">{boxed(960)}</div>}
+        <div key="b">{boxed(648)}</div>
+      </>
+    );
+    const { rerender } = render(two(true));
+    toggle("notes-agent");
+    expect(folded()).toEqual(["notes-rail"]);
+    rerender(two(false));
+    expect(folded()).toEqual(["notes-rail", "notes-list"]);
+  });
+
   it("leaves the whole window's columns as they were", () => {
     const { unmount } = render(boxed(648));
     toggle("notes-agent");
@@ -130,8 +140,10 @@ describe("in the window, as it always was", () => {
     expect(folded()).toEqual([]);
     act(() => resizeWindow(1100));
     expect(folded()).toEqual(["notes-rail"]);
-    // Opened again on purpose, it stays.
+    // Opened again on purpose, it stays until the window is resized, in height alone too.
     toggle("notes-rail");
     expect(folded()).toEqual([]);
+    act(() => resizeWindow(1100));
+    expect(folded()).toEqual(["notes-rail"]);
   });
 });
