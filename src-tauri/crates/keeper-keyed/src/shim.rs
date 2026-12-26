@@ -12,9 +12,8 @@ use crate::judge::{self, How, Verdict};
 use crate::refusal::Why;
 use crate::told::Failed;
 
-/// SQLite's own layer, and ours. Both live as long as the process.
+/// SQLite's own layer. It lives as long as the process.
 static OWN: AtomicPtr<ffi::sqlite3_vfs> = AtomicPtr::new(std::ptr::null_mut());
-static SHIM: AtomicPtr<ffi::sqlite3_vfs> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The first bytes of every plain database. A closed one begins with its salt.
 pub(crate) const PLAIN: &[u8; 16] = b"SQLite format 3\0";
@@ -37,17 +36,16 @@ pub(crate) fn install() -> Result<(), Failed> {
     shim.xOpen = Some(open);
     let shim: *mut ffi::sqlite3_vfs = Box::leak(Box::new(shim));
     OWN.store(own, Ordering::Release);
-    SHIM.store(shim, Ordering::Release);
     done(unsafe { ffi::sqlite3_vfs_register(shim, 1) })
 }
 
-/// Makes SQLite's own layer the default again and takes the shim off the list.
-// SAFETY: both pointers were set by `install` and stay valid. No connection was
-// opened through the shim: before the program tells, the hook refuses each.
+/// Makes SQLite's own layer the default again. The shim stays on SQLite's list,
+/// where nobody asks for it: a connection that was opened through it in the same
+/// moment goes on by its name.
+// SAFETY: the pointer was set by `install` and stays valid.
 #[allow(unsafe_code)]
-pub(crate) fn remove() -> Result<(), Failed> {
-    done(unsafe { ffi::sqlite3_vfs_register(OWN.load(Ordering::Acquire), 1) })?;
-    done(unsafe { ffi::sqlite3_vfs_unregister(SHIM.load(Ordering::Acquire)) })
+pub(crate) fn step_aside() -> Result<(), Failed> {
+    done(unsafe { ffi::sqlite3_vfs_register(OWN.load(Ordering::Acquire), 1) })
 }
 
 fn done(code: c_int) -> Result<(), Failed> {
@@ -84,11 +82,21 @@ unsafe extern "C" fn open(
     flags: c_int,
     out: *mut c_int,
 ) -> c_int {
+    if file.is_null() {
+        return ffi::SQLITE_MISUSE;
+    }
     // SQLite closes a file whose functions are set, also after a failure.
     unsafe { (*file).pMethods = std::ptr::null() };
+    // Gives up a file that SQLite's own layer has opened.
+    let give_up = || unsafe {
+        if let Some(close) = (*file).pMethods.as_ref().and_then(|own| own.xClose) {
+            close(file);
+        }
+        (*file).pMethods = std::ptr::null();
+    };
     let work = || {
         let own = OWN.load(Ordering::Acquire);
-        let Some(own_open) = (unsafe { (*own).xOpen }) else {
+        let Some(own_open) = unsafe { own.as_ref() }.and_then(|own| own.xOpen) else {
             return ffi::SQLITE_CANTOPEN;
         };
         let let_through = || unsafe { own_open(own, name, file, flags, out) };
@@ -118,29 +126,36 @@ unsafe extern "C" fn open(
             Verdict::Elsewhere => let_through(),
             Verdict::Closed { new } => {
                 let code = let_through();
+                let plain = code == ffi::SQLITE_OK && unsafe { is_plain(file) };
+                if plain {
+                    give_up();
+                }
                 if new {
-                    judge::opened(path, code == ffi::SQLITE_OK);
+                    judge::opened(path, code == ffi::SQLITE_OK && !plain);
                 }
-                if code != ffi::SQLITE_OK || !unsafe { is_plain(file) } {
-                    return code;
+                match plain {
+                    true => Why::PlainFile.code(),
+                    false => code,
                 }
-                if let Some(close) = unsafe { (*file).pMethods.as_ref() }.and_then(|m| m.xClose) {
-                    unsafe { close(file) };
-                }
-                unsafe { (*file).pMethods = std::ptr::null() };
-                Why::PlainFile.code()
             }
         }
     };
-    catch_unwind(AssertUnwindSafe(work)).unwrap_or(ffi::SQLITE_ERROR)
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        give_up();
+        ffi::SQLITE_ERROR
+    })
 }
 
 const JUST_MADE: &CStr = c"keeper_just_made";
 
 /// Whether an address names a key: SQLCipher takes it after the hook, in place
 /// of keeper's.
-// SAFETY: `name` is a name SQLite gave `xOpen`, or one of
-// `sqlite3_db_filename`, both of which `sqlite3_uri_parameter` takes.
+///
+/// # Safety
+///
+/// `name` is null, a name SQLite gave `xOpen`, or one of `sqlite3_db_filename`:
+/// only those have the parameters behind them that SQLite reads.
+// SAFETY: `sqlite3_uri_parameter` takes such a name, and gives null for null.
 #[allow(unsafe_code)]
 pub(crate) unsafe fn brings_a_key(name: ffi::sqlite3_filename) -> bool {
     [c"key", c"hexkey", c"textkey"]
@@ -151,7 +166,11 @@ pub(crate) unsafe fn brings_a_key(name: ffi::sqlite3_filename) -> bool {
 /// Whether an open file begins as a plain database. Read through SQLite: to
 /// open the file a second time and close it would let go of every lock this
 /// process has on it.
-// SAFETY: `file` was opened by SQLite's own layer, so `pMethods` is valid, and
+///
+/// # Safety
+///
+/// `file` was opened by SQLite's own layer, which said OK.
+// SAFETY: so `pMethods` is valid, and
 // `xRead` writes at most the 16 bytes it is asked for.
 #[allow(unsafe_code)]
 unsafe fn is_plain(file: *mut ffi::sqlite3_file) -> bool {
@@ -177,12 +196,7 @@ mod tests {
             .into_owned()
     }
 
-    /// Whether SQLite has the shim on its list: one it does not know is refused.
-    fn is_listed() -> bool {
-        rusqlite::Connection::open("file:/x?mode=memory&vfs=keeper-keyed").is_ok()
-    }
-
-    /// Never protected: SQLite's own layer, and no shim to be found.
+    /// Never protected: a database opens through SQLite's own layer.
     #[test]
     fn off_there_is_no_shim() {
         let own = default_layer();
@@ -191,6 +205,5 @@ mod tests {
         untold.never_protected().expect("told");
         assert_eq!(default_layer(), own);
         assert_ne!(own, "keeper-keyed");
-        assert!(!is_listed());
     }
 }

@@ -27,11 +27,10 @@ fn attaching_a_refused_database_takes_nothing() {
     for flag in ["nolock", "immutable", "psow"] {
         let elsewhere = Connection::open_in_memory().expect("in memory");
         let address = format!("file:{}?{flag}=1", path.display());
-        // Refused at once, or at the first use.
-        let used = elsewhere
+        let error = elsewhere
             .execute("ATTACH ?1 AS other", [address])
-            .and_then(|_| elsewhere.execute_batch("CREATE TABLE other.x (y)"));
-        assert!(used.is_err(), "{flag}");
+            .expect_err("refused");
+        assert_eq!(refusal(&error), Some(Why::Locked), "{flag}: {error}");
         let read = elsewhere.query_row("SELECT count(*) FROM other.sqlite_master", [], |_| Ok(()));
         assert!(read.is_err(), "{flag}");
         drop(elsewhere);
@@ -88,6 +87,58 @@ fn an_answer_nobody_took_opens_nothing_later() {
     assert_eq!(refusal(&error), Some(Why::Locked), "{error}");
 }
 
+/// An `ATTACH` of a new file meets no hook. A lock does not take it for an
+/// opening that is still under way.
+#[test]
+fn a_lock_does_not_wait_for_what_was_attached() {
+    let home = Home::new();
+    let keyed = home.opened();
+    let path = home.data.join("attached.db");
+    let elsewhere = Connection::open_in_memory().expect("in memory");
+    elsewhere
+        .execute("ATTACH ?1 AS other", [path.display().to_string()])
+        .expect("nothing sees it");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let began = std::time::Instant::now();
+    keyed.lock();
+    let took = began.elapsed();
+    assert!(took.as_millis() < 1_000, "{took:?}");
+}
+
+/// Connections that open while the program tells that nothing is protected.
+/// Whichever file layer each has, it goes on working.
+#[test]
+fn what_opens_while_off_is_told_goes_on_working() {
+    let home = Home::new();
+    let untold = begin().expect("begun");
+    let told = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (outside, told) = (&home.outside, &told);
+            scope.spawn(move || {
+                let mut open = Vec::new();
+                for n in 0.. {
+                    let path = outside.join(format!("{thread}-{n}.db"));
+                    if let Ok(db) = Connection::open(path) {
+                        open.push(db);
+                    }
+                    if told.load(std::sync::atomic::Ordering::SeqCst) || open.len() > 200 {
+                        break;
+                    }
+                }
+                for db in &open {
+                    table(db, 1);
+                    db.execute_batch("VACUUM").expect("vacuums");
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        untold.never_protected().expect("told");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        told.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 /// A connection keeps the file layer it was opened with. One from before the
 /// program told must not be left with a layer that is gone.
 #[test]
@@ -124,6 +175,27 @@ fn a_file_that_was_written_is_not_new_any_more() {
     keyed.lock();
     keyed.unlock(key(1), Core::MustBeThere).expect("open");
     std::fs::write(&path, b"").expect("cut");
+    assert_eq!(why(&path), Some(Why::EmptyFile));
+}
+
+/// Written, closed and cut to nothing, with no other opening in between.
+#[test]
+fn a_file_that_was_cut_is_not_the_one_that_was_made() {
+    let home = Home::new();
+    let _keyed = home.opened();
+    let path = home.data.join("a.db");
+    fill(&path, 3);
+    // A disk's clock has steps of some milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(&path, b"").expect("cut");
+    assert_eq!(why(&path), Some(Why::EmptyFile));
+    // Another empty file in the place of one that was never written.
+    let path = home.data.join("b.db");
+    drop(Connection::open(&path).expect("made"));
+    assert!(Connection::open(&path).is_ok(), "it is still the new one");
+    let other = home.outside.join("other");
+    std::fs::write(&other, b"").expect("made");
+    std::fs::rename(&other, &path).expect("put there");
     assert_eq!(why(&path), Some(Why::EmptyFile));
 }
 

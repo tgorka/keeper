@@ -35,6 +35,9 @@ unsafe extern "C" fn on_open(
     message: *mut *mut c_char,
     _: *const ffi::sqlite3_api_routines,
 ) -> c_int {
+    if db.is_null() {
+        return ffi::SQLITE_MISUSE;
+    }
     let judged = || -> Result<c_int, Why> {
         let name = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
         // In memory, or a temporary one, which `temp_store` keeps in memory.
@@ -56,7 +59,8 @@ unsafe extern "C" fn on_open(
     let refused = || match judged() {
         Ok(code) => code,
         Err(why) => {
-            if let Ok(said) = CString::new(why.sentence()) {
+            let said = CString::new(why.sentence()).ok();
+            if let Some(said) = said.filter(|_| !message.is_null()) {
                 unsafe { *message = ffi::sqlite3_mprintf(c"%s".as_ptr(), said.as_ptr()) };
             }
             why.code()
@@ -66,7 +70,11 @@ unsafe extern "C" fn on_open(
 }
 
 /// The key, and the format it is for: a later SQLCipher has another default.
-// SAFETY: `db` is an open connection nobody else has yet. `sqlite3_key` copies
+///
+/// # Safety
+///
+/// `db` is an open connection that nobody else has yet.
+// SAFETY: `sqlite3_key` copies
 // the bytes it is given; `sqlite3_exec` takes null for what it need not say.
 #[allow(unsafe_code)]
 unsafe fn give(db: *mut ffi::sqlite3, key: &Key) -> c_int {

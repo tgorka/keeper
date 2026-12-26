@@ -116,7 +116,7 @@ impl Untold {
         // whatever still stands.
         tell_first(State::Never)?;
         hook::remove();
-        shim::remove()
+        shim::step_aside()
     }
 
     /// The data is closed, and the caller may get the key later.
@@ -173,8 +173,8 @@ pub struct Keyed {
     root: Root,
 }
 
-/// How long [`Keyed::lock`] waits for openings that have made their file. One
-/// takes far less than a millisecond.
+/// How long [`Keyed::lock`] waits at most for openings that have made their
+/// file, however many come one after another.
 const UNDER_WAY: Duration = Duration::from_secs(2);
 
 /// How often a core database is looked at before the key is refused, and the
@@ -208,7 +208,7 @@ impl Keyed {
     }
 
     fn prove(&self, open: &Arc<Open>) -> Result<(), Failed> {
-        if !open.may_begin && self.root.core().next().is_none() {
+        if self.root.core().next().is_none() {
             return Err(Failed::NoCore);
         }
         let mut fits = false;
@@ -353,6 +353,32 @@ mod tests {
             locking.join().expect("ends");
         });
         assert_eq!(asked(&new), Err(Why::Locked));
+    }
+
+    /// One opening gets its key while others are judged.
+    #[test]
+    fn openings_do_not_wait_for_one_another() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let (one, other) = (real.join("a.db"), real.join("b.db"));
+        std::fs::write(&one, b"closed").expect("there");
+        let judged = judge::for_connection(&one, false, |_| {
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let how = How {
+                    brings_a_key: false,
+                    may_make: true,
+                    just_made: false,
+                };
+                let _ = tell.send(judge::before_opening(&other, how));
+            });
+            told.recv_timeout(Duration::from_secs(5)).ok()
+        });
+        let new = Verdict::Closed { new: true };
+        assert_eq!(judged, Ok(Some(Some(new))), "the other one waited");
     }
 
     /// Whatever ends a proof, the thread goes back to what the program told.

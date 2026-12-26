@@ -13,8 +13,9 @@
 //! # }
 //! ```
 //!
-//! - **Never protected** ([`Untold::never_protected`]): the hook and the shim
-//!   are taken away again. SQLite is as it is without this crate.
+//! - **Never protected** ([`Untold::never_protected`]): the hook is taken away
+//!   and SQLite's own file layer is the default again. Openings are as they are
+//!   without this crate.
 //! - **Locked** ([`Untold::locked`], [`Keyed::lock`]): every opening below the
 //!   data directory is refused in keeper's words. Nothing is made or changed.
 //! - **Open** ([`Keyed::unlock`]): every connection below the data directory

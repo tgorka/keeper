@@ -744,7 +744,7 @@ the two that SQLite calls.
 | ID | Function | Boundary |
 |---|---|---|
 | K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), puts `xOpen` in the copy and registers it |
-| K02 | `shim::remove` | Makes SQLite's own layer the default again and takes the copy off the list |
+| K02 | `shim::step_aside` | Makes SQLite's own layer the default again; the copy stays on the list, unused |
 | K03 | `shim::open` | `xOpen`: asks the judgement, then calls SQLite's own `xOpen`, or refuses before a file is opened |
 | K04 | `shim::brings_a_key` | Asks SQLite whether a file's address names a key of its own |
 | K05 | `shim::is_plain` | Reads the first 16 bytes of an open file through SQLite's own `xRead` |

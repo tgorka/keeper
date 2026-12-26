@@ -10,18 +10,19 @@
 //! held. Whoever locks the data waits for that lock and wipes it.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::device::Root;
+use crate::device::{id, Id, Root};
 use crate::key::Key;
 use crate::refusal::Why;
 
 /// How the data stands, as the program told it.
 pub(crate) enum State {
     Untold,
-    /// The hook and the shim are gone, and nothing asks any more.
+    /// The hook is gone and the shim is not in the way: nothing asks any more.
     Never,
     Locked(Vec<Root>),
     Open(Open),
@@ -50,11 +51,34 @@ pub(crate) static HELD: RwLock<Held> = RwLock::new(Held {
 /// New files of this process.
 #[derive(Default)]
 pub(crate) struct Files {
-    /// Let through by the shim to be made, and not yet met by the hook.
-    pub under_way: Vec<PathBuf>,
-    /// Made, and not yet seen with a byte in them: two connections may open a
-    /// new database before either writes.
-    made: HashSet<PathBuf>,
+    /// Let through by the shim to be made, and not yet met by the hook, and
+    /// since when. An `ATTACH` meets none, and counts for [`WAY`] alone.
+    under_way: Vec<(PathBuf, Instant)>,
+    /// Made, and empty as they were made: two connections may open a new
+    /// database before either writes.
+    made: HashMap<PathBuf, Empty>,
+}
+
+/// How long an opening may take from its file to the hook. It is far less than
+/// a millisecond; a machine under load may take its time between the two.
+const WAY: Duration = Duration::from_millis(500);
+
+/// Which empty file it is, and since when it is empty: one that was written and
+/// cut to nothing has another time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Empty {
+    id: Option<Id>,
+    since: Option<SystemTime>,
+}
+
+impl Empty {
+    fn at(path: &Path) -> Option<Self> {
+        let told = std::fs::metadata(path).ok()?;
+        (told.len() == 0).then(|| Self {
+            id: id(path),
+            since: told.modified().ok(),
+        })
+    }
 }
 
 static FILES: Mutex<Option<Files>> = Mutex::new(None);
@@ -66,9 +90,10 @@ fn files() -> MutexGuard<'static, Option<Files>> {
 
 /// Whether an opening is under way that has made its file.
 pub(crate) fn is_under_way() -> bool {
-    files()
-        .as_ref()
-        .is_some_and(|files| !files.under_way.is_empty())
+    files().as_mut().is_some_and(|files| {
+        files.under_way.retain(|(_, since)| since.elapsed() < WAY);
+        !files.under_way.is_empty()
+    })
 }
 
 pub(crate) fn forget_files() {
@@ -77,16 +102,17 @@ pub(crate) fn forget_files() {
 
 /// Whether a file of 0 bytes at `path` is a new one of this process's.
 fn is_new(files: &Files, path: &Path) -> bool {
-    files.made.contains(path) || files.under_way.iter().any(|new| new == path)
+    let as_made = |empty| files.made.get(path) == Some(&empty);
+    files.under_way.iter().any(|(new, _)| new == path) || Empty::at(path).is_some_and(as_made)
 }
 
-/// Lets go of every file that has been written meanwhile: cut to nothing after
-/// that, it is damaged.
-fn seen(files: &mut Files) {
-    files.made.retain(|path| length(path) == Some(0));
+/// Lets go of every file that is not as it was made, and of what is under way
+/// no more.
+fn tidy(files: &mut Files) {
     files
-        .under_way
-        .retain(|path| length(path).unwrap_or(0) == 0);
+        .made
+        .retain(|path, made| Empty::at(path).as_ref() == Some(made));
+    files.under_way.retain(|(_, since)| since.elapsed() < WAY);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,7 +217,7 @@ fn in_open(open: &Open, file: &Path, how: How) -> Verdict {
     }
     let mut files = files();
     let files = files.get_or_insert_default();
-    seen(files);
+    tidy(files);
     let new = match std::fs::metadata(file) {
         Ok(told) if told.len() == 0 => {
             if !how.just_made && !is_new(files, file) {
@@ -209,25 +235,29 @@ fn in_open(open: &Open, file: &Path, how: How) -> Verdict {
     }
     let new = new && (how.may_make || how.just_made || is_new(files, file));
     if new {
-        files.under_way.push(file.to_owned());
+        files.under_way.push((file.to_owned(), Instant::now()));
     }
     Verdict::Closed { new }
 }
 
 /// What became of an opening judged [`Verdict::Closed`] and `new`: only a file
-/// that is there now was made.
+/// that is there now, and empty, was made.
 pub(crate) fn opened(file: &Path, well: bool) {
     let mut files = files();
     let files = files.get_or_insert_default();
-    if well {
-        files.made.insert(file.to_owned());
-    } else {
-        done(files, file);
+    match Empty::at(file) {
+        Some(empty) if well => {
+            files.made.insert(file.to_owned(), empty);
+        }
+        _ if well => {}
+        _ => {
+            done(files, file);
+        }
     }
 }
 
 fn done(files: &mut Files, file: &Path) -> bool {
-    let at = files.under_way.iter().position(|new| new == file);
+    let at = files.under_way.iter().position(|(new, _)| new == file);
     at.map(|at| files.under_way.swap_remove(at)).is_some()
 }
 
@@ -257,10 +287,13 @@ pub(crate) fn for_connection<T>(
             if brings_a_key {
                 return Err(Why::KeyInAddress);
             }
-            let mut files = files();
-            let files = files.get_or_insert_default();
-            let is_new = is_new(files, file);
-            let under_way = done(files, file);
+            // Let go of again before the key is given: the others are judged
+            // meanwhile. What keeps the key is `held`.
+            let (is_new, under_way) = {
+                let mut files = files();
+                let files = files.get_or_insert_default();
+                (is_new(files, file), done(files, file))
+            };
             if matches!(held.state, State::Closing(_)) && !under_way {
                 return Err(Why::Locked);
             }

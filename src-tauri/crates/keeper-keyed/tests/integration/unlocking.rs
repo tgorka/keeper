@@ -178,10 +178,10 @@ fn without_a_core_database_no_key_is_proven() {
     let home = Home::new();
     let device = keeper_keyed::Device::new(&home.data, &[]);
     let keyed = begin().expect("begun").locked(&device).expect("told");
-    let error = keyed
-        .unlock(key(1), Core::MustBeThere)
-        .expect_err("refused");
-    assert!(matches!(error, Failed::NoCore), "{error}");
+    for core in [Core::MustBeThere, Core::FirstStart] {
+        let error = keyed.unlock(key(1), core).expect_err("refused");
+        assert!(matches!(error, Failed::NoCore), "{error}");
+    }
 }
 
 /// A core database that is a link to a plain one elsewhere opens with any key.

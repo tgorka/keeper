@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use keeper_paths::names::same_entry_folded;
 
@@ -60,21 +61,23 @@ fn real(dir: &Path) -> std::io::Result<PathBuf> {
 #[derive(Clone, Debug)]
 pub(crate) struct Root {
     dir: PathBuf,
-    id: Option<Id>,
+    /// Which folder it is, from the first time it was there.
+    id: Arc<OnceLock<Id>>,
     core: &'static [&'static str],
 }
 
-type Id = (u64, u64);
+/// A device and a number on it.
+pub(crate) type Id = (u64, u64);
 
 #[cfg(unix)]
-fn id(dir: &Path) -> Option<Id> {
+pub(crate) fn id(path: &Path) -> Option<Id> {
     use std::os::unix::fs::MetadataExt as _;
-    let told = std::fs::metadata(dir).ok()?;
+    let told = std::fs::metadata(path).ok()?;
     Some((told.dev(), told.ino()))
 }
 
 #[cfg(not(unix))]
-fn id(_: &Path) -> Option<Id> {
+pub(crate) fn id(_: &Path) -> Option<Id> {
     None
 }
 
@@ -87,14 +90,39 @@ fn spelled(path: PathBuf) -> PathBuf {
     }
 }
 
+fn same_path_folded(one: &Path, other: &Path) -> bool {
+    let (mut one, mut other) = (one.components(), other.components());
+    loop {
+        match (one.next(), other.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => match (a.as_os_str().to_str(), b.as_os_str().to_str()) {
+                (Some(a), Some(b)) if same_entry_folded(a, b) => {}
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
 impl Root {
     /// `device` as it stands, also where its directory is still to be made.
     pub fn of(device: &Device) -> std::io::Result<Self> {
         let dir = real(&device.dir)?;
-        Ok(Self {
-            id: id(&dir),
+        let root = Self {
             dir: spelled(dir),
+            id: Arc::default(),
             core: device.core,
+        };
+        root.id();
+        Ok(root)
+    }
+
+    /// Which folder this directory is, as soon as it is there.
+    fn id(&self) -> Option<Id> {
+        self.id.get().copied().or_else(|| {
+            let found = id(&self.dir)?;
+            Some(*self.id.get_or_init(|| found))
         })
     }
 
@@ -106,7 +134,12 @@ impl Root {
         if let Ok(rest) = file.strip_prefix(&self.dir) {
             return Some(rest);
         }
-        let own = self.id?;
+        let Some(own) = self.id() else {
+            // Nothing is there yet: the name counts, in any case.
+            return file.ancestors().skip(1).find_map(|folder| {
+                same_path_folded(folder, &self.dir).then(|| file.strip_prefix(folder).ok())?
+            });
+        };
         file.ancestors()
             .skip(1)
             .find(|folder| id(folder) == Some(own))
@@ -172,6 +205,25 @@ mod tests {
         let inside = moved.join("wire/state.db");
         assert_eq!(root.inside(&inside), Some(Path::new("wire/state.db")));
         assert_eq!(root.inside(&dir.path().join("a.db")), None);
+    }
+
+    /// Told before the directory was made, as at the very first start.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_made_after_it_was_named_is_known_by_itself_too() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let real = dir.path().canonicalize().expect("there");
+        let (data, moved) = (real.join("data"), real.join("moved"));
+        let root = Root::of(&Device::new(&data, &[])).expect("told");
+        // Nothing is there: the name counts, in any case.
+        let other_case = real.join("DATA/a.db");
+        assert_eq!(root.inside(&other_case), Some(Path::new("a.db")));
+        assert_eq!(root.inside(&real.join("date/a.db")), None);
+        std::fs::create_dir(&data).expect("made");
+        assert_eq!(root.inside(&data.join("a.db")), Some(Path::new("a.db")));
+        assert_eq!(root.inside(&real.join("a.db")), None);
+        std::fs::rename(&data, &moved).expect("moved");
+        assert_eq!(root.inside(&moved.join("a.db")), Some(Path::new("a.db")));
     }
 
     #[cfg(unix)]

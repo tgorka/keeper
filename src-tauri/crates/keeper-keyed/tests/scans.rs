@@ -73,21 +73,31 @@ fn naming(words: &[&str], allowed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `code` attaches a database, however it is laid out.
+fn attaches(code: &str) -> bool {
+    let words: Vec<_> = code.split_whitespace().collect();
+    let line = words.join(" ").to_ascii_uppercase();
+    says(code, "ATTACH") || line.contains("ATTACH DATABASE") || line.contains("VACUUM INTO")
+}
+
 /// `ATTACH` calls no hook: from a connection without a key it makes a plain
 /// file. `VACUUM INTO` attaches, and so does nobody here.
 #[test]
 fn nobody_attaches_a_database() {
-    let attaches: Vec<_> = shipped()
+    let found: Vec<_> = shipped()
         .into_iter()
-        .filter(|(_, code)| {
-            let upper = code.to_ascii_uppercase();
-            says(code, "ATTACH")
-                || upper.contains("ATTACH DATABASE")
-                || upper.contains("VACUUM INTO")
-        })
+        .filter(|(_, code)| attaches(code))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(attaches, Vec::<String>::new());
+    assert_eq!(found, Vec::<String>::new());
+    for code in [
+        "ATTACH ?1 AS x",
+        "attach  database 'x'",
+        "vacuum\n    into 'x'",
+    ] {
+        assert!(attaches(code), "{code}");
+    }
+    assert!(!attaches("ATTACHMENTS_DIR; let attach = 1; VACUUM; into()"));
 }
 
 /// No database asks SQLite for temporary files, and none goes by the shim.
