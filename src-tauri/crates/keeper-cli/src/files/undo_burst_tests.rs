@@ -100,3 +100,38 @@ fn a_refusal_is_said_in_a_persons_words() {
     let refused = refusal_said(Code::Forbidden, None);
     assert!(refused.contains("(forbidden)"), "{refused}");
 }
+
+#[test]
+fn the_span_is_shown_as_it_is_used() {
+    let shown = clock_exact(1_700_000_000_999);
+    assert!(shown.contains(":20.999 "), "{shown}");
+}
+
+#[test]
+fn a_file_that_turned_up_elsewhere_is_said_to_be_there() {
+    let mut outcome = Outcome::default();
+    for (entity, shown, place) in [("1", "a/x", "b/x"), ("2", "a/y", "a/y")] {
+        outcome.done.insert(entity.to_owned(), shown.to_owned());
+        outcome.places.insert(entity.to_owned(), place.to_owned());
+    }
+    let ends = Ends {
+        back: vec!["1".to_owned(), "2".to_owned()],
+        in_part: Vec::new(),
+        left: Vec::new(),
+        open: Vec::new(),
+    };
+    let undo = UndoArgs {
+        drive: "main".to_owned(),
+        device: None,
+        list: false,
+        at_least: 1,
+        from: None,
+        to: None,
+        from_seq: None,
+        to_seq: None,
+        list_to: None,
+    };
+    let said = report(&undo, &outcome, &ends);
+    assert!(said.contains("a/x is now b/x"), "{said}");
+    assert!(!said.contains("a/y is now"), "{said}");
+}
