@@ -909,6 +909,39 @@ describe("round 3", () => {
     expect(button(RIVER_IDS.notes)).not.toHaveAttribute("title");
   });
 
+  it("keeps the end of a long name on a bank stone in sight, and the whole name in its text", async () => {
+    const NAMES = [
+      "Folder of the harbour walks 2025",
+      // One letter of several signs is not cut in two.
+      "Rodzina na wakacjach 👨‍👩‍👧‍👦 latem",
+      // Its halves side by side would be out of order.
+      "תיקיית הטיולים בנמל שנת 2026",
+    ];
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.river") return undefined;
+        const frame = riverFrame(input as GraphRiverInput);
+        const bank = frame.stones.filter(({ role }) => role === "child").slice(0, NAMES.length);
+        return {
+          ...frame,
+          stones: frame.stones.map((stone) => {
+            const at = bank.indexOf(stone);
+            return at < 0 ? stone : { ...stone, node: { ...stone.node, title: NAMES[at] } };
+          }),
+        };
+      },
+    });
+    await opened();
+    const long = [...document.querySelectorAll<HTMLElement>(".journey-title-text[data-end]")];
+    expect(long.map((name) => name.textContent)).toEqual(NAMES.slice(0, 2));
+    expect(long.map((name) => name.title)).toEqual(NAMES.slice(0, 2));
+    expect(screen.getByTitle(NAMES[2])).toHaveTextContent(NAMES[2]);
+    expect(long.map(({ dataset }) => `${dataset.start}|${dataset.end}`)).toEqual([
+      "Folder of the harbour wal|ks 2025",
+      "Rodzina na wakacjach |👨‍👩‍👧‍👦 latem",
+    ]);
+  });
+
   it("draws only the first source row of a source stone, so none is focusable out of view", async () => {
     rig({
       answer: (operation, input) => {
