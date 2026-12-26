@@ -44,6 +44,41 @@
   }
 }
 
+/* What the shell has over the corner where it draws no bar: pressed with a finger. */
+.journey-corner {
+  position: absolute;
+  inset: 58px auto auto clamp(10px, 1.85%, 28px);
+  z-index: 5;
+  display: flex;
+  gap: 8px;
+}
+
+/* An unfolded search takes the middle, and in a low window the flags stand along the top: the way to the
+ * menu stays. */
+.journey-topline[data-search="open"] ~ .journey-corner {
+  visibility: hidden;
+}
+
+@container (max-height: 699px) {
+  .journey-corner button + button {
+    display: none;
+  }
+}
+
+.journey-corner button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 12px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--journey-ink);
+  font-size: 13px;
+}
+
 .journey-topline > * {
   pointer-events: auto;
 }

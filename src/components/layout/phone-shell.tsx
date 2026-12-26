@@ -104,6 +104,7 @@ import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useStaleResumePill } from "@/hooks/use-stale-resume-pill";
+import { useWideMap } from "@/hooks/use-wide-map";
 import { VIEWS } from "@/lib/contributions/views";
 import { logFailure } from "@/lib/failure";
 import { goToRootView } from "@/lib/go-to-view";
@@ -356,6 +357,8 @@ export function PhoneShell() {
     lastSurfaceRef.current = surface;
   }
   const shownSurface = surface ?? lastSurfaceRef.current;
+  // On a tablet held sideways the map has the whole screen, and the way to the menu over its corner.
+  const wideMap = useWideMap() && shownSurface === "river";
   // The Settings category the view level has drilled into, or null for the
   // category list: a sub-level of the Settings view level, owned here so the
   // stack's one back (header, edge swipe, Escape) pops it before the level.
@@ -1069,7 +1072,7 @@ export function PhoneShell() {
           <NotesPhoneList onBack={onBack} backRef={surfaceBack1Ref} onOpen={pushNotes} />
         ) : shownSurface !== null ? (
           <>
-            {shownSurface !== "keeperbook" && (
+            {shownSurface !== "keeperbook" && !wideMap && (
               <PhoneBackBar
                 backLabel={
                   settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : `Back to ${rootTitle}`
@@ -1100,7 +1103,12 @@ export function PhoneShell() {
                 <VIEWS.keeperbook />
               ) : shownSurface === "river" ? (
                 // Its stones and the Inspector end at its foot, where the home indicator lies.
-                <div className="flex min-h-0 min-w-0 flex-1 pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]">
+                <div
+                  className={cn(
+                    "flex min-h-0 min-w-0 flex-1 pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]",
+                    wideMap && "pt-[var(--safe-top)]",
+                  )}
+                >
                   <VIEWS.journey />
                 </div>
               ) : (
