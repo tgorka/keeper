@@ -599,10 +599,12 @@ pub fn run_with(mode: Mode) {
     // install's directory exists, private, before the launcher asks for its
     // locks.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    wire::prepare_data_dir();
-    // Before the launcher reads `wire/state.db`, and before `AppState`.
-    let data_dir = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform).ok();
-    tell_how_the_data_stands(untold, data_dir);
+    {
+        wire::prepare_data_dir();
+        // Before the launcher reads `wire/state.db`, and before `AppState`.
+        let data_dir = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform).ok();
+        tell_how_the_data_stands(untold, data_dir);
+    }
     // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
     // answers, never takes `keeper.lock`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
