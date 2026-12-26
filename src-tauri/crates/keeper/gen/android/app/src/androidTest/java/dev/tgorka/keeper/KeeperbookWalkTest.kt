@@ -465,9 +465,17 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     val tool = of("document.querySelector('[data-tool=text]')")
     drawAt(paper, 0.5f, left = true)
     drawAt(paper, 0.6f, left = true)
+    // The tools step aside while the pen writes.
+    until("the tools are back", 5_000) {
+      js("getComputedStyle(document.querySelector('[data-tool=text]').closest('[role=toolbar]')).pointerEvents") != "\"none\""
+    }
     touch(tool)
     val y = paper.top + paper.height() * 0.4f
-    touch(RectF(paper.centerX() - 1, y - 1, paper.centerX() + 1, y + 1))
+    // With the pen: a finger this soon after it is a palm.
+    Pen(PEN).run {
+      down(paper.centerX(), y)
+      up()
+    }
     until("a box", 5_000) { js("document.activeElement?.matches('$BOX')") == "true" }
     instrumentation.sendStringSync(QUICK)
     until("the last letter", 5_000) { js("document.querySelector('$BOX')?.innerText.trim()") == "\"$QUICK\"" }
