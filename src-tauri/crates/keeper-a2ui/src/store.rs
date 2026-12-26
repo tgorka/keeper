@@ -9,7 +9,7 @@
 //! module's facade (feature `module`) reaches them, behind the `Present`
 //! (or, for `action_emit`, `Decide`) witness.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -201,7 +201,7 @@ struct Inner {
     /// The ids of stored rows that could neither be drawn nor kept elsewhere
     /// ([`kept::let_go_of_refused`]): they are not among `surfaces`, and nothing
     /// is written over them.
-    left: BTreeSet<String>,
+    left: BTreeMap<String, kept::Left>,
 }
 
 impl Inner {
@@ -1195,7 +1195,7 @@ impl Store {
             let live = Self::reach(&inner, key, id, true)?;
             live.heard(caller)?;
             Some(live)
-        } else if inner.left.contains(id) {
+        } else if inner.left.contains_key(id) {
             return Err(A2uiError::refuse(
                 reason::RESERVED,
                 "a panel that cannot be read lies under this id",
@@ -2176,7 +2176,7 @@ impl Store {
         );
 
         let mut inner = self.write()?;
-        if inner.left.contains(id) {
+        if inner.left.contains_key(id) {
             // What lies under this id could not be read, nor kept elsewhere: it
             // is not written over, and the row waits.
             return Ok(Receipt::Deferred);
@@ -2244,15 +2244,15 @@ impl Store {
             restored: local.is_some_and(|live| live.row.restored),
             unread_restore: local.map_or(0, |live| live.row.unread_restore),
         };
-        // Another document in the place of the one an agent here has a token of:
+        // Another document in the place of the one an agent here has a token of,
+        // or where its panel was until it was dismissed:
         // the person restored or drew it anew on another device. The agent finds
         // that in its log and changes nothing before it has read it (D-125). Its
         // own redraw is no arrival.
         let mut row = row;
         let mut actions = local.map(|live| live.actions.clone()).unwrap_or_default();
         let mut told = Vec::new();
-        if let Some(live) = local
-            .filter(|live| !same_doc && live.is_live() && live.row.owner_token_sha256.is_some())
+        if let Some(live) = local.filter(|live| !same_doc && live.row.owner_token_sha256.is_some())
         {
             told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }

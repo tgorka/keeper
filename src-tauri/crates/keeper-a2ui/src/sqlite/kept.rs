@@ -14,16 +14,38 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{from_sql, storage, to_sql};
 
-/// Set in `meta` while pieces of a removed state may still lie in the file.
+/// Set in `meta` while pieces of a removed state may still lie in the file:
+/// [`BY_A_BOUND`] or [`BY_THE_PERSON`].
 const WIPE_OWED: &str = "kept_wipe_owed";
-/// [`Seen`]'s three numbers in `meta`.
+/// What is owed can wait: a bound or an age let something go, or it is drawn
+/// again.
+const BY_A_BOUND: u64 = 1;
+/// It cannot. The step to this schema says so too, for what went before it.
+const BY_THE_PERSON: u64 = 2;
+/// When the file was rewritten last.
+const WIPED: &str = "kept_wiped_ms";
+/// How often, at most, for what can wait.
+const WIPE_EVERY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// [`Seen`]'s numbers in `meta`.
 const TIME: &str = "kept_time_ms";
-const SEEN: &str = "kept_seen_ms";
+const AT: &str = "kept_seen_ms";
+const TOP: &str = "kept_top_ms";
+const TOP_TIME: &str = "kept_top_time_ms";
 const JUMP: &str = "kept_jump_ms";
+const JUMP_LAST: &str = "kept_jump_last_ms";
 
 /// How far the clock may move between two looks and be believed at once, and how
 /// long it has to go on after a jump to be believed then.
 const STEP_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// 2025-01-01. There were no kept states then, so a clock before it is wrong: a
+/// device that starts in 1970.
+const NO_CLOCK_MS: u64 = 1_735_689_600_000;
+
+/// What a state kept while the clock was behind counts from: not known yet, and
+/// set when the clock is right again ([`look`]).
+const LATER: u64 = i64::MAX.unsigned_abs();
 
 fn number(conn: &Connection, key: &str) -> Result<Option<u64>, PortError> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -45,96 +67,194 @@ fn put_number(conn: &Connection, key: &str, value: Option<u64>) -> Result<(), Po
     .map_err(storage)
 }
 
-/// The time kept states are aged by. It goes on with the clock while that moves
-/// by no more than [`STEP_MS`] between two looks. A larger move, or one back, may
-/// be a device that was off or a clock that is wrong: it counts once the clock
-/// has gone on from there for [`STEP_MS`], and is forgotten when it comes back.
-/// Until then what would be too old is out of reach and not yet removed.
+/// The time kept states are aged by. It goes with the clock while that moves by no
+/// more than [`STEP_MS`] between two looks. A larger move may be a device that was
+/// off or a clock that is wrong, and is a jump at first: until it is believed, what
+/// would be too old is out of reach and not removed.
+///
+/// A jump is believed once the clock has gone on from there for [`STEP_MS`]. Where
+/// the next look is another jump, it confirms the time up to the first and no more;
+/// where the clock comes back, the jump is forgotten. And a clock that went back,
+/// was believed there and then comes back to where it was counts from where it was:
+/// it is not counted twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seen {
     /// The time passed so far.
     time: u64,
     /// The clock that `time` stands for.
     at: u64,
-    /// A clock that jumped, as it was seen first.
-    jump: Option<u64>,
+    /// The highest clock ever believed, and the time then.
+    top: (u64, u64),
+    /// A clock that jumped, as it was seen first and last.
+    jump: Option<(u64, u64)>,
 }
 
 impl Seen {
     fn of(conn: &Connection, now: u64) -> Result<Self, PortError> {
+        let time = number(conn, TIME)?.unwrap_or(0);
+        let at = number(conn, AT)?.unwrap_or(now);
         Ok(Self {
-            time: number(conn, TIME)?.unwrap_or(0),
-            at: number(conn, SEEN)?.unwrap_or(now),
-            jump: number(conn, JUMP)?,
+            time,
+            at,
+            top: (
+                number(conn, TOP)?.unwrap_or(at),
+                number(conn, TOP_TIME)?.unwrap_or(time),
+            ),
+            jump: number(conn, JUMP)?.zip(number(conn, JUMP_LAST)?),
         })
     }
 
+    fn put(self, conn: &Connection) -> Result<(), PortError> {
+        put_number(conn, TIME, Some(self.time))?;
+        put_number(conn, AT, Some(self.at))?;
+        put_number(conn, TOP, Some(self.top.0))?;
+        put_number(conn, TOP_TIME, Some(self.top.1))?;
+        put_number(conn, JUMP, self.jump.map(|jump| jump.0))?;
+        put_number(conn, JUMP_LAST, self.jump.map(|jump| jump.1))
+    }
+
     fn look(self, now: u64) -> Self {
-        let ahead = now.saturating_sub(self.at);
-        if now >= self.at && ahead <= STEP_MS {
+        if now < NO_CLOCK_MS {
+            return Self { jump: None, ..self };
+        }
+        if now.abs_diff(self.at) <= STEP_MS {
+            return self.follow(now);
+        }
+        if self.at < self.top.0 && now.saturating_add(STEP_MS) >= self.top.0 {
+            // Back where it was before it went back.
             return Self {
-                time: self.time.saturating_add(ahead),
-                at: now,
-                jump: None,
-            };
+                time: self.time.max(self.top.1),
+                at: self.top.0,
+                jump: self.jump.filter(|jump| jump.0 >= self.top.0),
+                ..self
+            }
+            .look(now);
         }
         match self.jump {
-            // It went on from there: a device that was off, or a clock that was
-            // put right.
-            Some(jump) if now >= jump && now - jump >= STEP_MS => Self {
-                time: self
-                    .time
-                    .saturating_add(if now >= self.at { ahead } else { now - jump }),
-                at: now,
-                jump: None,
+            Some((first, last)) if now.abs_diff(last) <= STEP_MS => {
+                let first = first.min(now);
+                if now - first >= STEP_MS {
+                    self.believe(first).follow(now)
+                } else {
+                    Self {
+                        jump: Some((first, now)),
+                        ..self
+                    }
+                }
+            }
+            // One jump after another, and not one back and then away from here.
+            Some((first, last)) if now > last && (first >= self.at || now < self.at) => Self {
+                jump: Some((now, now)),
+                ..self.believe(first).follow(last)
             },
-            Some(jump) if now >= jump => self,
             _ => Self {
-                jump: Some(now),
+                jump: Some((now, now)),
                 ..self
             },
         }
     }
 
+    /// Go with the clock to `now`, back as well as on: a clock that is put back by
+    /// a minute takes the minute, and none is counted twice.
+    fn follow(self, now: u64) -> Self {
+        let time = if now >= self.at {
+            self.time.saturating_add(now - self.at)
+        } else {
+            self.time.saturating_sub(self.at - now)
+        };
+        let top = if self.at == self.top.0 || now >= self.top.0 {
+            (now, time)
+        } else {
+            self.top
+        };
+        Self {
+            time,
+            at: now,
+            top,
+            jump: None,
+        }
+    }
+
+    /// The clock was right to jump to `to`. The time up to there has passed where
+    /// it is above every clock believed before. Below, one of the two was wrong,
+    /// and only what is seen going on from there counts.
+    fn believe(self, to: u64) -> Self {
+        let mut seen = Self {
+            at: to,
+            jump: None,
+            ..self
+        };
+        if to >= self.top.0 {
+            seen.time = self.told(to);
+            seen.top = (to, seen.time);
+        }
+        seen
+    }
+
+    /// Whether a state may count from `now`: this look is believed, or it is above
+    /// every clock that was. One behind says nothing of what passed meanwhile.
+    fn counts(self, now: u64) -> bool {
+        now == self.at || now >= self.top.0
+    }
+
     /// The time it is if the clock is right.
     fn told(self, now: u64) -> u64 {
-        self.time.saturating_add(now.saturating_sub(self.at))
+        if now >= self.top.0 {
+            self.time.max(self.top.1.saturating_add(now - self.top.0))
+        } else {
+            self.time.saturating_add(now.saturating_sub(self.at))
+        }
     }
 }
 
-/// Look at the clock and remember it. A state kept while it was ahead counts from
-/// now: it is not kept for as long as the clock was wrong.
+/// Look at the clock and remember it. A state kept while it was wrong counts from
+/// now: it is neither kept for as long as the clock was ahead, nor old by what the
+/// store learns only later.
 fn look(tx: &Transaction<'_>, now: u64) -> Result<Seen, PortError> {
     let seen = Seen::of(tx, now)?.look(now);
-    put_number(tx, TIME, Some(seen.time))?;
-    put_number(tx, SEEN, Some(seen.at))?;
-    put_number(tx, JUMP, seen.jump)?;
-    tx.execute(
-        "UPDATE kept SET counted_from_ms = ?1 WHERE counted_from_ms > ?1",
-        [to_sql(seen.told(now))],
-    )
-    .map_err(storage)?;
+    if now >= NO_CLOCK_MS || number(tx, AT)?.is_some() {
+        // A first look at no clock at all says nothing to go on from.
+        seen.put(tx)?;
+    }
+    if seen.counts(now) {
+        tx.execute(
+            "UPDATE kept SET counted_from_ms = ?1 WHERE counted_from_ms > ?1",
+            [to_sql(seen.told(now))],
+        )
+        .map_err(storage)?;
+    }
     Ok(seen)
 }
 
-/// Whether [`super::LocalSqliteBackend::wipe`] is owed.
-pub(super) fn wipe_owed(conn: &Connection) -> Result<bool, PortError> {
-    Ok(number(conn, WIPE_OWED)?.is_some())
+/// Whether [`super::LocalSqliteBackend::wipe`] has something to do at `now`.
+pub(super) fn wipe_due(conn: &Connection, now: u64) -> Result<bool, PortError> {
+    let Some(owed) = number(conn, WIPE_OWED)? else {
+        return Ok(false);
+    };
+    let last = number(conn, WIPED)?.and_then(|last| now.checked_sub(last));
+    Ok(owed >= BY_THE_PERSON || last.is_none_or(|age| age >= WIPE_EVERY_MS))
 }
 
-pub(super) fn wiped(conn: &Connection) -> Result<(), PortError> {
+pub(super) fn wiped(conn: &Connection, now: u64) -> Result<(), PortError> {
+    put_number(conn, WIPED, Some(now))?;
     put_number(conn, WIPE_OWED, None)
 }
 
-/// Run a removal; where it removed a state, the file is owed a rewrite, said in
-/// the same transaction.
+/// Say, in the transaction of a removal, that the file is owed a rewrite.
+fn owe_a_wipe(tx: &Transaction<'_>, by: u64) -> Result<(), PortError> {
+    let owed = number(tx, WIPE_OWED)?.unwrap_or(0);
+    put_number(tx, WIPE_OWED, Some(owed.max(by)))
+}
+
+/// Run a removal; where it removed a state, the file is owed a rewrite.
 fn remove_by(
     tx: &Transaction<'_>,
+    by: u64,
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<(), PortError> {
     if tx.execute(sql, values).map_err(storage)? > 0 {
-        put_number(tx, WIPE_OWED, Some(1))?;
+        owe_a_wipe(tx, by)?;
     }
     Ok(())
 }
@@ -249,7 +369,13 @@ pub(super) fn whole(
 /// state of a lower weight may be let go again at once, where others fill a
 /// bound.
 pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortError> {
-    let counted_from = look(tx, state.kept_at_ms)?.told(state.kept_at_ms);
+    let now = state.kept_at_ms;
+    let seen = look(tx, now)?;
+    let counted_from = if seen.counts(now) {
+        seen.told(now)
+    } else {
+        LATER
+    };
     let id = &state.surface_id;
     let bytes = match state.content {
         KeptContent::Held => tx
@@ -336,6 +462,7 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
         .map_err(storage)?;
     }
     trim(tx, &state.panel_id)?;
+    let_go_of_old(tx, seen)?;
     let there: bool = tx
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM kept WHERE seq = ?1)",
@@ -354,16 +481,18 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
 /// Let go what passes a bound now that a state of `panel_id` is kept: the panel's
 /// own past `a2uiKeptMaxStates`, the panels past `a2uiKeptMaxPanels` (one stands
 /// where its heaviest and newest state does), then whatever does not fit
-/// `a2uiKeptMaxBytes`. Never by age: a keep with a wrong clock takes nothing.
+/// `a2uiKeptMaxBytes`.
 fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     remove_by(
         tx,
+        BY_A_BOUND,
         "DELETE FROM kept WHERE panel_id = ?1 AND seq NOT IN \
          (SELECT seq FROM kept WHERE panel_id = ?1 ORDER BY weight DESC, seq DESC LIMIT ?2)",
         params![panel_id, to_sql(LIMITS.kept_max_states)],
     )?;
     remove_by(
         tx,
+        BY_A_BOUND,
         "DELETE FROM kept WHERE panel_id NOT IN \
          (SELECT panel_id FROM kept GROUP BY panel_id \
          ORDER BY MAX((weight << 56) + seq) DESC LIMIT ?1)",
@@ -371,6 +500,7 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     )?;
     remove_by(
         tx,
+        BY_A_BOUND,
         "DELETE FROM kept WHERE seq IN (SELECT seq FROM \
          (SELECT seq, SUM(bytes) OVER (ORDER BY weight DESC, seq DESC) AS upto FROM kept) \
          WHERE upto > ?1)",
@@ -378,24 +508,51 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     )
 }
 
-/// Remove what is `a2uiKeptTtlMs` old, by a clock that is believed.
-pub(super) fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(), PortError> {
-    let seen = look(tx, now_ms)?;
+/// Remove what is `a2uiKeptTtlMs` old, by a clock that is believed. Every row is
+/// asked, one that cannot be read and one of a later keeper too.
+fn let_go_of_old(tx: &Transaction<'_>, seen: Seen) -> Result<(), PortError> {
     remove_by(
         tx,
+        BY_A_BOUND,
         "DELETE FROM kept WHERE ?1 - counted_from_ms >= ?2",
         params![to_sql(seen.time), to_sql(LIMITS.kept_ttl_ms)],
     )
 }
 
+/// [`let_go_of_old`] at `now_ms`. Where nothing is kept there is nothing to look at
+/// the clock for, and nothing is written.
+pub(super) fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(), PortError> {
+    let any: bool = tx
+        .query_row("SELECT EXISTS (SELECT 1 FROM kept)", [], |r| r.get(0))
+        .map_err(storage)?;
+    if !any {
+        return Ok(());
+    }
+    let seen = look(tx, now_ms)?;
+    let_go_of_old(tx, seen)
+}
+
+/// Take out one that is drawn again.
+pub(super) fn take(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
+    let sql = "DELETE FROM kept WHERE kept_id = ?1";
+    remove_by(tx, BY_A_BOUND, sql, [kept_id])
+}
+
 /// Remove one.
 pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
-    remove_by(tx, "DELETE FROM kept WHERE kept_id = ?1", [kept_id])
+    let sql = "DELETE FROM kept WHERE kept_id = ?1";
+    remove_by(tx, BY_THE_PERSON, sql, [kept_id])
 }
 
 /// Remove every one of a panel.
 pub(super) fn remove_of(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
-    remove_by(tx, "DELETE FROM kept WHERE panel_id = ?1", [panel_id])
+    let sql = "DELETE FROM kept WHERE panel_id = ?1";
+    remove_by(tx, BY_THE_PERSON, sql, [panel_id])
+}
+
+/// A surface that was left where it lay went at the person's word.
+pub(super) fn left_is_removed(tx: &Transaction<'_>) -> Result<(), PortError> {
+    owe_a_wipe(tx, BY_THE_PERSON)
 }
 
 #[cfg(test)]
@@ -575,6 +732,149 @@ mod tests {
         assert_eq!(ids(&backend)[0], "d-1");
     }
 
+    /// Jumps in a row confirm nothing but the time up to the one before: a week that
+    /// a device was off and then a clock a year ahead is a week, and a clock that
+    /// was behind and then ahead is no time at all.
+    #[test]
+    fn jumps_in_a_row_are_not_believed() {
+        const YEAR: u64 = 365 * DAY;
+        for looks in [
+            vec![NOW + 7 * DAY, NOW + YEAR],
+            vec![NOW - 60_000, NOW + YEAR],
+            vec![0, NOW + YEAR],
+            vec![0, 3 * DAY, 9 * DAY, NOW + YEAR],
+            vec![NOW + YEAR, 0, NOW + 2 * YEAR],
+        ] {
+            let (_dir, backend) = open();
+            put(&backend, state("a", 0, 1, NOW));
+            for at in &looks {
+                assert_eq!(expire(&backend, *at).0, ["a-0"], "{looks:?} at {at}");
+            }
+            // Right again, for the rest of the thirty days.
+            for day in 8..30 {
+                assert_eq!(expire(&backend, NOW + day * DAY).0, ["a-0"], "{looks:?}");
+            }
+            for day in 30..34 {
+                expire(&backend, NOW + day * DAY);
+            }
+            assert_eq!(ids(&backend), [""; 0], "{looks:?}");
+        }
+    }
+
+    /// A clock that walks: the device is used, or off for minutes or weeks, and now
+    /// and then the clock is wrong: by a minute, behind by a year or by all it had,
+    /// or ahead for a look. No state goes before thirty days have really passed
+    /// since it was kept (a clock that is ahead by less than a day may take that day
+    /// off), and once the clock is right they all go. Two things no store can see,
+    /// and they are not asked: a first look that is wrong, and a clock that is
+    /// behind by just the time the device was off.
+    #[test]
+    fn no_walk_of_the_clock_takes_a_state_early() {
+        for seed in 1..=25_u64 {
+            let (_dir, backend) = open();
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 11) % n
+            };
+            let mut real = NOW;
+            let mut born: Vec<(String, u64)> = Vec::new();
+            let mut ahead = false;
+            for step in 0..70 {
+                real += match next(10) {
+                    0..=3 => next(DAY / 24),
+                    4..=7 => next(DAY),
+                    8 => next(10 * DAY),
+                    _ => next(45 * DAY),
+                };
+                let year = 365 * DAY;
+                let clock = match next(10) {
+                    _ if step == 0 => real,
+                    0 => next(real - year),
+                    1 => real - year - next(300 * DAY),
+                    2 => real - next(60_000),
+                    3 if !ahead => real + next(9_000 * DAY),
+                    _ => real,
+                };
+                ahead = clock > real;
+                if born.len() < 18 && next(3) == 0 {
+                    let one = state(&format!("p{step}"), 0, 1, clock);
+                    born.push((one.kept_id.clone(), real));
+                    put(&backend, one);
+                } else {
+                    expire(&backend, clock);
+                }
+                let left = ids(&backend);
+                for (id, since) in &born {
+                    let early = !left.contains(id) && real - since < 29 * DAY;
+                    let days = (real - since) / DAY;
+                    assert!(
+                        !early,
+                        "seed {seed}, step {step}: {id} went after {days} days"
+                    );
+                }
+            }
+            for _ in 0..36 {
+                real += DAY;
+                expire(&backend, real);
+            }
+            assert_eq!(ids(&backend), [""; 0], "seed {seed}: all go in the end");
+        }
+    }
+
+    /// A process that runs on without a restart, and nobody who opens the list: a
+    /// state goes with the first one that is kept after its thirty days.
+    #[test]
+    fn a_keep_lets_go_of_what_is_too_old() {
+        let (_dir, backend) = open();
+        put(&backend, state("old", 0, 1, NOW));
+        for day in 1..=30 {
+            assert!(ids(&backend).contains(&"old-0".to_owned()), "day {day}");
+            put(&backend, state("busy", day, 1, NOW + day * DAY));
+        }
+        assert!(!ids(&backend).contains(&"old-0".to_owned()));
+    }
+
+    /// What a person's act left stands above everything else, a loss above what an
+    /// agent deleted, and that above what was only changed: each of a lower kind
+    /// gives way first, under each bound and however new it is.
+    #[test]
+    fn a_persons_act_stands_above_every_other() {
+        use KeptWhy::{
+            ChangedElsewhere, Deleted, Dismissed, Evicted, Refused, RemovedElsewhere, Replaced,
+            ReplacedByPerson, ReplacedElsewhere, RestoredOver,
+        };
+        let ranks: [&[KeptWhy]; 4] = [
+            &[Replaced, ChangedElsewhere],
+            &[Deleted],
+            &[Evicted, Refused, ReplacedElsewhere, RemovedElsewhere],
+            &[ReplacedByPerson, RestoredOver, Dismissed],
+        ];
+        let kind = |why, mut state: KeptState| {
+            state.why = why;
+            state
+        };
+        for (rank, whys) in ranks.iter().enumerate().skip(1) {
+            for high in *whys {
+                for low in ranks[..rank].iter().copied().flatten() {
+                    let (_dir, backend) = open();
+                    let mut all = vec![kind(*high, state("a", 0, 1, NOW))];
+                    for n in 1..=LIMITS.kept_max_states {
+                        all.push(kind(*low, state("a", n, 1, NOW)));
+                    }
+                    for n in 0..LIMITS.kept_max_panels {
+                        all.push(kind(*low, state(&format!("p{n}"), 0, 1, NOW)));
+                    }
+                    let all: Vec<Change> = all.into_iter().map(Change::KeepState).collect();
+                    backend.commit(&all).expect("kept");
+                    assert_eq!(ids(&backend)[0], "a-0", "{high:?} over {low:?}");
+                }
+            }
+        }
+    }
+
     /// Under each bound what a panel was only changed from goes before what an
     /// agent deleted, and that before every other one, however new it is.
     #[test]
@@ -748,7 +1048,9 @@ mod tests {
                 assert!(found.is_superset(&kept), "what is kept is there");
                 pieces += found.difference(&kept).count();
                 if n % 20 == 19 {
-                    backend.wipe().expect("rewritten");
+                    // What a bound let go waits for the next day.
+                    let later = u64::try_from(n).expect("n") * DAY;
+                    backend.wipe(NOW + later).expect("rewritten");
                     assert_eq!(items_on_disk(&backend), kept, "seed {seed}, step {n}");
                 }
             }
@@ -762,13 +1064,15 @@ mod tests {
     #[test]
     fn a_removal_says_that_a_rewrite_is_owed() {
         let (dir, backend) = open();
-        let owed =
-            |backend: &LocalSqliteBackend| wipe_owed(&backend.conn().expect("conn")).expect("meta");
+        let owed = |backend: &LocalSqliteBackend| {
+            let conn = backend.conn().expect("conn");
+            number(&conn, WIPE_OWED).expect("meta").is_some()
+        };
         assert!(
             owed(&backend),
             "the step itself, for what was removed before it"
         );
-        backend.wipe().expect("rewritten");
+        backend.wipe(NOW).expect("rewritten");
         assert!(!owed(&backend));
         for n in 0..LIMITS.kept_max_states {
             put(&backend, state("a", n, 1, NOW));
@@ -779,7 +1083,7 @@ mod tests {
         drop(backend);
         let backend = LocalSqliteBackend::open(dir.path()).expect("open");
         assert!(owed(&backend), "it is stored");
-        backend.wipe().expect("rewritten");
+        backend.wipe(NOW + DAY).expect("rewritten");
         backend
             .commit(&[Change::RemoveKept {
                 kept_id: "nobody".to_owned(),

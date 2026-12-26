@@ -179,8 +179,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (Kind::Command, Effect::Decide),
         "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by \
          itself, as a new panel beside the others, which no agent listens to, or here, in the \
-         place of the same panel, whose present state is kept first; it cannot yet give back what \
-         was typed",
+         place of the same panel, whose present state is kept first; a kept state drawn here \
+         then leaves the list; it cannot yet give back what was typed",
         (
             schema::<SurfaceRestoreInput>,
             schema::<SurfaceRestoreOutput>,
@@ -193,7 +193,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "a2ui.kept_list",
         (Kind::Query, Effect::Decide),
         "for the person alone: the last states of panels that went or were replaced, which keeper \
-         keeps on this device for a while; without what is in them",
+         keeps on this device for a while, without what is in them; and the panels it can neither \
+         draw nor keep",
         (schema::<KeptListInput>, schema::<KeptListOutput>),
         None,
         &["a2ui", "kept"],
@@ -202,8 +203,9 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "a2ui.kept_remove",
         (Kind::Command, Effect::Decide),
-        "for the person alone: remove one kept state from this device and its disk; a panel that is \
-         still there may hold the same values in its own history",
+        "for the person alone: remove one kept state, all of one panel, or a panel that can \
+         neither be drawn nor kept, from this device and its disk; a panel that is still there \
+         may hold the same values in its own history",
         (schema::<KeptRemoveInput>, schema::<KeptRemoveOutput>),
         None,
         &["a2ui", "forget"],
@@ -350,5 +352,6 @@ mod tests {
         };
         assert!(summary("a2ui.state_export").contains("leaves out unsent typing"));
         assert!(summary("a2ui.surface_restore").contains("cannot yet"));
+        assert!(summary("a2ui.surface_restore").contains("then leaves the list"));
     }
 }

@@ -5,12 +5,12 @@
 //! so there is no moment with neither and none with half. Nothing of its content
 //! is logged, and no agent is told that there is one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use keeper_a2ui_api::op::{
-    KeptListInput, KeptListOutput, KeptPanel, KeptRemoveInput, KeptRemoveOutput, SavedPart,
-    SavedParts,
+    KeptListInput, KeptListOutput, KeptPanel, KeptRemoveInput, KeptRemoveOutput, LeftPanel,
+    LeftWhy, SavedPart, SavedParts,
 };
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
@@ -29,8 +29,9 @@ use crate::validate;
 /// Whether a panel the person dismisses, its agent deletes, or another device
 /// removes (which may be the person's dismissal there) leaves its last state
 /// behind as one that goes any other way does. Off, the person's dismissal takes
-/// what was kept of the panel before with it. The owner has not decided it yet:
-/// `true` here turns it on, and nothing else has to change (D-125).
+/// what this device kept of the panel before with it, unless another panel that is
+/// shown has the same `panel_id`. The owner has not decided it yet: `true` here
+/// turns it on, no other code has to change, and D-125 says both.
 pub(crate) const KEEPS_WHAT_IS_DISMISSED: bool = false;
 
 /// How deep `/state` may nest to be kept as JSON; `serde_json` reads 127.
@@ -235,6 +236,13 @@ pub(super) fn last_changed(kept: &[KeptRow]) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// A stored surface that was left where it lies.
+pub(super) struct Left {
+    row: SurfaceRow,
+    bytes: u64,
+    why: LeftWhy,
+}
+
 /// A stored surface that cannot be read, and how much of it lies there.
 pub(super) struct Unreadable {
     pub(super) row: SurfaceRow,
@@ -280,23 +288,32 @@ pub(super) fn let_go_of_refused(
     surfaces: &mut BTreeMap<String, Live>,
     floors: &mut Floors,
     now: u64,
-) -> Result<BTreeSet<String>, A2uiError> {
+) -> Result<BTreeMap<String, Left>, A2uiError> {
     let mut kept = Vec::new();
     let mut gone = Vec::new();
-    let mut left = BTreeSet::new();
+    let mut left = BTreeMap::new();
     let mut take = |row: SurfaceRow, state: Result<Option<KeptState>, A2uiError>, bytes: u64| {
-        let fits = |state: &KeptState| bytes.max(state.bytes()) <= LIMITS.kept_max_bytes;
+        let bytes = match &state {
+            Ok(Some(state)) => bytes.max(state.bytes()),
+            _ => bytes,
+        };
+        let too_large = bytes > LIMITS.kept_max_bytes;
         match state {
-            Ok(state) if state.as_ref().is_none_or(fits) => {
+            Ok(state) if !too_large => {
                 kept.extend(state);
-                gone.push(row);
+                gone.push((row, bytes));
             }
             _ => {
                 tracing::warn!(
                     bytes,
                     "a2ui: a stored panel that cannot be drawn could not be kept and stays"
                 );
-                left.insert(row.surface_id);
+                let why = if too_large {
+                    LeftWhy::TooLarge
+                } else {
+                    LeftWhy::NotWritten
+                };
+                left.insert(row.surface_id.clone(), Left { row, bytes, why });
             }
         }
     };
@@ -332,7 +349,7 @@ pub(super) fn let_go_of_refused(
     }
     if !gone.is_empty() {
         // One transaction: every one goes and is kept, or none is.
-        let evicted = gone.iter().map(|row| Change::EvictSurface {
+        let evicted = gone.iter().map(|(row, _)| Change::EvictSurface {
             surface_id: row.surface_id.clone(),
         });
         let changes: Vec<Change> = kept
@@ -342,7 +359,7 @@ pub(super) fn let_go_of_refused(
             .collect();
         match backend.commit(&changes) {
             Ok(()) => {
-                for row in gone {
+                for (row, _) in gone {
                     let floor = floors.get(&row.surface_id).copied().unwrap_or_default();
                     floors.insert(row.surface_id.clone(), floor.raised(&row, false));
                 }
@@ -353,12 +370,15 @@ pub(super) fn let_go_of_refused(
                     panels = gone.len(),
                     "a2ui: stored panels that cannot be drawn could not be kept and stay"
                 );
-                left.extend(gone.into_iter().map(|row| row.surface_id));
+                left.extend(gone.into_iter().map(|(row, bytes)| {
+                    let why = LeftWhy::NotWritten;
+                    (row.surface_id.clone(), Left { row, bytes, why })
+                }));
             }
         }
     }
     if !left.is_empty() {
-        let ids: Vec<String> = left.iter().cloned().collect();
+        let ids: Vec<String> = left.keys().cloned().collect();
         backend.set_aside(&ids);
     }
     Ok(left)
@@ -367,20 +387,23 @@ pub(super) fn let_go_of_refused(
 /// What is kept as the store opens, less what is too old. No failure of these
 /// tables keeps the panels from opening: it is said, and they count as empty.
 pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> Vec<KeptRow> {
-    let kept = backend.kept(now).and_then(|kept| {
-        if !kept.is_empty() {
-            // Not only where one is too old: the clock is looked at.
-            backend.commit(&[Change::ExpireKept { now_ms: now }])?;
-        }
-        backend.wipe()?;
-        Ok(kept)
+    let kept = backend.kept(now).unwrap_or_else(|error| {
+        tracing::warn!(%error, "a2ui: the kept states cannot be read");
+        Vec::new()
     });
-    match kept {
-        Ok(kept) => kept.into_iter().filter(|row| !expired(row)).collect(),
-        Err(error) => {
-            tracing::warn!(%error, "a2ui: the kept states could not be looked through");
-            Vec::new()
-        }
+    let_go_of_old(backend, now);
+    if let Err(error) = backend.wipe(now) {
+        tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
+    }
+    kept.into_iter().filter(|row| !expired(row)).collect()
+}
+
+/// Look at the clock and remove what is too old. Asked also where no row that can
+/// be read is: one that cannot grows old too. A store that takes nothing right now
+/// answers what it holds all the same.
+fn let_go_of_old(backend: &dyn StateBackend, now_ms: u64) {
+    if let Err(error) = backend.commit(&[Change::ExpireKept { now_ms }]) {
+        tracing::warn!(%error, "a2ui: the kept states were not looked through");
     }
 }
 
@@ -452,11 +475,7 @@ impl Store {
     pub(crate) fn kept_list(&self, input: &KeptListInput) -> Result<KeptListOutput, A2uiError> {
         let now_ms = self.clock.now_ms();
         let rows = self.backend.kept(now_ms)?;
-        if !rows.is_empty() {
-            // Not only where one is too old: the clock is looked at, and one kept
-            // while it was wrong is put right.
-            self.backend.commit(&[Change::ExpireKept { now_ms }])?;
-        }
+        let_go_of_old(self.backend.as_ref(), now_ms);
         let inner = self.read()?;
         let kept = rows
             .into_iter()
@@ -475,15 +494,31 @@ impl Store {
                 raw: row.raw,
             })
             .collect();
-        Ok(KeptListOutput { kept })
+        let left = inner
+            .left
+            .iter()
+            .filter(|(_, left)| {
+                let asked = input.panel_id.as_ref();
+                asked.is_none_or(|id| *id == left.row.panel_id)
+            })
+            .map(|(surface_id, left)| LeftPanel {
+                surface_id: surface_id.clone(),
+                title: left.row.title.clone(),
+                bytes: left.bytes,
+                why: left.why,
+            })
+            .collect();
+        Ok(KeptListOutput { kept, left })
     }
 
-    /// `a2ui.kept_remove`: remove one kept state, from the disk too: the file is
-    /// rewritten, and where that cannot be now it is owed. The person alone asks.
-    /// A panel that is still there may hold the same values in its history.
+    /// `a2ui.kept_remove`: remove one kept state, every one of a panel, or a panel
+    /// that was left where it lies; from the disk too: the file is rewritten, and
+    /// where that cannot be now it is owed. The person alone asks. A panel that is
+    /// still there may hold the same values in its history.
     ///
     /// # Errors
-    /// `NOT_FOUND` `a2ui_unknown_kept`.
+    /// `NOT_FOUND` `a2ui_unknown_kept`; `INVALID_ARGUMENT` `a2ui_saved_source` for
+    /// none or more than one of the three.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -492,15 +527,56 @@ impl Store {
         &self,
         input: &KeptRemoveInput,
     ) -> Result<KeptRemoveOutput, A2uiError> {
-        self.kept_state(&input.kept_id)?;
-        self.backend.commit(&[Change::RemoveKept {
-            kept_id: input.kept_id.clone(),
-        }])?;
-        if let Err(error) = self.backend.wipe() {
+        let now_ms = self.clock.now_ms();
+        let removed = match (&input.kept_id, &input.panel_id, &input.surface_id) {
+            (Some(kept_id), None, None) => {
+                self.kept_state(kept_id)?;
+                self.backend.commit(&[Change::RemoveKept {
+                    kept_id: kept_id.clone(),
+                }])?;
+                1
+            }
+            (None, Some(panel_id), None) => {
+                let rows = self.backend.kept(now_ms)?;
+                let of_it = rows.iter().filter(|row| row.panel_id == *panel_id).count();
+                if of_it == 0 {
+                    return Err(unknown_kept());
+                }
+                self.backend.commit(&[Change::RemoveKeptOf {
+                    panel_id: panel_id.clone(),
+                }])?;
+                u64::try_from(of_it).unwrap_or(u64::MAX)
+            }
+            (None, None, Some(surface_id)) => {
+                self.remove_left(surface_id)?;
+                1
+            }
+            _ => {
+                return Err(A2uiError::refuse(
+                    reason::SAVED_SOURCE,
+                    "a kept state, a panel, or a surface that was left, one of the three",
+                ));
+            }
+        };
+        if let Err(error) = self.backend.wipe(now_ms) {
             tracing::warn!(%error, "a2ui: the file is rewritten later, a state was removed");
         }
-        Ok(KeptRemoveOutput {
-            kept_id: input.kept_id.clone(),
-        })
+        Ok(KeptRemoveOutput { removed })
+    }
+
+    /// Remove a surface that was left where it lay, and give its id back. As an
+    /// eviction it is this device's alone: a replica keeps the surface.
+    fn remove_left(&self, surface_id: &str) -> Result<(), A2uiError> {
+        let mut inner = self.write()?;
+        if !inner.left.contains_key(surface_id) {
+            return Err(unknown_kept());
+        }
+        self.backend.commit(&[Change::RemoveLeft {
+            surface_id: surface_id.to_owned(),
+        }])?;
+        if let Some(left) = inner.left.remove(surface_id) {
+            inner.removed(&left.row, false);
+        }
+        Ok(())
     }
 }

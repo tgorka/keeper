@@ -128,7 +128,7 @@ const MIGRATIONS: &[&str] = &[
         bytes BLOB NOT NULL,
         PRIMARY KEY (kept_seq, seq)
     ) STRICT;
-    INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 1);
+    INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 2);
     ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
 ];
 
@@ -410,8 +410,10 @@ fn removes(change: &Change) -> bool {
         | Change::EvictSurface { .. }
         | Change::ReplaceState { snapshot: None, .. }
         | Change::KeepState(_)
+        | Change::TakeKept { .. }
         | Change::RemoveKept { .. }
         | Change::RemoveKeptOf { .. }
+        | Change::RemoveLeft { .. }
         | Change::ExpireKept { .. } => true,
         Change::PutSurface(_)
         | Change::ReplaceState { .. }
@@ -811,8 +813,15 @@ fn apply(
             .map_err(storage)?;
         }
         Change::KeepState(state) => kept::keep(tx, state)?,
+        Change::TakeKept { kept_id } => kept::take(tx, kept_id)?,
         Change::RemoveKept { kept_id } => kept::remove(tx, kept_id)?,
         Change::RemoveKeptOf { panel_id } => kept::remove_of(tx, panel_id)?,
+        Change::RemoveLeft { surface_id } => {
+            raise_floor(tx, surface_id, false)?;
+            tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
+                .map_err(storage)?;
+            kept::left_is_removed(tx)?;
+        }
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
     }
     Ok(())
@@ -871,9 +880,9 @@ impl StateBackend for LocalSqliteBackend {
     /// `secure_delete` overwrites a cell that is deleted, and not what is left of
     /// one that moved to another page before that. Only a rewrite of the whole
     /// file has none of it.
-    fn wipe(&self) -> Result<(), PortError> {
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
         let conn = self.conn()?;
-        if !kept::wipe_owed(&conn)? {
+        if !kept::wipe_due(&conn, now_ms)? {
             return Ok(());
         }
         conn.execute_batch("VACUUM").map_err(storage)?;
@@ -883,7 +892,7 @@ impl StateBackend for LocalSqliteBackend {
                 "a2ui.db's log is being read and was not cut".to_owned(),
             ));
         }
-        kept::wiped(&conn)
+        kept::wiped(&conn, now_ms)
     }
 
     fn floors(&self) -> Result<Floors, PortError> {

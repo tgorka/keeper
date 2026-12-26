@@ -283,13 +283,19 @@ pub enum Change {
     /// or replaces it. The kept ones past a bound of `limits.json` go in the same
     /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
     /// oldest. One of the highest weight is there once this is committed: a
-    /// backend that cannot keep it fails the commit. This and the three below are
-    /// this device's alone: a replicating backend hands nothing of them on.
+    /// backend that cannot keep it fails the commit. What is `a2uiKeptTtlMs` old
+    /// goes as well. This and those below are this device's alone: a replicating
+    /// backend hands nothing of them on.
     KeepState(KeptState),
-    /// Remove one kept state, if it is there.
+    /// A kept state is drawn in the place of its panel, and kept no more.
+    TakeKept { kept_id: String },
+    /// The person removes one kept state, if it is there.
     RemoveKept { kept_id: String },
-    /// Remove every kept state of a panel.
+    /// The person removes every kept state of a panel.
     RemoveKeptOf { panel_id: String },
+    /// The person removes a surface the store left where it lies
+    /// ([`StateBackend::set_aside`]), from this device only.
+    RemoveLeft { surface_id: String },
     /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
     ExpireKept { now_ms: u64 },
 }
@@ -426,11 +432,12 @@ pub trait StateBackend: Send + Sync {
 
     /// Rewrite what is on the disk without the pieces of kept states that were
     /// removed, if any were since it was done last. It takes as long as the whole
-    /// file does, so it is never done for an agent's call.
+    /// file does, so it is never done for an agent's call, and for what only a
+    /// bound or an age let go at most once a day.
     ///
     /// # Errors
     /// [`PortError::Storage`]: it could not be done now and stays owed.
-    fn wipe(&self) -> Result<(), PortError>;
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError>;
 
     /// The surfaces the store leaves where they lie: it neither draws them nor
     /// could it let go of them. Called once, as the store opens. A backend with
@@ -572,7 +579,7 @@ mod tests {
             fn kept_whole(&self, _: &str, _: u64) -> Result<Option<KeptWhole>, PortError> {
                 Ok(None)
             }
-            fn wipe(&self) -> Result<(), PortError> {
+            fn wipe(&self, _: u64) -> Result<(), PortError> {
                 Ok(())
             }
             fn commit(&self, changes: &[Change]) -> Result<(), PortError> {

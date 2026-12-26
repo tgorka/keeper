@@ -146,7 +146,8 @@ fn nothing_of_a_kept_state_reaches_the_replica() {
     assert!(list.len() >= 3, "{list:?}");
     a.store
         .kept_remove(&KeptRemoveInput {
-            kept_id: list[0].kept_id.clone(),
+            kept_id: Some(list[0].kept_id.clone()),
+            ..KeptRemoveInput::default()
         })
         .expect("removed");
     settle(&clock, &[&a]);
@@ -477,4 +478,209 @@ fn a_row_left_behind_is_neither_sent_nor_written_over() {
     a.reopen(&clock);
     settle(&clock, &[&a, &b]);
     assert_eq!(a.state("orders"), json!({"title": "theirs"}));
+}
+
+/// `id` deleted by its agent on `a` and drawn anew: the new token.
+fn drawn_anew(a: &Device, id: &str, token: &str, title: &str) -> String {
+    a.store
+        .surface_delete(Caller::Agent, input(id, Some(token)))
+        .expect("deleted");
+    let mut anew = upsert(id);
+    anew.state = Some(object(json!({ "title": title })));
+    let drawn = a.store.surface_upsert(Caller::Agent, anew).expect("anew");
+    drawn.owner_token.expect("a token")
+}
+
+/// Whether `device` still keeps the state `kept_id`.
+fn keeps(device: &Device, kept_id: &str) -> bool {
+    kept(device).iter().any(|kept| kept.kept_id == kept_id)
+}
+
+/// An agent on A that deletes and draws its panel again and again: on B, where the
+/// person restored an earlier state of it, the undo stays.
+#[test]
+fn redraws_on_another_device_push_out_no_undo() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, true);
+    let created = a.store.surface_upsert(Caller::Agent, upsert("orders"));
+    let mut token = created.expect("drawn").owner_token.expect("a token");
+    settle(&clock, &[&a, &b]);
+    let undo = here(&b, Some(export(&b, "orders")), None).expect("kept");
+    settle(&clock, &[&a, &b]);
+    let heard = keeper_a2ui_api::op::ActionPollInput {
+        surface_id: "orders".to_owned(),
+        owner_token: Some(token.clone()),
+        cursor: None,
+        limit: None,
+    };
+    a.store
+        .action_poll(Caller::Agent, heard)
+        .expect("the agent hears of it");
+    for n in 0..12 {
+        token = drawn_anew(&a, "orders", &token, &format!("t{n}"));
+        settle(&clock, &[&a, &b]);
+        assert_eq!(b.state("orders"), json!({"title": format!("t{n}")}));
+        assert!(keeps(&b, &undo), "after {} redraws on A", n + 1);
+    }
+}
+
+/// The same with the switch on: panels that an agent on A draws and deletes are
+/// kept on B as removed elsewhere, and push out nothing the person left there.
+#[test]
+fn removals_on_another_device_push_out_no_undo() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let a = device(&hub, "dev-a", &clock, false, true);
+    let b = device(&hub, "dev-b", &clock, false, true);
+    b.store.keep_what_is_dismissed();
+    b.store
+        .surface_upsert(Caller::Person, upsert("orders"))
+        .expect("drawn");
+    let undo = here(&b, Some(export(&b, "orders")), None).expect("kept");
+    for n in 0..22 {
+        let id = format!("busy{n}");
+        let drawn = a.store.surface_upsert(Caller::Agent, upsert(&id));
+        let token = drawn.expect("drawn").owner_token;
+        settle(&clock, &[&a, &b]);
+        a.store
+            .surface_delete(Caller::Agent, input(&id, token.as_deref()))
+            .expect("deleted");
+        settle(&clock, &[&a, &b]);
+        assert!(keeps(&b, &undo), "after {} deletes on A", n + 1);
+    }
+    let whys: Vec<KeptWhy> = kept(&b).iter().map(|kept| kept.why).collect();
+    assert!(whys.contains(&KeptWhy::RemovedElsewhere), "{whys:?}");
+}
+
+/// No sequence of agents' calls, on this device or another, removes what a
+/// person's act left: random draws, replacements, patches and deletes on both
+/// devices, hours apart or at once, with the switch off and on.
+#[test]
+fn no_calls_of_agents_remove_what_a_person_left() {
+    for seed in 1..=4_u64 {
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, false, true);
+        let b = device(&hub, "dev-b", &clock, false, true);
+        if seed % 2 == 0 {
+            a.store.keep_what_is_dismissed();
+            b.store.keep_what_is_dismissed();
+        }
+        // The person's panel on B, one an agent drew on A, and a replacement.
+        let created = a.store.surface_upsert(Caller::Agent, upsert("orders"));
+        let mut tokens = std::collections::BTreeMap::from([(
+            (0, "orders".to_owned()),
+            created.expect("drawn").owner_token.expect("a token"),
+        )]);
+        settle(&clock, &[&a, &b]);
+        let undo = here(&b, Some(export(&b, "orders")), None).expect("kept");
+        b.store
+            .surface_upsert(Caller::Person, upsert("mine"))
+            .expect("drawn");
+        b.store
+            .surface_upsert(Caller::Person, redrawn("mine"))
+            .expect("replaced");
+        let list = kept(&b);
+        let replaced = list
+            .iter()
+            .find(|kept| kept.surface_id == "mine")
+            .expect("kept");
+        let left = [undo, replaced.kept_id.clone()];
+
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        for step in 0..200_u64 {
+            let on = usize::try_from(next(2)).expect("n");
+            let store = [&a.store, &b.store][on];
+            let id = match next(3) {
+                0 => "orders".to_owned(),
+                _ => format!("busy{}", next(40)),
+            };
+            let key = (on, id.clone());
+            let token = tokens.get(&key).cloned();
+            // Whatever is refused changes nothing: a full store, a panel that
+            // another one drew, or one whose agent has not heard yet.
+            match next(7) {
+                0..=3 => {
+                    let mut draw = upsert(&id);
+                    draw.owner_token.clone_from(&token);
+                    draw.state = Some(object(json!({ "title": step })));
+                    if let Ok(drawn) = store.surface_upsert(Caller::Agent, draw) {
+                        tokens.extend(drawn.owner_token.map(|token| (key, token)));
+                    }
+                }
+                4 => {
+                    let whole = json!({ "title": step });
+                    let whole = patch(&id, token.as_deref(), "/state", whole);
+                    drop(store.state_patch(Caller::Agent, whole));
+                }
+                5 => {
+                    let gone = input(&id, token.as_deref());
+                    if store.surface_delete(Caller::Agent, gone).is_ok() {
+                        tokens.remove(&key);
+                    }
+                }
+                _ => {
+                    let poll = keeper_a2ui_api::op::ActionPollInput {
+                        surface_id: id,
+                        owner_token: token,
+                        cursor: None,
+                        limit: None,
+                    };
+                    drop(store.action_poll(Caller::Agent, poll));
+                }
+            }
+            if next(5) == 0 {
+                clock.advance(HOUR);
+            }
+            if next(8) == 0 {
+                settle(&clock, &[&a, &b]);
+            }
+            for kept_id in &left {
+                assert!(keeps(&b, kept_id), "seed {seed}, step {step}");
+            }
+        }
+        assert!(kept(&b).len() > 5, "the agents' are kept as well");
+    }
+}
+
+/// Dismissed on B, which A hears of, and drawn anew there: the agent on A, whose
+/// row waits dismissed, finds that in its log as well before it draws over it.
+#[test]
+fn an_agent_hears_of_a_panel_that_came_back_elsewhere() {
+    for apart in [false, true] {
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, false, true);
+        let b = device(&hub, "dev-b", &clock, false, true);
+        let created = a.store.surface_upsert(Caller::Agent, upsert("orders"));
+        let token = created.expect("drawn").owner_token.expect("a token");
+        settle(&clock, &[&a, &b]);
+        b.store
+            .surface_delete(Caller::Person, input("orders", None))
+            .expect("dismissed on B");
+        if apart {
+            settle(&clock, &[&a, &b]);
+            assert!(a.store.state_get(Caller::Person, get("orders")).is_err());
+        }
+        let mut anew = upsert("orders");
+        anew.state = Some(object(json!({"title": "the person's"})));
+        b.store
+            .surface_upsert(Caller::Person, anew)
+            .expect("drawn on B");
+        settle(&clock, &[&a, &b]);
+        let stale = patch("orders", Some(&token), "/state/title", json!("stale"));
+        let refused = a.store.state_patch(Caller::Agent, stale);
+        let refused = refused.expect_err("not heard yet").reason();
+        assert_eq!(refused, Some(reason::RESTORED_SINCE), "apart {apart}");
+        settle(&clock, &[&a, &b]);
+        assert_eq!(b.state("orders"), json!({"title": "the person's"}));
+    }
 }

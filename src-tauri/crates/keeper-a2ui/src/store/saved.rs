@@ -540,15 +540,16 @@ impl Store {
                 state: LoroCodec::state(&doc),
                 doc,
             };
-            // A kept state that is drawn is live again and kept no more: undoing to
-            // and fro takes two places among the kept ones and not ten.
-            let taken = input.kept_id.as_ref().map(|kept_id| Change::RemoveKept {
-                kept_id: kept_id.clone(),
-            });
             let (revision, undo) = if input.here.is_some() {
+                // A kept state that is drawn in the place of its panel is live again
+                // and kept no more: undoing to and fro takes two places among the
+                // kept ones and not ten. A look beside takes nothing.
+                let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
+                    kept_id: kept_id.clone(),
+                });
                 self.restore_here(&id, panel, drawn, declared, taken)?
             } else {
-                (self.restore_beside(&id, panel, drawn, taken)?, None)
+                (self.restore_beside(&id, panel, drawn)?, None)
             };
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
@@ -661,13 +662,7 @@ impl Store {
     /// (`wire_authored`), for that is what is drawn: it leaves this device
     /// only to a target the wire reaches. In a full store it takes the place
     /// of a dismissed surface, at once, and never of a live one.
-    fn restore_beside(
-        &self,
-        id: &str,
-        panel: SavedPanel,
-        drawn: Drawn,
-        taken: Option<Change>,
-    ) -> Result<u64, A2uiError> {
+    fn restore_beside(&self, id: &str, panel: SavedPanel, drawn: Drawn) -> Result<u64, A2uiError> {
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
             return Err(A2uiError::internal("a random surface id came twice"));
@@ -688,10 +683,12 @@ impl Store {
             restored: true,
             unread_restore: 0,
         };
-        let mut changes: Vec<Change> = taken.into_iter().collect();
-        changes.extend(given_up.iter().map(|victim| Change::EvictSurface {
-            surface_id: victim.clone(),
-        }));
+        let mut changes: Vec<Change> = given_up
+            .iter()
+            .map(|victim| Change::EvictSurface {
+                surface_id: victim.clone(),
+            })
+            .collect();
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
             surface_id: id.to_owned(),

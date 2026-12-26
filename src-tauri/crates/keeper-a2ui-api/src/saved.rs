@@ -126,21 +126,17 @@ impl KeptWhy {
     }
 
     /// What gives way under a bound, the lowest first and among equals the oldest:
-    /// 0, the panel was only changed; 1, its own agent deleted it; 2, the person
-    /// did something or the panel was lost. So no agent, however often it draws,
-    /// replaces and deletes, pushes out what is of weight 2.
+    /// 0, the panel was only changed; 1, its own agent deleted it; 2, it was lost,
+    /// which an agent can bring about here (it draws until others give way) and on
+    /// another device; 3, a person's act left it. So nothing an agent calls, on
+    /// whichever device, pushes out what is of weight 3.
     #[must_use]
     pub const fn weight(self) -> u8 {
         match self {
             Self::Replaced | Self::ChangedElsewhere => 0,
             Self::Deleted => 1,
-            Self::Evicted
-            | Self::Refused
-            | Self::RemovedElsewhere
-            | Self::ReplacedElsewhere
-            | Self::ReplacedByPerson
-            | Self::RestoredOver
-            | Self::Dismissed => 2,
+            Self::Evicted | Self::Refused | Self::RemovedElsewhere | Self::ReplacedElsewhere => 2,
+            Self::ReplacedByPerson | Self::RestoredOver | Self::Dismissed => 3,
         }
     }
 

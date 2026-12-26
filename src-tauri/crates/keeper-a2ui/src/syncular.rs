@@ -994,9 +994,11 @@ impl SyncularBackend {
                 // Kept states are this device's alone (D-125): nothing of one
                 // is a row of the replica, whatever the policy says.
                 Change::KeepState(_)
+                | Change::TakeKept { .. }
                 | Change::RemoveKept { .. }
                 | Change::RemoveKeptOf { .. }
                 | Change::ExpireKept { .. } => {}
+                Change::RemoveLeft { surface_id } => state.forget(surface_id),
             }
         }
         self.sweep(state, now, policy)?;
@@ -2097,8 +2099,8 @@ impl StateBackend for SyncularBackend {
         self.inner.local.kept_whole(kept_id, now_ms)
     }
 
-    fn wipe(&self) -> Result<(), PortError> {
-        self.inner.local.wipe()
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+        self.inner.local.wipe(now_ms)
     }
 
     /// Nothing of a row the store left where it lies is sent, not now and not by

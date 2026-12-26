@@ -87,10 +87,12 @@ pub const SAVED_NEWER: &str = "a2ui_saved_newer";
 /// which no agent listens to.
 pub const RESTORED: &str = "a2ui_restored";
 
-/// `INVALID_ARGUMENT`: a check or a restore that names no saved state, or two: a
-/// file's text or a kept state's id.
+/// `INVALID_ARGUMENT`: a check, a restore or a removal that names nothing, or more
+/// than one: a file's text or a kept state's id; or one of the three a removal
+/// takes.
 pub const SAVED_SOURCE: &str = "a2ui_saved_source";
-/// `NOT_FOUND`: no kept state has this id, or it is kept no more.
+/// `NOT_FOUND`: no kept state has this id, or it is kept no more; and no panel
+/// that was left where it lies.
 pub const UNKNOWN_KEPT: &str = "a2ui_unknown_kept";
 /// `INVALID_ARGUMENT`: a saved state of one panel for the place of another.
 pub const OTHER_PANEL: &str = "a2ui_other_panel";

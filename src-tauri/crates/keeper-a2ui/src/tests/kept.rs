@@ -748,7 +748,8 @@ fn a_removed_state_is_nowhere_on_the_disk() {
         assert_ne!(on_disk(dir.path(), WORD), [false; 2], "{how}: it is kept");
         let remove = || {
             let input = KeptRemoveInput {
-                kept_id: list[0].kept_id.clone(),
+                kept_id: Some(list[0].kept_id.clone()),
+                ..KeptRemoveInput::default()
             };
             store.kept_remove(&input).expect("removed");
         };
@@ -803,11 +804,15 @@ fn no_agents_call_rewrites_the_file() {
     }
     assert!(owed(dir.path()));
     drop(store);
+    clock.advance(DAY);
     let store = open(dir.path(), &clock);
     assert!(!owed(dir.path()));
     let kept_id = kept(&store)[0].kept_id.clone();
     store
-        .kept_remove(&KeptRemoveInput { kept_id })
+        .kept_remove(&KeptRemoveInput {
+            kept_id: Some(kept_id),
+            ..KeptRemoveInput::default()
+        })
         .expect("removed");
     assert!(!owed(dir.path()));
 }
@@ -1032,9 +1037,262 @@ fn undo_to_and_fro_pushes_out_nothing() {
         id = undo.expect("kept");
     }
     assert_eq!(older(&store), before, "ten presses changed nothing");
-    // Beside takes it out as well, and back into the list once it goes by itself.
-    restore(&store, &id, None).expect("beside");
-    assert_eq!(older(&store).len(), 9);
+}
+
+/// To look at a kept state beside the panel costs it nothing: it stays in the list
+/// while the copy is shown, and once the copy is closed.
+#[test]
+fn a_look_beside_leaves_the_state_kept() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let token = draw(&store, "orders", json!({"n": "monday"}));
+    let whole = set("orders", Some(&token), "/state", json!({"n": "tuesday"}));
+    store.state_patch(Caller::Agent, whole).expect("replaced");
+    let one = kept(&store)[0].kept_id.clone();
+    for _ in 0..2 {
+        let copy = restore(&store, &one, None).expect("beside").surface_id;
+        assert_eq!(state(&store, &copy), json!({"n": "monday"}));
+        assert_eq!(kept_state(&store, &one), json!({"n": "monday"}));
+        dismiss(&store, &copy);
+        assert_eq!(kept_state(&store, &one), json!({"n": "monday"}));
+    }
+}
+
+/// An agent that only draws evicts its own idle panels, and these push out nothing
+/// that a person's act left.
+#[test]
+fn an_agent_that_only_draws_pushes_out_no_undo() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    draw(&store, "mine", json!({"n": "of the person"}));
+    let text = export(&store, "mine");
+    let here = restore_text(&store, &text, Some("mine")).expect("here");
+    let undo = here.undo.expect("kept");
+    for hour in 0..4 {
+        for n in 0..15 {
+            draw(&store, &format!("a{hour}x{n}"), json!({"n": n}));
+        }
+        // The person works on theirs all the time, so it is never idle.
+        clock.advance(HOUR);
+        let own = set("mine", None, "/state/n", json!(hour));
+        store.state_patch(Caller::Person, own).expect("patched");
+    }
+    let list = kept(&store);
+    assert!(list.iter().any(|kept| kept.why == KeptWhy::Evicted));
+    assert!(list.iter().any(|kept| kept.kept_id == undo), "{list:?}");
+}
+
+/// The list is answered though nothing can be written: on a full disk a person
+/// can still look at what there is.
+#[test]
+fn the_list_is_answered_on_a_full_disk() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"n": 0}));
+    let whole = set("orders", Some(&token), "/state", json!({"n": 1}));
+    store.state_patch(Caller::Agent, whole).expect("replaced");
+    for on in ["INSERT", "UPDATE"] {
+        let sql = format!(
+            "CREATE TRIGGER full_{on} BEFORE {on} ON meta \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        );
+        db(dir.path()).execute_batch(&sql).expect("full");
+    }
+    clock.advance(HOUR);
+    let list = store.kept_list(&KeptListInput::default());
+    assert_eq!(list.expect("answered").kept.len(), 1);
+}
+
+/// `a2ui.kept_list` and `a2ui.kept_remove` as a window calls them.
+fn listed(store: &Store) -> Value {
+    let list = store.kept_list(&KeptListInput::default());
+    serde_json::to_value(list.expect("a list")).expect("JSON")
+}
+
+fn remove(store: &Store, input: Value) -> Result<Value, Option<&'static str>> {
+    let input: KeptRemoveInput = serde_json::from_value(input).expect("an input it takes");
+    let removed = store.kept_remove(&input).map_err(|error| error.reason());
+    removed.map(|out| serde_json::to_value(out).expect("JSON"))
+}
+
+/// A row that cannot be read, or that a later keeper wrote, grows old like any
+/// other, also where it is the only one: at the starts and at the lists.
+#[test]
+fn a_hidden_row_grows_old_too() {
+    for (edit, starts) in [
+        ("why = 'tidied'", true),
+        ("why = CAST(x'ff' AS TEXT)", false),
+        ("panel_id = CAST(x'ff' AS TEXT)", true),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let mut store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"n": 0}));
+        let whole = set("orders", None, "/state", json!({"n": 1}));
+        store.state_patch(Caller::Person, whole).expect("replaced");
+        db(dir.path())
+            .execute(&format!("UPDATE kept SET {edit}"), [])
+            .expect("edited");
+        for day in 1..=30 {
+            assert_eq!(count(dir.path(), "kept"), 1, "{edit}: day {day}");
+            clock.advance(DAY);
+            if starts {
+                drop(store);
+                store = open(dir.path(), &clock);
+            }
+            assert!(kept(&store).is_empty());
+        }
+        assert_eq!(count(dir.path(), "kept"), 0, "{edit}");
+    }
+}
+
+/// Every kept state of a panel goes in one act, and no other panel's.
+#[test]
+fn all_states_of_a_panel_go_in_one_act() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    for id in ["orders", "other"] {
+        draw(&store, id, json!({"n": 0}));
+        for n in 1..=3 {
+            let whole = set(id, None, "/state", json!({"n": n}));
+            store.state_patch(Caller::Person, whole).expect("replaced");
+        }
+    }
+    let panel_id = kept(&store)[5].panel_id.clone();
+    let trigger = |sql: &str| db(dir.path()).execute_batch(sql).expect("a trigger");
+    trigger(
+        "CREATE TRIGGER fails BEFORE DELETE ON kept WHEN old.seq = 3 \
+         BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+    );
+    assert_eq!(remove(&store, json!({"panel_id": panel_id})), Err(None));
+    assert_eq!(kept(&store).len(), 6, "all or none");
+    trigger("DROP TRIGGER fails;");
+    let removed = remove(&store, json!({"panel_id": panel_id})).expect("removed");
+    assert_eq!(removed, json!({"removed": 3}));
+    let left = kept(&store);
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|kept| kept.surface_id == "other"));
+    let again = remove(&store, json!({"panel_id": panel_id}));
+    assert_eq!(again, Err(Some(reason::UNKNOWN_KEPT)));
+    let one = left[0].kept_id.as_str();
+    for input in [json!({}), json!({"kept_id": one, "panel_id": panel_id})] {
+        assert_eq!(remove(&store, input), Err(Some(reason::SAVED_SOURCE)));
+    }
+    let removed = remove(&store, json!({"kept_id": one})).expect("removed");
+    assert_eq!(removed, json!({"removed": 1}));
+}
+
+/// A row too large to be kept is named with its id, its size and why it lies
+/// there, and goes at the person's word, from the disk too; then its id is free.
+#[test]
+fn a_row_left_behind_is_named_and_can_be_removed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    draw(&store, "orders", json!({"n": 1}));
+    draw(&store, "small", json!({"n": 1}));
+    assert_eq!(listed(&store), json!({"kept": [], "left": []}));
+    drop(store);
+    db(dir.path())
+        .execute_batch(
+            "UPDATE snapshot SET bytes = CAST(replace(hex(zeroblob(2100000)), '00', \
+             'Dachboden 5532, ') AS BLOB) WHERE surface_id = 'orders'; \
+             UPDATE surface SET definition = '{' WHERE surface_id = 'small'; \
+             CREATE TRIGGER full BEFORE INSERT ON kept \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("edited");
+    let mut store = open(dir.path(), &clock);
+    let left = listed(&store)["left"].clone();
+    assert_eq!(left[0]["surface_id"], "orders");
+    assert_eq!(left[0]["title"], "Orders");
+    assert_eq!(left[0]["why"], "too_large");
+    assert!(left[0]["bytes"].as_u64().expect("bytes") > 33_600_000);
+    assert_eq!(
+        (&left[1]["surface_id"], &left[1]["why"]),
+        (&json!("small"), &json!("not_written"))
+    );
+    assert_eq!(left[2], Value::Null);
+
+    let unknown = remove(&store, json!({"surface_id": "nobody"}));
+    assert_eq!(unknown, Err(Some(reason::UNKNOWN_KEPT)));
+    let removed = remove(&store, json!({"surface_id": "orders"})).expect("removed");
+    assert_eq!(removed, json!({"removed": 1}));
+    assert_eq!(on_disk(dir.path(), "Dachboden 5532"), [false; 2]);
+    assert_eq!(listed(&store)["left"][0]["surface_id"], "small");
+    let drawn = store.surface_upsert(Caller::Person, upsert("orders"));
+    assert!(drawn.expect("the id is free").created);
+    // A panel that is shown is none of these.
+    let shown = remove(&store, json!({"surface_id": "orders"}));
+    assert_eq!(shown, Err(Some(reason::UNKNOWN_KEPT)));
+    drop(store);
+    store = open(dir.path(), &clock);
+    assert_eq!(state(&store, "orders"), json!({}));
+}
+
+/// What a bound lets go leaves a rewrite owed at nearly every start of a busy
+/// store, so it is done at most once a day. What the person removed is not
+/// put off.
+#[test]
+fn the_file_is_rewritten_once_a_day_unless_the_person_removed_something() {
+    let owed = |dir: &Path| -> bool {
+        let sql = "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')";
+        db(dir).query_row(sql, [], |r| r.get(0)).expect("meta")
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let mut store = open(dir.path(), &clock);
+    assert!(!owed(dir.path()), "once with the step");
+    draw(&store, "orders", json!({"n": 0}));
+    let mut n = 0;
+    let mut busy = |store: &Store| {
+        for _ in 0..=LIMITS.kept_max_states {
+            n += 1;
+            let whole = set("orders", None, "/state", json!({"n": n}));
+            store.state_patch(Caller::Person, whole).expect("replaced");
+        }
+    };
+    for hour in 1..24 {
+        busy(&store);
+        clock.advance(HOUR);
+        drop(store);
+        store = open(dir.path(), &clock);
+        assert!(owed(dir.path()), "hour {hour}: it was done today");
+    }
+    clock.advance(HOUR);
+    drop(store);
+    store = open(dir.path(), &clock);
+    assert!(!owed(dir.path()), "a day later");
+
+    // The person's dismissal takes the kept states with it: the next start does
+    // not wait for the day.
+    if !KEEPS_WHAT_IS_DISMISSED {
+        busy(&store);
+        dismiss(&store, "orders");
+        assert!(owed(dir.path()));
+        drop(store);
+        store = open(dir.path(), &clock);
+        assert!(!owed(dir.path()));
+        let again = with_state("orders", None, json!({"n": 0}));
+        store
+            .surface_upsert(Caller::Person, again)
+            .expect("drawn again");
+    }
+    // Nor does a removal that could not be finished then.
+    busy(&store);
+    let reader = db(dir.path());
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+        .expect("reads");
+    let one = kept(&store)[0].kept_id.clone();
+    remove(&store, json!({"kept_id": one})).expect("removed");
+    drop(reader);
+    assert!(owed(dir.path()), "somebody was reading");
+    drop(store);
+    drop(open(dir.path(), &clock));
+    assert!(!owed(dir.path()));
 }
 
 /// What can be neither read nor kept stays where it lies: one larger than all
@@ -1534,7 +1792,8 @@ fn a_kept_state_is_in_no_log() {
         for kept in kept(&store) {
             store
                 .kept_remove(&KeptRemoveInput {
-                    kept_id: kept.kept_id,
+                    kept_id: Some(kept.kept_id),
+                    ..KeptRemoveInput::default()
                 })
                 .expect("removed");
         }

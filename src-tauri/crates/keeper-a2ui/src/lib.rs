@@ -14,7 +14,9 @@
 //!   surfaces into one domain's replica as schema 19's `a2ui_*` rows; the
 //!   store validates and merges what arrives ([`Store::arrive`]).
 //! - A live surface leaves as the text of a `*.panel.json` file and is drawn
-//!   again from one, beside the others (`store/saved.rs`, D-125).
+//!   again from one, beside the others or in its own place (`store/saved.rs`),
+//!   and the last state of one that goes is kept on the device for a while
+//!   (`store/kept.rs`, D-125).
 //! - [`compose`] picks the backend from the device's settings, read by the
 //!   composition root ([`SyncSettings`], [`SyncLink`]).
 //!

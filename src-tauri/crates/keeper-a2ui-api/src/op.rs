@@ -404,6 +404,35 @@ pub struct KeptListInput {
 pub struct KeptListOutput {
     /// Newest first.
     pub kept: Vec<KeptPanel>,
+    /// Panels of this device that can neither be drawn nor kept, by their ids.
+    /// Each stays where it lies, and its id with it, until it can be kept or the
+    /// person removes it.
+    pub left: Vec<LeftPanel>,
+}
+
+/// A stored panel keeper can neither draw nor keep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LeftPanel {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The bytes of its texts and its state.
+    pub bytes: u64,
+    pub why: LeftWhy,
+}
+
+/// Why a panel that cannot be drawn was not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LeftWhy {
+    /// It is larger than all kept states may be together.
+    TooLarge,
+    /// The store took nothing when keeper started: a full disk, say. The next
+    /// start tries again.
+    NotWritten,
 }
 
 /// A state keeper kept by itself, on this device alone.
@@ -429,19 +458,28 @@ pub struct KeptPanel {
     pub here: Vec<String>,
 }
 
-/// `a2ui.kept_remove`'s input.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `a2ui.kept_remove`'s input: one of the three.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeptRemoveInput {
-    pub kept_id: String,
+    /// One kept state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_id: Option<String>,
+    /// Every kept state of one panel, in one act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    /// A panel `a2ui.kept_list` names under `left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_id: Option<String>,
 }
 
-/// `a2ui.kept_remove`'s answer: the kept state is gone, and nothing brings it
-/// back. A panel that is still there may hold the same values in its history.
+/// `a2ui.kept_remove`'s answer: what was named is gone, and nothing brings it back.
+/// A panel that is still there may hold the same values in its history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct KeptRemoveOutput {
-    pub kept_id: String,
+    /// How many there were.
+    pub removed: u64,
 }

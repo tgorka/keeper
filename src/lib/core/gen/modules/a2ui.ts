@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "f88d0a139453d6cdeeaa04dab0b45dbb4d7462dc309d50d5f6302ff1850dd020";
+export const MODULE_DIGEST = "e15d79621115a6fa2512af9b3682c78451551467b6aa1cd1f0b21c0a1e4355c0";
 
 export type { A2uiBatchVm };
 
@@ -101,6 +101,12 @@ export type KeptListOutput = {
    * Newest first.
    */
   kept: Array<KeptPanel>;
+  /**
+   * Panels of this device that can neither be drawn nor kept, by their ids.
+   * Each stays where it lies, and its id with it, until it can be kept or the
+   * person removes it.
+   */
+  left: Array<LeftPanel>;
 };
 
 /**
@@ -133,24 +139,56 @@ export type KeptPanel = {
 };
 
 /**
- * `a2ui.kept_remove`'s input.
+ * `a2ui.kept_remove`'s input: one of the three.
  */
 export type KeptRemoveInput = {
-  kept_id: string;
+  /**
+   * One kept state.
+   */
+  kept_id?: string | null;
+  /**
+   * Every kept state of one panel, in one act.
+   */
+  panel_id?: string | null;
+  /**
+   * A panel `a2ui.kept_list` names under `left`.
+   */
+  surface_id?: string | null;
 };
 
 /**
- * `a2ui.kept_remove`'s answer: the kept state is gone, and nothing brings it
- * back. A panel that is still there may hold the same values in its history.
+ * `a2ui.kept_remove`'s answer: what was named is gone, and nothing brings it back.
+ * A panel that is still there may hold the same values in its history.
  */
 export type KeptRemoveOutput = {
-  kept_id: string;
+  /**
+   * How many there were.
+   */
+  removed: number;
 };
 
 /**
  * Why keeper kept a panel's state by itself.
  */
 export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted";
+
+/**
+ * A stored panel keeper can neither draw nor keep.
+ */
+export type LeftPanel = {
+  /**
+   * The bytes of its texts and its state.
+   */
+  bytes: number;
+  surface_id: string;
+  title?: string | null;
+  why: LeftWhy;
+};
+
+/**
+ * Why a panel that cannot be drawn was not kept.
+ */
+export type LeftWhy = "too_large" | "not_written";
 
 /**
  * A panel as it is now, beside a saved state of it.
