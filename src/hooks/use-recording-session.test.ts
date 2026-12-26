@@ -12,7 +12,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 import { toast } from "sonner";
 import { IDLE_RECORDING_STATUS, useRecordingSession } from "@/hooks/use-recording-session";
-import type { RecordingStatusVm } from "@/lib/ipc/client";
+import type { RecordingStartedVm, RecordingStatusVm } from "@/lib/ipc/client";
 import {
   recordingAcknowledge,
   recordingStart,
@@ -88,6 +88,52 @@ describe("useRecordingSession (Story 18.4 acknowledge)", () => {
     expect(result.current.status.error).toBe("keeper-rec exited unexpectedly");
     // The dismiss the person asked for did not happen, so they hear Rust's reason.
     expect(vi.mocked(toast.error)).toHaveBeenCalledWith("ipc unavailable");
+  });
+});
+
+describe("useRecordingSession, a start that takes long", () => {
+  // Rust answers once the capture has begun. Until then nobody has the session's id, but the
+  // session is there: it is shown as starting, and can be stopped.
+  it("shows the session while it starts, and hands it over only once it records", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: (vm: RecordingStartedVm) => void = () => {};
+      mockStart.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+      const { result } = renderHook(() => useRecordingSession());
+      await act(async () => {
+        await Promise.resolve();
+      });
+      mockStatus.mockResolvedValue({ ...RECORDING, state: "preflight" });
+      const started = vi.fn();
+      act(() => {
+        void result.current.start().then(started);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      expect(result.current.status.state).toBe("preflight");
+      expect(started).not.toHaveBeenCalled();
+      const vm = { ...RECORDING, sessionId: "a-session", linked: true };
+      await act(async () => {
+        answer(vm);
+        await Promise.resolve();
+      });
+      expect(started).toHaveBeenCalledWith(vm);
+      expect(result.current.status.state).toBe("recording");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hands nothing over where the start was stopped before it recorded", async () => {
+    mockStart.mockRejectedValueOnce({ message: "Stopped before anything was recorded" });
+    const { result } = renderHook(() => useRecordingSession());
+    let started: RecordingStartedVm | null | undefined;
+    await act(async () => {
+      started = await result.current.start();
+    });
+    expect(started).toBeNull();
+    expect(result.current.status.error).toBe("Stopped before anything was recorded");
   });
 });
 

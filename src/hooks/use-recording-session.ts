@@ -36,6 +36,9 @@ import {
 } from "@/lib/ipc/client";
 import type { RecordingMetaWire } from "@/lib/stores/recording-meta";
 
+/** How often a session that is still starting is looked for. */
+const STARTING_LOOK_MS = 500;
+
 /** The states with a session worth polling (anything non-terminal, non-idle). */
 const LIVE_STATES: ReadonlyArray<RecordingStatusVm["state"]> = [
   "preflight",
@@ -280,6 +283,21 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
       // A new session owns its own folder — the previous session's rename is
       // no longer anything a snapshot needs projecting through.
       sessionMove = null;
+      // Rust answers once the capture has begun, which may take a while. The session is
+      // there before that, starting, and can be stopped: its status is looked for beside.
+      let answered = false;
+      const starting = setInterval(() => {
+        if (pollInFlight.current) return;
+        pollInFlight.current = true;
+        void recordingStatus()
+          .then((vm) => {
+            if (!answered && isLiveRecording(vm)) adopt(vm);
+          })
+          .catch(logFailure("recording.status"))
+          .finally(() => {
+            pollInFlight.current = false;
+          });
+      }, STARTING_LOOK_MS);
       try {
         const vm = await recordingStart(
           target,
@@ -312,9 +330,12 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
           });
         }
         return null;
+      } finally {
+        answered = true;
+        clearInterval(starting);
       }
     },
-    [],
+    [adopt],
   );
 
   const stop = useCallback(async () => {
