@@ -20,8 +20,14 @@ vi.mock("@/components/graph-journey/leaf-viewer", () => ({
     );
   },
 }));
-const frames = () =>
-  act(() => new Promise<void>((done) => requestAnimationFrame(() => setTimeout(done, 40))));
+const frames = (ms = 60) => act(() => new Promise<void>((done) => setTimeout(done, ms)));
+/** The row of the map the page was pressed on. */
+const row = () => {
+  const button = document.createElement("button");
+  button.dataset.row = "n1";
+  document.body.append(button);
+  return button;
+};
 
 afterEach(() => {
   keeperbookStore.getState().closePage();
@@ -39,16 +45,29 @@ it("closes the file first, then opens the page over the map", async () => {
   primaryViewStore.getState().setView(RIVER_VIEW);
   const onClose = press();
   expect(onClose).toHaveBeenCalledTimes(1);
+  // The map walks back first, which can take it a while.
   await frames();
+  expect(keeperbookStore.getState().page).toBeNull();
+  const pressed = row();
+  pressed.focus();
+  await frames();
+  pressed.remove();
   expect(keeperbookStore.getState()).toMatchObject({ page: PAGE, overMap: true });
   expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+});
+
+it("opens it all the same when no row had the focus", async () => {
+  primaryViewStore.getState().setView(RIVER_VIEW);
+  press();
+  await frames(600);
+  expect(keeperbookStore.getState().page).toEqual(PAGE);
 });
 
 it("opens nothing for whoever has left the map meanwhile", async () => {
   primaryViewStore.getState().setView(RIVER_VIEW);
   press();
   primaryViewStore.getState().setView("inbox");
-  await frames();
+  await frames(600);
   expect(keeperbookStore.getState().page).toBeNull();
 });
 
