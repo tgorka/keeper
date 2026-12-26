@@ -71,11 +71,6 @@ const WRITTEN_AFTER: Duration = Duration::from_millis(150);
 /// How long after a drag is over the page has heard what became of it.
 const DROPPED_AFTER: Duration = Duration::from_millis(200);
 
-/// How long the page's window may take to have the focus again after a question,
-/// and how often that is looked at.
-const BACK_WITHIN: Duration = Duration::from_secs(1);
-const LOOKS_BACK: Duration = Duration::from_millis(50);
-
 const EMPTY: &str = "about:blank";
 
 /// Tells the page that it is left, as a browser does: T3 Code writes the
@@ -964,37 +959,16 @@ impl Held {
                     .partition::<Vec<_>, _>(|(other, _)| *other == kind);
                 *held.wishes.borrow_mut() = later;
                 // Hidden meanwhile, it is not given what the yes was for.
-                let now = now.into_iter().map(|(_, wish)| wish).collect();
-                if yes {
-                    held.gives(now, BACK_WITHIN);
-                } else {
-                    now.iter().for_each(PermissionRequest::deny);
+                let given = yes && held.seen();
+                for (_, wish) in now {
+                    if given {
+                        wish.allow();
+                    } else {
+                        wish.deny();
+                    }
                 }
             },
         );
-    }
-
-    /// Give the page what it asked for once the window has the focus again after
-    /// the question: under Wayland what was copied can be read by no other. One
-    /// that nobody sees by then is given nothing.
-    fn gives(self: &Rc<Self>, wishes: Vec<PermissionRequest>, within: Duration) {
-        let active = self.window().is_some_and(|window| window.is_active());
-        if self.seen() && !active && !within.is_zero() {
-            glib::timeout_add_local_once(
-                LOOKS_BACK,
-                clone!(@weak self as held => move || {
-                    held.gives(wishes, within.saturating_sub(LOOKS_BACK));
-                }),
-            );
-            return;
-        }
-        for wish in wishes {
-            if self.seen() {
-                wish.allow();
-            } else {
-                wish.deny();
-            }
-        }
     }
 
     /// Ask the person in keeper's own dialog; `then` hears whether they said
