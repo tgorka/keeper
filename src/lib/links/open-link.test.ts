@@ -31,7 +31,9 @@ describe("openLinkTarget", () => {
     resetRequestedPlaceForTest();
     primaryViewStore.setState({ view: "inbox" });
     openedLinkStore.setState({ latest: null, count: 0, held: null });
-    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: true });
   });
 
   it("redirects legacy keeper://view/sessions links to the Companion place on the river (C2-REQ-16)", () => {
@@ -81,10 +83,31 @@ describe("openLinkTarget", () => {
     info.mockRestore();
   });
 
+  it("routes keeper://view/graph to the River map when Graph is not linked on this build", () => {
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: false });
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  });
+
+  it("only logs keeper://view/graph when neither Graph nor River is present", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: false });
+    homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(info).toHaveBeenCalledTimes(1);
+    homeStore.getState().reset();
+    info.mockRestore();
+  });
+
   it("only logs a view this device's home hides", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    homeStore.getState().applyHome(homeVm({ hiddenViews: ["graph"] }));
-    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));
+    expect(openLinkTarget({ kind: "view", view: "files" })).toBe(false);
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(info).toHaveBeenCalledTimes(1);
     homeStore.getState().reset();
@@ -219,9 +242,15 @@ describe("openKeeperLink", () => {
   });
 
   it("hands any other target to openLinkTarget", async () => {
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: true });
     ipc.call.mockResolvedValue({ kind: "view", view: "graph" });
     expect(await openKeeperLink("keeper://view/graph")).toBe(true);
     expect(primaryViewStore.getState().view).toBe("graph");
     expect(ipc.roots).not.toHaveBeenCalled();
+
+    // Without Graph linked (Linux), keeper://view/graph lands on the River map.
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: false });
+    expect(await openKeeperLink("keeper://view/graph")).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
   });
 });

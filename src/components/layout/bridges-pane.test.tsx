@@ -79,6 +79,7 @@ const DESKTOP_CAPABILITIES = {
   overlayTitleBar: false,
   companionInside: false,
   transcription: false,
+  graphView: false,
 };
 
 function account(id: string, userId: string, hue = 0, provider: Provider = "password"): AccountVm {

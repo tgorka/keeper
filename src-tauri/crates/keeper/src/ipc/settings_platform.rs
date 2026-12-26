@@ -96,6 +96,8 @@ pub(crate) fn capabilities_of(_state: &AppState) -> CapabilitiesVm {
         // T3 Code's page over keeper's own (AA/AD-7): Linux alone, once `setup`
         // made room for it.
         companion_inside: crate::companion_ipc::inside_there(),
+        // The Graph view's commands (`graph_ipc.rs`) are linked on macOS alone.
+        graph_view: cfg!(target_os = "macos"),
     }
 }
 

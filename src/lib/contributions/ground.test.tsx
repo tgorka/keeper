@@ -216,6 +216,25 @@ describe("a view over the map", () => {
     await waitFor(() => expect(map.room?.width).toBe(780));
     expect(map.mounts).toBe(1);
   });
+
+  it("hides Graph where graphView is off and opens Graph in a 768x420 room where it is on", async () => {
+    render(<AppShell />);
+    go("journey");
+    expect(screen.queryByRole("button", { name: "Graph" })).toBeNull();
+
+    act(() =>
+      capabilitiesStore.getState().applySnapshot({
+        ...DEFAULT_CAPABILITIES,
+        trayIcon: true,
+        graphView: true,
+      }),
+    );
+    const graphButton = screen.getByRole("button", { name: "Graph" });
+    fireEvent.click(graphButton);
+    expect(await screen.findByRole("region", { name: "Graph" })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "graph", width: 768, height: 420 });
+    expect(map.mounts).toBe(1);
+  });
 });
 
 describe("leaving", () => {

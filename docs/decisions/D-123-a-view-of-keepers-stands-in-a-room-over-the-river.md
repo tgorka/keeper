@@ -20,7 +20,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **One mount, two sizes,** as an open file has (D-115). The choice is kept for each view on this device, by its id. What a small map
   forces is never kept, and Escape out of full screen says nothing of what is preferred.
 - **One rock.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
-  away and needs 640 x 320 under the bar, on a map of 700 px at least.
+  away and needs at least 640 × 320 under the bar for one column (648 × 320 for Files and Notes, widened dynamically for split panels or
+  the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph), on a map of 700 px at least.
 - **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
   view. `setView` waits for that answer only while a view has something to ask.
   A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
@@ -36,5 +37,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
-  Bridges, Recording and Recordings. Open: the other views, a room as a step of Back and Forward, the room's bar with a view's own search,
+  Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes and Graph (all desktop views besides Settings, Keeperbook and
+  Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere). Open:
+  Settings on stone/room, Keeperbook/Companion migrations, a room as a step of Back and Forward, the room's bar with a view's own search,
   keeping the conversation bar beside the stone where it fits.
