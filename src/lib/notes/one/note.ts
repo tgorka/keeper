@@ -84,7 +84,7 @@ export const ofPage = (page: PageEntry): PageNote => ({
 
 const placeOf = ({ server, domain, drive }: ShelfPlace): ShelfPlace => ({ server, domain, drive });
 
-const sameDrive = (a: ShelfPlace, b: ShelfPlace) =>
+export const sameDrive = (a: ShelfPlace, b: ShelfPlace) =>
   a.server === b.server && a.domain === b.domain && a.drive === b.drive;
 
 /** Whether the file at `path` of the drive `place` lies in one of `vaults`, whose index alone may tell of it. */

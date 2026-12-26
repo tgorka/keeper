@@ -47,6 +47,8 @@ export interface OrdinaryNote extends ShelfPlace {
   readonly changedMs: number;
   /** As the map has them; left out where it has none of the note, or this device no map. */
   readonly tags?: readonly string[];
+  /** Its node on the map; left out as `tags` is. */
+  readonly nodeId?: string;
 }
 
 export type ShelfError = "name_taken" | "name_invalid" | "no_drive" | "offline" | "failed";

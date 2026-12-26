@@ -6,6 +6,7 @@
  * those of the account at work: signed out there are none, and no drive.
  */
 import type { CoreClient } from "@/lib/core";
+import type { GraphNoteVm } from "@/lib/core/gen/modules/graph";
 import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
@@ -88,6 +89,11 @@ export interface ShelfOptions {
   /** Where the last notebook and ruling are remembered; `null` for nowhere. */
   readonly memory?: Pick<Storage, "getItem" | "setItem"> | null;
   readonly follow?: FollowLink;
+  /** Tags those of a drive's notes that the notes index knows to be private; the map does not know of all (`withPrivacy`). */
+  readonly markPrivate?: (
+    notes: readonly OrdinaryNote[],
+    place: ShelfPlace,
+  ) => Promise<readonly OrdinaryNote[]>;
 }
 
 async function shellRoots(): Promise<readonly DriveRoot[]> {
@@ -389,10 +395,16 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     }
   }
 
-  const noteOf = (place: ShelfPlace, id: string, path: string, changedMs: number): OrdinaryNote => {
-    const { server, domain, drive } = place;
+  const noteOf = (
+    { server, domain, drive }: ShelfPlace,
+    id: string,
+    path: string,
+    changedMs: number,
+    node?: GraphNoteVm["node"],
+  ): OrdinaryNote => {
     const title = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
-    return { server, domain, drive, id, title, path, changedMs };
+    const note = { server, domain, drive, id, title, path, changedMs };
+    return node == null ? note : { ...note, tags: node.tags, nodeId: node.id };
   };
 
   /** The domains this device has no map of (a phone, a tablet): asked once. */
@@ -410,7 +422,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           notes,
           next,
         }: {
-          notes: { entry: string; path: string; changed_ms?: number | null }[];
+          notes: Pick<GraphNoteVm, "entry" | "path" | "changed_ms" | "node">[];
           next?: string | null;
         } = await client.call("graph.notes", {
           target,
@@ -418,8 +430,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           limit: 2000,
           ...(after === null ? {} : { after }),
         });
-        for (const one of notes) {
-          found.push(noteOf(place, one.entry, one.path, one.changed_ms ?? 0));
+        for (const { entry, path, changed_ms, node } of notes) {
+          found.push(noteOf(place, entry, path, changed_ms ?? 0, node));
         }
         after = next ?? null;
       } while (after !== null);
@@ -448,7 +460,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   async function notes(own: Own, place: ShelfPlace): Promise<readonly OrdinaryNote[]> {
     try {
-      return latestFirst((await mapped(place)) ?? (await walked(own, place)));
+      const found = (await mapped(place)) ?? (await walked(own, place));
+      return latestFirst((await options.markPrivate?.(found, place)) ?? found);
     } catch (error: unknown) {
       throw failure(error);
     }
