@@ -860,6 +860,11 @@
                 "const": "taken_back",
                 "description": "The person took keeper's access to them back in the companion.",
                 "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
+                "type": "string"
               }
             ]
           },
@@ -1362,6 +1367,11 @@
               {
                 "const": "taken_back",
                 "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
                 "type": "string"
               }
             ]
@@ -1882,6 +1892,11 @@
               {
                 "const": "taken_back",
                 "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
                 "type": "string"
               }
             ]
@@ -2492,6 +2507,11 @@
               {
                 "const": "taken_back",
                 "description": "The person took keeper's access to them back in the companion.",
+                "type": "string"
+              },
+              {
+                "const": "unknown",
+                "description": "keeper could not tell whether it holds its access: it may be given back.",
                 "type": "string"
               }
             ]

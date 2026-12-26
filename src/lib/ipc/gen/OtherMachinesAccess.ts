@@ -3,4 +3,4 @@
 /**
  * Whether the conversations of the other machines are shown.
  */
-export type OtherMachinesAccess = "off" | "on" | "taken_back";
+export type OtherMachinesAccess = "off" | "on" | "taken_back" | "unknown";

@@ -152,7 +152,7 @@ pub struct FakeMachine {
     pub projects: Vec<ProjectRecord>,
     /// Its conversations, subagents' among them.
     pub threads: Vec<ThreadRecord>,
-    /// Whether its lists are all there is.
+    /// Whether its whole list is all there is.
     pub complete: bool,
     /// What `linked_threads` answers instead of its rows.
     pub error: Option<CompanionError>,
@@ -1332,7 +1332,8 @@ impl CompanionServer for FakeCompanionServer {
                     machine.projects.clone()
                 },
                 threads: machine.threads.iter().filter(wanted).cloned().collect(),
-                complete: machine.complete,
+                // What goes on is few: it is the whole list that is cut.
+                complete: live_only || machine.complete,
             })
         });
         Box::pin(async move {

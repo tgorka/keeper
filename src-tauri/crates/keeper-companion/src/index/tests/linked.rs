@@ -8,7 +8,9 @@ use keeper_ports::companion::{History as _, LinkState, ListAccess, Written};
 use keeper_testkit::companion::FakeMachine;
 
 use super::*;
-use crate::index::linked::{AGAIN, AT_ONCE, LINKS_EVERY, LIVE_SEEN, LIVE_UNSEEN, WHOLE_EVERY};
+use crate::index::linked::{
+    AGAIN, ASK_AGAIN, AT_ONCE, LINKS_EVERY, LIVE_SEEN, LIVE_UNSEEN, WHOLE_EVERY,
+};
 use crate::{connect, history, machines, send};
 
 const ON: OtherMachinesInput = OtherMachinesInput { on: true };
@@ -360,7 +362,7 @@ async fn each_way_a_machine_gives_no_list_is_told_apart() {
             CompanionError::LinkTooOld,
             LinkState::Answers,
             MachineState::TooOld,
-            "gives no list",
+            "gave no list",
         ),
     ] {
         let (bench, running) = shown(vec![], vec![("birch", vec![working("b1", 1)])]).await;
@@ -738,5 +740,185 @@ async fn a_machine_linked_no_more_is_gone() {
     });
     let page = once(&bench.companion, |page| page.machines.len() > 1).await;
     assert_eq!(page.machines.len(), index::linked::MACHINES_MAX);
+    bench.companion.stop(running).await;
+}
+
+/// A list that runs into keeper's own limit is a machine that does not answer,
+/// though its link does: the page says so and from when its rows are, does not
+/// waver, and asks ever more rarely. A list that comes makes it well again.
+#[tokio::test(start_paused = true)]
+async fn a_machine_whose_list_never_ends_is_a_silent_one() {
+    let (bench, running) = shown(vec![row("t1", 1)], vec![("birch", vec![waiting("b1", 1)])]).await;
+    once(&bench.companion, |page| page.rows.len() == 2).await;
+    change(&bench, "birch", |machine| {
+        machine.error = Some(CompanionError::Unreachable);
+    });
+    let page = once(&bench.companion, |page| {
+        state_of(page, "birch") == MachineState::Silent
+    })
+    .await;
+    let old = page.rows.iter().find(|row| row.id == "b1").expect("b1");
+    assert_eq!(old.machine.old_ms, Some(1_000));
+    let sentence = page.machines[0].sentence.as_deref();
+    assert_eq!(sentence, Some("[birch] does not answer."));
+
+    let before = asked_of(&bench, "birch");
+    let revision = bench.companion.notices().revision();
+    let two_hours = Duration::from_secs(7_200);
+    tokio::time::sleep(two_hours).await;
+    let after = asked_of(&bench, "birch");
+    assert_eq!(bench.companion.notices().revision(), revision);
+    let more = after.0 + after.1 - before.0 - before.1;
+    let most = two_hours.as_secs() / AGAIN.as_secs() + 6;
+    assert!((20..=most as usize).contains(&more), "{more}");
+
+    change(&bench, "birch", |machine| machine.error = None);
+    let page = once(&bench.companion, |page| {
+        state_of(page, "birch") == MachineState::Answers
+    })
+    .await;
+    assert!(page.rows.iter().all(|row| row.machine.old_ms.is_none()));
+    bench.companion.stop(running).await;
+}
+
+/// This device's own companion is away: that says nothing of another machine.
+#[tokio::test(start_paused = true)]
+async fn a_companion_that_is_away_makes_no_machine_silent() {
+    let (bench, running) = shown(vec![], vec![("birch", vec![row("b1", 1)])]).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+    change(&bench, "birch", |machine| {
+        machine.error = Some(CompanionError::NotRunning);
+    });
+    tokio::time::sleep(AGAIN * 2).await;
+    let page = all(&bench.companion).await;
+    assert_eq!(state_of(&page, "birch"), MachineState::Answers);
+    // Nobody confirmed its rows meanwhile, and they are told with their age.
+    bench.clock.set(1_000 + 6 * 60_000);
+    let page = all(&bench.companion).await;
+    assert_eq!(page.rows[0].machine.old_ms, Some(1_000));
+    bench.companion.stop(running).await;
+}
+
+/// One call that was refused is no advice to update a machine; a second is.
+#[tokio::test(start_paused = true)]
+async fn one_list_that_was_refused_asks_nobody_to_update() {
+    for error in [CompanionError::LinkTooOld, CompanionError::Protocol] {
+        let (bench, running) = shown(vec![], vec![("birch", vec![row("b1", 1)])]).await;
+        once(&bench.companion, |page| page.rows.len() == 1).await;
+        let before = asked_of(&bench, "birch");
+        change(&bench, "birch", |machine| {
+            machine.error = Some(error.clone())
+        });
+        let failed = async {
+            while asked_of(&bench, "birch") == before {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        failed.await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let page = all(&bench.companion).await;
+        assert_eq!(state_of(&page, "birch"), MachineState::Answers, "{error:?}");
+        change(&bench, "birch", |machine| machine.error = None);
+        tokio::time::sleep(LINKS_EVERY * 2).await;
+        change(&bench, "birch", |machine| {
+            machine.error = Some(error.clone())
+        });
+        let page = once(&bench.companion, |page| {
+            state_of(page, "birch") == MachineState::TooOld
+        })
+        .await;
+        let sentence = page.machines[0].sentence.as_deref().expect("a sentence");
+        assert!(sentence.contains("If that stays so"), "{sentence}");
+        bench.companion.stop(running).await;
+    }
+}
+
+/// keeper's access could not be checked: what was read stands with its age,
+/// Settings does not say it is off, it can be switched off, and T3's command line
+/// is not run over and over.
+#[tokio::test(start_paused = true)]
+async fn access_that_cannot_be_checked_is_not_said_to_be_off() {
+    let (bench, running) = shown(vec![], vec![("birch", vec![waiting("b1", 1)])]).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+    for _ in 0..500 {
+        let no = CompanionError::Refused(keeper_ports::companion::Refusal::new("no"));
+        bench.fake.fail_next("list_access", no);
+    }
+    let checks = || {
+        let calls = bench.fake.linked_calls().into_iter();
+        calls.filter(|(call, _)| *call == "list_access").count()
+    };
+    // Whatever starts the look anew: here the person connects again.
+    bench
+        .companion
+        .notices()
+        .connection_is(crate::Connection::Connected);
+    let before = checks();
+    let hour = Duration::from_secs(3_600);
+    tokio::time::sleep(hour).await;
+    let most = hour.as_secs() / ASK_AGAIN.as_secs() + 2;
+    let more = checks() - before;
+    assert!((3..=most as usize).contains(&more), "{more}");
+    bench.clock.set(1_000 + 3_600_000);
+    let page = all(&bench.companion).await;
+    assert_eq!(page.rows[0].machine.old_ms, Some(1_000));
+
+    let said = machines::access(&bench.companion).await;
+    assert_eq!(said.access, OtherMachinesAccess::Unknown);
+    assert!(said
+        .sentence
+        .expect("a sentence")
+        .contains("Switch this off"));
+    let _ = machines::other_machines(&bench.companion, OFF).await;
+    assert!(bench.fake.commands().contains(&Command::RevokeList));
+    assert!(all(&bench.companion).await.rows.is_empty());
+    bench.companion.stop(running).await;
+}
+
+/// A subagent has no row, and a whole list names none: that one ended is no
+/// reason to read it.
+#[tokio::test(start_paused = true)]
+async fn a_subagent_that_ends_reads_no_whole_list() {
+    let child = |id: String| ThreadRecord {
+        subagent_of: Some("b1".to_owned()),
+        ..working(&id, 1)
+    };
+    let first = vec![working("b1", 1), child("s0".to_owned())];
+    let (bench, running) = shown(vec![], vec![("birch", first)]).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+    let (_, before) = asked_of(&bench, "birch");
+    for n in 1..=10 {
+        change(&bench, "birch", |machine| {
+            machine.threads = vec![working("b1", 1), child(format!("s{n}"))];
+        });
+        tokio::time::sleep(LIVE_UNSEEN).await;
+    }
+    let (_, after) = asked_of(&bench, "birch");
+    assert!(after - before <= 3, "{} whole lists", after - before);
+    bench.companion.stop(running).await;
+}
+
+/// On a machine whose whole list is cut, a conversation that ended there is in no
+/// list any more: what goes on names it not, so it neither works nor waits.
+#[tokio::test(start_paused = true)]
+async fn a_cut_list_leaves_no_ended_conversation_waiting() {
+    let rows = vec![waiting("b1", 1), working("b2", 2)];
+    let bench = world(vec![], vec![("birch", rows)]);
+    change(&bench, "birch", |machine| machine.complete = false);
+    let running = following(&bench).await;
+    machines::other_machines(&bench.companion, ON)
+        .await
+        .expect("on");
+    let page = once(&bench.companion, |page| page.rows.len() == 2).await;
+    assert_eq!(page.rows[0].state, ThreadState::NeedsYou);
+    change(&bench, "birch", |machine| {
+        machine.threads = vec![working("b2", 2)];
+    });
+    tokio::time::sleep(LIVE_UNSEEN * 2).await;
+    let page = all(&bench.companion).await;
+    let states = page.rows.iter().map(|row| (row.id.as_str(), row.state));
+    let state = |id: &str| states.clone().find(|(of, _)| *of == id);
+    assert_eq!(state("b2"), Some(("b2", ThreadState::Working)));
+    assert_eq!(state("b1"), Some(("b1", ThreadState::Idle)));
     bench.companion.stop(running).await;
 }

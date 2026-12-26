@@ -456,6 +456,8 @@ pub enum OtherMachinesAccess {
     On,
     /// The person took keeper's access to them back in the companion.
     TakenBack,
+    /// keeper could not tell whether it holds its access: it may be given back.
+    Unknown,
 }
 
 /// The list of the other machines as a whole: what the person switched, and
@@ -487,7 +489,7 @@ pub fn machine_sentence(state: MachineState, label: &str) -> Option<String> {
             format!("{name} does not accept the link any more. Link it again in T3 Code.")
         }
         MachineState::TooOld => {
-            format!("The T3 Code of {name} gives no list. Update it there.")
+            format!("{name} answers, but gave no list. If that stays so, update T3 Code there.")
         }
     })
 }
@@ -508,6 +510,10 @@ pub fn others_sentence(
         OtherMachinesAccess::On => None,
         OtherMachinesAccess::TakenBack => Some(
             "You took keeper's access to your other machines back in T3 Code, so only this device is shown."
+                .to_owned(),
+        ),
+        OtherMachinesAccess::Unknown => Some(
+            "keeper could not check its access to your other machines now. Switch this off to give it back."
                 .to_owned(),
         ),
         OtherMachinesAccess::Off => match left_out {

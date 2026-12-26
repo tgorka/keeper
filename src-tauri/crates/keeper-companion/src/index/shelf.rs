@@ -276,7 +276,7 @@ fn take(
 ) -> Option<Read> {
     let as_of_ms = listing.as_of_ms()?;
     let linked = if asked.machines {
-        slot.linked().rows()
+        slot.linked().rows(now_ms)
     } else {
         Vec::new()
     };

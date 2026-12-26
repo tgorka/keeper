@@ -229,6 +229,18 @@ describe("the switch and the connection", () => {
     expect(screen.getByText(sentence)).toBeInTheDocument();
   });
 
+  it("lets the access to the other machines be given back where it could not be checked", async () => {
+    const sentence = "keeper could not check its access to your other machines now.";
+    changed = { otherMachines: { access: "unknown", sentence } };
+    await section("on");
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    const others = screen.getByRole("switch", { name: COMPANION_MACHINES });
+    expect(others).toBeChecked();
+    fireEvent.click(others);
+    await act(async () => {});
+    expect(named("companion.other_machines")).toEqual([{ on: false }]);
+  });
+
   it("says the companion's own sentence where connecting is refused", async () => {
     await section("revoked");
     refuse["companion.connect"] = {

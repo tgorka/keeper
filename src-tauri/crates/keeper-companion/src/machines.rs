@@ -34,13 +34,15 @@ pub async fn other_machines(
     Ok(access(companion).await)
 }
 
-/// What keeper holds for the list now, as Settings shows it. A server that does
-/// not say is taken for off: nothing is shown then either.
+/// What keeper holds for the list now, as Settings shows it. That it could not be
+/// asked is said as that, never as off: keeper may hold it still, and the person
+/// must be able to give it back.
 pub(crate) async fn access(companion: &Companion) -> OtherMachinesVm {
     let access = match companion.ask(|server| server.list_access()).await {
         Ok(ListAccess::Holds { .. }) => OtherMachinesAccess::On,
         Ok(ListAccess::Revoked) => OtherMachinesAccess::TakenBack,
-        Ok(ListAccess::None) | Err(_) => OtherMachinesAccess::Off,
+        Ok(ListAccess::None) => OtherMachinesAccess::Off,
+        Err(_) => OtherMachinesAccess::Unknown,
     };
     OtherMachinesVm {
         access,

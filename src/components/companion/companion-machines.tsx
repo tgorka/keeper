@@ -27,7 +27,8 @@ export function CompanionMachines({
         <Label htmlFor={id}>{COMPANION_MACHINES}</Label>
         <Switch
           id={id}
-          checked={access === "on"}
+          // Where keeper could not tell, it may hold the access: a press gives it back.
+          checked={access === "on" || access === "unknown"}
           disabled={busy}
           aria-describedby={`${id}-note`}
           onCheckedChange={(on) =>

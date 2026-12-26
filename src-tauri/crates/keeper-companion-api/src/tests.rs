@@ -150,7 +150,7 @@ fn a_machine_that_gives_no_list_says_why() {
 /// That machines are left out is said where there are any, whatever the reason.
 #[test]
 fn a_list_without_the_other_machines_says_so() {
-    use OtherMachinesAccess::{Off, On, TakenBack};
+    use OtherMachinesAccess::{Off, On, TakenBack, Unknown};
     assert_eq!(others_sentence(Off, false, 0), None);
     assert_eq!(others_sentence(On, false, 0), None);
     let one = others_sentence(Off, false, 1).expect("one");
@@ -159,6 +159,9 @@ fn a_list_without_the_other_machines_says_so() {
     assert!(two.contains("2 other machines"), "{two}");
     assert!(others_sentence(TakenBack, false, 0).is_some());
     assert!(others_sentence(On, true, 0).is_some());
+    // Not "off": it may hold, and can be given back.
+    let unsure = others_sentence(Unknown, false, 0).expect("a sentence");
+    assert!(unsure.contains("could not check"), "{unsure}");
 }
 
 /// Every reason has its own wire spelling and one sentence, and serializes

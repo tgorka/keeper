@@ -18,6 +18,11 @@
 //!
 //! A machine that does not answer keeps the rows it gave, and the time they are
 //! from. A row leaves only when a whole list that was not cut lacks it.
+//!
+//! **Only a list says that a machine answers.** Its link may be well while its
+//! list never comes: so the links make a machine silent or expired, and never the
+//! reverse. That a link answers again, or is another, is the reason to ask for the
+//! list at once; else a machine that gave none is asked ever more rarely.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
@@ -58,11 +63,20 @@ pub const WHOLE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often a machine that gives no list is asked for it all the same; its
 /// link, read each minute, says sooner that it answers again.
 pub const AGAIN: Duration = Duration::from_secs(5 * 60);
+/// The pauses after a list that did not come though the link answers, one after
+/// another; the last stays.
+pub const PAUSES: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(2 * 60), AGAIN];
+/// A row nobody confirmed for this long is told with its age, whatever kept
+/// keeper from asking: its access, a computer that slept.
+pub const STALE: Duration = Duration::from_secs(5 * 60);
 /// How long after a window last waited it is taken to be there still: between
 /// two waits it is not.
 const SEEN_FOR: Duration = Duration::from_secs(30);
 /// The pause after the companion itself did not answer.
 const PAUSE: Duration = Duration::from_secs(30);
+/// How often keeper's access is asked for again once that was refused: each time
+/// may run the companion's command line.
+pub const ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
 
 /// Whether the list of the other machines is shown, and why not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,7 +102,10 @@ struct Child {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Machine {
     label: String,
+    /// How it stands, as a page says it: it answers once it gave a list.
     state: LinkState,
+    /// What its link says of it, which is not the same.
+    link: LinkState,
     /// When its link runs out: another time is another link, or a renewed one.
     expires_at_ms: Option<u64>,
     projects: BTreeMap<String, ProjectRecord>,
@@ -106,6 +123,7 @@ impl Machine {
         Self {
             label: link.label,
             state: link.state,
+            link: link.state,
             expires_at_ms: link.expires_at_ms,
             projects: BTreeMap::new(),
             threads: BTreeMap::new(),
@@ -131,10 +149,11 @@ impl Machine {
     /// Take `list`; whether something stopped going on, which only a whole list
     /// tells the end of.
     fn take(&mut self, list: LinkedThreads, live: bool) -> bool {
+        // A subagent's end changes no row, and a whole list names none of them.
         let ids: BTreeSet<String> = list
             .threads
             .iter()
-            .filter(|row| row.active)
+            .filter(|row| row.active && row.subagent_of.is_none())
             .map(|row| row.id.clone())
             .collect();
         let mut rows = BTreeMap::new();
@@ -156,6 +175,18 @@ impl Machine {
             stopped = list.complete && !self.went_on.is_subset(&ids);
             self.children = children;
             self.threads.extend(rows);
+            if list.complete {
+                // Whatever became of one it does not name, nothing goes on in it: a
+                // whole list that is cut would never tell.
+                for row in self
+                    .threads
+                    .values_mut()
+                    .filter(|row| !ids.contains(&row.id))
+                {
+                    row.active = false;
+                    row.pending = None;
+                }
+            }
         } else {
             if list.complete {
                 self.threads = rows;
@@ -308,14 +339,14 @@ impl Linked {
                     Machine::new(link)
                 }
                 Some(mut had) => {
-                    let refused = matches!(had.state, LinkState::Refused | LinkState::TooOld);
-                    // It answers, and yet gave no list by this very link.
-                    let as_before = refused
-                        && link.state == LinkState::Answers
-                        && had.expires_at_ms == link.expires_at_ms;
-                    let state = if as_before { had.state } else { link.state };
+                    // One that gave no list is not well again by its link alone.
+                    let state = match link.state {
+                        LinkState::Answers => had.state,
+                        other => other,
+                    };
                     news |= had.state != state || had.label != link.label;
                     had.state = state;
+                    had.link = link.state;
                     had.label = link.label;
                     had.expires_at_ms = link.expires_at_ms;
                     had
@@ -330,8 +361,11 @@ impl Linked {
         news
     }
 
-    fn state(&self, id: &str) -> Option<LinkState> {
-        self.machines().of.get(id).map(|machine| machine.state)
+    /// How a machine stands: as shown, by its link, and which link that is.
+    fn standing(&self, id: &str) -> Option<(LinkState, LinkState, Option<u64>)> {
+        let machines = self.machines();
+        let machine = machines.of.get(id)?;
+        Some((machine.state, machine.link, machine.expires_at_ms))
     }
 
     fn ids(&self) -> Vec<String> {
@@ -376,8 +410,9 @@ impl Linked {
 
     /// Every row of every machine: `f` is given the environment, what the machine
     /// is called, and the row.
-    pub(super) fn rows(&self) -> Vec<(String, Named, Vec<LinkedRow>)> {
+    pub(super) fn rows(&self, now_ms: u64) -> Vec<(String, Named, Vec<LinkedRow>)> {
         let machines = self.machines();
+        let stale_ms = u64::try_from(STALE.as_millis()).unwrap_or(u64::MAX);
         machines
             .of
             .iter()
@@ -409,10 +444,12 @@ impl Linked {
                         }
                     })
                     .collect();
+                let heard_ms = machines.heard.get(id).copied().unwrap_or_default();
+                let old = machine.state != LinkState::Answers
+                    || now_ms.saturating_sub(heard_ms) > stale_ms;
                 let named = Named {
                     label: machine.label.clone(),
-                    old_ms: (machine.state != LinkState::Answers)
-                        .then(|| machines.heard.get(id).copied().unwrap_or_default()),
+                    old_ms: old.then_some(heard_ms),
                 };
                 (id.clone(), named, rows)
             })
@@ -534,6 +571,9 @@ async fn follow(companion: &Companion) {
         Some(Ok(ListAccess::None)) => Access::Off,
         Some(Ok(ListAccess::Revoked)) => Access::TakenBack,
         // Nothing is known of it now: what was read stands, with its age.
+        Some(Err(CompanionError::Refused(_))) => {
+            return tokio::time::sleep(about(ASK_AGAIN)).await;
+        }
         Some(Err(_)) => return tokio::time::sleep(PAUSE).await,
     };
     if access != Access::On {
@@ -611,36 +651,43 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
     let linked = slot(companion);
     let mut links = linked.links.subscribe();
     let mut seen = linked.seen.subscribe();
-    // When it was last asked, and when its whole list is due.
+    let begun = Instant::now();
+    // When it was last asked, when its whole list is due, and before when it is not
+    // asked at all.
     let mut tried: Option<Instant> = None;
-    let mut whole_at = Instant::now();
-    let mut answered = true;
+    let (mut whole_at, mut not_before) = (begun, begun);
+    // How many lists in a row did not come.
+    let mut failures = 0_usize;
+    let mut was: Option<(LinkState, Option<u64>)> = None;
     loop {
         links.mark_unchanged();
         let window = *seen.borrow_and_update();
-        let Some(state) = linked.state(&id) else {
+        let Some((state, link, expires_at_ms)) = linked.standing(&id) else {
             return id;
         };
         let now = Instant::now();
-        let answers = state == LinkState::Answers;
-        if answers && !answered {
-            whole_at = now;
+        // It answers again, or was linked anew: the list says whether it is well.
+        let again = link == LinkState::Answers
+            && was.is_some_and(|(was, link_was)| {
+                was != link || (state != LinkState::Answers && link_was != expires_at_ms)
+            });
+        was = Some((link, expires_at_ms));
+        if again {
+            failures = 0;
+            (whole_at, not_before) = (now, now);
         }
-        answered = answers;
-        let due = match state {
+        let well = state == LinkState::Answers && failures == 0;
+        let due = match link {
             // Only the person mends it, and the links say when they did.
             LinkState::Expired => None,
-            LinkState::Answers => Some(match tried {
-                None => now,
-                Some(tried) => {
-                    let watched = window.is_some_and(|at| now.duration_since(at) < SEEN_FOR);
-                    let live = if watched { LIVE_SEEN } else { LIVE_UNSEEN };
-                    whole_at.min(tried + live)
-                }
-            }),
-            LinkState::Silent | LinkState::Refused | LinkState::TooOld => {
-                Some(*tried.get_or_insert(now) + AGAIN)
+            LinkState::Answers if well => {
+                let watched = window.is_some_and(|at| now.duration_since(at) < SEEN_FOR);
+                let live = if watched { LIVE_SEEN } else { LIVE_UNSEEN };
+                let due = tried.map_or(now, |tried| whole_at.min(tried + live));
+                Some(due.max(not_before))
             }
+            LinkState::Answers => Some(not_before),
+            _ => Some(*tried.get_or_insert(now) + AGAIN),
         };
         let wait = async {
             match due {
@@ -651,23 +698,23 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         tokio::select! {
             biased;
             () = changed_in(&mut links) => continue,
-            () = changed_in(&mut seen), if answers => continue,
+            () = changed_in(&mut seen), if well => continue,
             () = wait => {}
         }
         // An error is a semaphore that was closed, which nobody does.
         let Ok(_turn) = at_once.acquire().await else {
             return id;
         };
-        let live = answers && Instant::now() < whole_at;
+        let live = well && tried.is_some() && Instant::now() < whole_at;
         let environment = id.as_str();
         let answer = asked(companion, |server| server.linked_threads(environment, live)).await;
         let now = Instant::now();
         tried = Some(now);
-        let gave_none = match answer {
+        let error = match answer {
             None => return id,
             Some(Ok(list)) => {
                 let (news, stopped) = linked.take(epoch, &id, list, live, companion.now_ms());
-                answered = true;
+                failures = 0;
                 if !live {
                     whole_at = now + about(WHOLE_EVERY);
                 } else if stopped {
@@ -676,26 +723,43 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
                 moved(companion, news);
                 continue;
             }
-            Some(Err(CompanionError::Revoked | CompanionError::NotConnected)) => {
-                linked.look.notify_one();
-                None
-            }
-            Some(Err(error)) => state_of(&error),
+            Some(Err(error)) => error,
         };
-        if let Some(state) = gave_none {
-            tracing::info!(?state, "companion: a linked machine gave no list");
-            moved(companion, linked.set_state(epoch, &id, state));
+        if matches!(
+            error,
+            CompanionError::Revoked | CompanionError::NotConnected
+        ) {
+            linked.look.notify_one();
         }
-        // It is not asked in a circle, whatever is due.
-        whole_at = whole_at.max(now + LINKS_EVERY);
+        // While this device's companion is followed a list that does not end is the
+        // machine's; else it says nothing of it.
+        let here = companion.listing(|listing| listing.live());
+        let Some(state) = state_of(&error, here) else {
+            not_before = now + LINKS_EVERY;
+            continue;
+        };
+        failures += 1;
+        let pause = match state {
+            LinkState::Silent | LinkState::TooOld => PAUSES[(failures - 1).min(PAUSES.len() - 1)],
+            _ => AGAIN,
+        };
+        not_before = now + about(pause);
+        // One call that was refused may be a passing thing, and is no advice.
+        if state == LinkState::TooOld && failures == 1 {
+            continue;
+        }
+        tracing::info!(?state, "companion: a linked machine gave no list");
+        moved(companion, linked.set_state(epoch, &id, state));
     }
 }
 
 /// What a list that did not come says of the machine; `None` where it says
-/// something of this device's companion alone.
-fn state_of(error: &CompanionError) -> Option<LinkState> {
+/// something of this device's companion alone, which is well when `here`.
+fn state_of(error: &CompanionError, here: bool) -> Option<LinkState> {
     match error {
         CompanionError::PeerUnreachable => Some(LinkState::Silent),
+        // It took longer than keeper waits.
+        CompanionError::Unreachable if here => Some(LinkState::Silent),
         CompanionError::LinkExpired => Some(LinkState::Expired),
         CompanionError::LinkRefused | CompanionError::LinkNotPaired => Some(LinkState::Refused),
         CompanionError::LinkTooOld | CompanionError::Protocol | CompanionError::Refused(_) => {

@@ -27,6 +27,10 @@ points: one more credential, and one more door of T3's.
   once, in a task of their own: a silent machine delays nobody. Each question renews the link in T3, so a link in use does not run out.
 - **A row that is old says so.** A machine that does not answer, whose link ran out or was taken back, or whose T3 is too old keeps its rows
   with the time they are from, and they are never counted as live. T3 cannot tell asleep from switched off, so keeper says "does not answer".
+  A link that answers is no list: only a list says that a machine is well, one that runs into keeper's limit is a machine that does not
+  answer, and it is then asked after one minute, two, and each five. To update T3 is advised after a second list that was refused.
+- **What could not be checked is said as that.** A renewal that failed leaves the credential that still holds, and is tried again after ten
+  minutes. Where keeper cannot tell whether it holds one, Settings says so and the switch gives it back; it never says "off".
 - **Nothing is changed there.** `companion.organize`, `save`, `send` and `stop` take the environment and refuse another than this device's
   before the server hears of it. A row of another machine is opened, in keeper, and that is all.
 - **Asked for by name.** A page holds other machines' rows only where its reader asks (`machines`), and counts them then; every other reader
