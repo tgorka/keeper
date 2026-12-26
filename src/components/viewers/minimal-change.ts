@@ -7,7 +7,7 @@
  * scroll position pinned where the reader left it.
  */
 import type { Extension } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import type { EditorView, ViewUpdate } from "@codemirror/view";
 
 export interface MinimalTextChange {
   from: number;
@@ -101,3 +101,67 @@ export const footRoom = (view: typeof import("@codemirror/view")): Extension =>
   view.EditorView.scrollMargins.of(({ contentDOM }) => ({
     bottom: Number.parseFloat(getComputedStyle(contentDOM).paddingBottom) || 0,
   }));
+
+/**
+ * What stood at the top of the text stands there again when the editor becomes wider or narrower, as a file
+ * between its two rooms on the River's map. The lines wrap anew then, so the same distance from the top is
+ * another place in the text. Chromium anchors a scroll by itself; WebKit, which keeper's window is, does not.
+ *
+ * The box around the editor is what scrolls, in both of the file editors.
+ */
+export const holdsPlace = (view: typeof import("@codemirror/view")): Extension =>
+  view.ViewPlugin.fromClass(
+    class {
+      /** The first character in sight, or `null` at the very top. */
+      private at: number | null = null;
+      private width = 0;
+      private readonly box: HTMLElement | null;
+      private readonly observer: ResizeObserver | null = null;
+      constructor(private readonly editor: EditorView) {
+        this.box = editor.dom.parentElement;
+        this.box?.addEventListener("scroll", this.seen, { passive: true });
+        if (this.box === null || typeof ResizeObserver === "undefined") return;
+        this.observer = new ResizeObserver(this.resized);
+        this.observer.observe(this.box);
+      }
+      update({ docChanged, changes }: ViewUpdate) {
+        if (docChanged && this.at !== null) this.at = changes.mapPos(this.at);
+      }
+      destroy() {
+        this.box?.removeEventListener("scroll", this.seen);
+        this.observer?.disconnect();
+      }
+      private readonly seen = () => {
+        this.editor.requestMeasure({
+          key: this,
+          read: () => {
+            const { box, editor } = this;
+            // Its width is another one already: this scroll is the browser's, and `resized` answers it.
+            if (box === null || box.clientWidth !== this.width) return;
+            const { left, top } = box.getBoundingClientRect();
+            const inside = editor.contentDOM.getBoundingClientRect().left - left + 12;
+            this.at =
+              box.scrollTop === 0
+                ? null
+                : editor.posAtCoords({ x: left + inside, y: top + 4 }, false);
+          },
+        });
+      };
+      private readonly resized = () => {
+        const width = this.box?.clientWidth ?? 0;
+        // Out of sight it has no width, and comes back with the one it had.
+        if (width === 0 || width === this.width) return;
+        const begun = this.width !== 0;
+        this.width = width;
+        if (!begun || this.at === null) return;
+        const { at, editor } = this;
+        // Not within the observer: the editor has yet to measure its lines at this width.
+        requestAnimationFrame(() => {
+          if (!editor.dom.isConnected || at > editor.state.doc.length) return;
+          editor.dispatch({
+            effects: view.EditorView.scrollIntoView(at, { y: "start", yMargin: 0 }),
+          });
+        });
+      };
+    },
+  );
