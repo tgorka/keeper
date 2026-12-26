@@ -854,9 +854,8 @@ fn has_pulled_settings_owner(
         let scopes =
             serde_json::from_str::<BTreeMap<String, String>>(&scopes_raw).map_err(|error| {
                 InspectError::MalformedMetadata {
-                    path: path.display().to_string(),
                     key: "_syncular_units.scopes".to_owned(),
-                    detail: error.to_string(),
+                    error: format!("{}: {error}", path.display()),
                 }
             })?;
         // Match `keeper_replica`'s `Replica::granted`: `settings_values`
@@ -871,9 +870,8 @@ fn has_pulled_settings_owner(
             None => Vec::new(),
             Some(raw) => serde_json::from_str::<Option<Vec<Value>>>(raw)
                 .map_err(|error| InspectError::MalformedMetadata {
-                    path: path.display().to_string(),
                     key: "_syncular_units.echo".to_owned(),
-                    detail: error.to_string(),
+                    error: format!("{}: {error}", path.display()),
                 })?
                 .unwrap_or_default(),
         };

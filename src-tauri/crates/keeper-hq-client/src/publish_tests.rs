@@ -821,7 +821,9 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         // Save a waiting card offline in `crew`, then make it unreadable before departure.
         lock(&server.open)["crew"].set_online(false);
         assert_eq!(
-            save(&hq, "settings/crew-card.toml", CARD).state,
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
             State::Waiting
         );
         let address = ServerUrl::parse("https://hq.example.org")
@@ -919,7 +921,9 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
 
         lock(&server.open)["crew"].set_online(false);
         assert_eq!(
-            save(&hq, "settings/crew-card.toml", CARD).state,
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
             State::Waiting
         );
         let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
@@ -980,5 +984,88 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "stale waiting doc must NEVER publish after failed domains.json + restart (INV-2)"
         );
         restarted.shutdown().await;
+
+        // 8. Re-pairing / re-enrollment (`drain_rejoining_before_auth_save`)
+        //    after failed departure + failed `domains.json`: while waiting doc
+        //    is still unreadable, `crew` is omitted from saved `authorization.json`;
+        //    once readable, re-authorization wipes the stale doc before saving.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
+            State::Waiting
+        );
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let domains_staged =
+            databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
+        std::fs::create_dir(&domains_staged).expect("block domains.json.new");
+        let without_crew: Vec<DomainEntry> = hers()
+            .into_iter()
+            .filter(|entry| entry.name != "crew")
+            .collect();
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew");
+        let mut next_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &address, "ana", &mut next_auth);
+        assert!(
+            !next_auth.open.contains(&"crew".to_owned()),
+            "re-authorization must defer crew while stale waiting doc is unreadable"
+        );
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        let mut next_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &address, "ana", &mut next_auth);
+        assert!(next_auth.open.contains(&"crew".to_owned()));
+        assert!(
+            !waiting_file.exists(),
+            "re-authorization must wipe stale waiting doc before saving authorization.json"
+        );
+        std::fs::remove_dir(&domains_staged).expect("cleanup");
+        hq.shutdown().await;
+
+        // 9. Departure cleanup under `apply_discovery` refuses a symlinked
+        //    database directory ancestor (cannot delete valid waiting files
+        //    outside `data_dir`).
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        let outside_db = tempfile::tempdir().expect("outside db dir");
+        let outside_waiting = outside_db.path().join("ana.settings");
+        std::fs::create_dir_all(&outside_waiting).expect("mkdir outside waiting");
+        let outside_card = outside_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &outside_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed outside card");
+        let crew_db_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::remove_dir_all(&crew_db_dir).expect("replace crew db dir");
+        symlink(outside_db.path(), &crew_db_dir).expect("symlink crew db dir");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with symlinked db dir");
+        assert!(
+            outside_card.exists(),
+            "discovery departure cleanup must not delete waiting files through symlinked db ancestor"
+        );
+        hq.shutdown().await;
     }
 }

@@ -1019,11 +1019,17 @@ impl Hq {
         };
         let stored = serde_json::to_string(&record).map_err(json_sentence)?;
         self.platform.keychain_set(&key, &stored)?;
-        Authorization::listed(
+        let mut authorization = Authorization::listed(
             enrolled.discovery.databases.clone(),
             &enrolled.discovery.entries,
-        )
-        .save(&data_dir, server)?;
+        );
+        self.drain_rejoining_before_auth_save(
+            &data_dir,
+            server,
+            &record.actor_id,
+            &mut authorization,
+        );
+        authorization.save(&data_dir, server)?;
         tracing::info!(
             adopted = enrolled.adopted,
             databases = enrolled.discovery.databases.len(),

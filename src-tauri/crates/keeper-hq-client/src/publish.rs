@@ -19,7 +19,8 @@ use keeper_accounts_api::DomainKind;
 use keeper_files::{Files, Layout};
 use keeper_ports::Source;
 use keeper_settings::publish::{
-    drop_waiting, publication, save, send_waiting, NotPublished, SettingsPublicationVm, Target,
+    drop_waiting_under, publication, save, send_waiting, NotPublished, SettingsPublicationVm,
+    Target,
 };
 use keeper_settings::SettingsError;
 use keeper_settings_api::publish::{document_at, renamed};
@@ -215,9 +216,9 @@ impl Hq {
 
     /// Forget what waits in `waiting`, and the domain's directory if nothing
     /// else is in it: its name is not this person's to keep.
-    pub(super) fn drop_waiting_settings(&self, waiting: &Path) {
+    pub(super) fn drop_waiting_settings(&self, data_dir: &Path, waiting: &Path) {
         let _one = lock(&self.publishing);
-        if let Err(error) = drop_waiting(waiting) {
+        if let Err(error) = drop_waiting_under(data_dir, waiting) {
             tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
         }
         if let Some(directory) = waiting.parent() {

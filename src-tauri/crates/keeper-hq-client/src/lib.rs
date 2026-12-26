@@ -1523,7 +1523,7 @@ impl Hq {
                     databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id);
                 let cleared = {
                     let _one = lock(&self.publishing);
-                    keeper_settings::publish::drop_waiting(&waiting)
+                    keeper_settings::publish::drop_waiting_under(&data_dir, &waiting)
                 };
                 match cleared {
                     Ok(()) => {
@@ -1757,12 +1757,10 @@ impl Hq {
             // not theirs to publish, not even when they are let in again. Once
             // the domain is off the list, no Save can add another.
             for (name, _) in &left {
-                self.drop_waiting_settings(&databases::settings_waiting(
+                self.drop_waiting_settings(
                     &data_dir,
-                    &server,
-                    name,
-                    &pairing.actor_id,
-                ));
+                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
+                );
             }
             self.publish();
         }
@@ -1911,12 +1909,15 @@ impl Hq {
         let replica = databases::replica(data_dir, server, database, actor);
         let beside = databases::beside_replica(data_dir, server, database, actor);
         let waiting = databases::settings_waiting(data_dir, server, database, actor);
+        let data_root = data_dir.to_path_buf();
         let opener = Arc::clone(&self.opener);
         let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            // Route `settings_waiting` through `keeper_settings::publish::drop_waiting`
-            // before removing anything else so sealed, corrupt, or unreadable
-            // waiting documents fail closed and are never blasted by `remove_dir_all`.
-            keeper_settings::publish::drop_waiting(&waiting).map_err(std::io::Error::other)?;
+            // Route `settings_waiting` through `drop_waiting_under` anchored at
+            // `data_dir` before removing anything else so sealed, corrupt,
+            // unreadable, or symlink-redirected waiting documents fail closed
+            // and are never blasted by `remove_dir_all`.
+            keeper_settings::publish::drop_waiting_under(&data_root, &waiting)
+                .map_err(std::io::Error::other)?;
             opener.remove(&replica)?;
             for path in beside {
                 if path == waiting {
@@ -2202,11 +2203,17 @@ impl Hq {
         let stored = serde_json::to_string(&record).map_err(sentence)?;
         self.platform
             .keychain_set(&keychain_key(&server), &stored)?;
-        Authorization::listed(
+        let mut authorization = Authorization::listed(
             redeemed.discovery.databases.clone(),
             &redeemed.discovery.entries,
-        )
-        .save(&data_dir, &server)?;
+        );
+        self.drain_rejoining_before_auth_save(
+            &data_dir,
+            &server,
+            &record.actor_id,
+            &mut authorization,
+        );
+        authorization.save(&data_dir, &server)?;
         keeper_core::registry::set_agents_server_url(&data_dir, Some(&server))?;
         {
             let mut inner = lock(&self.inner);
@@ -2331,9 +2338,10 @@ impl Hq {
         };
         let dir = databases::server_dir(&data_dir, &server);
         // Drain every `<db>/<actor>.settings/` directory through the guarded
-        // `drop_waiting` seam before `remove_dir_all` so sealed, corrupt, or
-        // unreadable waiting documents fail closed instead of being erased.
-        let removed = drop_server_waiting_settings(&dir).and_then(|()| {
+        // `drop_waiting_under` seam anchored at `data_dir` before `remove_dir_all`
+        // so sealed, corrupt, unreadable, or symlink-redirected waiting
+        // documents fail closed instead of being erased.
+        let removed = drop_server_waiting_settings(&data_dir, &dir).and_then(|()| {
             // The graph intent queues beside the replicas (112.1) go with them:
             // the person's explicit erase takes them too. keeper-core does not
             // read them; counting them by state is `keeper_graph::queue::counts_under`.
@@ -2536,13 +2544,116 @@ impl Hq {
         }
         Ok(directory)
     }
+    /// INV-2 guard shared by re-pairing (`pair_with_code`) and re-enrollment
+    /// (`signin::enroll`): before overwriting `authorization.json` and calling
+    /// `restart()`, drain stale `settings_waiting` files for any domain that
+    /// was previously departed (`domains.left`) or not authorized/open before
+    /// this re-authorization. If draining fails, omit that domain from
+    /// `authorization.open` so `restart()` does not reopen its retained replica
+    /// and auto-publish stale pre-departure documents.
+    pub(super) fn drain_rejoining_before_auth_save(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        actor_id: &str,
+        authorization: &mut Authorization,
+    ) {
+        let has_prev_auth = databases::has_authorization(data_dir, server);
+        let prev_auth = Authorization::load(data_dir, server);
+        let prev_domains = databases::load_domains(data_dir, server);
+        let (open_dbs, mem_left): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ) = {
+            let inner = lock(&self.inner);
+            (
+                inner.dbs.iter().map(|db| db.name.clone()).collect(),
+                inner
+                    .domains
+                    .left
+                    .iter()
+                    .map(|left| left.name.clone())
+                    .collect(),
+            )
+        };
+        let to_drain: Vec<String> = authorization
+            .open
+            .iter()
+            .filter(|name| {
+                mem_left.contains(*name)
+                    || prev_domains.left.iter().any(|left| left.name == **name)
+                    || (has_prev_auth && !prev_auth.removed && !prev_auth.open.contains(*name))
+                    || !open_dbs.contains(*name)
+            })
+            .cloned()
+            .collect();
+        if to_drain.is_empty() {
+            return;
+        }
+        let mut deferred = Vec::new();
+        for name in &to_drain {
+            let waiting = databases::settings_waiting(data_dir, server, name, actor_id);
+            let cleared = {
+                let _one = lock(&self.publishing);
+                keeper_settings::publish::drop_waiting_under(data_dir, &waiting)
+            };
+            if let Err(error) = cleared {
+                tracing::warn!(
+                    %error,
+                    database = %name,
+                    "stale waiting settings could not be deleted before re-authorization; deferring domain"
+                );
+                deferred.push(name.clone());
+            }
+        }
+        if !deferred.is_empty() {
+            authorization.open.retain(|open| !deferred.contains(open));
+        }
+    }
 }
 
 /// Drain every `<database>/<actor>.settings/` directory under `server_dir`
-/// through [`keeper_settings::publish::drop_waiting`] before removing the
-/// server's directory tree, so sealed, corrupt, or unreadable waiting
-/// documents fail closed instead of being deleted by `remove_dir_all`.
-fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result<()> {
+/// through [`keeper_settings::publish::drop_waiting_under`] (anchored at
+/// `data_dir`) before removing the server's directory tree, so sealed, corrupt,
+/// unreadable, or symlink-redirected waiting documents fail closed instead of
+/// being deleted by `remove_dir_all`.
+fn drop_server_waiting_settings(
+    data_dir: &std::path::Path,
+    server_dir: &std::path::Path,
+) -> std::io::Result<()> {
+    let rel = server_dir.strip_prefix(data_dir).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "server directory lies outside data directory",
+        )
+    })?;
+    let mut cur = data_dir.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "server directory path contains non-normal component",
+            ));
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "refusing to forget through a symbolic link under data directory",
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "server directory ancestor is not a directory",
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
     #[cfg(unix)]
     {
         use keeper_ports::sealed::{open_folder, LinkedFolder};
@@ -2554,53 +2665,7 @@ fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result
     }
     #[cfg(not(unix))]
     {
-        match std::fs::symlink_metadata(server_dir) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "refusing to forget through a symbolic link server directory",
-                ));
-            }
-            Ok(_) | Err(_) => {}
-        }
-        match std::fs::metadata(server_dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "server directory is not a directory",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut cur = Some(server_dir);
-                while let Some(path) = cur {
-                    match std::fs::symlink_metadata(path) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "server directory ancestor is a broken symbolic link",
-                            ));
-                        }
-                        Ok(meta) if meta.is_dir() => {
-                            let _ = std::fs::read_dir(path)?;
-                            return Ok(());
-                        }
-                        Ok(_) => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "server directory ancestor is not a directory",
-                            ));
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            cur = path.parent();
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        }
+        let _ = std::fs::read_dir(server_dir)?;
     }
     for db_entry in std::fs::read_dir(server_dir)? {
         let db_entry = db_entry?;
@@ -2623,7 +2688,8 @@ fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result
                 .to_str()
                 .is_some_and(|name| name.to_ascii_lowercase().ends_with(".settings"))
             {
-                keeper_settings::publish::drop_waiting(&sub_path).map_err(std::io::Error::other)?;
+                keeper_settings::publish::drop_waiting_under(data_dir, &sub_path)
+                    .map_err(std::io::Error::other)?;
             }
         }
     }

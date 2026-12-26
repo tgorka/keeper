@@ -705,6 +705,33 @@ fn corrupt_sealed_and_unreadable_waiting_files_fail_closed_and_stay_untouched() 
             .expect("symlink untouched")
             .file_type()
             .is_symlink());
+
+        // `drop_waiting_under` must ALSO refuse any symlinked intermediate
+        // ancestor below `root` (e.g., symlinked server or database folder).
+        let nested_root = tempfile::tempdir().expect("nested root");
+        let outside_ancestor = tempfile::tempdir().expect("outside ancestor");
+        let outside_nested_waiting = outside_ancestor.path().join("ana.settings");
+        std::fs::create_dir_all(&outside_nested_waiting).expect("mkdir nested outside");
+        let outside_nested_card = outside_nested_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &outside_nested_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed nested outside card");
+        let linked_ancestor = nested_root.path().join("crew");
+        symlink(outside_ancestor.path(), &linked_ancestor).expect("symlink ancestor");
+        assert!(
+            keeper_settings::publish::drop_waiting_under(
+                nested_root.path(),
+                &linked_ancestor.join("ana.settings"),
+            )
+            .is_err(),
+            "drop_waiting_under must refuse symlinked intermediate ancestor"
+        );
+        assert!(
+            outside_nested_card.exists(),
+            "drop_waiting_under must not delete files through symlinked ancestor"
+        );
     }
 
     // 6. Valid waiting file is cleanly removed by `drop_waiting`.

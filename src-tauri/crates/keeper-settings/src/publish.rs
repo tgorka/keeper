@@ -104,6 +104,19 @@ pub fn drop_waiting(dir: &Path) -> Result<(), SettingsError> {
     waiting_io::drop_dir(dir)
 }
 
+/// Like [`drop_waiting`], additionally rejecting any symbolic link at ANY path
+/// component strictly below `root` down to `dir` so a symlinked server or
+/// database directory inside a data directory can never redirect cleanup
+/// outside `root`.
+///
+/// # Errors
+///
+/// `dir` escapes `root`, traverses a symbolic link below `root`, or contains a
+/// waiting file that could not be verified or removed safely.
+pub fn drop_waiting_under(root: &Path, dir: &Path) -> Result<(), SettingsError> {
+    waiting_io::drop_dir_under(root, dir)
+}
+
 /// Whether `text` takes the connection `key` away: its document is never empty.
 fn is_removal(key: &str, text: &str) -> bool {
     text.is_empty() && connections::name_of(key).is_some()
@@ -920,6 +933,43 @@ mod waiting_io {
 
     pub(super) fn drop_dir(dir: &Path) -> Result<(), SettingsError> {
         let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        drop_dir_locked(dir)
+    }
+
+    pub(super) fn drop_dir_under(root: &Path, dir: &Path) -> Result<(), SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let rel = dir.strip_prefix(root).map_err(|_| {
+            SettingsError::Table("waiting directory lies outside data root".to_owned())
+        })?;
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            let std::path::Component::Normal(part) = comp else {
+                return Err(SettingsError::Table(
+                    "waiting directory path contains non-normal component".to_owned(),
+                ));
+            };
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(waiting_error(&error)),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SettingsError::Table(
+                        "refusing to delete waiting files through a symbolic link under data root"
+                            .to_owned(),
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(SettingsError::Table(
+                        "a waiting document ancestor is not a directory".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        drop_dir_locked(dir)
+    }
+
+    fn drop_dir_locked(dir: &Path) -> Result<(), SettingsError> {
         // Never follow a symlinked waiting directory during cleanup so files
         // outside `<data_dir>` cannot be deleted through a linked folder.
         if !check_dir_mode(dir, false)? {
