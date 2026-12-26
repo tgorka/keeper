@@ -534,6 +534,7 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         .read_only_listing(OPEN, DRIVE, "Docs")
         .expect("listing");
     assert_eq!(listing.edit_id, None, "no folder here: a preview only");
+    assert_eq!(dev.files.folder_id(DRIVE).expect("asked"), None);
     assert_eq!(listing.label, format!("{DOMAIN} · {DRIVE}"));
     assert_eq!(
         listing.pick_upload,
@@ -568,6 +569,11 @@ fn a_writable_drive_is_editable_in_app_and_opens_here_only_with_a_folder() {
         "a read-only copy is never edited in app"
     );
     assert!(!shadow.pick_upload, "a read-only copy offers no upload");
+    assert_eq!(
+        dev.files.folder_id(DRIVE).expect("asked"),
+        Some(id),
+        "what is in it is found by its path all the same"
+    );
 }
 
 #[test]

@@ -253,7 +253,9 @@ import {
   growRiver,
   holdPrivate,
   layAgents,
+  leafEntryId,
   MODULE_IDS,
+  RECORDING_PAGE,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   RIVER_IDS,
@@ -13076,6 +13078,15 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       });
     }
     if (isOfRecording(id)) return fetchOfRecording(id);
+    if (id === leafEntryId(RECORDING_PAGE)) {
+      return {
+        name: "2026-01-15-kelly-sync.md",
+        media_type: "text/markdown",
+        size_bytes: 320,
+        fetched: false,
+        drive_id: "files-mock",
+      };
+    }
     if (id === MOCK_HTML_ENTRY_ID) {
       mockOpenLeafEntryId = id;
       const body = mockLeafTexts.get(id) ?? MOCK_HTML_INITIAL;

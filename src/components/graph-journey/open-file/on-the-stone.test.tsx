@@ -732,6 +732,7 @@ describe("a file with the full room alone", () => {
       media_type: "text/html",
       size_bytes: 10,
       fetched: false,
+      drive_id: null,
     });
     await atYear();
     await waitFor(() => expect(row(LIGHT)).not.toBeNull());
