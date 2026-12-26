@@ -365,6 +365,18 @@ BOUNDARY_RULES: dict[str, RuleSpec] = {
             detail="an A2UI crate in keeper-cli's normal tree",
         ),
     ),
+    # The keys of a device's local data stay with the programs that ask for them. Every other
+    # crate knows the port alone (keeper-ports' `sealed`).
+    "vault-free": (
+        BoundaryCheck(
+            packages=(*CORE_CRATES, "keeper-agent", "keeper-cli", "keeper-nse"),
+            edges="normal,build",
+            all_features=True,
+            targets=("all",),
+            forbidden=r"keeper-vault|keeper-sealed",
+            detail="links the vault",
+        ),
+    ),
     "one-sqlite": SingletonCheck(
         crate="libsqlite3-sys",
         edges="normal,build",

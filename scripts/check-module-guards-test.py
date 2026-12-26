@@ -239,7 +239,7 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
     (root / "Cargo.toml").write_text("[invalid\n")
     run("cargo failure RED", "check-module-edges.py", "error: unclosed table, expected `]`", env)
 
-# Consolidated crate boundary rules (all 19 rules over real Cargo metadata + fallback).
+# Consolidated crate boundary rules (all 20 rules over real Cargo metadata + fallback).
 with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
     root = Path(temporary)
     member_roles = {
@@ -286,6 +286,7 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         "ort": "0.1.0",
         "rmcp": "0.1.0",
         "webkit2gtk": "0.1.0",
+        "keeper-vault": "0.1.0",
     }
     (root / "Cargo.toml").write_text(
         '[workspace]\nresolver = "2"\nmembers = ' + json.dumps(list(member_roles)) +
@@ -355,7 +356,7 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
     run("boundary rules baseline --all GREEN", "check-module-edges.py", env=env,
         extra_args=("--all",))
 
-    # Verify every single one of the 19 rules catches injected violations with its exact rule name.
+    # Verify every single one of the 20 rules catches injected violations with its exact rule name.
     rule_cases = [
         ("core-tauri-free", "keeper-notes", "dependencies", "tauri-runtime", "../vendor/tauri-runtime"),
         ("core-matrix-free", "keeper-daemon", "dependencies", "matrix-sdk-base", "../vendor/matrix-sdk-base"),
@@ -378,6 +379,8 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         ("daemon-lean", "keeper-web-host", "dependencies", "rusqlite", "../vendor/rusqlite"),
         ("daemon-lean", "keeperd", "dependencies", "webkit2gtk", "../vendor/webkit2gtk"),
         ("daemon-lean", "keeper-daemon", "dependencies", "keeper-wire", "../keeper-wire"),
+        ("vault-free", "keeper-cli", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
+        ("vault-free", "keeper-nse", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
         ("cli-a2ui-free", "keeper-cli", "dependencies", "keeper-a2ui-api", "../keeper-a2ui-api"),
     ]
 
@@ -477,7 +480,7 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         env=env, extra_args=("--rule", "notes-lean", "--rule", "agents-lean"))
     reset_baseline()
 
-    # Confirm all 19 rules declared by `--list-rules` were exercised above.
+    # Confirm all 20 rules declared by `--list-rules` were exercised above.
     listed = subprocess.check_output(
         [sys.executable, str(SCRIPTS / "check-module-edges.py"), "--list-rules"], text=True
     ).splitlines()
