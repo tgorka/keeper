@@ -1416,10 +1416,9 @@ mod tests {
         }
     }
 
-    /// No connection has SQLite put anything into a file of its own.
-    #[test]
-    fn nothing_is_put_into_other_files() {
-        let scratch = Scratch::new();
+    /// The files SQLite makes for itself while `work` goes on, as this process
+    /// has them open: they have no name in any directory.
+    fn files_of_its_own(work: impl FnOnce()) -> HashSet<PathBuf> {
         let done = Arc::new(AtomicBool::new(false));
         let watching = Arc::clone(&done);
         let watch = std::thread::spawn(move || {
@@ -1427,31 +1426,57 @@ mod tests {
             while !watching.load(AtomicOrdering::SeqCst) {
                 let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
                 let files = open.flatten().filter_map(|fd| fd.path().read_link().ok());
-                seen.extend(files.filter(|file| file.to_string_lossy().contains("etilqs_")));
+                seen.extend(files.filter(|file| {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    // `#` and a number where the system makes one without a name.
+                    name.starts_with("etilqs_")
+                        || name.starts_with('#') && name.ends_with(" (deleted)")
+                }));
                 looks += 1;
                 std::thread::yield_now();
             }
             (looks, seen)
         });
-        let mut index = scratch.index();
-        let long = format!("note-{}", "x".repeat(200));
-        let body = "# One\nneedle\n# Two\nneedle\n".repeat(20);
-        for n in 0..500 {
-            add(&mut index, &format!("{long}{n}"), &body);
-        }
-        let reader = SearchIndex::open_read_only(&scratch.path()).expect("reader");
-        for index in [&index, &reader] {
-            for _ in 0..5 {
-                assert_eq!(index.query("needle", 1000).expect("words").len(), 500);
-            }
-            let of = "PRAGMA temp_store";
-            let of = index.conn.query_row(of, [], |row| row.get::<_, i64>(0));
-            assert_eq!(of.expect("where"), 2);
-        }
+        work();
         done.store(true, AtomicOrdering::SeqCst);
         let (looks, seen) = watch.join().expect("the watch");
         assert!(looks > 100, "{looks}");
+        seen
+    }
+
+    /// No connection has SQLite put anything into a file of its own, though it
+    /// would sort more than it keeps in memory otherwise.
+    #[test]
+    fn nothing_is_put_into_other_files() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        let seen = files_of_its_own(|| add(&mut index, "a", &"# One\nneedle\n".repeat(500)));
         assert_eq!(seen, HashSet::new());
+        index
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE n AS WITH RECURSIVE n (n) AS
+                   (SELECT 1000 UNION ALL SELECT n + 1 FROM n WHERE n < 60000) SELECT n FROM n;
+                 INSERT INTO notes SELECT printf('%0200d', n), 'p', 't', 'h', 's' FROM n;
+                 INSERT INTO chunks SELECT n, printf('%0200d', n), 1, '', 0, 6, 'needle', 'x' FROM n;
+                 INSERT INTO chunks_fts (rowid, title, text) SELECT n, '', 'needle' FROM n;",
+            )
+            .expect("many notes");
+        let reader = SearchIndex::open_read_only(&scratch.path()).expect("reader");
+        for index in [&index, &reader] {
+            let ask = || {
+                let hits = index.query("needle", LEXICAL_POOL).expect("words");
+                assert_eq!(hits.len(), LEXICAL_POOL);
+            };
+            assert_eq!(files_of_its_own(ask), HashSet::new());
+        }
+        // The watch itself: it sees one where there is one.
+        let file = "PRAGMA temp_store = FILE; VACUUM";
+        let seen = files_of_its_own(|| index.conn.execute_batch(file).expect("written anew"));
+        #[cfg(target_os = "linux")]
+        assert_ne!(seen, HashSet::new());
+        #[cfg(not(target_os = "linux"))]
+        drop(seen);
     }
 
     #[test]

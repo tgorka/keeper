@@ -475,9 +475,13 @@ impl Watched {
             while !done.load(Ordering::SeqCst) {
                 let open = std::fs::read_dir("/proc/self/fd").into_iter().flatten();
                 for file in open.flatten().filter_map(|fd| fd.path().read_link().ok()) {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    // `#` and a number where the system makes one without a name.
+                    let own = name.starts_with("etilqs_")
+                        || name.starts_with('#') && name.ends_with(" (deleted)");
                     let file = file.to_string_lossy().into_owned();
                     let mut seen = seen.lock().expect("seen");
-                    if file.contains("etilqs_") && !seen.contains(&file) {
+                    if own && !seen.contains(&file) {
                         seen.push(file);
                     }
                 }

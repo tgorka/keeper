@@ -353,6 +353,23 @@ fn nothing_is_put_into_other_files_while_it_is_filled_and_asked() {
     assert_eq!(watched.seen(), [""; 0]);
 }
 
+/// What the tests above rest on: a file SQLite makes for itself is seen.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_watch_sees_a_file_of_sqlites_own() {
+    let world = World::new();
+    let db = world.opened();
+    db.execute_batch(
+        "PRAGMA temp_store = FILE;
+         WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 20000)
+         INSERT INTO passages SELECT n, '', hex(randomblob(500)) FROM n;",
+    )
+    .expect("much");
+    let watched = Watched::new();
+    db.execute_batch("VACUUM").expect("written anew");
+    assert_ne!(watched.seen(), [""; 0]);
+}
+
 /// Some builds of SQLite tell the size of a page in words.
 #[test]
 fn a_number_is_read_however_it_is_told() {
