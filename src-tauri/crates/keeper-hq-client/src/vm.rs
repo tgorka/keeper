@@ -65,6 +65,21 @@ pub struct HqThisDeviceVm {
     pub name: String,
 }
 
+/// Whose domains are held here, as this device's own disk says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export)]
+pub enum HqHolderVm {
+    Nobody,
+    // `clientId` is this device's credential for them: another one after each sign-in.
+    #[serde(rename_all = "camelCase")]
+    Person {
+        server: String,
+        actor_id: String,
+        client_id: String,
+    },
+}
+
 /// The agents server as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +91,11 @@ pub struct HqStatusVm {
     /// The server row's line.
     pub sentence: String,
     pub device: Option<HqThisDeviceVm>,
+    // Whose domains this device holds, also while no address is set; absent until that
+    // was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub holder: Option<HqHolderVm>,
     pub databases: Vec<HqDatabaseVm>,
     /// Commits waiting on this device that no server takes: the local
     /// replica's, and with no address set every held replica's.
