@@ -458,6 +458,34 @@ async fn a_renewal_that_fails_leaves_what_still_holds() {
     assert!(kept(&scene).is_some());
 }
 
+/// A renewal cut short goes on by itself: what is owed is not settled beside it,
+/// with the record from before, but at the next look.
+#[tokio::test]
+async fn what_is_owed_waits_for_a_renewal_that_was_begun() {
+    let (scene, provider, said) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    // The first renewal leaves the session before it owed its end.
+    let list = json!([{ "sessionId": LIST_SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    scene.cli_says("revoke", "", 1);
+    lock(&said).session = "list-session-2".to_owned();
+    scene.clock.advance(28 * day);
+    provider.list_access().await.expect("renewed");
+    let owed = || kept(&scene).expect("kept")["owed"][0]["sessionId"].clone();
+    assert_eq!(owed(), LIST_SESSION);
+
+    scene.cli_says("revoke", "", 0);
+    scene.cli_says("pairing", "", 1);
+    scene.clock.advance(28 * day);
+    let argv = scene.argv().len();
+    let _ = provider.list_access().await;
+    let ended = revoke_argv(&scene, LIST_SESSION);
+    assert!(!scene.argv()[argv..].contains(&ended), "beside the renewal");
+    assert_eq!(owed(), LIST_SESSION);
+    let _ = provider.list_access().await;
+    assert!(scene.argv()[argv..].contains(&ended), "and then it is");
+}
+
 /// Disconnected, nobody asks for the list any more: what it owes T3 is tried again
 /// with what keeper's first owes.
 #[tokio::test]

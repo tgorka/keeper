@@ -15,6 +15,7 @@ import { isFresh, isNamed } from "@/lib/conversation-key";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { plain } from "@/lib/people/people";
 import { useCompanion } from "@/lib/stores/companion";
 import { openPinnedConversation, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { PINNED_COMPANION_SIGN } from "./later";
@@ -70,9 +71,10 @@ function readingOf(
 export function pinnedCompanionVm(state: PinnedPlaceState): PlaceVm | null {
   const { pinned, status, row, go } = state;
   if (pinned === null) return null;
-  const label = pinned.label;
+  const label = plain(pinned.label);
+  const title = plain(row?.title ?? "").trim();
   const detail = [
-    row?.title && row.title.trim() !== "" && row.title.trim() !== label ? row.title.trim() : null,
+    title !== "" && title !== label ? title : null,
     pinned.environmentId !== null ? `Linked (${pinned.environmentId})` : "This device",
   ]
     .filter(Boolean)

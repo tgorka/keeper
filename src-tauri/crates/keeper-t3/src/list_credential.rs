@@ -243,39 +243,45 @@ impl T3Server {
         let found = self.speaking().await?;
         let home = home(&found.facts.environment_id);
         let record = self.load(&home).await?.unwrap_or_default();
-        let access = self.list_state(&held, &found, record).await;
-        let limit = self.inner().timing.check / 4;
-        self.settle_again(&held, &found, Asked::List, limit).await;
+        let (tried, access) = self.list_state(&held, &found, record).await;
+        // A renewal cut short finishes by itself and settles what is owed: beside
+        // it, the record from before would be written over the one it keeps.
+        if !tried {
+            let limit = self.inner().timing.check / 4;
+            self.settle_again(&held, &found, Asked::List, limit).await;
+        }
         access
     }
 
+    /// What is held by `record`, and whether a renewal was begun for it.
     async fn list_state(
         &self,
         held: &Held,
         found: &Found,
         record: Record,
-    ) -> Result<ListAccess, CompanionError> {
+    ) -> (bool, Result<ListAccess, CompanionError>) {
         if record.revoked {
-            return Ok(ListAccess::Revoked);
+            return (false, Ok(ListAccess::Revoked));
         }
         if record.token.is_none() {
-            return Ok(ListAccess::None);
+            return (false, Ok(ListAccess::None));
         }
         let expires_at_ms = record.expires_at_ms;
         let (now, timing) = (self.now_ms(), &self.inner().timing);
         if expires_at_ms > now.saturating_add(timing.renew_within_ms) {
-            return Ok(ListAccess::Holds { expires_at_ms });
+            return (false, Ok(ListAccess::Holds { expires_at_ms }));
         }
         // While it holds it is held, whatever becomes of the next.
         let holds = expires_at_ms > now;
         if now < self.inner().renews_list_at() {
-            return if holds {
+            let access = if holds {
                 Ok(ListAccess::Holds { expires_at_ms })
             } else {
                 Err(refused(
                     "keeper's access to your other machines has ended and could not be renewed, and keeper will try again",
                 ))
             };
+            return (false, access);
         }
         let renewed = async {
             // It stands on keeper's first, and is not renewed without it.
@@ -284,7 +290,7 @@ impl T3Server {
                 .await
         };
         // Within what the whole check may take; begun, it finishes all the same.
-        match bounded(timing.check / 2, renewed).await {
+        let access = match bounded(timing.check / 2, renewed).await {
             Ok(grant) => Ok(ListAccess::Holds {
                 expires_at_ms: grant.expires_at_ms,
             }),
@@ -298,6 +304,7 @@ impl T3Server {
                     Err(error)
                 }
             }
-        }
+        };
+        (true, access)
     }
 }

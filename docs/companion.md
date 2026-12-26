@@ -54,12 +54,13 @@ pictures you had not sent; a dictation or a download that is going on ends.
   the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other places. What
   you named last is what a plain press does next.
 - **Around the stone** stands what the conversation belongs to: the file it is saved in, the session it works in, and that session's
-  people. `n links` lists them all in T3 Code's place. A conversation of another machine has none, for keeper knows nothing of it.
+  people. `n links` lists them all in T3 Code's place. A conversation of another machine has them only when keeper lists it (below).
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.
-- **After keeper was closed** Companion opens the conversation that stood there last, on this computer; or a new one, when that one is gone or
+- **After keeper was closed** Companion opens the conversation that stood there last; or a new one, when that one is gone or
   a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect. One of a linked machine that T3
-  Code shows through the link is not kept: the one before it opens.
+  Code shows through the link is not kept: the one before it opens. One that T3 Code opened on that machine itself is, and when that
+  machine does not answer then, T3 Code says so.
 - **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.

@@ -6,8 +6,8 @@
  * The neighbours are recorded facts of the conversation's row in keeper's own list: the file it is saved
  * in, the sessions its project is worked on in, and the people those list. Their rooms are left out: a room
  * opens outside the river, and nothing here leads out of it. Nothing is taken from what an agent wrote, and
- * nothing of it enters a graph or is kept. A conversation keeper has no row for, as another machine's, has
- * none.
+ * nothing of it enters a graph or is kept. A conversation keeper has no row for, as another machine's that
+ * is not listed, has none.
  */
 import { useEffect, useMemo, useState } from "react";
 import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
