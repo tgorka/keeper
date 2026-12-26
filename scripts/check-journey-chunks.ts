@@ -112,7 +112,6 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Ways back", module: /\/graph-journey\/places\/ways-back\.tsx$/ },
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "Pinned conversation", module: /\/src\/lib\/places\/pinned-companion\.tsx$/ },
-  { name: "The conversation's stone", module: /\/src\/lib\/places\/conversation\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },

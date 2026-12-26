@@ -700,6 +700,7 @@ function DrawnStone({
           <Face
             title={title}
             links={face.links}
+            Glyph={PlaceGlyph}
             onTarget={onTarget}
             kept={kept?.at ?? null}
             onKept={(at) => onKept?.({ ...NEITHER, at })}

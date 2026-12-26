@@ -2533,12 +2533,7 @@ export default function RiverView({
       });
     }
   };
-  useRequestedPlace(
-    places.byId,
-    goPlace,
-    detached,
-    () => frame === null || walk.landing.current !== null,
-  );
+  useRequestedPlace(places.byId, goPlace, detached || frame === null, walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
