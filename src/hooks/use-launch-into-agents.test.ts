@@ -77,7 +77,7 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
       unmount();
       return view;
     };
-    defaultAgentStore.setState({ navRestore: "none" });
+    defaultAgentStore.setState({ navRestore: "nothing" });
     expect(await start(true)).toBe(RIVER_VIEW);
     expect(await start(false)).toBe("inbox");
     startViewGet.mockResolvedValue("inbox");

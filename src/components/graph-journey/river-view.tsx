@@ -3756,7 +3756,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, the menu key, and I / Esc. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (modalOpen || file.owns(event.nativeEvent)) return;
+    if (covered || modalOpen || file.owns(event.nativeEvent)) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -3807,7 +3807,8 @@ export default function RiverView({
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
     const { target } = event;
-    if (modalOpen || (target !== document.body && target !== document.documentElement)) return;
+    if (covered || modalOpen) return;
+    if (target !== document.body && target !== document.documentElement) return;
     if (file.owns(event)) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
     const key = placeKey(event);

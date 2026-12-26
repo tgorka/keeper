@@ -270,11 +270,14 @@ describe("a map that something of the shell's covers", () => {
     const searched = () =>
       transport.calls.filter(({ operation }) => operation === "graph.search").length;
     const asked = searched();
+    // A key that nothing on the screen has the focus for is not the hidden map's.
+    expect(fireEvent.keyDown(document.body, { key: "Home" })).toBe(true);
     act(() => void document.dispatchEvent(new Event("visibilitychange")));
     await settle(200);
     expect(searched()).toBe(asked);
     act(() => cover(false));
     expect(ambient()).toBe(before);
+    expect(fireEvent.keyDown(document.body, { key: "Home" })).toBe(false);
   });
 });
 

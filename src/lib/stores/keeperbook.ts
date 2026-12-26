@@ -50,3 +50,6 @@ export const keeperbookStore = createStore<KeeperbookState>()((set, get) => ({
 export function useKeeperbook<T>(selector: (state: KeeperbookState) => T): T {
   return useStore(keeperbookStore, selector);
 }
+
+/** Whether a page lies over a tablet's river map. */
+export const pageOverMap = ({ page, overMap }: KeeperbookState) => page !== null && overMap;

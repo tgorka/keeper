@@ -4,7 +4,7 @@ import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { keeperbookStore, pageOverMap } from "@/lib/stores/keeperbook";
 import { driveUsedLast, placeKey } from "./last-drive";
 import { serverOf } from "./open-place";
 import { pageTitle } from "./page-name";
@@ -102,6 +102,7 @@ export async function newInKeeperbook(
 ): Promise<void> {
   const { place, notebook } = await placeFor(at, shelf);
   const { server, domain, id, title } = await shelf.createPage(place, notebook);
-  if (!still()) return;
+  // One they opened meanwhile stays: they may be writing on it.
+  if (!still() || pageOverMap(keeperbookStore.getState())) return;
   keeperbookStore.getState().openOverMap({ server, domain, entryId: id, title });
 }

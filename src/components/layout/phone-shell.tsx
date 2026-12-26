@@ -115,7 +115,7 @@ import { accountStatusStore, useShellOffline } from "@/lib/stores/account-status
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
 import { useHiddenViews } from "@/lib/stores/home";
-import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
+import { pageOverMap as isOverMap, keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
@@ -299,6 +299,9 @@ const buttonsOf = (map: Element) => [
   ...map.querySelectorAll<HTMLElement>("button:not([disabled])"),
 ];
 
+/** The page takes the focus once it is read; until then the keys are heard here, not by nobody. */
+const focused = (box: HTMLElement | null) => box?.focus({ preventScroll: true });
+
 export function PhoneShell() {
   const selectedRoom = useRoomsStore((s) => s.selected);
   const detailOpen = useDetailStore((s) => s.open);
@@ -345,7 +348,8 @@ export function PhoneShell() {
   }
   const surfaceOpen = selected === null && surface !== null;
   // A page opened from a tablet's map lies over it, and the map stays as it was left.
-  const pageOverMap = useKeeperbook((s) => s.page !== null && s.overMap) && surface === "river";
+  const overMap = useKeeperbook(isOverMap);
+  const pageOverMap = overMap && surface === "river";
   const pushed: PhoneSurface | null = pageOverMap ? "keeperbook" : pushedSurface;
   const pushedLevelOpen =
     surfaceOpen && (pageOverMap || (pushedSurface !== null && pushedSurface === surface));
@@ -389,7 +393,7 @@ export function PhoneShell() {
   const keeperbookPageOpen = useKeeperbook((s) => s.page !== null) && surface === "keeperbook";
 
   // Whoever leaves the map leaves the page that lies over it: it is not there when they come back another way.
-  const leftOverMap = useKeeperbook((s) => s.page !== null && s.overMap) && surface !== "river";
+  const leftOverMap = overMap && (surface !== "river" || selected !== null);
   useEffect(() => {
     if (leftOverMap) keeperbookStore.getState().closePage();
   }, [leftOverMap]);
@@ -1169,7 +1173,9 @@ export function PhoneShell() {
         {shownPushed === "notes" ? (
           <NotesPhoneNote onBack={onBack} backRef={surfaceBack2Ref} />
         ) : shownPushed === "keeperbook" ? (
-          <VIEWS.keeperbook />
+          <div ref={focused} tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 outline-none">
+            <VIEWS.keeperbook />
+          </div>
         ) : null}
       </StackLevel>
       {/* The always-mounted leading nav drawer (Story 13.3); a portalled Sheet,

@@ -68,15 +68,15 @@ export default function PageViewer({ file, fileFrame, onHolds }: ViewerProps) {
     if (place !== null) lead?.(place);
   }, [place, lead]);
 
-  // It is on its way to where it is written in.
-  const leaves = lead !== null && found.kind === "place";
-  switch (leaves ? "looking" : found.kind) {
-    case "looking":
-      return (
-        <p role="status" className="p-4 text-muted-foreground text-xs">
-          Opening the page…
-        </p>
-      );
+  // A page that is led to is on its way to where it is written in.
+  if (found.kind === "looking" || (found.kind === "place" && lead !== null)) {
+    return (
+      <p role="status" className="p-4 text-muted-foreground text-xs">
+        Opening the page…
+      </p>
+    );
+  }
+  switch (found.kind) {
     case "none":
       return (
         <div role="alert" className="flex flex-col items-start gap-3 p-4 text-sm">

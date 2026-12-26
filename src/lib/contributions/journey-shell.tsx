@@ -43,7 +43,7 @@ import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
-import { useKeeperbook } from "@/lib/stores/keeperbook";
+import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
@@ -255,7 +255,7 @@ const TabletLeafViewer = lazy(() => import("./tablet-leaf-viewer"));
 export const tabletJourneyShell: JourneyShell = {
   ...phoneJourneyShell,
   LeafViewer: TabletLeafViewer,
-  useCovered: () => useKeeperbook((s) => s.page !== null && s.overMap),
+  useCovered: () => useKeeperbook(pageOverMap),
 };
 
 /** Whether this is a phone's or a tablet's build: Rust says so before the bundle runs. */

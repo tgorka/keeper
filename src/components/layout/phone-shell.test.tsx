@@ -1860,6 +1860,8 @@ describe("PhoneShell on an Android tablet", () => {
     expect(stackLevel(1).style.transform).toBe("translateX(0)");
     expect(stackLevel(1).querySelector("header + div")).toBe(map);
     expect(stackLevel(1).querySelector(".invisible")).not.toBeNull();
+    // Keys are heard there from the first moment, before the page has the focus itself.
+    expect(stackLevel(2)).toContainElement(document.activeElement as HTMLElement);
 
     // What is open in the page goes first, then the page.
     const within1 = vi.fn(() => true);
@@ -1914,6 +1916,17 @@ describe("PhoneShell on an Android tablet", () => {
     act(() => primaryViewStore.getState().setView("keeperbook"));
     expect(keeperbookStore.getState().page).toBeNull();
     expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
+
+    // A room opened by a key leaves the view as it is.
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    act(() =>
+      keeperbookStore
+        .getState()
+        .openOverMap({ server: "s", domain: "alpha", entryId: "e1", title: "One" }),
+    );
+    act(() => roomsStore.getState().selectRoom({ accountId: "a", roomId: "!r" } as never));
+    expect(keeperbookStore.getState().page).toBeNull();
+    act(() => roomsStore.getState().selectRoom(null));
   });
 
   it("on its side, keeps the rooms list live beside the open room and offers the dock", async () => {

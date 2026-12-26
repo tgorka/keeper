@@ -146,6 +146,15 @@ describe("a new page from the map", () => {
     expect(createPage).not.toHaveBeenCalled();
   });
 
+  it("leaves a page alone that was opened over the map meanwhile", async () => {
+    const { shelf } = rig(WORK.path);
+    const theirs = { server, domain: "alpha", entryId: "theirs", title: "Theirs" };
+    const made = newInKeeperbook([folder("alpha")], shelf, yes);
+    keeperbookStore.getState().openOverMap(theirs);
+    await made;
+    expect(keeperbookStore.getState().page).toEqual(theirs);
+  });
+
   it("carries nobody away who has left the map meanwhile", async () => {
     const { shelf, createPage } = rig(WORK.path);
     await newInKeeperbook([folder("alpha")], shelf, () => false);
