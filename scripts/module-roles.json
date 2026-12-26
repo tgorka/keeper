@@ -60,6 +60,7 @@
   "keeper-settings": "implementation",
   "keeper-t3": "provider",
   "keeper-testkit": "provider",
+  "keeper-vault": "leaf",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport",
   "keeper-transcribe": "composition-root"

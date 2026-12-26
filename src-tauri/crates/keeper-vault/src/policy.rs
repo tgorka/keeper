@@ -1,0 +1,293 @@
+//! The local policy and the rule that decides what a wish from outside may do
+//! to it (paragraphs 17 to 19 and 43 to 47).
+//!
+//! A wish comes out of a drive that others can write to, so any wish is taken
+//! as hostile: it can make a limit tighter or lock once, and nothing else.
+
+use crate::bytes::{self, Take};
+use crate::error::{Bounds, FormatError};
+
+const IDLE_S: std::ops::RangeInclusive<u32> = 60..=3_600;
+const HARD_S: std::ops::RangeInclusive<u32> = 3_600..=604_800;
+/// How far the clock of the device that asked for a lock may run ahead.
+const CLOCKS_DIFFER_MS: u64 = 300_000;
+const NS_PER_S: u64 = 1_000_000_000;
+
+/// The two limits, in seconds: without input at the computer, and since a
+/// person last unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub idle_s: u32,
+    pub hard_s: u32,
+}
+
+impl Limits {
+    /// What a new installation begins with: 15 minutes and 72 hours.
+    pub const FIRST: Self = Self {
+        idle_s: 900,
+        hard_s: 259_200,
+    };
+
+    pub(crate) fn in_bounds(self) -> bool {
+        IDLE_S.contains(&self.idle_s) && HARD_S.contains(&self.hard_s)
+    }
+
+    /// Whether some limit is longer than in `other`.
+    pub(crate) fn looser_than(self, other: Self) -> bool {
+        self.idle_s > other.idle_s || self.hard_s > other.hard_s
+    }
+}
+
+/// The policy as the envelope holds it. Only this crate makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    pub(crate) rev: u64,
+    pub(crate) limits: Limits,
+    pub(crate) wish: u64,
+    pub(crate) lock_seen_ms: u64,
+    pub(crate) enrolment: [u8; 16],
+    pub(crate) cut: u64,
+}
+
+impl Policy {
+    pub(crate) const LEN: usize = 56;
+
+    pub(crate) const FIRST: Self = Self {
+        rev: 1,
+        limits: Limits::FIRST,
+        wish: 0,
+        lock_seen_ms: 0,
+        enrolment: [0; 16],
+        cut: 0,
+    };
+
+    /// Counts the changes of the policy from 1.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// The revision of the last valid wish; 0 when there was none.
+    pub fn wish(&self) -> u64 {
+        self.wish
+    }
+
+    /// The latest lock request seen, in UTC milliseconds.
+    pub fn lock_seen_ms(&self) -> u64 {
+        self.lock_seen_ms
+    }
+
+    /// The pairing with a server, if there is one.
+    pub fn enrolment(&self) -> Option<[u8; 16]> {
+        (self.enrolment != [0; 16]).then_some(self.enrolment)
+    }
+
+    /// The number of the cut-off that ended this pairing, if one did.
+    pub fn cut(&self) -> Option<u64> {
+        (self.cut != 0).then_some(self.cut)
+    }
+
+    /// When everything locks, on the clock that counts sleep. `None`, when the
+    /// moment cannot be told, means now.
+    pub fn deadline_ns(&self, last_unlock_ns: u64) -> Option<u64> {
+        deadline_ns(last_unlock_ns, self.limits.hard_s)
+    }
+
+    /// Whether the long limit has passed. A clock that went back counts as
+    /// passed.
+    pub fn is_over(&self, last_unlock_ns: u64, now_ns: u64) -> bool {
+        now_ns < last_unlock_ns
+            || self
+                .deadline_ns(last_unlock_ns)
+                .is_none_or(|deadline| now_ns >= deadline)
+    }
+
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&self.rev.to_be_bytes());
+        out.extend_from_slice(&self.limits.idle_s.to_be_bytes());
+        out.extend_from_slice(&self.limits.hard_s.to_be_bytes());
+        out.extend_from_slice(&self.wish.to_be_bytes());
+        out.extend_from_slice(&self.lock_seen_ms.to_be_bytes());
+        out.extend_from_slice(&self.enrolment);
+        out.extend_from_slice(&self.cut.to_be_bytes());
+        out
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, FormatError> {
+        let mut take = Take::new(bytes);
+        let policy = Self {
+            rev: take.counter()?,
+            limits: Limits {
+                idle_s: take.u32()?,
+                hard_s: take.u32()?,
+            },
+            wish: take.u64()?,
+            lock_seen_ms: take.u64()?,
+            enrolment: take.array()?,
+            cut: take.u64()?,
+        };
+        take.end()?;
+        let paired = policy.enrolment != [0; 16];
+        if policy.limits.in_bounds() && (paired || policy.cut == 0) {
+            Ok(policy)
+        } else {
+            Err(FormatError::Malformed)
+        }
+    }
+
+    /// The same policy with its revision raised, to be changed further.
+    pub(crate) fn raised(&self) -> Result<Self, Bounds> {
+        Ok(Self {
+            rev: bytes::raised(self.rev)?,
+            ..*self
+        })
+    }
+}
+
+pub(crate) fn deadline_ns(from_ns: u64, seconds: u32) -> Option<u64> {
+    from_ns.checked_add(u64::from(seconds).checked_mul(NS_PER_S)?)
+}
+
+/// What somebody asked for from outside, already read into its types. What the
+/// reader cannot read whole is no wish at all: it passes `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wish {
+    pub rev: u64,
+    pub idle_s: Option<u32>,
+    pub hard_s: Option<u32>,
+    /// Lock, if the last unlock was before this moment. UTC milliseconds.
+    pub lock_ms: Option<u64>,
+}
+
+impl Wish {
+    fn in_bounds(&self) -> bool {
+        self.idle_s.is_none_or(|idle| IDLE_S.contains(&idle))
+            && self.hard_s.is_none_or(|hard| HARD_S.contains(&hard))
+    }
+}
+
+/// The moments a wish is judged at, both UTC in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    pub now_ms: u64,
+    pub last_unlock_ms: u64,
+}
+
+/// What [`judge`] decided. Write it with [`crate::Protection::note`] first, and
+/// only then lock or ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    pub(crate) judged: Policy,
+    pub(crate) next: Option<Policy>,
+    locks: bool,
+    question: Option<Question>,
+}
+
+impl Verdict {
+    /// The policy after this wish; `None` when nothing changes.
+    pub fn next(&self) -> Option<&Policy> {
+        self.next.as_ref()
+    }
+
+    /// Whether everything locks now, once.
+    pub fn locks(&self) -> bool {
+        self.locks
+    }
+
+    /// What only a person at this device may allow.
+    pub fn question(&self) -> Option<Question> {
+        self.question
+    }
+}
+
+/// A limit that somebody wants longer. It waits for a person at this device,
+/// bound to one revision of the policy and to one wish. An answer, a change of
+/// the policy or a new valid wish ends it; a wish that is deleted or invalid
+/// leaves it standing (paragraph 65).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Question {
+    policy_rev: u64,
+    wish_rev: u64,
+    from: Limits,
+    to: Limits,
+}
+
+impl Question {
+    /// The limits in force while the question waits.
+    pub fn from(&self) -> Limits {
+        self.from
+    }
+
+    /// The limits after a yes. A limit that is not asked about is unchanged.
+    pub fn to(&self) -> Limits {
+        self.to
+    }
+
+    /// Whether the question still waits under this policy. A new valid wish is
+    /// noted in the policy, so it shows here too.
+    pub fn stands(&self, policy: &Policy) -> bool {
+        self.policy_rev == policy.rev && self.wish_rev == policy.wish && self.from == policy.limits
+    }
+}
+
+/// What a wish may do. A pure function: the same policy, wish and times always
+/// give the same verdict.
+///
+/// - A bad, deleted, older or repeated wish changes nothing.
+/// - A tighter limit acts at once, a looser one becomes a question.
+/// - A lock acts once, and never from further ahead than two clocks differ.
+pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
+    let nothing = Verdict {
+        judged: *policy,
+        next: None,
+        locks: false,
+        question: None,
+    };
+    let Some(wish) = wish.filter(|wish| wish.rev > policy.wish && wish.in_bounds()) else {
+        return nothing;
+    };
+    let Ok(mut next) = policy.raised() else {
+        return nothing;
+    };
+    next.wish = wish.rev;
+
+    let now = policy.limits;
+    let wanted = Limits {
+        idle_s: wish.idle_s.unwrap_or(now.idle_s),
+        hard_s: wish.hard_s.unwrap_or(now.hard_s),
+    };
+    next.limits = Limits {
+        idle_s: wanted.idle_s.min(now.idle_s),
+        hard_s: wanted.hard_s.min(now.hard_s),
+    };
+    let to = Limits {
+        idle_s: wanted.idle_s.max(next.limits.idle_s),
+        hard_s: wanted.hard_s.max(next.limits.hard_s),
+    };
+
+    let mut locks = false;
+    if let Some(at) = wish.lock_ms {
+        locks = at <= times.now_ms.saturating_add(CLOCKS_DIFFER_MS)
+            && at > times.last_unlock_ms
+            && at > policy.lock_seen_ms;
+        // Every request that was seen is noted, also one that did not act: it
+        // must not act later, when a clock was set back or time has passed.
+        next.lock_seen_ms = policy.lock_seen_ms.max(at);
+    }
+
+    Verdict {
+        judged: *policy,
+        next: Some(next),
+        locks,
+        question: to.looser_than(next.limits).then_some(Question {
+            policy_rev: next.rev,
+            wish_rev: wish.rev,
+            from: next.limits,
+            to,
+        }),
+    }
+}

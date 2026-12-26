@@ -5552,6 +5552,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-vault"
+version = "0.14.4"
+dependencies = [
+ "chacha20poly1305 0.11.0",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "p256",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.1",
+ "static_assertions",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-web-host"
 version = "0.14.4"
 dependencies = [
