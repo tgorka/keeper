@@ -27,7 +27,7 @@ files undo-burst --drive main --list
 ```text
 2026-05-04 10:12:07 to 2026-05-04 10:14:31
   device ann.7f20 (Ann)
-  129 deleted, 131 emptied, 24 set back to an earlier version
+  134 deleted, 130 emptied, 24 set back to an earlier version
   --device ann.7f20 --from-seq 6 --to-seq 171
 ```
 
@@ -48,7 +48,7 @@ There is no option that answers for you. `--list-to <new file>` writes the whole
 A made-up drive:
 
 ```text
-Drive main, device ann.7f20 (Ann), events 6 to 171, 2026-05-04 10:12:07.129 +02:00 to 2026-05-04 10:14:31.926 +02:00 (Europe/Warsaw).
+Drive main, device ann.7f20 (Ann), 2026-05-04 10:12:00.000 +02:00 to 2026-05-04 10:14:31.999 +02:00 (Europe/Warsaw).
 Its events there: 6 to 171.
 
 Comes back: 285 files and folders.
