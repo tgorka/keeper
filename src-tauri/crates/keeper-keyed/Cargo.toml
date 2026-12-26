@@ -11,6 +11,8 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+# When two names are one entry on a disk that tells no case apart.
+keeper-paths = { path = "../keeper-paths" }
 thiserror = { workspace = true }
 zeroize = "1.8"
 

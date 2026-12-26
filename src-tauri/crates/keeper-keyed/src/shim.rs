@@ -1,13 +1,15 @@
 //! The file layer before SQLite's own. It owns `xOpen`; every other function,
-//! and every file it lets through, is SQLite's.
+//! and every file, is SQLite's.
 
-use std::ffi::{c_int, c_void, CStr};
+use std::ffi::{c_int, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use rusqlite::ffi;
 
 use crate::judge::{self, How, Verdict};
+use crate::refusal::Why;
 use crate::told::Failed;
 
 /// SQLite's own layer, and ours. Both live as long as the process.
@@ -40,8 +42,8 @@ pub(crate) fn install() -> Result<(), Failed> {
 }
 
 /// Makes SQLite's own layer the default again and takes the shim off the list.
-// SAFETY: both pointers were set by `install` and stay valid; a connection
-// opened through the shim (in memory: no file opened yet) goes on with it.
+// SAFETY: both pointers were set by `install` and stay valid. No connection was
+// opened through the shim: before the program tells, the hook refuses each.
 #[allow(unsafe_code)]
 pub(crate) fn remove() -> Result<(), Failed> {
     done(unsafe { ffi::sqlite3_vfs_register(OWN.load(Ordering::Acquire), 1) })?;
@@ -65,13 +67,15 @@ pub(crate) fn path(name: &CStr) -> Option<&Path> {
     return name.to_str().ok().map(Path::new);
 }
 
-/// `xOpen`.
+/// `xOpen`. A refusal is an error of this very call, and SQLite has no file: one
+/// that only behaved as if it were empty would have SQLite take away the log
+/// beside the real one.
 // SAFETY: SQLite calls it as `sqlite3_vfs.xOpen`: `file` has room for
 // `szOsFile` bytes, which is what SQLite's own layer asked for; `name` is null
 // or a name `sqlite3_uri_boolean` takes, valid for the call; `out` is null or
 // takes one number. SQLite's own `xOpen` is called with SQLite's own structure
 // and otherwise what came in. After it said OK, `pMethods` holds its functions,
-// and the file is closed by them before it is given up.
+// and the file is closed by them before it is given up. No panic leaves it.
 #[allow(unsafe_code)]
 unsafe extern "C" fn open(
     _: *mut ffi::sqlite3_vfs,
@@ -80,58 +84,69 @@ unsafe extern "C" fn open(
     flags: c_int,
     out: *mut c_int,
 ) -> c_int {
-    let own = OWN.load(Ordering::Acquire);
-    let Some(own_open) = (unsafe { (*own).xOpen }) else {
-        return ffi::SQLITE_CANTOPEN;
-    };
     // SQLite closes a file whose functions are set, also after a failure.
     unsafe { (*file).pMethods = std::ptr::null() };
-    if name.is_null() {
-        // A file of SQLite's own. Its statement journal has the key; what it
-        // sorts, and its temporary tables, do not.
-        if flags & ffi::SQLITE_OPEN_SUBJOURNAL == 0 && !judge::may_spill() {
-            return ffi::SQLITE_AUTH;
-        }
-        return unsafe { own_open(own, name, file, flags, out) };
-    }
-    if flags & ffi::SQLITE_OPEN_MAIN_DB == 0 {
-        // A log or a journal: it belongs to a database that is open already.
-        return unsafe { own_open(own, name, file, flags, out) };
-    }
-    judge::forget();
-    let Some(path) = path(unsafe { CStr::from_ptr(name) }) else {
-        return ffi::SQLITE_CANTOPEN;
-    };
-    let how = How {
-        may_make: flags & ffi::SQLITE_OPEN_CREATE != 0,
-        just_made: unsafe { ffi::sqlite3_uri_boolean(name, JUST_MADE.as_ptr(), 0) } != 0,
-    };
-    let mut verdict = judge::judge(path, how);
-    if !matches!(verdict, Verdict::Refused(_)) {
-        let code = unsafe { own_open(own, name, file, flags, out) };
-        if code != ffi::SQLITE_OK {
-            return code;
-        }
-        if matches!(verdict, Verdict::Keyed(_)) && unsafe { is_plain(file) } {
-            if let Some(close) = unsafe { (*file).pMethods.as_ref() }.and_then(|m| m.xClose) {
-                unsafe { close(file) };
+    let work = || {
+        let own = OWN.load(Ordering::Acquire);
+        let Some(own_open) = (unsafe { (*own).xOpen }) else {
+            return ffi::SQLITE_CANTOPEN;
+        };
+        let let_through = || unsafe { own_open(own, name, file, flags, out) };
+        if name.is_null() {
+            // A file of SQLite's own, for what it sorts, a temporary table or the
+            // journal of a statement. It keeps them in memory unless somebody asks
+            // for a file, and most of them pass by the key.
+            if !judge::may_spill() {
+                return ffi::SQLITE_AUTH;
             }
-            verdict = judge::plain(path);
+            return let_through();
         }
-    }
-    if matches!(verdict, Verdict::Refused(_)) {
-        unsafe {
-            (*file).pMethods = &SHUT;
-            if !out.is_null() {
-                *out = flags;
+        if flags & ffi::SQLITE_OPEN_MAIN_DB == 0 {
+            // A log or a journal: it belongs to a database that is open already.
+            return let_through();
+        }
+        let Some(path) = path(unsafe { CStr::from_ptr(name) }) else {
+            return ffi::SQLITE_CANTOPEN;
+        };
+        let how = How {
+            brings_a_key: unsafe { brings_a_key(name) },
+            may_make: flags & ffi::SQLITE_OPEN_CREATE != 0,
+            just_made: unsafe { ffi::sqlite3_uri_boolean(name, JUST_MADE.as_ptr(), 0) } != 0,
+        };
+        match judge::before_opening(path, how) {
+            Verdict::Refused(why) => why.code(),
+            Verdict::Elsewhere => let_through(),
+            Verdict::Closed { new } => {
+                let code = let_through();
+                if new {
+                    judge::opened(path, code == ffi::SQLITE_OK);
+                }
+                if code != ffi::SQLITE_OK || !unsafe { is_plain(file) } {
+                    return code;
+                }
+                if let Some(close) = unsafe { (*file).pMethods.as_ref() }.and_then(|m| m.xClose) {
+                    unsafe { close(file) };
+                }
+                unsafe { (*file).pMethods = std::ptr::null() };
+                Why::PlainFile.code()
             }
         }
-    }
-    judge::remember(path, verdict);
-    ffi::SQLITE_OK
+    };
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or(ffi::SQLITE_ERROR)
 }
 
 const JUST_MADE: &CStr = c"keeper_just_made";
+
+/// Whether an address names a key: SQLCipher takes it after the hook, in place
+/// of keeper's.
+// SAFETY: `name` is a name SQLite gave `xOpen`, or one of
+// `sqlite3_db_filename`, both of which `sqlite3_uri_parameter` takes.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn brings_a_key(name: ffi::sqlite3_filename) -> bool {
+    [c"key", c"hexkey", c"textkey"]
+        .iter()
+        .any(|key| !unsafe { ffi::sqlite3_uri_parameter(name, key.as_ptr()) }.is_null())
+}
 
 /// Whether an open file begins as a plain database. Read through SQLite: to
 /// open the file a second time and close it would let go of every lock this
@@ -148,75 +163,6 @@ unsafe fn is_plain(file: *mut ffi::sqlite3_file) -> bool {
     code == ffi::SQLITE_OK && &head == PLAIN
 }
 
-/// A refused file: it is on no disk. SQLite reads the first bytes of a file as
-/// it opens it, and asks for the size of one that nobody changes, before the hook
-/// can say why it is refused; so it answers as an empty file does. Every lock and
-/// every write is refused.
-static SHUT: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
-    iVersion: 1,
-    xClose: Some(fine),
-    xRead: Some(nothing),
-    xWrite: Some(no_write),
-    xTruncate: Some(no_truncate),
-    xSync: Some(no_number),
-    xFileSize: Some(empty),
-    xLock: Some(no_number),
-    xUnlock: Some(unlock),
-    xCheckReservedLock: Some(no_answer),
-    xFileControl: Some(no_control),
-    xSectorSize: Some(sector),
-    xDeviceCharacteristics: Some(fine),
-    xShmMap: None,
-    xShmLock: None,
-    xShmBarrier: None,
-    xShmUnmap: None,
-    xFetch: None,
-    xUnfetch: None,
-};
-
-type File = *mut ffi::sqlite3_file;
-
-extern "C" fn fine(_: File) -> c_int {
-    ffi::SQLITE_OK
-}
-/// `xRead` past the end of a file: what was not read is zero.
-// SAFETY: SQLite calls it as `sqlite3_io_methods.xRead`, with room for `length`
-// bytes at `into`.
-#[allow(unsafe_code)]
-unsafe extern "C" fn nothing(_: File, into: *mut c_void, length: c_int, _: i64) -> c_int {
-    unsafe { std::ptr::write_bytes(into.cast::<u8>(), 0, usize::try_from(length).unwrap_or(0)) };
-    ffi::SQLITE_IOERR_SHORT_READ
-}
-extern "C" fn no_write(_: File, _: *const c_void, _: c_int, _: i64) -> c_int {
-    ffi::SQLITE_AUTH
-}
-extern "C" fn no_truncate(_: File, _: i64) -> c_int {
-    ffi::SQLITE_AUTH
-}
-extern "C" fn no_number(_: File, _: c_int) -> c_int {
-    ffi::SQLITE_AUTH
-}
-/// `xFileSize`: no byte.
-// SAFETY: SQLite calls it as `sqlite3_io_methods.xFileSize`, with a place for
-// one number.
-#[allow(unsafe_code)]
-unsafe extern "C" fn empty(_: File, size: *mut i64) -> c_int {
-    unsafe { *size = 0 };
-    ffi::SQLITE_OK
-}
-extern "C" fn unlock(_: File, _: c_int) -> c_int {
-    ffi::SQLITE_OK
-}
-extern "C" fn no_answer(_: File, _: *mut c_int) -> c_int {
-    ffi::SQLITE_AUTH
-}
-extern "C" fn no_control(_: File, _: c_int, _: *mut c_void) -> c_int {
-    ffi::SQLITE_NOTFOUND
-}
-extern "C" fn sector(_: File) -> c_int {
-    4096
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,7 +177,12 @@ mod tests {
             .into_owned()
     }
 
-    /// Never protected: SQLite's own layer, no shim in the path.
+    /// Whether SQLite has the shim on its list: one it does not know is refused.
+    fn is_listed() -> bool {
+        rusqlite::Connection::open("file:/x?mode=memory&vfs=keeper-keyed").is_ok()
+    }
+
+    /// Never protected: SQLite's own layer, and no shim to be found.
     #[test]
     fn off_there_is_no_shim() {
         let own = default_layer();
@@ -240,13 +191,6 @@ mod tests {
         untold.never_protected().expect("told");
         assert_eq!(default_layer(), own);
         assert_ne!(own, "keeper-keyed");
-        let shim = is_listed("keeper-keyed");
-        assert!(!shim, "the shim is still on the list");
-    }
-
-    /// Whether SQLite still has a layer of this name on its list.
-    fn is_listed(name: &str) -> bool {
-        let address = format!("file:/x?vfs={name}&mode=memory");
-        rusqlite::Connection::open(address).is_ok()
+        assert!(!is_listed());
     }
 }

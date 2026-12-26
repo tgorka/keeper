@@ -48,7 +48,9 @@ fn nothing_opens_before_the_program_has_told() {
         assert_eq!(refusal(&error), Some(Why::Untold));
     }
     assert!(files(&home.data).is_empty() && files(&home.outside).is_empty());
-    Connection::open_in_memory().expect("in memory is nobody's data");
+    // In memory too: it would keep a file layer that is taken away again.
+    let error = Connection::open_in_memory().expect_err("refused");
+    assert_eq!(refusal(&error), Some(Why::Untold));
     untold.never_protected().expect("told");
     fill(&home.data.join("keeper.db"), 1);
 }
@@ -90,6 +92,16 @@ fn without_a_key_is_locked(home: &Home, expected: Standing) {
     fill(&home.outside.join("a.db"), 1);
 }
 
+/// A core database too short to be one says nothing of protection. SQLite has
+/// its own words for it, as it has today.
+#[test]
+fn a_core_database_of_a_few_bytes_locks_nobody() {
+    let home = Home::new();
+    std::fs::write(home.data.join("keeper.db"), b"not much").expect("written");
+    let told = begin().expect("begun").without_a_key(&[home.device()]);
+    assert_eq!(told.expect("told"), Standing::Nothing);
+}
+
 #[test]
 fn the_latch_alone_locks_a_program_without_a_vault() {
     let home = Home::new();
@@ -116,10 +128,10 @@ fn a_folder_that_does_not_say_locks_a_program_without_a_vault() {
     std::fs::create_dir(&folder).expect("a folder");
     let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
     mode(0).expect("shut");
-    // Whoever may read everything is told, and there is nothing.
-    if std::fs::read_dir(&folder).is_ok() {
-        return;
-    }
+    assert!(
+        std::fs::read_dir(&folder).is_err(),
+        "run this as another user than root"
+    );
     let told = begin().expect("begun").without_a_key(&[home.device()]);
     mode(0o700).expect("open again");
     assert_eq!(told.expect("told"), Standing::Unknown);

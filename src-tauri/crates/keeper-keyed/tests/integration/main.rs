@@ -2,6 +2,7 @@
 //! every test here needs a process of its own: cargo-nextest gives it one,
 //! plain `cargo test` does not.
 
+mod astray;
 mod closed;
 mod never;
 mod refused;

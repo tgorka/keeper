@@ -167,8 +167,42 @@ fn an_installation_may_begin_protected() {
     ));
     keyed.unlock(key(1), Core::FirstStart).expect("open");
     fill(&home.data.join("keeper.db"), 1);
-    assert!(matches!(
-        keyed.unlock(key(1), Core::MustBeThere),
-        Err(Failed::Core { .. } | Failed::OpenAlready)
-    ));
+    fill(&home.data.join("wire/state.db"), 1);
+    let error = keyed.unlock(key(1), Core::MustBeThere).expect_err("open");
+    assert!(matches!(error, Failed::OpenAlready), "{error}");
+}
+
+/// Nothing to prove a key on: any would do.
+#[test]
+fn without_a_core_database_no_key_is_proven() {
+    let home = Home::new();
+    let device = keeper_keyed::Device::new(&home.data, &[]);
+    let keyed = begin().expect("begun").locked(&device).expect("told");
+    let error = keyed
+        .unlock(key(1), Core::MustBeThere)
+        .expect_err("refused");
+    assert!(matches!(error, Failed::NoCore), "{error}");
+}
+
+/// A core database that is a link to a plain one elsewhere opens with any key.
+#[cfg(unix)]
+#[test]
+fn a_core_database_that_leads_elsewhere_proves_no_key() {
+    let home = Home::new();
+    let elsewhere = home.outside.join("plain.db");
+    fill(&elsewhere, 1);
+    let keyed = home.opened();
+    keyed.lock();
+    for path in home.core() {
+        std::fs::remove_file(&path).expect("gone");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("a link");
+    }
+    for core in [Core::MustBeThere, Core::FirstStart] {
+        let error = keyed.unlock(key(2), core).expect_err("refused");
+        let plain = Why::PlainFile;
+        assert!(
+            matches!(error, Failed::Core { why, .. } if why == plain),
+            "{error}"
+        );
+    }
 }

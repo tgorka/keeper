@@ -1,11 +1,13 @@
 //! The hook SQLite calls for every connection of this process.
 
 use std::ffi::{c_char, c_int, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use rusqlite::{auto_extension, ffi};
 
-use crate::judge::{self, Verdict};
+use crate::judge;
 use crate::key::Key;
+use crate::refusal::Why;
 use crate::shim;
 use crate::told::Failed;
 
@@ -26,35 +28,41 @@ pub(crate) fn remove() {
 // connection, which outlives the call, and a place for a message that SQLite
 // frees with `sqlite3_free`. `sqlite3_db_filename` gives null or a string that
 // lives as long as the connection. The message is made by `sqlite3_mprintf`
-// from a format with one string and that string.
+// from a format with one string and that string. No panic leaves it.
 #[allow(unsafe_code)]
 unsafe extern "C" fn on_open(
     db: *mut ffi::sqlite3,
     message: *mut *mut c_char,
     _: *const ffi::sqlite3_api_routines,
 ) -> c_int {
-    let name = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
-    if name.is_null() {
-        return ffi::SQLITE_OK;
-    }
-    let name = unsafe { CStr::from_ptr(name) };
-    // In memory, or a temporary one, which `temp_store` keeps in memory.
-    if name.is_empty() {
-        return ffi::SQLITE_OK;
-    }
-    let Some(file) = shim::path(name) else {
-        return ffi::SQLITE_CANTOPEN;
+    let judged = || -> Result<c_int, Why> {
+        let name = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
+        // In memory, or a temporary one, which `temp_store` keeps in memory.
+        if name.is_null() || unsafe { CStr::from_ptr(name) }.is_empty() {
+            return match judge::may_open_in_memory() {
+                true => Ok(ffi::SQLITE_OK),
+                false => Err(Why::Untold),
+            };
+        }
+        let Some(file) = shim::path(unsafe { CStr::from_ptr(name) }) else {
+            return Ok(ffi::SQLITE_CANTOPEN);
+        };
+        let given =
+            judge::for_connection(file, unsafe { shim::brings_a_key(name) }, |key| unsafe {
+                give(db, key)
+            })?;
+        Ok(given.unwrap_or(ffi::SQLITE_OK))
     };
-    match judge::recall(file) {
-        Verdict::Elsewhere => ffi::SQLITE_OK,
-        Verdict::Keyed(key) => unsafe { give(db, &key) },
-        Verdict::Refused(refused) => {
-            if let Ok(said) = CString::new(refused.to_string()) {
+    let refused = || match judged() {
+        Ok(code) => code,
+        Err(why) => {
+            if let Ok(said) = CString::new(why.sentence()) {
                 unsafe { *message = ffi::sqlite3_mprintf(c"%s".as_ptr(), said.as_ptr()) };
             }
-            ffi::SQLITE_AUTH
+            why.code()
         }
-    }
+    };
+    catch_unwind(AssertUnwindSafe(refused)).unwrap_or(ffi::SQLITE_ERROR)
 }
 
 /// The key, and the format it is for: a later SQLCipher has another default.

@@ -1,7 +1,12 @@
-//! Why an opening is refused, in keeper's words.
+//! Why an opening is refused.
 
-/// The reasons. Each reaches the caller as SQLite's `SQLITE_AUTH`, which no
-/// store of keeper's takes for damage.
+use std::ffi::c_int;
+
+use rusqlite::ffi::SQLITE_AUTH;
+
+/// The reasons. SQLite carries each to the caller as an extended code of
+/// `SQLITE_AUTH`, which no store of keeper's takes for damage. SQLite's own
+/// words for it are "authorization denied"; keeper's are [`Why::sentence`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// The program opened a database before it said how the data stands.
@@ -16,14 +21,18 @@ pub enum Why {
     CoreMissing,
     /// A plain database among closed ones.
     PlainFile,
+    /// The address brings a key of its own, which SQLCipher would take in place
+    /// of keeper's.
+    KeyInAddress,
 }
 
-const ALL: [Why; 5] = [
+const ALL: [Why; 6] = [
     Why::Untold,
     Why::Locked,
     Why::EmptyFile,
     Why::CoreMissing,
     Why::PlainFile,
+    Why::KeyInAddress,
 ];
 
 impl Why {
@@ -34,7 +43,22 @@ impl Why {
             Self::EmptyFile => "a database of keeper's is empty, and it was not made just now",
             Self::CoreMissing => "a database that keeper cannot do without is missing",
             Self::PlainFile => "a database is not protected, while keeper's data on this device is",
+            Self::KeyInAddress => "a database of keeper's was opened with a key of somebody else's",
         }
+    }
+
+    /// SQLite's code for it. SQLite itself has one extended code of
+    /// `SQLITE_AUTH`, number 1; keeper's begin at 75, 0x4b, for a K.
+    pub(crate) const fn code(self) -> c_int {
+        let number = match self {
+            Self::Untold => 75,
+            Self::Locked => 76,
+            Self::EmptyFile => 77,
+            Self::CoreMissing => 78,
+            Self::PlainFile => 79,
+            Self::KeyInAddress => 80,
+        };
+        SQLITE_AUTH | number << 8
     }
 }
 
@@ -44,31 +68,8 @@ impl std::fmt::Display for Why {
     }
 }
 
-/// A reason and the store it is about, named as [`crate::device::said`] does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Refused {
-    pub why: Why,
-    pub store: Option<String>,
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.store {
-            Some(store) => write!(f, "{}: {store}", self.why),
-            None => write!(f, "{}", self.why),
-        }
-    }
-}
-
-/// The reason in `error`, where it is one of this crate's. SQLite puts words of
-/// its own before keeper's, so a program that shows one to a person asks here.
+/// The reason in `error`, where it is one of this crate's.
 pub fn refusal(error: &rusqlite::Error) -> Option<Why> {
-    match error {
-        rusqlite::Error::SqliteFailure(code, Some(said))
-            if code.extended_code == rusqlite::ffi::SQLITE_AUTH =>
-        {
-            ALL.into_iter().find(|why| said.contains(why.sentence()))
-        }
-        _ => None,
-    }
+    let code = error.sqlite_error()?.extended_code;
+    ALL.into_iter().find(|why| why.code() == code)
 }

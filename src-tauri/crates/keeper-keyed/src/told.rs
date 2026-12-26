@@ -3,7 +3,7 @@
 use std::ffi::c_int;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use crate::address;
 use crate::device::{Device, Root};
 use crate::engine::{self, Versions};
-use crate::judge::{self, Open, State, STATE};
+use crate::judge::{self, Held, Open, State, HELD};
 use crate::key::Key;
 use crate::look::Standing;
 use crate::refusal::{refusal, Why};
@@ -40,10 +40,16 @@ pub enum Failed {
     /// Other core databases open with this key, and this one does not.
     #[error("a database is damaged or closed with another key: {0}")]
     CoreRefused(&'static str),
+    /// Without one there is nothing to prove a key on.
+    #[error("no database is named that has to be there")]
+    NoCore,
     #[error("a database could not be read (SQLite's code {code}): {store}")]
     CoreUnread { store: &'static str, code: c_int },
     #[error("the data is open already")]
     OpenAlready,
+    /// It was locked while the key was being proven. The lock holds.
+    #[error("keeper's data was locked meanwhile")]
+    LockedMeanwhile,
 }
 
 impl Failed {
@@ -73,13 +79,29 @@ pub fn begin() -> Result<Untold, Failed> {
     Ok(Untold(()))
 }
 
-/// A program that has not told yet. Each way to tell uses it up.
+/// A program that has not told yet. It tells once; a try that failed has told
+/// nothing, and may be made again.
 #[must_use = "no database file opens until the program tells how its data stands"]
 #[derive(Debug)]
 pub struct Untold(());
 
-fn tell(state: State) {
-    *STATE.write().unwrap_or_else(PoisonError::into_inner) = state;
+fn held() -> RwLockWriteGuard<'static, Held> {
+    HELD.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn tell(held: &mut Held, state: State) {
+    held.told += 1;
+    held.state = state;
+}
+
+/// Tells for the first time, and only then.
+fn tell_first(state: State) -> Result<(), Failed> {
+    let mut held = held();
+    if !matches!(held.state, State::Untold) {
+        return Err(Failed::Twice);
+    }
+    tell(&mut held, state);
+    Ok(())
 }
 
 fn root(device: &Device) -> Result<Root, Failed> {
@@ -89,17 +111,18 @@ fn root(device: &Device) -> Result<Root, Failed> {
 impl Untold {
     /// Protection was never switched on here. SQLite's own file layer is the
     /// default again and no hook is left.
-    pub fn never_protected(self) -> Result<(), Failed> {
-        shim::remove()?;
+    pub fn never_protected(&self) -> Result<(), Failed> {
+        // In this order an opening that comes meanwhile is let through by
+        // whatever still stands.
+        tell_first(State::Never)?;
         hook::remove();
-        tell(State::Never);
-        Ok(())
+        shim::remove()
     }
 
     /// The data is closed, and the caller may get the key later.
-    pub fn locked(self, device: &Device) -> Result<Keyed, Failed> {
+    pub fn locked(&self, device: &Device) -> Result<Keyed, Failed> {
         let root = root(device)?;
-        tell(State::Locked(vec![root.clone()]));
+        tell_first(State::Locked(vec![root.clone()]))?;
         Ok(Keyed { root })
     }
 
@@ -107,7 +130,7 @@ impl Untold {
     /// protection stands in one of `devices`, or where that cannot be told;
     /// never protected on a clear no alone. A directory that is not there holds
     /// nothing.
-    pub fn without_a_key(self, devices: &[Device]) -> Result<Standing, Failed> {
+    pub fn without_a_key(&self, devices: &[Device]) -> Result<Standing, Failed> {
         let mut answer = Standing::Nothing;
         let mut roots = Vec::new();
         for device in devices {
@@ -121,7 +144,7 @@ impl Untold {
         }
         match answer {
             Standing::Nothing => self.never_protected()?,
-            Standing::Something | Standing::Unknown => tell(State::Locked(roots)),
+            Standing::Something | Standing::Unknown => tell_first(State::Locked(roots))?,
         }
         Ok(answer)
     }
@@ -131,10 +154,8 @@ impl Untold {
 /// store that would make a damaged file anew asks: here a refusal may mean
 /// another key, and nothing is made anew unless a person says so.
 pub fn is_protected() -> bool {
-    matches!(
-        STATE.read().as_deref(),
-        Ok(State::Locked(_) | State::Open(_))
-    )
+    let held = HELD.read().unwrap_or_else(PoisonError::into_inner);
+    !matches!(held.state, State::Untold | State::Never)
 }
 
 /// Whether the core databases have to be there already.
@@ -152,8 +173,8 @@ pub struct Keyed {
     root: Root,
 }
 
-/// How long [`Keyed::lock`] waits for openings under way. One takes far less
-/// than a millisecond.
+/// How long [`Keyed::lock`] waits for openings that have made their file. One
+/// takes far less than a millisecond.
 const UNDER_WAY: Duration = Duration::from_secs(2);
 
 /// How often a core database is looked at before the key is refused, and the
@@ -167,21 +188,29 @@ impl Keyed {
     /// with the error of a damaged file. Until then, and after a failure, the
     /// data stays locked, and no file is changed.
     pub fn unlock(&self, key: Key, core: Core) -> Result<(), Failed> {
-        let open = Open {
+        let told = held().told;
+        let open = Arc::new(Open {
             root: self.root.clone(),
-            key: Arc::new(key),
+            key,
             may_begin: core == Core::FirstStart,
-        };
+        });
         self.prove(&open)?;
-        let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*state, State::Open(_)) {
-            return Err(Failed::OpenAlready);
+        let mut held = held();
+        match held.state {
+            State::Locked(_) if held.told == told => {}
+            State::Open(_) => return Err(Failed::OpenAlready),
+            _ => return Err(Failed::LockedMeanwhile),
         }
-        *state = State::Open(open);
+        // Nobody else has it: it was proven on this thread alone.
+        let open = Arc::into_inner(open).ok_or(Failed::LockedMeanwhile)?;
+        tell(&mut held, State::Open(open));
         Ok(())
     }
 
-    fn prove(&self, open: &Open) -> Result<(), Failed> {
+    fn prove(&self, open: &Arc<Open>) -> Result<(), Failed> {
+        if !open.may_begin && self.root.core().next().is_none() {
+            return Err(Failed::NoCore);
+        }
         let mut fits = false;
         let mut refused = None;
         for (store, path) in self.root.core() {
@@ -195,10 +224,17 @@ impl Keyed {
                 let why = Why::CoreMissing;
                 return Err(Failed::Core { why, store });
             }
-            let looked = judge::proving(open.clone(), || looked_at(&path));
-            let Err(error) = looked else {
-                fits = true;
-                continue;
+            let looked = judge::proving(open, || looked_at(&path));
+            let error = match looked {
+                Ok(true) => {
+                    fits = true;
+                    continue;
+                }
+                Ok(false) => {
+                    let why = Why::PlainFile;
+                    return Err(Failed::Core { why, store });
+                }
+                Err(error) => error,
             };
             if let Some(why) = refusal(&error) {
                 return Err(Failed::Core { why, store });
@@ -216,19 +252,34 @@ impl Keyed {
         }
     }
 
-    /// Wipes the key. From here on no connection opens, and one that was being
-    /// opened is open or refused when this returns. What is open stays open and
-    /// has its own copy of the key: to close it is the caller's.
+    /// Wipes the key. From here on no connection opens, and an unlock under way
+    /// fails. A connection that was being opened is open or refused when this
+    /// returns. What is open stays open and has SQLCipher's own copy of the key:
+    /// to close it is the caller's.
     pub fn lock(&self) {
-        let before = {
-            let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-            std::mem::replace(&mut *state, State::Locked(vec![self.root.clone()]))
-        };
-        if let State::Open(open) = before {
-            let began = Instant::now();
-            while Arc::strong_count(&open.key) > 1 && began.elapsed() < UNDER_WAY {
-                std::thread::sleep(Duration::from_millis(1));
+        {
+            let mut held = held();
+            let root = || vec![self.root.clone()];
+            let before = std::mem::replace(&mut held.state, State::Locked(root()));
+            held.told += 1;
+            match before {
+                State::Open(open) => held.state = State::Closing(open),
+                // Somebody else is at it: its end is waited for below.
+                State::Closing(open) => held.state = State::Closing(open),
+                _ => return,
             }
+        }
+        // An opening that has made its file has its key yet, or the file would
+        // stay behind empty.
+        let began = Instant::now();
+        while judge::is_under_way() && began.elapsed() < UNDER_WAY {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut held = held();
+        if matches!(held.state, State::Closing(_)) {
+            // The one key goes here, and is wiped.
+            tell(&mut held, State::Locked(vec![self.root.clone()]));
+            judge::forget_files();
         }
     }
 }
@@ -236,16 +287,17 @@ impl Keyed {
 /// Reads the first page of the database at `path` without a trace: read-only
 /// and as a file nobody changes, so SQLite takes no lock, sees no log and makes
 /// no file.
-fn looked_at(path: &Path) -> rusqlite::Result<()> {
+fn looked_at(path: &Path) -> rusqlite::Result<bool> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let look = || {
-        Connection::open_with_flags(address(path, "immutable"), flags)?.query_row(
-            "PRAGMA schema_version",
-            [],
-            |_| Ok(()),
-        )
+        let db = Connection::open_with_flags(address(path, "immutable"), flags)?;
+        db.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+        // A link that leads out of the data directory opens without the key,
+        // and proves nothing.
+        db.query_row("PRAGMA cipher_status", [], |row| row.get::<_, String>(0))
+            .map(|status| status == "1")
     };
     for _ in 1..LOOKS {
         match look() {
@@ -256,4 +308,78 @@ fn looked_at(path: &Path) -> rusqlite::Result<()> {
         }
     }
     look()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::judge::{How, Verdict};
+
+    fn key() -> Key {
+        Key::raw(format!("x'{}'", "11".repeat(32)).into()).expect("a key")
+    }
+
+    /// `lock` waits for an opening that has made its file and has no key yet,
+    /// and the key is there for it; for no other.
+    #[test]
+    fn a_lock_waits_for_a_file_that_is_being_made() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let (new, other) = (real.join("a.db"), real.join("b.db"));
+        let how = How {
+            brings_a_key: false,
+            may_make: true,
+            just_made: false,
+        };
+        let asked = |file: &Path| judge::for_connection(file, false, |_| ());
+        // What the shim does until the hook runs.
+        assert_eq!(
+            judge::before_opening(&new, how),
+            Verdict::Closed { new: true }
+        );
+        std::fs::write(&new, b"").expect("made");
+        judge::opened(&new, true);
+        std::thread::scope(|scope| {
+            let locking = scope.spawn(|| keyed.lock());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!locking.is_finished(), "it did not wait");
+            let locked = Verdict::Refused(Why::Locked);
+            assert_eq!(judge::before_opening(&other, how), locked);
+            assert_eq!(asked(&other), Err(Why::Locked));
+            assert_eq!(asked(&new), Ok(Some(())));
+            locking.join().expect("ends");
+        });
+        assert_eq!(asked(&new), Err(Why::Locked));
+    }
+
+    /// Whatever ends a proof, the thread goes back to what the program told.
+    #[test]
+    fn a_proof_that_panics_leaves_no_key_behind() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let _keyed = begin().expect("begun").locked(&device).expect("told");
+        let open = Arc::new(Open {
+            root: Root::of(&device).expect("there"),
+            key: key(),
+            may_begin: true,
+        });
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            judge::proving(&open, || panic!("in the middle of it"));
+        }));
+        assert!(ended.is_err());
+        let file = std::fs::canonicalize(dir.path())
+            .expect("there")
+            .join("a.db");
+        assert_eq!(
+            judge::for_connection(&file, false, |_| ()),
+            Err(Why::Locked)
+        );
+        assert!(
+            Arc::into_inner(open).is_some(),
+            "somebody still has the key"
+        );
+    }
 }

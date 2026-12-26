@@ -7,11 +7,12 @@ use std::path::Path;
 use crate::device::Device;
 use crate::shim::PLAIN;
 
-/// The folder of the vault's files, below the data directory.
+/// The folder of the envelope, below the data directory. The latch lies in a
+/// folder of its own beside it ([`Device::latch`]): put back to an earlier day,
+/// the data directory alone does not take the latch along.
 pub const PROTECTION: &str = "protection";
 
-/// The vault's files there: the envelope and the latch, each with the one
-/// before it.
+/// The vault's files: the envelope and the latch, each with the one before it.
 pub const PROTECTION_FILES: [&str; 4] =
     ["envelope", "envelope.previous", "latch", "latch.previous"];
 
@@ -31,6 +32,13 @@ impl Standing {
     /// locks this process has on it.
     pub(crate) fn of(device: &Device) -> Self {
         let mut answer = vault(&device.dir.join(PROTECTION));
+        // Nobody can say where the latch is: nobody can say that there is none.
+        let latch = device
+            .latch()
+            .map_or(Self::Unknown, |folder| vault(&folder));
+        if answer != Self::Something && latch != Self::Nothing {
+            answer = latch;
+        }
         for name in device.core {
             if answer == Self::Something {
                 break;
@@ -62,11 +70,13 @@ fn vault(folder: &Path) -> Standing {
     Standing::Nothing
 }
 
-/// An empty database is no sign: a plain SQLite makes one and fills it later.
+/// A file too short for the first bytes of a database is no sign of anything: a
+/// plain SQLite makes an empty one and fills it later, and says itself what is
+/// wrong with any other.
 fn database(path: &Path) -> Standing {
     let mut head = [0_u8; 16];
     let read = std::fs::File::open(path).and_then(|mut file| {
-        if file.metadata()?.len() == 0 {
+        if file.metadata()?.len() < 16 {
             return Ok(false);
         }
         file.read_exact(&mut head).map(|()| true)

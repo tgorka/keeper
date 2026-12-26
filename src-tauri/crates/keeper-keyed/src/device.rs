@@ -1,6 +1,9 @@
 //! What is "below the data directory": the folder itself, not its spelling.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+use keeper_paths::names::same_entry_folded;
 
 /// A data directory, and the databases that are always there on a protected
 /// device.
@@ -18,6 +21,38 @@ impl Device {
             dir: dir.into(),
             core,
         }
+    }
+}
+
+impl Device {
+    /// Where the latch lies: `<data directory>.latch`, beside the real data
+    /// directory and never beside a link to it, or each spelling would have a
+    /// latch of its own.
+    pub fn latch(&self) -> std::io::Result<PathBuf> {
+        let mut beside = real(&self.dir)?.into_os_string();
+        beside.push(LATCH);
+        Ok(beside.into())
+    }
+}
+
+/// What the latch's folder adds to the data directory's name.
+pub const LATCH: &str = ".latch";
+
+/// `dir` with its links followed. What of it is not there yet has none, and is
+/// added as it is written.
+fn real(dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    match std::fs::canonicalize(&dir) {
+        // A link that leads nowhere is there, and nobody can say where to.
+        Err(error)
+            if error.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(&dir).is_err() =>
+        {
+            match (dir.parent(), dir.file_name()) {
+                (Some(parent), Some(name)) => Ok(real(parent)?.join(name)),
+                _ => Err(error),
+            }
+        }
+        found => found,
     }
 }
 
@@ -53,9 +88,9 @@ fn spelled(path: PathBuf) -> PathBuf {
 }
 
 impl Root {
-    /// `device` as it stands. The directory is there.
+    /// `device` as it stands, also where its directory is still to be made.
     pub fn of(device: &Device) -> std::io::Result<Self> {
-        let dir = std::fs::canonicalize(&device.dir)?;
+        let dir = real(&device.dir)?;
         Ok(Self {
             id: id(&dir),
             dir: spelled(dir),
@@ -82,29 +117,83 @@ impl Root {
         self.core.iter().map(|name| (*name, self.dir.join(name)))
     }
 
-    /// Whether `rest`, a place inside, is a core database.
+    /// Whether `rest`, a place inside, is a core database, under any name that
+    /// is the same one on a disk that tells no case apart.
     pub fn is_core(&self, rest: &Path) -> bool {
-        self.core.iter().any(|name| Path::new(name) == rest)
+        self.core.iter().any(|name| {
+            let mut parts = rest.components();
+            name.split('/').all(|part| {
+                let found = parts.next().and_then(|found| found.as_os_str().to_str());
+                found.is_some_and(|found| same_entry_folded(found, part))
+            }) && parts.next().is_none()
+        })
     }
 }
 
-/// What a store may be called in an error or a log. The names of a domain and a
-/// person stand in many a file's name, so only the names keeper itself gives
-/// are said, and of any other its ending.
-pub(crate) fn said(rest: &Path) -> String {
-    const OURS: [&str; 5] = [
-        "keeper.db",
-        "archive.db",
-        "wire/state.db",
-        "a2ui/a2ui.db",
-        "agents.db",
-    ];
-    if let Some(ours) = OURS.iter().find(|ours| Path::new(ours) == rest) {
-        return (*ours).to_owned();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_core_database_is_known_by_every_name_a_mac_gives_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let core = &["keeper.db", "wire/state.db"];
+        let root = Root::of(&Device::new(dir.path(), core)).expect("there");
+        // The last begins with the sign for degrees Kelvin.
+        for name in [
+            "keeper.db",
+            "Keeper.DB",
+            "WIRE/State.db",
+            "\u{212a}eeper.db",
+        ] {
+            assert!(root.is_core(Path::new(name)), "{name}");
+        }
+        for name in [
+            "state.db",
+            "wire",
+            "wire/state.db/x",
+            "keeper.db-wal",
+            "a/keeper.db",
+        ] {
+            assert!(!root.is_core(Path::new(name)), "{name}");
+        }
     }
-    let ending = rest.extension().and_then(|ending| ending.to_str());
-    match ending.filter(|ending| ending.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
-        Some(ending) => format!("a *.{ending} file"),
-        None => "a file".to_owned(),
+
+    /// The folder itself counts: here it has another name by now, as it has
+    /// under a bind mount or in another case on a Mac.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_known_by_itself_under_another_name() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let (data, moved) = (dir.path().join("data"), dir.path().join("moved"));
+        std::fs::create_dir_all(data.join("wire")).expect("made");
+        let root = Root::of(&Device::new(&data, &[])).expect("there");
+        std::fs::rename(&data, &moved).expect("moved");
+        let inside = moved.join("wire/state.db");
+        assert_eq!(root.inside(&inside), Some(Path::new("wire/state.db")));
+        assert_eq!(root.inside(&dir.path().join("a.db")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_spelling_of_a_directory_has_one_latch() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = dir.path().canonicalize().expect("there").join("data");
+        let latch = data.with_file_name("data.latch");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).expect("a link");
+        let of = |dir: PathBuf| Device::new(dir, &[]).latch();
+        // Also before the directory is made.
+        for made in [false, true] {
+            if made {
+                std::fs::create_dir(&data).expect("made");
+                std::os::unix::fs::symlink(&data, dir.path().join("other")).expect("a link");
+                assert_eq!(of(dir.path().join("other")).expect("told"), latch);
+            }
+            assert_eq!(of(link.join("data")).expect("told"), latch);
+            assert_eq!(of(data.clone()).expect("told"), latch);
+        }
+        std::fs::remove_dir(&data).expect("gone");
+        assert!(of(dir.path().join("other")).is_err(), "it leads nowhere");
     }
 }

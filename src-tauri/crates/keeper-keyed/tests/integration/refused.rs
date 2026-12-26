@@ -55,10 +55,10 @@ fn who_is_let_in_is_settled_before_the_file_is_read() {
         std::fs::set_permissions(&path, mode).expect("set");
     };
     mode(0);
-    // Whoever may read everything learns nothing here.
-    if std::fs::File::open(&path).is_ok() {
-        return;
-    }
+    assert!(
+        std::fs::File::open(&path).is_err(),
+        "run this as another user than root"
+    );
     let looked = format!("file:{}?immutable=1", path.display());
     for name in [path.display().to_string(), looked] {
         let touched = Connection::open(&name).expect_err("not readable");
@@ -134,22 +134,41 @@ fn a_missing_core_database_is_damage() {
 }
 
 #[test]
-fn a_plain_database_among_closed_ones_is_refused_by_name() {
+fn a_plain_database_among_closed_ones_is_refused() {
     let home = Home::new();
     let elsewhere = home.data.join("archive.db");
-    let named = home.data.join("a-domain.a-person.search");
     fill(&elsewhere, 3);
-    fill(&named, 3);
     let _keyed = home.opened();
     let before = files(&home.data);
-    for (path, name) in [(&elsewhere, "archive.db"), (&named, "a *.search file")] {
-        let error = Connection::open(path).expect_err("refused");
-        assert_eq!(refusal(&error), Some(Why::PlainFile));
-        let said = error.to_string();
-        assert!(said.ends_with(name), "{said}");
-        assert!(!said.contains("person"), "{said}");
-    }
+    let error = Connection::open(&elsewhere).expect_err("refused");
+    assert_eq!(refusal(&error), Some(Why::PlainFile));
     assert!(before == files(&home.data), "something changed");
+}
+
+/// SQLCipher takes a key out of an address after the hook gave keeper's.
+#[test]
+fn an_address_with_a_key_of_its_own_is_refused() {
+    let home = Home::new();
+    let _keyed = home.opened();
+    let other = "22".repeat(32);
+    for (name, key) in [
+        ("a.db", "key=another".to_owned()),
+        ("b.db", format!("hexkey={other}")),
+        ("c.db", "textkey=another".to_owned()),
+        ("d.db", "vfs=unix&key=another".to_owned()),
+        ("keeper.db", "key=another".to_owned()),
+    ] {
+        let path = home.data.join(name);
+        let address = format!("file:{}?{key}", path.display());
+        assert_eq!(why(address), Some(Why::KeyInAddress), "{name}");
+        // Past the shim SQLite has made the file before the hook runs.
+        if !key.starts_with("vfs") && name != "keeper.db" {
+            assert!(!path.exists(), "{name}");
+        }
+    }
+    // Elsewhere it is nobody's business.
+    let address = format!("file:{}?key=another", home.outside.join("a.db").display());
+    fill(address.as_ref(), 1);
 }
 
 /// What is said holds no path and no key, and nothing goes to stderr but what
@@ -193,10 +212,33 @@ fn nothing_is_said_beside_the_error() {
     assert!(said.trim().is_empty(), "{said}");
 }
 
+/// At the very first start nobody has made the data directory.
 #[test]
-fn a_program_that_cannot_find_its_directory_is_told_so() {
+fn a_directory_that_is_still_to_be_made_is_locked_too() {
     let home = Home::new();
-    let device = keeper_keyed::Device::new(home.data.join("not there"), &["keeper.db"]);
-    let error = begin().expect("begun").locked(&device).expect_err("told");
-    assert!(!error.to_string().contains("not there"), "{error}");
+    let data = home.outside.join("later/data");
+    let device = keeper_keyed::Device::new(&data, &["keeper.db"]);
+    let keyed = begin().expect("begun").locked(&device).expect("told");
+    std::fs::create_dir_all(&data).expect("made");
+    assert_eq!(why(data.join("keeper.db")), Some(Why::Locked));
+    keyed.unlock(key(1), Core::FirstStart).expect("open");
+    fill(&data.join("keeper.db"), 1);
+    crate::support::nothing_plain(&data);
+}
+
+/// What failed has told nothing: the program may try again.
+#[cfg(unix)]
+#[test]
+fn a_try_that_failed_does_not_use_up_the_telling() {
+    let home = Home::new();
+    let nowhere = home.outside.join("link");
+    std::os::unix::fs::symlink(home.outside.join("gone"), &nowhere).expect("a link");
+    let untold = begin().expect("begun");
+    let device = keeper_keyed::Device::new(&nowhere, &["keeper.db"]);
+    let error = untold.locked(&device).expect_err("nobody can say where");
+    assert!(!error.to_string().contains("link"), "{error}");
+    assert_eq!(why(home.data.join("a.db")), Some(Why::Untold));
+    untold.locked(&home.device()).expect("told");
+    assert_eq!(why(home.data.join("a.db")), Some(Why::Locked));
+    assert!(untold.locked(&home.device()).is_err(), "told twice");
 }

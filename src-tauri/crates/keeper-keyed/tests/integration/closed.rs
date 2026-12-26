@@ -125,6 +125,36 @@ fn nothing_temporary_reaches_the_disk() {
         .expect("in memory again");
 }
 
+/// The journal of one statement stays in memory with the rest, however long.
+#[test]
+fn a_long_statement_is_taken_back_without_the_disk() {
+    let home = Home::new();
+    let _keyed = home.opened();
+    let db = Connection::open(home.data.join("a.db")).expect("opens");
+    db.execute_batch(
+        "CREATE TABLE u (n INTEGER PRIMARY KEY, body TEXT UNIQUE);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5000)
+         INSERT INTO u SELECT n, 'PLAINMARKER ' || n || ' written by hand' FROM c;
+         BEGIN; UPDATE u SET body = body || '.';",
+    )
+    .expect("written");
+    // The last row meets the first, after thousands were changed.
+    db.execute_batch(
+        "UPDATE u SET body = CASE n WHEN 5000 THEN 'same' WHEN 1 THEN 'same' ELSE body || ',' END",
+    )
+    .expect_err("two are the same");
+    let whole: i64 = db
+        .query_row(
+            "SELECT count(*) FROM u WHERE body LIKE '%hand.'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reads");
+    assert_eq!(whole, 5_000, "half of it stayed");
+    db.execute_batch("COMMIT").expect("kept");
+    nothing_plain(&home.data);
+}
+
 /// SQLite itself drops a log whose database is a new one, closed or not.
 #[test]
 fn an_old_log_beside_a_new_file_is_dropped() {
@@ -155,6 +185,10 @@ fn an_old_log_beside_a_new_file_is_dropped() {
 #[test]
 fn the_format_is_the_fourth() {
     let home = Home::new();
+    // A later SQLCipher begins with another default; here somebody sets one.
+    Connection::open_in_memory()
+        .and_then(|db| db.execute_batch("PRAGMA cipher_default_compatibility = 3"))
+        .expect("set");
     let _keyed = home.opened();
     let db = Connection::open(home.data.join("keeper.db")).expect("opens");
     let asked = |pragma: &str| {

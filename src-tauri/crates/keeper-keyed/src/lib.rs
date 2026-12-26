@@ -31,13 +31,17 @@
 //! opening would leave an empty one, and an empty one that was there before
 //! could not be told from it. So the *shim* (`shim`) stands before SQLite's own
 //! file layer, owns `xOpen` and nothing else, and asks the same judgement
-//! (`judge`) first. What it refuses gets a file object that touches no disk,
-//! and the hook then says why.
+//! (`judge`) first. The hook asks again, and has the key from the one place
+//! where it is.
 //!
 //! So whether a connection is let in is settled before the file is read, and none
 //! is let in to one part of it and not to another. One refusal needs a look: a
 //! plain database among closed ones is told by its first 16 bytes, read as it is
 //! opened. That opening, too, is refused as a whole.
+//!
+//! A refusal is the error of the opening itself, an extended code of
+//! `SQLITE_AUTH` that [`refusal`] reads. A library in between says SQLite's words
+//! for it, "authorization denied".
 //!
 //! What they do not cover is `ATTACH`: SQLite calls no hook for it, and from a
 //! connection without a key it would make a plain file. A test forbids the word
@@ -61,7 +65,7 @@ mod refusal;
 mod shim;
 mod told;
 
-pub use device::Device;
+pub use device::{Device, LATCH};
 pub use engine::{versions, Versions, CIPHER, SQLITE};
 pub use key::{Key, NotAKey};
 pub use look::{Standing, PROTECTION, PROTECTION_FILES};
@@ -85,7 +89,13 @@ fn address(path: &Path, flag: &str) -> String {
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     #[cfg(not(unix))]
     let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
-    let mut address = "file:".to_owned();
+    // With an authority, empty: a path that begins with two slashes would have
+    // its first part taken for one.
+    let mut address = match bytes.first() {
+        Some(b'/') => "file://",
+        _ => "file:",
+    }
+    .to_owned();
     for byte in bytes {
         match byte {
             b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
@@ -95,4 +105,29 @@ fn address(path: &Path, flag: &str) -> String {
         }
     }
     format!("{address}?{flag}=1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_leads_to_its_file_whatever_the_name() {
+        let dir = tempfile::tempdir().expect("a directory");
+        for name in [
+            "a.db",
+            "with space?and=more&.db",
+            "100%25.db",
+            "#\u{105}.db",
+        ] {
+            let path = dir.path().join(name);
+            let doubled = PathBuf::from(format!("/{}", path.display()));
+            for spelled in [&path, &doubled] {
+                rusqlite::Connection::open(just_made(spelled))
+                    .and_then(|db| db.execute_batch("CREATE TABLE IF NOT EXISTS t (n)"))
+                    .expect("opens");
+                assert!(path.metadata().is_ok_and(|file| file.len() > 0), "{name}");
+            }
+        }
+    }
 }

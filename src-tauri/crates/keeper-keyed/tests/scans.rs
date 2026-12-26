@@ -98,8 +98,24 @@ fn nobody_sends_sqlite_to_the_disk_or_by_the_shim() {
             assert!(line.contains("MEMORY"), "{name}: {line}");
         }
     }
-    let ways = ["open_with_flags_and_vfs", "open_with_vfs", "vfs="];
-    assert_eq!(naming(&ways, &[]), Vec::<String>::new());
+    // Nor does an address bring a key of its own.
+    let ways = [
+        "open_with_flags_and_vfs",
+        "open_with_vfs",
+        "hexkey",
+        "textkey",
+        "cipher_default_compatibility",
+    ];
+    // The shim itself looks for a key in an address.
+    let shim = ["keeper-keyed/src/shim.rs"];
+    assert_eq!(naming(&ways, &shim), Vec::<String>::new());
+    for (name, code) in shipped() {
+        assert!(!code.contains("vfs="), "{name}");
+        let address = |line: &&str| line.contains("file:");
+        for line in code.lines().filter(address) {
+            assert!(!line.contains("key="), "{name}: {line}");
+        }
+    }
 }
 
 #[test]

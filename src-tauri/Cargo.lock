@@ -5043,6 +5043,7 @@ dependencies = [
 name = "keeper-keyed"
 version = "0.14.4"
 dependencies = [
+ "keeper-paths",
  "rusqlite",
  "tempfile",
  "thiserror 2.0.21",

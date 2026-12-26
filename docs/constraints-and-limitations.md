@@ -320,7 +320,7 @@ why (`docs/android.md` has the whole list):
 Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
 the desktop-only `keeper-companion-host` crate may carry function-level, audited
 `#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
-`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the nine that
+`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the eight that
 give a database its key (D-118).
 Current inventory:
 
@@ -736,30 +736,35 @@ no framework outside its pinned allowlist, each entry naming its crate):
 ### The key of every database: `keeper-keyed` (D-118)
 
 SQLite calls a program back only through C, and a database key is given through C. That is all this
-crate does with `unsafe`: nine function-level allowances in two files, none on a crate or a module.
+crate does with `unsafe`: eight function-level allowances in two files, none on a crate or a module.
 `keeper-vault`, which makes the key, has none. A person's data passes through these functions, so
-an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment.
+an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment, and no panic leaves
+the two that SQLite calls.
 
 | ID | Function | Boundary |
 |---|---|---|
 | K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), puts `xOpen` in the copy and registers it |
 | K02 | `shim::remove` | Makes SQLite's own layer the default again and takes the copy off the list |
-| K03 | `shim::open` | `xOpen`: asks the judgement, then calls SQLite's own `xOpen`, or hands out a file on no disk |
-| K04 | `shim::is_plain` | Reads the first 16 bytes of an open file through SQLite's own `xRead` |
-| K05 | `shim::nothing` | `xRead` of a refused file: zeroes the buffer SQLite gives, as past the end of a file |
-| K06 | `shim::empty` | `xFileSize` of a refused file: writes 0 where SQLite asks |
-| K07 | `hook::install` | Registers the auto-extension |
-| K08 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal with its words out |
-| K09 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
+| K03 | `shim::open` | `xOpen`: asks the judgement, then calls SQLite's own `xOpen`, or refuses before a file is opened |
+| K04 | `shim::brings_a_key` | Asks SQLite whether a file's address names a key of its own |
+| K05 | `shim::is_plain` | Reads the first 16 bytes of an open file through SQLite's own `xRead` |
+| K06 | `hook::install` | Registers the auto-extension |
+| K07 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal out |
+| K08 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
 
-Eight safe, unexported C-ABI callbacks answer for the rest of a refused file and hold no allowance; a
-tenth allowance reads a layer's name in a test. The hook alone does not do: SQLite has made the file by
-the time it runs, so a refusal would leave an empty one behind.
+A ninth allowance reads a layer's name in a test. The hook alone does not do: SQLite has made the
+file by the time it runs, so a refusal would leave an empty one behind.
 
 What the design does not cover, and what is done about it:
 
 - **`ATTACH`** calls no hook. A test over the text of keeper's code and of the vendored syncular client
-  forbids it (`keeper-keyed/tests/scans.rs`).
+  forbids it (`keeper-keyed/tests/scans.rs`), and with it `VACUUM INTO`, which attaches inside.
+- **`?vfs=` in a database's address** goes past the shim, not past the hook: what is locked stays
+  refused, but SQLite has made the file by then. The same test forbids it.
+- **The reason of a refusal** is an extended code of SQLite's `SQLITE_AUTH`, which
+  `keeper_keyed::refusal` reads. A library in between says "authorization denied".
+- **Windows:** nothing ships there. The crate has code for its paths that nobody has compiled, and the
+  data directory is told there by its spelling alone.
 - **The graph's projection** (`<actor>.projection`) stays a plain database below the data directory.
   A separate, confined worker writes and reads it, which has neither the hook nor a key. It holds the
   titles and texts of the graph's nodes. It moves into the closed folder before anybody can switch
