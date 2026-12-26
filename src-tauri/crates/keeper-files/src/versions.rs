@@ -30,6 +30,8 @@ use serde_json::{json, Value};
 use crate::command::{refusal, Delivered};
 use crate::editor::Unmarked;
 #[cfg(feature = "module")]
+use crate::live_draft::LiveDrafts;
+#[cfg(feature = "module")]
 use crate::outside::Side;
 use crate::queue::{Pending, PendingOp};
 use crate::tree::Listed;
@@ -553,6 +555,43 @@ impl Files {
         let Some(file) = self.in_folder(entry)? else {
             return Ok(false);
         };
+        Ok(crate::local::content_at(&file)?
+            .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
+    }
+
+    /// Whether this device holds something of the entry `entry_id`, or for the
+    /// name it has, that the server never had: a put that waits, a draft of its
+    /// text, or a file in the drive's folder that is none of its versions. Also
+    /// of an entry that was deleted. The history is asked only where a file
+    /// stands in the folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::versions`].
+    pub fn holds_unsent(&self, entry_id: &str) -> Result<bool, FilesError> {
+        let entry = self
+            .entry(entry_id)?
+            .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
+        let mut waiting = self.queue.load()?.into_iter().filter(|put| !put.landed);
+        if waiting.any(|put| {
+            let (parent_id, name) = put.place();
+            put.entry_id() == entry.id
+                || (parent_id == entry.parent_id
+                    && keeper_files_api::names::fold(name) == entry.name_fold)
+        }) {
+            return Ok(true);
+        }
+        if entry.kind != Kind::File {
+            return Ok(false);
+        }
+        #[cfg(feature = "module")]
+        if LiveDrafts::of(&self.layout).load(entry_id).is_some() {
+            return Ok(true);
+        }
+        let Some(file) = self.in_folder(&entry)?.filter(|file| file.is_file()) else {
+            return Ok(false);
+        };
+        let past = self.past(entry_id)?;
         Ok(crate::local::content_at(&file)?
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
     }
