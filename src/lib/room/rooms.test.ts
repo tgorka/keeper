@@ -1,9 +1,12 @@
 /** Which views stand in a room, and the size a person chose for each, as this device keeps it. */
 import { afterEach, describe, expect, it } from "vitest";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   chooseRoomSize,
   isRoomView,
   ROOM_SIZE_COOKIE,
+  ROOMS,
   readRoomSizesForTest,
   roomSizeStore,
 } from "./rooms";
@@ -21,6 +24,17 @@ describe("the views that stand in a room", () => {
       expect(isRoomView(id)).toBe(false);
     }
   });
+});
+
+it("names views the shell has, that are one column and have no panels beside them", () => {
+  const views = shellRegistryStore.getState().registry?.views ?? [];
+  expect(views.some(({ id }) => id === RIVER_VIEW)).toBe(true);
+  for (const id of Object.keys(ROOMS)) {
+    expect(views.find((view) => view.id === id)).toMatchObject({
+      component: id,
+      documentArea: "none",
+    });
+  }
 });
 
 describe("the size a person chose", () => {

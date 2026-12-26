@@ -52,6 +52,12 @@
   --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--foreground));
 }
 
+/* What a field asks for is read on the rock as any quiet word is. */
+.room-river ::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
 /* ── The bar ─────────────────────────────────────────────────────────────────────────────── */
 
 .room-bar {
