@@ -679,6 +679,7 @@ function Body({
             onPassageSelect={onPassageSelect}
             live={live}
             viewsInto={views}
+            foldProperties
           />
         </div>
       );
