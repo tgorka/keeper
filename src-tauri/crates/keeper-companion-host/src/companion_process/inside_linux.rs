@@ -593,6 +593,10 @@ impl Ground {
         let Some(view) = self.view() else { return };
         if !self.inside.get() {
             self.holder.hide();
+            // The one thing in its own window: keys go there without a press.
+            if !view.has_focus() && !view.is_focus() {
+                view.grab_focus();
+            }
             if self.wanted.replace(false) {
                 if let Some(own) = &*self.own.borrow() {
                     self.presents(&own.window);
