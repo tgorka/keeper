@@ -127,9 +127,9 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
-  /** Makes another page in this one's notebook. Not offered without it, nor where this person may only read. */
+  /** Makes another page in this one's notebook. Absent where nobody may write in that, or the page lies in none. */
   onNewPage?(next: NextPage): void | Promise<void>;
-  /** It was opened to be read, and by nobody written in: it has no tools, no paper to choose and no name to give. */
+  /** It is only shown: it has no tools, no paper to choose and no name to give. One that may only be read has them, disabled. */
   readonly reading?: boolean;
   /**
    * Renames the page and its file if it is still called `over`, right before each is written; else answers its newer name.
@@ -225,8 +225,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const doc = usePageDoc(model);
   const state = useSessionState(session);
   const save = useCalmLabel(saveLabel(state));
-  // One rule wherever New page stands: only where one may write.
-  const onNewPage = reading || state.save === "read_only" ? undefined : props.onNewPage;
+  // Whoever hosts the page offers it where its notebook may be written in; here it goes at once with the right itself.
+  const onNewPage = reading || state.notice === "role_lost" ? undefined : props.onNewPage;
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
   const held = useStore(tools);

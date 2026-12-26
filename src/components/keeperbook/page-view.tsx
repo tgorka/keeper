@@ -22,8 +22,9 @@ import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
 import { placeOfEntry } from "./place-of-entry";
-import { openMade } from "./river/made-page";
+import { openMade, toWriteIn } from "./river/made-page";
 import { keeperbookShelf } from "./shelf-host";
+import { useOwnNotebook } from "./use-own-notebook";
 import { usePageSession } from "./use-page-session";
 
 export type PageViewProps = {
@@ -33,6 +34,8 @@ export type PageViewProps = {
   readonly onOpen?: (place: PagePlace) => void;
   /** Said by the place `location` was opened from: this person may not write there. */
   readonly readOnly?: boolean;
+  /** The page is only shown here, whoever may write in it elsewhere: nothing is made of it or beside it. */
+  readonly shown?: boolean;
   /** The frame of an opened file, which has the heading and the bar. */
   readonly fileFrame?: FileFrame;
   /** Told what has to be asked before the page goes. */
@@ -43,7 +46,10 @@ export function PageView(props: PageViewProps) {
   const given = "location" in props ? props.location : null;
   const [other, setOther] = useState<PagePlace | null>(null);
   const location = other ?? given;
-  const { opening, retry } = usePageSession(location, other === null && props.readOnly === true);
+  const { opening, retry } = usePageSession(
+    location,
+    props.shown === true || (other === null && props.readOnly === true),
+  );
   if (location === null) {
     const { session } = props as { session: PageSession };
     return (
@@ -62,7 +68,7 @@ export function PageView(props: PageViewProps) {
       <Page
         session={opening.session}
         location={location}
-        reading={other === null && props.readOnly === true}
+        reading={props.shown}
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
         fileFrame={props.fileFrame}
@@ -119,7 +125,7 @@ function Page({
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
   location: PagePlace | null;
-  /** It was opened to be read. */
+  /** It is only shown, here or because it is an older version: it has no tools, and nothing is made of it. */
   reading?: boolean;
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
@@ -138,6 +144,8 @@ function Page({
     server === undefined || domain === undefined || at === null
       ? null
       : { server, domain, drive: at.drive };
+
+  const notebook = useOwnNotebook(reading ? null : place, () => lies()?.path);
 
   // A copy may go to another page of the same account and domain, and nowhere else (INV-2).
   const clipboard = useMemo((): PageClipboard | null => {
@@ -197,19 +205,16 @@ function Page({
           fileFrame={fileFrame}
           reading={reading}
           onHolds={onHolds}
-          onNewPage={async ({ template, title }) => {
-            const path = lies()?.path;
-            if (place === null || path === undefined) return nowhere();
-            const shelf = keeperbookShelf();
-            const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-            const books = await shelf.notebooks(place);
-            const notebook = books.find((one) => one.path === folder) ?? null;
-            // In its own notebook or nowhere; on the map there is no other one to be seen.
-            if (notebook?.writable === false || (notebook === null && fileFrame !== undefined)) {
-              throw new ShelfFailure("failed", "You can only read here.");
-            }
-            await show(await shelf.createPage(place, notebook, template, title ?? undefined));
-          }}
+          onNewPage={
+            notebook === null || reading
+              ? undefined
+              : async ({ template, title }) => {
+                  const shelf = keeperbookShelf();
+                  // The right may have gone since it was offered.
+                  const book = await toWriteIn(shelf, notebook);
+                  await show(await shelf.createPage(book, book, template, title ?? undefined));
+                }
+          }
           onRename={
             place === null || at === null || reading
               ? undefined
@@ -232,7 +237,7 @@ function Page({
                 }
           }
           onSaveCopy={
-            place === null
+            place === null || reading
               ? undefined
               : async () => {
                   const { title } = session.model.doc.meta;
