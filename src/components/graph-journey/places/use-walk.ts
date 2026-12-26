@@ -93,6 +93,7 @@ export interface Walk {
   forward: string | null;
   /** What Back leads to: a stone of the map, a feature or an answer. */
   backTo: Stand["at"] | null;
+  backToConnections: boolean;
   /** The row or the stone the person came back to, until they choose something else. */
   returnedTo: string | null;
   /**
@@ -201,7 +202,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
             ? answer.title
             : standing !== null
               ? view.placeTitle(standing.id)
-              : (current?.title ?? "the map"),
+              : view.row?.connections && view.row.node
+                ? `Connections of ${view.row.node.title}`
+                : (current?.title ?? "the map"),
       filter:
         view.filterOpen || finder.searching
           ? {
@@ -254,6 +257,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     }
     const back = visit.through ?? visit.row?.id ?? null;
     setReturnedTo(back);
+    if (stand.at === "map" && visit.row?.connections) return;
     if (back === null) view.focusRiver(stand.at);
     else view.reveal(stand.at, back);
   }, []);
@@ -453,6 +457,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     back: visits.back?.title ?? null,
     forward: visits.forward?.title ?? null,
     backTo: visits.back?.stand.at ?? null,
+    backToConnections: !!visits.back?.row?.connections,
     returnedTo,
     ...actions,
   };

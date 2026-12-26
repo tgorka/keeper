@@ -85,6 +85,14 @@ describe("the one table (E01-REQ-03)", () => {
     }
   });
 
+  it("keeps a sole icon and a second icon for an outside kind named file", () => {
+    const node = { kind: "Resource", stands_for: "file" as const };
+    const { container, rerender } = render(<ReferenceMark sole node={node} />);
+    expect(markIn(container)).toHaveAttribute("title", "File in the drive");
+    rerender(<ReferenceMark node={{ ...node, source: "file" }} />);
+    expectMark(container, "Outside keeper");
+  });
+
   it("goes by the source first, then by what is so now, then by the drive", () => {
     const words = (node: Parameters<typeof referenceOf>[0]) => referenceOf(node)?.words;
     expect(words(collection("logs", { source: "https", stands_for: "folder" }))).toBe("Web page");
@@ -155,6 +163,15 @@ describe("where it leads (E01-REQ-05)", () => {
       "tgdrive/a/b/c/plan.md",
     ],
     ["Folder in the drive", () => model({ stands_for: "folder" }, at("a/b")), "tgdrive/a/b"],
+    [
+      "File in the drive",
+      () =>
+        model(
+          { kind: "Resource", stands_for: "file" },
+          at("a/long/way/through/several/folders/🌊-tides.md"),
+        ),
+      "tgdrive/a/long/way/through/several/folders/🌊-tides.md",
+    ],
     // The drive's own folder has no name in a path.
     ["Folder in the drive", () => model({ stands_for: "folder" }, at("")), "tgdrive"],
     [
@@ -190,7 +207,7 @@ describe("where it leads (E01-REQ-05)", () => {
   ])("%s: says %# and copies the same", async (words, drawn, destination) => {
     render(<ReferenceLine model={drawn()} />);
     expect(within(line()).getByText(words)).toBeInTheDocument();
-    expect(within(line()).getByText(destination)).toHaveAttribute("title", destination);
+    expect(within(line()).getByTitle(destination)).toHaveTextContent(destination);
     fireEvent.click(copy() as HTMLElement);
     expect(await within(line()).findByText("Copied")).toHaveAttribute("role", "status");
     expect(writeText).toHaveBeenCalledExactlyOnceWith(destination);
@@ -251,9 +268,14 @@ async function outside() {
 }
 const markIn = (el: Element | null | undefined) =>
   el?.querySelector<HTMLElement>(".journey-reference") ?? null;
-/** `el`'s mark says `words` on hover and to a screen reader (E01-REQ-04). */
+/** Every reference is spoken. Only an extra fact earns a second icon (E01-REQ-04). */
 function expectMark(el: Element | null | undefined, words: string) {
   const mark = markIn(el);
+  if (words === "File in the drive" || words === "Folder in the drive") {
+    expect(mark).toBeNull();
+    expect(el).toHaveTextContent(`, ${words}`);
+    return;
+  }
   expect(mark).toHaveAttribute("title", words);
   expect(mark?.querySelector(".sr-only")).toHaveTextContent(`, ${words}`);
   expect(mark?.querySelector("svg")).toHaveAttribute("aria-hidden");
@@ -276,7 +298,7 @@ const WORDS: Record<string, string> = {
   [INSIDE.plans]: "Only in the graph",
 };
 
-describe("a mark on each (E01-REQ-02, E01-REQ-04)", () => {
+describe("words on each and a mark for an extra fact (E01-REQ-02, E01-REQ-04)", () => {
   it("marks the stone in the river, its rows and its child stones", async () => {
     await outside();
     expectMark(river().querySelector("h3"), "Only in the graph");
@@ -346,8 +368,8 @@ describe("a mark on each (E01-REQ-02, E01-REQ-04)", () => {
     expectMark(button(INSIDE.soundings), "Folder in the drive");
   });
 
-  it("marks a flag of a node once that was read, and no other flag", () => {
-    const pins: Pin[] = ["page", "gone", "early"].map((link) => ({
+  it("says the reference on a read flag and only adds an icon for an extra fact", () => {
+    const pins: Pin[] = ["page", "note", "gone", "early"].map((link) => ({
       kind: "node",
       link,
       title: link,
@@ -355,8 +377,10 @@ describe("a mark on each (E01-REQ-02, E01-REQ-04)", () => {
     }));
     const { node } = model({ kind: "Resource", title: "Tide tables", source: "https" });
     const hit = { node, incoming: 0, collection: null, path: [] } as unknown as FinderHit;
+    const note = model({ kind: "Resource", title: "Harbor walk", stands_for: "file" }).node;
     const states: Record<string, LinkState> = {
       page: { drive: RIVER_DOMAIN, hit, stone: null },
+      note: { drive: RIVER_DOMAIN, hit: { ...hit, node: note }, stone: null },
       gone: "gone",
     };
     const flags = flagsOf(pins, {
@@ -380,6 +404,7 @@ describe("a mark on each (E01-REQ-02, E01-REQ-04)", () => {
     );
     const go = (name: string) => screen.getByRole("button", { name });
     expectMark(go("Go to Tide tables, Web page"), "Web page");
+    expectMark(go("Go to Harbor walk, File in the drive"), "File in the drive");
     expect(markIn(go("Go to gone"))).toBeNull();
     expect(markIn(go("Go to early"))).toBeNull();
   });
@@ -407,6 +432,12 @@ describe("the Inspector (E01-REQ-05)", () => {
         if (panel().dataset.expanded !== expanded) fireEvent.click(toggle);
         expect(panel().dataset.expanded).toBe(expanded);
         expect(within(line()).getByText(WORDS[id])).toBeInTheDocument();
+        if (id === "s-page" && expanded === "false") {
+          expect(within(panel()).getAllByRole("button", { name: /^Copy/ })).toHaveLength(1);
+          expect(
+            within(panel()).getByRole("button", { name: "Open in your browser" }),
+          ).toBeEnabled();
+        }
         if (destination === null) {
           expect(line()).toHaveTextContent("Its place in the drive is not known here");
           expect(copy()).toBeNull();

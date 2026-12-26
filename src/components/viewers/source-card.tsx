@@ -23,6 +23,8 @@ export interface SourceCardProps {
   /** Its locator's kind, as the graph has it: also one this keeper does not know. */
   kind: string | null;
   address: string;
+  /** The folded Inspector already shows the address and its Copy button. */
+  addressShown?: boolean;
   /** Hands an address to the person's browser. */
   open(address: string): Promise<unknown>;
   /** The node. Whoever draws another one, or another address of it, gives the card another `key`. */
@@ -56,6 +58,7 @@ function said(answer: SourceOpenedVm): string | null {
 export function SourceCard({
   kind,
   address,
+  addressShown = false,
   open,
   at,
   sources,
@@ -111,7 +114,9 @@ export function SourceCard({
   }, [question]);
   return (
     <div className="source-card">
-      <p className="source-card-address">{question?.address ?? address}</p>
+      {(!addressShown || question !== null) && (
+        <p className="source-card-address">{question?.address ?? address}</p>
+      )}
       {needsSignIn && (
         <p className="source-card-said">
           This source needs a sign-in of its own. keeper has none for it.
@@ -157,28 +162,32 @@ export function SourceCard({
               {opening.how === "folder" ? "Show in your file manager" : "Open"}
             </button>
           )}
-          <button
-            type="button"
-            className="source-card-act"
-            onClick={async () => {
-              const done = await attempt(
-                address,
-                () => navigator.clipboard.writeText(address),
-                "keeper could not copy it. Select the address and copy it yourself.",
-              );
-              setCopied(done ? address : null);
-            }}
-          >
-            {copied === address ? (
-              <Check className="size-3.5" aria-hidden />
-            ) : (
-              <Copy className="size-3.5" aria-hidden />
-            )}
-            Copy
-          </button>
-          <span className="source-card-said" role="status">
-            {copied === address ? "Copied" : ""}
-          </span>
+          {!addressShown && (
+            <>
+              <button
+                type="button"
+                className="source-card-act"
+                onClick={async () => {
+                  const done = await attempt(
+                    address,
+                    () => navigator.clipboard.writeText(address),
+                    "keeper could not copy it. Select the address and copy it yourself.",
+                  );
+                  setCopied(done ? address : null);
+                }}
+              >
+                {copied === address ? (
+                  <Check className="size-3.5" aria-hidden />
+                ) : (
+                  <Copy className="size-3.5" aria-hidden />
+                )}
+                Copy
+              </button>
+              <span className="source-card-said" role="status">
+                {copied === address ? "Copied" : ""}
+              </span>
+            </>
+          )}
         </div>
       )}
       {opening.how === "copy" && (

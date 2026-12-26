@@ -1328,7 +1328,15 @@ describe("the writing stone", () => {
     await waitFor(() => expect(places("right")[0]).toHaveTextContent("Fog over the pier"));
     const preview = places("right")[0];
     expect(preview).toHaveTextContent("MD");
-    expect(preview).toHaveTextContent("18 Dec");
+    expect(preview).toHaveTextContent("File in the drive");
+    expect(preview).toHaveTextContent("Modified");
+    expect(preview.querySelector("time")).toHaveAttribute(
+      "dateTime",
+      new Date(
+        riverViewNode({ target: RIVER_DOMAIN, node: RIVER_IDS.harborWalk }).times?.changed_ms ?? 0,
+      ).toISOString(),
+    );
+    expect(within(preview).queryByRole("button", { name: "Copy where it leads" })).toBeNull();
     expect(within(preview).getByRole("button", { name: "Open" })).toBeInTheDocument();
     fireEvent.click(within(preview).getByRole("button", { name: "Inspect" }));
     expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();

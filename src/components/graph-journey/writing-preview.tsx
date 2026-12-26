@@ -1,10 +1,13 @@
 import { ArrowRight, ArrowUpRight, Info } from "lucide-react";
-import { type MouseEvent, useContext, useEffect, useState } from "react";
+import { type MouseEvent, type ReactNode, useContext, useEffect, useState } from "react";
 import type { GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
-import { type Rect, shortDate } from "./layout";
+import type { Rect } from "./layout";
+import { NodeTimes } from "./node-times";
+import { ReferenceMark, referenceOf } from "./reference";
+import { ReferenceLine } from "./reference-line";
 import { Said } from "./said";
 import { Boulder, fileType } from "./stone-face";
 
@@ -14,6 +17,7 @@ type Details = Awaited<ReturnType<Atlas["preview"]>>;
 interface Props {
   node: GraphRiverNodeVm;
   hit?: FinderHit;
+  links?: ReactNode;
   stone?: GraphRiverStoneVm;
   bounds: Rect;
   canOpen: boolean;
@@ -26,6 +30,7 @@ interface Props {
 export function WritingPreview({
   node,
   hit,
+  links,
   stone,
   bounds,
   canOpen,
@@ -42,7 +47,9 @@ export function WritingPreview({
     collection: folder,
     source: node.source,
   });
-  const date = shortDate(node.date);
+  const file = details?.file;
+  const reference = referenceOf(file?.node ?? node);
+  const kind = folder ? "Folder" : (badge ?? reference?.words ?? node.source ?? node.kind);
   useEffect(() => {
     if (!atlas) return;
     let live = true;
@@ -77,9 +84,15 @@ export function WritingPreview({
       <Boulder cutout="floor-fern" />
       <div className="writing-caption">
         <p className="writing-kind">
-          <Icon size={15} aria-hidden />
-          {folder ? "Folder" : (badge ?? node.source ?? node.kind)}
-          {!folder && date && <time dateTime={node.date ?? undefined}> · {date}</time>}
+          {file && reference ? (
+            <ReferenceLine model={file} preview={kind} />
+          ) : (
+            <>
+              {reference ? <ReferenceMark sole node={node} /> : <Icon size={15} aria-hidden />}
+              <span>{kind}</span>
+            </>
+          )}
+          {!folder && <NodeTimes times={file?.times} preview={{ date: node.date ?? null }} />}
           {count != null && (
             <span>
               · {count} {count === 1 ? "item" : "items"}
@@ -105,6 +118,7 @@ export function WritingPreview({
               )}
             </button>
           )}
+          {links}
           {!folder && (
             <button type="button" onClick={onInspect}>
               <Info size={14} aria-hidden /> Inspect
@@ -115,3 +129,5 @@ export function WritingPreview({
     </li>
   );
 }
+
+export { rowCounts } from "./connection-counts";
