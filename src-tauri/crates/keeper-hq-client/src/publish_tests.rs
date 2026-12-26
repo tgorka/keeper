@@ -656,3 +656,54 @@ async fn a_default_that_is_not_here_is_not_taken_for_none() {
     assert_eq!(own.fixed, None);
     hq.shutdown().await;
 }
+
+/// S1: both left-domain cleanup (`delete_copy`) and explicit `Hq::forget()`
+/// route `settings_waiting` through `drop_waiting` so sealed (`.kseal`) or
+/// corrupt waiting documents fail closed and are never deleted by
+/// `remove_dir_all`.
+#[tokio::test]
+async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+    std::fs::create_dir_all(&crew_waiting).expect("mkdir waiting");
+    let sealed_file = crew_waiting.join("drive-card.toml.json.kseal");
+    std::fs::write(&sealed_file, b"sealed-waiting").expect("seed sealed");
+
+    // 1. Leaving `crew` runs `delete_copy` + `drop_waiting_settings`: both must
+    //    fail closed and leave the sealed waiting file intact.
+    let without_crew: Vec<DomainEntry> = hers()
+        .into_iter()
+        .filter(|entry| entry.name != "crew")
+        .collect();
+    hq.apply_discovery(generation(&hq), Ok(without_crew))
+        .await
+        .expect("apply discovery");
+    assert_eq!(
+        std::fs::read(&sealed_file).expect("left domain must not delete sealed waiting file"),
+        b"sealed-waiting"
+    );
+
+    // 2. Explicit `Hq::forget()` must also fail closed and keep the sealed file
+    //    untouched rather than running `remove_dir_all` over it.
+    assert!(
+        hq.forget().await.is_err(),
+        "forget must refuse when a sealed waiting document cannot be dropped"
+    );
+    assert_eq!(
+        std::fs::read(&sealed_file).expect("forget must not delete sealed waiting file"),
+        b"sealed-waiting"
+    );
+
+    // Removing the sealed fixture lets `forget()` succeed cleanly.
+    std::fs::remove_file(&sealed_file).expect("clean sealed fixture");
+    hq.forget().await.expect("forget succeeds once clean");
+    hq.shutdown().await;
+}

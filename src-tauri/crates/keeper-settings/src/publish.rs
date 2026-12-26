@@ -593,10 +593,17 @@ fn waiting_error(error: &std::io::Error) -> SettingsError {
 /// Intentionally does **not** call `keeper_ports::sealed::files()` yet (which
 /// requires the startup side installer from 1.8), while already matching its
 /// fail-closed guarantees:
-/// - Only an absent file (with no `.kseal` companion) returns `Ok(None)`.
+/// - Uses `keeper_ports::sealed::open_folder` on Unix so dangling ancestor
+///   symlinks and searchable-but-unlistable directories fail closed instead of
+///   looking absent.
+/// - Only an absent file (with no `.kseal` companion, checked case-insensitively)
+///   returns `Ok(None)`.
 /// - Unreadable, symlinked, non-regular, `.kseal`, corrupt-JSON, or
 ///   key-mismatched files return an error and are **never** treated as empty,
 ///   **never** overwritten, and **never** deleted.
+/// - Note: before story 1.8 switches this seam to `keeper_ports::sealed::files()`
+///   (which uses dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`), pathname checks
+///   cannot completely eliminate external out-of-process TOCTOU replacement.
 mod waiting_io {
     use std::ffi::OsString;
     use std::io::{ErrorKind, Read as _, Write as _};
@@ -604,8 +611,9 @@ mod waiting_io {
     use std::sync::{Mutex, PoisonError};
 
     use keeper_ports::sealed::{plain_names, SEALED_ENDING};
+    use keeper_settings_api::connections;
 
-    use super::{waiting_error, waiting_file, Waiting};
+    use super::{documents, waiting_error, waiting_file, Waiting};
     use crate::SettingsError;
 
     /// Serialises read/write/remove operations on waiting files within one
@@ -624,35 +632,105 @@ mod waiting_io {
         PathBuf::from(os)
     }
 
+    /// True only for canonical publishable keys (`documents()` or
+    /// `connections/<single-segment>.toml`), making `waiting_name`'s `/` -> `-`
+    /// mapping injective so key-mismatched files cannot pass `drop_dir`.
+    fn is_canonical_waiting_key(key: &str) -> bool {
+        if documents().any(|known| known == key) {
+            return true;
+        }
+        connections::name_of(key).is_some_and(|name| {
+            !name.is_empty() && !name.contains(['/', '\\', '\0']) && !name.starts_with('.')
+        })
+    }
+
+    #[cfg(unix)]
+    fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        match open_folder(dir, LinkedFolder::Followed) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(error) => Err(waiting_error(&error)),
+        }
+    }
+
+    #[cfg(not(unix))]
     fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
         match std::fs::metadata(dir) {
-            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;
+                Ok(true)
+            }
             Ok(_) => Err(SettingsError::Table(
                 "a waiting document folder is not a directory".to_owned(),
             )),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(dir) {
-                    Ok(_) => Err(SettingsError::Table(
-                        "a waiting document folder is a broken symbolic link".to_owned(),
-                    )),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-                    Err(err) => Err(waiting_error(&err)),
+                let mut cur = Some(dir);
+                while let Some(path) = cur {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(SettingsError::Table(
+                                "a waiting document ancestor is a broken symbolic link".to_owned(),
+                            ));
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            let _ = std::fs::read_dir(path).map_err(|err| waiting_error(&err))?;
+                            return Ok(false);
+                        }
+                        Ok(_) => {
+                            return Err(SettingsError::Table(
+                                "a waiting document ancestor is not a directory".to_owned(),
+                            ));
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            cur = path.parent();
+                        }
+                        Err(err) => return Err(waiting_error(&err)),
+                    }
                 }
+                Ok(false)
             }
             Err(error) => Err(waiting_error(&error)),
         }
     }
 
-    fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
+    fn has_sealed_companion(path: &Path) -> Result<bool, SettingsError> {
         let sealed = append_ending(path, SEALED_ENDING);
         match std::fs::symlink_metadata(&sealed) {
-            Ok(_) => {
-                return Err(SettingsError::Table(
-                    "a sealed waiting document stands here".to_owned(),
-                ));
-            }
+            Ok(_) => return Ok(true),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(waiting_error(&error)),
+        }
+        // Catch mixed-case `.KSEAL` companions even on case-sensitive volumes.
+        let (Some(parent), Some(plain_name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(false);
+        };
+        let target_folded = format!("{plain_name}{SEALED_ENDING}").to_ascii_lowercase();
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(waiting_error(&error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| waiting_error(&error))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase() == target_folded)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
+        if has_sealed_companion(path)? {
+            return Err(SettingsError::Table(
+                "a sealed waiting document stands here".to_owned(),
+            ));
         }
 
         let lmeta = match std::fs::symlink_metadata(path) {
@@ -706,7 +784,9 @@ mod waiting_io {
             Err(error) => return ReadOutcome::Closed(error),
         };
         match serde_json::from_slice::<Waiting>(&bytes) {
-            Ok(held) if held.key == key => ReadOutcome::Open(held),
+            Ok(held) if held.key == key && is_canonical_waiting_key(&held.key) => {
+                ReadOutcome::Open(held)
+            }
             Ok(_) => ReadOutcome::Closed(SettingsError::Malformed(
                 "waiting document key does not match file name".to_owned(),
             )),
@@ -845,7 +925,8 @@ mod waiting_io {
                 Some(bytes) => {
                     let held = serde_json::from_slice::<Waiting>(&bytes)
                         .map_err(|error| SettingsError::Malformed(error.to_string()))?;
-                    if waiting_file(dir, &held.key) != path {
+                    if !is_canonical_waiting_key(&held.key) || waiting_file(dir, &held.key) != path
+                    {
                         return Err(SettingsError::Malformed(
                             "waiting document key does not match file name".to_owned(),
                         ));

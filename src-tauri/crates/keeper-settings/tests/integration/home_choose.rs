@@ -546,7 +546,7 @@ fn corrupt_waiting_document_surfaces_fault_and_blocks_home_edit() {
     let alpha_hub = Hub::new();
     let one = Peer::new(&alpha_hub, "ana.1", &[CHANNELS_KEY, FEATURES_KEY]);
 
-    let waiting_file = one.waiting.path().join("keeper-features.json");
+    let waiting_file = one.waiting.path().join("keeper-features.toml.json");
     let corrupt = b"{not valid json";
     std::fs::write(&waiting_file, corrupt).expect("write corrupt waiting");
 

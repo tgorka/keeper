@@ -110,7 +110,7 @@ fn has_protection_trace(dir: &Path) -> Result<bool, InspectError> {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.ends_with(".kseal"))
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".kseal"))
         {
             return Ok(true);
         }

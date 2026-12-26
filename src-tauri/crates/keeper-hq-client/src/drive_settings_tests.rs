@@ -930,24 +930,31 @@ async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwr
     hq.shutdown().await;
     std::fs::remove_file(&path).expect("clean up corrupt fixture");
 
-    // 2. `.kseal` companion alone (or alongside plain): reported Unreadable, untouched.
-    let sealed_path = {
-        let mut os = path.as_os_str().to_os_string();
-        os.push(keeper_ports::sealed::SEALED_ENDING);
-        std::path::PathBuf::from(os)
-    };
-    std::fs::write(&sealed_path, b"sealed-ciphertext").expect("write sealed");
-    assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
-    assert!(save_cached(&data_dir, &valid_entry).is_err());
-    clear_cached(&data_dir);
-    assert_eq!(
-        std::fs::read(&sealed_path).expect("sealed file untouched"),
-        b"sealed-ciphertext"
-    );
-    assert!(!path.exists(), "must not create plain file beside .kseal");
-    std::fs::remove_file(&sealed_path).expect("clean up sealed fixture");
+    // 2. `.kseal` companion alone (lowercase and uppercase `.KSEAL`):
+    //    reported Unreadable, untouched.
+    for ending in [keeper_ports::sealed::SEALED_ENDING, ".KSEAL"] {
+        let sealed_path = {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(ending);
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&sealed_path, b"sealed-ciphertext").expect("write sealed");
+        assert!(
+            matches!(load_cached(&data_dir), CacheRead::Unreadable(_)),
+            "{ending} companion must report Unreadable"
+        );
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert_eq!(
+            std::fs::read(&sealed_path).expect("sealed file untouched"),
+            b"sealed-ciphertext"
+        );
+        assert!(!path.exists(), "must not create plain file beside {ending}");
+        std::fs::remove_file(&sealed_path).expect("clean up sealed fixture");
+    }
 
-    // 3. Symlink and unreadable permissions (Unix): reported Unreadable, untouched.
+    // 3. Symlink, unreadable permissions, dangling ancestor symlink, and
+    //    searchable-but-unlistable (0111) directory (Unix): all Unreadable.
     #[cfg(unix)]
     {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
@@ -976,5 +983,30 @@ async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwr
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("restore mode");
         std::fs::remove_file(&path).expect("remove file");
+
+        // Dangling ancestor symlink under data_dir -> Unreadable (not Absent!).
+        let broken_tmp = tempfile::tempdir().expect("broken tmp");
+        let broken_root = broken_tmp.path().join("broken-data-dir");
+        symlink(broken_tmp.path().join("missing-target"), &broken_root)
+            .expect("broken ancestor symlink");
+        assert!(
+            matches!(load_cached(&broken_root), CacheRead::Unreadable(_)),
+            "missing hq/ under dangling ancestor symlink must report Unreadable"
+        );
+        assert!(save_cached(&broken_root, &valid_entry).is_err());
+
+        // Searchable-but-unlistable (0111) `hq/` directory -> Unreadable!
+        let unlistable_tmp = tempfile::tempdir().expect("unlistable tmp");
+        let hq_dir = unlistable_tmp.path().join("hq");
+        std::fs::create_dir(&hq_dir).expect("mkdir hq");
+        std::fs::set_permissions(&hq_dir, std::fs::Permissions::from_mode(0o111))
+            .expect("chmod 0111");
+        assert!(
+            matches!(load_cached(unlistable_tmp.path()), CacheRead::Unreadable(_)),
+            "unlistable hq/ directory must report Unreadable"
+        );
+        assert!(save_cached(unlistable_tmp.path(), &valid_entry).is_err());
+        std::fs::set_permissions(&hq_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700");
     }
 }

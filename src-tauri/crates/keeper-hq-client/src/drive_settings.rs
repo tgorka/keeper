@@ -141,9 +141,16 @@ pub fn clear_cached(data_dir: &Path) {
 /// Intentionally does **not** call `keeper_ports::sealed::files()` yet (which
 /// requires the startup side installer from 1.8), while already matching its
 /// fail-closed guarantees:
-/// - Only an absent file (with no `.kseal` companion) returns [`CacheRead::Absent`].
+/// - Uses `keeper_ports::sealed::open_folder` on Unix so dangling ancestor
+///   symlinks and searchable-but-unlistable directories fail closed instead of
+///   looking absent.
+/// - Only an absent file (with no `.kseal` companion, checked case-insensitively)
+///   returns [`CacheRead::Absent`].
 /// - Unreadable, symlinked, non-regular, `.kseal`, or corrupt-JSON files are
 ///   **never** treated as empty, **never** overwritten, and **never** deleted.
+/// - Note: before story 1.8 switches this seam to `keeper_ports::sealed::files()`
+///   (which uses dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`), pathname checks
+///   cannot completely eliminate external out-of-process TOCTOU replacement.
 mod cache_io {
     use std::io::{self, ErrorKind, Read as _, Write as _};
     use std::path::{Path, PathBuf};
@@ -161,21 +168,83 @@ mod cache_io {
         PathBuf::from(os)
     }
 
+    #[cfg(unix)]
+    fn check_parent(parent: &Path) -> Result<bool, String> {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        match open_folder(parent, LinkedFolder::Followed) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    #[cfg(not(unix))]
     fn check_parent(parent: &Path) -> Result<bool, String> {
         match std::fs::metadata(parent) {
-            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::read_dir(parent).map_err(|error| error.to_string())?;
+                Ok(true)
+            }
             Ok(_) => Err("cached drive settings folder is not a directory".to_owned()),
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(parent) {
-                    Ok(_) => {
-                        Err("cached drive settings folder is a broken symbolic link".to_owned())
+                let mut cur = Some(parent);
+                while let Some(path) = cur {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err("cached drive settings ancestor is a broken symbolic link"
+                                .to_owned());
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            let _ = std::fs::read_dir(path).map_err(|err| err.to_string())?;
+                            return Ok(false);
+                        }
+                        Ok(_) => {
+                            return Err(
+                                "cached drive settings ancestor is not a directory".to_owned()
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            cur = path.parent();
+                        }
+                        Err(err) => return Err(err.to_string()),
                     }
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-                    Err(err) => Err(err.to_string()),
                 }
+                Ok(false)
             }
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    fn has_sealed_companion(path: &Path) -> Result<bool, String> {
+        let sealed = append_ending(path, SEALED_ENDING);
+        match std::fs::symlink_metadata(&sealed) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Catch mixed-case `.KSEAL` companions even on case-sensitive volumes.
+        let (Some(parent), Some(plain_name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(false);
+        };
+        let target_folded = format!("{plain_name}{SEALED_ENDING}").to_ascii_lowercase();
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase() == target_folded)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn read_locked(data_dir: &Path) -> CacheRead {
@@ -187,15 +256,14 @@ mod cache_io {
                 Err(reason) => return CacheRead::Unreadable(reason),
             }
         }
-        let sealed = append_ending(&path, SEALED_ENDING);
-        match std::fs::symlink_metadata(&sealed) {
-            Ok(_) => {
+        match has_sealed_companion(&path) {
+            Ok(true) => {
                 return CacheRead::Unreadable(
                     "a sealed drive-settings file stands here".to_owned(),
                 );
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return CacheRead::Unreadable(error.to_string()),
+            Ok(false) => {}
+            Err(reason) => return CacheRead::Unreadable(reason),
         }
         let lmeta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,

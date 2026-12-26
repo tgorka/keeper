@@ -1785,10 +1785,18 @@ impl Hq {
     ) {
         let replica = databases::replica(data_dir, server, database, actor);
         let beside = databases::beside_replica(data_dir, server, database, actor);
+        let waiting = databases::settings_waiting(data_dir, server, database, actor);
         let opener = Arc::clone(&self.opener);
         let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            // Route `settings_waiting` through `keeper_settings::publish::drop_waiting`
+            // before removing anything else so sealed, corrupt, or unreadable
+            // waiting documents fail closed and are never blasted by `remove_dir_all`.
+            keeper_settings::publish::drop_waiting(&waiting).map_err(std::io::Error::other)?;
             opener.remove(&replica)?;
             for path in beside {
+                if path == waiting {
+                    continue;
+                }
                 let gone = if path.is_dir() {
                     std::fs::remove_dir_all(&path)
                 } else {
@@ -2192,13 +2200,18 @@ impl Hq {
             return Ok(self.status.borrow().clone());
         };
         let dir = databases::server_dir(&data_dir, &server);
-        // The graph intent queues beside the replicas (112.1) go with them:
-        // the person's explicit erase takes them too. keeper-core does not
-        // read them; counting them by state is `keeper_graph::queue::counts_under`.
-        let removed = match std::fs::remove_dir_all(&dir) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+        // Drain every `<db>/<actor>.settings/` directory through the guarded
+        // `drop_waiting` seam before `remove_dir_all` so sealed, corrupt, or
+        // unreadable waiting documents fail closed instead of being erased.
+        let removed = drop_server_waiting_settings(&dir).and_then(|()| {
+            // The graph intent queues beside the replicas (112.1) go with them:
+            // the person's explicit erase takes them too. keeper-core does not
+            // read them; counting them by state is `keeper_graph::queue::counts_under`.
+            match std::fs::remove_dir_all(&dir) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        });
         if let Err(error) = removed {
             tracing::warn!(%error, "the agents server's copies could not be deleted");
             self.restart().await?;
@@ -2393,6 +2406,60 @@ impl Hq {
         }
         Ok(directory)
     }
+}
+
+/// Drain every `<database>/<actor>.settings/` directory under `server_dir`
+/// through [`keeper_settings::publish::drop_waiting`] before removing the
+/// server's directory tree, so sealed, corrupt, or unreadable waiting
+/// documents fail closed instead of being deleted by `remove_dir_all`.
+fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        if open_folder(server_dir, LinkedFolder::Followed)?.is_none() {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(server_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "server directory is not a directory",
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    for db_entry in std::fs::read_dir(server_dir)? {
+        let db_entry = db_entry?;
+        let db_path = db_entry.path();
+        let db_meta = std::fs::symlink_metadata(&db_path)?;
+        if db_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "server database directory is a symbolic link",
+            ));
+        }
+        if !db_meta.is_dir() {
+            continue;
+        }
+        for sub_entry in std::fs::read_dir(&db_path)? {
+            let sub_entry = sub_entry?;
+            let sub_path = sub_entry.path();
+            if sub_entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".settings"))
+            {
+                keeper_settings::publish::drop_waiting(&sub_path).map_err(std::io::Error::other)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The person's devices from every replica's `clients` rows.
