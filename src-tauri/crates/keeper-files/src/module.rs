@@ -20,7 +20,8 @@ mod versions;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
@@ -35,13 +36,14 @@ use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
-use keeper_files_api::rows::Entry;
+use keeper_files_api::rows::{Entry, Kind};
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_graph_api::{EntryFile, EntryText, EntryTexts};
 use keeper_ports::{ReplicaError, Source};
+use keeper_private::{At, Door};
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
-    SlotDecl, Write,
+    Bindings, CallContext, Caller, Contributions, Decide, ErrorCode, Manifest, Module, OpError,
+    Read, SlotDecl, Write,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -118,6 +120,64 @@ impl EntryTexts for Texts {
             .open(server, domain)
             .and_then(|files| entry_file(&files, entry));
         had.map_or_else(EntryFile::Unreadable, EntryFile::Here)
+    }
+}
+
+/// Reads the files of the domains the module holds for judging them alone: whole,
+/// and for nobody to see. What is on this device is read from its cache.
+struct ToJudge {
+    bindings: Arc<Vec<FilesBinding>>,
+    /// The domains opened last and when: one call asks for many texts.
+    open: Mutex<Vec<(DomainTarget, Instant, Arc<Files>)>>,
+}
+
+/// How long an opened domain is used for judging before it is opened anew.
+const OPEN_FOR: Duration = Duration::from_secs(5);
+
+impl ToJudge {
+    fn open(&self, at: At<'_>) -> Option<Arc<Files>> {
+        let target = DomainTarget {
+            server: at.server.to_owned(),
+            domain: at.domain.to_owned(),
+        };
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, since, _)| since.elapsed() < OPEN_FOR);
+        if let Some((.., files)) = open.iter().find(|(of, ..)| *of == target) {
+            return Some(Arc::clone(files));
+        }
+        let files = (chosen(&self.bindings, &target).ok()?.open)().ok()?;
+        let files = Arc::new(files);
+        open.push((target, Instant::now(), Arc::clone(&files)));
+        Some(files)
+    }
+}
+
+/// What the file `at` holds, when it is at most `most` bytes.
+fn small(at: &std::path::Path, most: u64) -> Option<Vec<u8>> {
+    let size = std::fs::metadata(at).ok()?.len();
+    (size <= most).then(|| std::fs::read(at).ok())?
+}
+
+impl keeper_private::Texts for ToJudge {
+    fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        let files = self.open(at)?;
+        let cached = files.cache().path(content).ok()?;
+        small(&cached, most).or_else(|| small(&files.stands_at(at.entry)?, most))
+    }
+
+    fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+        let files = self.open(at)?;
+        let entry = files.entry(at.entry).ok()??;
+        let fetched = files.obtain_body(&entry, content, size, &mut |_| {}, &|content| {
+            files.now_theirs(content);
+        });
+        match fetched {
+            Ok(fetched) => small(&fetched.file, most),
+            Err(error) => {
+                tracing::debug!(%error, "files: a text was not brought to be judged");
+                None
+            }
+        }
     }
 }
 
@@ -234,6 +294,8 @@ pub struct FilesModule {
     /// block reads behind active uploads; enabled only for standalone one-shot
     /// `keeper-cli` invocations that close the replica immediately on return.
     flush_on_read: bool,
+    /// What stands between these drives and whoever is not the person.
+    door: Door,
 }
 
 impl FilesModule {
@@ -247,7 +309,32 @@ impl FilesModule {
             editing: false,
             text_access: None,
             flush_on_read: false,
+            door: Door::unread(),
         }
+    }
+
+    /// A door over the same domains, which keeps what each text said at `kept`.
+    #[must_use]
+    pub fn door(&self, kept: Option<&std::path::Path>) -> Door {
+        let bindings = Arc::clone(&self.bindings);
+        let open = Mutex::default();
+        Door::new(kept, Arc::new(ToJudge { bindings, open }))
+    }
+
+    /// What stands between the drives and whoever is not the person: the other
+    /// modules over the same domains share it.
+    #[must_use]
+    pub fn its_door(&self) -> &Door {
+        &self.door
+    }
+
+    /// The module with `door` between its drives and whoever is not the person.
+    /// Without one no text can be judged, and no file that can hold a tag is there
+    /// for them.
+    #[must_use]
+    pub fn behind(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// Flush queued puts synchronously on read verbs (still skipping
@@ -379,6 +466,7 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Reentrant(_) => "reentrant".to_owned(),
         FilesError::Changed { .. } => "files.changed".to_owned(),
         FilesError::Exists(_) => "files.exists".to_owned(),
+        FilesError::NoFileList(_) => "no_file_list".to_owned(),
     }
 }
 
@@ -437,6 +525,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Declined(_)
         | FilesError::Labelled(_)
         | FilesError::Marked(_)
+        | FilesError::NoFileList(_)
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
@@ -1048,12 +1137,97 @@ fn chosen<'a>(
         .ok_or_else(not_held)
 }
 
+/// Who a drive is opened for: the person, or anybody else, who reads it through
+/// the door. A change is made as the person's own: the dispatcher made it a
+/// proposal where it touches something private.
+#[derive(Clone)]
+struct For(Option<Door>);
+
+impl For {
+    fn reading(door: &Door, caller: &Caller) -> Self {
+        Self((!caller.is_local()).then(|| door.clone()))
+    }
+
+    /// `files`, read first where `asked` is about one of its folders or files that
+    /// nobody has read yet, and how many of the folder stay unread.
+    fn open(&self, files: Files, asked: &Asked) -> (Files, Option<u32>) {
+        let Some(door) = &self.0 else {
+            return (files, None);
+        };
+        let mut unread = None;
+        match asked {
+            Asked::Nothing => {}
+            Asked::Folder(at) => {
+                let folder = files
+                    .resolve(at)
+                    .ok()
+                    .filter(|entry| entry.kind == Kind::Dir);
+                let count = folder.and_then(|folder| {
+                    let server = &files.at().server;
+                    door.unread_in(server, &files.source, Some(&folder.id)).ok()
+                });
+                unread = count
+                    .filter(|count| *count > 0)
+                    .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+            }
+            Asked::Versions(at, first) => {
+                if let Err(error) = read_versions(&files, door, at, first) {
+                    tracing::debug!(%error, "files: older versions were not read");
+                }
+            }
+        }
+        (files.behind(door), unread)
+    }
+}
+
+/// What a caller asks about that may have to be read before it can be told.
+enum Asked {
+    Nothing,
+    Folder(Target),
+    /// The versions of a file, those of these revisions first.
+    Versions(Target, Vec<String>),
+}
+
+/// Read a few versions of the file `at` that nobody has judged yet.
+fn read_versions(
+    files: &Files,
+    door: &Door,
+    at: &Target,
+    first: &[String],
+) -> Result<(), FilesError> {
+    let entry = files.file_ever(at)?;
+    if !keeper_private::can_hold_a_tag(&entry.name) {
+        return Ok(());
+    }
+    let mut versions = files.versions_of(&entry)?;
+    versions.sort_by_key(|version| !first.contains(&version.revision));
+    let versions: Vec<(String, u64)> = versions
+        .into_iter()
+        .filter_map(|version| Some((version.content_id, version.size?)))
+        .collect();
+    let at = files.at();
+    door.read_versions(&at.server, &at.domain, &entry.id, &versions);
+    Ok(())
+}
+
+/// The versions `input`'s file has, those of `first` first; nothing where it names
+/// none.
+fn versions_asked(
+    (drive, entry, path): (Option<&String>, Option<&String>, Option<&String>),
+    first: impl IntoIterator<Item = String>,
+) -> Asked {
+    target(drive, entry, path).map_or(Asked::Nothing, |at| {
+        Asked::Versions(at, first.into_iter().collect())
+    })
+}
+
 /// Open the asked domain and run `verb` on it, off the async workers: the
 /// replica's commands and the transfer block. No caller of an operation reads the
 /// devices' logs (D-94).
 async fn opened<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
+    whom: For,
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -1065,7 +1239,7 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        verb(&files)
+        verb(&whom.open(files, &Asked::Nothing).0)
     })
     .await
     .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
@@ -1081,7 +1255,7 @@ async fn blocking<F>(
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
-    opened(bindings, target, move |files| {
+    opened(bindings, target, For(None), move |files| {
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
             let mut answer = verb(files)?;
@@ -1105,6 +1279,7 @@ async fn blocking_read<F>(
     target: DomainTarget,
     run_round: bool,
     flush_on_read: bool,
+    (whom, asked): (For, Asked),
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -1116,6 +1291,14 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
+        let (files, unread) = whom.open(files, &asked);
+        let verb = move |files: &Files| {
+            let mut answer = verb(files)?;
+            if let Some(unread) = unread {
+                answer["unread"] = json!(unread);
+            }
+            Ok::<Value, OpError>(answer)
+        };
         if run_round && flush_on_read {
             return Ok::<_, OpError>((call_read_flushing(&files, verb)?, None));
         }
@@ -1255,14 +1438,29 @@ impl Module for FilesModule {
         /// [`call_read`] without triggering `on_round()`.
         macro_rules! bind_read {
             ($id:literal, $input:ty, $verb:path) => {{
+                bind_read!($id, $input, $verb, |_input| Asked::Nothing);
+            }};
+            ($id:literal, $input:ty, $verb:path, |$asks:ident| $asked:expr) => {{
                 let held = Arc::clone(&self.bindings);
-                bindings.read($id, move |_: CallContext<Read>, input: $input| {
+                let door = self.door.clone();
+                bindings.read($id, move |context: CallContext<Read>, input: $input| {
                     let held = Arc::clone(&held);
+                    let whom = For::reading(&door, context.caller());
                     async move {
                         let target = input.target.clone();
-                        blocking_read(&held, target, run_round, flush_on_read, move |files| {
-                            $verb(files, &input)
-                        })
+                        let asked = {
+                            let $asks = &input;
+                            $asked
+                        };
+                        let whom = (whom, asked);
+                        blocking_read(
+                            &held,
+                            target,
+                            run_round,
+                            flush_on_read,
+                            whom,
+                            move |files| $verb(files, &input),
+                        )
                         .await
                     }
                 });
@@ -1276,8 +1474,10 @@ impl Module for FilesModule {
             ($method:ident, $id:literal, $input:ty, $query:expr, $decode:expr $(, $caller:pat)?) => {{
                 let query = $query;
                 let held = Arc::clone(&self.bindings);
+                let door = self.door.clone();
                 bindings.$method($id, move |_context, raw| {
                     let held = Arc::clone(&held);
+                    let whom = For::reading(&door, _context.caller());
                     async move {
                         $(if !matches!(_context.caller(), $caller) {
                             return Err(context_unavailable());
@@ -1286,7 +1486,7 @@ impl Module for FilesModule {
                             let input: $input = $decode(raw)?;
                             let binding = chosen(&held, &input.target).ok()?;
                             let files = (binding.open)().ok()?;
-                            query(&files, &input)
+                            query(&whom.open(files, &Asked::Nothing).0, &input)
                         })
                         .await
                         .ok()
@@ -1350,26 +1550,46 @@ impl Module for FilesModule {
         );
         bind_context!("files.context_read", ContextReadInput, context_read);
         bind_context!("files.context_check", ContextCheckInput, context_check);
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.read(
             "files.drives",
-            move |_: CallContext<Read>, input: DrivesInput| {
+            move |context: CallContext<Read>, input: DrivesInput| {
                 let held = Arc::clone(&held);
+                let whom = (For::reading(&door, context.caller()), Asked::Nothing);
                 async move {
-                    blocking_read(&held, input.target, run_round, flush_on_read, drives).await
+                    blocking_read(&held, input.target, run_round, flush_on_read, whom, drives).await
                 }
             },
         );
-        bind_read!("files.ls", LsInput, ls);
-        bind_read!("files.get", GetInput, get);
+        bind_read!("files.ls", LsInput, ls, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            target(at.0, at.1, at.2).map_or(Asked::Nothing, Asked::Folder)
+        });
+        bind_read!("files.get", GetInput, get, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            match &input.revision {
+                Some(revision) => versions_asked(at, [revision.clone()]),
+                None => Asked::Nothing,
+            }
+        });
         // A page of a text sends nothing that waits and runs no round.
         let (held, text_access) = (Arc::clone(&self.bindings), self.text_access.clone());
+        let door = self.door.clone();
         bindings.read(
             "files.text",
-            move |_: CallContext<Read>, input: TextInput| {
+            move |context: CallContext<Read>, input: TextInput| {
                 let (held, text_access) = (Arc::clone(&held), text_access.clone());
+                let whom = For::reading(&door, context.caller());
                 async move {
-                    opened(&held, input.target.clone(), move |files| {
+                    opened(&held, input.target.clone(), whom, move |files| {
                         let access = text_access.map_or(TextAccess::Refused, |policy| {
                             policy(&files.at().server, &files.source)
                         });
@@ -1379,9 +1599,30 @@ impl Module for FilesModule {
                 }
             },
         );
-        bind_read!("files.history", HistoryInput, review::history);
-        bind_read!("files.versions", VersionsInput, versions::versions);
-        bind_read!("files.compare", CompareInput, versions::compare);
+        bind_read!("files.history", HistoryInput, review::history, |input| {
+            versions_asked((None, input.entity.as_ref(), None), [])
+        });
+        bind_read!(
+            "files.versions",
+            VersionsInput,
+            versions::versions,
+            |input| {
+                let at = (
+                    input.drive.as_ref(),
+                    input.entry.as_ref(),
+                    input.path.as_ref(),
+                );
+                versions_asked(at, [])
+            }
+        );
+        bind_read!("files.compare", CompareInput, versions::compare, |input| {
+            let at = (
+                input.drive.as_ref(),
+                input.entry.as_ref(),
+                input.path.as_ref(),
+            );
+            versions_asked(at, [input.from.clone(), input.to.clone()])
+        });
         bind!(
             write,
             Write,
@@ -1814,6 +2055,220 @@ mod tests {
                 Gate::ProposeOnly(_) => "propose_only",
             };
             assert_eq!(said, case["expect"], "{}", case["id"]);
+        }
+    }
+
+    /// When the server revokes `files_drive` for a credential (so the local
+    /// replica receives no synced file rows), path and entry lookups say so
+    /// clearly rather than returning a misleading `not_found`.
+    #[test]
+    fn revoked_drive_rows_refuse_with_no_file_list() {
+        struct RevokedDrive {
+            inner: Arc<dyn keeper_ports::Replica>,
+            revoked: Vec<String>,
+        }
+        impl keeper_ports::Replica for RevokedDrive {
+            fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<keeper_ports::Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(
+                &self,
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<keeper_ports::WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<keeper_ports::BlobBody>,
+                ops: Vec<keeper_ports::RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(
+                &self,
+                table: &str,
+            ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<Vec<String>, ReplicaError> {
+                if base.variable == crate::DRIVE_VARIABLE {
+                    return Ok(self.revoked.clone());
+                }
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<keeper_ports::RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now();
+            }
+            fn state(&self) -> keeper_ports::ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        tables.put(
+            "files_head",
+            json!({"id": "mine", "domain": "mine", "seq": "1",
+                "drives": [{"name": "notes", "root_id": "01J0000000000000000000ROOT"}]}),
+        );
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: Arc::new(RevokedDrive {
+                inner: tables,
+                revoked: vec!["mine/notes".to_owned()],
+            }),
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let state = tempfile::tempdir().expect("state");
+        let files = Files::new(
+            "https://hq.example",
+            source,
+            None,
+            &crate::Layout::under(state.path()),
+        )
+        .expect("files");
+        let target = DomainTarget {
+            server: "https://hq.example".to_owned(),
+            domain: "mine".to_owned(),
+        };
+        for err in [
+            ls(
+                &files,
+                &LsInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some(String::new()),
+                    files_writes: None,
+                    after: None,
+                    limit: None,
+                },
+            )
+            .expect_err("ls revoked"),
+            get(
+                &files,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some("open.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("get path revoked"),
+            get(
+                &files,
+                &GetInput {
+                    target,
+                    drive: None,
+                    entry: Some("01J0000000000000000000FILE".to_owned()),
+                    path: None,
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("get entry revoked"),
+        ] {
+            assert_eq!(err.code, ErrorCode::Refused, "{err}");
+            assert_eq!(err.reason, "no_file_list", "{err}");
+            assert!(err.detail.contains("file list"), "{err}");
+            assert!(err.detail.contains("local socket"), "{err}");
         }
     }
 }

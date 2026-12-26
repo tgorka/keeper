@@ -52,7 +52,8 @@ use std::time::Duration;
 
 use keeper_graph_api as api;
 use keeper_ports::Source;
-use keeper_runtime_api::{Bindings, ErrorCode, Manifest, Module, OpError, Reply};
+use keeper_private::Door;
+use keeper_runtime_api::{Bindings, Caller, ErrorCode, Manifest, Module, OpError, Reply};
 use serde_json::{json, Value};
 
 use crate::client::{Applied, GraphClient, GraphClientError};
@@ -185,6 +186,10 @@ pub(super) struct Inner {
     /// What says how things are now, for `graph.level`
     /// ([`GraphModule::telling`]).
     pub(super) live: std::sync::OnceLock<api::live::Live>,
+    /// The same for whoever is not the person ([`GraphModule::telling_others`]).
+    pub(super) live_for_others: std::sync::OnceLock<api::live::Live>,
+    /// What tells which notes are marked private ([`GraphModule::behind`]).
+    pub(super) door: std::sync::OnceLock<Door>,
     /// Set where this composition serves keeper's own window
     /// ([`GraphModule::editing`]).
     pub(super) editor: std::sync::OnceLock<DomainKinds>,
@@ -202,6 +207,71 @@ pub(super) struct Inner {
 /// taking the witness of its operation's class.
 pub struct GraphFacade {
     pub(super) inner: Arc<Inner>,
+    /// What stands between its domains and whoever it reads for; `None` for the
+    /// person and for a change, which the dispatcher makes a proposal where it
+    /// touches something private.
+    pub(super) door: Option<Door>,
+}
+
+impl GraphFacade {
+    /// This facade without what is marked private, for another module that reads
+    /// the same domains on behalf of whoever is not the person.
+    #[must_use]
+    pub fn for_others(self: &Arc<Self>) -> Arc<Self> {
+        let door = self.inner.door.get().cloned();
+        Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+            door: Some(door.unwrap_or_else(Door::unread)),
+        })
+    }
+
+    /// This facade as `caller` reads through it: for anybody but the person,
+    /// every domain is without what is marked private.
+    fn reads_for(self: &Arc<Self>, caller: &Caller) -> Arc<Self> {
+        if caller.is_local() {
+            return Arc::clone(self);
+        }
+        self.for_others()
+    }
+
+    /// `source` of `server` as this facade reads it.
+    fn lesser(&self, server: &str, source: Source) -> Source {
+        match &self.door {
+            Some(door) => door.source(server, &source),
+            None => source,
+        }
+    }
+
+    /// What reads a file's text for this facade: for anybody but the person a
+    /// text that is judged as it is handed over.
+    pub(super) fn texts(&self) -> Option<Arc<dyn api::EntryTexts>> {
+        let texts = self.inner.texts.clone()?;
+        Some(match &self.door {
+            Some(door) => Arc::new(OpenTexts {
+                texts,
+                door: door.clone(),
+            }),
+            None => texts,
+        })
+    }
+}
+
+/// The texts of files that carry no mark: the row that named the file may have
+/// been of other bytes.
+struct OpenTexts {
+    texts: Arc<dyn api::EntryTexts>,
+    door: Door,
+}
+
+impl api::EntryTexts for OpenTexts {
+    fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> api::EntryText {
+        match self.texts.text(server, domain, entry, most) {
+            api::EntryText::Text(text) if !self.door.open_text(&text) => {
+                api::EntryText::Unreadable(keeper_private::SENTENCE.to_owned())
+            }
+            text => text,
+        }
+    }
 }
 
 /// Sends the edits kept in the queues of a live composition's domains
@@ -226,7 +296,7 @@ impl Sender {
     pub(crate) async fn round(&self) -> bool {
         match self.inner.upgrade() {
             Some(inner) => {
-                let facade = GraphFacade { inner };
+                let facade = GraphFacade { inner, door: None };
                 facade.send_waiting().await;
                 facade.tie_hand_ins().await;
             }
@@ -304,11 +374,14 @@ impl GraphModule {
                     search,
                     texts,
                     live: std::sync::OnceLock::new(),
+                    live_for_others: std::sync::OnceLock::new(),
+                    door: std::sync::OnceLock::new(),
                     editor: std::sync::OnceLock::new(),
                     programs: std::sync::OnceLock::new(),
                     okf: std::sync::OnceLock::new(),
                     hand_ins: std::sync::OnceLock::new(),
                 }),
+                door: None,
             }),
         }
     }
@@ -346,6 +419,24 @@ impl GraphModule {
     #[must_use]
     pub fn telling(self, live: api::live::Live) -> Self {
         let _ = self.facade.inner.live.set(live);
+        self
+    }
+
+    /// This composition with what the same modules say to whoever is not the
+    /// person: read from the domains without what is marked private. Without it
+    /// they are told nothing of them.
+    #[must_use]
+    pub fn telling_others(self, live: api::live::Live) -> Self {
+        let _ = self.facade.inner.live_for_others.set(live);
+        self
+    }
+
+    /// This composition with `door` between its domains and whoever is not the
+    /// person. Without one no file's text can be judged, and none that can hold a
+    /// tag is there for them.
+    #[must_use]
+    pub fn behind(self, door: Door) -> Self {
+        let _ = self.facade.inner.door.set(door);
         self
     }
 
@@ -399,6 +490,14 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
 };
 
 macro_rules! bind {
+    // Whatever reads, reads as its caller may.
+    ($bindings:expr, $facade:expr, read, $id:literal, $verb:ident) => {{
+        let facade = Arc::clone($facade);
+        $bindings.read($id, move |context, input| {
+            let facade = facade.reads_for(context.caller());
+            async move { facade.$verb(context.witness(), input).await }
+        });
+    }};
     ($bindings:expr, $facade:expr, $class:ident, $id:literal, $verb:ident) => {{
         let facade = Arc::clone($facade);
         $bindings.$class($id, move |context, input| {
@@ -480,13 +579,13 @@ impl Module for GraphModule {
         // those that run is the person's.
         let facade = Arc::clone(f);
         b.read("graph.search", move |context, input| {
-            let facade = Arc::clone(&facade);
+            let facade = facade.reads_for(context.caller());
             let local = context.caller().is_local();
             async move { facade.search(context.witness(), local, input).await }
         });
         let facade = Arc::clone(f);
         b.read("graph.cypher", move |context, input| {
-            let facade = Arc::clone(&facade);
+            let facade = facade.reads_for(context.caller());
             let local = context.caller().is_local();
             async move { facade.cypher(context.witness(), local, input).await }
         });
@@ -523,6 +622,7 @@ impl Module for GraphModule {
         });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
+            let facade = facade.reads_for(context.caller());
             facade.watch(context.witness(), input)
         });
     }
@@ -583,7 +683,7 @@ impl GraphFacade {
             ));
         };
         let source = match &binding.source {
-            Ok(source) => source.clone(),
+            Ok(source) => self.lesser(&binding.server, source.clone()),
             Err(error) => return Err(render(&Err(error.clone()))),
         };
         let args = Args {
@@ -624,7 +724,7 @@ impl GraphFacade {
             .iter()
             .find(|d| d.database == target.domain && d.server == target.server)
             .ok_or_else(unknown_domain)?;
-        let source = binding.source.clone()?;
+        let source = self.lesser(&binding.server, binding.source.clone()?);
         Ok((binding, source))
     }
 

@@ -1461,6 +1461,27 @@ async fn a_private_folder_of_the_drive_counts_from_anywhere() {
     assert!(Written::at(&empty).names().is_empty());
 }
 
+/// An inline `#private` mark in a file's text leaves it out of an export without
+/// `private: true`, even when neither its node nor its frontmatter carries the tag.
+#[tokio::test(flavor = "current_thread")]
+async fn an_inline_mark_in_text_leaves_the_page_out_of_export() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let topic = |tag: &str| json!({"keeper:tag": tag});
+        s.member(DRIVE, BOATS, "Collection", "Sea", topic("sea"), None);
+        replica.mutate(s.ops).expect("sea");
+    });
+    w.shelf
+        .put(E + TIDE, b"# Tide\nKeep this #private/notes.\n");
+    w.shelf.put(E + REPORT, PDF);
+    let (answer, bundle) = w.export_without(BOATS).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(!bundle.holds("tide.md"), "{:?}", bundle.names());
+    assert!(bundle.holds("report.pdf"), "{:?}", bundle.names());
+    assert_eq!(answer.private_left, 1);
+}
+
 /// A topic brings what carries its tag; each page stands once, and every listing
 /// that has it leads there.
 #[tokio::test(flavor = "current_thread")]

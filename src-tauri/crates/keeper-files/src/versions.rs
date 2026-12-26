@@ -557,6 +557,14 @@ impl Files {
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
     }
 
+    /// Where the file `entry` stands in its drive's folder on this device, if it
+    /// does.
+    #[cfg(feature = "module")]
+    pub(crate) fn stands_at(&self, entry: &str) -> Option<PathBuf> {
+        let entry = self.entry(entry).ok()??;
+        self.in_folder(&entry).ok()?
+    }
+
     /// Where `entry` lies in its drive's folder on this device; `None` for a
     /// drive with no folder here.
     fn in_folder(&self, entry: &Entry) -> Result<Option<PathBuf>, FilesError> {

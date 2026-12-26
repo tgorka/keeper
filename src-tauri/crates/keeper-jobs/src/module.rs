@@ -16,8 +16,9 @@ use keeper_jobs_api::catalogue::{
     DomainTarget, JobIdInput, LsInput, SubmitInput, MODULE, OPERATIONS,
 };
 use keeper_jobs_api::model::RunsOn;
+use keeper_private::Door;
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read, Write,
+    Bindings, CallContext, Caller, Contributions, ErrorCode, Manifest, Module, OpError, Read, Write,
 };
 use serde_json::{json, Map, Value};
 
@@ -33,6 +34,19 @@ pub struct JobsBinding {
 /// The jobs module.
 pub struct JobsModule {
     bindings: Arc<Vec<JobsBinding>>,
+    /// The same jobs for whoever is not the person: without those that name
+    /// something marked private.
+    lesser: Arc<Vec<JobsBinding>>,
+}
+
+fn lesser(bindings: &[JobsBinding], door: &Door) -> Arc<Vec<JobsBinding>> {
+    let each = bindings.iter().map(|binding| JobsBinding {
+        server: binding.server.clone(),
+        jobs: binding
+            .jobs
+            .over(door.source(&binding.server, binding.jobs.source())),
+    });
+    Arc::new(each.collect())
 }
 
 impl JobsModule {
@@ -40,8 +54,28 @@ impl JobsModule {
     #[must_use]
     pub fn new(bindings: Vec<JobsBinding>) -> Self {
         Self {
+            lesser: lesser(&bindings, &Door::unread()),
             bindings: Arc::new(bindings),
         }
+    }
+
+    /// The module with `door` between its jobs and whoever is not the person.
+    #[must_use]
+    pub fn behind(mut self, door: &Door) -> Self {
+        self.lesser = lesser(&self.bindings, door);
+        self
+    }
+
+    /// [`JobsModule::live`] for whoever is not the person.
+    #[must_use]
+    pub fn live_for_others(&self) -> keeper_graph_api::live::LivePart {
+        crate::live::part(Arc::clone(&self.lesser))
+    }
+
+    /// The jobs as `caller` reads them.
+    fn read_by(&self) -> impl Fn(&Caller) -> Arc<Vec<JobsBinding>> + Send + Sync + 'static {
+        let (own, lesser) = (Arc::clone(&self.bindings), Arc::clone(&self.lesser));
+        move |caller| Arc::clone(if caller.is_local() { &own } else { &lesser })
     }
 
     /// What the jobs of the same domains say now, at the graph's levels (D-78).
@@ -154,9 +188,18 @@ fn object(value: Result<Value, serde_json::Error>) -> Result<Map<String, Value>,
 /// `jobs.ls`: each asked domain's view model; a domain whose list cannot be
 /// read is listed as its failure.
 pub fn ls(bindings: &[JobsBinding], input: &LsInput) -> Result<Value, OpError> {
-    let chosen = chosen(bindings, input.target.as_ref())?;
+    ls_as(bindings, bindings, input)
+}
+
+/// [`ls`] of what of `bindings`' jobs `shown` has.
+fn ls_as(
+    bindings: &[JobsBinding],
+    shown: &[JobsBinding],
+    input: &LsInput,
+) -> Result<Value, OpError> {
     let now = now_ms();
-    let errors = flush(&chosen, now);
+    let errors = flush(&chosen(bindings, input.target.as_ref())?, now);
+    let chosen = chosen(shown, input.target.as_ref())?;
     let views: Vec<Value> = chosen
         .iter()
         .map(|b| match b.jobs.view(now) {
@@ -196,8 +239,17 @@ fn find<T>(
 
 /// `jobs.show`: the job, from the first asked domain that holds it.
 pub fn show(bindings: &[JobsBinding], input: &JobIdInput) -> Result<Value, OpError> {
-    let chosen = chosen(bindings, input.target.as_ref())?;
-    let errors = flush(&chosen, now_ms());
+    show_as(bindings, bindings, input)
+}
+
+/// [`show`] of a job `shown` has.
+fn show_as(
+    bindings: &[JobsBinding],
+    shown: &[JobsBinding],
+    input: &JobIdInput,
+) -> Result<Value, OpError> {
+    let errors = flush(&chosen(bindings, input.target.as_ref())?, now_ms());
+    let chosen = chosen(shown, input.target.as_ref())?;
     let (domain, detail) = find(&chosen, &input.job_id, |jobs| jobs.show(&input.job_id))?;
     let mut answer = Map::new();
     answer.insert("domain".to_owned(), Value::String(domain));
@@ -271,17 +323,20 @@ impl Module for JobsModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let held = Arc::clone(&self.bindings);
-        bindings.read("jobs.ls", move |_: CallContext<Read>, input: LsInput| {
-            let held = Arc::clone(&held);
-            async move { blocking(&held, move |b| ls(b, &input)).await }
-        });
-        let held = Arc::clone(&self.bindings);
+        let (held, read_by) = (Arc::clone(&self.bindings), self.read_by());
+        bindings.read(
+            "jobs.ls",
+            move |context: CallContext<Read>, input: LsInput| {
+                let (held, shown) = (Arc::clone(&held), read_by(context.caller()));
+                async move { blocking(&held, move |b| ls_as(b, &shown, &input)).await }
+            },
+        );
+        let (held, read_by) = (Arc::clone(&self.bindings), self.read_by());
         bindings.read(
             "jobs.show",
-            move |_: CallContext<Read>, input: JobIdInput| {
-                let held = Arc::clone(&held);
-                async move { blocking(&held, move |b| show(b, &input)).await }
+            move |context: CallContext<Read>, input: JobIdInput| {
+                let (held, shown) = (Arc::clone(&held), read_by(context.caller()));
+                async move { blocking(&held, move |b| show_as(b, &shown, &input)).await }
             },
         );
         let held = Arc::clone(&self.bindings);

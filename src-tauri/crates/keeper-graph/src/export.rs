@@ -35,7 +35,7 @@ use super::{
 use crate::protocol::file_ref;
 use crate::protocol::generated::revision_text;
 use crate::protocol::okf::PRIORITY;
-use crate::protocol::tag::normalise;
+use crate::protocol::private::{is_private, judge, Judged};
 use crate::river::{self, Reader};
 
 #[path = "export_folder.rs"]
@@ -105,8 +105,17 @@ impl Known {
         self.node.properties.get(key)
     }
 
+    /// It has the tag, or its own words have it.
     fn private(&self) -> bool {
+        let words = [
+            Some(self.node.title.as_str()),
+            self.node.description.as_deref(),
+        ];
         self.tags.iter().any(|tag| is_private(tag))
+            || words
+                .into_iter()
+                .flatten()
+                .any(|text| judge(text) == Judged::Private)
     }
 
     /// The order a folder lists its members in: by priority, then by title.
@@ -118,11 +127,6 @@ impl Known {
             &self.node.id,
         )
     }
-}
-
-/// Whether whoever has `tag` is private.
-fn is_private(tag: &str) -> bool {
-    normalise(tag).is_some_and(|tag| tag == "private" || tag.starts_with("private/"))
 }
 
 /// A relation of a node.
@@ -770,7 +774,16 @@ impl Bundle<'_> {
                 }
                 _ => None,
             };
-            self.items[at].private = tagged || above || self.is_below_private(entry.as_deref())?;
+            let known = self.items[at]
+                .known
+                .as_ref()
+                .map(|known| known.node.id.clone());
+            let holds = match known {
+                Some(id) if !tagged => self.holds_a_marked_text(&id)?,
+                _ => false,
+            };
+            self.items[at].private =
+                tagged || holds || above || self.is_below_private(entry.as_deref())?;
         }
         Ok(())
     }

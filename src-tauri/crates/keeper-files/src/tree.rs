@@ -395,6 +395,30 @@ impl Files {
             .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))
     }
 
+    /// Whether the server revoked this credential's synced rows for `drive`.
+    pub(crate) fn drive_rows_revoked(&self, drive: &str) -> Result<bool, FilesError> {
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
+        let revoked = self.source.replica.revoked_units(&base)?;
+        Ok(revoked.iter().any(|unit| unit == &key))
+    }
+
+    /// Whether the server revoked this credential's synced rows for every drive
+    /// of the domain (at least one drive is named in `files_head`, and none of
+    /// them receives synced rows).
+    pub(crate) fn all_drive_rows_revoked(&self) -> Result<bool, FilesError> {
+        let drives = self.named_drives()?;
+        if drives.is_empty() {
+            return Ok(false);
+        }
+        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
+        let revoked = self.source.replica.revoked_units(&base)?;
+        Ok(drives.iter().all(|drive| {
+            let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
+            revoked.iter().any(|unit| unit == &key)
+        }))
+    }
+
     /// The live entry a typed path names in `drive`: each segment is
     /// matched under the fold, so `notes/Plan.MD` finds `Notes/plan.md`. A
     /// path `keeper-paths` refuses is refused before anything is read.
@@ -411,10 +435,21 @@ impl Files {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let drive = self.drive(drive)?;
-        let mut current = self
+        let mut current = match self
             .entry(&drive.root_id)?
             .filter(|root| root.lifecycle == Lifecycle::Live)
-            .ok_or_else(|| FilesError::NotFound(format!("drive {}", drive.name)))?;
+        {
+            Some(root) => root,
+            None if self.drive_rows_revoked(&drive.name)? => {
+                return Err(FilesError::NoFileList(format!(
+                    "this credential no longer receives the file list for drive {}; \
+                     connect to keeper's local socket (without --state) or use a device \
+                     credential that syncs the drive",
+                    drive.name
+                )));
+            }
+            None => return Err(FilesError::NotFound(format!("drive {}", drive.name))),
+        };
         for name in names {
             if current.kind != Kind::Dir {
                 return Err(FilesError::NotFound(path.to_owned()));
@@ -436,11 +471,20 @@ impl Files {
     pub fn resolve(&self, target: &Target) -> Result<Entry, FilesError> {
         match target {
             Target::Path { drive, path } => self.resolve_path(drive, path),
-            Target::Entry(id) => self
+            Target::Entry(id) => match self
                 .entry(id)?
                 .filter(|entry| entry.lifecycle == Lifecycle::Live)
                 .filter(|entry| self.shows(entry))
-                .ok_or_else(|| FilesError::NotFound(format!("entry {id}"))),
+            {
+                Some(entry) => Ok(entry),
+                None if self.all_drive_rows_revoked()? => Err(FilesError::NoFileList(
+                    "this credential no longer receives the file list from the server; \
+                     connect to keeper's local socket (without --state) or use a device \
+                     credential that syncs the drive"
+                        .to_owned(),
+                )),
+                None => Err(FilesError::NotFound(format!("entry {id}"))),
+            },
         }
     }
 
