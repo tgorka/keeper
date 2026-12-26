@@ -1,5 +1,5 @@
 ---
-id: D-119
+id: D-120
 title: "T3 Code's client stands inside keeper's window, in a view Tauri does not know"
 date: "2026-12-25"
 status: decided
@@ -7,7 +7,7 @@ story: "agents-in-atlas epic-t3-inside S1"
 amends: []
 ---
 
-# D-119: T3 Code's client stands inside keeper's window, in a view Tauri does not know
+# D-120: T3 Code's client stands inside keeper's window, in a view Tauri does not know
 
 The companion opened in a window and a process of its own. The owner asked for it inside the map as well, as the main way to work with
 agents. Now a second native web view with T3 Code's own client can lie over a rectangle of keeper's page.

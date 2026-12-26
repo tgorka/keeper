@@ -42,7 +42,7 @@ git) stand docked beside it; what you fold or unfold there stays.
 
 ## In keeper's window, or in its own
 
-On Linux T3 Code's client can stand **inside keeper's window** (D-119). keeper lays T3 Code's own page over a rectangle of its own and draws
+On Linux T3 Code's client can stand **inside keeper's window** (D-120). keeper lays T3 Code's own page over a rectangle of its own and draws
 nothing on it; a page of keeper's never learns its address, a code or a title from it. Where keeper cannot do that (a Mac, for now) the
 separate window opens as before.
 
