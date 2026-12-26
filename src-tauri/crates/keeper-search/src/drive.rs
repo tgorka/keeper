@@ -485,7 +485,7 @@ impl Drive {
                 format!("The search index of {domain} cannot be opened on this device, {names}.")
             }
             Trouble::Damaged(_) => format!("The search index of {domain} is damaged, {names}."),
-            _ if !self.ready.load(Ordering::Acquire) => {
+            _ if !self.keep || !self.ready.load(Ordering::Acquire) => {
                 format!("The search index of {domain} cannot be read, {names}.")
             }
             _ => format!(
@@ -594,7 +594,12 @@ impl Drive {
             return None;
         }
         match rank::rank(self, question) {
-            Ok(ranking) => Some(ranking),
+            Ok(ranking) => {
+                if !self.keep {
+                    self.well();
+                }
+                Some(ranking)
+            }
             Err(Trouble::TimeUp) => None,
             Err(error) => {
                 // The words asked for are the person's: never in a log.
@@ -602,6 +607,11 @@ impl Drive {
                     domain = %self.source.database, %error,
                     "search: a question could not be answered from the index"
                 );
+                // Said with this answer: who only asks has no writer to say it,
+                // and one that is about to be made anew is not worth a word.
+                if !self.keep || error.is_of_the_file() && !self.file.gives_way(&error) {
+                    self.tell(&error);
+                }
                 // Taken away or shut under us is as good as damaged.
                 let met = match error.is_of_the_file() {
                     true => Some(error),

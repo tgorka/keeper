@@ -338,7 +338,20 @@ fn what_a_stop_left_behind_goes_with_the_next_start() {
     until("it is swept", || count(&world, LEFT) == 0);
     until("the disk has it back", || size(&world) < 1 << 20);
     no_word_is_left(&world);
-    assert_eq!(watched.seen(), [""; 0]);
+    watched.saw_none();
+}
+
+/// Where SQLite tells its numbers in words the disk has it back too, and
+/// questions are answered.
+#[test]
+fn an_index_shrinks_where_numbers_are_told_in_words() {
+    IN_WORDS.store(true, Ordering::SeqCst);
+    let world = left_behind("INCREMENTAL");
+    let asked = world.follow(None);
+    until("the disk has it back", || size(&world) < 1 << 20);
+    asked.until_words("lighthouse", &["stays.md"]);
+    assert_eq!(asked.index().problem, None);
+    IN_WORDS.store(false, Ordering::SeqCst);
 }
 
 /// An index of a version that could give nothing back stays as large as it is:
@@ -354,7 +367,7 @@ fn an_old_index_keeps_its_size_and_all_it_holds() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(asked.words("lighthouse"), ["stays.md"]);
     drop(asked);
-    assert_eq!(watched.seen(), [""; 0]);
+    watched.saw_none();
     assert_eq!(count(&world, "PRAGMA auto_vacuum"), 0);
     assert!(size(&world) >= before, "{} of {before}", size(&world));
     assert_eq!(world.bytes.asked().len(), read);

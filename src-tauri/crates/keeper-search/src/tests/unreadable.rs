@@ -60,6 +60,16 @@ fn problem(indexes: &Indexes) -> Option<String> {
     indexes.problem(SERVER, DB)
 }
 
+/// Waits until nothing is in the log, which would hide damage to the file: a
+/// writer that is stopped may take a moment longer than it is waited for.
+fn all_in_the_file(world: &World) {
+    let db = Connection::open(world.index_file()).expect("the file");
+    until("the log is empty", || {
+        let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        busy == Ok(0)
+    });
+}
+
 fn noise(length: usize) -> Vec<u8> {
     let mut chance = 0x9E37_79B9_7F4A_7C15_u64;
     let mut byte = || {
@@ -85,6 +95,20 @@ fn killed(world: &World) -> [(&'static str, Vec<u8>); 3] {
     files
 }
 
+/// What SQLite takes for the journal of a write that broke off, and would put
+/// back into the file beside it: one page of zeros.
+fn journal() -> Vec<u8> {
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    // One page, no salt, a file of five, sectors of 512 bytes, pages of 4096.
+    for number in [1_u32, 0, 5, 512, 4096] {
+        journal.extend(number.to_be_bytes());
+    }
+    journal.resize(512, 0);
+    journal.extend(1_u32.to_be_bytes());
+    journal.resize(journal.len() + 4096 + 4, 0);
+    journal
+}
+
 /// Whatever is there that is no index stays to the byte, with the log beside
 /// it, and nothing is made beside it; the person is told.
 #[test]
@@ -94,16 +118,19 @@ fn what_cannot_be_opened_stays_where_it_is_to() {
     let mut cut = b"SQLite format 3\0".to_vec();
     cut.extend(noise(20_000));
     for (what, bytes) in [("noise", noise(20_000)), ("foreign", header), ("cut", cut)] {
-        for with_log in [false, true] {
+        for left in [&[][..], &["-wal", "-shm"], &["-journal"]] {
             let world = one_note();
-            if with_log {
+            if left.contains(&"-wal") {
                 for (suffix, bytes) in killed(&world) {
                     std::fs::write(side(&world, suffix), bytes).expect("as it was");
                 }
             }
+            if left.contains(&"-journal") {
+                std::fs::write(side(&world, "-journal"), journal()).expect("a journal");
+            }
             std::fs::write(world.index_file(), &bytes).expect("the file");
             let before = digests(&world);
-            assert_eq!(before.len(), if with_log { 3 } else { 1 });
+            assert_eq!(before.len(), 1 + left.len());
 
             let indexes = opened_as(&world, Unreadable::Stays);
             assert_eq!(problem(&indexes).as_deref(), Some(REFUSED), "{what}");
@@ -117,7 +144,7 @@ fn what_cannot_be_opened_stays_where_it_is_to() {
             assert_eq!(finds(&beside, "latarnia"), None);
             assert_eq!(problem(&beside).as_deref(), Some(REFUSED), "{what}");
             drop(beside);
-            assert_eq!(digests(&world), before, "{what}, a log: {with_log}");
+            assert_eq!(digests(&world), before, "{what}, beside it {left:?}");
 
             // On a device that keeps its data plain it is made anew.
             let asked = world.built(None);
@@ -158,13 +185,13 @@ fn the_name_of_the_file_does_not_matter() {
 }
 
 #[test]
-fn an_empty_file_is_damaged_and_stays_empty() {
+fn an_empty_file_is_refused_and_stays_empty() {
     let world = one_note();
     std::fs::write(world.index_file(), b"").expect("the file");
     let indexes = opened_as(&world, Unreadable::Stays);
     Arc::clone(&indexes).follow();
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(problem(&indexes).as_deref(), Some(DAMAGED));
+    assert_eq!(problem(&indexes).as_deref(), Some(REFUSED));
     let before = digests(&world);
     assert_eq!(before.len(), 1);
     assert_eq!(std::fs::read(world.index_file()).expect("the file"), b"");
@@ -242,10 +269,7 @@ fn damage_met_by_a_question_ends_where_all_damage_does() {
     // Nobody writes yet, so only a question can meet it.
     let indexes = opened_as(&world, Unreadable::Stays);
     assert_eq!(finds(&indexes, "latarnia"), Some(300));
-    let db = Connection::open(world.index_file()).expect("the file");
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-        .expect("a checkpoint");
-    drop(db);
+    all_in_the_file(&world);
     let mut bytes = std::fs::read(world.index_file()).expect("the file");
     bytes[4096..].fill(0xA5);
     // Over the same file: it is open.
@@ -257,6 +281,11 @@ fn damage_met_by_a_question_ends_where_all_damage_does() {
         matches!(*met, Some(Trouble::Damaged(_)))
     };
     assert!(met(), "it is left to the writer");
+    assert_eq!(
+        problem(&indexes).as_deref(),
+        Some(DAMAGED),
+        "and said at once"
+    );
     Arc::clone(&indexes).follow();
     until("it is let go", || {
         problem(&indexes).as_deref() == Some(DAMAGED)
@@ -276,32 +305,95 @@ fn damage_met_by_a_question_ends_where_all_damage_does() {
         finds(&indexes, "latarnia") == Some(301)
     });
     assert_eq!(problem(&indexes), None);
-    assert_eq!(watched.seen(), [""; 0]);
-    let files: Vec<String> = digests(&world).into_keys().collect();
-    assert!(
-        !files.iter().any(|file| file.contains("aside")),
-        "{files:?}"
-    );
+    watched.saw_none();
+    let names = ["", "-shm", "-wal"].map(|suffix| format!("tgdrive.sqlite.search{suffix}"));
+    assert!(digests(&world).into_keys().eq(names), "and nothing else");
 }
 
-/// Where no new one can be made the old one is put back, its log too.
+/// One who only asks has no writer: what a question of theirs meets is said
+/// with its answer, and no more once one is answered.
 #[test]
-fn one_put_aside_comes_back_when_no_other_can_be_made() {
+fn who_only_asks_is_told_what_a_question_meets() {
+    let world = one_note();
+    drop(world.built(None));
+    all_in_the_file(&world);
+    let beside = Indexes::open_existing(vec![world.domain(None)]);
+    assert_eq!(finds(&beside, "latarnia"), Some(1));
+    let whole = std::fs::read(world.index_file()).expect("the file");
+    let mut bytes = whole.clone();
+    bytes[4096..].fill(0xA5);
+    std::fs::write(world.index_file(), &bytes).expect("the damage");
+    beside.drives[0].readers.renew();
+    assert_eq!(finds(&beside, "latarnia"), None);
+    assert_eq!(problem(&beside).as_deref(), Some(DAMAGED));
+    std::fs::write(world.index_file(), &whole).expect("as it was");
+    beside.drives[0].readers.renew();
+    assert_eq!(finds(&beside, "latarnia"), Some(1));
+    assert_eq!(problem(&beside), None);
+}
+
+/// The first page is an index's, and what it says of the tables is not, with a
+/// log beside it: that is damage. It is said, and nothing is deleted.
+#[test]
+fn a_damaged_list_of_tables_beside_a_log_is_told_and_stays() {
+    let world = one_note();
+    drop(world.built(None));
+    all_in_the_file(&world);
+    let mut main = std::fs::read(world.index_file()).expect("the file");
+    let db = Connection::open(world.index_file()).expect("the file");
+    db.execute("INSERT INTO meta (key, value) VALUES ('later', '1')", [])
+        .expect("into the log");
+    let sides = ["-wal", "-shm"].map(|suffix| {
+        let bytes = std::fs::read(side(&world, suffix)).expect("a file");
+        (suffix, bytes)
+    });
+    drop(db);
+    main[100..4096].fill(0xA5);
+    std::fs::write(world.index_file(), &main).expect("the damage");
+    for (suffix, bytes) in &sides {
+        std::fs::write(side(&world, suffix), bytes).expect("as it was");
+    }
+    let indexes = opened_as(&world, Unreadable::Stays);
+    assert_eq!(problem(&indexes).as_deref(), Some(DAMAGED));
+    Arc::clone(&indexes).follow();
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(problem(&indexes).as_deref(), Some(DAMAGED));
+    drop(indexes);
+    let left = std::fs::read(world.index_file()).expect("it is here");
+    assert!(left[100..4096] == main[100..4096], "it is the one that was");
+    let log = std::fs::read(side(&world, "-wal")).expect("its log too");
+    assert!(log == sides[0].1);
+}
+
+/// Where making one anew broke off after the file went, what is left beside it
+/// is nothing to the one that is made next.
+#[test]
+fn a_log_whose_file_went_is_not_taken_in() {
     let world = one_note();
     for (suffix, bytes) in killed(&world) {
         std::fs::write(side(&world, suffix), bytes).expect("as it was");
     }
-    let before = digests(&world);
+    std::fs::remove_file(world.index_file()).expect("the first step");
+    let file = IndexFile::new(world.index_file(), Unreadable::Stays);
+    let db = file.open().expect("a new one");
+    let things = db.query_row("SELECT count(*) FROM things", [], |row| row.get(0));
+    assert_eq!(things, Ok(0));
+    for suffix in ["", "-wal"] {
+        let bytes = std::fs::read(side(&world, suffix)).expect("a file");
+        assert!(!bytes.windows(8).any(|part| part == b"Latarnia"));
+    }
+}
+
+/// One that cannot be made now is made later, whoever holds it.
+#[test]
+fn one_that_could_not_be_made_leaves_no_empty_file() {
+    let world = one_note();
     let shut = shut(&world.index_file());
     let file = IndexFile::new(world.index_file(), Unreadable::Stays);
     assert!(matches!(file.anew(), Err(Trouble::Refused(_))));
-    assert_eq!(digests(&world), before);
+    assert!(digests(&world).is_empty());
     shut.store(false, Ordering::SeqCst);
-    let db = file.anew().expect("a new one");
-    let things = "SELECT count(*) FROM things";
-    let things = db.query_row(things, [], |row| row.get::<_, i64>(0));
-    assert_eq!(things.expect("a count"), 0);
-    assert!(!digests(&world).keys().any(|file| file.contains("aside")));
+    file.open().expect("a new one");
 }
 
 /// A failure that lasts is told, one that passes is not.
@@ -346,15 +438,58 @@ fn nothing_is_put_into_other_files_while_it_is_filled_and_asked() {
         world.file(1_000 + n, ROOT, &format!("plik {n}.md"), text);
     }
     until("all of it", || asked.words("latarnia").len() == 400);
-    let of = |db: &Connection| -> i64 {
-        db.query_row("PRAGMA temp_store", [], |row| row.get(0))
-            .expect("where")
-    };
-    assert_eq!(of(&world.opened()), 2);
-    let drive = &asked.0.drives[0];
-    let readers = drive.readers.with(|db, _| Ok(of(db))).expect("a reader");
-    assert_eq!(readers, 2);
-    assert_eq!(watched.seen(), [""; 0]);
+    watched.saw_none();
+}
+
+/// Every connection is opened in one place, whose temporary tables are in
+/// memory; and whatever a connection is for, they are there still.
+#[test]
+fn every_connection_keeps_what_it_sorts_in_memory() {
+    let of = |db: &Connection| crate::store::number(db, "temp_store").expect("where");
+    let world = one_note();
+    let file = IndexFile::new(world.index_file(), Unreadable::Stays);
+    assert_eq!(of(&file.open().expect("made")), 2);
+    assert_eq!(of(&file.open().expect("opened")), 2);
+    assert_eq!(of(&file.anew().expect("made anew")), 2);
+    let readers = crate::store::Readers::new(file);
+    assert_eq!(readers.with(|db, _| Ok(of(db))).expect("a reader"), 2);
+    let opened = sources()
+        .iter()
+        .map(|source| source.matches("Connection::open").count())
+        .sum::<usize>();
+    assert_eq!(opened, 1, "in `connect`");
+}
+
+/// The crate's own sources, without its tests.
+fn sources() -> Vec<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files = std::fs::read_dir(src).expect("the sources").flatten();
+    let sources: Vec<String> = files
+        .filter(|file| file.path().extension().is_some_and(|end| end == "rs"))
+        .map(|file| std::fs::read_to_string(file.path()).expect("a source"))
+        .collect();
+    assert!(sources.len() > 10);
+    sources
+}
+
+/// What a pragma tells is read by `whole`, never as SQLite happens to type it.
+#[test]
+fn every_pragma_is_read_however_it_is_told() {
+    let mut read = 0;
+    for source in sources() {
+        for statement in source.split("\n}").flat_map(|item| item.split(';')) {
+            let told = ["PRAGMA ", "pragma_query", ".pragma("];
+            if told.iter().any(|by| statement.contains(by)) {
+                read += 1;
+                let typed = [".get(", ".get::<", ".get_ref("];
+                assert!(
+                    !typed.iter().any(|by| statement.contains(by)),
+                    "{statement}"
+                );
+            }
+        }
+    }
+    assert!(read >= 3, "{read}");
 }
 
 /// What the tests above rest on: a file SQLite makes for itself is seen.

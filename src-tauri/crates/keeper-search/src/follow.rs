@@ -508,6 +508,8 @@ impl<'a> Writer<'a> {
         }
         if self.drive.anew.swap(false, Ordering::AcqRel) {
             self.let_go();
+            // Whatever comes of it, what is there then is looked at again.
+            self.shut = false;
             let db = self.drive.file.anew()?;
             self.begin(db)?;
             self.pass_at = Instant::now();

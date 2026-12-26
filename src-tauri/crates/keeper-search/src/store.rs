@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::types::{Type, ValueRef};
+use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row};
 
 use crate::lists::Lists;
@@ -235,8 +235,12 @@ pub enum Unreadable {
     /// damage makes it so.
     #[default]
     MadeAnew,
-    /// It stays as it is, to the byte, until somebody says that it goes
-    /// ([`crate::Indexes::make_anew`]).
+    /// Nothing deletes it or makes it anew until somebody says so
+    /// ([`crate::Indexes::make_anew`]). One that is refused (another key or format,
+    /// a connection that is not let in, no byte in it) stays to the byte, and
+    /// nothing is made beside it. One that opens and is damaged further in is
+    /// told as damaged; until then SQLite may have taken in the log beside it,
+    /// as with any other.
     Stays,
 }
 
@@ -267,14 +271,11 @@ impl IndexFile {
     /// The file for its one writer, made when there is none or it is of
     /// another version.
     pub fn open(&self) -> Result<Connection, Trouble> {
-        let db = match self.look() {
-            Ok(Found::Open(db)) => db,
-            Ok(Found::Absent | Found::Outdated) => make(&self.path)?,
-            Err(trouble) => self.instead_of(trouble)?,
-        };
-        // Left by a process that ended as it made one anew.
-        self.drop_aside();
-        Ok(db)
+        match self.look() {
+            Ok(Found::Open(db)) => Ok(db),
+            Ok(Found::Absent | Found::Outdated) => make(&self.path),
+            Err(trouble) => self.instead_of(trouble),
+        }
     }
 
     /// The index made anew in place of the one that met `trouble`, where that
@@ -305,43 +306,9 @@ impl IndexFile {
         }
     }
 
-    /// The index made anew because somebody said so, whatever is there. What
-    /// was there is put aside, and goes once the new one stands; if none can be
-    /// made it is put back.
+    /// The index made anew because somebody said so, whatever is there.
     pub fn anew(&self) -> Result<Connection, Trouble> {
-        self.drop_aside();
-        let aside = SIDES
-            .iter()
-            .try_for_each(|suffix| moved(&beside(&self.path, suffix), &self.aside(suffix)));
-        let made = aside.map_err(Trouble::from).and_then(|()| {
-            make(&self.path).inspect_err(|_| {
-                for suffix in SIDES {
-                    // One that cannot go is written over, or stays in the way.
-                    let _ = gone(&beside(&self.path, suffix));
-                }
-            })
-        });
-        match &made {
-            Ok(_) => self.drop_aside(),
-            Err(_) => {
-                for suffix in SIDES {
-                    moved(&self.aside(suffix), &beside(&self.path, suffix))?;
-                }
-            }
-        }
-        made
-    }
-
-    fn aside(&self, suffix: &str) -> PathBuf {
-        beside(&self.path, &format!("-aside{suffix}"))
-    }
-
-    fn drop_aside(&self) {
-        for suffix in SIDES {
-            if let Err(error) = gone(&self.aside(suffix)) {
-                tracing::warn!(%error, "search: an index that was put aside is still here");
-            }
-        }
+        make(&self.path)
     }
 
     /// Looks at the file, and changes one that can be read at most.
@@ -351,9 +318,9 @@ impl IndexFile {
         }
         if self.unreadable == Unreadable::Stays {
             if std::fs::metadata(&self.path)?.len() == 0 {
-                let empty = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+                let empty = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB);
                 let error = rusqlite::Error::SqliteFailure(empty, Some("it is empty".to_owned()));
-                return Err(Trouble::Damaged(error));
+                return Err(Trouble::Refused(error));
             }
             self.readable()?;
         }
@@ -367,14 +334,15 @@ impl IndexFile {
     /// Whether the file is refused, told by its first page and without a trace:
     /// a connection that may write takes in the log beside it, and makes files
     /// of its own. This one takes no lock and does not see the log. So only a
-    /// refusal counts here; whatever else it meets, the next one judges. And
-    /// only one that lasts: it may see a page that is being written.
+    /// refusal counts here; whatever it lets through is damage, if anything.
+    /// And only one that lasts: it may see a page that is being written.
     fn readable(&self) -> Result<(), Trouble> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let look = || {
             let looked = connect(&untouched(&self.path), flags)
-                .and_then(|db| db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())));
-            match looked.map_err(Trouble::from) {
+                .map_err(Trouble::from)
+                .and_then(|db| number(&db, "schema_version"));
+            match looked {
                 Err(trouble @ Trouble::Refused(_)) => Err(trouble),
                 _ => Ok(()),
             }
@@ -396,7 +364,6 @@ impl IndexFile {
         let db = connect(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_millis(250))?;
         db.pragma_update(None, "cache_size", -16 * 1024)?;
-        db.pragma_update(None, "temp_store", "MEMORY")?;
         db.set_prepared_statement_cache_capacity(64);
         Ok(db)
     }
@@ -406,11 +373,13 @@ impl IndexFile {
 const LOOKS: u32 = 3;
 const BETWEEN_LOOKS: Duration = Duration::from_millis(10);
 
-/// Every connection to an index is opened here.
+/// Every connection to an index is opened here, and none has SQLite put what
+/// it sorts into a file.
 fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     #[cfg(test)]
     let db = crate::tests::hooked(db)?;
+    db.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(db)
 }
 
@@ -443,19 +412,11 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     file.into()
 }
 
-fn unless_absent(done: std::io::Result<()>) -> std::io::Result<()> {
-    match done {
+fn gone(file: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(file) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-fn gone(file: &Path) -> std::io::Result<()> {
-    unless_absent(std::fs::remove_file(file))
-}
-
-fn moved(from: &Path, to: &Path) -> std::io::Result<()> {
-    unless_absent(std::fs::rename(from, to))
 }
 
 /// Whether the file at `path` is not there, or not this process's to read and
@@ -494,7 +455,9 @@ fn existing(path: &Path) -> Result<Connection, Trouble> {
     Ok(db)
 }
 
-/// The file at `path` made anew, whatever is there.
+/// The file at `path` made anew, whatever is there. The file goes first: where
+/// this breaks off none is there, and the next one to make it begins with what
+/// was left beside it.
 fn make(path: &Path) -> Result<Connection, Trouble> {
     for suffix in SIDES {
         gone(&beside(path, suffix))?;
@@ -506,6 +469,15 @@ fn make(path: &Path) -> Result<Connection, Trouble> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?;
+    let made = fill(path);
+    // Nothing came into it: an empty file would be taken for one that was here.
+    if made.is_err() && std::fs::metadata(path).is_ok_and(|file| file.len() == 0) {
+        gone(path)?;
+    }
+    made
+}
+
+fn fill(path: &Path) -> Result<Connection, Trouble> {
     let mut db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch(LOOSE)?;
     settle(&db)?;
@@ -531,7 +503,6 @@ fn settle(db: &Connection) -> Result<(), Trouble> {
     db.pragma_update(None, "synchronous", "NORMAL")?;
     db.pragma_update(None, "journal_size_limit", 16 * 1024 * 1024)?;
     db.pragma_update(None, "cache_size", -16 * 1024)?;
-    db.pragma_update(None, "temp_store", "MEMORY")?;
     // What a person may no longer read is not left in the file's empty pages.
     db.pragma_update(None, "secure_delete", "ON")?;
     db.set_prepared_statement_cache_capacity(64);
@@ -542,9 +513,7 @@ fn settle(db: &Connection) -> Result<(), Trouble> {
 /// neither. `false` while a question still reads from it.
 pub fn empty_log(db: &Connection) -> Result<bool, Trouble> {
     db.busy_timeout(Duration::from_millis(50))?;
-    let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-        row.get::<_, i64>(0)
-    });
+    let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], whole);
     db.busy_timeout(BUSY)?;
     Ok(busy? == 0)
 }
@@ -557,18 +526,26 @@ const IDLE: i64 = 64 * 1024 * 1024;
 const IDLE: i64 = 1024 * 1024;
 const GIVEN_BACK: usize = 1024;
 
-fn number(db: &Connection, pragma: &str) -> Result<i64, Trouble> {
+pub fn number(db: &Connection, pragma: &str) -> Result<i64, Trouble> {
     Ok(db.pragma_query_value(None, pragma, whole)?)
 }
 
-/// The number a row is of, which some builds of SQLite tell in words.
+/// The number a row is of, which some builds of SQLite tell in words. Every
+/// pragma that tells one is read by this.
 pub fn whole(row: &Row<'_>) -> rusqlite::Result<i64> {
-    let value = row.get_ref(0)?;
+    let value: Value = row.get(0)?;
+    #[cfg(test)]
+    let value = crate::tests::told(value);
     match value {
-        ValueRef::Text(_) => value.as_str()?.trim().parse().map_err(|error| {
+        Value::Integer(number) => Ok(number),
+        Value::Text(words) => words.trim().parse().map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
         }),
-        _ => row.get(0),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "a number".to_owned(),
+            other.data_type(),
+        )),
     }
 }
 
