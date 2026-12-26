@@ -64,6 +64,7 @@ command_domain! {
         device_source_ipc::device_source,
         device_source_ipc::device_source_sync,
         device_source_ipc::device_source_automatic,
+        device_source_ipc::device_source_seen,
         keeper_windows::keeper_windows,
         keeper_windows::keeper_window_show,
     ],

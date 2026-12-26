@@ -152,6 +152,7 @@ export function VersionBody({ domain, entryId, name, kind, version }: VersionBod
           content={shown.text}
           sizeLabel={file.sizeLabel ?? undefined}
           readOnly
+          foldProperties
           preview={{ vaultId: null }}
           editor={TextEditorSurface}
         />

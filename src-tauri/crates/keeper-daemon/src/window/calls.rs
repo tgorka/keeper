@@ -157,6 +157,7 @@ pub const COMMANDS: &[&str] = &[
     "device_source",
     "device_source_sync",
     "device_source_automatic",
+    "device_source_seen",
     "old_versions_setting",
     "old_versions_keep",
     "hq_blob",
@@ -499,6 +500,10 @@ args!(SyncConnection {
     name: String,
 });
 args!(Automatic { on: bool });
+args!(Seen {
+    kind: crate::device_source::DeviceWarningKind,
+    at_ms: i64
+});
 args!(KeepSide {
     domain: String,
     name: String,
@@ -1527,6 +1532,10 @@ async fn drive_reads(
         "device_source_automatic" => {
             let Automatic { on } = read_args(args)?;
             output(crate::device_source::set_automatic(on).await)
+        }
+        "device_source_seen" => {
+            let Seen { kind, at_ms } = read_args(args)?;
+            output(crate::device_source::seen(kind, at_ms).await)
         }
         // How long a drive keeps old versions, and the person's change of it:
         // `keeper_hq_client::old_versions`' answers. The removal itself is an

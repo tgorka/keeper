@@ -1121,6 +1121,8 @@ export function TextFileFrame({
           // it is named Properties, it says it is closed, and folded is not
           // absent.
           frontmatterInForm={formBlock}
+          // A file without that form reads here as it does on the map: its own words first.
+          foldProperties={propertiesPanel === null}
           onExternalWrite={() => void reload()}
           editor={TextEditorSurface}
           csvOptions={csvOptions}

@@ -77,13 +77,48 @@
   max-width: min(220px, 30cqw);
 }
 
-/* Folded, its ends share the room: the drive's name stays whole, the others are cut before it. */
-.journey-topline .journey-breadcrumb[data-folded] ol {
+/* With nothing left to fold the names are cut, one after another: the folder before the last to its first
+ * letters, then the drive's, and only then the name of where one is. Each takes all of the want until it
+ * is at its least, for the next one's share is a hundredth of it. */
+.journey-topline .journey-breadcrumb[data-tight] ol {
   flex: 0 1 auto;
 }
 
-.journey-topline .journey-breadcrumb[data-folded] li:first-child {
+.journey-topline .journey-breadcrumb[data-tight] li {
+  flex-shrink: 10000;
+  min-width: 42px;
+}
+
+.journey-topline .journey-breadcrumb[data-tight] li:has(> [aria-label]) {
   flex-shrink: 0;
+  min-width: 0;
+}
+
+.journey-topline .journey-breadcrumb[data-tight] li:first-child {
+  flex-shrink: 100;
+  min-width: 62px;
+}
+
+.journey-topline .journey-breadcrumb[data-tight] li:last-child {
+  flex-shrink: 1;
+  min-width: 48px;
+}
+
+/* Folded there is no room to spare: what stands between the names gives some to them. */
+.journey-topline .journey-breadcrumb[data-folded] :is(ol, li) {
+  gap: 2px;
+}
+
+.journey-topline .journey-breadcrumb[data-folded] :is(button, [aria-current]) {
+  padding-inline: 1px;
+}
+
+.journey-topline .journey-breadcrumb[data-folded] li:not(:first-child, :last-child) {
+  min-width: 32px;
+}
+
+.journey-topline .journey-breadcrumb[data-folded] li:first-child {
+  min-width: 50px;
 }
 
 .journey-topline .journey-breadcrumb :is(button, svg) {

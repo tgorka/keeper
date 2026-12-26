@@ -22,6 +22,7 @@ import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
+import { deviceSourceSignal, NO_SOURCE } from "./device-source";
 import { NOTIFICATIONS_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
@@ -97,6 +98,7 @@ function raisedBy(notices: readonly Notice[], signals: NoticeSignals): PlaceLink
     messages: { title: "Messages", icon: "mail", detail: null },
     activity: { id: "jobs", title: "Jobs", icon: "job", detail: null },
     recordings: { title: "Recordings", icon: "mic", detail: null },
+    devices: { title: "Devices", icon: "computer", detail: null },
     settings: { title: "Settings", icon: "gear", detail: null },
   } as const;
   const from = new Set(notices.map((notice) => notice.from));
@@ -132,6 +134,7 @@ const signalsIn = (signals: NoticeSignals, domains: readonly string[]): NoticeSi
   faults: signals.faults.filter(({ domain }) => domains.includes(domain)),
   drafts: { value: [], failed: null },
   recordings: [],
+  source: NO_SOURCE,
   update: { kind: "idle" },
   failures: [],
 });
@@ -232,6 +235,7 @@ export function NotificationsPlace({
   const sync = useSignal(syncSignal);
   const jobs = useSignal(jobsSignal);
   const recordings = useSignal(recordingsSignal);
+  const source = useSignal(deviceSourceSignal);
   const update = useUpdateStore((state) => state.phase);
   const failures = useStore(failureNoticesStore, (state) => state.notices);
   const faults = useHomeStore((state) => state.home?.faults ?? NO_FAULTS);
@@ -247,6 +251,7 @@ export function NotificationsPlace({
       sync,
       jobs,
       recordings,
+      source,
       update,
       failures,
       faults,
@@ -270,6 +275,7 @@ export function NotificationsPlace({
     sync,
     jobs,
     recordings,
+    source,
     update,
     failures,
     faults,
