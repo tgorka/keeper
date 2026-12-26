@@ -842,3 +842,99 @@ fn refuses_stray_journals_and_missing_referenced_vectors() -> Result<()> {
     assert!(open(path, CLIENT).is_err());
     Ok(())
 }
+
+#[test]
+fn private_notes_and_nodes_are_left_out_of_the_snapshot() -> Result<()> {
+    let dir = root()?;
+    let path = dir.path();
+    let mut open_doc = document("open", "visible note");
+    open_doc["node_id"] = json!("n-open");
+    let mut props_doc = document("props", "---\ntags: [private]\n---\nsecret props");
+    props_doc["node_id"] = json!("n-props");
+    let mut text_doc = document("text", "secret text #private/a");
+    text_doc["node_id"] = json!("n-text");
+    let mut node_doc = document("node", "secret node body");
+    node_doc["node_id"] = json!("n-node");
+    let mut child_doc = document("child", "in private collection");
+    child_doc["node_id"] = json!("n-child");
+
+    let all_docs = [
+        open_doc.clone(),
+        props_doc.clone(),
+        text_doc.clone(),
+        node_doc.clone(),
+        child_doc.clone(),
+    ];
+    let mut by_id = std::collections::HashMap::new();
+    for doc in &all_docs {
+        by_id.insert(
+            doc["entry_id"].as_str().expect("id").to_owned(),
+            doc.clone(),
+        );
+    }
+    let mut first = manifest("priv-1", false);
+    first["files"] = json!(all_docs.iter().map(pin).collect::<Vec<_>>());
+    first["nodes"] = json!([
+        {"id": "n-open", "kind": "Resource", "title": "Open", "revision": "1", "tags": ["work"]},
+        {"id": "n-props", "kind": "Resource", "title": "Props", "revision": "1", "tags": []},
+        {"id": "n-text", "kind": "Resource", "title": "Text", "revision": "1", "tags": []},
+        {"id": "n-node", "kind": "Resource", "title": "Node", "revision": "1", "tags": ["Private"]},
+        {"id": "n-col", "kind": "Collection", "title": "SecretCol", "revision": "1", "tags": ["private/x"]},
+        {"id": "n-child", "kind": "Resource", "title": "Child", "revision": "1", "tags": []},
+    ]);
+    first["edges"] = json!([
+        {"id": "e-1", "from_id": "n-col", "to_id": "n-child", "type": "contains", "revision": "1"},
+        {"id": "e-2", "from_id": "n-open", "to_id": "n-props", "type": "relates_to", "revision": "1"},
+    ]);
+    let mut mem_open = memory(&open_doc, 0);
+    mem_open["id"] = json!("00000000-0000-4000-8000-000000000010");
+    mem_open["topic"] = json!("open.topic");
+    let mut mem_props = memory(&props_doc, 0);
+    mem_props["id"] = json!("00000000-0000-4000-8000-000000000011");
+    mem_props["topic"] = json!("props.topic");
+    first["memories"] = json!([mem_open, mem_props]);
+
+    let mut manifests = 0;
+    refresh(path, CLIENT, false, &mut |req| {
+        if req["kind"] == "manifest" {
+            manifests += 1;
+            if manifests == 1 {
+                Ok(first.clone())
+            } else {
+                Ok(manifest("priv-1", true))
+            }
+        } else {
+            let ids = req["ids"].as_array().expect("ids");
+            let files: Vec<Value> = ids
+                .iter()
+                .map(|id| by_id[id.as_str().expect("id")].clone())
+                .collect();
+            Ok(json!({"version": 2, "profile": PROFILE, "epoch": EPOCH, "files": files}))
+        }
+    })?;
+
+    let db = open(path, CLIENT)?;
+    let files: Vec<String> = db
+        .prepare("SELECT entry_id FROM files ORDER BY entry_id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(files, vec!["open"]);
+    let nodes: Vec<String> = db
+        .prepare("SELECT id FROM nodes ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(nodes, vec!["n-open"]);
+    let edge_count: i64 = db.query_row("SELECT count(*) FROM edges", [], |r| r.get(0))?;
+    assert_eq!(edge_count, 0);
+    let mems = memories(&db)?;
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0]["topic"], "open.topic");
+    drop(db);
+
+    // An older snapshot without the `private` meta key is refused.
+    let mut lease: Value = serde_json::from_slice(&fs::read(path.join("lease"))?)?;
+    lease.as_object_mut().expect("lease").remove("private");
+    fs::write(path.join("lease"), serde_json::to_vec(&lease)?)?;
+    assert!(open(path, CLIENT).is_err());
+    Ok(())
+}

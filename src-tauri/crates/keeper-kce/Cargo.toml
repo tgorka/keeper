@@ -11,6 +11,8 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+# Whether a note is marked private: the contract's one rule.
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 unicase.workspace = true
 unicode-normalization.workspace = true
 anyhow = "1"

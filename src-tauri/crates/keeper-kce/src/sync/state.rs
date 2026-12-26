@@ -37,7 +37,14 @@ pub(super) struct Meta {
     pub profile: String,
     pub generation: String,
     pub epoch: String,
+    /// The rule by which what is marked private was kept out of it. A snapshot of
+    /// another rule, or of none, is no snapshot.
+    private: String,
 }
+
+/// The number of that rule here. It rises when the rule's answers change, or what is
+/// kept out by it.
+const PRIVATE: &str = "1";
 
 impl Meta {
     pub fn new(client: &str, manifest: &Manifest) -> Self {
@@ -48,6 +55,7 @@ impl Meta {
             profile: manifest.profile.clone(),
             generation: manifest.generation.clone(),
             epoch: manifest.epoch.clone(),
+            private: PRIVATE.to_owned(),
         }
     }
 
@@ -63,6 +71,7 @@ impl Meta {
             && self.domain == other.domain
             && self.profile == other.profile
             && self.epoch == other.epoch
+            && self.private == other.private
     }
 
     /// What `db` says it is of.
@@ -73,7 +82,7 @@ impl Meta {
         serde_json::from_value(Value::Object(rows)).map_err(|_| anyhow::anyhow!(INVALID))
     }
 
-    fn entries(&self) -> [(&'static str, &str); 6] {
+    fn entries(&self) -> [(&'static str, &str); 7] {
         [
             ("version", &self.version),
             ("client", &self.client),
@@ -81,6 +90,7 @@ impl Meta {
             ("profile", &self.profile),
             ("generation", &self.generation),
             ("epoch", &self.epoch),
+            ("private", &self.private),
         ]
     }
 
@@ -236,6 +246,7 @@ pub(super) fn snapshot(root: &Path, client: &str) -> Result<(Connection, Meta)> 
         }
         ensure!(expected.is_empty(), INVALID);
     }
+    ensure!(lease.meta.private == PRIVATE, INVALID);
     ensure!(stamp(root)? == start, INVALID);
     lease.validate(client)?;
     Ok((db, lease.meta))
