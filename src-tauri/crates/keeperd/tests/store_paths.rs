@@ -215,6 +215,9 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-ported" => matches!(name, "_bmad/config.toml" | "_bmad/config.user.toml" |
             "_bmad/custom/*.toml" | "_bmad/custom/*.user.toml" | "_bmad/custom/config.toml" |
             "_bmad/custom/config.user.toml" | "customize.toml" | "manifest.json"),
+        // The endings of an unfinished small file. Whose it is says the caller of
+        // the port, and there is none yet.
+        "keeper-ports" => matches!(name, "*.json.new" | "*.json.tmp" | "*.part" | "*.tmp"),
         "keeper-recorder" => matches!(name, "manifest.json"),
         "keeper-recordings" => matches!(name, ".transcript.json" | "*.json" | "*/*.json" | "*/*/*.json" | "*/*/*/*.json" |
             ".*.tmp" | "coremldata.bin" | "manifest.json" | "models.toml" | "parakeet_vocab.json" |
