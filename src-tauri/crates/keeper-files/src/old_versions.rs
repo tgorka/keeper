@@ -129,7 +129,7 @@ impl Files {
     /// # Errors
     ///
     /// As [`Files::old_versions`].
-    pub(crate) fn removed_of(&self, entry: &str) -> Result<HashMap<String, i64>, FilesError> {
+    pub fn removed_of(&self, entry: &str) -> Result<HashMap<String, i64>, FilesError> {
         let mut removed = HashMap::new();
         let mut after: Option<String> = None;
         // The removed ones stand last, so every page is asked for.

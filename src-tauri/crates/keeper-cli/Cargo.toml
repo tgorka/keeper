@@ -70,6 +70,10 @@ uuid = { version = "1", features = ["v4"] }
 clap = { workspace = true, features = ["string"] }
 # The app's data directory, which a thin client dials (story 123.5).
 dirs = { workspace = true }
+# The span `files undo-burst` is given: read and shown in this computer's zone,
+# by its name (chrono's own way to it).
+chrono = { workspace = true }
+iana-time-zone = "0.1"
 # The generated grammar reads the listener's schemas (story 123.5).
 schemars = { workspace = true }
 serde_json = { workspace = true }
@@ -144,6 +148,8 @@ keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
+# `files undo-burst` asks at a terminal: its live test is one (a pty).
+rustix = { workspace = true, features = ["pty"] }
 # Fresh-state `serve` process tests (A123-01 / F-123-4): local SSP2 stand-in server.
 syncular-ssp2 = "=0.97.0"
 # The stand-in's end of a replica's socket (graph-modules E11 S1).

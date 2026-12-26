@@ -967,13 +967,14 @@ describe("the search stone (E05-REQ-16)", () => {
     answering((output) => ({ ...output, index: { ...output.index, ...index } }));
     await opened();
     await ask();
-    const face = within(stone() as HTMLElement);
-    expect(face.getByText(new RegExp(problem))).toBeInTheDocument();
-    expect(face.queryByText(/no meaning model/)).toBeNull();
+    // Another way of asking stands a new stone up: each look finds the one that is there.
+    const face = () => within(stone() as HTMLElement);
+    expect(face().getByText(new RegExp(problem))).toBeInTheDocument();
+    expect(face().queryByText(/no meaning model/)).toBeNull();
     // As a keeper from before says it, or one with nothing to say.
     index = { words: "ready", meaning: "absent" };
     fireEvent.click(screen.getByRole("tab", { name: "Exact words" }));
-    await waitFor(() => expect(face.queryByText(new RegExp(problem))).toBeNull());
+    await waitFor(() => expect(face().queryByText(new RegExp(problem))).toBeNull());
   });
 
   it("orders by date and by name what was found", async () => {

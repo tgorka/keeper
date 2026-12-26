@@ -4480,10 +4480,12 @@ name = "keeper-cli"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs 6.0.0",
  "futures-core",
  "futures-util",
+ "iana-time-zone",
  "jsonschema",
  "keeper-a2ui",
  "keeper-a2ui-api",
