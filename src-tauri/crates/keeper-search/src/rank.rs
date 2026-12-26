@@ -11,6 +11,11 @@
 //! What has none of the question's words, or lacks one that others have, is
 //! there when it is among the nearest of all.
 //!
+//! **A name.** In `best` a thing whose title, or its file's name, is the
+//! question and nothing else stands before all others: it was asked for by
+//! name. A likeness brings much to a thing that has most of the words, more
+//! than the last word brings to the one that has them all.
+//!
 //! [`Meaning`]: crate::meaning::Meaning
 //!
 //! **What is counted how.** FTS5 lists the rows of each word, which costs a
@@ -64,6 +69,8 @@ const CODE_READ: usize = 1_000;
 const TITLE: f32 = 0.9;
 /// Added as the title or the name is nothing but the question.
 const TITLE_WHOLE: f32 = 0.1;
+/// A title that is nothing but the question, short of what sums lose.
+const TITLE_ALL: f32 = TITLE + TITLE_WHOLE - 1e-4;
 const TAGS: f32 = 0.8;
 const ABOUT: f32 = 0.7;
 const HEADING: f32 = 0.7;
@@ -83,6 +90,10 @@ const OFTEN: f32 = 0.15;
 /// The most each side brings to `best`: neither alone is certain.
 const BY_WORDS: f32 = 0.9;
 const BY_MEANING: f32 = 0.8;
+/// More than words and meaning come to together at their best (`both`): what is
+/// asked for by its whole name stands above it, and those among themselves as
+/// they would without.
+const BY_NAME: f32 = 0.98;
 /// A thing found by its words is said to be found by its meaning too when
 /// that brings as much as this.
 const SAYS: f32 = 0.05;
@@ -547,9 +558,12 @@ fn both(words: f32, meaning: f32) -> f32 {
     1.0 - (1.0 - BY_WORDS * words) * (1.0 - BY_MEANING * meaning)
 }
 
-/// What words and meaning come to: 0 to 1.
-fn score(mode: GraphSearchMode, words: Option<f32>, nearness: f32) -> f32 {
+/// What words and meaning come to: 0 to 1. `named` when it is the question by name.
+fn score(mode: GraphSearchMode, words: Option<f32>, nearness: f32, named: bool) -> f32 {
     match (mode, words) {
+        (GraphSearchMode::Best, Some(words)) if named => {
+            BY_NAME + (1.0 - BY_NAME) * both(words, nearness)
+        }
         (GraphSearchMode::Words, words) => words.unwrap_or_default(),
         (GraphSearchMode::Meaning, None) => nearness,
         (_, words) => both(words.unwrap_or_default(), nearness),
@@ -624,8 +638,12 @@ impl<'a> Bounds<'a> {
     /// The best place `side` and `near` can have.
     fn place(&self, home: i64, known: Known, side: Option<&Side>, near: f32) -> Place {
         let words = side.map(|side| self.words(side, known.node));
+        let named = side.is_some_and(|side| {
+            let all = self.asked.all();
+            !known.code && side.titled & side.names.whole & all == all && side.title >= TITLE_ALL
+        });
         // A hair above what the same sums come to in another order.
-        let most = score(self.mode, words, near) + 1e-5;
+        let most = score(self.mode, words, near, named) + 1e-5;
         Place {
             score: thousandths(most),
             code: known.code,
@@ -761,6 +779,8 @@ struct Worth<'a> {
     /// The best each unit is worth as a name, as words and by its folder.
     units: Vec<[f32; 3]>,
     near: f32,
+    /// One of its names is the question and nothing else.
+    named: bool,
 }
 
 impl<'a> Worth<'a> {
@@ -769,6 +789,7 @@ impl<'a> Worth<'a> {
             asked,
             units: vec![[0.0; 3]; asked.units.len()],
             near: 0.0,
+            named: false,
         }
     }
 
@@ -788,6 +809,9 @@ impl<'a> Worth<'a> {
     fn title(&mut self, marks: &[Mark], words: usize) {
         let covered: usize = marks.iter().map(|mark| mark.last + 1 - mark.first).sum();
         let whole = (covered as f32 / words.max(1) as f32).min(1.0);
+        let whole_words = marks.iter().filter(|mark| mark.how == How::Whole);
+        let held = whole_words.fold(0, |bits, mark| bits | 1 << mark.unit);
+        self.named |= covered >= words && held == self.asked.all();
         self.add(marks, TITLE + TITLE_WHOLE * whole, NAME);
     }
 
@@ -947,7 +971,8 @@ impl<'a> Judge<'a> {
         if words.unwrap_or_default() + nearness <= 0.0 {
             return Ok(false);
         }
-        candidate.place.score = thousandths(score(self.mode, words, nearness));
+        let named = worth.named && !candidate.known.code;
+        candidate.place.score = thousandths(score(self.mode, words, nearness, named));
         candidate.read = Some(Box::new(Read { worth, passage }));
         Ok(true)
     }
