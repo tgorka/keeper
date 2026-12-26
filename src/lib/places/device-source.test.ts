@@ -350,7 +350,7 @@ describe("the recording device a program serves here", () => {
     expect(parts(face)?.[0]?.tone).toBe("live");
     const idle = parts(strip(OMI)?.within?.(["alpha"])?.face);
     expect(idle?.slice(1, 4).map(({ title, detail }) => [title, detail])).toEqual([
-      ["Bluetooth", "Disconnected on purpose, in reach 5 minutes ago"],
+      ["Bluetooth", "Let go on purpose, in reach 5 minutes ago"],
       ["Battery", "81%, 5 minutes ago"],
       ["Waiting", "No sound, 5 minutes ago"],
     ]);
