@@ -8,15 +8,30 @@ use std::path::{Path, PathBuf};
 const PROGRAMS: [&str; 4] = ["keeper", "keeperd", "keeper-cli", "keeper-nse"];
 const INSTALLERS: [&str; 2] = ["install_plain", "install_side"];
 
-/// The lines of `source` that name an installer, before its tests begin and
-/// outside comments. Tests stand at the end of a file.
+/// The lines of `source` that name an installer, outside comments and outside
+/// the items that only a test build has.
 fn installs(source: &str) -> Vec<&str> {
-    source
-        .lines()
-        .take_while(|line| line.trim() != "#[cfg(test)]")
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .filter(|line| INSTALLERS.iter().any(|name| line.contains(name)))
-        .collect()
+    let mut found = Vec::new();
+    // How far the test item is indented that the line is part of.
+    let mut in_test = None;
+    for line in source.lines() {
+        let text = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if text.is_empty() || text.starts_with("//") {
+            continue;
+        }
+        if let Some(item) = in_test {
+            // rustfmt puts the end of an item as far in as its beginning.
+            if indent == item && text.ends_with([';', ',', '}']) {
+                in_test = None;
+            }
+        } else if text == "#[cfg(test)]" || text.starts_with("#[cfg(all(test,") {
+            in_test = Some(indent);
+        } else if INSTALLERS.iter().any(|name| line.contains(name)) {
+            found.push(line);
+        }
+    }
+    found
 }
 
 fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
@@ -36,10 +51,27 @@ fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
 #[test]
 fn only_named_programs_install_a_side() {
     assert_eq!(installs("use a::install_plain;\n").len(), 1);
-    assert_eq!(
-        installs("// install_plain\n#[cfg(test)]\ninstall_side"),
-        [""; 0]
-    );
+    let source = "\
+// install_plain
+#[cfg(test)]
+mod tests {
+    fn a() {
+        install_side();
+    }
+}
+#[cfg(test)]
+#[path = \"b.rs\"]
+mod b;
+struct C {
+    #[cfg(test)]
+    install_plain: (),
+    d: (),
+}
+fn e() {
+    install_plain();
+}
+";
+    assert_eq!(installs(source), ["    install_plain();"]);
 
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut looked_at = 0;

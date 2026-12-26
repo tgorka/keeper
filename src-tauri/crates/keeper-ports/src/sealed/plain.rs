@@ -168,28 +168,17 @@ impl<S: Steps> Plain<S> {
         if let Some((file, _)) = &mut found {
             file.read_to_end(&mut bytes).map_err(unreadable)?;
         }
-        let file = found.map(|(file, _)| file);
-        self.settle(&folder, place.folder(), &place.path(), file.as_ref())
-            .map_err(unreadable)?;
-        Ok(match file {
+        self.settle(&folder, place.folder()).map_err(unreadable)?;
+        Ok(match found {
             Some(_) => Reading::Open(Content::new(bytes)),
             None => Reading::Absent,
         })
     }
 
-    /// Before anything is built on what was seen at `place`. That nothing is
-    /// there may be news to the disk as well.
-    fn settle(
-        &self,
-        folder: &OwnedFd,
-        path: &Path,
-        place: &Path,
-        file: Option<&File>,
-    ) -> io::Result<()> {
-        self.settled.once(place, || {
-            if let Some(file) = file {
-                self.steps.take(Step::Sync, || file.sync_all())?;
-            }
+    /// Before anything is built on what was seen in the folder. That something
+    /// is not there may be news to the disk as well.
+    fn settle(&self, folder: &OwnedFd, path: &Path) -> io::Result<()> {
+        self.settled.once(&Settled::listing_of(path), || {
             self.steps.take(Step::SyncFolder, || sync(folder))
         })?;
         self.settle_name(path)
@@ -204,8 +193,7 @@ impl<S: Steps> Plain<S> {
             return Ok(Vec::new());
         };
         let names = entries(&folder).map(plain_names).map_err(unreadable)?;
-        self.settle(&folder, path, &Settled::listing_of(path), None)
-            .map_err(unreadable)?;
+        self.settle(&folder, path).map_err(unreadable)?;
         Ok(names)
     }
 
@@ -223,7 +211,7 @@ impl<S: Steps> Plain<S> {
                 (made.map_err(failed)?, None)
             }
         };
-        let change = self.settled.change(place.path());
+        let change = self.settled.change(place.folder());
         let beside = place.unfinished();
         clear(steps, &folder, &beside).map_err(failed)?;
         write_beside(steps, &folder, place, before, content)
@@ -252,11 +240,10 @@ impl<S: Steps> Plain<S> {
         };
         if look(&folder, place)?.is_none() {
             // An earlier removal may have ended before its last step.
-            self.settle(&folder, place.folder(), &place.path(), None)
-                .map_err(failed)?;
+            self.settle(&folder, place.folder()).map_err(failed)?;
             return Ok(false);
         }
-        let change = self.settled.change(place.path());
+        let change = self.settled.change(place.folder());
         self.steps
             .take(Step::Remove, || {
                 Ok(fs::unlinkat(&folder, place.file(), AtFlags::empty())?)

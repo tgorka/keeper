@@ -4,7 +4,7 @@
 
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, Mode, OFlags};
 use rustix::io::Errno;
@@ -29,6 +29,7 @@ pub enum LinkedFolder {
 ///
 /// The folder is not open, and nobody can tell whether it is there.
 pub fn open_folder(path: &Path, linked: LinkedFolder) -> io::Result<Option<OwnedFd>> {
+    let path = &bare(path);
     match open(path, linked) {
         Err(Errno::NOENT) if is_missing(path) => Ok(None),
         // Another thread may have made it since.
@@ -48,6 +49,7 @@ pub fn make_folder(path: &Path, linked: LinkedFolder) -> io::Result<OwnedFd> {
 }
 
 pub(super) fn make(steps: &impl Steps, path: &Path, linked: LinkedFolder) -> io::Result<OwnedFd> {
+    let path = &bare(path);
     match open(path, linked) {
         Err(Errno::NOENT) => {}
         opened => return Ok(opened?),
@@ -111,6 +113,12 @@ fn flags(linked: LinkedFolder) -> OFlags {
         LinkedFolder::Followed => flags,
         LinkedFolder::Refused => flags | OFlags::NOFOLLOW,
     }
+}
+
+/// `path` without a `/` or `/.` at its end: with one the system follows a last
+/// link, whatever it was asked, and looks behind it instead of at it.
+fn bare(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 fn open(path: &Path, linked: LinkedFolder) -> Result<OwnedFd, Errno> {

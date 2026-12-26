@@ -21,7 +21,8 @@
 //!
 //! - a file that may not be read;
 //! - a file that is a symbolic link, wherever it leads;
-//! - a folder reached through a link that leads nowhere;
+//! - a folder reached through a link that leads nowhere, or one whose names may
+//!   not be listed;
 //! - a file beside which a sealed one stands, or a sealed one alone;
 //! - a pipe or anything else that is no regular file.
 //!
@@ -322,13 +323,6 @@ impl<'a> Place<'a> {
     #[must_use]
     pub fn logical(&self) -> &str {
         &self.logical
-    }
-
-    /// Where the plain file lies. A side knows a place by it ([`Settled`]) and
-    /// opens nothing by it.
-    #[must_use]
-    pub fn path(&self) -> std::path::PathBuf {
-        self.folder.join(self.file)
     }
 
     #[cfg(unix)]

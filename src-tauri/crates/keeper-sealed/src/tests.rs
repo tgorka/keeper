@@ -790,10 +790,14 @@ fn what_was_read_after_a_kill_outlives_a_power_cut() {
     power_goes(&held(&next.folders.log.has));
     assert_eq!(answer(process(usize::MAX).read(&place)), read);
 
-    // Once alone: what is settled is not synced again.
-    let steps = held(&next.folders.log.taken).len();
+    // Once alone, for every file of the folder.
     assert_eq!(answer(next.read(&place)), read);
-    assert_eq!(held(&next.folders.log.taken).len(), steps);
+    let other = Store::JobsQueue
+        .at(dir.path(), "jobs.json", DOMAIN)
+        .unwrap();
+    assert_eq!(answer(next.read(&other)), Ok(None));
+    assert_eq!(next.list(dir.path()).unwrap(), [PLAIN]);
+    assert_eq!(*held(&next.folders.log.taken), [Step::SyncFolder]);
 
     // A sync that fails promises nothing.
     let failing = process(0);
@@ -812,7 +816,16 @@ fn a_folder_that_is_a_link_is_closed() {
     let _ = port.write(&queue(&there), b"content").unwrap();
     symlink("there", dir.path().join("link")).unwrap();
     symlink("away", dir.path().join("dangling")).unwrap();
-    for folder in ["link", "dangling", "dangling/state"] {
+    let folders = [
+        "link",
+        "link/",
+        "link/.",
+        "dangling",
+        "dangling/",
+        "dangling/.",
+        "dangling/state",
+    ];
+    for folder in folders {
         let folder = dir.path().join(folder);
         assert!(
             matches!(

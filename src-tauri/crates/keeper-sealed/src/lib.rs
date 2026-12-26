@@ -300,23 +300,18 @@ impl<F: Folders> Side<F> {
         let Some(folder) = self.folders.open(place.folder()).map_err(unreadable)? else {
             return Ok(Reading::Absent);
         };
-        let files = sealing.files(folder)?;
-        let reading = sealing.read(&files)?;
-        self.settle(place.folder(), &place.path(), || files.settle(sealing.file))
-            .map_err(unreadable)?;
+        let reading = sealing.read(&sealing.files(&folder)?)?;
+        self.settle(place.folder(), &folder).map_err(unreadable)?;
         Ok(reading)
     }
 
-    /// Before anything is built on what was seen at `place`, or on that nothing
-    /// is there.
-    fn settle(
-        &self,
-        folder: &Path,
-        place: &Path,
-        sync: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.settled.once(place, sync)?;
-        self.settled.once(folder, || settle_folder(folder))
+    /// Before anything is built on what was seen in the folder, or on that
+    /// something is not there. The folder alone: the vault syncs a file before
+    /// it gets its name, so what stands there is whole ([`Settled`]).
+    fn settle(&self, path: &Path, folder: &F::Folder) -> io::Result<()> {
+        self.settled
+            .once(&Settled::listing_of(path), || folder.sync_folder())?;
+        self.settled.once(path, || settle_folder(path))
     }
 
     fn write(&self, place: &Place<'_>, content: &[u8]) -> Result<Kept, Refused> {
@@ -333,7 +328,7 @@ impl<F: Folders> Side<F> {
         self.settled
             .once(place.folder(), || settle_folder(place.folder()))
             .map_err(failed)?;
-        let change = self.settled.change(place.path());
+        let change = self.settled.change(place.folder());
         files
             .write(sealing.file, sealing.key, sealing.name, content)
             .map_err(refused)?;
@@ -347,8 +342,7 @@ impl<F: Folders> Side<F> {
             return Ok(Vec::new());
         };
         let names = folder.names().map(plain_names).map_err(unreadable)?;
-        self.settle(path, &Settled::listing_of(path), || folder.sync_folder())
-            .map_err(unreadable)?;
+        self.settle(path, &folder).map_err(unreadable)?;
         Ok(names)
     }
 
@@ -359,7 +353,7 @@ impl<F: Folders> Side<F> {
             return Ok(false);
         };
         let mut files = sealing.files(folder)?;
-        let change = self.settled.change(place.path());
+        let change = self.settled.change(place.folder());
         let removed = files
             .remove(sealing.file, sealing.key, sealing.name)
             .map_err(refused)?;

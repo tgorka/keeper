@@ -961,7 +961,8 @@ fn a_place_is_settled_once_and_again_after_a_change_that_failed() {
 #[test]
 fn a_reading_during_a_change_settles_nothing() {
     let settled = Settled::default();
-    let place = Path::new("state/a.json");
+    let folder = Path::new("state");
+    let place = &Settled::listing_of(folder);
     let synced = Cell::new(0);
     let once = || {
         let sync = || {
@@ -972,24 +973,112 @@ fn a_reading_during_a_change_settles_nothing() {
         synced.get()
     };
     assert_eq!((once(), once()), (1, 1));
-    let change = settled.change(place.to_owned());
+    let change = settled.change(folder);
     assert_eq!((once(), once()), (2, 3));
     drop(change);
     assert_eq!((once(), once()), (4, 4));
     // One that began in the middle of a sync.
-    settled.change(place.to_owned());
+    settled.change(folder);
     let sync = || {
-        settled.change(place.to_owned());
+        settled.change(folder);
         Ok(())
     };
     settled.once(place, sync).unwrap();
     assert_eq!((once(), once()), (5, 5));
-    settled.change(place.to_owned()).kept();
+    settled.change(folder).kept();
     assert_eq!(once(), 5);
+    // Two at once, where the other one failed: neither is taken at its word.
+    let kept = settled.change(folder);
+    drop(settled.change(folder));
+    kept.kept();
+    assert_eq!((once(), once()), (6, 6));
     // A disk that knows no sync is not asked again; one that failed is.
     let elsewhere = Path::new("state/b.json");
     let fails = |kind: ErrorKind| settled.once(elsewhere, || Err(kind.into())).is_ok();
     assert!(!fails(ErrorKind::Other));
     assert!(fails(ErrorKind::ReadOnlyFilesystem));
     assert!(fails(ErrorKind::Other), "it is settled");
+}
+
+/// However many files lie there, the folder is synced once: 200 drafts must not
+/// be felt at a start.
+#[test]
+fn a_folder_is_synced_once_for_all_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..20).map(|n| format!("{n}.json")).collect();
+    let place = |name| Store::LiveDraft.at(dir.path(), name, DOMAIN).unwrap();
+    for name in &names {
+        let _ = Plain::new().write(&place(name), b"draft").unwrap();
+    }
+    let side = Plain::over(Faulty::at(usize::MAX, Trouble::Kill));
+    assert_eq!(side.names(dir.path()).unwrap().len(), names.len());
+    for name in &names {
+        assert!(side.answer(&place(name)).is_ok());
+    }
+    assert_eq!(
+        side.steps.taken.take(),
+        [Step::SyncFolder, Step::SyncParent]
+    );
+}
+
+/// A folder may be known by two spellings. A write that failed under one leaves
+/// nothing settled under the other.
+#[test]
+fn a_change_that_failed_unsettles_every_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    symlink("real", dir.path().join("link")).unwrap();
+    let link = dir.path().join("link");
+    let _ = Plain::new().write(&queue(&real), b"old").unwrap();
+    let cut = Cut::of(&real);
+    let side = Plain::over(&cut);
+    assert!(side.answer(&queue(&link)).is_ok());
+    cut.ends.set(true);
+    assert!(side.put(&queue(&real), b"new").is_err());
+    assert_eq!(cut.has.borrow()[0].1, b"old");
+    let read = answer(side.answer(&queue(&link)).unwrap()).unwrap();
+    assert_eq!(read, Some(b"new".to_vec()));
+    assert_eq!(
+        cut.has.borrow()[0].1,
+        b"new",
+        "it was synced before it was told"
+    );
+
+    // One that ended well leaves the others as they were.
+    let _ = side.put(&queue(&real), b"newer").unwrap();
+    cut.ends.set(true);
+    assert!(side.answer(&queue(&link)).is_ok());
+    assert!(cut.ends.get(), "no sync was needed");
+}
+
+/// With a separator at its end the system looks behind a link, not at it.
+#[test]
+fn an_ending_of_the_folder_hides_no_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let there = dir.path().join("there");
+    fs::create_dir(&there).unwrap();
+    symlink("there", dir.path().join("link")).unwrap();
+    symlink("away", dir.path().join("gone")).unwrap();
+    for ending in ["", "/", "/.", "//", "/./"] {
+        let spelled = |name: &str| format!("{}/{name}{ending}", dir.path().display());
+        let (link, gone, new) = (spelled("link"), spelled("gone"), spelled("new"));
+        let (link, gone) = (Path::new(&link), Path::new(&gone));
+        for linked in [LinkedFolder::Followed, LinkedFolder::Refused] {
+            assert!(open_folder(gone, linked).is_err(), "{gone:?}");
+            assert!(make_folder(gone, linked).is_err(), "{gone:?}");
+        }
+        assert!(open_folder(link, LinkedFolder::Followed).unwrap().is_some());
+        assert!(
+            open_folder(link, LinkedFolder::Refused).is_err(),
+            "{link:?}"
+        );
+        assert!(
+            make_folder(link, LinkedFolder::Refused).is_err(),
+            "{link:?}"
+        );
+        let closed = Closed::Unreadable(ErrorKind::NotFound);
+        assert_eq!(answer(Plain::new().read(&queue(gone))), Err(closed));
+        assert_eq!(answer(Plain::new().read(&queue(Path::new(&new)))), Ok(None));
+    }
 }
