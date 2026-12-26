@@ -10,8 +10,12 @@ amends: []
 # D-110: A node's dates come from the events on this device
 
 `graph.view_node` answers `times`: when a node was made and last changed, and whose each of the two was. The Inspector shows
-them as `Created` and `Modified`, in its summary and among all properties.
+them as `Created` and `Modified`. The summary shows both local days and how long ago each was. All properties adds the
+local time and any known writer.
 
+- **Both days stay in sight.** On a wide map they sit beside the other facts. The destination and `Copy` sit below the
+  name (D-109) even when either day reads `Not known here`. This leaves ten rows on the writing stone after a file click
+  at 1416 × 910 in the 2026 folder.
 - **The named events, no search.** A node and the file or folder it stands for each name their first and their last event. The
   earlier of the first ones made it, the later of the last ones changed it. Each row is read by its key, so a long history costs
   what a short one does. A tag or a link is a row of its own, and no change of the node.

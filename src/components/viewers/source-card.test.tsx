@@ -110,6 +110,16 @@ describe("an address nothing here opens (E07-REQ-06)", () => {
 });
 
 describe("an address that is no web page (E07-REQ-11)", () => {
+  it("keeps the full address in the question when the Inspector already supplies Copy", async () => {
+    const node = of("s3");
+    render(card(node, { sources: sourcesFake({}), addressShown: true }));
+    expect(screen.queryByText(node.address)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+    press("Open");
+    await question();
+    expect(screen.getByText(node.address)).toBeInTheDocument();
+  });
+
   it("is asked about first, with the whole address, its scheme and who wrote it", async () => {
     const { address, sources, container } = asked("s3");
     expect(sources.handed).toEqual([]);

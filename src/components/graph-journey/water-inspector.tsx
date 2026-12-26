@@ -352,7 +352,7 @@ function SummaryHighlight({
         </div>
         {model.description != null && model.description.trim() !== "" ? (
           <Description model={model} compact />
-        ) : model.locator?.locator != null ? (
+        ) : model.locator?.locator != null && !isOutside(model) ? (
           <p className="journey-water-source-line">
             <FileText className="size-3.5" aria-hidden />
             <span>{model.locator.locator}</span>
@@ -603,6 +603,7 @@ export function WaterInspector(props: WaterInspectorProps) {
         key={`${model.node.id} ${model.locator.kind} ${model.locator.locator}`}
         kind={model.locator.kind ?? null}
         address={model.locator.locator}
+        addressShown={!isExpanded}
         needsSignIn={model.locator.needs_sign_in}
         open={openAddress}
         at={{ server: drive.server, domain: drive.domain, node: model.node.id }}
@@ -893,7 +894,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   {inspector.proposed.length > 0 ? PROPOSED_SENTENCE : SAVED_SENTENCE}
                 </p>
               )}
-              <div className="journey-water-summary">
+              <div className="journey-water-summary journey-node-summary">
                 <div className="journey-water-identity">
                   <div className="journey-water-subject">
                     <span className="journey-water-icon" aria-hidden>
@@ -911,15 +912,20 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <h3 className="journey-water-title" title={model.node.title}>
                         {model.node.title}
                       </h3>
-                      <p className="journey-water-sub">{subtitle}</p>
+                      <div className="journey-water-context">
+                        <p className="journey-water-sub" title={subtitle}>
+                          {subtitle}
+                        </p>
+                        {model.parent != null && (
+                          <p className="journey-water-parent">
+                            <CornerDownRight className="size-3.5" aria-hidden />
+                            <span title={model.parent.title}>{model.parent.title}</span>
+                          </p>
+                        )}
+                      </div>
                     </div>
                   </div>
-                  {model.parent != null && (
-                    <p className="journey-water-parent">
-                      <CornerDownRight className="size-3.5" aria-hidden />
-                      <span>{model.parent.title}</span>
-                    </p>
-                  )}
+                  <ReferenceLine model={model} />
                 </div>
 
                 <div className="journey-water-facts">
@@ -1037,7 +1043,6 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </div>
               </div>
-              <ReferenceLine model={model} />
             </>
           ) : (
             <div className="journey-water-expanded" data-testid="journey-inspector-details">
