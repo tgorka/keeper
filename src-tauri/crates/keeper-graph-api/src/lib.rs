@@ -52,10 +52,11 @@ pub use journey_vm::{
 pub use level_vm::*;
 pub use notes_vm::{GraphNoteNodeVm, GraphNoteVm, GraphNotesVm};
 pub use river_vm::{
-    node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
-    GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
-    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
-    GraphStoneViewVm, GraphViewNodeVm, GraphWriter, RiverLimits, RIVER_LIMITS,
+    node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphNodeTimesVm,
+    GraphRiverBankVm, GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm,
+    GraphRiverNodeVm, GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm,
+    GraphStandsFor, GraphStoneMode, GraphStoneViewVm, GraphViewNodeVm, GraphWriter, RiverLimits,
+    RIVER_LIMITS,
 };
 pub use rules_vm::*;
 pub use search_vm::*;

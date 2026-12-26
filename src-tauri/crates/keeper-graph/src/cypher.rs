@@ -883,6 +883,7 @@ impl Drawn {
                     tag: None,
                     date: None,
                     source: None,
+                    stands_for: None,
                 },
                 incoming: river::len(nodes.len()),
                 extension: None,

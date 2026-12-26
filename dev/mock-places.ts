@@ -8,25 +8,32 @@
  * anything else under {@link KEPT_KEY} to see a damaged value start over.
  */
 import { emit } from "@tauri-apps/api/event";
-import type { PlacesChange } from "@/components/graph-journey/places/contract";
+import type { HistoryChange, PlacesChange } from "@/components/graph-journey/places/contract";
 import { KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
 import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
+import type { JourneyHistoryVm } from "@/lib/ipc/gen/JourneyHistoryVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
 import type { RecordingHitVm } from "@/lib/ipc/gen/RecordingHitVm";
 import type { RecordingsInDriveVm } from "@/lib/ipc/gen/RecordingsInDriveVm";
+import { admitsCommand } from "@/lib/places/command-name";
+import { walked } from "@/lib/places/history";
 import { applied } from "@/lib/places/kept";
 import { TALKS, talkDate } from "./calendar-fixture";
 import { DESTINATIONS, RECORDING_MOCK_PROFILES } from "./recording-fixture";
 import { recordingEntries, serveSounds } from "./recording-open-fixture";
 
 const KEPT_KEY = "keeper.mock.journey-places";
+const HISTORY_KEY = "keeper.mock.journey-history";
 /** Rust's bounds, those a person can meet. */
 const SEARCHES_MAX = 64;
 const QUESTION_MAX = 20 * 1024;
+const VISITS_MAX = 500;
+/** The slash commands keeper has itself. */
+const OWN = ["cypher", "nixi", "recording"];
 
 const FIRST: JourneyPlacesVm = {
   pins: [
@@ -43,17 +50,44 @@ const FIRST: JourneyPlacesVm = {
 function kept(): JourneyPlacesVm {
   try {
     const stored = JSON.parse(localStorage.getItem(KEPT_KEY) ?? "null");
-    return Array.isArray(stored?.pins) ? stored : FIRST;
+    return withCommands(Array.isArray(stored?.pins) ? stored : FIRST);
   } catch (error) {
     console.debug("[mock-shell] what is kept of the map does not read", error);
-    return FIRST;
+    return withCommands(FIRST);
+  }
+}
+
+/** As Rust settles them when it reads: nothing is seen anew, and everything saved has a command. */
+const withCommands = (doc: JourneyPlacesVm): JourneyPlacesVm =>
+  applied(doc as Parameters<typeof applied>[0], { kind: "see", notices: [], atMs: 0 });
+
+function history(): JourneyHistoryVm {
+  try {
+    const stored = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "null");
+    return Array.isArray(stored?.visits) ? stored : { off: false, visits: [] };
+  } catch (error) {
+    console.debug("[mock-shell] the history of the map does not read", error);
+    return { off: false, visits: [] };
   }
 }
 
 /** Why Rust refuses `change`, or `null`. */
-function refusal(change: PlacesChange, doc: JourneyPlacesVm): string | null {
-  if ((change.kind === "pin" || change.kind === "unpin") && !(change.slot in FIRST.pins)) {
+export function refusal(change: PlacesChange, doc: JourneyPlacesVm): string | null {
+  if ("slot" in change && !(change.slot in FIRST.pins)) {
     return "There is room for five flags on the bank. Take one down first.";
+  }
+  if (change.kind === "command") {
+    const name = change.name.trim().replace(/^\//, "").toLowerCase();
+    if (doc.commands?.[change.of] === undefined) {
+      return "This is not saved any more, so it has no command.";
+    }
+    if (name !== "" && !admitsCommand(name)) {
+      return "A command is up to 40 letters from a to z, digits and dashes, and begins with a letter or a digit.";
+    }
+    if (OWN.includes(name)) return "keeper has a command of this name itself.";
+    if (Object.entries(doc.commands).some(([key, one]) => key !== change.of && one === name)) {
+      return "Something else you saved has this command.";
+    }
   }
   if (change.kind === "keepSearch") {
     if (change.search.name.trim() === "") return "A kept search needs a name.";
@@ -264,9 +298,11 @@ export function placesMockHandlers(): Record<
   serveSounds();
   /** Tells this page that what is kept changed, once it listens. */
   let changed = () => {};
+  let went = () => {};
   // Another tab changed it: `storage` is said in every tab but the one that wrote.
   window.addEventListener("storage", ({ key }) => {
     if (key === KEPT_KEY) changed();
+    if (key === HISTORY_KEY) went();
   });
   return {
     journey_places_get: () => kept(),
@@ -285,6 +321,19 @@ export function placesMockHandlers(): Record<
       const next = applied(doc as Parameters<typeof applied>[0], change);
       localStorage.setItem(KEPT_KEY, JSON.stringify(next));
       changed();
+      return next;
+    },
+    journey_history_get: () => history(),
+    journey_history_watch: ({ channel }) => {
+      went = () => (channel as { onmessage?: (said: null) => void }).onmessage?.(null);
+      return null;
+    },
+    journey_history_change: (payload) => {
+      const doc = history() as Parameters<typeof walked>[0];
+      const next = walked(doc, payload.change as HistoryChange);
+      next.visits = next.visits.slice(0, VISITS_MAX);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+      went();
       return next;
     },
     recordings_in_drives: () => recordingsInDrives(),

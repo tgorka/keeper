@@ -167,7 +167,10 @@ const stone = () => {
 };
 const river = () => document.querySelector<HTMLElement>('[data-place="river"]')?.dataset.stone;
 const table = () => screen.findByRole("table");
-const link = (name: string) => within(stone()).getByRole("link", { name });
+/** What a thing's mark says after its title (`reference.tsx`): a file's, and a folder's the drive has none of. */
+const [FILE, FOLDER] = [", File in the drive", ", Only in the graph"];
+const link = (title: string) =>
+  within(stone()).getByRole("link", { name: (name) => name.startsWith(`${title}, `) });
 const key = (name: string, more: object = {}) =>
   fireEvent.keyDown(document.activeElement as Element, { key: name, ...more });
 const lines = (el: HTMLElement) =>
@@ -228,8 +231,8 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     const files = within(answer).getByRole("cell", { name: "212" });
     expect(files).toHaveAttribute("data-numbers");
     expect(lines(answer)).toEqual([
-      ["Session records", "212", "0.8333"],
-      ["Boat", "4", "0.5000"],
+      [`Session records${FOLDER}`, "212", "0.8333"],
+      [`Boat${FOLDER}`, "4", "0.5000"],
     ]);
     expect(within(answer).getByTitle("0.8333333333333334")).toBeInTheDocument();
     expect(within(stone()).getByText("2 rows")).toBeInTheDocument();
@@ -258,13 +261,41 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     expect(link("Boat")).toHaveAccessibleDescription(TG);
     expect(link("Winter costs")).toHaveAccessibleDescription(TG);
     expect(link("Company wiki")).toHaveAccessibleDescription(NEURA);
-    expect(link("Boat")).toHaveAccessibleName("Boat");
+    expect(link("Boat")).toHaveAccessibleName(`Boat${FOLDER}`);
     several = false;
     fireEvent.click(screen.getByRole("button", { name: /^Change the query/ }));
     const { el } = await editor();
     run(el);
     await waitFor(() => expect(within(stone()).queryByText("Company wiki")).toBeNull());
     expect(link("Boat")).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("opens the Inspector of a file that is pressed, and the file by a second press (D-111)", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "n"],
+        rows: [
+          [node("Harbor review"), number(1)],
+          [node("Winter costs"), number(2)],
+          [node("Boat"), number(3)],
+        ],
+      },
+    }));
+    await asked();
+    await table();
+    const at = { clientX: 300, clientY: 400 };
+    fireEvent.click(link("Harbor review"), { ...at, detail: 1 });
+    expect(link("Harbor review")).toHaveAttribute("aria-current", "true");
+    expect(link("Harbor review")).toHaveFocus();
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    expect(panel).toHaveAttribute("data-expanded", "false");
+    expect(await within(panel).findByText("Harbor review")).toBeInTheDocument();
+    const [review, costs] = [link("Harbor review"), link("Winter costs")];
+    fireEvent.click(costs, { ...at, detail: 2 });
+    fireEvent.doubleClick(costs, { ...at, detail: 2 });
+    expect(await screen.findByTestId("file-workspace")).toHaveAccessibleName(/Harbor review/);
+    expect(review).toHaveAttribute("aria-current", "true");
+    expect(costs).not.toHaveAttribute("aria-current");
   });
 
   it("shows three things of a list and how many more, counted from its value", async () => {
@@ -291,10 +322,11 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
       },
     }));
     await asked();
+    const three = ["Harbor review", "Winter costs", "Insurance"].map((one) => one + FILE).join("");
     expect(lines(await table()).map(([, files]) => files)).toEqual([
-      "Harbor reviewWinter costsInsurance+4",
-      "Harbor reviewWinter costsInsurance",
-      "Harbor reviewWinter costsInsurance+209",
+      `${three}+4`,
+      three,
+      `${three}+209`,
       "–nothing",
     ]);
     // A press shows those that came, in place.
@@ -304,7 +336,7 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     expect(four).toHaveAttribute("aria-expanded", "true");
     expect(link("Crane booking")).toBeInTheDocument();
     fireEvent.click(within(stone()).getByRole("button", { name: "Show fewer" }));
-    expect(within(stone()).queryByRole("link", { name: "Crane booking" })).toBeNull();
+    expect(within(stone()).queryByRole("link", { name: /^Crane booking/ })).toBeNull();
   });
 
   it("says a path in its cell, each arrow as its relation goes", async () => {
@@ -319,7 +351,7 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     }));
     await asked();
     expect(lines(await table())[0]).toEqual([
-      "Boat→containsWinter costs←links to, the other wayHarbor review",
+      `Boat${FOLDER}→containsWinter costs${FILE}←links to, the other wayHarbor review${FILE}`,
       "2",
     ]);
   });
@@ -330,9 +362,9 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     await table();
     const steps = within(within(stone()).getByRole("list")).getAllByRole("listitem");
     expect(steps.map((one) => one.textContent)).toEqual([
-      "BoatNotes",
-      "containscontainsWinter costsNotes › Boat",
-      "links tolinks to, the other wayHarbor reviewSession records",
+      `Boat${FOLDER}Notes`,
+      `containscontainsWinter costs${FILE}Notes › Boat`,
+      `links tolinks to, the other wayHarbor review${FILE}Session records`,
     ]);
     expect(within(stone()).getByRole("rowheader", { name: "way" })).toBeInTheDocument();
     expect(within(stone()).getByText("tgdrive, 11 ms")).toBeInTheDocument();
@@ -358,7 +390,7 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     }));
     await asked();
     expect(lines(await table())).toEqual([
-      ["file", "BoatNotes"],
+      ["file", `Boat${FOLDER}Notes`],
       ["said", "x".repeat(300)],
       ["gone", "–nothing"],
     ]);
@@ -400,8 +432,8 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     }));
     await asked();
     expect(lines(await table())).toEqual([
-      ["Harbor review", "Session records"],
-      ["Winter costs", "Boat"],
+      [`Harbor review${FILE}`, `Session records${FOLDER}`],
+      [`Winter costs${FILE}`, `Boat${FOLDER}`],
     ]);
     // Where they were found is where each row's first thing is, not where its folder is.
     const banked = [...document.querySelectorAll<HTMLElement>('[data-place="right"]')];
@@ -616,7 +648,7 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(1));
 
     // The same file in two cells is picked in both.
-    const [first, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
+    const [first, second] = within(stone()).getAllByRole("link", { name: /^Winter costs, / });
     fireEvent.click(first);
     expect(second).toHaveAttribute("aria-current", "true");
   });
@@ -696,9 +728,12 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     const read = async (next: string[]) => {
       titles = next;
       act(() => t.emit([]));
-      await waitFor(() => expect(lines(stone()).map(([title]) => title)).toEqual(next), {
-        timeout: 5000,
-      });
+      await waitFor(
+        () => expect(lines(stone()).map(([title]) => title)).toEqual(next.map((one) => one + FILE)),
+        {
+          timeout: 5000,
+        },
+      );
     };
     const tabs = () =>
       [...stone().querySelectorAll<HTMLElement>("[data-answer-table], [data-answer-table] *")]
@@ -789,6 +824,7 @@ const ALONE = {
     of: "journey-search",
     fileType: () => ({ Icon: Anchor, tone: "unknown", badge: null }),
     DriveMark: () => <i />,
+    ReferenceMark: () => null,
     Arrow: Anchor,
     placeOf: () => "",
   },
@@ -852,7 +888,7 @@ describe("the inspector over a table", () => {
     }));
     await asked();
     await table();
-    const [, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
+    const [, second] = within(stone()).getAllByRole("link", { name: /^Winter costs, / });
     fireEvent.pointerDown(second);
     fireEvent.contextMenu(second, { clientX: 9, clientY: 9 });
     fireEvent.click(await screen.findByRole("menuitem", { name: /^Inspect/ }));

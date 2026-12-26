@@ -64,7 +64,7 @@ describe("KeepSearch", () => {
     await waitFor(() => expect(button("Pin Fees")).toHaveFocus());
     press("Pin Fees");
     await act(async () => {});
-    expect(button("Pinned. Take the flag of Fees down")).toHaveFocus();
+    expect(button("Pinned. Unpin Fees")).toHaveFocus();
   });
 
   it("takes the question back on Escape, which goes no further, and on its button", () => {
@@ -152,7 +152,7 @@ describe("KeepSearch", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 
-  it("forgets at once without a flag, and asks once when one is up", async () => {
+  it("forgets at once what is not pinned, and asks once when it is", async () => {
     const { unmount } = render(<Head first={newSearch(harbor)} />);
     press("Forget harbor");
     await waitFor(() => expect(button("Keep this search")).toHaveFocus());
@@ -160,7 +160,7 @@ describe("KeepSearch", () => {
 
     render(<Head first={newSearch(harbor)} pinned />);
     press("Forget harbor");
-    const question = screen.getByRole("group", { name: "Forget it and its flag?" });
+    const question = screen.getByRole("group", { name: "Forget it and its pin?" });
     expect(question).toContainElement(document.activeElement as HTMLElement);
     fireEvent.keyDown(document.activeElement as HTMLElement, { key: "Escape" });
     expect(button("Forget harbor")).toHaveFocus();

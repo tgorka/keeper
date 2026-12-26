@@ -41,6 +41,7 @@ import { type CopyAs, copied } from "./answer-copy";
 import type { SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import type { DriveMark } from "./drive-marks";
+import type { ReferenceMark } from "./reference";
 import type { fileType } from "./stone-face";
 import type { AnswerCell, AnswerPart } from "./use-search";
 import "./answer-table.css";
@@ -62,6 +63,7 @@ export interface AnswerTools {
   of: string;
   fileType: typeof fileType;
   DriveMark: typeof DriveMark;
+  ReferenceMark: typeof ReferenceMark;
   /** What opens a file. */
   Arrow: LucideIcon;
   /** Where a result is, in words. */
@@ -155,6 +157,7 @@ function ThingLink({ thing, at, open }: { thing: Thing; at: string; open?: boole
       >
         <Icon className="journey-face-row-icon" aria-hidden />
         <span className="journey-answer-name">{title}</span>
+        <acts.tools.ReferenceMark node={node} />
         {acts.fresh?.has(hit.id) && (
           <span className="journey-answer-new">
             <span className="sr-only">, new</span>

@@ -63,6 +63,10 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { NodeTimes } from "./node-times";
+import { CommandRow, type CommandRowProps } from "./places/command-row";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
+import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -456,7 +460,7 @@ function SummaryHighlight({
 
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
-export interface WaterInspectorProps {
+export interface WaterInspectorProps extends PressedRowProps {
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -506,12 +510,15 @@ export interface WaterInspectorProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** The command of the inspected node, while it is saved (MW/AD-3). */
+  command?: CommandRowProps;
 }
 
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
   const inspector = useInspector(props.drive, props.node, props.tick);
+  usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
   const heading = useId();
@@ -875,6 +882,8 @@ export function WaterInspector(props: WaterInspectorProps) {
           </div>
         )}
 
+        {props.command !== undefined && <CommandRow {...props.command} />}
+
         {model !== null &&
           shown !== null &&
           (!isExpanded ? (
@@ -1006,6 +1015,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </div>
                     </>
                   )}
+                  <NodeTimes times={model.times} />
                 </div>
 
                 <div className="journey-water-end">
@@ -1027,6 +1037,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </div>
               </div>
+              <ReferenceLine model={model} />
             </>
           ) : (
             <div className="journey-water-expanded" data-testid="journey-inspector-details">
@@ -1049,6 +1060,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   <p className="journey-water-sub">{subtitle}</p>
                 </div>
               </div>
+              <ReferenceLine model={model} />
               {model.read_only_reason != null && (
                 <p className="journey-water-quiet">{model.read_only_reason}</p>
               )}
@@ -1071,6 +1083,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <span className="journey-value">{longDate(model.node.date)}</span>
                     </WaterField>
                   )}
+                  <NodeTimes times={model.times} properties />
                   <WaterField label="Priority" field="priority" inspector={inspector}>
                     {inspector.editing ? (
                       <select

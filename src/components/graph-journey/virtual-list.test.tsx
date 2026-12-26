@@ -3,8 +3,8 @@
  * most `MAX_MOUNTED` rows in the DOM, later rows on scroll, `onNearEnd` only while more exist, and
  * `↑`/`↓`, Home, End and the page keys between rows, of one height or each of its own.
  */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { heldTop, MAX_MOUNTED, rowsOf, VirtualList } from "./virtual-list";
 
 const ROWS = Array.from({ length: 97 }, (_, i) => ({ id: `r${i}`, title: `Row ${i + 1}` }));
@@ -149,6 +149,62 @@ describe("VirtualList", () => {
     expect(revealed).toHaveBeenCalledTimes(1);
     const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
     expect(scroller.scrollTop).toBe(70 * 40 + 20 - 240);
+  });
+});
+
+describe("a list that grows lower, and its rows with it", () => {
+  const original = globalThis.ResizeObserver;
+  let resized: (() => void)[] = [];
+  let tall = 0;
+  beforeEach(() => {
+    resized = [];
+    globalThis.ResizeObserver = class {
+      constructor(heard: () => void) {
+        resized.push(heard);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => tall);
+  });
+  afterEach(() => {
+    globalThis.ResizeObserver = original;
+    vi.restoreAllMocks();
+  });
+
+  /** Twelve rows of 40 are seen from the tenth on; then `after` high, of `pitch`. */
+  async function shrunk(row: string, after: number, pitch: number) {
+    tall = 480;
+    const { rerender } = render(<List rowHeight={40} />);
+    const scroller = screen.getByRole("list", { name: "Rows" }).parentElement as HTMLElement;
+    scroller.scrollTop = 400;
+    fireEvent.scroll(scroller);
+    (await screen.findByRole("button", { name: row })).focus();
+    tall = after;
+    act(() => {
+      for (const heard of resized) heard();
+      rerender(<List rowHeight={pitch} />);
+    });
+    return scroller;
+  }
+
+  it("keeps the row under the cursor whole in view, by where it stood before", async () => {
+    // The last one in view: with rows of 60 it is far under what is seen.
+    const scroller = await shrunk("Row 22", 180, 60);
+    expect(scroller.scrollTop).toBe(22 * 60 - 180);
+    expect(screen.getByRole("button", { name: "Row 22" })).toHaveFocus();
+  });
+
+  it("does not bring back a row the person had scrolled away from", async () => {
+    // Row 8 ended at 320, over what was seen; with rows of 60 it ends in it.
+    const scroller = await shrunk("Row 8", 180, 60);
+    expect(scroller.scrollTop).toBe(400);
+  });
+
+  it("does so where the rows alone change", async () => {
+    const scroller = await shrunk("Row 22", 480, 60);
+    expect(scroller.scrollTop).toBe(22 * 60 - 480);
   });
 });
 

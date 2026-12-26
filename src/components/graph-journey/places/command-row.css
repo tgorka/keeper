@@ -1,0 +1,47 @@
+/* The row `Command` of an Inspector (MW/AD-3): one line, and under it what is said while it changes. */
+.command-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.command-row-name,
+.command-row-field {
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+/* A command has at most 40 letters: on a phone it takes a second line, not the window's width. */
+.command-row-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.command-row-field {
+  display: flex;
+  flex: 0 1 24em;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.command-row-field > .journey-input {
+  flex: 1 1 0%;
+}
+
+.command-row > p {
+  flex: 1 0 100%;
+}
+
+/* A thumb needs more than a line's height. */
+@media (pointer: coarse) {
+  .command-row .journey-water-btn,
+  .command-row-field > .journey-input {
+    min-width: 40px;
+    min-height: 40px;
+    justify-content: center;
+  }
+}

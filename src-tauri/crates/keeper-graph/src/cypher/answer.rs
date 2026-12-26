@@ -20,9 +20,10 @@ const HELD: usize = 64 << 20;
 const CELL: usize = 1_000;
 const NODE: usize = 1_400;
 /// The most nodes, and the most relations, drawn in one cell, and the most
-/// nodes in one row: each carries its path from the root.
+/// nodes in one row: each carries its path from the root, and what each folder on
+/// it stands for, so that a row of them deep in a drive still fits [`DRAWN`].
 pub(super) const IN_A_CELL: usize = 20;
-pub(super) const IN_A_ROW: usize = 200;
+pub(super) const IN_A_ROW: usize = 180;
 
 /// What an answer may still take.
 struct Room {

@@ -41,7 +41,7 @@ const HIDDEN: u32 = E + 105;
 const NEW_INBOX: u32 = E + 106;
 pub(crate) const NEW_MAIL: u32 = E + 107;
 
-fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
+pub(crate) fn entry(n: u32, parent: u32, name: &str, kind: &str, lifecycle: &str) -> RowOp {
     holding(n, parent, name, kind, lifecycle, None)
 }
 

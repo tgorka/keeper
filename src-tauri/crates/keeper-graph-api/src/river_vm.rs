@@ -178,6 +178,12 @@ pub struct GraphRiverNodeVm {
     #[schemars(with = "String")]
     #[ts(optional)]
     pub source: Option<String>,
+    /// What it stands for in its drive (D-109). Absent for what `source` says,
+    /// and where that cannot be told here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphStandsFor")]
+    #[ts(optional)]
+    pub stands_for: Option<GraphStandsFor>,
 }
 
 /// A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that
@@ -355,7 +361,8 @@ pub struct GraphInspectorPropertyVm {
     pub pending: Option<String>,
 }
 
-/// Who gave a node the address it has, by the graph's own history (D-89).
+/// Whose a change was, by the history on this device: who gave a node the
+/// address it has (D-89), and who made or last changed it (D-110).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -369,8 +376,25 @@ pub enum GraphWriter {
     Tool,
 }
 
-/// What a node stands for, as its `$locator` names it: a drive's file, or
-/// something outside keeper.
+/// What a node stands for in its drive (D-109). The list is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphStandsFor {
+    /// A file of the drive.
+    File,
+    /// A folder of the drive.
+    Folder,
+    /// The drive's settings folder, what lies directly in it, or a node that
+    /// says what it configures (`keeper:configures`).
+    Setting,
+    /// Nothing but itself: it is in the graph alone.
+    Graph,
+}
+
+/// What a node stands for: a drive's file as its `$locator` names it, a
+/// drive's folder (its `kind` and its `path` alone), or something outside
+/// keeper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphLocatorVm {
@@ -380,6 +404,12 @@ pub struct GraphLocatorVm {
     pub locator: Option<String>,
     /// The entry it names, for a drive's file.
     pub entry_id: Option<String>,
+    /// Where the file or folder is in its drive, without the drive's root, which
+    /// is itself `""`. Absent when a row of the way there is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    #[ts(optional)]
+    pub path: Option<String>,
     pub format: Option<String>,
     /// Who wrote the address of something outside keeper; absent when that is
     /// not known here.
@@ -392,6 +422,37 @@ pub struct GraphLocatorVm {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub needs_sign_in: bool,
+}
+
+/// When a node was made and last changed, and by whom, by the events on this
+/// device (D-110). What is not known here is absent, never guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphNodeTimesVm {
+    /// When it was made, in ms since 1970: the date its document says
+    /// (`keeper:created_at`), else when the server took the first event of its
+    /// file or folder and of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
+    #[ts(optional, type = "number")]
+    pub created_ms: Option<i64>,
+    /// When the server took the last event of its file or folder and of the
+    /// node, in ms since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
+    #[ts(optional, type = "number")]
+    pub changed_ms: Option<i64>,
+    /// Whose the first event was; absent where the date is the document's, or
+    /// where that event is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphWriter")]
+    #[ts(optional)]
+    pub created_by: Option<GraphWriter>,
+    /// Whose the last event was; absent where that event is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphWriter")]
+    #[ts(optional)]
+    pub changed_by: Option<GraphWriter>,
 }
 
 /// One link ending on the inspected node.
@@ -428,6 +489,12 @@ pub struct GraphViewNodeVm {
     /// The node's accepted revision (`None` for a node only an edit waiting
     /// to sync creates).
     pub node_revision: Option<String>,
+    /// When it was made and last changed. Absent from an older keeper, and on
+    /// a node only an edit waiting to sync creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTimesVm")]
+    #[ts(optional)]
+    pub times: Option<GraphNodeTimesVm>,
     /// The collection holding it, when one does.
     pub parent: Option<GraphRiverNodeVm>,
     pub properties: Vec<GraphInspectorPropertyVm>,
@@ -450,6 +517,10 @@ pub struct GraphViewNodeVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub variant_of: Option<GraphRiverNodeVm>,
+    /// What it configures (`keeper:configures`), by title, at most a hundred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<GraphRiverNodeVm>>")]
+    pub configures: Vec<GraphRiverNodeVm>,
     /// Whether a variant of it can be made: it stands for a file, in a drive
     /// that knows variants.
     #[serde(default)]

@@ -1,5 +1,5 @@
-//! Who wrote the address a node has for something outside keeper
-//! (graph-modules E07 S2, D-89), by the events of this device's own copy.
+//! Whose an event is, by this device's own copy; and by that who wrote the
+//! address a node has for something outside keeper (graph-modules E07 S2, D-89).
 //!
 //! An address counts for the person's own only when every change that gave the
 //! node this address was: theirs, by their own hand and on nobody's proposal.
@@ -47,7 +47,12 @@ pub(crate) fn wrote(
 }
 
 /// Whose one event is, `me` being the person's actor.
-fn writer(graph: &Graph<'_>, me: &str, event: &Map<String, Value>) -> Option<GraphWriter> {
+/// It names its `actor`, its `origin` and its `basis`.
+pub(crate) fn writer(
+    graph: &Graph<'_>,
+    me: &str,
+    event: &Map<String, Value>,
+) -> Option<GraphWriter> {
     let actor = text(event, "actor")?;
     let basis = match event.get("basis") {
         Some(Value::String(basis)) => serde_json::from_str(basis).ok()?,
@@ -71,6 +76,8 @@ fn writer(graph: &Graph<'_>, me: &str, event: &Map<String, Value>) -> Option<Gra
             Some(GraphWriter::Tool) => Some(GraphWriter::Tool),
             _ => Some(GraphWriter::Agent),
         },
+        // A drive's event says so itself (`files_events`). An import's is nobody's.
+        ("tool" | "job", _) => Some(GraphWriter::Tool),
         _ => None,
     }
 }

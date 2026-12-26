@@ -3,17 +3,36 @@
  * says, joined to where pins and folders really are among the drives. The view draws what this
  * answers and sends back what the person does.
  */
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { CoreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { type Atlas, driveKey, sameFolder } from "../atlas";
+import { FEATURE_STONE } from "../pressed";
 import type { RiverTick } from "../use-river";
-import type { Live, Pin, PlacesChange, PlacesDoc, PlacesPort, PlaceVm } from "./contract";
+import type {
+  Live,
+  Pin,
+  PlaceFace,
+  PlacesChange,
+  PlacesDoc,
+  PlacesPort,
+  PlaceVm,
+} from "./contract";
 import { NO_DOC, PIN_SLOTS } from "./contract";
 import type { Flag } from "./flags";
 import { type Links, type Located, useLinks } from "./links";
+import { PINS_PLACE } from "./own";
 import { flagsOf, type Here, type PinSources, samePin } from "./pins";
+import type { PinActs } from "./pins-stone";
 import type { FlagTie } from "./ties";
 
 const NOTHING: Live<never[]> = { get: () => EMPTY, subscribe: () => () => {} };
@@ -24,15 +43,6 @@ function useLive<T>(live: Live<T>): T {
   return useSyncExternalStore(live.subscribe, live.get);
 }
 
-/** The slots by where they stand, for the menu that moves a flag. */
-export const SLOT_NAMES = [
-  "Left, above",
-  "Right, above",
-  "Left, below",
-  "Right, below",
-  "Near bank",
-] as const;
-
 export interface PlacesAsk {
   port: PlacesPort | undefined;
   client: Pick<CoreClient, "call">;
@@ -41,13 +51,17 @@ export interface PlacesAsk {
   /** The drives the person took off the map, by `driveKey`. */
   hidden: readonly string[];
   here: Here;
-  /** What the map itself adds to what the features published; `flags` are the ones it has so far. */
-  own(
-    feeds: readonly PlaceVm[],
-    doc: PlacesDoc,
-    flags: readonly (Flag | null)[],
-  ): readonly PlaceVm[];
+  /** What the map itself adds to what the features published; `pins` stand on their stone, once it came. */
+  own(feeds: readonly PlaceVm[], doc: PlacesDoc, pins: PlaceFace | null): readonly PlaceVm[];
+  /** What a press on a pin there does. */
+  pinActs: RefObject<PinActs | null>;
   searchReading: PinSources["searchReading"];
+}
+
+export interface Held {
+  pin: Pin;
+  /** `null`: it has no flag. */
+  slot: number | null;
 }
 
 export interface Places {
@@ -57,10 +71,10 @@ export interface Places {
   flags: readonly (Flag | null)[];
   links: Links;
   /**
-   * The slot of a pin, or -1. `links` are all the links of what it is about: a stone of several
-   * drives may have been pinned by any of them.
+   * The pin as it is kept, and the slot of its flag; `null` where it is not pinned. `links` are all the
+   * links of what it is about: a stone of several drives may have been pinned by any of them.
    */
-  slotOf(pin: Pin, links?: readonly string[]): number;
+  held(pin: Pin, links?: readonly string[]): Held | null;
   /** The feature that lives in the folder in the river. */
   inFolder: PlaceVm | null;
   /**
@@ -102,38 +116,42 @@ function refusal(error: unknown): string {
 }
 
 export function usePlaces(ask: PlacesAsk): Places {
-  const { port, client, atlas, tick, hidden, here, own, searchReading } = ask;
+  const { port, client, atlas, tick, hidden, here, own, searchReading, pinActs } = ask;
   const doc = useLive(port?.doc ?? NO_KEPT);
   const feeds = useLive<readonly PlaceVm[]>(port?.feeds ?? NOTHING);
 
+  // What has no flag is said on the stone of the pins alone: nobody waits for it elsewhere.
+  const onPins = here.place === PINS_PLACE;
   const wanted = useMemo(
     () => [
-      ...(doc?.pins ?? []).flatMap((pin) => (pin?.kind === "node" ? [pin.link] : [])),
+      ...[...(doc?.pins ?? []), ...((onPins && doc?.more) || [])].flatMap((pin) =>
+        pin?.kind === "node" ? [pin.link] : [],
+      ),
       ...feeds.flatMap((place) => place.folders),
     ],
-    [doc, feeds],
+    [doc, feeds, onPins],
   );
   const links = useLinks(client, atlas, wanted, tick);
 
+  const stone = useLive(FEATURE_STONE);
   const { byId, flags } = useMemo(() => {
     const kept = doc ?? NO_DOC;
-    const flagsWith = (places: readonly PlaceVm[]) => {
-      const byId = new Map(places.map((place) => [place.id, place]));
-      return {
-        byId,
-        flags: flagsOf(kept.pins, {
-          places: byId,
-          link: links.get,
-          searches: kept.searches,
-          searchReading,
-          here,
-        }),
-      };
+    const placesWith = (pins: PlaceFace | null) =>
+      new Map(own(feeds, kept, pins).map((place) => [place.id, place]));
+    // Pins and Settings list the pins, and may be pinned themselves: what they say on a flag comes first.
+    const places = placesWith(null);
+    const sources: PinSources = {
+      places,
+      link: links.get,
+      searches: kept.searches,
+      searchReading,
+      here,
     };
-    // Settings lists the flags, and has one itself: the flags are made first with what it says there.
-    const first = flagsWith(own(feeds, kept, []));
-    return { byId: flagsWith(own(feeds, kept, first.flags)).byId, flags: first.flags };
-  }, [doc, feeds, links, here, own, searchReading]);
+    return {
+      byId: stone === null ? places : placesWith(stone.pinsFace(kept, sources, pinActs)),
+      flags: flagsOf(kept.pins, sources),
+    };
+  }, [doc, feeds, links, here, own, searchReading, pinActs, stone]);
 
   const inFolder = useMemo(() => {
     if (atlas === null || here.place !== null || here.search !== null) return null;
@@ -185,17 +203,19 @@ export function usePlaces(ask: PlacesAsk): Places {
     [links, hidden],
   );
 
-  const slotOf = useCallback(
-    (pin: Pin, links: readonly string[] = []) =>
-      (doc?.pins ?? []).findIndex(
-        (held) =>
-          held !== null &&
-          (samePin(held, pin) || (held.kind === "node" && links.includes(held.link))),
-      ),
+  const held = useCallback(
+    (pin: Pin, links: readonly string[] = []): Held | null => {
+      const its = (one: Pin | null): one is Pin =>
+        one !== null && (samePin(one, pin) || (one.kind === "node" && links.includes(one.link)));
+      const { pins = [], more = [] } = doc ?? {};
+      const slot = pins.findIndex(its);
+      const kept = slot < 0 ? more.find(its) : pins[slot];
+      return kept == null ? null : { pin: kept, slot: slot < 0 ? null : slot };
+    },
     [doc],
   );
 
-  return { doc, byId, flags, links, slotOf, inFolder, folderOf, change };
+  return { doc, byId, flags, links, held, inFolder, folderOf, change };
 }
 
 /** What pins of this map are really related to what stands in the river (E06-REQ-13). */
@@ -234,7 +254,7 @@ export function flagTies(
   });
 }
 
-/** Which of the five questions a pin control asks. */
+/** What a pin control is about. */
 export interface Pinning {
   pin: Pin;
   title: string;
@@ -242,42 +262,82 @@ export interface Pinning {
   links?: readonly string[];
 }
 
-/** Pinning from the stone: into the first free slot, or asking which flag gives its place. */
+/**
+ * Pinning from anywhere: with a flag while a slot is free, else without one, and {@link pinnedNow} says
+ * so until the person goes on. Which flag gives its place is asked only when they want one for it.
+ */
 export function usePinning(places: Places, say: (sentence: string) => void) {
   const [replacing, setReplacing] = useState<Pinning | null>(null);
-  const { doc, slotOf, change } = places;
+  const [pinnedNow, setPinnedNow] = useState<Pinning | null>(null);
+  const { doc, held, change } = places;
+  /** Moves on with every press and every stone: what an older one was answered says nothing now. */
+  const turn = useRef(0);
+  /** Whether it was done; a refusal is said. */
   const said = useCallback(
     async (one: PlacesChange) => {
       const refused = await change(one);
       if (refused !== null) say(refused);
+      return refused === null;
     },
     [change, say],
   );
-  // What is asked about is gone from the question once it is pinned, in whichever window.
+  const cancel = useCallback(() => {
+    turn.current += 1;
+    setReplacing(null);
+    setPinnedNow(null);
+  }, []);
+  // Both are about a pin without a flag: once it has one, or is pinned no more, in whichever window,
+  // there is nothing to say or to ask.
+  const flagless = (what: Pinning | null) =>
+    what !== null && held(what.pin, what.links)?.slot === null ? what : null;
+  const [asked, told] = [flagless(replacing), flagless(pinnedNow)];
   useEffect(() => {
-    if (replacing !== null && slotOf(replacing.pin, replacing.links) >= 0) setReplacing(null);
-  }, [replacing, slotOf]);
+    if (replacing !== asked) setReplacing(null);
+    if (pinnedNow !== told) setPinnedNow(null);
+  }, [replacing, asked, pinnedNow, told]);
+  const freeSlot = () =>
+    Array.from({ length: PIN_SLOTS }, (_, at) => doc?.pins[at] ?? null).indexOf(null);
+  const unpin = async (pin: Pin, links?: readonly string[]) => {
+    const had = held(pin, links);
+    if (had === null) return;
+    await said(
+      had.slot === null ? { kind: "unpinMore", pin: had.pin } : { kind: "unpin", slot: had.slot },
+    );
+  };
   return {
-    replacing,
-    cancel: useCallback(() => setReplacing(null), []),
-    toggle: (what: Pinning) => {
-      const slot = slotOf(what.pin, what.links);
-      if (slot >= 0) {
-        void said({ kind: "unpin", slot });
+    replacing: asked,
+    /** What was just pinned without a flag. */
+    pinnedNow: told,
+    /** Takes back what is asked and what is said. */
+    cancel,
+    toggle: async (what: Pinning) => {
+      cancel();
+      if (held(what.pin, what.links) !== null) {
+        await unpin(what.pin, what.links);
         return;
       }
-      const free = Array.from({ length: PIN_SLOTS }, (_, at) => doc?.pins[at] ?? null).indexOf(
-        null,
-      );
-      if (free < 0) setReplacing(what);
-      else void said({ kind: "pin", slot: free, pin: what.pin });
+      const mine = turn.current;
+      const slot = freeSlot();
+      if (slot >= 0) await said({ kind: "pin", slot, pin: what.pin });
+      else if ((await said({ kind: "pinMore", pin: what.pin })) && mine === turn.current) {
+        setPinnedNow(what);
+      }
+    },
+    giveFlag: async (what: Pinning) => {
+      cancel();
+      const slot = freeSlot();
+      const pin = held(what.pin, what.links)?.pin ?? what.pin;
+      if (slot >= 0) await said({ kind: "pin", slot, pin });
+      else setReplacing({ ...what, pin });
     },
     replace: (slot: number) => {
-      if (replacing === null) return;
-      void said({ kind: "pin", slot, pin: replacing.pin });
-      setReplacing(null);
+      if (asked === null) return;
+      void said({ kind: "pin", slot, pin: asked.pin });
+      cancel();
     },
-    takeDown: (slot: number) => void said({ kind: "unpin", slot }),
+    /** The flag comes down and the pin stays. */
+    lower: (slot: number) => said({ kind: "lower", slot }),
+    unpin,
     move: async (from: number, to: number) => {
       const [moved, other] = [doc?.pins[from] ?? null, doc?.pins[to] ?? null];
       if (moved === null) return;

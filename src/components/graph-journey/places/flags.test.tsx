@@ -502,7 +502,7 @@ describe("on the current stone", () => {
     const { rerender } = render(view(false));
     fireEvent.click(button("Pin Harbor plan"));
     rerender(view(true));
-    fireEvent.click(button("Pinned. Take the flag of Harbor plan down"));
+    fireEvent.click(button("Pinned. Unpin Harbor plan"));
     expect(onToggle).toHaveBeenCalledTimes(2);
     expect(onStone).not.toHaveBeenCalled();
   });

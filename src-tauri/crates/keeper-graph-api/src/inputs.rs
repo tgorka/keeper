@@ -218,7 +218,10 @@ fn nine() -> u32 {
     9
 }
 
-/// One frame of the river map (RJ/AD-3), from the replica.
+/// One frame of the river map.
+// What stands in `///` here is told to every agent that asks for the operation, within 6,000 bytes (B3 in
+// keeper-cli's `mcp.rs`): RJ/AD-3, from the replica; the page's five are the bridge's right-bank slots
+// (E02-REQ-47), and the mode is what Chart's zoom sets (E02-REQ-19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct River {
@@ -238,8 +241,7 @@ pub struct River {
     /// Journey's page, from 0.
     #[serde(default)]
     pub page: u32,
-    /// Journey's child stones per page: 1 to 5, the landscape's right-bank
-    /// slots (E02-REQ-47); 4 when absent.
+    /// Journey's child stones per page: 1 to 5; 4 when absent.
     #[serde(default)]
     pub page_size: Option<u32>,
     /// Chart: collections drawn unfolded.
@@ -256,8 +258,7 @@ pub struct River {
     /// property key.
     #[serde(default)]
     pub sort: Option<String>,
-    /// A display mode for every stone, over its stored view (Chart's zoom
-    /// stops, E02-REQ-19).
+    /// A display mode for every stone, over its stored view.
     #[serde(default)]
     pub mode: Option<GraphStoneMode>,
 }
