@@ -1,0 +1,46 @@
+[package]
+name = "keeper-vault"
+description = "The key that closes a device's local data: the envelope of its ways in, the policy, the latch, and sealed small files (vault format 1; leaf, no first-party dependency)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Every dependency below was already in `Cargo.lock`: the crate adds edges,
+# never a package. The four hash and cipher crates are the generation that
+# matrix-sdk uses, one above the workspace's `sha2` and `chacha20poly1305`,
+# because only that one can wipe its inner state when it is dropped.
+[dependencies]
+# XChaCha20-Poly1305. Apache-2.0 OR MIT.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# HKDF-SHA256 and HMAC-SHA256. MIT OR Apache-2.0.
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# Comparison in constant time. BSD-3-Clause.
+subtle = { version = "2.6", default-features = false }
+zeroize = "1.8"
+# The system's random source. MIT OR Apache-2.0.
+getrandom = "0.4"
+# The keys' text forms: base64url, Base32 and hexadecimal, refusing what is not
+# canonical. MIT.
+data-encoding = "2.11"
+# One use: an Apple slot's two public points are checked to lie on the curve.
+# No secret goes through it. Apache-2.0 OR MIT.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The directory handle under the file seam (`openat`, `renameat`).
+rustix = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# The proof that a secret has no `Clone`, `Debug` or `Display`. Already in the
+# lock. MIT OR Apache-2.0.
+static_assertions = "1.1"
+tempfile = { workspace = true }
