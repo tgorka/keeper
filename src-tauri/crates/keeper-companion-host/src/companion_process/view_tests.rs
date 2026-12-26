@@ -354,7 +354,9 @@ fn a_page_inside_changes_nothing_of_keepers_full_screen() {
     });
 }
 
-/// keeper's window is minimised: what listened hears nothing until it is back.
+/// keeper's window is minimised: what listened hears nothing until it is back,
+/// once the view is asked to look. That it is asked at each change of the window
+/// is `inside_linux.rs`'s (`window_changed`) and not shown here.
 #[test]
 #[ignore = "needs a display, a window manager and KEEPER_TEST_MICROPHONE"]
 fn a_page_in_a_minimised_window_hears_nothing() {

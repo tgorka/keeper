@@ -845,7 +845,8 @@ def stubborn(world):
         took = time.monotonic() - began
         same(world.serving(), {}, f"no process is left of a page with {what}")
         same([pid for pid in serving if stat(pid) and stat(pid)[1] != "Z"], [], "none at all")
-        # About 5 s on a machine with nothing else to do.
+        # Nearly all of it is WebKit's own processes ending: 4.7 to 5.7 s on a machine with little
+        # else to do, 7.2 s once beside three builds. What must not happen is that it never ends.
         assert took < 10, f"disconnecting took {took:.1f} s"
         print(f"  disconnected in {took:.1f} s from a page with {what}")
         if what != "a loop":
@@ -1078,8 +1079,8 @@ def last_one(world):
     again()
     world.state("ready", threadId=other)
     world.shows("The tomatoes first.")
-    same(world.view("performance.getEntriesByType('navigation').length"), 1, "one load")
-    same(world.view("history.length") <= 2, True, "and nothing on the way")
+    # Nothing on the way: a first page of another address would be in it, too.
+    same(world.view("history.length"), 1, "one load")
     assert first not in kept()[0]
 
     # Gone while keeper was away: no such conversation is there.
@@ -1311,7 +1312,7 @@ def asked(world):
         if asks and world.wayland:
             # There the question takes the focus, and the engine gives up on what was
             # copied before it did: the yes holds, for the next press (docs/companion.md).
-            print(f"  the press that brought the question: {said}")
+            same(said, "NotAllowedError", "the press that brought the question")
         else:
             same(said, "given", "a yes, once for all")
         same(world.windows(question), [], "nobody is asked")

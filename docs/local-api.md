@@ -414,6 +414,7 @@ starts beside it.
   `window_data_left`, and it is tried again when keeper starts and when a window opens. The window's size and place are in
   `companion/window.json`. In the web data itself the file `last` names the conversation that stood in the window last, by its
   environment's id and its own: opened as it was by a keeper that runs again, the window begins there, with its first load.
+  A page of `/linked/…` is not noted.
 - **Saving a file.** It arrives in the window's own web data first; then the window asks where it goes, in the desktop's own
   dialog, and moves it there. One that did not arrive whole or could not be written is said, and nothing of it stays.
 - **What it leaves nobody.** Neither it nor the browser engine's processes leave a core dump, and on Linux no other

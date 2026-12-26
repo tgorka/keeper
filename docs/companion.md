@@ -58,7 +58,8 @@ pictures you had not sent; a dictation or a download that is going on ends.
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.
 - **After keeper was closed** Companion opens the conversation that stood there last, on this computer; or a new one, when that one is gone or
-  a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect.
+  a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect. One of a linked machine that T3
+  Code shows through the link is not kept: the one before it opens.
 - **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
@@ -98,7 +99,7 @@ like in T3 Code's Settings › Appearance.
 
 ### What works otherwise than in T3 Code's desktop app
 
-Everything else of T3 Code's is there: approvals, questions and secrets are answered in its page, screenshots can be pasted, a picture of an
+This is about Linux, inside keeper's window; on a Mac the separate window is untried. Everything else of T3 Code's is there: approvals, questions and secrets are answered in its page, screenshots can be pasted, a picture of an
 answer copied out, and files dropped from a file manager. What is not, and why:
 
 - **A file copied in a file manager** and pasted writes its path, which an agent on this computer can open; it is not attached. keeper reads no

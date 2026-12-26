@@ -150,7 +150,9 @@ pub(super) enum Last {
     /// A new one, that has no id yet: also where the server's page goes from a
     /// conversation that is gone.
     New,
-    /// Nothing that changes it: a page of settings, or one passed through.
+    /// Nothing that changes it: a page of settings, or one passed through; or a
+    /// conversation shown through another machine's link, whose two ids alone
+    /// would not lead back to it.
     Same,
 }
 
@@ -159,6 +161,9 @@ pub(super) fn last(stands: &Stands, pairing: &Pairing) -> Last {
         return Last::Same;
     }
     let at = pairing.is_at(stands);
+    if at.path().starts_with("/linked/") {
+        return Last::Same;
+    }
     match conversation(&at) {
         (Some(thread), Some(environment)) => Last::Conversation((environment, thread)),
         _ if at.path().starts_with("/draft/") => Last::New,
@@ -313,6 +318,7 @@ mod tests {
         assert_eq!(last(&stands, &pairing), first);
         for (path, then) in [
             ("/settings/general", Last::Same),
+            ("/linked/env-1/env-2/t2", Last::Same),
             ("/", Last::Same),
             ("/draft/d1", Last::New),
             ("/pair", Last::Same),
