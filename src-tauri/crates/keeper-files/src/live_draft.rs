@@ -101,6 +101,10 @@ pub(crate) struct DraftHold(#[allow(dead_code)] Option<std::fs::File>);
 /// Another process brings the draft home.
 pub(crate) struct HeldElsewhere;
 
+/// How many places there are beside a file's own. One is used where somebody else's draft, or one
+/// that cannot be read, is at the file's own; more only where that happens again.
+const PLACES: usize = 8;
+
 /// The drafts of one domain on this device.
 #[derive(Clone)]
 pub(crate) struct LiveDrafts {
@@ -120,18 +124,44 @@ impl LiveDrafts {
             .join(format!("{:x}.json", Sha256::digest(entry_id.as_bytes())))
     }
 
-    /// The draft of `entry_id`. One that cannot be read stays where it is.
-    pub(crate) fn load(&self, entry_id: &str) -> Option<LiveDraft> {
-        read(&self.path(entry_id)).filter(|draft| draft.entry_id == entry_id)
+    /// Where a draft of `actor` for `entry_id` may be: at the file's own place, which every keeper
+    /// knows, and beside it, where that one is taken by a draft that must stay.
+    fn places(&self, entry_id: &str, actor: &str) -> impl Iterator<Item = PathBuf> + '_ {
+        let beside = Sha256::digest(format!("{entry_id}\0{actor}").as_bytes());
+        std::iter::once(self.path(entry_id))
+            .chain((1..=PLACES).map(move |n| self.dir.join(format!("{beside:x}-{n}.json"))))
+    }
+
+    /// The drafts of `actor` for `entry_id`, each with its place. One that cannot be read, or is
+    /// somebody else's, stays where it is.
+    pub(crate) fn of_actor(&self, entry_id: &str, actor: &str) -> Vec<(PathBuf, LiveDraft)> {
+        self.places(entry_id, actor)
+            .filter_map(|path| read(&path).map(|draft| (path, draft)))
+            .filter(|(_, draft)| draft.entry_id == entry_id && draft.actor == actor)
+            .collect()
+    }
+
+    /// A place where a new draft of `actor` for `entry_id` takes the place of nothing.
+    pub(crate) fn free_place(&self, entry_id: &str, actor: &str) -> Option<PathBuf> {
+        self.places(entry_id, actor)
+            .find(|path| matches!(path.try_exists(), Ok(false)))
     }
 
     /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second
     /// keeper on the same folder, which Linux has where no session bus tells them of each other,
     /// would bring its words home as well. The system lets go of it when the process ends, however
     /// it ends. `Err`: another process has it, and did not let go within `wait`.
-    pub(crate) fn alone(&self, entry_id: &str, wait: Duration) -> Result<DraftHold, HeldElsewhere> {
+    pub(crate) fn alone(
+        &self,
+        entry_id: &str,
+        actor: &str,
+        wait: Duration,
+    ) -> Result<DraftHold, HeldElsewhere> {
         // Nothing to bring: nothing to take. Elsewhere keeper is one process.
-        if !cfg!(any(target_os = "linux", target_os = "macos")) || !self.path(entry_id).exists() {
+        let nothing = !self
+            .places(entry_id, actor)
+            .any(|path| !matches!(path.try_exists(), Ok(false)));
+        if !cfg!(any(target_os = "linux", target_os = "macos")) || nothing {
             return Ok(DraftHold(None));
         }
         let path = self.path(entry_id).with_extension("lock");
@@ -172,12 +202,11 @@ impl LiveDrafts {
             .collect()
     }
 
-    /// Keep `draft`, whole or not at all, and on the disk when this returns.
-    pub(crate) fn save(&self, draft: &LiveDraft) -> Result<(), FilesError> {
+    /// Keep `draft` at `path`, whole or not at all, and on the disk when this returns.
+    pub(crate) fn save(&self, path: &Path, draft: &LiveDraft) -> Result<(), FilesError> {
         use std::io::Write as _;
         let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
         std::fs::create_dir_all(&self.dir).map_err(fail)?;
-        let path = self.path(&draft.entry_id);
         let staging = path.with_extension("tmp");
         let bytes = serde_json::to_vec(draft)
             .map_err(|_| FilesError::Storage("live draft: not written".to_owned()))?;
@@ -185,7 +214,7 @@ impl LiveDrafts {
         file.write_all(&bytes).map_err(fail)?;
         file.sync_all().map_err(fail)?;
         drop(file);
-        std::fs::rename(&staging, &path).map_err(fail)?;
+        std::fs::rename(&staging, path).map_err(fail)?;
         #[cfg(unix)]
         std::fs::File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
@@ -193,8 +222,8 @@ impl LiveDrafts {
         Ok(())
     }
 
-    pub(crate) fn remove(&self, entry_id: &str) {
-        match std::fs::remove_file(self.path(entry_id)) {
+    pub(crate) fn remove(path: &Path) {
+        match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 tracing::warn!(%error, "files: a delivered live draft could not be removed");
             }
@@ -263,19 +292,21 @@ mod tests {
         assert!(drafts.all().is_empty());
 
         let hostile = "../../escape";
-        drafts.save(&draft(hostile)).expect("saved");
+        let place = drafts.free_place(hostile, "ana").expect("free");
+        drafts.save(&place, &draft(hostile)).expect("saved");
         assert!(any_kept(&layout));
         assert!(!dir.path().join("escape.json").exists());
-        assert!(drafts.load(hostile).is_some_and(|d| d == draft(hostile)));
+        assert!(drafts.of_actor(hostile, "ana") == vec![(place.clone(), draft(hostile))]);
+        assert!(drafts.of_actor(hostile, "ben").is_empty());
 
         let mut next = draft(hostile);
         next.text.push_str("three\n");
-        drafts.save(&next).expect("replaced");
+        drafts.save(&place, &next).expect("replaced");
         assert_eq!(drafts.all().len(), 1);
-        assert!(drafts.load(hostile).is_some_and(|d| d == next));
+        assert!(drafts.of_actor(hostile, "ana") == vec![(place.clone(), next)]);
 
-        drafts.remove(hostile);
-        drafts.remove(hostile);
+        LiveDrafts::remove(&place);
+        LiveDrafts::remove(&place);
         assert!(!any_kept(&layout));
     }
 
@@ -284,10 +315,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(dir.path());
         let drafts = LiveDrafts::of(&layout);
-        drafts.save(&draft("e")).expect("saved");
         let path = drafts.path("e");
+        drafts.save(&path, &draft("e")).expect("saved");
         std::fs::write(&path, b"{\"entry_id\":").expect("damaged");
-        assert!(drafts.load("e").is_none());
+        assert!(drafts.of_actor("e", "ana").is_empty());
         assert!(path.is_file());
+        // A new one goes beside it, and is found there.
+        let beside = drafts.free_place("e", "ana").expect("free");
+        assert!(beside != path);
+        drafts.save(&beside, &draft("e")).expect("saved");
+        assert!(drafts.of_actor("e", "ana") == vec![(beside, draft("e"))]);
+        assert_eq!(std::fs::read(&path).expect("there"), b"{\"entry_id\":");
     }
 }

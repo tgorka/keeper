@@ -130,7 +130,8 @@ impl Files {
             Some(HandedOver::Answer(answer)) => return (*answer, None),
             None => {}
         }
-        let alone = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT);
+        let alone =
+            LiveDrafts::of(&self.layout).alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT);
         let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
         drop((alone, held));
         let Some(session) = session else {
@@ -179,20 +180,16 @@ impl Files {
     /// Later it may not: once the file is opened anew only the texts are left to compare. The
     /// caller has the draft for itself.
     fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
-        let Some(draft) = drafts.load(entry_id) else {
-            return;
-        };
-        if draft.actor != self.source.actor {
-            return;
-        }
-        match less_what_arrived(self.source.replica.as_ref(), &draft) {
-            Some(None) => drafts.remove(entry_id),
-            Some(Some(left)) => {
-                if let Err(error) = drafts.save(&left) {
-                    tracing::warn!(%error, "files: a live draft was not brought up to date");
+        for (place, draft) in drafts.of_actor(entry_id, &self.source.actor) {
+            match less_what_arrived(self.source.replica.as_ref(), &draft) {
+                Some(None) => LiveDrafts::remove(&place),
+                Some(Some(left)) => {
+                    if let Err(error) = drafts.save(&place, &left) {
+                        tracing::warn!(%error, "files: a live draft was not brought up to date");
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
     }
 
@@ -235,7 +232,12 @@ impl Files {
         self.guard_left()?;
         let drafts = LiveDrafts::of(&self.layout);
         let mut waiting = 0;
+        let actor = &self.source.actor;
+        let owed = |entry_id: &str| usize::from(!drafts.of_actor(entry_id, actor).is_empty());
         for found in drafts.all() {
+            if found.actor != *actor {
+                continue;
+            }
             // Held until this has left: a page that opens meanwhile waits for it, and finds the
             // draft and the file's rows as this leaves them.
             let bringing = self.bringing(&found.entry_id);
@@ -243,7 +245,7 @@ impl Files {
                 waiting += 1;
                 continue;
             };
-            let Ok(_alone) = drafts.alone(&found.entry_id, Duration::ZERO) else {
+            let Ok(_alone) = drafts.alone(&found.entry_id, actor, Duration::ZERO) else {
                 waiting += 1;
                 continue;
             };
@@ -252,14 +254,12 @@ impl Files {
             }
             self.note_arrivals(&drafts, &found.entry_id);
             // As it is now that nobody else has it.
-            let Some(draft) = drafts.load(&found.entry_id) else {
+            let left = drafts.of_actor(&found.entry_id, actor);
+            let Some((_, draft)) = left.first() else {
                 continue;
             };
-            if draft.actor != self.source.actor {
-                continue;
-            }
             let mut on_the_way = false;
-            for commit in &draft.commits {
+            for commit in left.iter().flat_map(|(_, draft)| &draft.commits) {
                 on_the_way |= self.source.replica.delivery(commit)? == Delivery::Pending;
             }
             if on_the_way {
@@ -276,7 +276,7 @@ impl Files {
                 if awaited() {
                     *held = Some(HandedOver::Answer(Box::new(answer)));
                 }
-                waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+                waiting += owed(&draft.entry_id);
                 continue;
             };
             let start = Instant::now();
@@ -295,7 +295,7 @@ impl Files {
                 continue;
             }
             self.leave_live(&draft.entry_id, &session, Duration::ZERO);
-            waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+            waiting += owed(&draft.entry_id);
         }
         Ok(waiting)
     }
@@ -366,7 +366,8 @@ impl Files {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_in(&base, &mine);
         }
-        let Ok(_alone) = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT) else {
+        let drafts = LiveDrafts::of(&self.layout);
+        let Ok(_alone) = drafts.alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT) else {
             return false;
         };
         let (_, session) = self.join_held(entry_id, None, Duration::ZERO, true);

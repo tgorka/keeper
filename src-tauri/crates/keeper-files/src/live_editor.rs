@@ -11,6 +11,7 @@
 //! payloads.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -270,13 +271,15 @@ impl VersionHistory {
                         ops = transform(&ops, script, Same::Both);
                     }
                 }
+                // Another opening's text. What is carried was not in this session yet, so it is in
+                // none: the same words there are somebody else's.
                 Change::Replaced(next) if self.page => {
                     let mine = apply_splices_to_str(&text, &splices_of_ops(&ops)).ok()?;
-                    let merged = merge_texts(true, &text, &mine, next);
+                    let merged = merge_as(Same::Both, true, &text, &mine, next);
                     ops = ops_of_splices(next.encode_utf16().count(), &merged);
                 }
                 Change::Replaced(next) => {
-                    ops = transform(&ops, &diff_texts(false, &text, next), Same::Once);
+                    ops = transform(&ops, &diff_texts(false, &text, next), Same::Both);
                 }
             }
             text = after(text, &step.change);
@@ -1050,6 +1053,50 @@ fn merge_as(
     splices_of_ops(&ops)
 }
 
+/// What `a` has in common with `b`, in its order: whole lines, and of a line that is another one in
+/// each its beginning and its end. Single letters in between that happen to be the same would tear
+/// the words of two people.
+fn in_both(page: bool, a: &str, b: &str) -> String {
+    fn close(mine: &mut Vec<u16>, theirs: &mut Vec<u16>, both: &mut Vec<u16>) {
+        let (start, mut end) = common_affix(mine, theirs);
+        if start == 0 && end == 1 && mine.last() == Some(&u16::from(b'\n')) {
+            // Two lines with nothing in common but that they end.
+            end = 0;
+        }
+        both.extend_from_slice(&mine[..start]);
+        both.extend_from_slice(&mine[mine.len() - end..]);
+        mine.clear();
+        theirs.clear();
+    }
+    let newline = u16::from(b'\n');
+    let units: Vec<u16> = a.encode_utf16().collect();
+    let (mut at, mut both) = (0, Vec::new());
+    // The lines that are not the same, as `a` and `b` have them.
+    let (mut mine, mut theirs) = (Vec::new(), Vec::new());
+    for op in diff_texts(page, a, b) {
+        match op {
+            TextOp::Equal(len) => {
+                for unit in &units[at..at + len] {
+                    mine.push(*unit);
+                    theirs.push(*unit);
+                    if *unit == newline {
+                        close(&mut mine, &mut theirs, &mut both);
+                    }
+                }
+                at += len;
+            }
+            TextOp::Delete(len) => {
+                mine.extend_from_slice(&units[at..at + len]);
+                at += len;
+            }
+            TextOp::Insert(new) => theirs.extend_from_slice(&new),
+        }
+    }
+    close(&mut mine, &mut theirs, &mut both);
+    // A pair of units that was parted says nothing.
+    String::from_utf16_lossy(&both).replace('\u{fffd}', "")
+}
+
 /// A script as sequential splices.
 pub(crate) fn splices_of_ops(ops: &[TextOp]) -> Vec<LiveTextSplice> {
     let mut splices = Vec::new();
@@ -1286,7 +1333,12 @@ impl LiveCrdtDoc {
                     .map_or((0, 0), |(client, clock)| (client.get(), *clock))
             });
             sent.push(Sent {
-                commit: edit.commit.clone(),
+                // What became of the last of several says nothing of the others.
+                commit: if edit.before.is_empty() {
+                    edit.commit.clone()
+                } else {
+                    String::new()
+                },
                 client,
                 clock,
                 text: all.text(),
@@ -1460,6 +1512,7 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .iter()
             .filter_map(|(commit, written)| {
                 Some(OnItsWay {
+                    before: Vec::new(),
                     commit: commit.clone(),
                     last: None,
                     update: decode_bytes_cell(written.get("crdt"))?,
@@ -1508,7 +1561,13 @@ pub(crate) fn less_what_arrived(
         return Some(None);
     }
     let sent = draft.sent();
-    let known = sent.iter().take_while(|sent| arrived(&sent.commit)).count();
+    let known = sent
+        .iter()
+        .take_while(|sent| {
+            // Taken, and with its place there: a letter has one only behind all before it.
+            arrived(&sent.commit) && (sent.clock == 0 || served.has_letter(sent.client, sent.clock))
+        })
+        .count();
     let last = sent[..known].last()?;
     Some(Some(LiveDraft {
         synced_text: last.text.clone(),
@@ -1735,10 +1794,18 @@ const SENT_KEPT: usize = 64;
 #[derive(Clone)]
 struct OnItsWay {
     commit: String,
+    /// The commits of the edits before it that count as one with it.
+    before: Vec<String>,
     /// Whose letters it has in the document, and how many of them there were with it; found when
     /// it is laid over a document where that was not noted.
     last: Option<(u64, u32)>,
     update: Vec<u8>,
+}
+
+impl OnItsWay {
+    fn commits(&self) -> impl Iterator<Item = &String> {
+        self.before.iter().chain(std::iter::once(&self.commit))
+    }
 }
 
 /// An edit on its way, with the text it makes over what the server has.
@@ -1858,7 +1925,8 @@ pub struct LiveSession {
     /// The connection stood at the last look.
     was_connected: bool,
     /// Where unsent work is kept, and since when there is some.
-    drafts: Option<LiveDrafts>,
+    /// With the place this session's draft has among them.
+    drafts: Option<(LiveDrafts, PathBuf)>,
     owed_since: Option<Instant>,
     draft_kept: Option<(u64, Instant)>,
 }
@@ -2425,17 +2493,18 @@ impl LiveSession {
             doc,
             pushed_sv,
             served_content_id: sha256_content_id(&synced_text),
-            last_synced_text: synced_text,
+            last_synced_text: synced_text.clone(),
             arrived,
             served: row.crdt,
             all_there: None,
             sent_again_at: None,
             sent,
+            // What the file has is not known here when the live text is another; what the server
+            // has comes nearest, and nothing that waits on this device is saved for certain.
             last_checkpointed_text: if dirty_vs_drive {
                 unsaved
                     .as_ref()
-                    .map(|u| u.base_text.clone())
-                    .unwrap_or_else(|| server_text.clone())
+                    .map_or_else(|| synced_text.clone(), |u| u.base_text.clone())
             } else {
                 server_text.clone()
             },
@@ -2547,16 +2616,36 @@ impl LiveSession {
     /// Keep unsent work in `drafts` from now on, and take over what an earlier session on this
     /// file left there.
     pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts) {
-        let left = drafts.load(&self.entry_id);
-        self.drafts = Some(drafts);
-        if let Some(draft) = left {
-            if self.role == LiveRole::Editor && draft.actor == self.source.actor {
-                self.take_over(&draft);
+        let left = if self.role == LiveRole::Editor {
+            drafts.of_actor(&self.entry_id, &self.source.actor)
+        } else {
+            Vec::new()
+        };
+        match left.first() {
+            Some((place, _)) => self.drafts = Some((drafts, place.clone())),
+            None => self.draft_goes_elsewhere(&drafts),
+        }
+        for (n, (place, draft)) in left.iter().enumerate() {
+            // The words of one more are in this session's own from then on.
+            if self.take_over(draft) && n > 0 && self.keep_owed(Keep::Now) {
+                LiveDrafts::remove(place);
             }
         }
     }
 
-    fn take_over(&mut self, draft: &LiveDraft) {
+    /// This session's draft is kept where there is none: one that lies there and was not taken
+    /// over, for it cannot be read, or is somebody else's, or does not fit, stays.
+    fn draft_goes_elsewhere(&mut self, drafts: &LiveDrafts) {
+        let place = drafts.free_place(&self.entry_id, &self.source.actor);
+        if place.is_none() {
+            tracing::warn!(entry_id = %self.entry_id, "files: no place for a live draft");
+        }
+        self.drafts = place.map(|place| (drafts.clone(), place));
+        self.draft_kept = None;
+    }
+
+    /// `false`: it does not fit, and stays where it is.
+    fn take_over(&mut self, draft: &LiveDraft) -> bool {
         let same_opening = draft.opened_at_ms == self.opened_at_ms
             && draft.opened_by_actor == self.opened_by_actor;
         if !same_opening {
@@ -2605,13 +2694,25 @@ impl LiveSession {
                 .ok()
                 .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok());
             let current = self.doc.text();
-            let splices = self.carried(&self.doc, &draft.synced_text, &draft.sent(), &draft.text);
+            let sent = draft.sent();
+            // A keeper before this one called the text agreed though an edit had been refused:
+            // then it says of nothing in it whether it arrived. What is not in the text now is
+            // brought, and nothing is taken out.
+            let unknown = sent.is_empty() && draft.synced_text == draft.text;
+            let splices = if unknown {
+                let both = in_both(self.page, &current, &draft.text);
+                merge_as(Same::Both, self.page, &both, &draft.text, &current)
+            } else {
+                self.carried(&self.doc, &draft.synced_text, &sent, &draft.text)
+            };
             if self.merge_in(&current, &splices).is_err() {
-                // The draft stays where it is, and no newer one takes its place.
-                self.drafts = None;
+                // No newer one takes its place.
+                if let Some((drafts, _)) = self.drafts.take() {
+                    self.draft_goes_elsewhere(&drafts);
+                }
                 self.refused_code = Some("files_live.too_large".to_owned());
                 self.message = Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned());
-                return;
+                return false;
             }
             let held = old
                 .map(|old| old.holds_of(&self.source.client))
@@ -2630,6 +2731,7 @@ impl LiveSession {
         self.keep_owed(Keep::Now);
         let _ = self.push(standing);
         self.keep_owed(Keep::Looking);
+        true
     }
 
     /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
@@ -2743,6 +2845,8 @@ impl LiveSession {
     pub fn came_back(&mut self) {
         self.away = true;
         self.was_connected = false;
+        // What was saved meanwhile is not here yet.
+        self.unsaved_since = None;
         self.source.replica.sync_now();
     }
 
@@ -2816,14 +2920,14 @@ impl LiveSession {
     /// Keep a draft of what the server has not taken, and let go of it once it has. `true`: nothing
     /// is owed, or a draft of this very text is on the disk.
     fn keep_owed(&mut self, when: Keep) -> bool {
-        let Some(drafts) = self.drafts.clone() else {
+        let Some((drafts, place)) = self.drafts.clone() else {
             return false;
         };
         // It goes on one ground alone: the server's document has every letter of this one.
         if self.everything_arrived() {
             self.owed_since = None;
             if self.draft_kept.is_some() {
-                drafts.remove(&self.entry_id);
+                LiveDrafts::remove(&place);
                 self.draft_kept = None;
             }
             return true;
@@ -2854,9 +2958,9 @@ impl LiveSession {
                 .row_unheard(LIVE_TABLE, &self.entry_id)
                 .unwrap_or_default(),
         );
-        for edit in &self.sent {
-            if !owed.contains(&edit.commit) {
-                owed.push(edit.commit.clone());
+        for commit in self.sent.iter().flat_map(OnItsWay::commits) {
+            if !owed.contains(commit) {
+                owed.push(commit.clone());
             }
         }
         let draft = LiveDraft {
@@ -2870,7 +2974,7 @@ impl LiveSession {
             crdt: hex::encode(self.doc.encode_full_state()),
             commits: owed,
         };
-        match drafts.save(&draft) {
+        match drafts.save(&place, &draft) {
             Ok(()) => {
                 self.draft_kept = Some((self.doc_version, Instant::now()));
                 true
@@ -2945,6 +3049,7 @@ impl LiveSession {
     fn note_sent(&mut self, commit: String, update: Vec<u8>) {
         let client = self.doc.doc.client_id();
         let mut edit = OnItsWay {
+            before: Vec::new(),
             commit,
             last: Some((client.get(), self.doc.state_vector().get(&client))),
             update,
@@ -2953,7 +3058,11 @@ impl LiveSession {
         if self.sent.len() >= SENT_KEPT {
             if let Some(before) = self.sent.pop() {
                 match yrs::merge_updates_v1([&before.update, &edit.update]) {
-                    Ok(both) => edit.update = both,
+                    Ok(both) => {
+                        edit.update = both;
+                        edit.before = before.before;
+                        edit.before.push(before.commit);
+                    }
                     Err(_) => self.sent.push(before),
                 }
             }
@@ -3031,9 +3140,9 @@ impl LiveSession {
         if self.everything_arrived() || self.pending_local_edits {
             return;
         }
-        let refused = self.sent.iter().any(|edit| {
+        let refused = self.sent.iter().flat_map(OnItsWay::commits).any(|commit| {
             matches!(
-                self.source.replica.delivery(&edit.commit),
+                self.source.replica.delivery(commit),
                 Ok(keeper_ports::Delivery::Refused(_)) | Err(_)
             )
         });
@@ -3088,9 +3197,9 @@ impl LiveSession {
     /// what is not known may be waiting.
     fn outbox_pending(&self) -> u32 {
         self.on_their_way().map_or(1, |mut waiting| {
-            for edit in &self.sent {
-                if !waiting.contains(&edit.commit) {
-                    waiting.push(edit.commit.clone());
+            for commit in self.sent.iter().flat_map(OnItsWay::commits) {
+                if !waiting.contains(commit) {
+                    waiting.push(commit.clone());
                 }
             }
             u32::try_from(waiting.len()).unwrap_or(u32::MAX)
@@ -4635,6 +4744,7 @@ mod tests {
             };
             mine.apply_local_splices(&[splice]).expect("applies");
             OnItsWay {
+                before: Vec::new(),
                 commit: words.to_owned(),
                 last: None,
                 update: mine.encode_delta_since(&before),
@@ -4652,6 +4762,54 @@ mod tests {
         for (letter, times) in [('A', 1), ('B', 2), ('C', 1)] {
             assert_eq!(merged.matches(letter).count(), times, "{merged}");
         }
+    }
+
+    /// Two texts of a page of which nobody knows what was agreed: every word of both is there, and
+    /// what stands in both is there once.
+    #[test]
+    fn of_two_texts_with_no_ground_nothing_goes() {
+        let page = |rows: &[&str]| {
+            format!(
+                "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n{}\n</section>\n",
+                rows.join("\n")
+            )
+        };
+        let row = |id: &str, words: &str| format!("<div id=\"{id}\" class=\"t\">{words}</div>");
+        let (a, b, c) = (
+            row("box0000001", "one"),
+            row("box0000002", "two"),
+            row("box0000003", "three"),
+        );
+        let old = page(&[
+            &a,
+            &row("box0000002", "two mine"),
+            &b.replace("0002", "0004"),
+        ]);
+        let now = page(&[&a, &row("box0000002", "two theirs"), &c]);
+        for (draft, now, words) in [
+            (
+                page(&[&a, &b]),
+                page(&[&a, &c]),
+                vec!["one", "two", "three"],
+            ),
+            (old, now, vec!["one", "mine", "theirs", "three"]),
+        ] {
+            let both = in_both(true, &now, &draft);
+            let splices = merge_as(Same::Both, true, &both, &draft, &now);
+            let merged = apply_splices_to_str(&now, &splices).expect("applies");
+            for word in words {
+                assert!(merged.contains(word), "{word} in {merged}");
+            }
+            assert_eq!(merged.matches("<section").count(), 1, "{merged}");
+            assert_eq!(merged.matches("box0000001").count(), 1, "{merged}");
+        }
+        let both = in_both(false, "a\nb\nd\n", "a\nc\nd\n");
+        let splices = merge_as(Same::Both, false, &both, "a\nc\nd\n", "a\nb\nd\n");
+        let merged = apply_splices_to_str("a\nb\nd\n", &splices).expect("applies");
+        assert!(
+            ["a\nb\nc\nd\n", "a\nc\nb\nd\n"].contains(&merged.as_str()),
+            "{merged}"
+        );
     }
 
     /// Whether an edit has arrived is asked of its own letters: not of its author's, of whom others
