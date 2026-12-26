@@ -1,4 +1,4 @@
-import { isPenOnly, keepChoices, keptChoices } from "@/lib/pen-only";
+import { isPenOnly, keepChoices, keptChoices, readPenOnlyAnew } from "@/lib/pen-only";
 import type { PenPreset, ToolState } from "../tools";
 import { INKS, type InkName } from "../types";
 
@@ -48,6 +48,7 @@ function penFrom(value: unknown, fallback: PenPreset): PenPreset {
 
 /** Whatever lies in the storage, the answer is a full set: an unknown value falls back alone. */
 export function readPreferences(account: string): PagePreferences {
+  readPenOnlyAnew();
   const value = keptChoices(account);
   const base = DEFAULT_PREFERENCES;
   const pens: readonly unknown[] = Array.isArray(value.pens) ? value.pens : [];

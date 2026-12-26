@@ -1,8 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { createPageTools } from "@/lib/keeperbook/ui/page-tools";
 import { readPreferences } from "@/lib/keeperbook/ui/preferences";
-import { setPenOnly } from "@/lib/pen-only";
+import { isPenOnly, keepChoices, setPenOnly } from "@/lib/pen-only";
 import { platformStore } from "@/lib/stores/platform";
 import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
@@ -205,6 +206,20 @@ describe("the page's bars", () => {
     act(() => setPenOnly(false));
     expect(penOnly()).toHaveAttribute("aria-pressed", "false");
     expect(readPreferences("device")).toMatchObject({ penOnly: false, leftHanded: true });
+  });
+
+  it("is another account's when the account changes and the page stays", () => {
+    keepChoices("leo", { leftHanded: true, penOnly: true });
+    const tools = createPageTools("mia");
+    const leave = tools.getState().follow("mia");
+    leave();
+    const stop = tools.getState().follow("leo");
+    expect(tools.getState().preferences).toMatchObject({ leftHanded: true, penOnly: true });
+    tools.getState().setPenOnly(false);
+    expect([isPenOnly("leo"), isPenOnly("mia")]).toEqual([false, false]);
+    tools.getState().prefer({ leftHanded: false });
+    expect(readPreferences("leo").leftHanded).toBe(false);
+    stop();
   });
 
   it("Pen only is one press away, gives the pen a way to move the page, and stays on this device", () => {

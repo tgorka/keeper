@@ -32,26 +32,34 @@ function look(): void {
 
 function hear(event: PointerEvent): void {
   if (event.pointerType !== "pen") return;
-  const { type, pointerId, buttons, relatedTarget } = event;
+  const { type, pointerId, buttons, pressure, relatedTarget } = event;
   // From one element to another it has gone nowhere.
   if (type === "pointerout" && relatedTarget !== null) return;
   const comes = type === "pointerdown" || type === "pointermove";
   if (type === "pointerdown") down = pointerId;
-  // One that moves without touching has lifted, though nobody said so.
-  else if (!comes || buttons === 0) down = null;
+  // One that moves without touching has lifted, though nobody said so. Another pen's end is not this one's.
+  else if (pointerId === down && (!comes || (buttons === 0 && !(pressure > 0)))) down = null;
   until = performance.now() + (comes ? HOVER_SILENCE_MS : HAND_MS);
   // Asked at every move of the pen: the timer that runs looks for itself whether its time is over.
   if (!near || timer === null || !comes) look();
 }
 
-/** Behind another window no pen's end is told. */
+/** Behind another window or another app no pen's end is told. */
 function away(): void {
   down = null;
   until = Number.NEGATIVE_INFINITY;
   look();
 }
 
-const WORDS = ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerout"] as const;
+/** Where the window hears them: also the end of a pen whose events go elsewhere from then on. */
+const WORDS = [
+  "pointerdown",
+  "pointermove",
+  "pointerup",
+  "pointercancel",
+  "pointerout",
+  "lostpointercapture",
+] as const;
 const PASSIVE = { capture: true, passive: true };
 
 /** Hears when a pen comes near and when it has gone. */
@@ -59,6 +67,7 @@ export function onPenNear(listener: () => void): () => void {
   if (listeners.size === 0) {
     for (const word of WORDS) window.addEventListener(word, hear, PASSIVE);
     window.addEventListener("blur", away);
+    document.addEventListener("visibilitychange", away);
   }
   listeners.add(listener);
   return () => {
@@ -66,6 +75,7 @@ export function onPenNear(listener: () => void): () => void {
     if (listeners.size > 0) return;
     for (const word of WORDS) window.removeEventListener(word, hear, PASSIVE);
     window.removeEventListener("blur", away);
+    document.removeEventListener("visibilitychange", away);
     away();
   };
 }

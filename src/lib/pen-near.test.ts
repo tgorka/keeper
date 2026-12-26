@@ -79,11 +79,28 @@ describe("a pen near the glass", () => {
     expect(heard).not.toHaveBeenCalled();
   });
 
-  it("is gone behind another window, where its end is told to nobody", () => {
+  it.each([
+    ["another window", () => window.dispatchEvent(new Event("blur"))],
+    ["another app", () => document.dispatchEvent(new Event("visibilitychange"))],
+  ])("is gone behind %s, where its end is told to nobody", (_, goes) => {
     says("pointerdown", { buttons: 1 });
-    window.dispatchEvent(new Event("blur"));
+    goes();
     expect(penNear()).toBe(false);
     expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not stay for good when its events go elsewhere, nor go with another pen", () => {
+    says("pointerdown", { buttons: 1 });
+    says("pointerup", { pointerId: 8 });
+    pass(5_000);
+    expect(penNear()).toBe(true);
+    // Some say no button of a pen that presses.
+    says("pointermove", { buttons: 0, pressure: 0.4 });
+    pass(5_000);
+    expect(penNear()).toBe(true);
+    says("lostpointercapture");
+    pass(360);
+    expect(penNear()).toBe(false);
   });
 
   it("is listened for only while somebody follows it", () => {

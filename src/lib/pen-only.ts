@@ -37,6 +37,20 @@ export function keepChoices(account: string, choices: Record<string, unknown>): 
 const known = new Map<string, boolean>();
 const listeners = new Set<() => void>();
 
+/**
+ * Looks again at what is kept: another window of keeper may have changed it. Where nothing can be kept, what was chosen here holds.
+ */
+export function readPenOnlyAnew(): void {
+  let changed = false;
+  for (const [account, was] of known) {
+    const { penOnly } = keptChoices(account);
+    if (typeof penOnly !== "boolean" || penOnly === was) continue;
+    known.set(account, penOnly);
+    changed = true;
+  }
+  if (changed) for (const listener of [...listeners]) listener();
+}
+
 export function isPenOnly(account: string = NO_ACCOUNT): boolean {
   let on = known.get(account);
   if (on === undefined) {
@@ -47,16 +61,21 @@ export function isPenOnly(account: string = NO_ACCOUNT): boolean {
 }
 
 export function setPenOnly(on: boolean, account: string = NO_ACCOUNT): void {
+  readPenOnlyAnew();
   if (isPenOnly(account) === on) return;
   known.set(account, on);
   keepChoices(account, { penOnly: on });
   for (const listener of [...listeners]) listener();
 }
 
-/** Hears every change, whoever made it in this window. */
+/** Hears every change; one of another window once this one has the focus again. */
 export function onPenOnly(listener: () => void): () => void {
+  if (listeners.size === 0) window.addEventListener("focus", readPenOnlyAnew);
   listeners.add(listener);
-  return () => void listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) window.removeEventListener("focus", readPenOnlyAnew);
+  };
 }
 
 export const usePenOnly = (account: string = NO_ACCOUNT): boolean =>

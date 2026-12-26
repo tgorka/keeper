@@ -61,11 +61,31 @@ describe("Pen only", () => {
     expect(heard).toHaveBeenCalledTimes(1);
   });
 
+  it("is taken over from another window with the next focus, and before anything is kept", async () => {
+    const heard = vi.fn();
+    const stop = onPenOnly(heard);
+    expect(isPenOnly("mia")).toBe(false);
+    vi.resetModules();
+    const other = await import("./pen-only");
+    other.setPenOnly(true, "mia");
+    window.dispatchEvent(new Event("focus"));
+    expect([isPenOnly("mia"), heard.mock.calls.length]).toEqual([true, 1]);
+    // Without the focus in between: a page that is opened, and this window's own press.
+    other.setPenOnly(false, "mia");
+    expect(readPreferences("mia").penOnly).toBe(false);
+    other.setPenOnly(true, "mia");
+    setPenOnly(false, "mia");
+    forgetPenOnlyForTest();
+    expect(isPenOnly("mia")).toBe(false);
+    stop();
+  });
+
   it("holds for as long as keeper runs where nothing can be remembered", () => {
     vi.spyOn(Document.prototype, "cookie", "set").mockImplementation(() => {});
     vi.stubGlobal("localStorage", undefined);
     setPenOnly(true);
-    expect(isPenOnly()).toBe(true);
+    window.dispatchEvent(new Event("focus"));
+    expect([isPenOnly(), readPreferences("device").penOnly]).toEqual([true, true]);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
