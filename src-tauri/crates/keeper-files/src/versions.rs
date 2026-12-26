@@ -30,10 +30,12 @@ use serde_json::{json, Value};
 use crate::command::{refusal, Delivered};
 use crate::editor::Unmarked;
 #[cfg(feature = "module")]
+use crate::live_draft::LiveDrafts;
+#[cfg(feature = "module")]
 use crate::outside::Side;
-use crate::queue::{Pending, PendingOp};
+use crate::queue::{Pending, PendingOp, Queue};
 use crate::tree::Listed;
-use crate::{Fetched, Files, FilesError, Target};
+use crate::{Fetched, Files, FilesError, Layout, Target};
 
 /// The largest file whose copy in the drive's folder follows a restore before
 /// that is answered: 16 MiB, what is read or looked at. A long video is not
@@ -557,6 +559,55 @@ impl Files {
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
     }
 
+    /// What waits in this device's own state, read once for many entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`Waiting::read`].
+    pub fn waiting(&self) -> Result<Waiting, FilesError> {
+        Waiting::read(&self.layout)
+    }
+
+    /// Whether this device holds something of the entry `entry_id`, or for the
+    /// name it has, that the server never had: a put that waits, a draft of its
+    /// text (both by `waiting`, [`Files::waiting`]), or a file in the drive's
+    /// folder that is none of its versions. Also
+    /// of an entry that was deleted. The history is asked only where a file
+    /// stands in the folder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::versions`].
+    pub fn holds_unsent(&self, entry_id: &str, waiting: &Waiting) -> Result<bool, FilesError> {
+        let entry = self
+            .entry(entry_id)?
+            .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
+        if waiting.holds(&entry) {
+            return Ok(true);
+        }
+        if entry.kind != Kind::File {
+            return Ok(false);
+        }
+        let Some(file) = self.in_folder(&entry)?.filter(|file| file.is_file()) else {
+            return Ok(false);
+        };
+        let past = self.past(entry_id)?;
+        Ok(crate::local::content_at(&file)?
+            .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
+    }
+
+    /// Take the mark that its text is its person's own off file `entry_id`, for
+    /// whoever gives it other bytes by its history: before they go, and once
+    /// more when they are there, as [`Files::restore`] does. `false`: nobody can
+    /// tell yet whether it stands.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Marked`]: the mark stays, so the bytes may not go.
+    pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
+        Ok(self.unmark(entry_id)? == Unmarked::Done)
+    }
+
     /// Where `entry` lies in its drive's folder on this device; `None` for a
     /// drive with no folder here.
     fn in_folder(&self, entry: &Entry) -> Result<Option<PathBuf>, FilesError> {
@@ -642,6 +693,51 @@ impl Files {
                 .save(waiting.iter().chain(std::iter::once(&landed)))?;
         }
         Ok(Restored::Restored)
+    }
+}
+
+/// The puts and drafts that wait in a state. It is only read, without a lock or a
+/// link, so it may be asked of a state another keeper runs on.
+pub struct Waiting {
+    puts: Vec<Pending>,
+    #[cfg(feature = "module")]
+    drafts: (LiveDrafts, HashSet<std::ffi::OsString>),
+}
+
+impl Waiting {
+    /// Read what waits in the state `layout` names now.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Storage`] where that cannot be told.
+    pub fn read(layout: &Layout) -> Result<Self, FilesError> {
+        let mut puts = Queue::new(layout.queue_file.clone()).load()?;
+        puts.retain(|put| !put.landed);
+        #[cfg(feature = "module")]
+        let drafts = {
+            let drafts = LiveDrafts::of(layout);
+            let names = drafts.names()?;
+            (drafts, names)
+        };
+        Ok(Self {
+            puts,
+            #[cfg(feature = "module")]
+            drafts,
+        })
+    }
+
+    /// Whether a put or a draft of `entry`, or a put for the name it has, waits.
+    #[must_use]
+    pub fn holds(&self, entry: &Entry) -> bool {
+        let put = self.puts.iter().any(|put| {
+            let (parent_id, name) = put.place();
+            put.entry_id() == entry.id
+                || (parent_id == entry.parent_id
+                    && keeper_files_api::names::fold(name) == entry.name_fold)
+        });
+        #[cfg(feature = "module")]
+        let put = put || self.drafts.0.is_among(&self.drafts.1, &entry.id);
+        put
     }
 }
 

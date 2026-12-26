@@ -122,7 +122,10 @@ pub fn search(
             return Err(asked::too_long());
         }
         let Some(ranking) = ranking else {
-            return by_name(source, input, text);
+            let mut answer = by_name(source, input, text)?;
+            answer.index.problem =
+                index.and_then(|index| index.problem(&input.target.server, &source.database));
+            return Ok(answer);
         };
         if scope.is_none() {
             scope = find::scope(&reader, &filters).map_err(river_error)?;
