@@ -109,27 +109,42 @@ async fn the_map_reads_and_has_no_way_to_change_the_graph() {
     assert_eq!(names, Vec::<String>::new());
 }
 
-/// A queue an earlier life of the device left is read and not touched.
+/// An edit an earlier life of the device left waiting shows as waiting, as the Inspector of a computer
+/// has it, and it goes on waiting there, byte for byte.
 #[tokio::test(flavor = "current_thread")]
-async fn a_queue_left_here_is_only_read() {
+async fn an_edit_left_waiting_is_read_and_stays() {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     let mut s = Seed::new();
     s.node(1, "Collection", "Root", json!({"okf:profile_version": 2}));
     s.member(1, 2, "Resource", "Tide table", json!({}), Some("a"));
     replica.mutate(s.ops).expect("committed");
-    let file = crate::ui::queue_file(dir.path(), DB);
-    let binding = crate::queue::Binding {
-        server: SERVER.into(),
-        domain: DB.into(),
-        actor: "ana".into(),
-        client: "dev1".into(),
+    let edit = api::GraphEditVm::SetProperty {
+        node_id: id(2),
+        key: "okf:status".to_owned(),
+        value: api::GraphValueInput::Text("reviewed".to_owned()),
     };
-    drop(crate::queue::GraphQueue::open(&file, binding).expect("a queue"));
+    let before = crate::river_tests::dispatcher(dir.path(), &replica);
+    let kept = before
+        .call("graph.edit", asked(json!({"edit": edit})))
+        .await
+        .expect("an answer");
+    assert_eq!(kept["kept"], true, "{kept}");
+    drop(before);
+    let file = crate::ui::queue_file(dir.path(), DB);
     let was = std::fs::read(&file).expect("its bytes");
     let d = over(dir.path(), &replica);
-    for op in ["graph.view_node", "graph.rules"] {
-        d.call(op, asked(json!({"node": id(2)}))).await.expect(op);
+    for _ in 0..2 {
+        let node = d
+            .call("graph.view_node", asked(json!({"node": id(2)})))
+            .await
+            .expect("a node");
+        let properties = node["properties"].as_array().expect("properties");
+        let status = properties
+            .iter()
+            .find(|property| property["key"] == "okf:status")
+            .expect("the status");
+        assert_eq!(status["pending"], "setting", "{node}");
     }
     assert_eq!(std::fs::read(&file).expect("its bytes"), was);
 }

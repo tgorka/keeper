@@ -47,9 +47,9 @@ impl Holder for dyn Phone {
     }
 }
 
-/// The map over `sources`, whose graph rows are asked for here: a replica is opened with its
-/// directory alone, and a person may look at the map before any file is opened. Asking again
-/// changes nothing. A device its server `removed` reads nothing of it, as it reads no file.
+/// The map over `sources`, whose graph rows are asked for: a replica is opened with its directory
+/// alone, and a person may look at the map before any file is opened. Asking again changes nothing.
+/// A device its server `removed` reads nothing of it, as it reads no file.
 #[cfg(unix)]
 fn map_over(
     server: &str,
@@ -58,12 +58,7 @@ fn map_over(
     sources: &[keeper_ports::Source],
 ) -> GraphMap {
     let held = if removed { &[] } else { sources };
-    for source in held {
-        let rows = keeper_graph::ui::rows_unit(&source.database);
-        if let Err(error) = source.replica.subscribe(rows) {
-            tracing::warn!(%error, "the graph of a domain was not asked for");
-        }
-    }
+    ask_for_rows(held);
     let domains = held
         .iter()
         .map(|source| DomainBinding {
@@ -75,6 +70,35 @@ fn map_over(
         })
         .collect();
     GraphMap::new(state, domains)
+}
+
+/// Ask for the graph's rows of each domain, beside the binding: a replica in the middle of a pull
+/// answers only once that ends, and neither the files nor a page that is open wait for it. It holds
+/// no replica open that a later binding has let go of.
+#[cfg(unix)]
+fn ask_for_rows(held: &[keeper_ports::Source]) {
+    let domains: Vec<_> = held
+        .iter()
+        .map(|source| (source.database.clone(), Arc::downgrade(&source.replica)))
+        .collect();
+    if domains.is_empty() {
+        return;
+    }
+    let asked = std::thread::Builder::new()
+        .name("phone-map-rows".to_owned())
+        .spawn(move || {
+            for (domain, replica) in domains {
+                let Some(replica) = replica.upgrade() else {
+                    continue;
+                };
+                if let Err(error) = replica.subscribe(keeper_graph::ui::rows_unit(&domain)) {
+                    tracing::warn!(%error, "the graph of a domain was not asked for");
+                }
+            }
+        });
+    if let Err(error) = asked {
+        tracing::warn!(%error, "the graph's rows were not asked for");
+    }
 }
 
 impl Core {
@@ -170,6 +194,11 @@ mod tests {
             assert_eq!(map.manifest().id, "graph");
             let rows = keeper_graph::ui::rows_unit("tgdrive");
             let asked = if removed { vec![] } else { vec![rows] };
+            // Asked for beside the binding: at once, or a moment later.
+            let begun = std::time::Instant::now();
+            while replica.held().len() < asked.len() && begun.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             assert_eq!(replica.held(), asked, "removed: {removed}");
         }
     }

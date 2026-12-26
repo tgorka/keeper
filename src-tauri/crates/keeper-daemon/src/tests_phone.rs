@@ -161,6 +161,32 @@ async fn a_phone_binds_its_files_and_the_map_and_nothing_else() {
     }
 }
 
+/// D-116: a device its server removed still has the rows, and its map says nothing of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_phone_shows_no_map() {
+    let dir = tempfile::tempdir().expect("dir");
+    let discovers = Discovers::open();
+    discovers.remove();
+    let hq = holding_tgdrive_routed(dir.path(), seed_a_drive, discovers).await;
+    until("the server's word is known", || async { hq.removed() }).await;
+    assert!(!hq.sources().is_empty(), "the rows are here still");
+    let shell = Arc::new(Shell::default());
+    *shell.hq.lock().unwrap() = Some(hq);
+    shell.ready.store(true, Ordering::Release);
+    let (core, phone) = (core(), shell as Arc<dyn Phone>);
+    let (bound, path) = (Arc::clone(&core), dir.path().to_path_buf());
+    tokio::task::spawn_blocking(move || bound.bind_phone(&path, &phone))
+        .await
+        .unwrap()
+        .expect("binds");
+    let map = core
+        .local()
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("no map");
+    assert_eq!(map.reason, "unknown_domain");
+}
+
 /// The start before the replicas are open, a pairing and a sign-out: each binds anew, and each
 /// moves the generation a page follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

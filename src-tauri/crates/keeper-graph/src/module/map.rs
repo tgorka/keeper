@@ -30,10 +30,12 @@ pub const READS: &[&str] = &[
     "graph.watch",
 ];
 
-/// The River view, and neither the agents' slots nor the query command: nothing here fills or
-/// answers them.
+/// The River view, and `/cypher`, whose word stays keeper's: a thing saved on this device takes no
+/// name that means something else on another. Nothing here answers a query, and the interface offers
+/// none. The agents' slots are not here: nothing fills them.
 static MAP: Contributions = Contributions {
     views: CONTRIBUTIONS.views,
+    commands: CONTRIBUTIONS.commands,
     ..Contributions::NONE
 };
 
