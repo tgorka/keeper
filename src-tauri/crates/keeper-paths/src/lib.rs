@@ -8,6 +8,7 @@ pub mod conflict;
 pub mod identity;
 pub mod names;
 pub mod outside;
+pub mod sqlite;
 mod stamp;
 mod write;
 pub use names::{ForDisplay, UnspellableName};

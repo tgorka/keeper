@@ -5024,6 +5024,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "httparse",
+ "keeper-paths",
  "lru",
  "ort",
  "rand 0.9.4",
@@ -5390,6 +5391,7 @@ version = "0.14.4"
 dependencies = [
  "keeper-graph-api",
  "keeper-kce",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-settings-api",

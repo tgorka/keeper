@@ -188,17 +188,14 @@ fn every_program_tells_and_none_opens() {
     }
 }
 
-/// The parameter is written out where a crate may not reach this one.
+/// The shim reads the parameter as SQLite spells it, and nobody else spells it
+/// out: every store takes it from keeper-paths.
 #[test]
 fn the_parameter_is_spelled_as_it_is_read() {
     let mut makers = naming(&[keeper_keyed::JUST_MADE], &[]);
     makers.sort();
     assert_eq!(
         makers,
-        [
-            "keeper-keyed/src/lib.rs",
-            "keeper-keyed/src/shim.rs",
-            "keeper-search/src/store.rs"
-        ]
+        ["keeper-keyed/src/shim.rs", "keeper-paths/src/sqlite.rs"]
     );
 }

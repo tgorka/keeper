@@ -18,6 +18,8 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row};
 
+use keeper_paths::sqlite::{address, JUST_MADE};
+
 use crate::lists::Lists;
 
 /// Raised with every change to what the file holds or how it was read.
@@ -342,7 +344,7 @@ impl IndexFile {
     fn readable(&self) -> Result<(), Trouble> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let look = || {
-            let looked = connect(&address(&self.path, "immutable"), flags)
+            let looked = connect(address(&self.path, "immutable").as_ref(), flags)
                 .map_err(Trouble::from)
                 .and_then(|db| number(&db, "schema_version"));
             match looked {
@@ -384,31 +386,6 @@ fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     let db = crate::tests::hooked(db)?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(db)
-}
-
-/// `path` as an address with the parameter `flag` set. `immutable`: a file that
-/// nobody changes, which SQLite neither locks nor looks for a log of.
-fn address(path: &Path, flag: &str) -> PathBuf {
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
-    #[cfg(not(unix))]
-    let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
-    // With an empty authority: two slashes at the front would begin one.
-    let mut uri = match bytes.first() {
-        Some(b'/') => "file://",
-        _ => "file:",
-    }
-    .to_owned();
-    for byte in bytes {
-        match byte {
-            b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
-                uri.push(byte.into());
-            }
-            _ => uri.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    uri.push_str(&format!("?{flag}=1"));
-    uri.into()
 }
 
 /// What SQLite keeps an index in: the file itself and those beside it.
@@ -497,11 +474,11 @@ fn may_be_made(path: &Path) -> Result<(), Trouble> {
 }
 
 /// Opens the empty file at `path` as one made just now: where keeper's data is
-/// protected any other empty one is damage (`keeper_keyed::JUST_MADE`; plain
-/// SQLite ignores the parameter).
+/// protected any other empty one is damage ([`JUST_MADE`]; plain SQLite
+/// ignores the parameter).
 fn fill(path: &Path) -> Result<Connection, Trouble> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
-    let mut db = connect(&address(path, "keeper_just_made"), flags)?;
+    let mut db = connect(address(path, JUST_MADE).as_ref(), flags)?;
     db.execute_batch(LOOSE)?;
     settle(&db)?;
     let tx = db.transaction()?;

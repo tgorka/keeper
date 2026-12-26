@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use keeper_paths::sqlite::address;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-use crate::address;
 use crate::device::{Device, Root};
 use crate::engine::{self, Versions};
 use crate::judge::{self, Held, Open, State, HELD};
@@ -68,6 +68,10 @@ fn code(error: &rusqlite::Error) -> c_int {
 /// The first line of a program's `main`, before a second thread exists: checks
 /// the engine linked in, ends SQLCipher's log, and refuses every database file
 /// until the program has told how its data stands.
+///
+/// After "never" the shim is still known to SQLite by its name, though nobody
+/// passes through it unasked. It goes on judging by what was told, and so lets
+/// everything through.
 pub fn begin() -> Result<Untold, Failed> {
     static BEGUN: AtomicBool = AtomicBool::new(false);
     if BEGUN.swap(true, Ordering::AcqRel) {

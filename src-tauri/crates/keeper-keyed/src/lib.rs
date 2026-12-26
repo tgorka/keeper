@@ -73,39 +73,13 @@ pub use look::{Standing, PROTECTION, PROTECTION_FILES};
 pub use refusal::{refusal, Why};
 pub use told::{begin, is_protected, Core, Failed, Keyed, Untold};
 
-/// The parameter of a `file:` address by which a caller says that it made this
-/// empty file itself, just now: `file:/dir/new.db?keeper_just_made=1`.
-pub const JUST_MADE: &str = "keeper_just_made";
+pub use keeper_paths::sqlite::JUST_MADE;
 
 /// The address by which a store opens the empty file at `path` that it made
 /// itself, just now. SQLite is to be told that it is one
 /// (`SQLITE_OPEN_URI`, which rusqlite sets by default).
 pub fn just_made(path: &Path) -> PathBuf {
-    address(path, JUST_MADE).into()
-}
-
-/// `path` as a `file:` address with the parameter `flag` set.
-fn address(path: &Path, flag: &str) -> String {
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
-    #[cfg(not(unix))]
-    let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
-    // With an authority, empty: a path that begins with two slashes would have
-    // its first part taken for one.
-    let mut address = match bytes.first() {
-        Some(b'/') => "file://",
-        _ => "file:",
-    }
-    .to_owned();
-    for byte in bytes {
-        match byte {
-            b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
-                address.push(byte.into());
-            }
-            _ => address.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    format!("{address}?{flag}=1")
+    keeper_paths::sqlite::address(path, JUST_MADE).into()
 }
 
 #[cfg(test)]
