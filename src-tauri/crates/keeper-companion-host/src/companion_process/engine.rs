@@ -75,6 +75,11 @@ pub(crate) struct Serving {
 pub(crate) struct Pages(RefCell<Vec<i32>>);
 
 impl Pages {
+    /// Those of a page that takes the place of one `others` ran.
+    pub(crate) fn after(others: &Self) -> Self {
+        Self(RefCell::new(others.ids()))
+    }
+
     /// Do `act`, which may have the engine start a process for the page.
     pub(crate) fn during<T>(&self, act: impl FnOnce() -> T) -> T {
         self.during_with(|| children(WEB), act)

@@ -4,17 +4,23 @@ import { logFailure } from "@/lib/failure";
 import { type ShelfError, ShelfFailure } from "@/lib/keeperbook/shelf";
 import type { PageSaveState } from "@/lib/keeperbook/types";
 
+export { titleMatches } from "@/lib/notes/one/search";
+
 export const NO_PAGES = "No pages yet. Choose New page to start writing.";
 export const NO_NOTES_FOUND = "No notes found.";
 export const NO_DRIVE = "Choose a drive to start writing.";
+/** No drive can come before this device knows the server they lie on. */
+export const NO_SERVER =
+  "No server is set on this device. Your drives come from your agents server: enter its address to start writing.";
+export const SET_SERVER = "Set the server";
 export const NOTE_NOT_HERE = "This note isn’t on this device yet.";
 export const PAGE_NOT_HERE = "Not on this device yet";
 export const NAME_MISSING = "Enter a name.";
 export const NAME_TAKEN = "This name is already in use.";
 export const NAME_REFUSED = "This name can’t be used.";
 export const SHELF_OFFLINE = "Offline · Showing what is on this device";
-/** Offline before anything of the drive was read. */
-export const SHELF_NOT_HERE = "Offline · This drive isn’t on this device yet.";
+/** Before anything of the drive was read, whether its server is silent or the reading goes on. */
+export const SHELF_NOT_HERE = "This drive isn’t on this device yet.";
 export const SHELF_UNREAD = "Couldn’t read this drive.";
 /** Below a page that keeper kept because two versions of it clashed. */
 export const CONFLICT_COPY = "Second version. This page was changed in two places at once.";
@@ -47,21 +53,8 @@ export const PAGE_STATES: Readonly<
 > = {
   saving: { lamp: "working", words: "Saving…" },
   unsaved: { lamp: "working", words: "Syncing…" },
-  offline: { lamp: "idle", words: "Offline · Saved on this device" },
+  offline: { lamp: "idle", words: "Saved on this device" },
   failed: { lamp: "fault", words: "Couldn’t save on this device." },
 };
-
-const plain = (text: string) =>
-  text
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .toLowerCase()
-    .replace(/ł/g, "l");
-
-/** Whether every word of `query` stands in `title`; accents and capitals do not matter. */
-export function titleMatches(title: string, query: string): boolean {
-  const within = plain(title);
-  return plain(query)
-    .split(/\s+/)
-    .every((word) => within.includes(word));
-}
+/** The same of a page the drive does not have while its server does not answer. */
+export const PAGE_OFFLINE = { lamp: "idle", words: "Offline · Saved on this device" } as const;

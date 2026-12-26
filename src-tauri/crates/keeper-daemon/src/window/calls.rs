@@ -60,6 +60,7 @@ pub const ATTACH_DIR: &str = "shell/attach";
 /// Every command `window.call` runs, by the window's command's name.
 pub const COMMANDS: &[&str] = &[
     "hq_server_set",
+    "hq_server_offer",
     "hq_server_forget",
     "hq_pair_start",
     "hq_pair_offer_dismiss",
@@ -560,6 +561,10 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
         "hq_server_set" => {
             let Url { url } = read_args(args)?;
             server_set(host, &url).await
+        }
+        "hq_server_offer" => {
+            let Url { url } = read_args(args)?;
+            server_offer(host, &url).await
         }
         "hq_server_forget" => {
             read_args::<NoArgs>(args)?;
@@ -1873,6 +1878,32 @@ async fn server_set(host: &WindowHost, url: &str) -> Answer {
     hq.reconcile().await.map_err(|error| hq_refusal(&error))?;
     let status = hq.status().borrow().clone();
     output(status)
+}
+
+/// `hq_server_offer`: the server a setup link named, stored and followed
+/// unless this device has one by now, a settings file's too. Whether it was.
+async fn server_offer(host: &WindowHost, url: &str) -> Answer {
+    let hq = host.hq()?;
+    let parsed =
+        ServerUrl::parse(url).map_err(|error| hq_refusal(&HqError::Sentence(error.to_string())))?;
+    let Some(server) = parsed.filter(ServerUrl::may_come_by_link) else {
+        return output(false);
+    };
+    // A blank one is none: keeperd lays its own unset address over the rest as "".
+    if keeper_core::config::setting_override(crate::state::SERVER_URL)
+        .is_some_and(|set| !set.value.trim().is_empty())
+    {
+        return output(false);
+    }
+    let set = host
+        .store
+        .offer_server_url(server.as_str())
+        .map_err(|error| refusal("state_store", error.to_string(), false))?;
+    if set {
+        host.apply_layers();
+        hq.reconcile().await.map_err(|error| hq_refusal(&error))?;
+    }
+    output(set)
 }
 
 /// `agent_view_prefs_set` (D-3): what the patch holds stored, the agents

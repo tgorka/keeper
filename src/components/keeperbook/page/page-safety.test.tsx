@@ -22,6 +22,7 @@ describe("what is safe to leave", () => {
       [{ save: "saved" }, "Saved", "live"],
       [{ save: "saving" }, "Saving…", "working"],
       [{ save: "offline" }, "Offline · Saved on this device", "idle"],
+      [{ save: "offline", waits: true }, "Saved on this device", "idle"],
       [{ save: "saving", notice: "syncing" }, "Syncing…", "working"],
       [{ save: "saved", notice: null, live: false }, "Only you are editing", "idle"],
     ];

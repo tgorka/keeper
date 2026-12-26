@@ -2798,7 +2798,7 @@
   position: fixed;
   z-index: 60;
   width: min(324px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
+  max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
   overflow-y: auto;
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--river-edge-contains) 28%, transparent);
@@ -2919,7 +2919,11 @@
 .journey-bank-pager {
   position: absolute;
   z-index: 5;
-  transform: translateX(-50%);
+  /* In the middle of its place, and as far left and up as it takes to be whole (`pagerPlace`). */
+  transform: translate(
+    min(-50%, calc(var(--pager-beside, 100vw) - 100%)),
+    min(0px, calc(var(--pager-below, 100vh) - 100%))
+  );
   border-radius: 9px;
   padding: 3px 6px;
   background: color-mix(in srgb, var(--river-pill) 92%, transparent);

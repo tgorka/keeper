@@ -4,7 +4,7 @@ import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { keeperbookStore, pageOverMap } from "@/lib/stores/keeperbook";
 import { driveUsedLast, placeKey } from "./last-drive";
 import { serverOf } from "./open-place";
 import { pageTitle } from "./page-name";
@@ -90,8 +90,8 @@ async function placeFor(
 }
 
 /**
- * Makes a page for whoever stands on `at` and opens it in Keeperbook, ready to be written in, also without a
- * connection. Once `still` says no they have gone elsewhere: the page is made, and nobody is carried away.
+ * Makes a page for whoever stands on `at` and opens it in Keeperbook over the map, ready to be written in, also
+ * without a connection. Once `still` says no they have gone elsewhere: the page is made, and nobody is carried away.
  *
  * @throws {ShelfFailure} with a sentence for the person.
  */
@@ -102,7 +102,7 @@ export async function newInKeeperbook(
 ): Promise<void> {
   const { place, notebook } = await placeFor(at, shelf);
   const { server, domain, id, title } = await shelf.createPage(place, notebook);
-  if (!still()) return;
-  keeperbookStore.getState().openPage({ server, domain, entryId: id, title });
-  goToView("keeperbook");
+  // One they opened meanwhile stays: they may be writing on it.
+  if (!still() || pageOverMap(keeperbookStore.getState())) return;
+  keeperbookStore.getState().openOverMap({ server, domain, entryId: id, title });
 }

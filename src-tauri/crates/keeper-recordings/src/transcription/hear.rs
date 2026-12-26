@@ -148,6 +148,7 @@ pub fn write_up(
                 asr: set.asr_dir.clone(),
                 diarizer: set.diarizer_dir.clone(),
                 embedding: set.embedding_model.clone(),
+                program: None,
             },
             language,
             same_voice: engine.same_voice(),

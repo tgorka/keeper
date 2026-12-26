@@ -111,9 +111,6 @@ const WITHHELD: &str = r#"(() => {
   };
 })();"#;
 
-/// Stands for every host in [`Refused`]: no address has an empty one.
-const EVERY_HOST: &str = "";
-
 /// Where the page is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stands {
@@ -199,7 +196,7 @@ struct Held {
     /// Files on their way.
     arriving: RefCell<Vec<glib::WeakRef<Download>>>,
     /// Where the person is being asked to save files.
-    saving: RefCell<Vec<gtk::FileChooserNative>>,
+    saving: RefCell<Vec<(gtk::FileChooserNative, PathBuf)>>,
     /// The person is being told of something that went wrong.
     telling: Cell<bool>,
     /// What the person is asked or told now.
@@ -250,11 +247,19 @@ fn scripts(page: &str) -> UserContentManager {
 }
 
 impl View {
-    /// The page in `into`, empty until it is taken somewhere.
-    pub(super) fn new(into: &gtk::Box, page: Page) -> Option<Self> {
-        let pages = Pages::default();
+    /// The page in `into`, empty until it is taken somewhere. One that takes
+    /// the place of `before` is on the same web data: two contexts on one
+    /// folder would not see what the other wrote.
+    pub(super) fn new(into: &gtk::Box, page: Page, before: Option<&Self>) -> Option<Self> {
+        let (context, pages) = match before {
+            Some(before) => (
+                before.held.page.context()?,
+                Pages::after(&before.held.pages),
+            ),
+            None => (web_data(&page.web_data), Pages::default()),
+        };
         let web = WebView::builder()
-            .web_context(&web_data(&page.web_data))
+            .web_context(&context)
             .user_content_manager(&scripts(&page.script))
             .website_policies(
                 &WebsitePolicies::builder()
@@ -286,7 +291,7 @@ impl View {
             pages,
             stands: Cell::new(Stands::Window),
             muted: Cell::new(false),
-            later: RefCell::default(),
+            later: RefCell::new(before.map_or_else(Vec::new, |before| before.held.leaves())),
             origin: page.origin,
             out: page.out,
             at: RefCell::default(),
@@ -300,7 +305,10 @@ impl View {
             waiting: RefCell::default(),
             opened: Cell::new(0),
             spent: RefCell::default(),
-            saves: Rc::new(Saves::new(&page.web_data)),
+            saves: before.map_or_else(
+                || Rc::new(Saves::new(&page.web_data)),
+                |before| Rc::clone(&before.held.saves),
+            ),
             arriving: RefCell::default(),
             saving: RefCell::default(),
             telling: Cell::new(false),
@@ -318,6 +326,23 @@ impl View {
     /// The widget the page is drawn in.
     pub(super) fn widget(&self) -> &WebView {
         &self.held.page
+    }
+
+    /// The origin the page stays on.
+    pub(super) fn origin(&self) -> &Url {
+        &self.held.origin
+    }
+
+    /// Where the page is, or is on its way to: nowhere yet, or off its origin,
+    /// is no place.
+    pub(super) fn whither(&self) -> Option<Url> {
+        let held = &self.held;
+        let next = held.next.borrow().clone();
+        let wanted = || held.wanted.borrow().as_ref().map(|(url, _)| url.clone());
+        let at = || held.page.uri().and_then(|at| Url::parse(&at).ok());
+        next.or_else(wanted)
+            .or_else(at)
+            .filter(|url| guard::same_origin(url, &held.origin))
     }
 
     /// Put the focus into the page, or into what it asks in a dialog.
@@ -434,10 +459,15 @@ impl Drop for View {
         let held = &self.held;
         for download in held.arriving.take() {
             if let Some(download) = download.upgrade() {
+                if let Some(at) = download.destination() {
+                    // Nobody hears its end any more, and another page may go on
+                    // with the same places.
+                    held.saves.end(Path::new(at.as_str()));
+                }
                 download.cancel();
             }
         }
-        for dialog in held.saving.take() {
+        for (dialog, _) in held.saving.take() {
             dialog.destroy();
         }
         for dialog in held.dialogs.take() {
@@ -646,6 +676,21 @@ impl Held {
         }
     }
 
+    /// What the person is still to be asked or told by the page that takes this
+    /// one's place: where the files go that arrived, and that one which is on its
+    /// way will not.
+    fn leaves(&self) -> Vec<Later> {
+        let mut later = self.later.take();
+        let asked = self.saving.borrow();
+        later.extend(asked.iter().map(|(_, file)| Later::Save(file.clone())));
+        let arriving = self.arriving.borrow();
+        let mut arriving = arriving.iter().filter_map(glib::WeakRef::upgrade);
+        if arriving.any(|one| one.estimated_progress() < 1.0) {
+            later.push(Later::Say(saves::FAILED_TITLE, saves::FAILED_TEXT));
+        }
+        later
+    }
+
     /// Whether the page asks or tells the person something in a dialog of a
     /// script's (`alert`, `confirm`, `prompt`), which it waits for: WebKitGTK
     /// draws it as a child of the view.
@@ -667,7 +712,9 @@ impl Held {
             clone!(@weak self as held => move || {
                 if held.loads.get() == (this, false) {
                     held.fails();
-                    held.page.stop_loading();
+                    // Not only its load: a process that hangs would say nothing
+                    // more, nor load the next address.
+                    held.page.terminate_web_process();
                 }
             }),
         );
@@ -1054,6 +1101,7 @@ impl Held {
         dialog.set_current_name(&from.file_name().unwrap_or_default().to_string_lossy());
         let place = glib::user_special_dir(glib::UserDirectory::Downloads);
         dialog.set_current_folder(place.unwrap_or_else(glib::home_dir));
+        let file = from.clone();
         dialog.connect_response(clone!(@weak self as held => move |dialog, answer| {
             let to = dialog.filename();
             if let Some(to) = to.filter(|_| answer == gtk::ResponseType::Accept) {
@@ -1065,10 +1113,10 @@ impl Held {
             // Nothing else keeps it, and it is in the middle of saying this.
             let dialog = dialog.clone();
             glib::idle_add_local_once(move || {
-                held.saving.borrow_mut().retain(|one| *one != dialog);
+                held.saving.borrow_mut().retain(|(one, _)| *one != dialog);
             });
         }));
-        self.saving.borrow_mut().push(dialog.clone());
+        self.saving.borrow_mut().push((dialog.clone(), file));
         dialog.show();
     }
 
@@ -1175,16 +1223,14 @@ impl Held {
         });
     }
 
-    /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago. After a no to what the page asked by
-    /// itself, it may ask about no host at all for that long, until the person
-    /// `clicked` something in it again. None of a page they do not see.
+    /// Ask the person about `to`: one question at a time, none that waits
+    /// after a no ([`Refused::waits`]), and none of a page they do not see.
     fn ask_person(self: &Rc<Self>, to: &Url, clicked: bool) {
         let host = clicks::host(to);
-        let waits = {
-            let (mut refused, now) = (self.refused.borrow_mut(), Instant::now());
-            refused.holds(&host, now) || (!clicked && refused.holds(EVERY_HOST, now))
-        };
+        let waits = self
+            .refused
+            .borrow_mut()
+            .waits(&host, clicked, Instant::now());
         if self.asking.get() || waits || !self.seen() {
             return;
         }
@@ -1199,11 +1245,9 @@ impl Held {
                 if yes {
                     held.browser(&to);
                 } else {
-                    let (mut refused, now) = (held.refused.borrow_mut(), Instant::now());
-                    refused.add(clicks::host(&to), now);
-                    if !clicked {
-                        refused.add(EVERY_HOST.to_owned(), now);
-                    }
+                    held.refused
+                        .borrow_mut()
+                        .said_no(clicks::host(&to), clicked, Instant::now());
                 }
             },
         );

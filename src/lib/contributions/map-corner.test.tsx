@@ -1,9 +1,10 @@
 /** The corner of a tablet's wide map: the way to the menu, and one page for one press. */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { setMapBarSlot } from "@/lib/stores/map-bar";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import MapCorner from "./map-corner";
 
@@ -27,7 +28,7 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
-const NEW = { name: "New Keeperbook page" };
+const NEW = { name: "New page" };
 const refuse = vi.fn();
 const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
 
@@ -49,6 +50,22 @@ it("is not there where the shell has its own bar", async () => {
   const { container } = draw();
   await act(async () => {});
   expect(container).toBeEmptyDOMElement();
+});
+
+it("gives the new page to a tablet's bar where that stands, and no second way to the menu", async () => {
+  seen.wide = false;
+  const bar = document.createElement("div");
+  document.body.append(bar);
+  setMapBarSlot(bar);
+  const { container } = draw();
+  const button = await within(bar).findByRole("button", { name: "New page" });
+  expect(within(container).queryByRole("button")).toBeNull();
+  fireEvent.click(button);
+  expect(seen.make.mock.calls[0][0]).toBe(AT);
+  await act(async () => {});
+  act(() => setMapBarSlot(null));
+  expect(bar).toBeEmptyDOMElement();
+  bar.remove();
 });
 
 it("opens the menu, and has the focus as the map comes and once the menu closes", () => {

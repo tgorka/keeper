@@ -5,10 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+# A push to a pull request replaces its run. One on main is finished, and only the newest waits behind it: with a merge
+# every half hour the slow Mac jobs would otherwise never end there.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# A Mac job's `timeout-minutes` is about twice the longest green run seen from October to December 2026: one that hangs
+# would hold every later run on main.
 jobs:
   crate-graph:
     name: Crate dependency guards
@@ -48,6 +52,7 @@ jobs:
   frontend:
     name: Frontend (lint, typecheck, test)
     runs-on: macos-latest
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -74,6 +79,7 @@ jobs:
   rust:
     name: Rust (fmt, clippy, test)
     runs-on: macos-latest
+    timeout-minutes: 175
     steps:
       - uses: actions/checkout@v4
       # The vendored tools/fluidaudio-rs bridge (keeper's macOS dependency) is
@@ -254,6 +260,7 @@ jobs:
   recording:
     name: Recording sidecar (unit tests + gapless-concat gate)
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       # Pure-logic unit tests (Rotation.swift, Story 17.1) plus the NFR-22
@@ -265,6 +272,7 @@ jobs:
   ios:
     name: iOS (compile check)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -371,6 +379,7 @@ jobs:
   build:
     name: Tauri build (macOS)
     runs-on: macos-latest
+    timeout-minutes: 135
     needs: [frontend, rust]
     steps:
       - uses: actions/checkout@v4
