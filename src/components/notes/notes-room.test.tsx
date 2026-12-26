@@ -1,9 +1,20 @@
-import { act, render } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { PANEL_BOX_MIN_WIDTH_CLASS } from "@/components/layout/panel-strip";
-import { NOTE_FLOOR_PX, NotesRoom, notesAway, notesFloor } from "@/components/notes/notes-room";
+import { DOCK_FOLDS_RAIL_BELOW_PX } from "@/components/notes/notes-agent-dock";
+import {
+  NOTE_FLOOR_PX,
+  NOTES_SPLIT_NEED_PX,
+  NotesRoom,
+  notesAway,
+  notesFloor,
+} from "@/components/notes/notes-room";
+import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
+import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
 import { PaneWidthContext } from "@/lib/room/pane-width";
+import { type Room, RoomContext } from "@/lib/room/room";
 import {
   COLUMN_FOLD_COOKIE,
   columnFoldStore,
@@ -12,6 +23,7 @@ import {
   readColumnFold,
   resetColumnFoldForTest,
 } from "@/lib/stores/column-fold";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 
 const windowWidth = window.innerWidth;
 
@@ -22,6 +34,7 @@ function resizeWindow(width: number) {
 
 beforeEach(() => {
   resetColumnFoldForTest();
+  resetPanelsStoreForTest();
   columnFoldStore.setState({ columns: columnsAtFirstRun() });
   resizeWindow(1440);
 });
@@ -29,6 +42,7 @@ afterEach(() => {
   // biome-ignore lint/suspicious/noDocumentCookie: clearing cookie state between tests
   document.cookie = `${COLUMN_FOLD_COOKIE}=; path=/; max-age=0`;
   resetColumnFoldForTest();
+  resetPanelsStoreForTest();
   resizeWindow(windowWidth);
 });
 
@@ -155,5 +169,116 @@ describe("in the window, as it always was", () => {
     expect(folded()).toEqual([]);
     act(() => resizeWindow(1100));
     expect(folded()).toEqual(["notes-rail"]);
+  });
+});
+
+describe("in a room over the river", () => {
+  function roomWith(width: number, need: ReturnType<typeof vi.fn>): Room {
+    return {
+      width,
+      height: 500,
+      size: "stone",
+      faces: null,
+      within: () => () => {},
+      beforeLeave: () => () => {},
+      need,
+      hold: () => () => {},
+      bar: () => {},
+      place: () => {},
+      leadToOpen: () => false,
+    };
+  }
+
+  it("asks 0 for 1 panel, 840 for 2+ panels, and 1136 when the agent dock is unfolded", () => {
+    const need = vi.fn();
+    render(
+      <PaneWidthContext value={648}>
+        <RoomContext value={roomWith(648, need)}>
+          <NotesRoom />
+        </RoomContext>
+      </PaneWidthContext>,
+    );
+    // Default first-run state: 1 panel, notes-agent folded -> 0.
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // Opening a 2nd panel asks 840 px.
+    act(() => {
+      panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
+      panelsStore.getState().openPanel({ kind: "note", vaultId: "v1", noteId: "n2" });
+    });
+    expect(need).toHaveBeenLastCalledWith(NOTES_SPLIT_NEED_PX);
+
+    // Folding the 2nd panel drops back to 0.
+    const [, second] = panelsStore.getState().panels;
+    act(() => panelsStore.getState().toggleFold(second.id));
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // Unfolding the agent dock asks 1136 px (even if the narrow box puts columns in `away`),
+    // and never writes box folds to the cookie.
+    toggle("notes-agent");
+    expect(need).toHaveBeenLastCalledWith(DOCK_FOLDS_RAIL_BELOW_PX);
+    expect(readColumnFold(document.cookie)["notes-rail"]).toBe(false);
+
+    // Unfolding the 2nd panel while the dock is still open keeps asking 1136 px.
+    act(() => panelsStore.getState().toggleFold(second.id));
+    expect(need).toHaveBeenLastCalledWith(DOCK_FOLDS_RAIL_BELOW_PX);
+
+    // Folding the agent dock drops back to 840 px while 2 panels remain open.
+    toggle("notes-agent");
+    expect(need).toHaveBeenLastCalledWith(NOTES_SPLIT_NEED_PX);
+  });
+
+  it("preserves drafts and focus across toggling full screen and closing Notes by Escape", () => {
+    const kept: string[] = [];
+    const onNeed = vi.fn();
+    const handle = { current: null as RoomHandle | null };
+    function StubNotesEditor() {
+      useKeptDraft(() => {
+        kept.push("note-draft");
+        return null;
+      });
+      return (
+        <>
+          <NotesRoom />
+          <textarea aria-label="Note body" defaultValue="half-written note" />
+        </>
+      );
+    }
+    function Host() {
+      const [open, setOpen] = useState(true);
+      if (!open) return null;
+      return (
+        <RoomOverRiver
+          view="notes"
+          title="Notes"
+          face={{ left: 200, top: 120, width: 648, height: 500 }}
+          makesWay={false}
+          handle={handle}
+          onLeave={() => leaveKeepingDrafts(() => setOpen(false))}
+          onSize={() => {}}
+          onNeed={onNeed}
+        >
+          <StubNotesEditor />
+        </RoomOverRiver>
+      );
+    }
+
+    render(<Host />);
+
+    const field = screen.getByRole("textbox", { name: "Note body" });
+    field.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveAttribute("data-size", "full");
+    expect(screen.getByRole("textbox", { name: "Note body" })).toHaveValue("half-written note");
+
+    // First Escape shrinks full screen back to stone, second leaves the room keeping drafts.
+    const heading = screen.getByRole("heading", { name: "Notes" });
+    heading.focus();
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.getByRole("region", { name: "Notes" })).toHaveAttribute("data-size", "stone");
+
+    fireEvent.keyDown(heading, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Notes" })).toBeNull();
+    expect(kept).toEqual(["note-draft"]);
   });
 });

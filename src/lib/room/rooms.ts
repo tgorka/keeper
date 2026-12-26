@@ -24,6 +24,7 @@ export const ROOMS = {
   archive: TWO_COLUMNS,
   agents: { width: 720, height: 420 },
   files: { width: 648, height: 320 },
+  notes: { width: 648, height: 320 },
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
   approval: ONE_COLUMN,

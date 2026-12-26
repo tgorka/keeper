@@ -19,7 +19,7 @@ afterEach(() => {
 
 describe("the views that stand in a room", () => {
   it("knows its own by their ids, and nothing an object has by itself", () => {
-    for (const id of ["inbox", "archive", "agents", "files", "sync"]) {
+    for (const id of ["inbox", "archive", "agents", "files", "notes", "sync"]) {
       expect(isRoomView(id)).toBe(true);
     }
     for (const id of ["journey", "companion", "settings", "toString", "constructor"]) {
