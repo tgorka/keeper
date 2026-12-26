@@ -219,34 +219,79 @@ describe("a press on a row", () => {
     expect(archive).not.toHaveBeenCalled();
   });
 
-  it("is an act's once the pointer went to it and stayed a moment", async () => {
+  it.each([
+    false,
+    true,
+  ])("is an act's the first time, once they were in sight a moment (chosen: %s)", async (chosen) => {
+    cleanup();
+    render(<Rows chosen={chosen} />);
+    comes(name(), 20);
+    await wait(400);
+    moves(button(), 200);
+    await wait(50);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+    await wait(1_000);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("is an act's as soon as the pointer comes from another act", async () => {
     comes(name(), 20);
     await wait(1_000);
     moves(button("Settle"), 120);
     await wait(400);
-    // Another act is another one to go to.
     moves(button(), 200);
     await wait(150);
     await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("is the row's while they have only come, though the pointer went to one", async () => {
+    comes(name(), 20);
+    moves(button(), 200);
+    await wait(290);
+    await press(button());
     expect(archive).not.toHaveBeenCalled();
-    expect(onSelect).toHaveBeenCalledTimes(1);
-    // The second press of a double click comes later, and is no other.
+    expect(onSelect).toHaveBeenCalledOnce();
+    // The second of a double click comes when they were in sight long enough, and is the row's all the same.
     await wait(200);
     await press(button(), { detail: 2 });
     expect(archive).not.toHaveBeenCalled();
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledOnce();
+  });
 
-    moves(button(), 215);
-    await wait(350);
-    onSelect.mockClear();
-    await press(button(), { x: 215 });
-    expect(archive).toHaveBeenCalledTimes(1);
-    expect(onSelect).not.toHaveBeenCalled();
+  it("is the row's when a double click began on its words and ends on an act", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(name(), 160);
+    await press(name(), { x: 160 });
+    moves(button(), 163);
+    await wait(150);
+    await press(button(), { x: 163, detail: 2 });
+    expect(archive).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledOnce();
+    // Further off it is another press.
+    moves(button(), 200);
+    await press(button());
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
+  it("is the row's when the row came under a pointer that rests, as by scrolling", async () => {
+    comes(name(), 20);
+    await wait(1_000);
+    moves(button(), 200);
+    comes(button(), 200);
+    await wait(400);
+    await press(button());
+    expect(archive).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledOnce();
   });
 
   it("is an act's the next time, when it only came too soon", async () => {
     comes(name(), 20);
-    await wait(1_000);
+    await wait(50);
     moves(button(), 200);
     await wait(50);
     await press(button());
@@ -308,29 +353,6 @@ describe("a press on a row", () => {
     comes(button(), 200);
     await wait(350);
     await press(button());
-    expect(archive).toHaveBeenCalledTimes(1);
-  });
-
-  it("is the row's when the pointer left the act and came straight back to it", async () => {
-    comes(name(), 20);
-    moves(button(), 200);
-    await wait(1_000);
-    fireEvent.pointerOut(button(), { relatedTarget: name(), pointerType: "mouse" });
-    moves(name(), 100);
-    moves(button(), 200);
-    await wait(100);
-    await press(button());
-    expect(archive).not.toHaveBeenCalled();
-    expect(onSelect).toHaveBeenLastCalledWith(row.id);
-
-    // From its label to its icon it is still on it.
-    moves(button(), 215);
-    await wait(200);
-    const label = screen.getByText("Archive");
-    fireEvent.pointerOut(label, { relatedTarget: button(), pointerType: "mouse" });
-    moves(button(), 216);
-    await wait(150);
-    await press(button(), { x: 216 });
     expect(archive).toHaveBeenCalledTimes(1);
   });
 
