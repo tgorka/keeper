@@ -13,6 +13,7 @@ import {
   ShelfFailure,
 } from "@/lib/keeperbook/shelf";
 import { type DrawThumbnail, drawThumbnail } from "@/lib/keeperbook/thumbnail";
+import { inNotebook, ofFile, ofPage } from "@/lib/notes/one/note";
 import { NameDialog, type NameRequest } from "./name-dialog";
 import { NoteReader } from "./note-reader";
 import { NOTE_ATTRIBUTE, OtherNotes } from "./other-notes";
@@ -101,15 +102,14 @@ export function KeeperbookShelf({
 
   const pages = useMemo(
     () =>
-      contents?.pages.filter((page) => notebook === null || page.notebook?.id === notebook.id) ??
+      contents?.pages.filter((page) => notebook === null || inNotebook(ofPage(page), notebook)) ??
       null,
     [contents, notebook],
   );
   const notes = useMemo(
     () =>
-      contents?.notes.filter(
-        (note) => notebook === null || note.path.startsWith(`${notebook.path}/`),
-      ) ?? [],
+      contents?.notes.filter((note) => notebook === null || inNotebook(ofFile(note), notebook)) ??
+      [],
     [contents, notebook],
   );
   const stop = pages?.some((page) => page.id === tabStop) ? tabStop : pages?.[0]?.id;

@@ -9,6 +9,7 @@ import type { CoreClient } from "@/lib/core";
 import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { latestFirst } from "@/lib/notes/one/latest";
 import { newElementId, parsePage, readLines, writeTitle } from "../format";
 import { isConflictCopy, isPageName, pageTitle } from "../page-name";
 import { foldName, safeName } from "../page-naming";
@@ -129,8 +130,6 @@ function numbered(title: string, names: ReadonlySet<string>): string {
 }
 
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
-const latestFirst = <T extends { changedMs: number; id: string }>(rows: T[]): T[] =>
-  rows.sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /** What a refused act is told as. */
 function failure(error: unknown): ShelfFailure {
