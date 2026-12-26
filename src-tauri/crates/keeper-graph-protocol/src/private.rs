@@ -67,38 +67,118 @@ fn judge_properties(block: Option<&str>) -> Judged {
     let Some(block) = block else {
         return Judged::Unknown;
     };
-    let mut in_tags = false;
+    // The whole block may stand further in; its first line says how far.
+    let mut margin: Option<&str> = None;
+    let mut under: Option<Value> = None;
     let mut doubt = false;
     for line in block.lines() {
         let line = line.trim_end();
-        if line.trim_start().is_empty() || (line.starts_with('#') && !in_tags) {
+        let bare = line.trim_start();
+        if bare.is_empty() || is_comment(bare) || (bare.starts_with('#') && under.is_none()) {
             continue;
         }
-        let value = if line.starts_with([' ', '\t', '-']) || (in_tags && line.starts_with('#')) {
-            line
-        } else if let Some((key, value)) = key_of(line) {
-            in_tags = matches!(key.as_str(), "tags" | "tag");
-            doubt |= key == "<<";
-            value
-        } else {
-            in_tags = false;
+        let margin = *margin.get_or_insert(&line[..line.len() - bare.len()]);
+        let own = line.strip_prefix(margin).unwrap_or_else(|| {
             doubt = true;
+            bare
+        });
+        // A list that is open goes on where it likes, until another key begins.
+        let is_open = under.as_ref().is_some_and(Value::is_torn);
+        let goes_on = own.starts_with([' ', '\t', '-', '#']) || (is_open && key_of(own).is_none());
+        let said = if goes_on {
+            own
+        } else {
+            doubt |= is_open;
+            under = None;
+            let Some((key, value)) = key_of(own) else {
+                doubt = true;
+                continue;
+            };
+            // Nobody spells `tags` with an escape, but a reader of YAML would take it for one.
+            doubt |= key == "<<" || (own.starts_with('"') && key.contains('\\'));
+            if matches!(key.as_str(), "tags" | "tag") {
+                under = Some(Value::default());
+            }
+            value
+        };
+        let Some(value) = &mut under else {
             continue;
         };
-        if !in_tags {
-            continue;
-        }
-        doubt |= value.contains(['\\', '&', '*', '!', '|', '>', '{', '}', '%', '@', '`']);
+        let read = value.read(said);
         let words =
-            value.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '"' | '\''));
-        if words.map(|word| word.trim_start_matches('#')).any(marks) {
+            read.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '"' | '\''));
+        if words.map(bare_tag).any(marks) {
             return Judged::Private;
         }
+        doubt |= value.odd;
     }
-    if doubt {
+    if doubt || under.as_ref().is_some_and(Value::is_torn) {
         Judged::Unknown
     } else {
         Judged::Open
+    }
+}
+
+/// A tag's word without the signs a person may begin it with.
+fn bare_tag(word: &str) -> &str {
+    word.trim_start_matches(['#', '/'])
+}
+
+/// Whether a line is a comment and no tag somebody wrote with its sign: `# so`.
+fn is_comment(line: &str) -> bool {
+    line.strip_prefix('#')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// The value of `tags`, over as many lines as it has.
+#[derive(Default)]
+struct Value {
+    /// The quote that is open.
+    quote: Option<char>,
+    /// How many lists are.
+    lists: usize,
+    /// It has a form this does not know: a reference, a block of text, a map, an escape.
+    odd: bool,
+}
+
+impl Value {
+    /// The next line of it, without a comment behind it.
+    fn read<'a>(&mut self, line: &'a str) -> &'a str {
+        // Where a word may begin: only there a sign means something.
+        let mut begins = true;
+        let mut chars = line.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let next = chars.peek().map(|(_, c)| *c);
+            if let Some(quote) = self.quote {
+                self.odd |= c == '\\' && quote == '"';
+                if c == quote {
+                    if quote == '\'' && next == Some('\'') {
+                        chars.next();
+                    } else {
+                        self.quote = None;
+                    }
+                }
+                continue;
+            }
+            match c {
+                '#' if begins && is_comment(&line[at..]) => return &line[..at],
+                '"' | '\'' if begins => self.quote = Some(c),
+                '[' if begins => self.lists += 1,
+                ']' if self.lists > 0 => self.lists -= 1,
+                ']' | '{' | '}' => self.odd = true,
+                '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`' if begins => self.odd = true,
+                _ => {}
+            }
+            begins = c.is_whitespace()
+                || matches!(c, ',' | '[')
+                || (begins && c == '-' && next.is_none_or(char::is_whitespace));
+        }
+        line
+    }
+
+    /// Whether it ended before it was whole.
+    fn is_torn(&self) -> bool {
+        self.quote.is_some() || self.lists > 0
     }
 }
 
@@ -176,7 +256,7 @@ fn in_line(line: &str) -> bool {
             .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
             .collect();
         // The sign that ends slanted or bold words is no part of the tag.
-        if marks(word.trim_end_matches('_')) {
+        if marks(bare_tag(word.trim_end_matches('_'))) {
             return true;
         }
     }

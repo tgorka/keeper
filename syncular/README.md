@@ -2557,12 +2557,15 @@ A note is marked by the tag `private`, or one below it (`private/client`), after
 properties, in its text, or on its node. `keeper-graph-protocol::private` is the one rule, and
 `private.vectors.json` pins it.
 
-- **In the properties:** `tags` and `tag`, a list or one line; a line is taken apart at commas and spaces.
+- **In the properties:** `tags` and `tag`, a list or one line; a line is taken apart at commas and spaces. The
+  whole block may stand further in. A comment (`# so`) says nothing; a tag written with its sign (`#private`)
+  counts also where YAML would take it for one.
 - **In the text:** `#private` where a tag may begin, also after a bracket, a quote or a sign of markup. Not in a
   code span, nor in a block of code that is closed; not in an address (`page#private`, `[x](#private)`), and not
   escaped (`\#private`).
-- **`unknown`** is the answer when the properties cannot be read as far as the tags go: a block that never ends,
-  a reference, a merged key, a block of text, an escape. A text that is no UTF-8 or was not read whole is
+- **`unknown`** is the answer when the properties cannot be read as far as the tags go: a block, a list or a
+  quote that never ends, a line that stands less far in than the first, a reference, a merged key, a block of
+  text, an escape in a quoted tag or key. A text that is no UTF-8 or was not read whole is
   `unknown` as well; that is for the reader to say, not for the rule.
 
 A window shows the mark for `private`. Whoever hands a text on does so for `open` alone.
