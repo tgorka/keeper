@@ -198,6 +198,13 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
         >
           {title}
         </h3>
+        <p
+          id={hint}
+          className="stone-hint"
+          title="F6 goes into the conversation and out of it, Escape to the map"
+        >
+          Esc: map · F6: back
+        </p>
         {links.length > 0 && (
           <button
             ref={count}
@@ -210,13 +217,6 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
             {linksWords(links.length)}
           </button>
         )}
-        <p
-          id={hint}
-          className="stone-hint"
-          title="F6 goes into the conversation and out of it, Escape to the map"
-        >
-          Esc: map · F6: back
-        </p>
         <button
           type="button"
           data-slot="stone-away"

@@ -167,6 +167,14 @@ describe("the bar over the client", () => {
     expect(violations).toEqual([]);
   });
 
+  it("has what gives way before every button: none moves when the bar gets the keyboard", async () => {
+    await ready();
+    const parts = [...bar().children].map((one) =>
+      one.matches("button") ? "button" : one.className,
+    );
+    expect(parts).toEqual(["stone-title", "stone-hint", "button", "button", "button", "button"]);
+  });
+
   it("has no count where nothing is known, never a zero", async () => {
     await ready({ links: [] });
     expect(within(bar()).queryByRole("button", { name: /link/ })).toBeNull();

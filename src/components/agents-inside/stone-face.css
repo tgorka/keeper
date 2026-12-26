@@ -37,7 +37,8 @@
 .stone-count svg {
   color: var(--river-lantern);
 }
-/* In sight while keeper's bar has the keyboard, in the room the title leaves; the title is cut last. */
+/* In sight while keeper's bar has the keyboard: whole then, and the title gives way. It takes what room is
+ * left at any time, so that no button moves under the hand that is about to press it. */
 .stone-hint {
   flex: 1 100000 0;
   min-width: 0;
@@ -50,7 +51,7 @@
   opacity: 0;
 }
 .stone-bar:focus-within .stone-hint {
-  flex: none;
+  flex: 1 0 auto;
   opacity: 1;
 }
 /* The key is written where there is room for it beside the title; it is said either way. */
