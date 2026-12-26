@@ -11,6 +11,7 @@ import {
 } from "@/lib/stores/capabilities";
 import { useDefaultAgentStore } from "@/lib/stores/default-agent";
 import { hiddenViews, homeSettled } from "@/lib/stores/home";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
@@ -35,6 +36,7 @@ function isViewPresent(id: string): boolean {
 export function useLaunchIntoAgents(): void {
   const ready = useCapabilitiesStore((s) => s.hydrated);
   const phone = useIsReducedCapabilityPlatform();
+  const tablet = usePlatformStore((s) => s.tablet);
   const navRestore = useDefaultAgentStore((s) => s.navRestore);
   const asked = useRef(false);
   const moved = useRef(false);
@@ -75,9 +77,9 @@ export function useLaunchIntoAgents(): void {
         if (view === "sessions") {
           requestRiverPlace(COMPANION_PLACE_ID);
         }
-        // River launch is desktop-only (C1-REQ-08).
+        // A phone starts as it did; a computer and a tablet on the river (C1-REQ-08, D-116).
         over = true;
-        if (phone || hiddenViews().includes(RIVER_VIEW)) return;
+        if ((phone && !tablet) || hiddenViews().includes(RIVER_VIEW)) return;
         const landOnRiver = () => {
           if (cancelled || moved.current || hiddenViews().includes(RIVER_VIEW)) return true;
           if (!isViewPresent(RIVER_VIEW)) return false;
@@ -158,5 +160,5 @@ export function useLaunchIntoAgents(): void {
       // What it waits on changed before anything was opened: the next run asks again.
       if (!over) asked.current = false;
     };
-  }, [ready, phone, navRestore]);
+  }, [ready, phone, tablet, navRestore]);
 }

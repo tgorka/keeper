@@ -46,6 +46,12 @@ map and better Files, and answered **"mapa A"**, the first. It holds for the iPh
   graph reader (`human-reads`) and the search index stay forbidden.
 - **Pages are written in Keeperbook, as before**, through the files module (D-108). Read only is said of the map: a file opened
   from it is shown and not written in, and a Keeperbook page opened there is the page, for reading.
+- **Amended 2026-12-26: on a tablet the way to writing starts on the River.** The owner's words: "w tablecie keeperze nie widze
+  river oraz keeperbook to bardziej nazwa na caly laptop - chce moc pisac rysikiem notatki wewnatrz river (z uwzglednieniem
+  zablokowania touch poza rysikiem - to jak teraz dziala jest ok - chce cos takiego dla river)". The first step: a tablet
+  starts on the River, and one press on a page of Keeperbook on the map, or **New Keeperbook page**, opens it to be
+  written in, in Keeperbook's own view over the map. The map stands still under it and is there as it was on the way back. It still
+  changes nothing itself. That a phone stays as it was is our reading: the owner spoke of the tablet alone.
 - **No connections on a file, no conversation and no comments beside it.** The connections are read by a query, and the companion is
   not on such a device.
 - **Refused:** binding the whole module and hiding its changes in the interface, which leaves the way open to every other caller; a

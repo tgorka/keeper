@@ -3,6 +3,7 @@ import { useNoServer } from "@/hooks/use-no-server";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { goToRootView, goToView } from "@/lib/go-to-view";
 import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
+import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { usePaperTheme } from "./page";
 import { PageView } from "./page-view";
@@ -17,7 +18,11 @@ const setServer = (): void => {
 };
 
 export default function KeeperbookView() {
-  const page = useKeeperbook((state) => state.page);
+  const open = useKeeperbook((state) => state.page);
+  const overMap = useKeeperbook((state) => state.overMap);
+  const onMap = usePrimaryView() === RIVER_VIEW;
+  // One left over the map is not this view's: whoever comes here by another way finds the shelf.
+  const page = overMap && !onMap ? null : open;
   // On a desktop the sidebar beside it is the way out.
   const { phone } = useShellLayout();
   useSystemBack(phone);
@@ -29,7 +34,9 @@ export default function KeeperbookView() {
         key={page.entryId}
         location={page}
         onBack={keeperbookStore.getState().closePage}
-        onOpen={keeperbookStore.getState().openPage}
+        onOpen={
+          overMap ? keeperbookStore.getState().openOverMap : keeperbookStore.getState().openPage
+        }
       />
     );
   }

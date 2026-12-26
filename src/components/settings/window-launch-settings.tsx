@@ -143,8 +143,8 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
           ))}
         </RadioGroup>
         <p className="text-muted-foreground">
-          Which view keeper opens at startup on desktops when you have not moved to another view
-          first.
+          Which view keeper opens at startup on desktops and tablets when you have not moved to
+          another view first.
         </p>
       </div>
       <div className="flex items-center justify-between gap-2">
