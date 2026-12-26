@@ -4648,7 +4648,8 @@ export default function RiverView({
                           port: talkPort,
                           about,
                           pinned: shell?.commands?.pinnedCompanion,
-                          covered: modalOpen,
+                          // Its key would unfold it under a view, where nobody sees it.
+                          covered: modalOpen || room !== null,
                           onState: setTalk,
                           refuse: setRefusal,
                         }

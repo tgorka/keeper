@@ -165,6 +165,23 @@ describe("whose a key is", () => {
   });
 });
 
+it("keeps the map's own conversation folded while a view stands there", async () => {
+  rig();
+  const panel = vi.fn(async () => () => <p>The conversation</p>);
+  const port = placesPort(placesFixture(0), docFixture(0));
+  const shell = { ...shellWith(port), talk: { panel, dictates: () => false } };
+  const room = { view: "sync", width: 640, covered: false, door: door() };
+  const view = render(<RiverView shell={shell} room={room} />);
+  await waitFor(() => expect(document.querySelector("[data-talk-ask]")).not.toBeNull());
+  const chord = () => fireEvent.keyDown(document.body, { key: "\\", altKey: true });
+  chord();
+  await settle();
+  expect(panel).not.toHaveBeenCalled();
+  view.rerender(<RiverView shell={shell} room={null} />);
+  chord();
+  await waitFor(() => expect(panel).toHaveBeenCalled());
+});
+
 it("rests every feature's feed under full screen, and none on the stone", async () => {
   const { showing, tell, room } = await under();
   expect(showing.mock.lastCall?.[0]).toContain("messages");
