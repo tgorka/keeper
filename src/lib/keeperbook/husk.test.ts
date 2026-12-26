@@ -133,6 +133,17 @@ it("counts for a line that says both, whichever came first: whoever took the box
   expect(read(look + gone)).toEqual(read(gone + look));
 });
 
+it("reads the same look that two people gave it as one, and the next change leaves one of them", () => {
+  const look = ' class="t blue" style="left:80px;top:10px;width:420px"';
+  const line = (attributes: string) => `<div id="${id}"${attributes}>fresh</div>`;
+  const model = createPageModel(page([band("b1", line(look + look))]));
+  expect(model.doc).toEqual(parsePage(page([band("b1", line(look))])));
+  model.apply({ kind: "replace", elements: [{ ...(box(model) as TextElement), ink: "red" }] });
+  expect(lines(model.text)).toEqual([
+    `<div id="${id}" class="t red" data-r="2" style="left:80px;top:10px;width:420px">fresh</div>`,
+  ]);
+});
+
 it("has every letter once when somebody's kept work is done again on it", () => {
   const was = page([band("b1", words("t", "Buy milk today"))]);
   const model = createPageModel(was);
