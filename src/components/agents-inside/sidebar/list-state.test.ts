@@ -9,6 +9,7 @@ import {
   pathTo,
   shortAge,
   snoozeChoices,
+  tagsIn,
   threadTitle,
   treeOf,
 } from "./list-state";
@@ -81,6 +82,12 @@ describe("search", () => {
       "export",
     ]);
   });
+});
+
+it("finds by a tag that was written with a space after it", () => {
+  const own = [companionThread("a", { tags: ["maps "] }), companionThread("b", { tags: ["maps"] })];
+  expect(tagsIn(own)).toEqual(["maps"]);
+  expect(matching(own, { ...NO_FILTER, tags: ["maps"] })).toHaveLength(2);
 });
 
 it("asks for approvals before questions, and shows each conversation once", () => {

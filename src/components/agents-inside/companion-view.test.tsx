@@ -1,15 +1,11 @@
 /**
- * The companion view beside keeper's own rail, with the real stores, the real menu, dialogs and toasts,
- * and `dev/companion-inside-fixture.ts` in the shell's place.
+ * The companion view beside keeper's own rail (`src/test/companion-rig.tsx`): what covers the client, the
+ * keyboard, a conversation's own acts, the lists, the window and the states.
  */
-import { emit } from "@tauri-apps/api/event";
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AppToaster } from "@/components/layout/app-toaster";
-import { SidebarPane } from "@/components/layout/sidebar-pane";
+import { describe, expect, it } from "vitest";
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { CommandDialog } from "@/components/ui/command";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -20,144 +16,26 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
-import { HoverHint, SystemHints, TooltipProvider } from "@/components/ui/tooltip";
-import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
-import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
-import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
-import { resetCompanionForTest } from "@/lib/stores/companion";
-import { COMPANION_VIEW, resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
-import { platformStore } from "@/lib/stores/platform";
+import { HoverHint } from "@/components/ui/tooltip";
+import { COMPANION_VIEW } from "@/lib/stores/companion-inside";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { companionFake } from "../../../dev/companion-fixture";
-import { type InsideFake, insideFake, manyThreads } from "../../../dev/companion-inside-fixture";
-import { MOCK_LINUX_FACTS } from "../../../dev/mock-desktop";
-import CompanionView from "./companion-view";
-import { notice } from "./sidebar/acts";
-import { resetListForTest } from "./sidebar/list-state";
-
-let inside: InsideFake;
-let asked: { operation: string; input: Record<string, unknown> }[];
-let width = 1416;
-
-const last = <T,>(all: readonly T[]): T | undefined => all[all.length - 1];
-const lastCall = (name: string) => last(inside.calls.filter(({ command }) => command === name));
-const SLOT = () => screen.getByRole("region", { name: "Conversation in T3 Code" });
-const shown = () => inside.place()?.shown;
-const list = () => screen.getByRole("navigation", { name: "Conversations" });
-const row = (name: RegExp, within_ = "Projects") =>
-  within(screen.getByRole("tree", { name: within_ })).getByRole("treeitem", { name });
-/** What one of keeper's own keys is, with Alt held as Linux sends it. */
-const alt = (key: string, more: KeyboardEventInit = {}) =>
-  fireEvent.keyDown(document.activeElement ?? document.body, { key, altKey: true, ...more });
-const key = (name: string, more: KeyboardEventInit = {}) => {
-  const target = document.activeElement ?? document.body;
-  const init = { key: name, code: name, ...more };
-  const kept = fireEvent.keyDown(target, init);
-  // A button is pressed by Enter in the browser itself.
-  if (kept && name === "Enter" && target instanceof HTMLButtonElement) {
-    fireEvent.click(target, { detail: 0 });
-  }
-  fireEvent.keyUp(document.activeElement ?? document.body, init);
-};
-const press = (element: HTMLElement) => fireEvent.click(element, { detail: 1 });
-
-function Shell({ children }: { children?: ReactNode }) {
-  useCompanionInsideHere();
-  return (
-    <TooltipProvider>
-      <AppToaster />
-      <SystemHints.Provider value>
-        <SidebarPane collapsed onToggleFold={null} />
-      </SystemHints.Provider>
-      <CompanionView />
-      {children}
-    </TooltipProvider>
-  );
-}
-
-async function draw({
-  scene = "on",
-  children,
-  threads = manyThreads(Date.now()),
-}: {
-  scene?: string;
-  children?: ReactNode;
-  threads?: ThreadRowVm[];
-} = {}) {
-  const companion = companionFake(scene, Date.now(), threads);
-  resetCoreClientForTest({
-    call: async (operation: string, input: unknown) => {
-      if (operation === "app.domains") return { domains: [] };
-      asked.push({ operation, input: (input ?? {}) as Record<string, unknown> });
-      return await companion.call(operation, input);
-    },
-    watch: () => ({ started: Promise.resolve(), stop() {} }),
-  } as unknown as CoreClient);
-  const root = document.createElement("div");
-  root.id = "root";
-  document.body.append(root);
-  render(<Shell>{children}</Shell>, { container: root });
-  await screen.findByRole("region", { name: "Conversation in T3 Code" });
-}
-const ready = async () => {
-  await screen.findByRole("tree", { name: "Projects" });
-  await waitFor(() => expect(shown()).toBe(true));
-};
-
-beforeEach(() => {
-  asked = [];
-  width = 1416;
-  resetCompanionForTest(true);
-  resetCompanionInsideForTest();
-  resetListForTest();
-  notice(null);
-  // biome-ignore lint/suspicious/noDocumentCookie: the jar is a test's own.
-  document.cookie = "keeper_companion_view=; path=/; max-age=0";
-  platformStore.getState().applySnapshot(MOCK_LINUX_FACTS);
-  capabilitiesStore.setState({
-    hydrated: true,
-    capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside: true } as never,
-  });
-  primaryViewStore.setState({ view: COMPANION_VIEW });
-  inside = insideFake((event, payload) => void emit(event, payload));
-  mockIPC(
-    (command, payload) =>
-      command in inside.handlers
-        ? inside.handlers[command]((payload ?? {}) as Record<string, unknown>)
-        : command === "wire_settings_get"
-          ? { companion: true, lockHolder: null }
-          : null,
-    { shouldMockEvents: true },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => {
-    const most = Number(/max-width: (\d+)px/.exec(query)?.[1] ?? Number.NaN);
-    return {
-      matches: width <= most,
-      media: query,
-      addEventListener() {},
-      removeEventListener() {},
-    };
-  });
-  // jsdom lays nothing out. The slot has its place; what floats beside the app fills the window, a toast
-  // of keeper's stands in the list, and what takes the client's place stands on it.
-  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
-    if (this.matches("[data-sonner-toast]")) return new DOMRect(60, 838, 264, 60);
-    if (this.closest("#root") === null || this.matches("[data-over-view]")) {
-      return new DOMRect(0, 40, 1416, 870);
-    }
-    if (this.matches("[data-slot='companion-inside']")) return new DOMRect(336, 40, 1080, 870);
-    return new DOMRect(0, 0, 0, 0);
-  });
-});
-afterEach(() => {
-  toast.dismiss();
-  cleanup();
-  document.body.innerHTML = "";
-  clearMocks();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
+import {
+  alt,
+  asked,
+  draw,
+  inside,
+  key,
+  last,
+  lastCall,
+  list,
+  press,
+  ready,
+  row,
+  SLOT,
+  setWidth,
+  shown,
+} from "@/test/companion-rig";
+import { manyThreads } from "../../../dev/companion-inside-fixture";
 
 // ── Overlays ─────────────────────────────────────────────────────────────────────────────────
 
@@ -524,11 +402,14 @@ describe("the lists", () => {
     press(await screen.findByRole("button", { name: /^Workflows, 2/ }));
     press(await screen.findByRole("button", { name: /Publish harbor/ }));
     await waitFor(() =>
-      expect(lastCall("open")?.input).toMatchObject(
-        inside.vm().threadId === null
-          ? { workflowRunId: "wf-local-asking", workflowQuestionId: "approve-release" }
-          : {},
-      ),
+      expect(lastCall("open")?.input).toEqual({
+        workflowRunId: "wf-local-asking",
+        workflowQuestionId: "approve-release",
+      }),
+    );
+    press(screen.getByRole("button", { name: /^Weekly harbor digest, running/ }));
+    await waitFor(() =>
+      expect(lastCall("open")?.input).toEqual({ workflowRunId: "wf-local-working" }),
     );
   });
 
@@ -582,7 +463,7 @@ describe("a folded list", () => {
   });
 
   it("stands in the client's place in a narrow window until one is chosen", async () => {
-    width = 960;
+    setWidth(960);
     await draw();
     await waitFor(() => expect(shown()).toBe(true));
     expect(screen.queryByRole("navigation", { name: "Conversations" })).toBeNull();

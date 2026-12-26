@@ -29,7 +29,8 @@ export type Panel =
         | "archived"
         | "filter";
     }
-  | { kind: "thread"; id: string };
+  /** `row` as it was when it was opened: it may stand far down a shelf that is not read so far. */
+  | { kind: "thread"; id: string; row: ThreadRowVm };
 
 export interface ListState {
   /** What was opened over the tree, the last one shown. */
@@ -113,7 +114,8 @@ export function matching(
   const words = folded(query).split(/\s+/).filter(Boolean);
   return rows.filter((row) => {
     if (states.length > 0 && !states.includes(row.state)) return false;
-    if (tags.length > 0 && !tags.every((tag) => row.tags.includes(tag))) return false;
+    if (tags.length > 0 && !tags.every((tag) => row.tags.some((own) => own.trim() === tag)))
+      return false;
     if (words.length === 0) return true;
     const { title, folder } = row.project;
     const text = folded(

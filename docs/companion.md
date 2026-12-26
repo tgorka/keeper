@@ -53,8 +53,9 @@ separate window opens as before.
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
   **What an agent asks you is answered in the conversation alone**, never in the list.
-- **Shrink to map** (Shift+F11) goes back to exactly where you were, the map or another view. The agents work on, and the conversation,
-  its scroll and its draft stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
+- **Shrink to map** (Shift+F11) goes back to the view you came from. The map stands at the same stone, row, file or search; an open
+  Inspector is closed, and another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
+  stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
 - **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
 - The list is this device's. Conversations of machines you linked in T3 Code are in T3 Code's own list.
@@ -68,8 +69,9 @@ separate window opens as before.
 | Alt+O | Separate window |
 | Arrows, Home, End, Enter | Through the list; Right and Left open and fold; Enter opens and leaves the keyboard in the list |
 | Shift+F10, Escape | All about a line; one step back in the list |
+| Ctrl+Z | Take the last Settle or Archive back, while it is offered |
 
-While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
+What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
 
 ## You already have T3 Code
 

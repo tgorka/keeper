@@ -189,7 +189,9 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
       <button
         type="button"
         tabIndex={-1}
-        aria-label={`More about ${title}`}
+        // A tree holds lines alone.
+        aria-hidden="true"
+        data-more=""
         title="More"
         className={cn(
           "absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm bg-secondary text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-focus-within/row:opacity-100 group-hover/row:opacity-100",

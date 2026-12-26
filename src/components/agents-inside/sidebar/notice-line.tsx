@@ -19,7 +19,14 @@ export function NoticeLine({ notice, className }: { notice: Notice; className?: 
         {text}
       </span>
       {undo !== undefined && (
-        <Button type="button" size="xs" variant="outline" onClick={undo}>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          title="Undo (Ctrl Z)"
+          aria-keyshortcuts="Control+Z"
+          onClick={undo}
+        >
           Undo
         </Button>
       )}

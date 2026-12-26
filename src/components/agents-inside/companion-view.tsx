@@ -5,10 +5,10 @@
  * way to it as to anything of keeper's.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useSonner } from "sonner";
 import { useListFolded } from "@/hooks/use-companion-inside";
 import { useCompanion } from "@/lib/stores/companion";
 import { foldCompanion, useCompanionInside } from "@/lib/stores/companion-inside";
+import { useNewestToast } from "@/lib/stores/newest-toast";
 import { CompanionBar, detach } from "./companion-bar";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import "./companion-view.css";
@@ -52,11 +52,10 @@ const TOAST_INSET_PX = 12;
  * client gives it up and keeps the keyboard, instead of being hidden for it.
  */
 function ToastBand() {
-  const { toasts } = useSonner();
   const [height, setHeight] = useState(0);
-  const newest = toasts[0]?.id;
+  const newest = useNewestToast();
   useLayoutEffect(() => {
-    if (newest === undefined) {
+    if (newest === null) {
       setHeight(0);
       return;
     }

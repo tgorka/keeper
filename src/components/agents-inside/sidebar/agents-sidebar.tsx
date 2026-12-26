@@ -32,6 +32,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { artSources } from "@/components/graph-journey/art";
 import { Kbd } from "@/components/ui/kbd";
@@ -39,7 +40,7 @@ import { useMedia } from "@/hooks/use-media";
 import { linuxChords } from "@/lib/chord";
 import { formatDraftAge } from "@/lib/format-time";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
-import { showMoreConversations, useCompanion } from "@/lib/stores/companion";
+import { showMoreActive, useCompanion } from "@/lib/stores/companion";
 import { foldPinned, useCompanionInside } from "@/lib/stores/companion-inside";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
@@ -60,6 +61,7 @@ import {
   shortAge,
   showList,
   threadItemId,
+  threadTitle,
   treeOf,
   useList,
   workingRows,
@@ -67,7 +69,14 @@ import {
 import { NoticeLine } from "./notice-line";
 import { Filters, Machines, openSaved, PanelHead, Say, ThreadDetails, Workflows } from "./panels";
 import { HeadRow, ROW, ThreadRow } from "./row";
-import { SEARCH_MOST, useNow, useShelfRows, useWorkflows } from "./shelves";
+import {
+  readWhole,
+  SEARCH_MOST,
+  type ShelfRead,
+  useNow,
+  useShelfRows,
+  useWorkflows,
+} from "./shelves";
 
 export interface AgentsSidebarHandle {
   /** Where the person was last in it, else its head. */
@@ -78,15 +87,22 @@ export interface AgentsSidebarHandle {
 }
 
 const STEP = 100;
+/** How many found are drawn at a time: a letter typed draws them all anew. */
+const FOUND_STEP = 200;
 /** Below this the lower lists scroll with the tree, and the banner is a line. */
 const SHORT = "(max-height: 805px)";
 
 // ── Keys ─────────────────────────────────────────────────────────────────────────────────────
 
 const LINES = "[data-item]";
+/** What a right click on a line says; its key says the same. */
+const MENU: MouseEventInit = { bubbles: true, cancelable: true };
 
 /** Arrows, Home, End, and what opens, folds or tells more of the line they stand on. */
-function onLineKeys(event: ReactKeyboardEvent<HTMLElement>, more: (id: string) => void): void {
+function onLineKeys(
+  event: ReactKeyboardEvent<HTMLElement>,
+  more: (line: HTMLElement) => void,
+): void {
   const { key, shiftKey, altKey, ctrlKey, metaKey } = event;
   if (altKey || ctrlKey || metaKey) return;
   const line = (event.target as HTMLElement).closest<HTMLElement>(LINES);
@@ -138,7 +154,7 @@ function onLineKeys(event: ReactKeyboardEvent<HTMLElement>, more: (id: string) =
     case "F10":
       if ((key === "F10" && !shiftKey) || line.dataset.thread === undefined) return;
       event.preventDefault();
-      more(line.dataset.thread);
+      more(line);
   }
 }
 
@@ -344,6 +360,10 @@ function Results(props: Omit<ListProps, "rows"> & { active: readonly ThreadRowVm
     [active, settled.rows, archived.rows],
   );
   const rows = useMemo(() => matching(all, { query, states, tags }), [all, query, states, tags]);
+  // Another search begins at its top again.
+  const asked = [query, ...states, ...tags].join("\n");
+  const [{ drawn, of }, setMore] = useState({ drawn: FOUND_STEP, of: asked });
+  if (of !== asked) setMore({ drawn: FOUND_STEP, of: asked });
   const reading = settled.reading || archived.reading;
   const failed = settled.failed ?? archived.failed;
   return (
@@ -355,7 +375,10 @@ function Results(props: Omit<ListProps, "rows"> & { active: readonly ThreadRowVm
           : `${rows.length.toLocaleString()} found${reading ? ", still looking" : ""}`}
       </p>
       {failed !== null && <Say alert>{failed}</Say>}
-      <FlatList rows={rows} label="Conversations found" {...rest} />
+      <FlatList rows={rows.slice(0, drawn)} label="Conversations found" {...rest} />
+      {rows.length > drawn && (
+        <More onPress={() => setMore({ drawn: drawn + FOUND_STEP, of: asked })} />
+      )}
       {(rows.length === 0 || states.length + tags.length > 0) && !reading && (
         <button
           type="button"
@@ -382,7 +405,7 @@ function PanelBody({
 }: {
   panel: Panel;
   active: readonly ThreadRowVm[];
-  settled: readonly ThreadRowVm[];
+  settled: ShelfRead;
   workflows: ReturnType<typeof useWorkflows>;
   list: Omit<ListProps, "rows">;
   live: boolean;
@@ -418,14 +441,21 @@ function PanelBody({
     case "archived":
       return <ShelfList shelf="archived" title="Archived" {...list} />;
     case "filter":
-      return <Filters rows={once(active, settled)} />;
+      return <Filters rows={once(active, settled.rows)} />;
     case "thread": {
-      const row = once(active, settled, others.rows).find(({ id }) => id === panel.id);
-      if (row !== undefined) return <ThreadDetails row={row} now={list.now} live={live} />;
+      const row = once(active, settled.rows, others.rows).find(({ id }) => id === panel.id);
+      const gone =
+        row === undefined &&
+        live &&
+        count !== null &&
+        active.length >= count &&
+        readWhole(settled) &&
+        readWhole(others);
+      if (!gone) return <ThreadDetails row={row ?? panel.row} now={list.now} live={live} />;
       return (
         <section aria-label="Conversation">
-          <PanelHead title="Conversation" />
-          <Say>{others.reading ? "Reading it." : "It is not in T3 Code any more."}</Say>
+          <PanelHead title={threadTitle(panel.row)} />
+          <Say>It is not in T3 Code any more.</Say>
         </section>
       );
     }
@@ -497,7 +527,10 @@ export function AgentsSidebar({
   const working = useMemo(() => workingRows(rows).length, [rows]);
   const running = workflows.vm?.runs.filter(({ endedAtMs }) => endedAtMs === null).length ?? null;
 
-  const onMore = useCallback((row: ThreadRowVm) => openPanel({ kind: "thread", id: row.id }), []);
+  const onMore = useCallback(
+    (row: ThreadRowVm) => openPanel({ kind: "thread", id: row.id, row }),
+    [],
+  );
   // While T3 Code does not answer a line leads to what keeper has of it, and to no refusal.
   const onOpen = useCallback(
     (row: ThreadRowVm, byKey: boolean) => {
@@ -511,19 +544,24 @@ export function AgentsSidebar({
   // A list that comes in the tree's place takes the focus along, and gives it back to the line it left.
   const showing = keyOf(panel);
   const before = useRef(showing);
-  const leftFrom = useRef(new Map<string, string>());
+  /** In each list the line it was left from, and the lines as they stood then. */
+  const leftFrom = useRef(new Map<string, { id: string; among: string[] }>());
   const inside = useRef(false);
   useLayoutEffect(() => {
     const was = before.current;
     if (was === showing) return;
     before.current = showing;
     if (!inside.current) return;
-    const back = leftFrom.current.get(showing);
-    const line =
-      back === undefined
-        ? null
-        : nav.current?.querySelector<HTMLElement>(`[data-item="${CSS.escape(back)}"]`);
-    (line ?? nav.current?.querySelector<HTMLElement>("[data-panel-head]"))?.focus();
+    const { id, among } = leftFrom.current.get(showing) ?? { id: "", among: [] };
+    const at = among.indexOf(id);
+    // The line itself; where it left the list, the next one that is there still, else the one before.
+    const near = at < 0 ? [id] : [...among.slice(at), ...among.slice(0, at).reverse()];
+    const lineOf = (one: string) =>
+      nav.current?.querySelector<HTMLElement>(`[data-item="${CSS.escape(one)}"]`) ?? null;
+    let line: HTMLElement | null = null;
+    for (const one of near) line ??= lineOf(one);
+    const first = (what: string) => nav.current?.querySelector<HTMLElement>(what);
+    (line ?? first("[data-panel-head]") ?? first(LINES))?.focus();
   }, [showing]);
 
   useImperativeHandle(
@@ -572,7 +610,13 @@ export function AgentsSidebar({
       nav.current?.querySelector<HTMLElement>("[data-lines] [data-item]")?.focus();
       return;
     }
-    onLineKeys(event, (id) => openPanel({ kind: "thread", id }));
+    // What was done last is taken back as anywhere: the button for it may be many lines away.
+    if (event.key === "z" && event.ctrlKey && !event.altKey && !isField(event.target)) {
+      event.preventDefault();
+      if (!event.repeat) notice?.undo?.();
+      return;
+    }
+    onLineKeys(event, (line) => line.dispatchEvent(new MouseEvent("contextmenu", MENU)));
   };
 
   const library = (
@@ -623,7 +667,9 @@ export function AgentsSidebar({
         const line = event.target.closest<HTMLElement>(LINES);
         if (line === null) return;
         const id = line.dataset.item ?? "";
-        leftFrom.current.set(showing, id);
+        const lines = event.currentTarget.querySelectorAll<HTMLElement>(`[data-lines] ${LINES}`);
+        const among = [...lines].map((one) => one.dataset.item ?? "");
+        leftFrom.current.set(showing, { id, among });
         if (line.getAttribute("role") === "treeitem") listStore.setState({ cursor: id });
       }}
       onBlur={(event) => {
@@ -713,7 +759,7 @@ export function AgentsSidebar({
           <PanelBody
             panel={panel}
             active={rows}
-            settled={settled.rows}
+            settled={settled}
             workflows={workflows}
             list={list}
             live={live}
@@ -819,7 +865,7 @@ export function AgentsSidebar({
                     onPress={() =>
                       void attempt(
                         "companion.sidebar.more",
-                        showMoreConversations,
+                        showMoreActive,
                         "There is no more of them now.",
                       )
                     }

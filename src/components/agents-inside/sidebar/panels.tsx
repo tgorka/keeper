@@ -16,7 +16,7 @@ import {
   SquareArrowOutUpRight,
   Workflow,
 } from "lucide-react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
@@ -122,17 +122,23 @@ const Label = ({ children }: { children: ReactNode }) => (
 /** Where the saved file of `row` stands on the map, looked up once its details are open. */
 function useSavedNode(row: ThreadRowVm): SavedNodeResolution | null {
   const [found, setFound] = useState<SavedNodeResolution | null>(null);
+  const latest = useRef(row);
+  latest.current = row;
+  const { id, saved } = row;
+  // By what it is saved as: the companion answers with new rows many times a minute.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another conversation is another look.
   useEffect(() => {
     setFound(null);
-    if (row.saved === null) return;
+    if (saved === null) return;
     let live = true;
-    readSavedConversationNodes([row]).then((index) => {
-      if (live) setFound(resolveSavedNode(row, index));
+    const one = latest.current;
+    readSavedConversationNodes([one]).then((index) => {
+      if (live) setFound(resolveSavedNode(one, index));
     }, logFailure("companion.sidebar.saved"));
     return () => {
       live = false;
     };
-  }, [row]);
+  }, [id, saved]);
   return found;
 }
 
@@ -416,6 +422,7 @@ export function Workflows({
       key={id}
       type="button"
       data-item={id}
+      aria-label={`${plain(title)}, ${plain(detail)}`}
       className={cn(ROW, "min-h-11 py-1.5")}
       onClick={onPress}
     >

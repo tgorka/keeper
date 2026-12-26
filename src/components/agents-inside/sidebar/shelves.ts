@@ -13,6 +13,11 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { once } from "./list-state";
 
 const PAGE = 100;
+
+/** Whether all of the shelf was read: only then is what is not in it known to be nowhere. */
+export const readWhole = ({ rows, held, reading, failed }: ShelfRead): boolean =>
+  !reading && failed === null && held !== null && rows.length >= held;
+
 /** What a search reads of one shelf at the most. */
 export const SEARCH_MOST = 2_000;
 
