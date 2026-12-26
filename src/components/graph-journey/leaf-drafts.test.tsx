@@ -442,4 +442,47 @@ describe("unsaved file drafts survive view switches, second files, and external 
     });
     await waitFor(() => expect(windowUnsavedFilesSet).toHaveBeenLastCalledWith([]));
   });
+
+  it("records the resolved locator entryId on openLeaf so Files can match synchronously on Linux and macOS", async () => {
+    const fileA = {
+      id: "f-2026-0",
+      title: "Harbor walk",
+      kind: "Resource" as const,
+      lifecycle: "active" as const,
+      description: null,
+      description_generated: false,
+      title_generated: false,
+      child_count: null,
+      tags: [],
+      priority: null,
+      date: null,
+      created_at: null,
+      updated_at: null,
+      module: null,
+      stands_for: null,
+      outside: null,
+    };
+    const drive = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, drive: "harbor" };
+    leafDraftsStore.getState().setOpenLeaf({
+      node: fileA,
+      place: { drive, id: fileA.id },
+      path: [],
+    });
+
+    const client = createCoreClient(riverTransport());
+    render(
+      <LeafViewer
+        client={client}
+        domain={drive}
+        node={fileA}
+        path={[]}
+        embedded
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    expect(leafDraftsStore.getState().openLeaf?.entryId).toBe(leafEntryId("f-2026-0"));
+  });
 });

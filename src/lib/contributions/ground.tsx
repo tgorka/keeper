@@ -287,7 +287,9 @@ function Standing({
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}
               onSize={setSize}
-              onNeed={(px) => setNeed({ of: view.id, px })}
+              onNeed={(px) =>
+                setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))
+              }
             >
               {pane}
             </Room>

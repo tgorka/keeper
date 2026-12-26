@@ -301,16 +301,21 @@ describe("what a view may ask", () => {
     expect(onNeed).toHaveBeenCalledWith(900);
   });
 
-  it("leads to a file that is open below, and to no other", () => {
+  it("leads to a file that is open below, by node or entryId, and to no other", () => {
     const { onLeave } = drawn();
     const drive = { server: "https://hq.example.org", domain: "harbor", drive: "main" };
-    const open = { node: { id: "n" }, place: { drive, id: "n" }, path: [] };
+    const open = { node: { id: "n" }, place: { drive, id: "n" }, path: [], entryId: "entry-42" };
     act(() => leafDraftsStore.setState({ openLeaf: open as never }));
     expect(room.leadToOpen({ domain: "harbor", node: "other" })).toBe(false);
     expect(room.leadToOpen({ domain: "highlands", node: "n" })).toBe(false);
+    expect(room.leadToOpen({ domain: "harbor", entryId: "entry-other" })).toBe(false);
+    expect(room.leadToOpen({ domain: "highlands", entryId: "entry-42" })).toBe(false);
     expect(onLeave).not.toHaveBeenCalled();
     expect(room.leadToOpen({ domain: "harbor", node: "n" })).toBe(true);
     expect(onLeave).toHaveBeenCalledWith("elsewhere");
+    expect(room.leadToOpen({ domain: "harbor", entryId: "entry-42" })).toBe(true);
+    expect(onLeave).toHaveBeenCalledTimes(2);
+    expect(onLeave).toHaveBeenLastCalledWith("elsewhere");
   });
 
   it("asks for quiet while somebody types in it, and gives it back", () => {

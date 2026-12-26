@@ -40,6 +40,8 @@ export interface KeptOpenLeaf {
   node: GraphRiverNodeVm;
   place: { drive: DomainVm; id: string };
   path: readonly GraphRiverNodeVm[];
+  /** Resolved drive entry id once `LeafViewer` has read `locator.entry_id`. */
+  entryId?: string;
 }
 
 export function leafDraftKey(domain: string, entryId: string): string {
@@ -60,6 +62,7 @@ export interface LeafDraftsState {
   clearComments: (domain: string, entryId: string) => void;
   moveComments: (domain: string, fromEntryId: string, toEntryId: string, nodeId: string) => void;
   setOpenLeaf: (leaf: KeptOpenLeaf | null) => void;
+  setOpenLeafEntryId: (domain: string, nodeId: string, entryId: string) => void;
   renameOpenLeaf: (domain: string, nodeId: string, name: string) => void;
   /** Returns `openLeaf` while it still has a kept unsaved draft or unsaved comments. */
   restorableOpenLeaf: () => KeptOpenLeaf | null;
@@ -124,7 +127,33 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
       next[leafDraftKey(domain, toEntryId)] = { ...current, entryId: toEntryId, nodeId };
       return { comments: next };
     }),
-  setOpenLeaf: (openLeaf) => set({ openLeaf }),
+  setOpenLeaf: (openLeaf) =>
+    set((state) => {
+      if (
+        openLeaf !== null &&
+        openLeaf.entryId === undefined &&
+        state.openLeaf !== null &&
+        state.openLeaf.place.drive.domain === openLeaf.place.drive.domain &&
+        state.openLeaf.place.id === openLeaf.place.id &&
+        state.openLeaf.entryId !== undefined
+      ) {
+        return { openLeaf: { ...openLeaf, entryId: state.openLeaf.entryId } };
+      }
+      return { openLeaf };
+    }),
+  setOpenLeafEntryId: (domain, nodeId, entryId) =>
+    set((state) => {
+      const open = state.openLeaf;
+      if (
+        open === null ||
+        open.place.drive.domain !== domain ||
+        (open.place.id !== nodeId && open.node.id !== nodeId) ||
+        open.entryId === entryId
+      ) {
+        return state;
+      }
+      return { openLeaf: { ...open, entryId } };
+    }),
   renameOpenLeaf: (domain, nodeId, name) =>
     set((state) => {
       const open = state.openLeaf;

@@ -468,7 +468,14 @@ export function AppShell() {
                     activeView.id === RIVER_VIEW ? null : activeView.component === null ? (
                       <ChatsRoom />
                     ) : (
-                      viewPane(activeView.component)
+                      <>
+                        {viewPane(activeView.component)}
+                        {(activeView.documentArea === "beside" ||
+                          (activeView.documentArea === "beside-while-holding" &&
+                            anyPanelHolds)) && (
+                          <PanelStrip emptySentence={VIEW_PANEL_EMPTY_SENTENCES[activeView.id]} />
+                        )}
+                      </>
                     )
                   }
                 />

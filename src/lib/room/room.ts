@@ -17,10 +17,11 @@ export interface Rect {
 /** On the enlarged stone, with the river around it, or over all of the map. */
 export type RoomSize = "stone" | "full";
 
-/** A file of a drive, by its node there (`graphNodeOfEntry` says which node an entry has). */
+/** A file of a drive, by its graph node and/or its drive entry id. */
 export interface EntryRef {
   domain: string;
-  node: string;
+  node?: string;
+  entryId?: string;
 }
 
 /** Why a view is left. For `lock` nobody may be there: keep what can be kept and ask nothing. */

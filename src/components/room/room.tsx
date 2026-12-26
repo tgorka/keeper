@@ -25,7 +25,14 @@ import {
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
-import { type LeaveWhy, type Rect, type Room, RoomContext, type RoomSize } from "@/lib/room/room";
+import {
+  type EntryRef,
+  type LeaveWhy,
+  type Rect,
+  type Room,
+  RoomContext,
+  type RoomSize,
+} from "@/lib/room/room";
 import { chooseRoomSize, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
@@ -336,9 +343,12 @@ export default function RoomOverRiver(props: RoomProps) {
       },
       bar: () => {},
       place: () => {},
-      leadToOpen: ({ domain, node }: { domain: string; node: string }) => {
+      leadToOpen: ({ domain, node, entryId }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
-        if (open?.place.drive.domain !== domain || open.place.id !== node) return false;
+        if (open?.place.drive.domain !== domain) return false;
+        const matchesNode = node !== undefined && (open.place.id === node || open.node.id === node);
+        const matchesEntry = entryId !== undefined && open.entryId === entryId;
+        if (!matchesNode && !matchesEntry) return false;
         latest.current.onLeave("elsewhere");
         return true;
       },

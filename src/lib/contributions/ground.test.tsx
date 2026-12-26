@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { type ComponentType, useEffect, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/layout/app-shell";
+import { PANEL_STRIP_LABEL } from "@/components/layout/panel-strip";
 import { useKeptDraft } from "@/lib/kept-drafts";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { isQuiet } from "@/lib/quiet";
@@ -11,6 +12,7 @@ import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 import { Ground, VIEW_THINKS_MS } from "./ground";
@@ -105,6 +107,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   homeStore.getState().reset();
+  resetPanelsStoreForTest();
   primaryViewStore.setState({ view: "inbox" });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   // biome-ignore lint/suspicious/noDocumentCookie: clearing cookie state is this test's subject
@@ -188,6 +191,30 @@ describe("a view over the map", () => {
     expect(menu).toHaveAttribute("data-river-menu");
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     expect(menu).not.toHaveAttribute("data-river-menu");
+  });
+
+  it("mounts PanelStrip beside Files in Ground and widens the room when 2+ panels open", async () => {
+    render(<AppShell />);
+    go("journey");
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: PANEL_STRIP_LABEL })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "files", width: 648, height: 320 });
+
+    act(() => {
+      panelsStore.getState().setActiveTarget({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "a.md",
+      });
+      panelsStore.getState().openPanel({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "b.md",
+      });
+    });
+    await waitFor(() => expect(map.room?.width).toBe(780));
+    expect(map.mounts).toBe(1);
   });
 });
 
