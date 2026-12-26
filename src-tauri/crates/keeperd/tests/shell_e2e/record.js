@@ -20,6 +20,10 @@
       texts = [{ ...file, text: words }];
       await answer("window_unsaved_files_set", { names: [file.name] });
     },
+    // As another window does: keeper's question before a quit names only the main one's files.
+    hold: async ({ words }) => {
+      texts = [{ ...file, text: words }];
+    },
     // The window that comes instead stays: it finds the mark of this one.
     relaunch: async () => {
       if (localStorage.getItem("e2e.relaunched")) return "stays";

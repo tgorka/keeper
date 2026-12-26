@@ -579,6 +579,30 @@ fn a_link_that_hangs_starts_no_recording_after_a_stop() {
     rig.keeperd_ends();
 }
 
+/// The same, where what is recorded with is looked for: that goes on after the stop, and
+/// plays nothing.
+#[test]
+fn a_microphone_that_is_found_after_the_stop_is_not_heard() {
+    let Some(keeper) = keeper() else { return };
+    let ask = json!({"do": "ask_to_record"});
+    let mut rig = Rig::stalled(&keeper, "lookup", &steps(&[ask]));
+    let made = || files(&rig.recordings(), "manifest.json");
+    assert!(until(Duration::from_secs(60), || !made().is_empty()));
+    std::thread::sleep(Duration::from_secs(1));
+    rig.shell.signal("TERM");
+    let mut sound = Vec::new();
+    let ends = until(STOPPED_WITHIN, || {
+        sound.extend(files(&rig.recordings(), ".partial"));
+        gone(rig.shell.0)
+    });
+    assert!(ends);
+    assert_eq!(sound, Vec::<PathBuf>::new(), "it recorded");
+    assert_eq!(files(&rig.recordings(), ""), Vec::<PathBuf>::new());
+    let remembered = rig.home.data().join("unfinished-recordings");
+    assert_eq!(files(&remembered, ""), Vec::<PathBuf>::new());
+    rig.keeperd_ends();
+}
+
 /// A driver that breaks off says so, and is not taken for one that came through.
 #[test]
 fn a_recording_that_breaks_off_at_its_end_is_closed() {
@@ -665,6 +689,55 @@ fn a_quit_that_is_taken_back_leaves_everything_as_it_was() {
     rig.shell.signal("TERM");
     rig.window_ends_well();
     assert_eq!(rig.kept_words(), ["typed after that"]);
+    rig.keeperd_ends();
+}
+
+/// A person quits, and a window holds a text that nobody asked them about: it is kept.
+#[test]
+fn a_quit_keeps_what_nobody_was_asked_about() {
+    let Some(keeper) = keeper() else { return };
+    let hold = json!({"do": "hold", "words": TYPED});
+    let mut rig = Rig::new(&keeper, &steps(&[hold]));
+    rig.page("steps=done");
+    let display = Display::new();
+    for one in display.titled(rig.shell.0, "keeper") {
+        display.close(one);
+    }
+    rig.window_ends_well();
+    rig.the_text_is_kept();
+    rig.keeperd_ends();
+}
+
+/// The recorder of a session outlives the keeper that began it: the next one leaves the
+/// session alone, and finishes it in the same run once that recorder has ended.
+#[test]
+fn a_session_whose_recorder_still_writes_is_finished_when_that_ends() {
+    let Some(keeper) = keeper() else { return };
+    let mut rig = Rig::stalled(&keeper, "writer", &steps(&[record()]));
+    rig.records();
+    rig.shell.signal("KILL");
+    assert!(until(Duration::from_secs(5), || gone(rig.shell.0)));
+    rig.keeperd_ends();
+    let Rig { home, .. } = rig;
+    let locks = files(&home.data().join("unfinished-recordings"), ".lock");
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    let recorder = std::fs::File::options()
+        .write(true)
+        .open(&locks[0])
+        .unwrap();
+    recorder
+        .try_lock()
+        .expect("the killed keeper has it no more");
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    rig.page("steps=done");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(files(&rig.recordings(), ".partial").len(), 1, "as it was");
+    drop(recorder);
+    rig.the_start_finishes_it();
+    assert!(
+        until(Duration::from_secs(30), || !locks[0].exists()),
+        "it stays on the list"
+    );
     rig.keeperd_ends();
 }
 
