@@ -239,12 +239,14 @@ function Frame(props: OpenFileProps) {
   const tools = useSyncExternalStore(store.subscribe, () => store.said().tools ?? null);
   const modal = useSyncExternalStore(store.subscribe, () => store.said().modal === true);
   const busy = useSyncExternalStore(store.subscribe, () => store.said().busy === true);
-  const { want, setModal } = file;
+  const { want, setModal, setHidden } = file;
   useLayoutEffect(() => {
     // Again whenever it is put before the person anew, which starts on the stone.
     if (onlyFull && file.room === "stone") want("full");
   }, [onlyFull, file.room, want]);
   useLayoutEffect(() => setModal(modal), [modal, setModal]);
+  const hidden = !props.shown && !asking;
+  useLayoutEffect(() => setHidden(hidden), [hidden, setHidden]);
 
   const placed = useRef({ room: file.room, face: file.face });
   if (down.current || busy) {
@@ -374,7 +376,6 @@ function Frame(props: OpenFileProps) {
     </Suspense>
   );
   const Host = shell.FileWorkspace;
-  const hidden = !props.shown && !asking;
   return (
     <section
       ref={box}

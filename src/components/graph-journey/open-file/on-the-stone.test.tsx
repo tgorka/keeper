@@ -420,6 +420,42 @@ describe("an answer over an open file", () => {
     expect(box()).toHaveTextContent("Mine.");
     expect(question()).toBeNull();
   });
+
+  it("leaves the map to be pressed: a found row, and the cross that brings the file back as it was", async () => {
+    await atYear();
+    await open();
+    const was = viewer();
+    /** Pressed as a person does: nothing around it is out of reach. */
+    const press = (one: Element | null | undefined) => {
+      expect(one).toBeInstanceOf(HTMLElement);
+      expect(one?.closest("[inert], [aria-hidden='true']")).toBeNull();
+      fireEvent.click(one as HTMLElement);
+    };
+    const bar = screen.getByRole("searchbox");
+    fireEvent.focus(bar);
+    fireEvent.change(bar, { target: { value: "Winter" } });
+    const answer = () => document.querySelector("[data-search-answer]");
+    await waitFor(() => expect(answer()?.querySelector("[data-row]")).toBeTruthy());
+    expect(box()).toHaveAttribute("inert");
+    const found = answer()?.querySelector<HTMLElement>("[data-row]");
+    press(found);
+    await waitFor(() =>
+      expect(
+        answer()?.querySelector(`[data-row="${CSS.escape(found?.dataset.row ?? "")}"]`),
+      ).toHaveAttribute("aria-current", "true"),
+    );
+    press(document.querySelector('[aria-label="Clear search"]'));
+    await waitFor(() => expect(answer()).toBeNull());
+    // Whoever leaves the bar has the file in its place.
+    fireEvent.keyDown(document.activeElement ?? bar, { key: "Escape" });
+    await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+    expect(room()).toBe("stone");
+    expect(viewer()).toBe(was);
+    // The full room covers the map again, as before.
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(document.querySelector(".journey-body")).toHaveAttribute("inert");
+  });
 });
 
 describe("the conversation beside an open file", () => {
