@@ -10,7 +10,8 @@ import { join } from "node:path";
 const hq = process.env.HQ ?? "";
 const [fixture] = process.argv.slice(2);
 const adminUrl = process.env.E2E_PG_ADMIN_URL ?? "";
-if (hq === "" || fixture === undefined || adminUrl === "") throw new Error("HQ, E2E_PG_ADMIN_URL and a fixture file are needed");
+if (hq === "" || fixture === undefined || adminUrl === "")
+  throw new Error("HQ, E2E_PG_ADMIN_URL and a fixture file are needed");
 const lib = (name: string) => import(join(hq, "e2e/lib", name));
 const { provision, teardown } = await lib("postgres.ts");
 const { Server, Workdir } = await lib("processes.ts");
@@ -60,7 +61,11 @@ async function declareNames(url: string, person: { token: string; client: string
     description: null,
     properties,
   });
-  const apply = async (client: InstanceType<typeof RawClient>, ops: unknown[], context: unknown) => {
+  const apply = async (
+    client: InstanceType<typeof RawClient>,
+    ops: unknown[],
+    context: unknown,
+  ) => {
     const id = ulid();
     const params = { version: 1, request_id: id, context_id: context, payload: { ops } };
     const answer = await client.command("graph.apply", params, id);
