@@ -7,7 +7,9 @@
 //! - `{"id", "stop"}` ends the watch of that id;
 //! - `{"id", "state"}` tells how the replica stands;
 //! - `{"id", "close"}` has the server close the live file of that entry, whoever is on it: a core that
-//!   has not heard of the others yet does so, which no trial can time.
+//!   has not heard of the others yet does so, which no trial can time;
+//! - `{"id", "anew"}` loses the replica with all that waits in it and goes on over an empty one, as keeper
+//!   does when it opens a domain anew. The open pages and their drafts stay.
 //!
 //! As keeper does in the background, it brings home what an earlier process still owed its live pages,
 //! unless `KEEPERBOOK_SETTLE=0`.
@@ -24,7 +26,7 @@ use std::error::Error;
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_core::Stream as _;
@@ -48,15 +50,55 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// The least time between two looks for unsent work of live pages, as in keeper-daemon.
 const DRAFTS_EVERY: Duration = Duration::from_secs(2);
 
+/// The replica this core is over, and how to have another in its place.
+struct Held {
+    server: String,
+    path: PathBuf,
+    spec: ReplicaSpec,
+    source: Mutex<Source>,
+    pages: Arc<LiveRegistry>,
+}
+
+impl Held {
+    fn source(&self) -> Source {
+        let source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
+        source.clone()
+    }
+
+    fn replica(&self) -> Arc<dyn Replica> {
+        self.source().replica
+    }
+
+    fn anew(&self) -> Result<(), Failure> {
+        let mut source = self.source();
+        source.replica.close();
+        source.replica.join();
+        for beside in ["", "-wal", "-shm"] {
+            let mut path = self.path.clone().into_os_string();
+            path.push(beside);
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
+        }
+        source.replica = Arc::new(SyncularReplica::open(self.spec.clone())?);
+        *self.source.lock().unwrap_or_else(PoisonError::into_inner) = source.clone();
+        self.pages.hold(&self.server, &[source]);
+        Ok(())
+    }
+}
+
 struct Core {
     local: LocalDispatcher,
-    replica: Arc<dyn Replica>,
+    held: Arc<Held>,
 }
 
 /// What keeper-daemon's `settle_drafts` does for the domains it holds.
-fn settle_drafts(replica: Arc<dyn Replica>, layout: Layout, open: Opener) {
+fn settle_drafts(held: Arc<Held>, layout: Layout, open: Opener) {
     std::thread::spawn(move || loop {
-        if any_kept(&layout) && replica.state().link == LinkState::Connected {
+        if any_kept(&layout) && held.replica().state().link == LinkState::Connected {
             // Said on the error output, which a trial keeps beside what page and core said.
             eprintln!("settling begins");
             let from = std::time::Instant::now();
@@ -75,7 +117,7 @@ struct Transfers {
     domain: String,
     token: String,
     plans: PathBuf,
-    made: std::sync::Mutex<Option<Arc<dyn ScopedFileTransfer>>>,
+    made: Mutex<Option<Arc<dyn ScopedFileTransfer>>>,
 }
 
 impl Transfers {
@@ -112,9 +154,10 @@ fn open(args: &[String]) -> Result<Core, Failure> {
     std::fs::create_dir_all(dir)?;
     let layout = Layout::under(&dir.join("files"));
     std::fs::create_dir_all(&layout.plans_dir)?;
-    let replica: Arc<dyn Replica> = Arc::new(SyncularReplica::open(ReplicaSpec {
+    let path = dir.join("replica.sqlite");
+    let spec = ReplicaSpec {
         database: domain.clone(),
-        path: dir.join("replica.sqlite"),
+        path: path.clone(),
         client_id: Some(client.clone()),
         link: Some(Link {
             base_url: format!("{server}/{domain}"),
@@ -123,24 +166,32 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         }),
         units: units(domain, actor, client),
         watch_presence: None,
-    })?);
+    };
     let source = Source {
         database: domain.clone(),
-        replica: Arc::clone(&replica),
+        replica: Arc::new(SyncularReplica::open(spec.clone())?),
         actor: actor.clone(),
         client: client.clone(),
     };
+    let pages = Arc::new(LiveRegistry::default());
+    let held = Arc::new(Held {
+        server: server.clone(),
+        path,
+        spec,
+        source: Mutex::new(source),
+        pages: Arc::clone(&pages),
+    });
     let transfers = Transfers {
         server: server.clone(),
         domain: domain.clone(),
         token,
         plans: layout.plans_dir.clone(),
-        made: std::sync::Mutex::default(),
+        made: Mutex::default(),
     };
-    let at = server.clone();
+    let (at, over) = (server.clone(), Arc::clone(&held));
     let drafts = layout.clone();
     let open: Opener = Arc::new(move || {
-        let files = Files::new(&at, source.clone(), transfers.get()?, &layout)
+        let files = Files::new(&at, over.source(), transfers.get()?, &layout)
             .map_err(|error| error.to_string())?;
         files
             .subscribe_drives()
@@ -148,14 +199,14 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         Ok(files)
     });
     if std::env::var("KEEPERBOOK_SETTLE").as_deref() != Ok("0") {
-        settle_drafts(Arc::clone(&replica), drafts, Arc::clone(&open));
+        settle_drafts(Arc::clone(&held), drafts, Arc::clone(&open));
     }
     let module = FilesModule::new(vec![FilesBinding {
         server: server.clone(),
         domain: domain.clone(),
         open,
     }])
-    .over_live(Arc::new(LiveRegistry::default()))
+    .over_live(pages)
     .editing();
     let info = keeper_runtime::AppInfo {
         version: "0.0.0".to_owned(),
@@ -166,7 +217,7 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         reserved_actions: Vec::new(),
     };
     let (_, local) = Runtime::build(info, vec![Arc::new(module)])?;
-    Ok(Core { local, replica })
+    Ok(Core { local, held })
 }
 
 fn answer(id: &Value, reply: Reply) -> Value {
@@ -254,7 +305,7 @@ async fn serve(core: Core) -> Result<(), Failure> {
                 watch.abort();
             }
         } else if let Some(entry) = ask["close"].as_str().map(str::to_owned) {
-            let replica = Arc::clone(&core.replica);
+            let replica = core.held.replica();
             tokio::task::spawn_blocking(move || {
                 let request = ulid::Ulid::new().to_string();
                 let command = json!({
@@ -268,8 +319,18 @@ async fn serve(core: Core) -> Result<(), Failure> {
                     Err(error) => json!({"id": id, "error": {"code": "close", "message": error.to_string()}}),
                 });
             });
+        } else if ask.get("anew").is_some() {
+            let held = Arc::clone(&core.held);
+            tokio::task::spawn_blocking(move || {
+                let _ = out.send(match held.anew() {
+                    Ok(()) => json!({"id": id, "value": true}),
+                    Err(error) => {
+                        json!({"id": id, "error": {"code": "anew", "message": error.to_string()}})
+                    }
+                });
+            });
         } else {
-            let state = core.replica.state();
+            let state = core.held.replica().state();
             let told = json!({"link": format!("{:?}", state.link), "pending": state.outbox});
             out.send(json!({"id": id, "value": told}))?;
         }
