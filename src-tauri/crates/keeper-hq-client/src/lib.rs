@@ -1588,15 +1588,11 @@ impl Hq {
                 }
             }
             .map(|authorization| {
-                // Whether this device may read less than it might until now.
-                let less = authorization.removed
-                    || (inner.authorization.open.iter())
-                        .any(|name| !authorization.open.contains(name));
                 (
                     server,
                     pairing,
                     authorization,
-                    less,
+                    inner.authorization.open.clone(),
                     must_drain,
                     departing_names,
                     found_set,
@@ -1608,7 +1604,7 @@ impl Hq {
             server,
             pairing,
             mut authorization,
-            less,
+            prev_open,
             must_drain,
             departing_names,
             found_set,
@@ -1714,6 +1710,12 @@ impl Hq {
                 }
             }
         }
+        // Recompute `less` AFTER Step B1 may have removed deferred or
+        // unreadable-state domains from `authorization.open`.
+        let less = authorization.removed
+            || prev_open
+                .iter()
+                .any(|name| !authorization.open.contains(name));
         // On the disk before anything here acts upon it: a process killed in
         // between must not read by the word before, at its next start without
         // the server (`Hq::domain_here`). `keep` always drops an obsolete
@@ -2881,7 +2883,7 @@ impl Hq {
                 (false, None)
             }
         };
-        let mut merged = disk_stale;
+        let mut merged = disk_stale.clone();
         match mem_state {
             Some(WaitingStaleState::Unreadable) => {
                 authorization.open.clear();
@@ -2901,9 +2903,6 @@ impl Hq {
             .filter(|name| merged.is_stale(name, actor_id))
             .cloned()
             .collect();
-        if to_drain.is_empty() {
-            return;
-        }
         let mut cleared = Vec::new();
         let mut deferred = Vec::new();
         for name in &to_drain {
@@ -2924,11 +2923,11 @@ impl Hq {
                 }
             }
         }
-        if !cleared.is_empty() {
-            let mut updated = merged.clone();
-            for name in &cleared {
-                updated.clear(name, actor_id);
-            }
+        let mut updated = merged;
+        for name in &cleared {
+            updated.clear(name, actor_id);
+        }
+        if updated != disk_stale {
             match updated.save(data_dir, server) {
                 Ok(()) => {
                     if same_server {
