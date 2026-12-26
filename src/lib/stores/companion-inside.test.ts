@@ -6,6 +6,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "./capabilities";
 import {
   bringBack,
   COMPANION_VIEW,
+  chooseWindow,
   companionInsideStore,
   detachCompanion,
   followCompanionInside,
@@ -258,6 +259,60 @@ describe("what goes wrong", () => {
       threadId: null,
       environmentId: null,
     });
+  });
+});
+
+describe("presses on the separate window while another is on its way", () => {
+  const ASLEEP = { code: "UNAVAILABLE", reason: "asleep", message: "Asleep.", retryable: true };
+  /** Presses in this order, each answered after its own time; what then stands, here and kept. */
+  const pressed = async (...answers: [ms: number, opened: boolean | "refused"][]) => {
+    await Promise.allSettled(
+      answers.map(([ms, opened]) =>
+        chooseWindow(async () => {
+          await new Promise((done) => setTimeout(done, ms));
+          if (opened === "refused") throw ASLEEP;
+          return opened;
+        }),
+      ),
+    );
+    const kept = document.cookie.includes("window%3A1");
+    expect(kept).toBe(state().window);
+    return state().window;
+  };
+
+  it("leave the last confirmed choice when all of them were refused", async () => {
+    await follow();
+    expect(await pressed([5, "refused"], [10, "refused"])).toBe(false);
+    expect(await pressed([10, "refused"], [5, "refused"])).toBe(false);
+    expect(await pressed([5, false], [10, false], [1, "refused"])).toBe(false);
+    // So the next conversation opens here, as the last one did.
+    await openCompanion({ threadId: "t-1" });
+    expect(windows).toEqual([]);
+  });
+
+  it("choose the window when one of them opened, whichever was answered last", async () => {
+    await follow();
+    expect(await pressed([5, true], [10, "refused"])).toBe(true);
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    expect(await pressed([10, true], [5, "refused"])).toBe(true);
+    // Confirmed once, a refusal takes nothing back.
+    expect(await pressed([5, "refused"], [1, "refused"])).toBe(true);
+  });
+
+  it("give way to a press that chose here meanwhile", async () => {
+    await follow();
+    const late = pressed([20, true], [15, "refused"]);
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    expect(await late).toBe(false);
+  });
+
+  it("know what an earlier run of keeper kept", async () => {
+    await follow();
+    expect(await pressed([1, true])).toBe(true);
+    stop();
+    resetCompanionInsideForTest();
+    await follow();
+    expect(await pressed([5, "refused"], [10, "refused"])).toBe(true);
   });
 });
 

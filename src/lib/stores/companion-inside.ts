@@ -119,32 +119,39 @@ export function useOpensHere(): boolean {
 export const companionWhere = (): CompanionWhere =>
   opensHere() && !getState().window ? "here" : "window";
 
-let choices = 0;
+/** Whether the separate window was the last choice that came to something: what a refusal goes back to. */
+let confirmed = false;
+/** The presses on the separate window that are not answered yet. */
+const asked = new Set<symbol>();
 
-/** A press chose the view here: that stands for the next one. */
+/** A press chose the view here: that stands for the next one, whatever is still on its way. */
 function chooseHere(): void {
-  choices += 1;
+  asked.clear();
+  confirmed = false;
   keep({ window: false });
 }
 
 /**
  * A press chose the separate window, which `open` opens. It counts from the press on: the shell may have
  * to stop the view here first, and what is here must not ask for the conversation back meanwhile. It is
- * kept for the next press only once the window opened; else what was before counts again.
+ * kept for the next press only once a window opened. When every press was refused the last confirmed
+ * choice counts again, not what stood at the press: that may be another one's that came to nothing.
  */
 export async function chooseWindow(open: () => Promise<boolean>): Promise<boolean> {
   if (!opensHere()) return await open();
-  choices += 1;
-  const mine = choices;
-  const { window: before } = getState();
+  const mine = Symbol("press");
+  asked.add(mine);
   setState({ window: true });
   let opened = false;
   try {
     opened = await open();
     return opened;
   } finally {
-    // A later choice stands.
-    if (mine === choices) keep({ window: opened || before });
+    // Gone already, it was overruled by a press that chose here.
+    if (asked.delete(mine)) {
+      confirmed ||= opened;
+      if (asked.size === 0) keep({ window: confirmed });
+    }
   }
 }
 
@@ -374,6 +381,7 @@ export function followCompanionInside(): () => void {
   let heard = false;
   let off = () => {};
   const kept = readFoldFlags(readCookies(), COMPANION_COOKIE, KEPT, FRESH);
+  confirmed = kept.window;
   setState({ main: true, ...kept });
   const hear = (vm: CompanionInsideVm) => {
     if (!live) return;
@@ -417,5 +425,7 @@ export function followCompanionInside(): () => void {
 /** Test-only: as a window that has heard nothing. */
 export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore> = {}): void {
   turn += 1;
+  asked.clear();
+  confirmed = state.window ?? false;
   setState({ ...START, ...state });
 }
