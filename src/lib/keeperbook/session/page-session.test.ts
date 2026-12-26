@@ -538,6 +538,19 @@ describe("what a page may not or cannot do", () => {
     expect(again.state.notice).toBe("deleted");
   });
 
+  it("deleted while somebody only reads it: says that, and nothing of changes of theirs", async () => {
+    drive.role = "reader";
+    const session = await open();
+    await pass(0);
+    expect(session.state.writable).toBe(false);
+    drive.files.delete("p1");
+    drive.follow("p1", { kind: "closed" });
+    drive.live.delete("p1");
+    await pass(TIMES.look + 2_000);
+    expect(session.state).toMatchObject({ notice: "deleted", message: "This page was deleted." });
+    expect(session.model.text).toBe(first);
+  });
+
   it("no such drive on this device: says it in one sentence and keeps all", async () => {
     const session = await open();
     await pass(0);

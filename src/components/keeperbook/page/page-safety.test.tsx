@@ -106,7 +106,7 @@ describe("what is safe to leave", () => {
   });
 
   it("tells whoever is only shown the page nothing that is for whoever writes", () => {
-    const { session } = open([], { onNewPage: undefined });
+    const { session } = open([], { reading: true });
     for (const notice of ["nearly_full", "full", "busy", "too_large", "role_lost"] as const) {
       act(() => session.tell({ writable: false, save: "read_only", notice }));
       for (const name of ["New page", "Continue on a new page", "Keep writing", "Save a copy"]) {

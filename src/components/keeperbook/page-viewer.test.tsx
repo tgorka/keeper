@@ -1,5 +1,5 @@
 /** A page opens as a page from every door (K3-REQ-04), and says one sentence where it cannot. */
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
@@ -83,6 +83,10 @@ it("an older version is shown and joins nothing", async () => {
   expect(screen.getByRole("button", { name: "Rename page, One" })).toBeDisabled();
   // The viewer around it has the way out.
   expect(screen.queryByRole("button", { name: "Shelf" })).toBeNull();
+  // Nothing is made of it, or beside it.
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  expect(await screen.findByRole("button", { name: "Page contents" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
   expect(drive.count("files.live_join")).toBe(0);
 });
 

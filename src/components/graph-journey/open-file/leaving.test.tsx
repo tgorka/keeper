@@ -82,7 +82,7 @@ function core(live: boolean) {
 
 async function opened(live = false) {
   core(live);
-  const store = createFrameStore({ requestRoom() {}, openFile() {} });
+  const store = createFrameStore({ requestRoom() {}, openFile() {}, ask: (go) => go() });
   store.put({ room: "stone", rooms: ["stone", "full"], bar: true });
   const { node } = riverViewNode({
     target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },

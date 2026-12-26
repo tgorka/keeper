@@ -6,7 +6,7 @@ import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
 import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 
-const shell = vi.hoisted(() => ({ drive: null as unknown, phone: false }));
+const shell = vi.hoisted(() => ({ drive: null as unknown, phone: false, writable: true }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/hooks/use-shell-layout", () => ({
   useShellLayout: () => ({ phone: shell.phone, split: false, tablet: false }),
@@ -19,7 +19,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
     filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
     filesReadonlyRoots: async () => [
-      { domain: "alpha", drive: "main", write: { writable: true, reason: null } },
+      { domain: "alpha", drive: "main", write: { writable: shell.writable, reason: null } },
     ],
   };
 });
@@ -47,6 +47,7 @@ beforeEach(async () => {
   // The window's one shelf is made anew for each drive.
   vi.resetModules();
   shell.phone = false;
+  shell.writable = true;
   drive = new FakeDrive();
   shell.drive = drive;
   for (const at of ["wiki", "wiki/notebooks", WORK]) drive.folders.add(at);
@@ -236,4 +237,98 @@ it("switches day and night on the shelf, and the page follows", async () => {
   await openOne();
   fireEvent.click(screen.getByRole("button", { name: "Light paper" }));
   expect(document.documentElement).not.toHaveClass("dark");
+});
+
+it("in the frame of a file a new page is the frame's to open, once it is made and this one may go", async () => {
+  await show();
+  cleanup();
+  const { PageView } = await import("./page-view");
+  const { StandIn, StandInFrame } = await import("./page/test/stand-in-frame");
+  const frame = new StandIn();
+  const location = { ...TARGET, entryId: "p1", title: "One" };
+  render(
+    <StandInFrame frame={frame}>
+      <PageView location={location} fileFrame={frame} />
+    </StandInFrame>,
+  );
+  await waitFor(() => expect(frame.said?.title?.text).toBe("One"));
+  await waitFor(() => expect(frame.control("new-page")).toBeDefined());
+  await act(async () => frame.control("new-page")?.run(document.body));
+  await waitFor(() => expect(frame.opened).toHaveLength(1));
+  expect(frame.opened[0]).toMatchObject({
+    ...TARGET,
+    drive: "main",
+    // A page that a test before this one left waiting on this device has the first number.
+    name: expect.stringMatching(/^Untitled \d+\.page\.html$/),
+  });
+  // This page stays until the frame has the other one.
+  expect(frame.said?.title?.text).toBe("One");
+});
+
+/** The page `entryId` as another surface of keeper has it, and what its More offers once the page knows its notebook. */
+async function offered(entryId: string, more: object = {}) {
+  await show();
+  cleanup();
+  const { PageView } = await import("./page-view");
+  const onOpen = vi.fn();
+  render(<PageView location={{ ...TARGET, entryId, title: "One" }} onOpen={onOpen} {...more} />);
+  await screen.findByText(/^Words on it/);
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  await screen.findByRole("button", { name: "Page contents" });
+  return { onOpen, newPage: screen.queryByRole("button", { name: "New page" }) };
+}
+const LOOSE = "wiki/One.page.html";
+const loose = () =>
+  drive.file("loose", LOOSE, page([band("b1", words("t1", "Words on it"))], "One"));
+
+it("offers New page beside a page that may only be read, in the same notebook", async () => {
+  // As Files opens it, with a reason of its own not to write in this file.
+  const { onOpen, newPage } = await offered("p1", { readOnly: true });
+  expect(screen.getByRole("button", { name: "Eraser" })).toBeDisabled();
+  fireEvent.click(newPage as HTMLElement);
+  await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(paths().some((one) => /^wiki\/notebooks\/Work\/Untitled/.test(one))).toBe(true),
+  );
+});
+
+it.each([
+  ["whose notebook may only be read", "p1"],
+  ["in no notebook, on a drive that may only be read", "loose"],
+])("offers none beside a page %s, and makes none in another notebook", async (_, entryId) => {
+  shell.writable = false;
+  loose();
+  expect((await offered(entryId)).newPage).toBeNull();
+});
+
+it("makes a page beside one in no notebook where the shelf chooses, and says in which", async () => {
+  loose();
+  const { onOpen, newPage } = await offered("loose");
+  fireEvent.click(newPage as HTMLElement);
+  await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(paths().filter((one) => one.includes("Untitled"))).toEqual([
+      expect.stringMatching(/^wiki\/notebooks\/Work\/Untitled \d+\.page\.html$/),
+    ]),
+  );
+  cleanup();
+  const { PageView } = await import("./page-view");
+  render(<PageView location={onOpen.mock.calls[0][0]} onBack={() => {}} />);
+  expect(await screen.findByText("Work")).toBeInTheDocument();
+});
+
+it("makes none when the right went after it was offered", async () => {
+  const { onOpen, newPage } = await offered("p1");
+  const before = paths();
+  shell.writable = false;
+  fireEvent.click(newPage as HTMLElement);
+  expect(await screen.findByText(/^That did not work/)).toBeInTheDocument();
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(paths()).toEqual(before);
+});
+
+it("makes nothing of a page that is only shown", async () => {
+  expect((await offered("p1", { shown: true })).newPage).toBeNull();
+  expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
 });

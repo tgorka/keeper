@@ -9,6 +9,7 @@ import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
+import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
@@ -180,6 +181,7 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   nodeOfEntry: async (domain, entryId) =>
     (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
+  keeperbook: riverParts,
   playsMedia: true,
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
@@ -256,6 +258,8 @@ const detachedJourneyShell: JourneyShell = {
   pickFolder: undefined,
   openLink: undefined,
   nodeOfEntry: undefined,
+  // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
+  keeperbook: undefined,
   playsMedia: undefined,
   closeWindow: journeyClose,
   pictures: { read: readFile },

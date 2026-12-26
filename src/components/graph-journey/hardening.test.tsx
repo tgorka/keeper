@@ -31,13 +31,13 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
-import { RIVER_MENU } from "./pressed";
+import { FACE_FILTER, RIVER_MENU } from "./pressed";
 import RiverView from "./river-view";
 
 const TARGET = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
-beforeAll(() => RIVER_MENU.load());
+beforeAll(() => Promise.all([RIVER_MENU.load(), FACE_FILTER.load()]));
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport(options);
