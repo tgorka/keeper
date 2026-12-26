@@ -13,8 +13,8 @@ use futures_core::Stream;
 use keeper_files_api::catalogue::DomainTarget;
 use keeper_files_api::live_file::{
     refusal_sentence, LiveCheckpointInput, LiveEditInput, LiveFollowEvent, LiveFollowInput,
-    LiveJoinAnswer, LiveJoinInput, LiveLeaveInput, LivePresenceAnswer, LivePresenceInput,
-    LiveUndoAnswer, LiveUndoInput, LiveUnsavedDraft,
+    LiveJoinAnswer, LiveJoinInput, LiveJoinStatus, LiveLeaveInput, LivePresenceAnswer,
+    LivePresenceInput, LiveUndoAnswer, LiveUndoInput, LiveUnsavedDraft,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::{
@@ -129,6 +129,13 @@ impl LiveRegistry {
             if let Some(windows) = windows.flatten() {
                 session.set_windows(windows);
                 if let Some(answer) = session.join_again(unsaved.clone()) {
+                    if answer.status == LiveJoinStatus::TooLarge {
+                        // This window goes on alone; the others keep the page.
+                        let gone = |open: &mut Open| open.windows = open.windows.saturating_sub(1);
+                        if let Some(windows) = self.count(&key, &there, gone) {
+                            session.set_windows(windows);
+                        }
+                    }
                     return answer;
                 }
             }

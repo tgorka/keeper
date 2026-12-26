@@ -3747,3 +3747,109 @@ async fn a_window_that_follows_late_is_counted_again() {
     core.leave().await;
     assert_eq!(core.live.open(), 0);
 }
+
+/// Offline, two edits within a second, and the process is killed without a word. The outbox has both,
+/// but the file is another opening by the time they are sent, and there only a draft brings them.
+#[test]
+fn two_edits_within_a_second_are_both_kept_when_the_process_is_killed() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "FIRST");
+    append(&page, "SECOND");
+    assert!(tablet.keeps_a_draft());
+    let writes = page
+        .lock()
+        .expect("session")
+        .source()
+        .replica
+        .row_writes("files_live", PAGE, None)
+        .expect("outbox");
+    assert_eq!(writes.pending.len(), 2);
+    kill(page, files);
+    reap(&server);
+    let theirs_files = other.start(&server);
+    let _theirs = open(&theirs_files);
+    server.set_offline(&tablet.token, false);
+    let source = tablet.source(&server);
+    until("old edits answered", || {
+        source.replica.sync_now();
+        source
+            .replica
+            .row_writes("files_live", PAGE, None)
+            .is_ok_and(|writes| writes.pending.is_empty())
+    });
+    let files = tablet.over(source);
+    let page = open(&files);
+    until("first arrived", || {
+        tick(&page);
+        server.live_text(PAGE).is_some_and(|s| s.contains("FIRST")) && !tablet.keeps_a_draft()
+    });
+    assert!(
+        text(&page).contains("SECOND"),
+        "page {:?}, server {:?}",
+        text(&page),
+        server.live_text(PAGE)
+    );
+}
+
+/// The words are here, and the folder of drafts can be written: that is all a draft takes.
+#[test]
+fn a_draft_is_kept_though_the_outbox_cannot_be_read() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let files = tablet.over(source);
+    let page = open(&files);
+    faults.no_writes.store(true, Ordering::SeqCst);
+    faults.no_outbox.store(true, Ordering::SeqCst);
+    append(&page, "owes");
+    page.lock().expect("session").suspend();
+    assert!(
+        tablet.keeps_a_draft(),
+        "no draft though files directory writable"
+    );
+}
+
+/// Words handed over to a live page make it larger than one may be: whoever has them hears that they
+/// did not go in, and keeps them.
+#[test]
+fn words_handed_over_that_do_not_fit_are_refused_aloud() {
+    let server = LiveTestServer::start("alpha");
+    let other_text = format!("other\n{}", NOTE);
+    server.add_file(PAGE, &other_text);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let mine = format!(
+        "{NOTE}{}",
+        "Z".repeat(FILES_LIVE_LIMITS.max_bytes - NOTE.len())
+    );
+    let hand_over = |files: &Files| {
+        let unsaved = LiveUnsavedDraft {
+            base_text: NOTE.to_owned(),
+            draft_text: mine.clone(),
+        };
+        let (answer, page) = files.join_live(PAGE, Some(unsaved), Duration::ZERO);
+        assert_eq!(answer.status, LiveJoinStatus::TooLarge);
+        assert!(answer.message.is_some() && answer.text.is_none());
+        assert!(page.is_none());
+    };
+    hand_over(&files);
+    // Nor by a window that finds the page open: whoever has it goes on, with none of those words.
+    let page = open(&files);
+    let answer = page
+        .lock()
+        .expect("session")
+        .join_again(Some(LiveUnsavedDraft {
+            base_text: NOTE.to_owned(),
+            draft_text: mine.clone(),
+        }))
+        .expect("an answer");
+    assert_eq!(answer.status, LiveJoinStatus::TooLarge);
+    assert_eq!(text(&page), other_text);
+    append(&page, "and on");
+    assert!(text(&page).contains("and on"));
+}

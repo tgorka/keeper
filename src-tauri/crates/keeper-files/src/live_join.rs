@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
-    live_key_for, LiveJoinAnswer, LiveUnsavedDraft, FILES_LIVE_LIMITS, SERVER_QUERY_LIVE_STATUS,
+    live_key_for, LiveJoinAnswer, LiveJoinStatus, LiveUnsavedDraft, FILES_LIVE_LIMITS,
+    SERVER_QUERY_LIVE_STATUS,
 };
 use keeper_ports::Delivery;
 use serde_json::{json, Value};
@@ -164,7 +165,9 @@ impl Files {
         if !Arc::ptr_eq(&open.source().replica, &self.source.replica) {
             return None;
         }
-        let answer = open.join_again(unsaved.clone())?;
+        let answer = open
+            .join_again(unsaved.clone())
+            .filter(|answer| answer.status != LiveJoinStatus::TooLarge)?;
         open.coalesce_for(coalesce_window);
         drop(open);
         self.open_live()

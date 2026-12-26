@@ -1716,6 +1716,19 @@ const SAVE_MISSED_MS: i64 = FILES_LIVE_LIMITS.checkpoint_interval_ms as i64 * 5 
 /// How often at most what the server lacks, and the outbox does not have, is handed over again.
 const SEND_AGAIN_EVERY: Duration = Duration::from_secs(5);
 
+/// When a draft of what is owed is written ([`LiveSession::keep_owed`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Whatever stands: the process may end, or a file waits for it.
+    Now,
+    /// An edit went into the outbox. It is written with each of them that does not arrive at once:
+    /// the outbox alone brings an edit into its own opening only, and the process may be killed
+    /// without a word before the next one.
+    Flushed,
+    /// At a look at the row, which is many times a second.
+    Looking,
+}
+
 /// How many edits on their way are told apart. Of more, the last ones count as one.
 const SENT_KEPT: usize = 64;
 
@@ -2483,7 +2496,9 @@ impl LiveSession {
                     let splices =
                         merge_texts(page, &draft.base_text, &draft.draft_text, &server_text);
                     if !splices.is_empty() {
-                        let _ = session.edit(&splices, true);
+                        if !session.edit(&splices, true).accepted {
+                            return (session.hand_over_refused(), None);
+                        }
                         session.doc.stop_undo_capture();
                     }
                 }
@@ -2612,9 +2627,9 @@ impl LiveSession {
         // From here it is a draft of this opening and of what is known of it now, on the disk
         // before anything is sent. Taken over once more as it was, it would be compared with what
         // others have made of the text by then, also for what this opening's row has already.
-        self.keep_owed(true);
+        self.keep_owed(Keep::Now);
         let _ = self.push(standing);
-        self.keep_owed(false);
+        self.keep_owed(Keep::Looking);
     }
 
     /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
@@ -2630,7 +2645,7 @@ impl LiveSession {
             return false;
         }
         let pushed = self.push(Vec::new());
-        let kept = self.keep_owed(true);
+        let kept = self.keep_owed(Keep::Now);
         // Too large to be sent: it does not wait to be sent again either.
         kept && (pushed.is_ok() || self.pending_local_edits)
     }
@@ -2720,7 +2735,7 @@ impl LiveSession {
     /// the server has not taken is kept as a draft, both on the disk when this returns.
     pub fn suspend(&mut self) {
         let _ = self.push(Vec::new());
-        self.keep_owed(true);
+        self.keep_owed(Keep::Now);
     }
 
     /// The app is in front again. The server may have closed the file meanwhile, and nobody
@@ -2744,7 +2759,7 @@ impl LiveSession {
     /// written of a domain that may just have been left: the draft from before stays, or went
     /// with the domain.
     pub fn end(&mut self) {
-        self.keep_owed(true);
+        self.keep_owed(Keep::Now);
         self.closed = true;
     }
 
@@ -2798,21 +2813,10 @@ impl LiveSession {
         }
     }
 
-    /// Keep a draft of what the server has not taken, and let go of it once it has. While the
-    /// connection stands an edit arrives within moments, so nothing is written for it; `now`
-    /// writes it whatever stands. `true`: nothing is owed, or a draft of this very text is on the
-    /// disk.
-    fn keep_owed(&mut self, now: bool) -> bool {
+    /// Keep a draft of what the server has not taken, and let go of it once it has. `true`: nothing
+    /// is owed, or a draft of this very text is on the disk.
+    fn keep_owed(&mut self, when: Keep) -> bool {
         let Some(drafts) = self.drafts.clone() else {
-            return false;
-        };
-        // Read, not counted as none when it cannot be: a draft goes only once nothing is owed.
-        let replica = &self.source.replica;
-        // In the order a commit goes, so that none slips by between the two.
-        let (Ok(writes), Ok(unheard)) = (
-            replica.row_writes(LIVE_TABLE, &self.entry_id, None),
-            replica.row_unheard(LIVE_TABLE, &self.entry_id),
-        ) else {
             return false;
         };
         // It goes on one ground alone: the server's document has every letter of this one.
@@ -2824,31 +2828,35 @@ impl LiveSession {
             }
             return true;
         }
-        let mut owed: Vec<String> = unheard
-            .into_iter()
-            .chain(writes.pending)
-            .chain(
-                writes
-                    .refused
-                    .into_iter()
-                    .map(|refusal| refusal.commit_id)
-                    .filter(|commit| !self.handled_refused_commits.contains(commit)),
-            )
-            .collect();
-        for edit in &self.sent {
-            if !owed.contains(&edit.commit) {
-                owed.push(edit.commit.clone());
-            }
-        }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
-        if !now {
+        if when != Keep::Now {
             let arriving = self.source.replica.state().link == LinkState::Connected
                 && since.elapsed() < OWED_GRACE;
             let fresh = self.draft_kept.is_some_and(|(version, at)| {
-                version == self.doc_version || at.elapsed() < DRAFT_EVERY
+                version == self.doc_version || (when == Keep::Looking && at.elapsed() < DRAFT_EVERY)
             });
             if arriving || fresh {
                 return false;
+            }
+        }
+        // The words are kept whether or not the outbox can be read: without it only the commits
+        // known here are named.
+        let replica = &self.source.replica;
+        let mut owed: Vec<String> = Vec::new();
+        // In the order a commit goes, so that none slips by between the two.
+        if let Ok(writes) = replica.row_writes(LIVE_TABLE, &self.entry_id, None) {
+            let refused = writes.refused.into_iter().map(|refusal| refusal.commit_id);
+            owed.extend(refused.filter(|commit| !self.handled_refused_commits.contains(commit)));
+            owed.extend(writes.pending);
+        }
+        owed.extend(
+            replica
+                .row_unheard(LIVE_TABLE, &self.entry_id)
+                .unwrap_or_default(),
+        );
+        for edit in &self.sent {
+            if !owed.contains(&edit.commit) {
+                owed.push(edit.commit.clone());
             }
         }
         let draft = LiveDraft {
@@ -3154,11 +3162,35 @@ impl LiveSession {
             let current = self.doc.text();
             let splices = merge_texts(self.page, &draft.base_text, &draft.draft_text, &current);
             if !splices.is_empty() {
-                let _ = self.edit(&splices, true);
+                if !self.edit(&splices, true).accepted {
+                    return Some(self.hand_over_refused());
+                }
                 self.doc.stop_undo_capture();
             }
         }
         Some(self.join_answer())
+    }
+
+    /// The words handed over with the question to join did not go in: with them the file is larger
+    /// than a live one may be. Not live, so whoever asked keeps them and goes on alone.
+    fn hand_over_refused(&self) -> LiveJoinAnswer {
+        LiveJoinAnswer {
+            status: LiveJoinStatus::TooLarge,
+            role: LiveRole::None,
+            live_key: None,
+            text: None,
+            base_revision: None,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            peers: Vec::new(),
+            doc_version: 0,
+            applied: BTreeMap::new(),
+            holds: None,
+            opening: None,
+            message: Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned()),
+            ..self.join_answer()
+        }
     }
 
     /// One of several windows leaves: the others keep the page, and it takes the text with it.
@@ -3603,7 +3635,7 @@ impl LiveSession {
     /// the Syncular outbox as a sparse `files_live` CRDT patch (`{ id, crdt }`, no `base_version`).
     pub fn flush_now(&mut self) -> Result<usize, String> {
         let pushed = self.push(Vec::new());
-        self.keep_owed(false);
+        self.keep_owed(Keep::Flushed);
         pushed
     }
 
@@ -4168,7 +4200,7 @@ impl LiveSession {
         } else {
             self.message = None;
         }
-        self.keep_owed(false);
+        self.keep_owed(Keep::Looking);
 
         LiveSyncSnapshot {
             doc_version: self.doc_version,
@@ -4302,7 +4334,7 @@ impl LiveSession {
         if !splices.is_empty() || self.draft_kept.is_some() {
             // A draft on the disk is of this opening before anything is sent to it, as in
             // [`Self::take_over`]: the one from before knows nothing of what was carried over.
-            self.keep_owed(true);
+            self.keep_owed(Keep::Now);
         }
 
         if !is_empty_yjs_update(&delta) {
@@ -4460,7 +4492,7 @@ impl LiveSession {
             .replica
             .set_window(&WindowBase::along(LIVE_SCOPE_VARIABLE), remaining_live_keys);
 
-        self.keep_owed(true);
+        self.keep_owed(Keep::Now);
         self.closed = true;
         let text = self.doc.text();
         let dirty = self.is_dirty_text(&text);
