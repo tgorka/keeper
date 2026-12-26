@@ -47,7 +47,7 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
-import { RECORDINGS_SIGN } from "./later";
+import { loadingPlace, RECORDINGS_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
@@ -372,16 +372,20 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const failed = status.state === "failed";
   const { rows, total } = rowsOf(state);
   const listed = rows.filter(({ inset }) => !inset).length;
+  const stones = stonesOf(state.at ?? [], state.folders);
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
-    if (setup === null || saved === null) return null;
+    // Until both were read nobody knows, and the flag keeps its place meanwhile.
+    if (setup === null || saved === null) {
+      return { ...loadingPlace(RECORDINGS_SIGN), folders: stones };
+    }
     if (!setup.available && saved !== "failed" && !unread) return null;
   }
 
   const into = live ? destinationOf(state) : null;
   const place = {
     ...RECORDINGS_SIGN,
-    folders: stonesOf(state.at ?? [], state.folders),
+    folders: stones,
   };
   const links = live
     ? into === null
