@@ -28,7 +28,7 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
-const NEW = { name: "New Keeperbook page" };
+const NEW = { name: "New page" };
 const refuse = vi.fn();
 const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
 

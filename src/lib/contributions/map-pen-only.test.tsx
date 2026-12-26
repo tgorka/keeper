@@ -188,6 +188,19 @@ describe("while it is on", () => {
     expect(held).toHaveBeenCalledWith("Flag");
   });
 
+  it("forgets the fingers and the pen that were on the glass when another app came", () => {
+    const row = screen.getByRole("button", { name: "Row" });
+    say(row, "pointerdown", { pointerId: 3, pointerType: "touch" });
+    say(row, "pointerdown", { pointerId: 9, pointerType: "pen" });
+    act(() => void window.dispatchEvent(new Event("blur")));
+    act(() => vi.advanceTimersByTime(5_000));
+    press("Row", "touch");
+    // One finger alone again, and no pen near.
+    expect(screen.getByText(PEN_ONLY_HINT)).toBeInTheDocument();
+    say(row, "contextmenu", {});
+    expect(held).not.toHaveBeenCalled();
+  });
+
   it("closes an open menu for a press beside it, and says nothing", () => {
     const close = vi.fn();
     window.addEventListener("mousedown", close);

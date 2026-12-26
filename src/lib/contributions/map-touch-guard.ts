@@ -73,6 +73,16 @@ export function guardMap(root: Element, locked: () => boolean, onTap: () => void
   window.addEventListener("pointermove", move, options);
   window.addEventListener("pointerup", end, options);
   window.addEventListener("pointercancel", end, options);
+  // Behind another app no end is told, of a finger or a pen.
+  window.addEventListener(
+    "blur",
+    () => {
+      held.clear();
+      pens.clear();
+      tap = null;
+    },
+    options,
+  );
 
   // Comes right after the pointer's own word, which says whether it was a finger. Refused here nothing scrolls.
   window.addEventListener(

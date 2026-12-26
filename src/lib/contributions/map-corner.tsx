@@ -136,7 +136,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       {mayWrite && (
         <button type="button" aria-busy={making} onClick={() => void make()}>
           {sign}
-          New Keeperbook page
+          New page
         </button>
       )}
       {penOnly.mark}
