@@ -103,8 +103,10 @@ const COMPANION: PlaceVm = {
 
 const A = { environmentId: "env", threadId: "a" };
 const B = { environmentId: "env", threadId: "b" };
-const stand = async () => {
+/** To the stone, and until its face is there; `bare`: this one has none yet. */
+const stand = async (bare = false) => {
   act(() => requestRiverPlace("conversation"));
+  if (!bare) await screen.findByText("1 neighbours");
   return await screen.findByRole("heading", { name: "Restore map position" });
 };
 
@@ -263,7 +265,7 @@ describe("a stone with a drawn face", () => {
         return Face;
       }),
     );
-    const title = await stand();
+    const title = await stand(true);
     expect(title).toHaveFocus();
     fireEvent.click(await within(river()).findByRole("button", { name: "Try again" }));
     expect(await screen.findByText("1 neighbours")).toBeInTheDocument();
