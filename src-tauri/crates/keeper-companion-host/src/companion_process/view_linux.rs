@@ -27,16 +27,16 @@ use gtk::{gio, glib};
 use javascriptcore::ValueExt as _;
 use url::Url;
 use webkit2gtk::{
-    AutoplayPolicy, ContextMenuAction, ContextMenuExt as _, ContextMenuItemExt as _,
-    CookieManagerExt as _, CookiePersistentStorage, Download, DownloadExt as _,
-    InputMethodContextExt as _, LoadEvent, MediaCaptureState, NavigationAction,
-    NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PermissionRequest,
-    PermissionRequestExt as _, PolicyDecision, PolicyDecisionExt as _, PolicyDecisionType,
-    SettingsExt as _, URIRequestExt as _, URIResponseExt as _, UserContentInjectedFrames,
-    UserContentManager, UserContentManagerExt as _, UserMediaPermissionRequest,
-    UserMediaPermissionRequestExt as _, UserScript, UserScriptInjectionTime, WebContext,
-    WebContextExt as _, WebView, WebViewExt as _, WebsiteDataManager, WebsiteDataManagerExt as _,
-    WebsitePolicies,
+    AutoplayPolicy, ColorChooserRequestExt as _, ContextMenuAction, ContextMenuExt as _,
+    ContextMenuItemExt as _, CookieManagerExt as _, CookiePersistentStorage, Download,
+    DownloadExt as _, FileChooserRequestExt as _, InputMethodContextExt as _, LoadEvent,
+    MediaCaptureState, NavigationAction, NavigationPolicyDecision,
+    NavigationPolicyDecisionExt as _, PermissionRequest, PermissionRequestExt as _, PolicyDecision,
+    PolicyDecisionExt as _, PolicyDecisionType, SettingsExt as _, URIRequestExt as _,
+    URIResponseExt as _, UserContentInjectedFrames, UserContentManager, UserContentManagerExt as _,
+    UserMediaPermissionRequest, UserMediaPermissionRequestExt as _, UserScript,
+    UserScriptInjectionTime, WebContext, WebContextExt as _, WebView, WebViewExt as _,
+    WebsiteDataManager, WebsiteDataManagerExt as _, WebsitePolicies,
 };
 
 use super::allowed::{self, Allowed, Kind};
@@ -79,10 +79,23 @@ const EMPTY: &str = "about:blank";
 const LEAVE: &str = r#"dispatchEvent(new Event("beforeunload", { cancelable: true }));
 dispatchEvent(new PageTransitionEvent("pagehide"));"#;
 
-/// No page and no frame of it can ask for the screen: the engine would call
-/// that a question about the microphone when it is asked for with sound.
-const NO_SCREEN: &str =
-    "if (globalThis.MediaDevices) delete MediaDevices.prototype.getDisplayMedia;";
+/// What no page is given to ask with, before a script of its own runs.
+///
+/// The screen, in no frame: the engine would call that a question about the
+/// microphone when it is asked for with sound. The clipboard and the
+/// microphone, in none but the page's own document: a frame of anybody's in it
+/// could read what was copied after one press (measured), and the question
+/// names no frame, so the person would answer it for T3 Code.
+const WITHHELD: &str = r#"(() => {
+  const { MediaDevices, Clipboard } = globalThis;
+  if (MediaDevices) delete MediaDevices.prototype.getDisplayMedia;
+  if (self === top) return;
+  if (MediaDevices) delete MediaDevices.prototype.getUserMedia;
+  if (Clipboard) {
+    delete Clipboard.prototype.read;
+    delete Clipboard.prototype.readText;
+  }
+})();"#;
 
 /// Stands for every host in [`Refused`]: no address has an empty one.
 const EVERY_HOST: &str = "";
@@ -173,6 +186,8 @@ struct Held {
     arriving: RefCell<Vec<glib::WeakRef<Download>>>,
     /// Where the person is being asked to save files.
     saving: RefCell<Vec<gtk::FileChooserNative>>,
+    /// The person is being told of something that went wrong.
+    telling: Cell<bool>,
     /// What the person is asked or told now.
     dialogs: RefCell<Vec<gtk::MessageDialog>>,
     /// The files another program's drag over the page holds.
@@ -211,7 +226,7 @@ fn scripts(page: &str) -> UserContentManager {
         UserScriptInjectionTime::Start,
     );
     let all = UserContentInjectedFrames::AllFrames;
-    scripts.add_script(&UserScript::new(NO_SCREEN, all, start, &[], &[]));
+    scripts.add_script(&UserScript::new(WITHHELD, all, start, &[], &[]));
     scripts.add_script(&UserScript::new(page, top, start, &[], &[]));
     for own in [clicks::SCRIPT, drops::SCRIPT] {
         let world = clicks::WORLD;
@@ -274,6 +289,7 @@ impl View {
             saves: Rc::new(Saves::new(&page.web_data)),
             arriving: RefCell::default(),
             saving: RefCell::default(),
+            telling: Cell::new(false),
             dialogs: RefCell::default(),
             dragged: RefCell::default(),
             asking: Cell::new(false),
@@ -313,30 +329,15 @@ impl View {
         if was == now {
             return;
         }
-        if now == Stands::Hidden {
-            // Nobody sees that it listens.
-            if held.page.microphone_capture_state() == MediaCaptureState::Active {
-                held.page
-                    .set_microphone_capture_state(MediaCaptureState::Muted);
-                held.muted.set(true);
-            }
-            return;
-        }
-        if held.muted.replace(false)
-            && held.page.microphone_capture_state() == MediaCaptureState::Muted
-        {
-            held.page
-                .set_microphone_capture_state(MediaCaptureState::Active);
-        }
         if was == Stands::Window && now == Stands::Inside {
             held.tell_world("if (document.fullscreenElement) document.exitFullscreen();");
         }
-        for later in held.later.take() {
-            match later {
-                Later::Save(from) => held.where_to(from),
-                Later::Say(title, text) => held.tell_person(title, text),
-            }
-        }
+        held.looks();
+    }
+
+    /// The window the page is in was minimised, or is back.
+    pub(super) fn looks(&self) {
+        self.held.looks();
     }
 
     /// Let the page write down what it holds, then do `then`: once, and in a
@@ -533,9 +534,37 @@ impl Held {
         // GTK's print dialog holds up the whole program until it is closed, and
         // any page may ask for it at any time (measured).
         page.connect_print(|_, _| true);
-        // It would take keeper's window along.
+        // Either would take keeper's window along.
         page.connect_enter_fullscreen(clone!(@weak self as held => @default-return true,
             move |_| held.stands.get() != Stands::Window));
+        page.connect_leave_fullscreen(clone!(@weak self as held => @default-return true,
+            move |_| held.stands.get() != Stands::Window));
+        // Asked for by a press, they may come after the page was hidden.
+        page.connect_run_file_chooser(clone!(@weak self as held => @default-return false,
+            move |_, asked| {
+                let unseen = !held.seen();
+                if unseen {
+                    asked.cancel();
+                }
+                unseen
+            }
+        ));
+        page.connect_run_color_chooser(clone!(@weak self as held => @default-return false,
+            move |_, asked| {
+                let unseen = !held.seen();
+                if unseen {
+                    asked.cancel();
+                }
+                unseen
+            }
+        ));
+        // The window around it is hidden or shown, keeper's own among them; or
+        // it begins to listen, which may be after either.
+        page.connect_map(clone!(@weak self as held => move |_| held.looks()));
+        page.connect_unmap(clone!(@weak self as held => move |_| held.looks()));
+        page.connect_microphone_capture_state_notify(
+            clone!(@weak self as held => move |_| held.looks()),
+        );
         if let Some(context) = page.context() {
             context.connect_download_started(clone!(@weak self as held => move |_, download| {
                 held.saves(download);
@@ -572,9 +601,35 @@ impl Held {
         });
     }
 
-    /// Whether the person sees the page.
+    /// Whether the person sees the page: where it stands, and the window that
+    /// is in too.
     fn seen(&self) -> bool {
-        self.stands.get() != Stands::Hidden
+        let minimised = self
+            .window()
+            .and_then(|window| window.window())
+            .is_some_and(|window| window.state().contains(gdk::WindowState::ICONIFIED));
+        self.stands.get() != Stands::Hidden && self.page.is_mapped() && !minimised
+    }
+
+    /// Do what follows from the person seeing the page now, or not.
+    fn looks(self: &Rc<Self>) {
+        let seen = self.seen();
+        // Nobody sees that it listens: it hears nothing until they do.
+        let (now, by_keeper) =
+            listens(self.page.microphone_capture_state(), seen, self.muted.get());
+        self.muted.set(by_keeper);
+        if let Some(now) = now {
+            self.page.set_microphone_capture_state(now);
+        }
+        if !seen {
+            return;
+        }
+        for later in self.later.take() {
+            match later {
+                Later::Save(from) => self.where_to(from),
+                Later::Say(title, text) => self.tell_person(title, text),
+            }
+        }
     }
 
     /// Whether the page asks or tells the person something in a dialog of a
@@ -836,8 +891,10 @@ impl Held {
                     .into_iter()
                     .partition::<Vec<_>, _>(|(other, _)| *other == kind);
                 *held.wishes.borrow_mut() = later;
+                // Hidden meanwhile, it is not given what the yes was for.
+                let given = yes && held.seen();
                 for (_, wish) in now {
-                    if yes {
+                    if given {
                         wish.allow();
                     } else {
                         wish.deny();
@@ -884,6 +941,10 @@ impl Held {
             }
             return;
         }
+        // One at a time, however much goes wrong.
+        if self.telling.replace(true) {
+            return;
+        }
         let dialog = gtk::MessageDialog::new(
             self.window().as_ref(),
             gtk::DialogFlags::DESTROY_WITH_PARENT,
@@ -893,7 +954,12 @@ impl Held {
         );
         dialog.set_title(title);
         dialog.set_secondary_text(Some(text));
-        self.shows(&dialog, |_| {});
+        let held = Rc::downgrade(self);
+        self.shows(&dialog, move |_| {
+            if let Some(held) = held.upgrade() {
+                held.telling.set(false);
+            }
+        });
     }
 
     /// Show `dialog` until it is answered or the page ends.
@@ -1251,6 +1317,22 @@ impl Held {
     }
 }
 
+/// What becomes of a microphone in state `now` of a page that is `seen` or not,
+/// and whether it was keeper that silenced it, as `by_keeper` says it was
+/// before: `None` leaves it as it is.
+fn listens(
+    now: MediaCaptureState,
+    seen: bool,
+    by_keeper: bool,
+) -> (Option<MediaCaptureState>, bool) {
+    match now {
+        MediaCaptureState::Active if !seen => (Some(MediaCaptureState::Muted), true),
+        MediaCaptureState::Muted if seen && by_keeper => (Some(MediaCaptureState::Active), false),
+        MediaCaptureState::Muted => (None, by_keeper),
+        _ => (None, false),
+    }
+}
+
 /// Whether `event` is the key the person pastes with. Pasting without
 /// formatting (Shift too) is for text.
 fn pastes(event: &gdk::EventKey) -> bool {
@@ -1288,3 +1370,7 @@ fn ask(view: &WebView, question: &str, then: impl FnOnce(Option<String>) + 'stat
         },
     );
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

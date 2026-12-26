@@ -919,3 +919,24 @@ async fn a_laid_view_is_over_only_with_its_page() {
     let late = tokio::time::timeout(Duration::from_secs(3), ended).await;
     assert!(late.is_ok(), "it is over");
 }
+
+/// A conversation chosen right after the first open, while the one-time code is
+/// on its way to the page: the page is not told to go anywhere else, which would
+/// lose the code; the window comes forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_during_the_first_sign_in_does_not_replace_it() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    assert_eq!(open_first(&windows, &shell).await, Ok(true));
+    shell.noted("told", "PRE-MINTED").await;
+    for path in ["/thread/t1", "/"] {
+        assert_eq!(open(&windows, &shell, ORIGIN, path).await, Ok(true));
+    }
+    let told = shell.noted("told", "raise\"}\n{\"do\":\"raise\"}\n").await;
+    assert_eq!(told.matches(r#""do":"go""#).count(), 1, "{told}");
+    let state = windows.state.lock().await;
+    let open = state.open.as_ref().expect("open");
+    let place = pairing::lock(&open.pairing).is_at(&Stands::default());
+    assert_eq!(place.path(), "/thread/t1", "it goes there after");
+    assert_eq!(shell.sign_in_calls.load(Ordering::SeqCst), 1);
+}

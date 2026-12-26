@@ -110,6 +110,10 @@ pub(crate) struct Pairing {
     asked: bool,
     /// A code was loaded; the place is due once the page leaves `/pair`.
     signed: bool,
+    /// When that was.
+    loaded: Option<Instant>,
+    /// The companion module, or the person, is being asked for one.
+    minting: bool,
     /// The page was sent on from this path after it was signed in.
     leaving: Option<String>,
     /// The person did not say yes to signing it in: they are not asked again
@@ -126,6 +130,8 @@ impl Pairing {
             arrival: 0,
             asked: false,
             signed: false,
+            loaded: None,
+            minting: false,
             leaving: None,
             unwanted: false,
         }
@@ -155,6 +161,21 @@ impl Pairing {
         self.place = place;
         self.asked = false;
         self.unwanted = false;
+    }
+
+    /// Whether a code is on its way to the page, one loaded no longer than
+    /// `within` ago: the page is not to be sent anywhere, which would take the
+    /// code's place and leave it signed out. Once signed in it goes where the
+    /// person asked for last ([`Pairing::want_after`]).
+    pub(crate) fn signs(&self, within: Duration) -> bool {
+        let on_its_way = self.loaded.is_some_and(|at| at.elapsed() < within);
+        self.minting || (self.signed && on_its_way)
+    }
+
+    /// The person asked for `place` while the page is being signed in: nothing
+    /// is asked for again, and it goes there after.
+    pub(crate) fn want_after(&mut self, place: Url) {
+        self.place = place;
     }
 
     /// The page stands there.
@@ -208,6 +229,7 @@ impl Pairing {
             return None;
         }
         self.signed = true;
+        self.loaded = Some(Instant::now());
         Some(at)
     }
 }
@@ -235,6 +257,22 @@ pub(crate) fn lock(pairing: &Mutex<Pairing>) -> std::sync::MutexGuard<'_, Pairin
     pairing.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A code is being asked for, for as long as this is there.
+struct Minting<'a>(&'a Mutex<Pairing>);
+
+impl<'a> Minting<'a> {
+    fn of(pairing: &'a Mutex<Pairing>) -> Self {
+        lock(pairing).minting = true;
+        Self(pairing)
+    }
+}
+
+impl Drop for Minting<'_> {
+    fn drop(&mut self) {
+        lock(self.0).minting = false;
+    }
+}
+
 /// What the page standing there calls for, done. `false` when the page is to
 /// be signed in and was not.
 pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl Page) -> bool {
@@ -247,6 +285,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
             true
         }
         Step::SignIn => {
+            let _minting = Minting::of(pairing);
             let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
                     if lock(pairing).unwanted {

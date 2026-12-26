@@ -336,6 +336,16 @@ impl Ground {
                 ground.released(event, side)
             }),
         );
+        self.window
+            .connect_map(clone!(@weak self as ground => move |_| ground.looked_at()));
+        self.window
+            .connect_unmap(clone!(@weak self as ground => move |_| ground.looked_at()));
+        self.window.connect_window_state_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.window_changed();
+                Propagation::Proceed
+            }),
+        );
         let main = &self.main;
         main.connect_button_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
@@ -574,10 +584,32 @@ impl Ground {
         self.inside.get() && self.shown.get() && self.ready.get()
     }
 
+    /// Note whether the person looks at where the view is: keeper's own window
+    /// may be hidden or minimised around it.
+    fn looked_at(&self) {
+        let up = self.window.is_mapped()
+            && !self
+                .window
+                .window()
+                .is_some_and(|window| window.state().contains(gdk::WindowState::ICONIFIED));
+        let looked_at = !self.inside.get() || (self.shown.get() && up);
+        LOOKED_AT.store(looked_at, Ordering::Relaxed);
+    }
+
+    /// keeper's window, or the view's own, is shown, hidden or minimised.
+    fn window_changed(&self) {
+        self.looked_at();
+        if let Some(Laid {
+            view: Some(view), ..
+        }) = &*self.laid.borrow()
+        {
+            view.looks();
+        }
+    }
+
     /// Show, hide and focus the view as it is to be now.
     fn settle(self: &Rc<Self>) {
-        let looked_at = !self.inside.get() || self.shown.get();
-        LOOKED_AT.store(looked_at, Ordering::Relaxed);
+        self.looked_at();
         if let Some(Laid {
             view: Some(view), ..
         }) = &*self.laid.borrow()
@@ -668,6 +700,8 @@ impl Ground {
         }
         if inside {
             if let Some(own) = &*self.own.borrow() {
+                // The page's own way out of full screen is not taken inside.
+                own.window.unfullscreen();
                 own.window.hide();
             }
         }
@@ -729,6 +763,12 @@ impl Ground {
         window.connect_key_release_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed,
                 move |_, event| ground.released(event, Side::View)),
+        );
+        window.connect_window_state_event(
+            clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
+                ground.window_changed();
+                Propagation::Proceed
+            }),
         );
         // Closed, it gives the view back, unseen until keeper's page shows it.
         window.connect_delete_event(

@@ -91,6 +91,10 @@ pub trait Host: Clone + Send + Sync + 'static {
     fn full_screen(&self) {}
 }
 
+/// How long a one-time code may take to sign in the page of a window that has a
+/// process of its own; after that the next open tries again.
+const SIGNS_WITHIN: Duration = Duration::from_secs(10);
+
 /// How many addresses may wait for the browser: each comes of a click, or of
 /// the person's yes.
 const BROWSE_MOST: usize = 16;
@@ -618,6 +622,18 @@ impl Open {
     async fn show(&mut self, place: &Place, inside: bool, again: bool, within: Duration) -> bool {
         if !self.process.runs() || *self.word.borrow_and_update() == Word::Closed {
             return false;
+        }
+        // A view says itself that its sign-in came to nothing (`again`).
+        let signing = if self.view.is_some() {
+            inside::STARTS_WITHIN
+        } else {
+            SIGNS_WITHIN
+        };
+        if !again && pairing::lock(&self.pairing).signs(signing) {
+            if !place.is_home() {
+                pairing::lock(&self.pairing).want_after(place.url.clone());
+            }
+            return self.comes(inside, within).await;
         }
         // Opened as it is, unless it waits to be signed in.
         if !place.is_home() || again || self.at.borrow().is_pair() {
