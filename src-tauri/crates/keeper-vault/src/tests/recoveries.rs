@@ -1,0 +1,320 @@
+//! Paragraph 32 and AD-9: an older envelope, a lost one, a lost latch, both,
+//! and a MAC that is wrong although the slot is right.
+
+use super::{
+    by_entry, by_recovery, entry, protected, protection, recovery, refused, Simulated, World,
+};
+use crate::secret::WayIn;
+use crate::{
+    LatchFound, Limits, Platform, Recovery, Source, Standing, Unlocked, Vault, VaultError,
+};
+
+/// Three envelopes were written: 900, 800 and 700 seconds.
+struct Written {
+    world: World,
+    protection: Simulated,
+    vault: Vault,
+    envelopes: Vec<Vec<u8>>,
+}
+
+fn written() -> Written {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let mut envelopes = vec![vault.envelope().bytes().to_vec()];
+    for idle_s in [800, 700] {
+        let limits = Limits {
+            idle_s,
+            ..Limits::FIRST
+        };
+        protection.set_limits(&mut vault, limits, None).unwrap();
+        envelopes.push(vault.envelope().bytes().to_vec());
+    }
+    Written {
+        world,
+        protection,
+        vault,
+        envelopes,
+    }
+}
+
+fn why(protection: &mut Simulated) -> Recovery {
+    match refused(by_entry(protection, 4)) {
+        VaultError::Recovery(why) => why,
+        other => panic!("{other}"),
+    }
+}
+
+fn recover(protection: &mut Simulated, source: Source) -> Result<Unlocked, VaultError> {
+    protection.recover(source, &WayIn::Entry(&entry(4)))
+}
+
+#[test]
+fn an_older_envelope_calls_for_recovery_and_counts_on() {
+    let mut on = written();
+    assert_eq!(on.world.snapshot()[0]["envelope.previous"], on.envelopes[1]);
+    on.world.put(0, "envelope", &on.envelopes[0]);
+    let before = on.world.snapshot();
+    assert_eq!(why(&mut on.protection), Recovery::EnvelopeOlder);
+    assert_eq!(on.world.snapshot(), before);
+
+    let opened = recover(&mut on.protection, Source::Present).unwrap().vault;
+    // Above the latch, which had seen the third.
+    assert_eq!(opened.seq(), 4);
+    assert_eq!(opened.policy().limits().idle_s, 900);
+    let opened = by_entry(&mut on.protection, 4).unwrap();
+    assert_eq!(opened.latch, LatchFound::Fitting);
+}
+
+/// The previous envelope is newer than an old one that was put back.
+#[test]
+fn the_newer_of_present_and_previous_can_be_chosen() {
+    let mut on = written();
+    on.world.put(0, "envelope", &on.envelopes[0]);
+    let opened = recover(&mut on.protection, Source::Previous).unwrap().vault;
+    assert_eq!((opened.seq(), opened.policy().limits().idle_s), (4, 800));
+    // The one that stood is kept as the previous.
+    assert_eq!(on.world.snapshot()[0]["envelope.previous"], on.envelopes[0]);
+}
+
+#[test]
+fn a_lost_envelope_is_never_taken_for_no_protection() {
+    let mut on = written();
+    on.world.take_away(0, "envelope");
+    assert_eq!(on.protection.standing(false).unwrap(), Standing::Recovery);
+    assert_eq!(why(&mut on.protection), Recovery::EnvelopeMissing);
+    assert!(matches!(
+        refused(on.protection.create(&entry(6), &recovery(7), false)),
+        VaultError::AlreadyProtected
+    ));
+    assert!(matches!(
+        refused(recover(&mut on.protection, Source::Present)),
+        VaultError::Recovery(Recovery::EnvelopeMissing)
+    ));
+    let opened = recover(&mut on.protection, Source::Previous).unwrap().vault;
+    assert_eq!((opened.seq(), opened.policy().limits().idle_s), (4, 800));
+    assert_eq!(
+        opened.database_key().unwrap().raw(),
+        on.vault.database_key().unwrap().raw()
+    );
+}
+
+#[test]
+fn everything_lost_but_the_bundle_comes_back_from_it() {
+    for latch in [true, false] {
+        let mut on = written();
+        on.world.take_away(0, "envelope");
+        on.world.take_away(0, "envelope.previous");
+        if !latch {
+            on.world.take_away(1, "latch");
+            on.world.take_away(1, "latch.previous");
+        }
+        if latch {
+            assert_eq!(why(&mut on.protection), Recovery::EnvelopeMissing);
+        } else {
+            // The caller alone sees the stores then (paragraph 48).
+            assert_eq!(on.protection.standing(true).unwrap(), Standing::Recovery);
+        }
+        let bundle = on.envelopes[1].clone();
+        let opened = recover(&mut on.protection, Source::Given(&bundle));
+        let seq = opened.unwrap().vault.seq();
+        assert_eq!(seq, if latch { 4 } else { 3 });
+        assert!(by_recovery(&mut on.protection, 5).is_ok());
+    }
+}
+
+#[test]
+fn a_wrong_mac_under_a_right_slot_repairs_nothing() {
+    let mut on = written();
+    let mut turned = on.envelopes[2].clone();
+    // The idle limit in the policy: no slot covers it, the MAC does.
+    let at = turned.len() - 32 - 56 + 8 + 3;
+    turned[at] ^= 1;
+    on.world.put(0, "envelope", &turned);
+    let before = on.world.snapshot();
+    let envelope = on.protection.envelope().unwrap();
+    assert!(envelope.unwrap(&WayIn::Entry(&entry(4))).is_some());
+
+    assert_eq!(why(&mut on.protection), Recovery::EnvelopeDamaged);
+    assert!(matches!(
+        refused(recover(&mut on.protection, Source::Present)),
+        VaultError::Recovery(Recovery::EnvelopeDamaged)
+    ));
+    let limits = Limits {
+        idle_s: 60,
+        hard_s: 3_600,
+    };
+    assert!(matches!(
+        refused(on.protection.set_limits(&mut on.vault, limits, None)),
+        VaultError::Recovery(Recovery::EnvelopeDamaged)
+    ));
+    assert_eq!(on.world.snapshot(), before);
+
+    let opened = recover(&mut on.protection, Source::Previous).unwrap().vault;
+    assert_eq!((opened.seq(), opened.policy().limits().idle_s), (4, 800));
+    // The damaged one did not push the previous one out.
+    assert_eq!(on.world.snapshot()[0]["envelope.previous"], on.envelopes[1]);
+}
+
+/// A recovery is not a way around a healthy envelope: not with an earlier one,
+/// not with a key that was retired since.
+#[test]
+fn nothing_is_recovered_while_the_envelope_stands() {
+    let mut on = written();
+    let again = on
+        .protection
+        .give_again(&on.vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    on.protection
+        .add_entry(&mut on.vault, &entry(6), again)
+        .unwrap();
+    let (_, old) = on.vault.envelope().ways().next().unwrap();
+    let again = on
+        .protection
+        .give_again(&on.vault, &WayIn::Entry(&entry(6)))
+        .unwrap();
+    on.protection.retire(&mut on.vault, old, again).unwrap();
+    let before = on.world.snapshot();
+    let bundle = on.envelopes[2].clone();
+
+    let retired = WayIn::Entry(&entry(4));
+    let present = WayIn::Recovery(&recovery(5));
+    for source in [Source::Previous, Source::Given(&bundle)] {
+        for way in [&retired, &present] {
+            let refusal = refused(on.protection.recover(source, way));
+            assert!(matches!(refusal, VaultError::NothingToRecover));
+        }
+    }
+    let refusal = refused(on.protection.recover(Source::Present, &present));
+    assert!(matches!(refusal, VaultError::NothingToRecover));
+    let refusal = refused(on.protection.recover(Source::Present, &retired));
+    assert!(matches!(refusal, VaultError::KeyRefused));
+
+    // A missing latch alone is mended by an unlock and is no reason either.
+    on.world.take_away(1, "latch");
+    let refusal = refused(on.protection.recover(Source::Present, &present));
+    assert!(matches!(refusal, VaultError::NothingToRecover));
+    on.world.put(1, "latch", &before[1]["latch"]);
+    assert_eq!(on.world.snapshot(), before);
+}
+
+/// Another installation's envelope, latch or bundle does not come in unseen.
+#[test]
+fn what_belongs_to_another_installation_is_refused() {
+    let foreign = {
+        let world = World::default();
+        let mut other = protection(&world, Platform::Linux, 77);
+        other.create(&entry(4), &recovery(5), false).unwrap();
+        world.snapshot()
+    };
+    let mut on = written();
+    let whole = on.world.snapshot();
+
+    on.world.put(1, "latch", &foreign[1]["latch"]);
+    assert_eq!(why(&mut on.protection), Recovery::LatchDiffers);
+    let opened = recover(&mut on.protection, Source::Present).unwrap();
+    assert_eq!(opened.vault.seq(), 4);
+
+    let on_world = |snapshot| {
+        let world = World::of(snapshot);
+        let protection = protection(&world, Platform::Linux, 78);
+        (world, protection)
+    };
+    let (world, mut protection) = on_world(&whole);
+    world.put(0, "envelope", &foreign[0]["envelope"]);
+    assert_eq!(why(&mut protection), Recovery::LatchDiffers);
+    // The latch proves whose folder this is, so the previous one may come back.
+    assert_eq!(
+        recover(&mut protection, Source::Previous)
+            .unwrap()
+            .vault
+            .seq(),
+        4
+    );
+
+    // A bundle of another device: the latch or the envelope here names this one.
+    let bundle = Source::Given(&foreign[0]["envelope"]);
+    let (world, mut protection) = on_world(&whole);
+    let refusal = refused(recover(&mut protection, bundle));
+    assert!(matches!(refusal, VaultError::OtherDevice));
+    world.take_away(1, "latch");
+    let refusal = refused(recover(&mut protection, bundle));
+    assert!(matches!(refusal, VaultError::NothingToRecover));
+    world.put(1, "latch", &whole[1]["latch"]);
+    assert_eq!(world.snapshot(), whole);
+}
+
+/// A recovery does not go back to a root that was given up.
+#[test]
+fn an_earlier_root_does_not_come_back() {
+    let mut on = written();
+    let again = on
+        .protection
+        .give_again(&on.vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    let (new_entry, new_recovery) = (entry(6), recovery(7));
+    let new = on
+        .protection
+        .next_root(&on.vault, &new_entry, &new_recovery, again)
+        .unwrap();
+    on.protection.replace_root(&mut on.vault, new).unwrap();
+    let whole = on.world.snapshot();
+    let old = on.envelopes[2].clone();
+    let earlier = |protection: &mut Simulated, source| {
+        assert!(matches!(
+            refused(recover(protection, source)),
+            VaultError::EarlierRoot
+        ));
+    };
+
+    earlier(&mut on.protection, Source::Previous);
+    earlier(&mut on.protection, Source::Given(&old));
+    // Without the latch the envelope itself says it, also when it is damaged.
+    on.world.take_away(1, "latch");
+    earlier(&mut on.protection, Source::Previous);
+    let mut damaged = whole[0]["envelope"].clone();
+    damaged.truncate(60);
+    on.world.put(0, "envelope", &damaged);
+    earlier(&mut on.protection, Source::Previous);
+    // And the old envelope put back whole is held up by the latch.
+    let world = World::of(&whole);
+    world.put(0, "envelope", &old);
+    let mut protection = protection(&world, Platform::Linux, 79);
+    assert_eq!(why(&mut protection), Recovery::LatchDiffers);
+    earlier(&mut protection, Source::Present);
+}
+
+#[test]
+fn hardware_recovers_nothing() {
+    let mut on = written();
+    on.world.take_away(0, "envelope");
+    let hardware = crate::HardwareKey(crate::secret::Secret::copied(&[4; 32]));
+    let refusal = refused(
+        on.protection
+            .recover(Source::Previous, &WayIn::Hardware(&hardware)),
+    );
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+}
+
+/// What a newer keeper wrote is not taken for damage and not written over.
+#[test]
+fn a_newer_format_is_not_recovered_over() {
+    let on = written();
+    let whole = on.world.snapshot();
+    for (at, name) in [(0, "envelope"), (1, "latch")] {
+        let world = World::of(&whole);
+        let mut newer = whole[at][name].clone();
+        newer[4] = 2;
+        world.put(at, name, &newer);
+        let before = world.snapshot();
+        let mut protection = protection(&world, Platform::Linux, 80);
+        let unlocked = refused(by_entry(&mut protection, 4));
+        let recovered = refused(recover(&mut protection, Source::Previous));
+        for refusal in [unlocked, recovered] {
+            assert!(matches!(
+                refusal,
+                VaultError::Format(crate::FormatError::Unknown)
+            ));
+        }
+        assert_eq!(world.snapshot(), before);
+    }
+}

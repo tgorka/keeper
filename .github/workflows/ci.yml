@@ -159,6 +159,9 @@ jobs:
       # `cfg(target_os = "linux")`, so the macOS job never runs them. The whole
       # crate, because it takes under a second.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-folder
+      # keeper-vault's folder on a real disk: what a removed folder says is
+      # `cfg(target_os = "linux")`.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-vault
       # The tests above export the ts-rs bindings of these crates' VMs.
       - name: Generated IPC bindings match the Rust
         run: |

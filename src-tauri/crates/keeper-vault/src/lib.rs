@@ -40,6 +40,9 @@ mod secret;
 mod text;
 mod vault;
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(unix)]
 pub use dir::Dir;
 pub use envelope::{

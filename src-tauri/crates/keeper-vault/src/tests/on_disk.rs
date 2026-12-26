@@ -1,0 +1,574 @@
+//! Opening and changing an installation, step by step as a caller does it.
+
+use super::disk::{Snapshot, Trouble};
+use super::envelope_rules::{point, DOUBLE, POINT};
+use super::{
+    by_entry, by_recovery, entry, protected, protected_on, protection, recovery, refused, Dice,
+    Given, World,
+};
+use crate::secret::WayIn;
+use crate::{
+    judge, FormatError, Grant, GrantKey, HardwareRequest, Kind, LatchFound, Limits, Moment,
+    Platform, Protection, Standing, Times, Vault, VaultError, Wish,
+};
+
+fn kinds(vault: &Vault) -> Vec<Kind> {
+    vault.envelope().ways().map(|(kind, _)| kind).collect()
+}
+
+fn database_key(vault: &Vault) -> String {
+    vault.database_key().unwrap().raw().to_string()
+}
+
+#[test]
+fn a_new_installation_opens_with_either_key_and_no_other() {
+    let (world, mut protection, unlocked) = protected();
+    let vault = unlocked.vault;
+    assert_eq!((vault.seq(), vault.header().generation()), (1, 1));
+    assert_eq!(vault.policy().limits(), Limits::FIRST);
+    assert_eq!(kinds(&vault), [Kind::Entry, Kind::Recovery]);
+    assert!(!vault.latch_is_due());
+
+    let before = world.snapshot();
+    for opened in [
+        by_entry(&mut protection, 4),
+        by_recovery(&mut protection, 5),
+    ] {
+        let opened = opened.unwrap();
+        assert_eq!(opened.latch, LatchFound::Fitting);
+        assert_eq!(database_key(&opened.vault), database_key(&vault));
+    }
+    // A key that opens the other slot does not count for this one.
+    for wrong in [
+        by_entry(&mut protection, 5),
+        by_entry(&mut protection, 6),
+        by_recovery(&mut protection, 4),
+        by_recovery(&mut protection, 6),
+    ] {
+        assert!(matches!(refused(wrong), VaultError::KeyRefused));
+    }
+    assert_eq!(world.snapshot(), before);
+    let names: Vec<_> = before[0].keys().chain(before[1].keys()).collect();
+    assert_eq!(names, ["envelope", "latch"]);
+}
+
+#[test]
+fn both_keys_have_to_be_different() {
+    let world = World::default();
+    let mut protection = protection(&world, Platform::Linux, 1);
+    let refusal = refused(protection.create(&entry(4), &recovery(4), false));
+    assert!(matches!(refusal, VaultError::KeyInUse));
+    assert_eq!(world.snapshot(), Snapshot::default());
+}
+
+#[test]
+fn a_failing_random_source_stops_everything() {
+    for bytes in 0..(16 + 16 + 32 + 2 * (16 + 32 + 24)) {
+        let world = World::default();
+        let [envelopes, latches] = world.folders();
+        let mut source = vec![0; bytes];
+        crate::Random::fill(&mut Dice(1), &mut source).unwrap();
+        let mut protection =
+            Protection::with_random(Platform::Linux, envelopes, latches, Given(source));
+        let refusal = refused(protection.create(&entry(4), &recovery(5), false));
+        assert!(matches!(refusal, VaultError::Random(_)), "{bytes}");
+        assert_eq!(world.snapshot(), Snapshot::default());
+    }
+}
+
+/// The table of paragraph 48.
+#[test]
+fn what_stands_there_says_what_it_means() {
+    let (whole, _, _) = protected();
+    let whole = whole.snapshot();
+    let world = |envelope: bool, latch: bool| {
+        let mut snapshot = whole.clone();
+        if !envelope {
+            snapshot[0].clear();
+        }
+        if !latch {
+            snapshot[1].clear();
+        }
+        World::of(&snapshot)
+    };
+    let cases = [
+        (false, false, false, Standing::Never),
+        (false, false, true, Standing::Recovery),
+        (false, true, false, Standing::Recovery),
+        (false, true, true, Standing::Recovery),
+        (true, false, false, Standing::Protected),
+        (true, false, true, Standing::Protected),
+        (true, true, false, Standing::Protected),
+        (true, true, true, Standing::Protected),
+    ];
+    for (envelope, latch, store, meaning) in cases {
+        let world = world(envelope, latch);
+        let mut protection = protection(&world, Platform::Linux, 2);
+        assert_eq!(protection.standing(store).unwrap(), meaning);
+
+        let before = world.snapshot();
+        let created = protection.create(&entry(6), &recovery(7), store);
+        assert_eq!(created.is_ok(), meaning == Standing::Never);
+        if meaning != Standing::Never {
+            assert_eq!(world.snapshot(), before);
+        }
+    }
+
+    // A file of the previous envelope alone is a sign as well, and a file of an
+    // interrupted write is none.
+    let [envelopes, latches] = &whole;
+    let world = World::default();
+    world.put(0, "envelope.new", &envelopes["envelope"]);
+    world.put(1, "latch.new", &latches["latch"]);
+    let protection = protection(&world, Platform::Linux, 2);
+    assert_eq!(protection.standing(false).unwrap(), Standing::Never);
+    world.put(0, "envelope.previous", &envelopes["envelope"]);
+    assert_eq!(protection.standing(false).unwrap(), Standing::Recovery);
+}
+
+#[test]
+fn a_missing_latch_is_written_again_and_told() {
+    let (world, mut protection, _) = protected();
+    let latch = world.snapshot()[1]["latch"].clone();
+    world.take_away(1, "latch");
+    assert_eq!(
+        by_entry(&mut protection, 4).unwrap().latch,
+        LatchFound::Missing
+    );
+    assert_eq!(world.snapshot()[1]["latch"], latch);
+    assert_eq!(
+        by_entry(&mut protection, 4).unwrap().latch,
+        LatchFound::Fitting
+    );
+}
+
+/// Paragraph 49: the unlock counts although the latch cannot be written, the
+/// vault says so, and the next change writes it.
+#[test]
+fn a_latch_that_cannot_be_written_stays_due() {
+    let (world, mut protection, _) = protected();
+    world.take_away(1, "latch");
+    world.trouble(2, Trouble::NoSpace);
+    let mut vault = by_entry(&mut protection, 4).unwrap().vault;
+    assert!(vault.latch_is_due());
+    assert!(!world.snapshot()[1].contains_key("latch"));
+
+    world.no_trouble();
+    protection.mend_latch(&mut vault).unwrap();
+    assert!(!vault.latch_is_due());
+    assert!(world.snapshot()[1].contains_key("latch"));
+}
+
+#[test]
+fn a_password_entry_is_changed_with_both_side_by_side() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let database = database_key(&vault);
+    let (_, old) = vault.envelope().ways().next().unwrap();
+
+    let again = protection
+        .give_again(&vault, &WayIn::Recovery(&recovery(5)))
+        .unwrap();
+    let new = protection.add_entry(&mut vault, &entry(6), again).unwrap();
+    let ways: Vec<_> = vault.envelope().ways().collect();
+    assert_eq!(ways[0], (Kind::Entry, old));
+    assert_eq!(ways[1], (Kind::Entry, new));
+    for byte in [4, 6] {
+        let opened = by_entry(&mut protection, byte).unwrap().vault;
+        assert_eq!(database_key(&opened), database);
+    }
+
+    // The old one goes only when the new one has opened, and not for a proof of
+    // the one that would go or of another kind.
+    for wrong in [WayIn::Entry(&entry(4)), WayIn::Recovery(&recovery(5))] {
+        let again = protection.give_again(&vault, &wrong).unwrap();
+        let refusal = refused(protection.retire(&mut vault, old, again));
+        assert!(matches!(refusal, VaultError::NoSuchWay));
+    }
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(6)))
+        .unwrap();
+    protection.retire(&mut vault, old, again).unwrap();
+    assert_eq!(kinds(&vault), [Kind::Entry, Kind::Recovery]);
+    assert_eq!(vault.seq(), 3);
+    assert!(matches!(
+        refused(by_entry(&mut protection, 4)),
+        VaultError::KeyRefused
+    ));
+    assert_eq!(
+        database_key(&by_entry(&mut protection, 6).unwrap().vault),
+        database
+    );
+
+    // The last of a kind stays.
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(6)))
+        .unwrap();
+    let refusal = refused(protection.retire(&mut vault, new, again));
+    assert!(matches!(refusal, VaultError::NoSuchWay));
+}
+
+#[test]
+fn a_new_way_in_needs_a_proof_and_a_fresh_key() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let before = world.snapshot();
+    let again = |protection: &super::Simulated, vault: &Vault| {
+        protection
+            .give_again(vault, &WayIn::Entry(&entry(4)))
+            .unwrap()
+    };
+    // The key of either slot is in use, whatever kind the new one would be.
+    for byte in [4, 5] {
+        let proof = again(&protection, &vault);
+        let refusal = refused(protection.add_entry(&mut vault, &entry(byte), proof));
+        assert!(matches!(refusal, VaultError::KeyInUse));
+        let proof = again(&protection, &vault);
+        let refusal = refused(protection.add_recovery(&mut vault, &recovery(byte), proof));
+        assert!(matches!(refusal, VaultError::KeyInUse));
+    }
+    // A proof of another installation is none.
+    let (_, other, foreign) = {
+        let world = World::default();
+        let mut other = super::protection(&world, Platform::Linux, 77);
+        let unlocked = other.create(&entry(4), &recovery(5), false).unwrap();
+        (world, other, unlocked.vault)
+    };
+    let proof = again(&other, &foreign);
+    let refusal = refused(protection.add_entry(&mut vault, &entry(6), proof));
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+    assert_eq!(world.snapshot(), before);
+
+    // One change at a time.
+    let proof = again(&protection, &vault);
+    protection.add_entry(&mut vault, &entry(6), proof).unwrap();
+    let proof = again(&protection, &vault);
+    let refusal = refused(protection.add_recovery(&mut vault, &recovery(7), proof));
+    assert!(matches!(refusal, VaultError::ChangeUnderWay));
+}
+
+fn moment(now_ns: u64) -> Moment {
+    Moment {
+        boot: [8; 16],
+        now_ns,
+    }
+}
+
+#[test]
+fn android_seals_the_key_of_its_hardware() {
+    let (world, mut protection, unlocked) = protected_on(Platform::Android);
+    let mut vault = unlocked.vault;
+    let draft = protection.draft_hardware(&vault).unwrap();
+    let (alias, associated) = (draft.alias(), draft.associated().unwrap());
+    let hardware = *draft.secret();
+    let new = draft.android([1; 12], [2; 32], [3; 16]);
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    let slot = protection.add_hardware(&mut vault, new, again).unwrap();
+    assert_eq!(kinds(&vault), [Kind::Entry, Kind::Hardware, Kind::Recovery]);
+    assert_eq!(vault.envelope().aliases(), std::slice::from_ref(&alias));
+    assert!(alias.starts_with("keeper.rest.v1.") && alias.len() == 15 + 3 * 32 + 2);
+
+    let granting = GrantKey::new(&[9; 32]);
+    let presence = by_entry(&mut protection, 4).unwrap().presence;
+    let grant = Grant::issue(presence, &vault, moment(5)).unwrap();
+    let grant = Grant::read(&grant.seal(&granting).unwrap(), &granting).unwrap();
+    let granted = grant.holds(moment(6)).unwrap();
+    let envelope = protection.envelope().unwrap();
+    let asked = envelope.hardware(&granted).unwrap();
+    assert_eq!((asked.id(), asked.alias()), (slot, alias.clone()));
+    let request = asked.request().unwrap();
+    assert!(matches!(
+        &request,
+        HardwareRequest::Android { iv, sealed, tag, associated: bound }
+            if (iv, sealed, tag) == (&[1; 12], &[2; 32], &[3; 16]) && *bound == associated
+    ));
+    let key = asked.key(&hardware).unwrap();
+    let opened = protection.unlock(&WayIn::Hardware(&key)).unwrap();
+    assert_eq!(database_key(&opened.vault), database_key(&vault));
+    let wrong = asked.key(&[7; 32]).unwrap();
+    assert!(matches!(
+        refused(protection.unlock(&WayIn::Hardware(&wrong))),
+        VaultError::KeyRefused
+    ));
+
+    // Hardware proves nothing about the keys a person keeps.
+    let refusal = refused(protection.give_again(&vault, &WayIn::Hardware(&key)));
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+
+    // The name to delete is told when the envelope without it stands.
+    let gone = protection.retire_hardware(&mut vault, slot).unwrap();
+    assert_eq!(gone, alias);
+    assert_eq!(kinds(&vault), [Kind::Entry, Kind::Recovery]);
+    assert!(protection.envelope().unwrap().hardware(&granted).is_none());
+    assert!(protection.unlock(&WayIn::Hardware(&key)).is_err());
+    assert!(protection.retire_hardware(&mut vault, slot).is_err());
+    drop(world);
+}
+
+#[test]
+fn an_iphone_agrees_on_the_key_of_its_hardware() {
+    let (_, mut protection, unlocked) = protected_on(Platform::Ios);
+    let mut vault = unlocked.vault;
+    let mut wrong = point(DOUBLE);
+    wrong[64] ^= 1;
+    let draft = protection.draft_hardware(&vault).unwrap();
+    assert!(draft.apple(point(POINT), wrong, &[4; 32]).is_err());
+
+    let draft = protection.draft_hardware(&vault).unwrap();
+    let new = draft.apple(point(POINT), point(DOUBLE), &[4; 32]).unwrap();
+    let again = protection
+        .give_again(&vault, &WayIn::Recovery(&recovery(5)))
+        .unwrap();
+    protection.add_hardware(&mut vault, new, again).unwrap();
+
+    let presence = by_entry(&mut protection, 4).unwrap().presence;
+    let grant = Grant::issue(presence, &vault, moment(5)).unwrap();
+    let envelope = protection.envelope().unwrap();
+    let granted = grant.holds(moment(5)).unwrap();
+    let asked = envelope.hardware(&granted).unwrap();
+    assert!(matches!(
+        asked.request().unwrap(),
+        HardwareRequest::Apple { device_public, peer_public }
+            if (device_public, peer_public) == (point(POINT), point(DOUBLE))
+    ));
+    let key = asked.key(&[4; 32]).unwrap();
+    assert!(protection.unlock(&WayIn::Hardware(&key)).is_ok());
+    let wrong = asked.key(&[5; 32]).unwrap();
+    assert!(protection.unlock(&WayIn::Hardware(&wrong)).is_err());
+}
+
+#[test]
+fn a_computer_has_no_hardware_way_in() {
+    for platform in [Platform::Linux, Platform::MacOs] {
+        let (_, mut protection, unlocked) = protected_on(platform);
+        assert!(matches!(
+            refused(protection.draft_hardware(&unlocked.vault)),
+            VaultError::Format(FormatError::OtherPlatform)
+        ));
+    }
+}
+
+const TIMES: Times = Times {
+    now_ms: 1_000,
+    last_unlock_ms: 500,
+};
+
+#[test]
+fn a_verdict_is_written_before_it_acts() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let wish = Wish {
+        rev: 1,
+        idle_s: Some(3_600),
+        hard_s: Some(7_200),
+        lock_ms: Some(900),
+    };
+    let verdict = judge(vault.policy(), Some(&wish), TIMES);
+    assert!(verdict.locks());
+    protection.note(&mut vault, &verdict).unwrap();
+    let on_disk = by_entry(&mut protection, 4).unwrap().vault;
+    assert_eq!(on_disk.policy(), verdict.next().unwrap());
+    assert_eq!(on_disk.policy().lock_seen_ms(), 900);
+    // The same wish again, also after a restart: no second lock.
+    assert!(!judge(on_disk.policy(), Some(&wish), TIMES).locks());
+
+    // A verdict over an earlier policy is not written.
+    let refusal = refused(protection.note(&mut vault, &verdict));
+    assert!(matches!(refusal, VaultError::MovedOn));
+    // One that changes nothing writes nothing.
+    let nothing = judge(vault.policy(), None, TIMES);
+    protection.note(&mut vault, &nothing).unwrap();
+    assert_eq!(vault.seq(), 2);
+}
+
+#[test]
+fn a_looser_limit_waits_for_a_key_given_again() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let looser = |rev, idle_s| Wish {
+        rev,
+        idle_s: Some(idle_s),
+        ..Wish::default()
+    };
+    let first = judge(vault.policy(), Some(&looser(1, 1_200)), TIMES);
+    protection.note(&mut vault, &first).unwrap();
+    let second = judge(vault.policy(), Some(&looser(2, 1_800)), TIMES);
+    protection.note(&mut vault, &second).unwrap();
+    assert_eq!(vault.policy().limits().idle_s, 900);
+
+    let again = |protection: &super::Simulated, vault: &Vault| {
+        protection
+            .give_again(vault, &WayIn::Recovery(&recovery(5)))
+            .unwrap()
+    };
+    let proof = again(&protection, &vault);
+    let refusal = refused(protection.answer(&mut vault, &first.question().unwrap(), proof));
+    assert!(matches!(refusal, VaultError::QuestionOver));
+
+    let question = second.question().unwrap();
+    let proof = again(&protection, &vault);
+    protection.answer(&mut vault, &question, proof).unwrap();
+    assert_eq!(vault.policy().limits().idle_s, 1_800);
+    // One question, one answer.
+    let proof = again(&protection, &vault);
+    let refusal = refused(protection.answer(&mut vault, &question, proof));
+    assert!(matches!(refusal, VaultError::QuestionOver));
+    let on_disk = by_entry(&mut protection, 4).unwrap().vault;
+    assert_eq!(on_disk.policy().limits().idle_s, 1_800);
+}
+
+#[test]
+fn a_person_at_the_device_sets_limits_too() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let limits = |idle_s, hard_s| Limits { idle_s, hard_s };
+    protection
+        .set_limits(&mut vault, limits(600, 86_400), None)
+        .unwrap();
+    // One tighter and one looser is looser.
+    let refusal = refused(protection.set_limits(&mut vault, limits(60, 86_401), None));
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+    for out in [limits(59, 86_400), limits(600, 604_801)] {
+        let again = protection
+            .give_again(&vault, &WayIn::Entry(&entry(4)))
+            .unwrap();
+        let refusal = refused(protection.set_limits(&mut vault, out, Some(again)));
+        assert!(matches!(refusal, VaultError::Bounds(_)));
+    }
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    protection
+        .set_limits(&mut vault, limits(3_600, 604_800), Some(again))
+        .unwrap();
+    assert_eq!(vault.policy().limits(), limits(3_600, 604_800));
+    // No change writes nothing.
+    let seq = vault.seq();
+    protection
+        .set_limits(&mut vault, limits(3_600, 604_800), None)
+        .unwrap();
+    assert_eq!(vault.seq(), seq);
+}
+
+#[test]
+fn a_cut_off_counts_once_and_until_a_new_pairing() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    for (enrolment, number) in [([0; 16], 1), ([1; 16], 1)] {
+        let refusal = refused(protection.cut_off(&mut vault, enrolment, number));
+        assert!(matches!(refusal, VaultError::Pairing));
+    }
+    protection.enrol(&mut vault, [1; 16], None).unwrap();
+    assert!(protection.cut_off(&mut vault, [2; 16], 7).is_err());
+    assert!(protection.cut_off(&mut vault, [1; 16], 0).is_err());
+    assert!(protection.cut_off(&mut vault, [1; 16], 7).unwrap());
+    for known in [7, 6, 1] {
+        assert!(!protection.cut_off(&mut vault, [1; 16], known).unwrap());
+    }
+    assert_eq!(vault.policy().cut(), Some(7));
+
+    // The pairing that was cut does not come back, and another needs a key.
+    assert!(protection.enrol(&mut vault, [1; 16], None).is_err());
+    let refusal = refused(protection.enrol(&mut vault, [2; 16], None));
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    protection.enrol(&mut vault, [2; 16], Some(again)).unwrap();
+    let policy = by_entry(&mut protection, 4).unwrap().vault;
+    assert_eq!(policy.policy().enrolment(), Some([2; 16]));
+    assert_eq!(policy.policy().cut(), None);
+}
+
+/// A write that seemed to fail and did arrive: the vault takes over what
+/// stands and the caller decides anew.
+#[test]
+fn a_vault_that_is_behind_the_disk_looks_again() {
+    let (_, mut protection, unlocked) = protected();
+    let mut behind = by_entry(&mut protection, 4).unwrap().vault;
+    let mut ahead = unlocked.vault;
+    let tighter = |idle_s| Limits {
+        idle_s,
+        ..Limits::FIRST
+    };
+    protection
+        .set_limits(&mut ahead, tighter(600), None)
+        .unwrap();
+    let refusal = refused(protection.set_limits(&mut behind, tighter(300), None));
+    assert!(matches!(refusal, VaultError::MovedOn));
+    assert_eq!(behind.policy().limits().idle_s, 600);
+    protection
+        .set_limits(&mut behind, tighter(300), None)
+        .unwrap();
+    assert_eq!(behind.seq(), 3);
+}
+
+#[test]
+fn a_new_root_has_new_keys_and_goes_on_counting() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    protection.enrol(&mut vault, [1; 16], None).unwrap();
+    let before = database_key(&vault);
+    let again = |protection: &super::Simulated, vault: &Vault| {
+        protection
+            .give_again(vault, &WayIn::Entry(&entry(4)))
+            .unwrap()
+    };
+    let (new_entry, new_recovery) = (entry(6), recovery(7));
+    for (one, other) in [(4, 7), (6, 5), (6, 6), (5, 7)] {
+        let (one, other) = (entry(one), recovery(other));
+        let proof = again(&protection, &vault);
+        let refusal = refused(protection.next_root(&vault, &one, &other, proof));
+        assert!(matches!(refusal, VaultError::KeyInUse));
+    }
+
+    let proof = again(&protection, &vault);
+    let new = protection
+        .next_root(&vault, &new_entry, &new_recovery, proof)
+        .unwrap();
+    let next = protection.replace_root(&mut vault, new).unwrap().vault;
+    assert_eq!(next.header().installation(), vault.header().installation());
+    assert_ne!(next.header().root(), vault.header().root());
+    assert_eq!(next.header().generation(), 2);
+    assert_eq!((next.seq(), next.policy()), (3, vault.policy()));
+    assert_ne!(database_key(&next), before);
+    assert!(by_entry(&mut protection, 4).is_err());
+    assert!(by_recovery(&mut protection, 7).is_ok());
+
+    // The old vault writes nothing any more.
+    let on_disk = world.snapshot();
+    let refusal = refused(protection.enrol(&mut vault, [2; 16], None));
+    assert!(matches!(refusal, VaultError::Recovery(_)));
+    assert_eq!(world.snapshot(), on_disk);
+}
+
+/// The migration keeps the next root in folders of its own until it switches.
+#[test]
+fn a_new_root_can_stand_beside_the_present_one() {
+    let (world, mut protection, unlocked) = protected();
+    let vault = unlocked.vault;
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    let (new_entry, new_recovery) = (entry(6), recovery(7));
+    let new = protection
+        .next_root(&vault, &new_entry, &new_recovery, again)
+        .unwrap();
+    let before = world.snapshot();
+    let beside = World::default();
+    let mut staging = super::protection(&beside, Platform::Linux, 3);
+    staging.write_new_root(new).unwrap();
+    assert_eq!(world.snapshot(), before);
+    assert!(by_entry(&mut staging, 6).is_ok());
+
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    let new = protection
+        .next_root(&vault, &new_entry, &new_recovery, again)
+        .unwrap();
+    let refusal = refused(staging.write_new_root(new));
+    assert!(matches!(refusal, VaultError::AlreadyProtected));
+}
