@@ -3,9 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import type { NodeAt } from "@/lib/keeperbook/river/page-of-node";
-import type { Shelf } from "@/lib/keeperbook/shelf";
-import type { PagePlace } from "@/lib/stores/keeperbook";
-import { openMade } from "./made-page";
+import type { PageEntry, Shelf } from "@/lib/keeperbook/shelf";
+import { placeOfEntry } from "../place-of-entry";
+import { openAside, openMade, type PagePress } from "./made-page";
 import { NotebookBar } from "./notebook-bar";
 import { type NotebookHere, useNotebook } from "./use-notebook";
 
@@ -16,15 +16,15 @@ export interface StoneNotebook extends NotebookHere {
   /** What draws it as a shelf, once that was wanted and is here. */
   readonly Shelf: Shelves | null;
   /** Opens a page the map may not know yet. */
-  readonly openPage: (page: PagePlace) => Promise<void>;
+  readonly openPage: (page: PageEntry) => Promise<void>;
 }
 
 export interface NotebookOnStoneProps {
   readonly at: NodeAt;
   /** Told the notebook the stone is once that is known, and `null` when it is none any more. */
   readonly onNotebook: (notebook: StoneNotebook | null) => void;
-  /** Opens a page by its entry in the drive. */
-  readonly onOpenPage: (page: PagePlace) => void | Promise<void>;
+  /** Something that leads to a page was pressed; it opens a page by its entry in the drive. */
+  readonly onPress: () => PagePress;
   readonly onRefuse: (sentence: string | null) => void;
   readonly shelf?: Shelf;
   readonly client?: CoreClient;
@@ -33,17 +33,25 @@ export interface NotebookOnStoneProps {
 export function NotebookOnStone({
   at,
   onNotebook,
-  onOpenPage,
+  onPress,
   onRefuse,
   shelf,
   client,
 }: NotebookOnStoneProps) {
   const here = useNotebook(at, shelf, client);
-  const latest = useRef({ onNotebook, onOpenPage, onRefuse });
-  latest.current = { onNotebook, onOpenPage, onRefuse };
+  const latest = useRef({ onNotebook, onPress, onRefuse });
+  latest.current = { onNotebook, onPress, onRefuse };
+  const press = useCallback((): PagePress => {
+    const onMap = latest.current.onPress();
+    return { gone: onMap.gone, open: (page) => openMade(page, onMap) };
+  }, []);
   const openPage = useCallback(
-    (page: PagePlace) => openMade(page, (named) => latest.current.onOpenPage(named)),
-    [],
+    async (page: PageEntry) => {
+      // The map never has a node for the second version of a page that clashed, and opens nothing without one.
+      if (page.conflictCopy) openAside(placeOfEntry(page));
+      else await press().open(placeOfEntry(page));
+    },
+    [press],
   );
   const { notebook, view, setView } = here ?? {};
   const [Shelf, setShelf] = useState<Shelves | null>(null);
@@ -82,7 +90,7 @@ export function NotebookOnStone({
       notebook={told.notebook}
       view={told.view}
       onView={told.setView}
-      onOpenPage={openPage}
+      onPress={press}
       onRefuse={onRefuse}
       shelf={shelf}
     />

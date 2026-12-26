@@ -3,9 +3,9 @@
  * wanted: a page's preview, a notebook's shelf and bar, a page's facts. Absent where the shell has none, as on the web; then a
  * page is a file like any other.
  */
+import type { PagePress } from "@/components/keeperbook/river/river-parts";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { mayBeNotebook } from "@/lib/keeperbook/river/page-row";
-import type { PagePlace } from "@/lib/stores/keeperbook";
 import type { Atlas } from "./atlas";
 import { type PressedPart, pressedPart } from "./pressed";
 import type { JourneyShell } from "./shell-port";
@@ -31,8 +31,8 @@ export const notebookPart = partOf("loadNotebook", "this notebook");
 
 export interface MaybeNotebook {
   at: { server: string; domain: string; node: string };
-  /** Opens a page the map may have no node of yet. */
-  onOpenPage(page: PagePlace): Promise<void>;
+  /** Something that leads to a page was pressed: it may have no node on the map yet. */
+  onPress(): PagePress;
 }
 
 /** The stone `id` where it may be a notebook: a folder of one drive in a folder of that name. */
@@ -40,12 +40,12 @@ export function maybeNotebook(
   path: readonly GraphRiverNodeVm[],
   atlas: Atlas | null,
   id: string,
-  onOpenPage: MaybeNotebook["onOpenPage"] | undefined,
+  onPress: MaybeNotebook["onPress"] | undefined,
 ): MaybeNotebook | null {
   const above = path[path.findIndex((node) => node.id === id) - 1];
-  if (onOpenPage === undefined || !mayBeNotebook(above?.title)) return null;
+  if (onPress === undefined || !mayBeNotebook(above?.title)) return null;
   const places = atlas?.placesOf(id) ?? [];
   if (places.length !== 1) return null;
   const { drive, id: node } = places[0];
-  return { at: { server: drive.server, domain: drive.domain, node }, onOpenPage };
+  return { at: { server: drive.server, domain: drive.domain, node }, onPress };
 }

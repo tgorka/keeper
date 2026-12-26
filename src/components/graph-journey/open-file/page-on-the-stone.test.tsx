@@ -12,6 +12,7 @@ import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
 import { journalStore } from "@/lib/keeperbook/session/journal-store";
 import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { openedLinkStore } from "@/lib/links/open-link";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
@@ -22,7 +23,7 @@ import { LeafViewer } from "../leaf-viewer";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
 
-const at = vi.hoisted(() => ({ drive: null as unknown }));
+const at = vi.hoisted(() => ({ drive: null as unknown, writable: true }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/lib/go-to-view", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/go-to-view")>()),
@@ -38,7 +39,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
     filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
     filesReadonlyRoots: async () => [
-      { domain: "neuradrive", drive: "main", write: { writable: true, reason: null } },
+      { domain: "neuradrive", drive: "main", write: { writable: at.writable, reason: null } },
     ],
     hqStatusSubscribe: vi.fn(async (told: (status: unknown) => void) => {
       told({ databases: [{ name: "neuradrive", state: "connected" }] });
@@ -72,6 +73,7 @@ const client = {
 } as CoreClient;
 
 beforeEach(() => {
+  at.writable = true;
   vi.stubGlobal("localStorage", undefined);
   vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
     return this.classList.contains("journey-plane") ? 1260 : 532;
@@ -103,7 +105,8 @@ const file = () => drive.files.get(idOf("north"));
 const strokes = () =>
   (drive.live.get(idOf("north"))?.text ?? file()?.text ?? "").match(/<svg /g) ?? [];
 
-async function atBook(more: Partial<JourneyShell> = {}, fresh = true) {
+/** `also` lays more into the notebook before the map is opened. */
+async function atBook(more: Partial<JourneyShell> = {}, fresh = true, also = () => {}) {
   if (fresh) {
     tests += 1;
     drive = new FakeDrive("main");
@@ -122,6 +125,7 @@ async function atBook(more: Partial<JourneyShell> = {}, fresh = true) {
       );
     }
   }
+  if (fresh) also();
   const ask = drive.client.call as (operation: string, input: unknown) => Promise<unknown>;
   let pages: ReturnType<typeof pagesOnTheRiver> | null = null;
   const transport = rig({
@@ -134,7 +138,9 @@ async function atBook(more: Partial<JourneyShell> = {}, fresh = true) {
         return ask(operation, input).then((answer) =>
           operation === "files.ls" ? mapStrings(answer, entryName) : answer,
         );
-      if (operation === "graph.view_node" && node?.startsWith("kbn-") && node !== bookNode())
+      // The page's node, also of one that was made here: the graph calls it as it likes.
+      const ofPage = [...drive.nodes.values()].some(({ id }) => id === node);
+      if (operation === "graph.view_node" && node !== undefined && ofPage)
         return pages?.view(node, viewed(node));
       return undefined;
     },
@@ -383,6 +389,7 @@ describe("a notebook on the river", () => {
     fireEvent.click(await screen.findByRole("button", { name: "New page" }));
     await waitFor(() => expect(room()).toBe("stone"), { timeout: 8000 });
     await waitFor(() => expect(bar()).toHaveTextContent("Untitled 1"));
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
     expect(keeperbookStore.getState().page).toBeNull();
   });
 
@@ -398,6 +405,112 @@ describe("a notebook on the river", () => {
     expect(goToView).toHaveBeenCalledWith("keeperbook");
     drive.back();
   }, 30_000);
+
+  it("has no New page where nobody may write, and makes none anywhere else once the right has gone", async () => {
+    await atBook();
+    const make = await screen.findByRole("button", { name: "New page" });
+    at.writable = false;
+    drive.mayWrite = false;
+    fireEvent.click(make);
+    expect(await screen.findByRole("alert")).toHaveTextContent("You can only read this notebook.");
+    expect(disk().headsKept.size).toBe(0);
+    expect(room()).toBeNull();
+    cleanup();
+    await atBook();
+    await screen.findByRole("button", { name: "Shelf" });
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+  });
+
+  it.each([
+    "with a connection",
+    "without one",
+  ])("leaves whoever walked on where they are while the page is made, %s", async (how) => {
+    const { goToView } = await import("@/lib/go-to-view");
+    await atBook();
+    const make = await screen.findByRole("button", { name: "New page" });
+    const made = how === "without one" ? () => {} : drive.hold("files.put");
+    drive.offline = how === "without one";
+    vi.mocked(goToView).mockClear();
+    fireEvent.click(make);
+    await settle(300);
+    fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
+    await waitFor(() => expect(river()).toBe("kbn"));
+    made();
+    await settle(5500);
+    expect(room()).toBeNull();
+    expect(river()).toBe("kbn");
+    expect(goToView).not.toHaveBeenCalled();
+    expect(keeperbookStore.getState().page).toBeNull();
+    drive.back();
+  }, 30_000);
+
+  it("leaves the page they opened meanwhile, too", async () => {
+    await atBook();
+    const make = await screen.findByRole("button", { name: "New page" });
+    const made = drive.hold("files.put");
+    fireEvent.click(make);
+    await settle(300);
+    await openPage(idOf("lake"));
+    made();
+    await settle(3000);
+    expect(bar()).toHaveTextContent("Lake at noon");
+  }, 30_000);
+
+  it("shows the newest pages first though the map has read only some of its rows", async () => {
+    await atBook({}, true, () => {
+      for (let i = 0; i < 130; i += 1) {
+        const name = `Page ${String(i).padStart(3, "0")}`;
+        drive.file(
+          idOf(`p${i}`),
+          `wiki/notebooks/${book()}/${name}.page.html`,
+          page([band(`q${i}`)], name),
+        );
+      }
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+    await screen.findByRole("list", { name: `Pages of ${book()}` });
+    const titles = () => [...document.querySelectorAll(".kb-tile-title")].map((o) => o.textContent);
+    expect(document.querySelector("[data-tile]")).toHaveAttribute("data-row");
+    const before = titles().slice(0, 4);
+    fireEvent.click(screen.getByRole("button", { name: "Show more files" }));
+    await settle(500);
+    expect(titles().slice(0, 4)).toEqual(before);
+  }, 30_000);
+
+  it("opens the second version of a page in Keeperbook itself, where it needs no node", async () => {
+    const { goToView } = await import("@/lib/go-to-view");
+    vi.mocked(goToView).mockClear();
+    await atBook({}, true, () => {
+      drive.file(
+        idOf("copy"),
+        `wiki/notebooks/${book()}/Lake at noon.page.sync-conflict-20261225-101112-t.html`,
+        page([band("z1")], "Lake at noon"),
+      );
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+    const shelf = await screen.findByRole("list", { name: `Pages of ${book()}` });
+    fireEvent.click(within(shelf).getByRole("link", { name: /Second version/ }));
+    await waitFor(() => expect(keeperbookStore.getState().page?.entryId).toBe(idOf("copy")));
+    expect(goToView).toHaveBeenCalledWith("keeperbook");
+  });
+
+  it.each(["List", "Shelf"])("gives the focus to the page a link leads to: %s", async (view) => {
+    await atBook();
+    if (view === "Shelf") {
+      fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+      await screen.findByRole("list", { name: `Pages of ${book()}` });
+    }
+    const node = `kbn-${idOf("north")}`;
+    const focus = { kind: "node", domain: "neuradrive", server: "https://hq.example", node };
+    act(() =>
+      openedLinkStore
+        .getState()
+        .keep({ kind: "view", view: "journey", focus } as Parameters<
+          ReturnType<typeof openedLinkStore.getState>["keep"]
+        >[0]),
+    );
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-row", node));
+  });
 
   it("other folders have no such bar, and neither has a map whose shell brings no Keeperbook", async () => {
     await atBook({ keeperbook: undefined });

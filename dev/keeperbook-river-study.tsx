@@ -280,7 +280,10 @@ function Study() {
                           notebook={here.notebook}
                           view={here.view}
                           onView={here.setView}
-                          onOpenPage={({ title }) => say(`open ${title}`)}
+                          onPress={() => ({
+                            gone: () => false,
+                            open: ({ title }) => say(`open ${title}`),
+                          })}
                           onRefuse={refuse}
                           shelf={shelf}
                         />

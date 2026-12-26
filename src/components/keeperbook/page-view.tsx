@@ -146,16 +146,27 @@ function Page({
     return () => setWithin(null);
   }, [onBack]);
 
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
   // Written on while the other one was made, this page is asked once more. One that was left meanwhile opens nothing.
   const show = useCallback(
     async (made: PageEntry) =>
       handle.current?.leave(() => {
         // The path, the heading and the way back are the frame's, so it opens the file, by the entry the drive gives it.
         if (fileFrame === undefined) return onOpen(placeOfEntry(made));
-        return openMade(placeOfEntry(made), ({ server, domain, entryId }) => {
-          const { drive, path } = made;
-          const name = path.slice(path.lastIndexOf("/") + 1);
-          fileFrame.openFile({ server, domain, drive, entryId, name });
+        return openMade(placeOfEntry(made), {
+          gone: () => !shown.current,
+          open: ({ server, domain, entryId }) => {
+            const { drive, path } = made;
+            const name = path.slice(path.lastIndexOf("/") + 1);
+            fileFrame.openFile({ server, domain, drive, entryId, name });
+          },
         });
       }),
     [onOpen, fileFrame],
@@ -180,6 +191,10 @@ function Page({
             const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
             const books = await shelf.notebooks(place);
             const notebook = books.find((one) => one.path === folder) ?? null;
+            // In its own notebook or nowhere; on the map there is no other one to be seen.
+            if (notebook?.writable === false || (notebook === null && fileFrame !== undefined)) {
+              throw new ShelfFailure("failed", "You can only read here.");
+            }
             await show(await shelf.createPage(place, notebook, template, title ?? undefined));
           }}
           onRename={

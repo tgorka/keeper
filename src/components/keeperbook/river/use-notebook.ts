@@ -16,6 +16,9 @@ export interface NotebookHere {
   readonly setView: (view: NotebookView) => void;
 }
 
+const same = (a: Notebook, b: Notebook) =>
+  a.name === b.name && a.path === b.path && a.writable === b.writable;
+
 /** The notebook the stone `at` is, and how it was left; `null` for any other folder and until that is known. */
 export function useNotebook(
   at: NodeAt | null,
@@ -43,6 +46,22 @@ export function useNotebook(
     };
   }, [client, shelf, server, domain, node]);
   const notebook = found?.notebook;
+  useEffect(() => {
+    if (notebook === undefined) return;
+    let gone = false;
+    // Its name, its place, and whether one may write in it can all change while it is shown.
+    const stop = shelf.subscribe(() => {
+      shelf.notebooks(notebook).then((all) => {
+        const now = all.find(({ id }) => id === notebook.id);
+        if (gone || now === undefined || same(now, notebook)) return;
+        setFound((before) => before && { ...before, notebook: now });
+      }, logFailure("keeperbook.riverNotebook"));
+    });
+    return () => {
+      gone = true;
+      stop();
+    };
+  }, [shelf, notebook]);
   const setView = useCallback(
     (view: NotebookView) => {
       if (notebook === undefined) return;

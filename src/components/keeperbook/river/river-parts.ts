@@ -18,4 +18,5 @@ export const loadNotebook = () =>
 export const loadPageFacts = () =>
   withShelf(import("./page-facts")).then((module) => module.PageFacts);
 
+export type { PagePress } from "./made-page";
 export type { StoneNotebook } from "./notebook-on-stone";

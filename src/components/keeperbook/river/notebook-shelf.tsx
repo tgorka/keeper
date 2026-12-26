@@ -25,8 +25,6 @@ import type { Notebook, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageTemplate } from "@/lib/keeperbook/types";
-import type { PagePlace } from "@/lib/stores/keeperbook";
-import { placeOfEntry } from "../place-of-entry";
 import { CONFLICT_COPY, NO_PAGES, PAGE_STATES } from "../shelf/words";
 import { InkPicture, readingFrom } from "./ink-picture";
 import { NOT_HERE } from "./page-preview";
@@ -49,7 +47,7 @@ export interface NotebookShelfProps<H extends RiverHit> {
   readonly onOpen: (hit: H) => void;
   readonly onMenu?: (event: MouseEvent<HTMLElement>, hit: H) => void;
   /** Opens a page the map has no node of yet. */
-  readonly onOpenPage: (page: PagePlace) => void | Promise<void>;
+  readonly onOpenPage: (page: PageEntry) => void | Promise<void>;
   /** A row of the river's list, for what is no page. */
   readonly renderRow: (hit: H) => ReactNode;
   /** Writes a row's date as the river does. */
@@ -57,6 +55,9 @@ export interface NotebookShelfProps<H extends RiverHit> {
   /** Where it was scrolled to, and is again; without one the selected page is brought into sight. */
   readonly startAt?: number;
   readonly onTop?: (top: number) => void;
+  /** A row to bring into view and focus, as an opened link asks for; told once that is done. */
+  readonly reveal?: string | null;
+  readonly onRevealed?: () => void;
   /** The rows moved: whatever hangs on them is measured again. */
   readonly measure?: () => void;
   readonly shelf?: Shelf;
@@ -79,6 +80,8 @@ export function NotebookShelf<H extends RiverHit>({
   dateOf,
   startAt = 0,
   onTop,
+  reveal = null,
+  onRevealed,
   measure,
   shelf = windowShelf(),
   draw,
@@ -86,7 +89,10 @@ export function NotebookShelf<H extends RiverHit>({
   const paper = usePaper();
   const scroller = useRef<HTMLDivElement>(null);
   const { pages, failed, read } = usePages(shelf, notebook);
-  const { tiles, rest } = useMemo(() => layPages(pages ?? [], items, sort), [pages, items, sort]);
+  const { tiles, rest } = useMemo(
+    () => layPages(pages ?? [], items, sort, more),
+    [pages, items, sort, more],
+  );
   /** Only what this device has: a shelf on the map brings no page from the network. */
   const local = useMemo(
     () => readingFrom(shelf, { pageText: async (page) => (await shelf.pageHere?.(page)) ?? null }),
@@ -97,9 +103,9 @@ export function NotebookShelf<H extends RiverHit>({
   latest.current = { onPick, onOpen, onMenu, onOpenPage };
   const [acts] = useState(() => ({
     pick: ({ hit, page }: TilePage<H>) =>
-      hit === null ? latest.current.onOpenPage(placeOfEntry(page)) : latest.current.onPick(hit),
+      hit === null ? latest.current.onOpenPage(page) : latest.current.onPick(hit),
     open: ({ hit, page }: TilePage<H>) =>
-      hit === null ? latest.current.onOpenPage(placeOfEntry(page)) : latest.current.onOpen(hit),
+      hit === null ? latest.current.onOpenPage(page) : latest.current.onOpen(hit),
     menu: (event: MouseEvent<HTMLElement>, { hit }: TilePage<H>) => {
       if (hit !== null) latest.current.onMenu?.(event, hit);
     },
@@ -116,6 +122,23 @@ export function NotebookShelf<H extends RiverHit>({
     else box.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
     measured.current?.();
   }, [drawn]);
+  // As the river's list does: a row that is not read yet is read on for, and one that is not there is given up. Its tile may
+  // come later than the row, with the pages.
+  const listed = reveal !== null && items.some(({ node }) => node.id === reveal);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each part of the list that comes is looked through once.
+  useEffect(() => {
+    if (reveal === null || listed) return;
+    if (more) onMore();
+    else onRevealed?.();
+  }, [reveal, listed, items.length, more]);
+  useEffect(() => {
+    if (!listed) return;
+    const row = scroller.current?.querySelector<HTMLElement>(`[data-row="${CSS.escape(reveal)}"]`);
+    if (row == null) return;
+    row.scrollIntoView({ block: "nearest" });
+    row.focus({ preventScroll: true });
+    onRevealed?.();
+  });
 
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: arrows move the focus among the buttons in it, as in the river's list.

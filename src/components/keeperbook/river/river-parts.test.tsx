@@ -287,11 +287,9 @@ describe("a notebook as a shelf on its stone", () => {
     expect(first).not.toHaveAttribute("data-row");
     fireEvent.click(first);
     expect(props.onPick).not.toHaveBeenCalled();
-    expect(props.onOpenPage).toHaveBeenCalledWith({
-      ...AT,
-      entryId: "p-Untitled 1",
-      title: "Untitled 1",
-    });
+    expect(props.onOpenPage).toHaveBeenCalledWith(
+      expect.objectContaining({ ...AT, id: "p-Untitled 1", title: "Untitled 1" }),
+    );
   });
 
   it("says when a page has no copy here, brings none, and says why the pages cannot be read", async () => {
@@ -330,6 +328,18 @@ describe("which rows are pages", () => {
       "North ridge",
       "Packing list",
     ]);
+    // While more rows are to come, a page the map knows waits for its own; one it does not know was made this moment.
+    const fresh = page("Made now", Date.UTC(2026, 8, 1), { notebook: BOOK });
+    const old = page("Far down", Date.UTC(2026, 8, 30), { notebook: BOOK, nodeId: "n-far" });
+    const order = (more: boolean) =>
+      layPages([...pages, old, fresh], HITS, "date", more).tiles.map((one) => one.page.title);
+    expect(order(true)[0]).toBe("Made now");
+    expect(order(true).slice(-1)).toEqual(["Far down"]);
+    expect(order(false).slice(0, 2).sort()).toEqual(["Far down", "Made now"]);
+    // The second version of a page stands behind the first, though the map has no node for it.
+    const copy = page("Lake survey", Date.UTC(2026, 8, 30), { notebook: BOOK, conflictCopy: true });
+    const beside = layPages([copy, ...pages], HITS, "date").tiles.map((one) => one.page);
+    expect(beside.indexOf(copy)).toBe(beside.findIndex((one) => one.title === "Lake survey") + 1);
     // A note called as a page is stays a note.
     const twin = {
       ...hit("Twin", "01"),
@@ -348,7 +358,7 @@ describe("beside a notebook's name", () => {
         notebook={here.notebook}
         view={here.view}
         onView={here.setView}
-        onOpenPage={vi.fn()}
+        onPress={() => ({ gone: () => false, open: vi.fn() })}
         onRefuse={vi.fn()}
         shelf={shelf}
       />
@@ -396,13 +406,16 @@ describe("beside a notebook's name", () => {
     const onOpenPage = vi.fn();
     const onRefuse = vi.fn();
     const make = vi.spyOn(shelf, "createPage");
-    const bar = { notebook: BOOK, view: "list", onView: vi.fn(), onOpenPage, onRefuse } as const;
+    let gone = false;
+    const onPress = vi.fn(() => ({ gone: () => gone, open: onOpenPage }));
+    const bar = { notebook: BOOK, view: "list", onView: vi.fn(), onPress, onRefuse } as const;
     render(<NotebookBar {...bar} shelf={shelf} />);
     const button = screen.getByRole("button", { name: "New page" });
     fireEvent.click(button);
     fireEvent.click(button);
     await waitFor(() => expect(onOpenPage).toHaveBeenCalledTimes(1));
     expect(make).toHaveBeenCalledTimes(1);
+    expect(onPress).toHaveBeenCalledTimes(1);
     expect(make.mock.calls[0][1]).toBe(BOOK);
     make.mockRejectedValue(new ShelfFailure("offline", "no network"));
     fireEvent.click(button);
@@ -411,5 +424,51 @@ describe("beside a notebook's name", () => {
         "Couldn’t make a new page. This device is offline.",
       ),
     );
+    // Said where it was pressed, not over the place they went on to.
+    onRefuse.mockClear();
+    gone = true;
+    fireEvent.click(button);
+    await waitFor(() => expect(make).toHaveBeenCalledTimes(3));
+    await act(async () => {});
+    expect(onRefuse).toHaveBeenCalledTimes(1);
+    expect(onRefuse).toHaveBeenCalledWith(null);
+  });
+
+  it("has no New page where nobody may write, and makes none once that right has gone", async () => {
+    const make = vi.spyOn(shelf, "createPage");
+    const books = vi.spyOn(shelf, "notebooks");
+    const may = (writable: boolean) => books.mockResolvedValue([{ ...BOOK, writable }]);
+    may(true);
+    render(<Bar node="n-book" />);
+    const button = await screen.findByRole("button", { name: "New page" });
+    may(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("aria-busy", "false"));
+    expect(make).not.toHaveBeenCalled();
+    // And as soon as the shelf hears of it the button goes, and comes back with the right.
+    act(() => shelf.changed());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "New page" })).toBeNull());
+    expect(screen.getByRole("button", { name: "Shelf" })).toBeInTheDocument();
+    may(true);
+    act(() => shelf.changed());
+    await screen.findByRole("button", { name: "New page" });
+  });
+
+  it("says why it made none: the notebook is only read now, or is gone", async () => {
+    const onRefuse = vi.fn();
+    const onPress = () => ({ gone: () => false, open: vi.fn() });
+    const make = vi.spyOn(shelf, "createPage");
+    const books = vi.spyOn(shelf, "notebooks").mockResolvedValue([{ ...BOOK, writable: false }]);
+    const bar = { notebook: BOOK, view: "list", onView: vi.fn(), onPress, onRefuse } as const;
+    render(<NotebookBar {...bar} shelf={shelf} />);
+    const press = () => fireEvent.click(screen.getByRole("button", { name: "New page" }));
+    press();
+    const said = (why: string) =>
+      waitFor(() => expect(onRefuse).toHaveBeenLastCalledWith(`Couldn’t make a new page. ${why}`));
+    await said("You can only read this notebook.");
+    books.mockResolvedValue([]);
+    press();
+    await said("This notebook is not here any more.");
+    expect(make).not.toHaveBeenCalled();
   });
 });

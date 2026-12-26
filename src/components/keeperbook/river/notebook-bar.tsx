@@ -3,9 +3,9 @@ import { LayoutGrid, List, Plus } from "lucide-react";
 import { useRef, useState } from "react";
 import type { NotebookView } from "@/lib/keeperbook/river/notebook-view";
 import type { Notebook, Shelf } from "@/lib/keeperbook/shelf";
-import type { PagePlace } from "@/lib/stores/keeperbook";
 import { placeOfEntry } from "../place-of-entry";
 import { refusal } from "../shelf/words";
+import { type PagePress, toWriteIn } from "./made-page";
 import { windowShelf } from "./window-shelf";
 import "./river-parts.css";
 
@@ -14,10 +14,10 @@ export interface NotebookBarProps {
   readonly view: NotebookView;
   readonly onView: (view: NotebookView) => void;
   /**
-   * Opens a page that was made this moment, before the map knows it. Its node comes by itself, and `graph.watch` tells the
-   * river of it.
+   * New page was pressed: where that leads once the page is made, before the map knows it. Its node comes by itself, and
+   * `graph.watch` tells the river of it.
    */
-  readonly onOpenPage: (page: PagePlace) => void | Promise<void>;
+  readonly onPress: () => PagePress;
   /** Why no page was made, in a sentence; `null` when the next one is tried. */
   readonly onRefuse: (sentence: string | null) => void;
   readonly shelf?: Shelf;
@@ -27,7 +27,7 @@ export function NotebookBar({
   notebook,
   view,
   onView,
-  onOpenPage,
+  onPress,
   onRefuse,
   shelf = windowShelf(),
 }: NotebookBarProps) {
@@ -39,11 +39,14 @@ export function NotebookBar({
     making.current = true;
     setBusy(true);
     onRefuse(null);
+    const press = onPress();
     try {
-      const page = await shelf.createPage(notebook, notebook.writable ? notebook : null);
-      await onOpenPage(placeOfEntry(page));
+      // In this notebook or nowhere: a page that went to another one would be lost to who made it.
+      const book = await toWriteIn(shelf, notebook);
+      await press.open(placeOfEntry(await shelf.createPage(book, book)));
     } catch (error: unknown) {
-      onRefuse(refusal("keeperbook.riverNewPage", "Couldn’t make a new page.", error));
+      const why = refusal("keeperbook.riverNewPage", "Couldn’t make a new page.", error);
+      if (!press.gone()) onRefuse(why);
     } finally {
       making.current = false;
       setBusy(false);
@@ -61,10 +64,12 @@ export function NotebookBar({
         <Icon aria-hidden />
         {other === "shelf" ? "Shelf" : "List"}
       </button>
-      <button type="button" data-first="" aria-busy={busy} onClick={() => void newPage()}>
-        <Plus aria-hidden />
-        New page
-      </button>
+      {notebook.writable && (
+        <button type="button" data-first="" aria-busy={busy} onClick={() => void newPage()}>
+          <Plus aria-hidden />
+          New page
+        </button>
+      )}
     </div>
   );
 }

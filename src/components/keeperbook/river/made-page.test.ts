@@ -63,10 +63,24 @@ beforeEach(() => {
 it("waits in the queue: it has a name, and opens in Keeperbook itself", async () => {
   await kept({});
   const open = vi.fn();
-  await openMade(PAGE, open, 50);
+  await openMade(PAGE, { gone: () => false, open }, 50);
   expect(open).not.toHaveBeenCalled();
   expect(keeperbookStore.getState().page).toEqual(PAGE);
   expect(goToView).toHaveBeenCalledWith("keeperbook");
+});
+
+it("leaves whoever went on where they are, with a connection and without one", async () => {
+  await kept({});
+  let gone = false;
+  const open = vi.fn();
+  const waiting = openMade(PAGE, { gone: () => gone, open }, 5000);
+  gone = true;
+  await waiting;
+  await kept({ unborn: false });
+  await openMade(PAGE, { gone: () => gone, open }, 5000);
+  expect(open).not.toHaveBeenCalled();
+  expect(goToView).not.toHaveBeenCalled();
+  expect(keeperbookStore.getState().page).toBeNull();
 });
 
 it("goes to the map as soon as the drive has it", async () => {

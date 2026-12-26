@@ -56,6 +56,7 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
+import type { PagePress } from "@/components/keeperbook/river/river-parts";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -76,7 +77,6 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
-import type { PagePlace } from "@/lib/stores/keeperbook";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -176,7 +176,6 @@ import {
   CONNECTIONS,
   CONVERSATION_CHAT_DIALOG,
   came,
-  FACE_FILTER,
   FEATURE_STONE,
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
@@ -207,12 +206,7 @@ import {
   type StoneBox,
   useRowBoxes,
 } from "./river-edges";
-import {
-  type KeptTops,
-  NO_TOPS,
-  RiverStoneFace,
-  type RiverStoneFaceProps,
-} from "./river-stone-face";
+import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -454,7 +448,6 @@ function JourneyMap(
       ambience: Ambience;
       finder: Finder;
       filterOpen: boolean;
-      Filter: RiverStoneFaceProps["Filter"];
       onToggleFilter(open: boolean): void;
       onToggleDrive(drive: DomainVm): void;
       agentResolver?: NodeRefResolver;
@@ -462,7 +455,7 @@ function JourneyMap(
       onInspectHit(hit: FinderHit): void;
       onPickHit(hit: FinderHit): void;
       /** Opens a page of Keeperbook the map may have no node of yet. Absent where no notebook is shown. */
-      onOpenPage?(page: PagePlace): Promise<void>;
+      onPagePress?(): PagePress;
       onNewFile(stone: GraphRiverStoneVm): void;
       onNewFolder(stone: GraphRiverStoneVm): void;
       bankOffset: number;
@@ -1181,11 +1174,10 @@ function JourneyMap(
         selectedRow={selectedRow}
         finder={finder}
         filterOpen={filterOpen}
-        Filter={props.Filter}
         tops={tops}
         pin={props.pin}
         strip={props.strip}
-        notebook={maybeNotebook(frame.path, atlas, stone.node.id, props.onOpenPage)}
+        notebook={maybeNotebook(frame.path, atlas, stone.node.id, props.onPagePress)}
         returnedTo={props.returnedTo}
         reveal={props.reveal}
         onRevealed={props.onRevealed}
@@ -2706,10 +2698,6 @@ export default function RiverView({
     />
   );
 
-  const Filter = usePressed(FACE_FILTER, mapFilterOpen || finder.searching, {
-    close: () => closeFilter(),
-    refuse: setRefusal,
-  });
   const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
     refuse: setRefusal,
   });
@@ -3236,19 +3224,24 @@ export default function RiverView({
     else if (!filed) put();
   };
 
-  /** Opens a page by its entry, as one made this moment, once the map has it. */
-  const openPage = async ({ domain, entryId, title }: PagePlace) => {
+  /** A press that opens a page by its entry, as one made this moment, once the map has it. */
+  const pagePress = (): PagePress => {
     const asked = walk.press();
     const gone = () => asked !== walk.ticket();
-    if (!(await came(OPEN_MADE, setRefusal)) || gone()) return;
-    await OPEN_MADE.get()?.({
-      at: { domain, entryId, name: title },
-      nodeOfEntry: shell?.nodeOfEntry,
-      onLink: places.links.read,
-      onOpen: (node, path) => openedNow.current(node, path, "inside"),
-      refuse: setRefusal,
+    return {
       gone,
-    });
+      open: async ({ domain, entryId, title }) => {
+        if (!(await came(OPEN_MADE, setRefusal)) || gone()) return;
+        await OPEN_MADE.get()?.({
+          at: { domain, entryId, name: title },
+          nodeOfEntry: shell?.nodeOfEntry,
+          onLink: places.links.read,
+          onOpen: (node, path) => openedNow.current(node, path, "inside"),
+          refuse: setRefusal,
+          gone,
+        });
+      },
+    };
   };
   /** The map goes on while it waits: what opens the page is the newest. */
   const openedNow = useRef(openViewer);
@@ -4575,7 +4568,6 @@ export default function RiverView({
                   ambience={ambience}
                   finder={finder}
                   filterOpen={mapFilterOpen}
-                  Filter={Filter}
                   onToggleFilter={(open) => {
                     if (open) startFilter();
                     else {
@@ -4607,7 +4599,7 @@ export default function RiverView({
                           hit.path,
                         )
                   }
-                  onOpenPage={shell?.keeperbook && openPage}
+                  onPagePress={shell?.keeperbook && pagePress}
                   onNewFile={(stone) => createIn("create-file", stone.node)}
                   onNewFolder={(stone) => createIn("create-folder", stone.node)}
                   bankOffset={river.bankOffset}

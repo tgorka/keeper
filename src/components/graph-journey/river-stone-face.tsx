@@ -28,6 +28,7 @@ import {
   MapPin,
   Search,
   Star,
+  X,
 } from "lucide-react";
 import {
   type MouseEvent,
@@ -41,18 +42,19 @@ import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { StoneNotebook } from "@/components/keeperbook/river/river-parts";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { cn } from "@/lib/utils";
-import type { Atlas, Overview } from "./atlas";
+import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
 import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
+import { MAX_TEXT } from "./find-rules";
 import { Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
 import { type MaybeNotebook, notebookPart } from "./page-parts";
-import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
+import { FACE_FILTER, STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { ReferenceMark } from "./reference";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
 import type { TopicListProps } from "./topic-list";
-import type { Finder, FinderHit } from "./use-finder";
+import type { Finder, FinderHit, SearchScope } from "./use-finder";
 
 const SORT_OPTIONS = [
   { id: "order", label: "Order" },
@@ -105,8 +107,6 @@ export interface RiverStoneFaceProps {
   selectedRow: string | null;
   finder: Finder;
   filterOpen: boolean;
-  /** What it is filtered with, once a press brought it. */
-  Filter: typeof import("./face-filter") | null;
   /** Where its lists were scrolled to: kept by the map, longer than this stone stands. */
   tops: RefObject<KeptTops>;
   /** The control that puts its flag up (epic-journey-places). */
@@ -153,7 +153,6 @@ export function RiverStoneFace({
   selectedRow,
   finder,
   filterOpen,
-  Filter,
   tops,
   pin,
   strip,
@@ -205,6 +204,8 @@ export function RiverStoneFace({
   /** Why no page was made, or what a notebook is shown with did not come. */
   const [unmade, setUnmade] = useState<string | null>(null);
   const Notebook = usePressed(notebookPart(pages), notebook !== null, { refuse: setUnmade });
+  /** The chips; the field stands without them. */
+  const Filter = usePressed(FACE_FILTER, showFilterBar, { refuse: setUnmade });
   const [book, setBook] = useState<StoneNotebook | null>(null);
   const shelved =
     notebook !== null && book !== null && book.view === "shelf" && !filtering && !topic;
@@ -236,6 +237,20 @@ export function RiverStoneFace({
   const lead = overview !== undefined && (
     <Said said={overview.said} lines={lines} drive={shared ? overview.drive : undefined} />
   );
+
+  const scopeLabel =
+    finder.scope === "drive"
+      ? several
+        ? ALL_DRIVES
+        : (atlas?.drives[0]?.domain ?? "drive")
+      : finder.scope === "subtree"
+        ? `Under ${stone.node.title}`
+        : `In ${stone.node.title}`;
+  const cycleScope = () => {
+    const order: SearchScope[] = ["collection", "subtree", "drive"];
+    const next = order[(order.indexOf(finder.scope) + 1) % order.length];
+    finder.setScope(next);
+  };
 
   const renderRow = (hit: FinderHit) => {
     const { node } = hit;
@@ -464,7 +479,7 @@ export function RiverStoneFace({
               <Notebook
                 at={notebook.at}
                 onNotebook={setBook}
-                onOpenPage={notebook.onOpenPage}
+                onPress={notebook.onPress}
                 onRefuse={setUnmade}
               />
             )}
@@ -493,13 +508,38 @@ export function RiverStoneFace({
           </Unfolding>
         )}
         {strip}
-        {showFilterBar && Filter !== null && (
-          <Filter.FaceFilter
-            atlas={atlas}
-            title={stone.node.title}
-            finder={finder}
-            onClear={clear}
-          />
+        {showFilterBar && (
+          <div className="journey-face-filter" data-testid="journey-map-filter">
+            <div className="journey-face-query">
+              <button
+                type="button"
+                className="journey-face-scope"
+                title="Change filter scope (current stone / subfolders / drive)"
+                onClick={cycleScope}
+              >
+                {scopeLabel}
+              </button>
+              <input
+                type="text"
+                data-filter-field=""
+                aria-label={`Filter ${stone.node.title}`}
+                placeholder={`Filter ${stone.node.title}`}
+                maxLength={MAX_TEXT}
+                spellCheck={false}
+                value={finder.text}
+                onChange={(event) => finder.setText(event.target.value)}
+              />
+              <button type="button" aria-label="Clear filter" onClick={clear}>
+                <X className="size-3.5" aria-hidden />
+              </button>
+            </div>
+            {Filter !== null && <Filter.Filters finder={finder} />}
+            {finder.notice !== null && (
+              <p className="journey-face-notice" role="status">
+                {finder.notice}
+              </p>
+            )}
+          </div>
         )}
         {linksUnavailable && (
           <div className="journey-face-notice" role="status">
@@ -556,6 +596,8 @@ export function RiverStoneFace({
             dateOf={shortDate}
             startAt={kept.key === shelfKey ? kept.top : 0}
             onTop={onShelfTop}
+            reveal={reveal}
+            onRevealed={onRevealed}
             measure={measure}
           />
         ) : (
