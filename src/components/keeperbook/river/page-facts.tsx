@@ -9,6 +9,7 @@ import { type PageFacts as Facts, factsOf, type NodeAt } from "@/lib/keeperbook/
 import type { Shelf } from "@/lib/keeperbook/shelf";
 import { idle } from "@/lib/keeperbook/thumbnail/pace";
 import { NOT_HERE, NOT_READ } from "./page-preview";
+import "./river-parts.css";
 import { usePageHere } from "./use-page-here";
 import { windowShelf } from "./window-shelf";
 
@@ -41,8 +42,9 @@ export function PageFacts({
   const none = here.kind === "missing" ? NOT_HERE : here.kind === "failed" ? NOT_READ : null;
   return (
     <>
-      <Fact label="Paper" value={facts?.paper ?? null} none={none} />
+      <Fact name="paper" label="Paper" value={facts?.paper ?? null} none={none} />
       <Fact
+        name="pictures"
         label="Pictures"
         value={facts === null ? null : facts.pictures === 0 ? "None" : String(facts.pictures)}
         none={none}
@@ -52,16 +54,18 @@ export function PageFacts({
 }
 
 function Fact({
+  name,
   label,
   value,
   none,
 }: {
+  readonly name: string;
   readonly label: string;
   readonly value: string | null;
   readonly none: string | null;
 }) {
   return (
-    <div className="journey-water-fact">
+    <div className="journey-water-fact" data-fact={name}>
       <span className="journey-water-label">{label}</span>
       <span className="journey-water-fact-val">
         {value ?? <span className="journey-water-quiet">{none ?? "Reading…"}</span>}

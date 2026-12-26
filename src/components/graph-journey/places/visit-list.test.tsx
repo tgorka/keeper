@@ -59,6 +59,17 @@ describe("visitEntries", () => {
     expect(items()[0]).toHaveFocus();
   });
 
+  it("names a Connections step once, even on a file in the root", () => {
+    const node = { title: "Journal" } as GraphRiverNodeVm;
+    const { items } = listing([
+      on("Connections of Journal", {
+        request: FIRST_REQUEST,
+        row: { id: "j", holder: "Notes", node, connections: { offset: 0 } },
+      }),
+    ]);
+    expect(items()[0].textContent).toBe("Connections of Journal, Connections");
+  });
+
   it("chooses the visit itself", () => {
     const visits = [on("Notes"), on("Work")];
     const { choose, items } = listing(visits);

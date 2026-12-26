@@ -69,6 +69,7 @@ export interface OpenFileProps {
   /** A file can have a window of its own here. */
   windows: boolean;
   offFile(): boolean;
+  backToConnections?: boolean;
   onJump(node: GraphRiverNodeVm, depth: number): void;
   onGo(to: RiverFocus): void;
   onLink(link: string): Promise<LinkState>;
@@ -401,7 +402,9 @@ function Frame(props: OpenFileProps) {
           back={
             onStone
               ? leaf.over === null
-                ? "Back to list"
+                ? props.backToConnections
+                  ? "Back to connections"
+                  : "Back to list"
                 : "Back to results"
               : rooms.includes("stone")
                 ? "Back to the stone"

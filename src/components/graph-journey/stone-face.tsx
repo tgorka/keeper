@@ -14,6 +14,7 @@ import {
 import {
   type ElementType,
   type MouseEvent,
+  type ReactElement,
   type ReactNode,
   useCallback,
   useEffect,
@@ -43,7 +44,7 @@ export function fileType(thing: {
   collection: boolean;
   extension?: string | null;
   source?: string;
-}): { Icon: ElementType; tone: string; badge: ReactNode; title?: string } {
+}): { Icon: ElementType; tone: string; badge: string | ReactElement | null; title?: string } {
   if (thing.collection) return { Icon: FolderOpen, tone: "collection", badge: null };
   const page = thing.source === undefined ? pageFileType(thing.title, thing.extension) : null;
   if (page !== null) return page;
@@ -109,6 +110,7 @@ export interface FaceListProps<T> {
   pager: { next: string; first: string } | null;
   /** A row to bring into view and focus, once it is loaded. */
   reveal?: string | null;
+  restore?: boolean;
   onRevealed?(): void;
   onLeaveTop?(): void;
   /** The rows moved: whatever hangs on them is measured again. */
@@ -232,6 +234,7 @@ export function FaceList<T>(props: FaceListProps<T>) {
           keyOf={idOf}
           onNearEnd={onMore}
           onLeaveTop={props.onLeaveTop}
+          restore={props.restore}
           reveal={wantedAt}
           onRevealed={onRevealed}
           hasMore={more}
@@ -311,6 +314,7 @@ export interface FaceRowProps {
   onContextMenu?(event: MouseEvent<HTMLElement>): void;
   /** The files that are variants of this one, which stand under it: their number opens them (D-90). */
   variants?: { count: number; of: string; open(button: HTMLButtonElement): void };
+  links?: ReactNode;
   /** The arrow at the row's end. */
   action: { enter: boolean; label: string; title: string; run(): void } | null;
   children: ReactNode;
@@ -366,6 +370,7 @@ export function FaceRow(props: FaceRowProps) {
           {variantsLine(props.variants.count)}
         </button>
       )}
+      {props.links}
       {action !== null && (
         <button
           type="button"

@@ -206,3 +206,17 @@
     width: 44px;
   }
 }
+/* In the wide Inspector the page's facts have a column to themselves: a third row would be taken from the paper above. */
+@container (min-width: 961px) {
+  .journey-node-summary .journey-water-facts:has([data-fact="paper"]) {
+    /* Four hold a date or as much; a paper's name is short. */
+    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 0.7fr);
+    column-gap: 10px;
+  }
+  .journey-node-summary .journey-water-fact[data-fact="paper"] {
+    grid-area: 1 / 5;
+  }
+  .journey-node-summary .journey-water-fact[data-fact="pictures"] {
+    grid-area: 2 / 5;
+  }
+}

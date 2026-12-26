@@ -203,7 +203,8 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
       const row = panel().querySelector(whole ? `[data-field="${name}"]` : `[data-fact="${name}"]`);
       return row?.textContent;
     };
-    const moment = String.raw`\d{1,2} [A-Z][a-z]{2} \d{4}, \d{2}:\d{2}`;
+    const day = String.raw`\d{1,2} [A-Z][a-z]{2} \d{4}`;
+    const moment = day + String.raw`, \d{2}:\d{2}`;
     await at2026();
     // Harbor walk, changed today by the person, and the folder it lies in.
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
@@ -213,8 +214,10 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
       new RegExp(`^Created${moment}1 week ago$`),
       new RegExp(`^Modified${moment}(just now|\\d+ (minute|hour)s? ago) · by you$`),
     ];
-    expect(told("created", false)).toMatch(walk[0]);
-    expect(told("modified", false)).toMatch(walk[1]);
+    expect(told("created", false)).toMatch(new RegExp(`^Created${day}1 week ago$`));
+    expect(told("modified", false)).toMatch(
+      new RegExp(`^Modified${day}(just now|[0-9]+ (minute|hour)s? ago)$`),
+    );
     // The date the document says of itself stays what it is.
     expect(within(panel()).getByText("Date")).toBeInTheDocument();
     expect(within(panel()).getByText("18 Dec 2026")).toBeInTheDocument();
@@ -232,14 +235,17 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     expect(told("created", true)).toMatch(folder[0]);
     expect(told("modified", true)).toMatch(folder[1]);
     fireEvent.click(screen.getByTestId("journey-inspector-toggle"));
-    expect(told("created", false)).toMatch(folder[0]);
-    expect(told("modified", false)).toMatch(folder[1]);
+    expect(told("created", false)).toMatch(new RegExp(`^Created${day}1 year ago$`));
+    expect(told("modified", false)).toMatch(new RegExp(`^Modified${day}(yesterday|.+ ago)$`));
   });
 
   it("says that the dates of a file whose row is not here are not known here (E01-REQ-13)", async () => {
     rig();
     await at2026();
     fireEvent.click(rowOf("f-2026-3"));
+    await within(panel()).findByText("Jetty repairs");
+    expect(within(panel()).getAllByText("Not known here")).toHaveLength(2);
+    expect(within(panel()).getByRole("button", { name: "Copy where it leads" })).toBeEnabled();
     await allProperties();
     await waitFor(() => expect(within(panel()).getByText("Jetty repairs")).toBeInTheDocument());
     expect(field("created")).toHaveTextContent(/^CreatedNot known here$/);

@@ -48,6 +48,8 @@ import {
 import { type SearchFixture, searchNodes } from "./river-search-fixture";
 
 export interface RiverTransportOptions {
+  /** A file with several kinds of relation and one with enough for several pages. */
+  linkedFiles?: boolean;
   door?: RiverDoor;
   /** What the server makes of a proposing door's edits (`proposed` by default). */
   proposal?: RiverProposal;
@@ -156,9 +158,9 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       case "graph.search":
         return searchNodes(input as GraphSearchInput, options.search);
       case "graph.cypher":
-        return runCypher(input as Cypher);
+        return runCypher(input as Cypher, options.linkedFiles);
       case "graph.vocabulary":
-        return readVocabulary(input as Vocabulary);
+        return readVocabulary(input as Vocabulary, options.linkedFiles);
       case "graph.rules":
         return rulesOf(input as GraphRulesInput);
       case "graph.set_rules":
