@@ -163,9 +163,9 @@ static REGISTRY_FOLLOWER: std::sync::Mutex<Option<tauri::ipc::Channel<u64>>> =
 /// registry_changes`), so it reads `shell_registry` again without a reload: the
 /// bound `graph`'s River view (E02-REQ-48) joins a registry read before the
 /// first binding. A channel only Rust sends on, held for the `main` webview
-/// alone — no named event another window could emit. A phone's registry is the
-/// same after every binding (`files` was on its start list), but its domains are
-/// not: a page that shows them asks `app.domains` again on each move (D-108). On registration it is
+/// alone — no named event another window could emit. On a phone the River view
+/// joins with the first binding too (D-116); a page that shows the domains asks
+/// `app.domains` again on each move (D-108). On registration it is
 /// told once at once: whatever moved before it was registered is read too.
 #[tauri::command]
 pub fn shell_registry_follow(
