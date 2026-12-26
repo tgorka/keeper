@@ -4,7 +4,13 @@
  * themselves, and under it its battery. Every fact and every sentence about a run is Rust's; this words
  * the times. Where none is set up there is no row.
  */
-import type { PlaceAct, PlaceFace, PlaceRow } from "@/components/graph-journey/places/contract";
+import type {
+  PlaceAct,
+  PlaceFace,
+  PlaceIcon,
+  PlaceRow,
+  PlaceTone,
+} from "@/components/graph-journey/places/contract";
 import { logFailure } from "@/lib/failure";
 import {
   deviceSource,
@@ -106,11 +112,15 @@ function runWords({ running, last }: DeviceSourceVm): string {
   return last?.sentence ?? "Not synced yet.";
 }
 
-const syncAct = ({ running }: DeviceSourceVm, label: string): PlaceAct => ({
+/** A background service from before does not say whether it takes; those all did what they were set to. */
+const takes = ({ take }: DeviceSourceVm): boolean => take ?? true;
+
+/** Its one act. Where a run may only look the button says so: nobody is to think that something came. */
+const syncAct = (device: DeviceSourceVm, sync: string, look: string): PlaceAct => ({
   id: "sync-source",
-  label,
-  icon: "sync",
-  off: running === null ? null : "It is syncing already.",
+  label: takes(device) ? sync : look,
+  icon: takes(device) ? "sync" : "search",
+  off: device.running === null ? null : "It is under way already.",
   run: () => told(deviceSourceSync()),
 });
 
@@ -178,9 +188,170 @@ function shortly(name: string, words: string): string {
   return rest.charAt(0).toUpperCase() + rest.slice(1);
 }
 
+/** `2 h 15 min`, `39 min`. */
+function lengthWords(seconds: number): string {
+  const minutes = Math.round(seconds / 60);
+  if (seconds < 60) return "under a minute";
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return `${Math.floor(minutes / 60)} h${rest === 0 ? "" : ` ${rest} min`}`;
+}
+
+/** How strong a device is heard, as phones say it. */
+function signalWords(dbm: number): string {
+  const how = dbm >= -67 ? "good" : dbm >= -80 ? "fair" : "weak";
+  return `signal ${how} (${dbm} dBm)`;
+}
+
+const since = (nowMs: number, atMs: number): string => ago(Math.max(0, nowMs - atMs));
+
+/** What there is to know of the device, a line each: `short` for the strip, `detail` for its own row. */
+interface Fact {
+  id: string;
+  title: string;
+  icon: PlaceIcon;
+  short: string;
+  name?: string;
+  detail: string;
+  tone?: PlaceTone;
+}
+
+/**
+ * Whether it is connected. keeper connects for the seconds of a run and lets go: a device that is held
+ * stores nothing it hears, and both batteries last longer. Without a word of that it looks broken.
+ */
+function connection(device: DeviceSourceVm, nowMs: number): Fact | null {
+  const { running, last, said, batteryMs } = device;
+  const base = { id: "source:connection", icon: "moon" as const, name: "Bluetooth" };
+  const held = warned(device).some(({ kind }) => kind === "connected");
+  if (running !== null) {
+    // Whoever saves may have let go of it already, and a background service from before says nothing of it.
+    if (running.connected == null || (held && !running.connected)) return null;
+    return running.connected
+      ? {
+          ...base,
+          icon: "sync",
+          title: "Connected now",
+          short: "Connected now",
+          detail: "keeper lets go of it as soon as this is done",
+          tone: "live",
+        }
+      : {
+          ...base,
+          icon: "sync",
+          title: "Connecting",
+          short: "Connecting",
+          detail: "It must be near, and no other app may hold it",
+          tone: "live",
+        };
+  }
+  if (held) {
+    return {
+      ...base,
+      title: "Still connected",
+      short: "Still connected",
+      detail: "keeper let go of it, and this computer did not",
+      tone: "warn",
+    };
+  }
+  const why = `keeper connects only to ${takes(device) ? "sync" : "look"}`;
+  const reached = Math.max(said?.atMs ?? 0, batteryMs ?? 0);
+  const when = reached === 0 ? null : since(nowMs, reached);
+  // Such a run may have lost it: nobody let go of it on purpose then.
+  const cut = last?.end === "failed" || last?.end === "partly";
+  const title = cut ? "Not connected" : "Not connected, on purpose";
+  return {
+    ...base,
+    title,
+    short: when === null ? title : `${cut ? title : "Disconnected on purpose"}, in reach ${when}`,
+    detail: when === null ? `${why}, to save its battery` : `In reach ${when}. ${why}`,
+  };
+}
+
+/** What it said of itself and what keeper reckons, each only where it is known. */
+function factsOf(device: DeviceSourceVm, nowMs: number): Fact[] {
+  const { running, said, batteryPct, batteryMs, room, fetched, automatic, nextMs } = device;
+  const facts: Fact[] = [];
+  const link = connection(device, nowMs);
+  if (link !== null) facts.push(link);
+  if (batteryPct !== null) {
+    const charging = said?.charging === true ? ", charging" : "";
+    const age = batteryMs === null ? "" : `, ${since(nowMs, batteryMs)}`;
+    const detail = `${batteryPct}%${charging}${age}`;
+    facts.push({ id: "source:battery", title: "Battery", icon: "pulse", short: detail, detail });
+  }
+  // A run that copies says itself how much there is.
+  if (running === null && said?.waitingSeconds != null) {
+    const sound =
+      said.waitingSeconds === 0 ? "No sound" : `${lengthWords(said.waitingSeconds)} of sound`;
+    const detail = `${sound}, ${since(nowMs, said.atMs)}`;
+    facts.push({
+      id: "source:waiting",
+      title: `Waiting on ${device.name}`,
+      name: "Waiting",
+      icon: "mic",
+      short: detail,
+      detail,
+    });
+  }
+  // A background service from before says nothing of it.
+  if (room != null) {
+    const detail = roomWords(room);
+    facts.push({
+      id: "source:room",
+      title: "Room for sound",
+      name: "Room",
+      icon: "disk",
+      short: detail,
+      detail,
+    });
+  }
+  if (takes(device) && fetched != null) {
+    const when = since(nowMs, fetched.endedMs);
+    facts.push({
+      id: "source:fetched",
+      title: `Last sync, ${when}`,
+      name: "Last sync",
+      icon: "download",
+      short: when,
+      detail: fetched.sentence,
+    });
+  }
+  if (automatic && nextMs !== null) {
+    const detail = `${everyWords(device.everyMinutes)}, next ${nextWords(nextMs - nowMs)}`;
+    facts.push({
+      id: "source:next",
+      title: "Next",
+      icon: "clock",
+      short: nextWords(nextMs - nowMs),
+      detail,
+    });
+  }
+  return facts;
+}
+
+/** The model, its versions and how well it was heard; `null` while it said none of it. */
+function itselfRow({ said }: DeviceSourceVm): PlaceRow | null {
+  if (said == null) return null;
+  const { model, firmware, hardware, signalDbm } = said;
+  const parts = [
+    firmware === null ? null : `Firmware ${firmware}`,
+    hardware === null ? null : `hardware ${hardware}`,
+    signalDbm == null ? null : signalWords(signalDbm),
+  ].filter((part) => part !== null);
+  if (model === null && parts.length === 0) return null;
+  return {
+    id: "source:itself",
+    title: model ?? "The device",
+    detail: parts.join(", "),
+    icon: "gear",
+    inset: true,
+  };
+}
+
 /**
  * `face` for the strip on the Devices folder, which draws acts and, of the rows, only the parts: the
- * device has a line of its own there, for it is no figure of this computer's, and its *Sync*.
+ * device has a line of its own there, for it is no figure of this computer's, then what is known of it.
  */
 export function withSource(face: PlaceFace, source: SourceRead | null): PlaceFace {
   const row = source === null ? null : stands(source);
@@ -188,17 +359,28 @@ export function withSource(face: PlaceFace, source: SourceRead | null): PlaceFac
   const { device } = source.answer;
   // One line for all of it: what went wrong before how the last run went.
   const words = device?.running === null ? warned(device)[0]?.sentence : undefined;
+  const target = { to: "place" as const, id: "devices" };
+  const facts = device === null ? [] : factsOf(device, source.nowMs);
   return {
     ...face,
-    acts: device === null ? face.acts : [syncAct(device, `Sync ${device.name}`), ...face.acts],
+    acts:
+      device === null
+        ? face.acts
+        : [syncAct(device, `Sync ${device.name}`, `Look at ${device.name}`), ...face.acts],
     rows: [
       ...face.rows,
-      {
-        ...row,
-        detail: shortly(row.title, words ?? row.detail ?? ""),
-        part: ID,
-        target: { to: "place", id: "devices" },
-      },
+      { ...row, detail: shortly(row.title, words ?? row.detail ?? ""), part: ID, target },
+      ...facts.map(
+        ({ id, title, name = title, icon, short, tone }): PlaceRow => ({
+          id,
+          title: name,
+          detail: short,
+          icon,
+          tone,
+          part: id,
+          target,
+        }),
+      ),
     ],
   };
 }
@@ -210,20 +392,48 @@ export function sourceRows(source: SourceRead): PlaceRow[] {
   const row = stands(source);
   if (row === null) return [];
   if (device === null) return [row];
-  const { running, last, automatic, everyMinutes, nextMs, batteryPct, batteryMs, room } = device;
-  const rows: PlaceRow[] = [
+  const { running, last, automatic, everyMinutes } = device;
+  const itself = itselfRow(device);
+  return [
     {
       ...row,
       atMs: running === null ? (last?.endedMs ?? null) : null,
       actsStay: true,
-      acts: [syncAct(device, "Sync now")],
+      acts: [syncAct(device, "Sync now", "Look now")],
     },
     ...warned(device).map(warningRow),
+    ...(takes(device)
+      ? []
+      : [
+          {
+            id: "source:looks",
+            title: "Set up to look only",
+            detail: "A look reads its battery and takes nothing off it",
+            icon: "search" as const,
+            inset: true,
+          },
+        ]),
+    ...factsOf(device, nowMs)
+      // The switch below says when it goes next.
+      .filter(({ id }) => id !== "source:next")
+      .map(
+        ({ id, title, detail, icon, tone }): PlaceRow => ({
+          id,
+          title,
+          detail,
+          icon,
+          tone,
+          inset: true,
+        }),
+      ),
     {
       id: "source:automatic",
       title: "Automatic",
       detail: automatic
-        ? [everyWords(everyMinutes), nextMs === null ? null : `next ${nextWords(nextMs - nowMs)}`]
+        ? [
+            everyWords(everyMinutes),
+            device.nextMs === null ? null : `next ${nextWords(device.nextMs - nowMs)}`,
+          ]
             .filter(Boolean)
             .join(", ")
         : `Off. When on, ${everyWords(everyMinutes)}`,
@@ -239,26 +449,6 @@ export function sourceRows(source: SourceRead): PlaceRow[] {
         },
       ],
     },
+    ...(itself === null ? [] : [itself]),
   ];
-  // A background service from before says nothing of it.
-  if (room != null) {
-    rows.push({
-      id: "source:room",
-      title: "Room for sound",
-      detail: roomWords(room),
-      icon: "disk",
-      inset: true,
-    });
-  }
-  if (batteryPct !== null) {
-    const age = batteryMs === null ? "" : `, ${ago(Math.max(0, nowMs - batteryMs))}`;
-    rows.push({
-      id: "source:battery",
-      title: "Battery",
-      detail: `${batteryPct}%${age}`,
-      icon: "pulse",
-      inset: true,
-    });
-  }
-  return rows;
 }

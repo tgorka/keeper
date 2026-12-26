@@ -68,8 +68,8 @@ One JSON object a line on its standard output. keeper passes over an `event` and
 
 | `event` | keys | |
 | --- | --- | --- |
-| `phase` | `phase`: `connecting`, `downloading`, `saving`, … | shown while it goes |
-| `progress` | `bytes_done`, `bytes_total` | |
+| `phase` | `phase`: `connecting`, `connected`, `downloading`, `saving`, … | shown while it goes. `connected` once the device is |
+| `progress` | `bytes_done`, `bytes_total`; `seconds_done`, `seconds_total` | the seconds are of sound: with them keeper says how much came and how long the rest takes |
 | `recording` | `source_id`, `folder` | one was handed over |
 | `look` | `device`: `battery_pct`, `stored_minutes`, `stored_seconds`, `free_seconds`, `capacity_seconds`; `still_connected` | the last word of a run without `--take` |
 | `done` | `outcome`: `complete`, `nothing_new` or `partial`; `battery_pct`, `lost_overwritten`, `not_arrived_seconds`, `lost_seconds`, `overwritten_seconds`, `still_connected`; `stored_seconds`, `free_seconds`, `capacity_seconds` | the last word |
@@ -87,6 +87,10 @@ One JSON object a line on its standard output. keeper passes over an `event` and
 - `still_connected`: whether this computer is still connected to the device although the program let it go. A program asks
   the system for that, and does not take a disconnect that was accepted for one that happened. Left out, nobody asked.
 
+**Of the device itself** a `look` says inside `device`, and a `done` beside its other keys: `model`, `firmware`, `hardware` and
+`charging`. Both may have `signal_dbm`, how strong it was heard before it was connected. keeper shows what it is told, with
+the time, for as long as the device is away. A `failed` that says how much fits renews how much waits, and the rest stands.
+
 `code` is `not_reachable` (out of reach, or another program holds the device: the two look alike), `bluetooth`,
 `not_supported`, `disk_full`, `storage_unwritable`, `folder_missing`, `cancelled`, or any other for a failed connection.
 keeper has its own words for each and shows none of the program's.
@@ -96,7 +100,13 @@ keeper has its own words for each and shows none of the program's.
 - **Each new recording gets a page** beside the years' folders, as keeper's own do: `<date>-<source>-<time>.md` with its
   times, length, source, device and player, and `time_quality: uncertain` where the source does not vouch for the time. It
   holds facts alone and no word of what was said. A page a person deleted is not made again.
-- **The row** has the last run with its result, the battery as the device said it last, and when the next run is.
+- **The rows** have the last run and the last fetch with their results, the battery and whether it charges, how much sound
+  waits, how much more fits, when the next run is, and what the device is. The same stands on the folder's own strip.
+- **That it is not connected is said to be on purpose.** keeper connects for the seconds of a run alone: a device that is held
+  may store nothing it hears, and it costs both batteries. So nothing refreshes the battery while the rows are open either: a
+  look of a few seconds each time would cost more sound than the figure is worth. The button asks when the person wants it.
+  After a run that failed or ended early it is not said to be on purpose, and where the connection stays up the line says so.
+- **Where `take` is false** the button says *Look*, not *Sync*, and a line says that a look takes nothing off.
 - **What did not arrive** is a warning on the row, on the flag of Devices and in Notifications, with how much it is. What is
   lost or overwritten stands until the person presses *Seen*: a good run after it does not hide it, and more of it is added.
   What a run did not get stands until a run finds out what became of it, also while the device is out of reach. A connection
