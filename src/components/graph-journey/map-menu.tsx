@@ -164,7 +164,7 @@ function menuFor({
 }: MenuTools) {
   const windows = places.byId.get("windows")?.ties;
   const { shown } = river;
-  // Where the map is only read, no menu has a way to change it (`may-change.ts`).
+  // Where the map is only read, no menu has a way to change it (`lib/viewers/may-change.ts`).
   const mayChange = shell?.changes !== false;
   const ofFlag = (flag: Flag): RiverMenuEntry[] => {
     const { slot } = flag;

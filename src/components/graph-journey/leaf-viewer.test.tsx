@@ -29,6 +29,7 @@ import {
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
+import { MayChange } from "@/lib/viewers/may-change";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
 import {
   leafEntryId,
@@ -58,7 +59,6 @@ import {
   RESTORED_UNDER_EDIT,
   UNREADABLE_SENTENCE,
 } from "./leaf-viewer";
-import { MayChange } from "./may-change";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),

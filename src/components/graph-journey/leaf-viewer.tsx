@@ -83,6 +83,7 @@ import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import type { FileFrame } from "@/lib/viewers/file-frame";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
+import { useMayChange } from "@/lib/viewers/may-change";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
@@ -97,7 +98,6 @@ import {
 import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
-import { useMayChange } from "./may-change";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
 import { type LeafActs, leafSays } from "./open-file/leaf-says";
 import type { JourneyFilesShell } from "./shell-port";

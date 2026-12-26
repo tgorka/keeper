@@ -3,7 +3,6 @@
  * all; an older version of it is shown and not written in.
  */
 import { useEffect, useState } from "react";
-import { useMayChange } from "@/components/graph-journey/may-change";
 import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -12,6 +11,7 @@ import { placeOfFile } from "@/lib/keeperbook/open-place";
 import { stillPage } from "@/lib/keeperbook/session/still-page";
 import type { PageSession } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { useMayChange } from "@/lib/viewers/may-change";
 import type { ViewerProps } from "@/lib/viewers/types";
 import { PageView } from "./page-view";
 

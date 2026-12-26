@@ -159,7 +159,7 @@ export interface TalkPort {
 export interface JourneyShell {
   /**
    * Whether anything may be changed from the map; `true` where nothing is said. `false` on a phone and a
-   * tablet, whose graph module binds its reads alone (D-116). Asked through `may-change.ts`.
+   * tablet, whose graph module binds its reads alone (D-116). Asked through `lib/viewers/may-change.ts`.
    */
   changes?: boolean;
   /**

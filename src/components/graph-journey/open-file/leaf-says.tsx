@@ -36,7 +36,7 @@ export interface LeafNow {
   live: LiveFileState | null;
   /** It has an entry of a drive: it can be renamed, deleted and has versions. */
   managed: boolean;
-  /** Nothing may be changed from here (`may-change.ts`): it is neither renamed nor deleted. */
+  /** Nothing may be changed from here (`lib/viewers/may-change.ts`): it is neither renamed nor deleted. */
   fixed?: boolean;
   versionsOpen: boolean;
   commentsOpen: boolean;

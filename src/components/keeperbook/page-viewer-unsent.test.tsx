@@ -1,12 +1,12 @@
 /** A page with work this device has not sent, opened where it is only shown and where it is only read. */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MayChange } from "@/components/graph-journey/may-change";
 import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
 import { openPageSession } from "@/lib/keeperbook/session";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
 import { band, page, pid, words } from "@/lib/keeperbook/session/page-fixture";
 import { viewerComponentFor } from "@/lib/viewers";
+import { MayChange } from "@/lib/viewers/may-change";
 import type { ViewerFile } from "@/lib/viewers/types";
 
 const shell = vi.hoisted(() => ({

@@ -1784,7 +1784,7 @@ export default function RiverView({
    * What was asked of topics, and then what became of it, which is said above the map; what became of a web
    * page is said there too.
    */
-  /** Whether anything is changed from here (`may-change.ts`): a phone's map is only read (D-116). */
+  /** Whether anything is changed from here (`lib/viewers/may-change.ts`): a phone's map is only read (D-116). */
   const mayChange = shell?.changes !== false;
   const [topics, setTopics] = useState<TopicState | null>(null);
   const TopicDialog = usePressed(TOPIC_DIALOG, topics !== null, {
