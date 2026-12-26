@@ -228,6 +228,8 @@ describe("from the stone to the whole window", () => {
     const { frame, session } = guest(new StandIn(), fakeSession([textOn(4, "Words")]));
     const paper = screen.getByTestId("surface");
     press("Pen 2, Blue, 3.2");
+    // The focus is nowhere: what is pressed is the page's while the pointer is in it.
+    fireEvent.pointerMove(paper);
     act(() =>
       surface.props?.model.apply({ kind: "add", elements: [strokeOn(3, 50, "mine000001")] }),
     );

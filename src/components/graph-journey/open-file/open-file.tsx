@@ -132,6 +132,13 @@ function Frame(props: OpenFileProps) {
     });
   }, []);
 
+  // Under a pen nothing moves: what changed meanwhile is taken up when it is lifted.
+  const down = useRef(false);
+  const stale = useRef(false);
+  /** Another file that is to take this one's place. */
+  const waits = useRef<(() => void) | null>(null);
+  const [, again] = useReducer((n: number) => n + 1, 0);
+
   const [store] = useState(() => {
     const openFile = (at: FilePlace) =>
       openMade({
@@ -140,8 +147,14 @@ function Frame(props: OpenFileProps) {
           (await latest.current.shell.nodeOfEntry?.(domain, entry)) ?? null,
         onLink: (link) => latest.current.onLink(link),
         onOpen: (node, path) => {
-          latest.current.file.door.current = null;
-          latest.current.onOpen(node, path, "inside");
+          const go = () => {
+            latest.current.file.door.current = null;
+            latest.current.onOpen(node, path, "inside");
+          };
+          if (!down.current && store.said().busy !== true) return go();
+          // Not from under a pen. It is written on meanwhile, so it is asked once more when the pen is up.
+          waits.current = go;
+          again();
         },
         refuse: (sentence) => latest.current.refuse(sentence),
         gone: () => !mounted.current,
@@ -233,10 +246,6 @@ function Frame(props: OpenFileProps) {
   }, [onlyFull, file.room, want]);
   useLayoutEffect(() => setModal(modal), [modal, setModal]);
 
-  // Under a pen nothing moves: what changed meanwhile is taken up when it is lifted.
-  const down = useRef(false);
-  const stale = useRef(false);
-  const [, again] = useReducer((n: number) => n + 1, 0);
   const placed = useRef({ room: file.room, face: file.face });
   if (down.current || busy) {
     stale.current ||= placed.current.room !== file.room || placed.current.face !== file.face;
@@ -248,7 +257,7 @@ function Frame(props: OpenFileProps) {
     const lifted = () => {
       if (!down.current) return;
       down.current = false;
-      if (stale.current) again();
+      if (stale.current || waits.current !== null) again();
     };
     window.addEventListener("pointerup", lifted, true);
     window.addEventListener("pointercancel", lifted, true);
@@ -257,6 +266,12 @@ function Frame(props: OpenFileProps) {
       window.removeEventListener("pointercancel", lifted, true);
     };
   }, []);
+  useEffect(() => {
+    if (waits.current === null || down.current || busy) return;
+    const go = waits.current;
+    waits.current = null;
+    leave(go);
+  });
   const { room, face } = placed.current;
   const onStone = room === "stone" && face !== null;
   const rooms = useMemo<FileRoom[]>(
@@ -365,6 +380,7 @@ function Frame(props: OpenFileProps) {
       ref={box}
       aria-label="Open file"
       className="journey-file-box"
+      data-file-box=""
       data-room={onStone ? "stone" : "full"}
       data-hidden={hidden ? "" : undefined}
       inert={hidden}
@@ -446,7 +462,7 @@ function Frame(props: OpenFileProps) {
               alone={onStone}
               openCompanion={shell.commands?.openCompanion}
               readPinnedCompanion={shell.commands?.pinnedCompanion}
-              onCloseFile={() => pass(closed)}
+              onCloseFile={() => leave(closed)}
             >
               {viewer}
             </Host>

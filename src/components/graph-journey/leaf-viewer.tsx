@@ -85,7 +85,7 @@ import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
-import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
+import type { ViewerComponent, ViewerEntry, ViewerFile, ViewerHolds } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
 import {
@@ -637,6 +637,7 @@ function Body({
   onPassageSelect,
   views,
   fileFrame,
+  onHolds,
 }: {
   shown: Shown;
   title: string;
@@ -650,6 +651,7 @@ function Body({
   /** Where the views of a text stand in the frame's bar. */
   views: HTMLElement | null;
   fileFrame?: FileFrame;
+  onHolds(holds: ViewerHolds | null): void;
 }) {
   switch (shown.kind) {
     case "loading":
@@ -712,7 +714,12 @@ function Body({
       const { Component } = shown;
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
-          <Component file={shown.file} entry={shown.entry} fileFrame={fileFrame} />
+          <Component
+            file={shown.file}
+            entry={shown.entry}
+            fileFrame={fileFrame}
+            onHolds={onHolds}
+          />
         </div>
       );
     }
@@ -1338,31 +1345,48 @@ export function LeafViewer({
   const { publication, saved } = useSettingsPublication(edited, savedText);
   const canSave = dirty || (savable && publication?.again === true);
 
+  /** What the viewer holds by itself, as a page its ink: asked before it goes, as this host asks for an unsaved text. */
+  const holds = useRef<ViewerHolds | null>(null);
+  const [unkept, setUnkept] = useState(false);
+  const onHolds = useCallback((next: ViewerHolds | null) => {
+    holds.current = next;
+    setUnkept(next?.unkept ?? false);
+  }, []);
+  const askViewer = useCallback((go: () => void) => {
+    const asked = holds.current?.canLeave;
+    if (asked === undefined) return go();
+    asked().then((may) => {
+      // Gone another way meanwhile: this one is nobody's any more.
+      if (may && holds.current?.canLeave === asked) go();
+    }, logLeafFailure);
+  }, []);
+
   // In standalone OS windows, and in a node's own window with its map, intercept the window close
-  // button / Cmd+W while edits are unsaved, and only then: while the page holds the close it is the
+  // button / Cmd+W while edits are unsaved or the viewer has what is kept nowhere, and only then: while the page holds the close it is the
   // page's to finish, so a window with nothing to lose is closed by the system alone, whatever state
   // the page is in.
   const shut = standalone ? onClose : frame?.closeWindow;
   useEffect(() => {
-    if (shut === undefined || !dirty || !("__TAURI_INTERNALS__" in window)) return;
+    const held = dirty || unkept;
+    if (shut === undefined || !held || !("__TAURI_INTERNALS__" in window)) return;
     const nav: PendingNav = standalone ? { kind: "close" } : { kind: "shut" };
     journeyHoldClose(() => {
       const s = liveSessionRef.current;
       if (s !== null) {
         void s.flushNow().finally(() => {
           if (dirtyRef.current) setPendingNav(nav);
-          else shut();
+          else askViewer(shut);
         });
       } else if (dirtyRef.current) {
         setPendingNav(nav);
       } else {
-        shut();
+        askViewer(shut);
       }
     }).catch(logLeafFailure);
     return () => {
       journeyHoldClose(null).catch(logLeafFailure);
     };
-  }, [standalone, dirty, shut, setPendingNav]);
+  }, [standalone, dirty, unkept, shut, setPendingNav, askViewer]);
 
   // The frame asks at every way off the file. With nothing unsaved the answer is at once yes; what is
   // being saved is waited for; else the person is asked as at any way out of a file.
@@ -1566,9 +1590,9 @@ export function LeafViewer({
         setPendingNav(nav);
         return;
       }
-      if (!savingRef.current) runNav(nav);
+      if (!savingRef.current) askViewer(() => runNav(nav));
     },
-    [dirty, runNav, setPendingNav],
+    [dirty, runNav, setPendingNav, askViewer],
   );
 
   const onLinkClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -1714,10 +1738,10 @@ export function LeafViewer({
     const left = told?.conflict ?? null;
     if (waited.current && left === null) {
       setBothOpen(false);
-      if (!dirtyRef.current) setAttempt((n) => n + 1);
+      if (!dirtyRef.current) askViewer(() => setAttempt((n) => n + 1));
     }
     waited.current = left?.settle?.chosen != null;
-  }, [told]);
+  }, [told, askViewer]);
 
   const onViewerContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (wantsNativeContextMenu(event.target)) return;
@@ -2290,7 +2314,7 @@ export function LeafViewer({
                       return;
                     }
                     if (restored && shown.kind === "text") restoredOverRef.current = savedText;
-                    setAttempt((n) => n + 1);
+                    askViewer(() => setAttempt((n) => n + 1));
                   },
                   onClose: () => setVersionsOpen(false),
                 }
@@ -2340,6 +2364,7 @@ export function LeafViewer({
                 onPassageSelect={setPassageSelection}
                 views={stand?.views ?? null}
                 fileFrame={frame?.viewer}
+                onHolds={onHolds}
               />
             </div>
             {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
@@ -2402,7 +2427,7 @@ export function LeafViewer({
                 }
                 setSaveMessage(`Renamed to “${outcome.name}”.`);
                 if (prevExt !== nextExt && !dirty) {
-                  setAttempt((n) => n + 1);
+                  askViewer(() => setAttempt((n) => n + 1));
                 }
               } else {
                 setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);

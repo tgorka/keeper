@@ -1753,6 +1753,27 @@ describe("making room by keys", () => {
     return { model, view, onRoom, heights };
   };
 
+  it("takes no key from nowhere that the page around it says is somebody else's", () => {
+    const { view } = page();
+    const nowhere = () => {
+      const event = new KeyboardEvent("keydown", {
+        key: "ArrowDown",
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => void document.body.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    const isMine = vi.fn(() => false);
+    view.with({ tool: "room" }, { isMine });
+    expect(nowhere()).toBe(false);
+    expect(isMine).toHaveBeenCalledWith(document.body);
+    expect(node.textContent).not.toContain("Add 1 row");
+    isMine.mockReturnValue(true);
+    expect(nowhere()).toBe(true);
+    expect(node.textContent).toContain("Add 1 row");
+  });
+
   it("chooses the row by arrows and the number by plus and minus, and Enter does it", () => {
     const { model, onRoom, heights } = page();
     // It begins in the middle of what is seen: 800 pixels, row 10.

@@ -25,7 +25,7 @@ type Found =
   | { readonly kind: "place"; readonly place: PagePlace }
   | { readonly kind: "still"; readonly session: PageSession };
 
-export default function PageViewer({ file, fileFrame }: ViewerProps) {
+export default function PageViewer({ file, fileFrame, onHolds }: ViewerProps) {
   const [found, setFound] = useState<Found>({ kind: "looking" });
   const [attempt, setAttempt] = useState(0);
   const { name, profileId, relativePath, drive } = file;
@@ -86,6 +86,7 @@ export default function PageViewer({ file, fileFrame }: ViewerProps) {
           location={found.place}
           readOnly={file.writeRefusal !== null}
           fileFrame={fileFrame}
+          onHolds={onHolds}
         />
       );
     case "still":

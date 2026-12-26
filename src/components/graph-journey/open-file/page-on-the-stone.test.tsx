@@ -6,7 +6,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
-import { filesReadonlyGet } from "@/lib/ipc/client";
+import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { filesReadonlyGet, journeyHoldClose } from "@/lib/ipc/client";
 import { createPageModel } from "@/lib/keeperbook/page-model";
 import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
 import { journalStore } from "@/lib/keeperbook/session/journal-store";
@@ -35,6 +36,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
     connectionOrigin: vi.fn(async () => null),
     settingsPublication: vi.fn(async () => null),
+    journeyHoldClose: vi.fn(async () => {}),
     filesReadonlyGet: vi.fn(),
     filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
     filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
@@ -105,8 +107,13 @@ const file = () => drive.files.get(idOf("north"));
 const strokes = () =>
   (drive.live.get(idOf("north"))?.text ?? file()?.text ?? "").match(/<svg /g) ?? [];
 
-/** `also` lays more into the notebook before the map is opened. */
-async function atBook(more: Partial<JourneyShell> = {}, fresh = true, also = () => {}) {
+/** `also` lays more into the notebook before the map is opened; `own`: the map stands in a window of its own. */
+async function atBook(
+  more: Partial<JourneyShell> = {},
+  fresh = true,
+  also = () => {},
+  own = false,
+) {
   if (fresh) {
     tests += 1;
     drive = new FakeDrive("main");
@@ -174,6 +181,7 @@ async function atBook(more: Partial<JourneyShell> = {}, fresh = true, also = () 
   const view = render(
     <RiverView
       shell={shell}
+      detached={own}
       focus={{ domain: "neuradrive", node: bookNode(), server: "https://hq.example" }}
     />,
   );
@@ -200,25 +208,25 @@ async function openPage(entry = idOf("north")) {
   await screen.findByRole("button", { name: "Undo" });
 }
 /** Somebody with a pen, as far as the page's own surface is concerned. */
-function draw(id: number) {
-  const send = (name: string, x: number, buttons: number) => {
-    const event = new MouseEvent(name, { bubbles: true, cancelable: true });
-    const facts = {
-      pointerType: "pen",
-      pointerId: id,
-      clientX: x,
-      clientY: 60,
-      pressure: 0.5,
-      buttons,
-      button: 0,
-    };
-    for (const [key, value] of Object.entries(facts)) Object.defineProperty(event, key, { value });
-    act(() => void paper().dispatchEvent(event));
+function pen(name: string, x: number, buttons: number, id = 9) {
+  const event = new MouseEvent(name, { bubbles: true, cancelable: true });
+  const facts = {
+    pointerType: "pen",
+    pointerId: id,
+    clientX: x,
+    clientY: 60,
+    pressure: 0.5,
+    buttons,
+    button: 0,
   };
-  send("pointerdown", 100, 1);
-  send("pointermove", 140, 1);
-  send("pointermove", 180, 1);
-  send("pointerup", 180, 0);
+  for (const [key, value] of Object.entries(facts)) Object.defineProperty(event, key, { value });
+  act(() => void paper().dispatchEvent(event));
+}
+function draw(id: number) {
+  pen("pointerdown", 100, 1, id);
+  pen("pointermove", 140, 1, id);
+  pen("pointermove", 180, 1, id);
+  pen("pointerup", 180, 0, id);
 }
 
 describe("a page on the writing stone", () => {
@@ -308,7 +316,9 @@ describe("a page on the writing stone", () => {
     await waitFor(() => expect(room()).toBe("full"));
     await waitFor(() => expect(bar()).toBeNull());
     expect(paper()).toBe(was);
-    fireEvent.keyDown(document.body, { key: "Escape" });
+    // The bar went with the button that was pressed, and the page has the focus: the next key is its own.
+    expect(paper()).toHaveFocus();
+    fireEvent.keyDown(paper(), { key: "Escape" });
     await waitFor(() => expect(room()).toBe("stone"));
     expect(bar()).not.toBeNull();
     expect(paper()).toBe(was);
@@ -349,6 +359,253 @@ describe("a page on the writing stone", () => {
     drive.back();
     await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 12_000 });
   }, 25_000);
+});
+
+/** The focus is nowhere, and the pointer on the map or in the file. */
+function nowhere(where: "map" | "file") {
+  const file = box() as HTMLElement;
+  if (where === "file") fireEvent.pointerMove(file);
+  else fireEvent.pointerLeave(file);
+  act(() => (document.activeElement as HTMLElement | null)?.blur());
+  expect(document.activeElement).toBe(document.body);
+}
+/** Whether anybody but the page hears a picture that is pasted. */
+function pasted(): boolean {
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  const files = [new File([new Uint8Array([1, 2, 3])], "map.png", { type: "image/png" })];
+  Object.assign(event, { clipboardData: { files, getData: () => "" } });
+  const heard = vi.fn();
+  window.addEventListener("paste", heard);
+  act(() => void document.body.dispatchEvent(event));
+  window.removeEventListener("paste", heard);
+  return heard.mock.calls.length > 0;
+}
+/** An answer of the search stands over the page. */
+async function hide() {
+  const search = screen.getByRole("searchbox");
+  fireEvent.focus(search);
+  fireEvent.change(search, { target: { value: "Winter" } });
+  await waitFor(() => expect(box()).toHaveAttribute("inert"));
+}
+const more = async (name: string | RegExp) => {
+  fireEvent.click(inBar("More"));
+  fireEvent.click(await screen.findByRole("menuitem", { name }));
+};
+/** No server takes the ink, and this device refuses to keep it. */
+const lose = () => {
+  drive.offline = true;
+  disk().broken = true;
+};
+const find = () => {
+  disk().broken = false;
+  drive.back();
+};
+
+describe("a page beside what else there is", () => {
+  it.each([
+    "under an answer",
+    "beside the map",
+  ])("answers no key and takes no paste from nowhere: %s", async (how) => {
+    await atBook();
+    await openPage();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    if (how === "under an answer") await hide();
+    const picker = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
+    // An answer hides it wherever the pointer is.
+    if (how === "under an answer") fireEvent.pointerMove(box() as HTMLElement);
+    nowhere(how === "under an answer" ? "file" : "map");
+    for (const key of ["i", "0", "Backspace"]) fireEvent.keyDown(document.body, { key });
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    expect(picker).not.toHaveBeenCalled();
+    expect(pasted()).toBe(true);
+    await settle(400);
+    expect(strokes()).toHaveLength(1);
+  }, 20_000);
+
+  it("answers them while the pointer is in the file, on its bar too", async () => {
+    await atBook();
+    await openPage();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    nowhere("file");
+    expect(pasted()).toBe(false);
+    // As in WebKit, where a button that was clicked has no focus.
+    fireEvent.pointerMove(bar() as HTMLElement);
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    await waitFor(() => expect(strokes()).toHaveLength(0));
+  }, 20_000);
+
+  it("does not take the focus from where somebody went while it opened", async () => {
+    await atBook();
+    fireEvent.click(row(idOf("north")) as HTMLElement);
+    fireEvent.doubleClick(row(idOf("north")) as HTMLElement);
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(screen.queryByRole("region", { name: "Writing area" })).toBeNull();
+    const search = screen.getByRole("searchbox");
+    act(() => search.focus());
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await settle(100);
+    expect(search).toHaveFocus();
+  }, 20_000);
+
+  it.each([
+    "Open in a window",
+    "Reload file",
+    "Open Fieldwork in river",
+  ])("is asked before this way out, and has its ink afterwards, once: %s", async (name) => {
+    await atBook();
+    await openPage();
+    lose();
+    draw(1);
+    await settle(100);
+    const was = paper();
+    if (name.startsWith("Open Field")) {
+      fireEvent.contextMenu(screen.getByTestId("journey-viewer-body"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /^Open Fieldwork.* in river/ }));
+    } else await more(name);
+    const asked = await screen.findByRole("alertdialog");
+    expect(document.contains(was)).toBe(true);
+    fireEvent.click(within(asked).getByRole("button", { name: "Stay" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(paper()).toBe(was);
+    find();
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 12_000 });
+    await settle(500);
+    expect(strokes()).toHaveLength(1);
+  }, 30_000);
+
+  it("goes by those ways without a word when everything is kept", async () => {
+    await atBook();
+    await openPage();
+    vi.mocked(filesReadonlyGet).mockClear();
+    await more("Reload file");
+    await waitFor(() => expect(filesReadonlyGet).toHaveBeenCalled());
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await more("Open in a window");
+    await waitFor(() => expect(box()).toBeNull());
+  }, 20_000);
+
+  it("holds the closing of its window while only that window has the ink, and asks", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    vi.mocked(journeyHoldClose).mockClear();
+    const closeWindow = vi.fn(async () => {});
+    await atBook({ closeWindow }, true, () => {}, true);
+    await openPage();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    // What is kept or on its way needs nobody: the system closes the window.
+    expect(journeyHoldClose).not.toHaveBeenCalled();
+    lose();
+    draw(2);
+    await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledWith(expect.any(Function)));
+    const close = vi.mocked(journeyHoldClose).mock.lastCall?.[0] as () => void;
+    act(() => close());
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Stay",
+      }),
+    );
+    await settle(100);
+    expect(closeWindow).not.toHaveBeenCalled();
+    act(() => close());
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^Leave/ }),
+    );
+    await waitFor(() => expect(closeWindow).toHaveBeenCalledTimes(1));
+    find();
+    await waitFor(() => expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]), {
+      timeout: 12_000,
+    });
+  }, 30_000);
+
+  it("does the same in the window of a file alone", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", {});
+    await atBook();
+    cleanup();
+    vi.mocked(journeyHoldClose).mockClear();
+    const onClose = vi.fn();
+    const node = { id: `kbn-${idOf("north")}`, title: "North ridge", kind: "Resource", link: "" };
+    render(
+      <LeafViewer
+        standalone
+        domain={{ domain: "neuradrive", server: "https://hq.example" } as DomainVm}
+        node={node as GraphRiverNodeVm}
+        path={[]}
+        onClose={onClose}
+        onJump={() => {}}
+      />,
+    );
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    await settle(200);
+    expect(journeyHoldClose).not.toHaveBeenCalled();
+    lose();
+    draw(1);
+    await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledWith(expect.any(Function)));
+    const close = vi.mocked(journeyHoldClose).mock.lastCall?.[0] as () => void;
+    act(() => close());
+    const asked = await screen.findByRole("alertdialog");
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(within(asked).getByRole("button", { name: "Leave anyway" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    find();
+  }, 20_000);
+
+  it("gives its place to a new page only when the pen is up, and keeps that stroke", async () => {
+    await atBook();
+    await openPage();
+    await more("New page");
+    const was = paper();
+    pen("pointerdown", 100, 1);
+    pen("pointermove", 140, 1);
+    // Long enough for the page to be made and to come to the map.
+    await waitFor(() =>
+      expect([...drive.files.values()].some(({ path }) => path.includes("Untitled 1"))).toBe(true),
+    );
+    await settle(3000);
+    expect(paper()).toBe(was);
+    pen("pointermove", 180, 1);
+    pen("pointerup", 180, 0);
+    await waitFor(() => expect(bar()).toHaveTextContent("Untitled 1"), { timeout: 8000 });
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+    const made = [...drive.files.values()].find(({ path }) => path.includes("Untitled 1"));
+    expect(made?.text).not.toContain("<svg ");
+  }, 30_000);
+
+  it("leaves whoever left it while its new page was made, without a connection too", async () => {
+    const { goToView } = await import("@/lib/go-to-view");
+    await atBook();
+    await openPage();
+    vi.mocked(goToView).mockClear();
+    drive.offline = true;
+    await more("New page");
+    await settle(1500);
+    fireEvent.click(inBar("Back to list"));
+    await waitFor(() => expect(box()).toBeNull());
+    await settle(6000);
+    expect(goToView).not.toHaveBeenCalled();
+    expect(keeperbookStore.getState().page).toBeNull();
+    drive.back();
+  }, 30_000);
+
+  it("goes from the board to the full room and from there to the stone, by Escape alone", async () => {
+    await atBook();
+    await openPage();
+    const was = paper();
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(room()).toBe("full"));
+    await more("Show as board");
+    await waitFor(() => expect(bar()).toBeNull());
+    const pressEscape = () =>
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    pressEscape();
+    await waitFor(() => expect(bar()).not.toBeNull());
+    expect(room()).toBe("full");
+    pressEscape();
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(paper()).toBe(was);
+  }, 20_000);
 });
 
 describe("a notebook on the river", () => {

@@ -38,6 +38,7 @@ import {
 import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
 import { cn } from "@/lib/utils";
 import type { FileFrame, FileRoom } from "@/lib/viewers/file-frame";
+import type { ViewerProps } from "@/lib/viewers/types";
 import { PageSurface } from "../canvas/page-surface";
 import type { PeerSign } from "../canvas/peer-mark";
 import { isIdleTouch } from "../canvas/pointer-input";
@@ -101,6 +102,7 @@ import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
 import { PressingProvider, usePress } from "./use-press";
 import { usePageDoc, useSessionState } from "./use-session";
+import { useWhose } from "./use-whose";
 import { linksIn } from "./words";
 import { percentOf, ZoomStrip, zoomBy } from "./zoom-strip";
 
@@ -135,6 +137,8 @@ export interface KeeperbookPageProps {
   onSaveCopy?(): Promise<void>;
   /** The page is a guest there: the frame has the heading and the bar, and the page says what is to stand in them. */
   readonly fileFrame?: FileFrame;
+  /** Told what a host must ask before it lets the page go ({@link ViewerProps.onHolds}). */
+  readonly onHolds?: ViewerProps["onHolds"];
   readonly className?: string;
   readonly ref?: Ref<PageHandle>;
 }
@@ -230,6 +234,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const surface = useRef<SurfaceHandle>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const menuAnchor = useRef<HTMLElement | null>(null);
+
+  const isMine = useWhose(root, rock, framed);
 
   const [width, setWidth] = useState(1280);
   /** `null` until the page was measured. */
@@ -456,12 +462,17 @@ function OpenPage(props: KeeperbookPageProps) {
     [model, session, root, tools, touch, tell, writable],
   );
 
+  /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
+  const unkept = state.notice === "device_failed" || pending.length > 0;
+  const { onHolds } = props;
+  useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
+  useEffect(() => () => onHolds?.(null), [onHolds]);
+
   // On the window and first: the river and other views read pasted files there too.
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
       const { target } = event;
-      const here = target instanceof Node && root?.contains(target);
-      if (!here && target !== document.body && target !== document) return;
+      if (!isMine(target)) return;
       const [file] = event.clipboardData?.files ?? [];
       if (file === undefined) return;
       // Office programs send a picture of the words with the words: somebody who types wants the words.
@@ -472,7 +483,7 @@ function OpenPage(props: KeeperbookPageProps) {
     };
     window.addEventListener("paste", onPaste, true);
     return () => window.removeEventListener("paste", onPaste, true);
-  }, [root, addPicture, busyWith]);
+  }, [isMine, addPicture, busyWith]);
 
   // --- menus and tools -------------------------------------------------------------------------------------------
 
@@ -814,34 +825,45 @@ function OpenPage(props: KeeperbookPageProps) {
     // went past the page would take back one letter of a word.
     const onKeyDown = (event: KeyboardEvent) => {
       const { target } = event;
-      const free = target === document.body || target === document.documentElement;
-      // The writing bar may stand outside of the page, and belongs to it.
-      const here = target instanceof Node && (root?.contains(target) || rock?.contains(target));
       const inMenu =
         event.key === "Escape" &&
         target instanceof Element &&
         target.closest("[data-keeperbook-chrome]") !== null;
-      if (!free && !here && !inMenu) return;
+      if (!isMine(target) && !inMenu) return;
       if (latestKey.current(event)) event.preventDefault();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [root, rock]);
+  }, [isMine]);
 
   /** In a frame the paper comes once it is known what the writing bar leaves of it: a size that changed would move the page. */
   const ready = !framed || height !== null;
   const focusPage = () =>
     root?.querySelector<HTMLElement>('[aria-label="Writing area"]')?.focus({ preventScroll: true });
-  // The keys of the page work from the first moment.
+  // The keys of the page work from the first moment. On the map somebody may have gone on to something else while it opened.
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, when the page is there
   useEffect(() => {
-    if (root !== null && ready && !root.contains(document.activeElement)) focusPage();
+    if (root === null || !ready) return;
+    const { activeElement: on } = document;
+    const free = on === null || on.contains(root) || on.closest("[inert]") !== null;
+    if (root.contains(on) || (framed && !free)) return;
+    focusPage();
   }, [root, ready]);
   // What had the focus may have gone with the other room, and the frame gives it to what is around the page then.
   // biome-ignore lint/correctness/useExhaustiveDependencies: only another room asks this
   useEffect(() => {
     if (stand !== null && root !== null && document.activeElement?.contains(root)) focusPage();
   }, [stand?.room, stand?.tools]);
+
+  // With the board the bars go and come, and the button that had the focus with them: the next key would be nobody's.
+  const showed = useRef(board);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: when the board comes or goes
+  useEffect(() => {
+    if (showed.current === board) return;
+    showed.current = board;
+    const { activeElement: on } = document;
+    if (on === null || on.contains(root)) focusPage();
+  }, [board]);
 
   /** `null` when it is done, else the newer name somebody gave it. Whoever writes the file compares, and only then writes. */
   const rename = async (title: string, over: string): Promise<string | null> => {
@@ -1131,6 +1153,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   model={model}
                   writable={writable}
                   tools={toolState}
+                  isMine={isMine}
                   peers={state.peers}
                   railSide={railSide}
                   onWriting={fold.onWriting}

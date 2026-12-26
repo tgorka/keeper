@@ -413,6 +413,12 @@ To let a viewer of the registry say more than its picture, take `fileFrame` from
    file, not when keeper shows another view and unmounts you: keep what you have then, as ever.
 3. Draw your tools into `stand.tools` with `createPortal`, and inside the page while that is `null`.
 
+A viewer that keeps its file by itself says what it holds with `onHolds` (`src/lib/viewers/types.ts`), in a frame or without
+one: its host asks before it reloads the file or takes it to another window, and holds the closing of a window while
+something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
+a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
+(`src/components/keeperbook/page/use-whose.ts`).
+
 Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
 shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a
 shell that does not bring them shows its folders as any other.

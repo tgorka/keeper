@@ -17,6 +17,7 @@ import type { PageSession } from "@/lib/keeperbook/types";
 import { useAccountStore } from "@/lib/stores/account";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
 import type { FileFrame } from "@/lib/viewers/file-frame";
+import type { ViewerProps } from "@/lib/viewers/types";
 import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
@@ -34,6 +35,8 @@ export type PageViewProps = {
   readonly readOnly?: boolean;
   /** The frame of an opened file, which has the heading and the bar. */
   readonly fileFrame?: FileFrame;
+  /** Told what has to be asked before the page goes. */
+  readonly onHolds?: ViewerProps["onHolds"];
 } & ({ readonly session: PageSession } | { readonly location: PagePlace });
 
 export function PageView(props: PageViewProps) {
@@ -61,6 +64,7 @@ export function PageView(props: PageViewProps) {
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
         fileFrame={props.fileFrame}
+        onHolds={props.onHolds}
       />
     );
   }
@@ -107,6 +111,7 @@ function Page({
   onBack,
   onOpen,
   fileFrame,
+  onHolds,
 }: {
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
@@ -114,6 +119,7 @@ function Page({
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
   fileFrame?: FileFrame;
+  onHolds?: ViewerProps["onHolds"];
 }) {
   const account = useAccountStore((state) => state.vm.id);
   const handle = useRef<PageHandle | null>(null);
@@ -184,6 +190,7 @@ function Page({
           account={account ?? undefined}
           onClose={onBack}
           fileFrame={fileFrame}
+          onHolds={onHolds}
           onNewPage={async ({ template, title }) => {
             const path = lies()?.path;
             if (place === null || path === undefined) return nowhere();
