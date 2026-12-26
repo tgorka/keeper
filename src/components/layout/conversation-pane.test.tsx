@@ -1098,7 +1098,7 @@ describe("ConversationPane", () => {
       rerender(renderRoom(true));
       act(() =>
         captured.onBatch?.({
-          ops: [{ op: "pushBack", item: message("k2", "@bob:example.org", "second while hidden") }],
+          ops: [message("k2", "@bob:example.org", "second while hidden")],
         }),
       );
       await act(async () => vi.advanceTimersByTime(3_000));
