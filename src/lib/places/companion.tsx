@@ -15,7 +15,6 @@ import { toast } from "sonner";
 import { useStore } from "zustand";
 import type {
   PlaceAct,
-  PlaceLink,
   PlaceReading,
   PlaceRow,
   PlaceTie,
@@ -70,7 +69,8 @@ import {
 import {
   PLACE_WORDS,
   returnToCompanion,
-  useOtherPlace,
+  useOpensHere,
+  useOtherPlaces,
   useShrunk,
 } from "@/lib/stores/companion-inside";
 import {
@@ -85,10 +85,12 @@ import {
   type SavedNodeResolution,
   type SavedNodesIndex,
 } from "./companion-saved";
+import { ConversationPlace } from "./conversation";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
 import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
 import { publishedStore, publishPlace } from "./published";
+import { sessionLink, WORKS_IN } from "./session-link";
 import { useSeen } from "./views-here";
 
 const ID = COMPANION_SIGN.id;
@@ -398,18 +400,6 @@ function unreadNote({ of, unread, failed }: CompanionSessions): string | null {
   if (failed) return Object.keys(of).length === 0 ? NOT_READ : `${NOT_READ} ${FROM_BEFORE}`;
   return unread.length > 0 ? unreadSentence(unread) : null;
 }
-
-/** What the place's stone says of a session, and the edge that joins them. */
-const WORKS_IN = "Works in";
-const sessionLink = ({ domain, node, title, folder, active, stone }: SessionHere): PlaceLink => ({
-  id: `session:${domain}:${node}`,
-  verb: WORKS_IN,
-  title,
-  detail: joined(active ? null : "Archived", folder === title ? null : folder) || null,
-  icon: "folder",
-  drive: { domain },
-  target: { to: "node", link: stone },
-});
 
 /** Whether there is a place: the companion is connected, or was until it stopped. */
 function companionHere({
@@ -871,8 +861,9 @@ export function CompanionPlace() {
 
   const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
   const openSeqRef = useRef(0);
-  const otherPlace = useOtherPlace();
+  const [otherPlace = null] = useOtherPlaces();
   const shrunk = useShrunk();
+  const inside = useOpensHere();
   const placeGo = useMemo<CompanionGo>(
     () => ({
       ...go,
@@ -882,7 +873,7 @@ export function CompanionPlace() {
             companion: () => opened(companionShell.open({}, { where: "here" })),
             elsewhere: {
               label: PLACE_WORDS[otherPlace],
-              icon: "computer",
+              icon: otherPlace === "window" ? "computer" : "agent",
               open: (threadId) => opened(companionShell.open({ threadId }, { where: otherPlace })),
             },
           }),
@@ -948,5 +939,6 @@ export function CompanionPlace() {
   const loading = on === true && !looked;
   useEffect(() => publishPlace(ID, vm ?? (loading ? LOADING : null)), [vm, loading]);
   useEffect(() => () => publishPlace(ID, null), []);
-  return null;
+  // The conversation has a stone of its own, where the shell can lay T3 Code's client over the map.
+  return inside ? <ConversationPlace /> : null;
 }

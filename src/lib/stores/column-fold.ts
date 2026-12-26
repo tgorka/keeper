@@ -93,16 +93,39 @@ export function columnFoldCookie(fold: ColumnFold): string {
 export interface ColumnFoldState {
   /** What is folded right now. */
   columns: ColumnFold;
+  /**
+   * Those of them the person did not fold: a narrow box had no room for them. They are never
+   * written down, so a visit to such a box leaves the whole window's columns as they were.
+   */
+  away: readonly SurfaceColumnId[];
+  /** The column the person opened last, while it is open: it is not the one to give way. */
+  opened: SurfaceColumnId | null;
   /** Fold or unfold one column. */
   toggleColumn: (id: SurfaceColumnId) => void;
+  /** Fold `away` for want of room, and bring back what gave way before and is not in it. */
+  putAway: (away: readonly SurfaceColumnId[]) => void;
+}
+
+function withFold(fold: ColumnFold, ids: readonly SurfaceColumnId[], folded: boolean): ColumnFold {
+  const next = { ...fold };
+  for (const id of ids) next[id] = folded;
+  return next;
 }
 
 export const columnFoldStore = createStore<ColumnFoldState>()((set, get) => ({
   columns: columnsAtFirstRun(),
+  away: [],
+  opened: null,
   toggleColumn: (id) => {
     const columns = { ...get().columns, [id]: !get().columns[id] };
-    persistFold(columnFoldCookie(columns));
-    set({ columns });
+    const away = get().away.filter((other) => other !== id);
+    const opened = columns[id] ? (get().opened === id ? null : get().opened) : id;
+    persistFold(columnFoldCookie(withFold(columns, away, false)));
+    set({ columns, away, opened });
+  },
+  putAway: (away) => {
+    const { columns, away: before } = get();
+    set({ columns: withFold(withFold(columns, before, false), away, true), away });
   },
 }));
 
@@ -128,7 +151,7 @@ export function hydrateColumnFold(cookie: string): void {
     return;
   }
   hydrated = true;
-  columnFoldStore.setState({ columns: readColumnFold(cookie) });
+  columnFoldStore.setState({ columns: readColumnFold(cookie), away: [], opened: null });
 }
 
 /** React selector hook over {@link columnFoldStore}. */
@@ -143,5 +166,5 @@ export function useColumnFold<T>(selector: (state: ColumnFoldState) => T): T {
  */
 export function resetColumnFoldForTest(): void {
   hydrated = false;
-  columnFoldStore.setState({ columns: columnsUnfolded() });
+  columnFoldStore.setState({ columns: columnsUnfolded(), away: [], opened: null });
 }

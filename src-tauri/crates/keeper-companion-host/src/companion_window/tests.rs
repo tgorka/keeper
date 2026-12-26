@@ -707,7 +707,7 @@ async fn nothing_outside_is_removed_through_a_link() {
 /// last word of where it stands and how is kept, and a few addresses.
 #[test]
 fn nothing_grows_with_what_the_window_says() {
-    let (mut heard, _there, mut said) = listener();
+    let (mut heard, _there, mut said) = listener(None);
     let geometry = |width| Geometry {
         width,
         height: 1,

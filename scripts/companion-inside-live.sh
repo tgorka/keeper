@@ -18,7 +18,7 @@
 # The scenarios of `companion-live/inside.py` try the shell alone, over a page
 # of one colour that covers keeper's. Those of `companion-live/joint.py` try the
 # whole keeper: its own menu, map, list and slot, pressed as a person presses
-# them. Their map needs a drive, which <seed_drive> writes without a server:
+# them; those of `companion-live/stone.py` try it on the map's stone. Their map needs a drive, which <seed_drive> writes without a server:
 #
 #   cargo build -p keeper-replica --example seed_drive
 #
@@ -35,11 +35,11 @@
 # thrown away: it holds pairing codes.
 #
 # Needs: Xvfb, openbox, xdotool, xclip, ImageMagick, node, python3 with
-# PyGObject and GTK 3 (what a file is dragged from).
+# PyGObject and GTK 3 (what a file is dragged from), dbus-daemon.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for tool in Xvfb openbox xdotool xclip import convert node python3; do
+for tool in Xvfb openbox xdotool xclip import convert node python3 dbus-daemon; do
   command -v "$tool" >/dev/null || { echo "$tool is not installed" >&2; exit 2; }
 done
 exec python3 "$here/companion-live/inside.py" "$@"

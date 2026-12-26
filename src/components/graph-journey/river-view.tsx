@@ -546,7 +546,7 @@ function JourneyMap(
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
   const showPins = props.pins !== undefined;
-  const writing = useMemo(
+  const layout = useMemo(
     () =>
       measured &&
       writingLayout(
@@ -558,6 +558,8 @@ function JourneyMap(
       ),
     [measured, id, bottomReserve, filled, showPins],
   );
+  // The same one for as long as that is.
+  const writing = place && feature ? feature.wide(layout, size, place) : layout;
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -2555,7 +2557,7 @@ export default function RiverView({
       });
     }
   };
-  useRequestedPlace(places.byId, goPlace, detached);
+  useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -2584,6 +2586,9 @@ export default function RiverView({
       case "open":
         setRefusal(null);
         setOpened(target.what);
+        return;
+      case "under":
+        walk.toUnder();
         return;
       case "elsewhere":
         target.run();
@@ -2670,7 +2675,7 @@ export default function RiverView({
     if (places.doc === null || frame === null || atlas === null) return null;
     if (keptHere !== null)
       return { pin: { kind: "search", id: keptHere.id }, title: keptHere.name };
-    if (standing) return null;
+    if (standing || placeHere?.face.draw) return null;
     if (placeHere !== null)
       return { pin: { kind: "place", id: placeHere.id }, title: placeHere.title };
     const picked = rowToo ? (selection?.node ?? null) : null;
@@ -2795,7 +2800,9 @@ export default function RiverView({
   // comes after the map (`talk/talk-host.tsx`).
   const companion = places.byId.get("companion");
   const talkPort =
-    companion !== undefined && companion.reading.unknown !== "yet" ? shell?.talk : undefined;
+    !placeHere?.face.draw && companion !== undefined && companion.reading.unknown !== "yet"
+      ? shell?.talk
+      : undefined;
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);

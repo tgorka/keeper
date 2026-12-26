@@ -8,6 +8,7 @@ import { invoke } from "@/lib/ipc/client";
 import type { CompanionInsideLeaveVm } from "@/lib/ipc/gen/CompanionInsideLeaveVm";
 import type { CompanionInsideState } from "@/lib/ipc/gen/CompanionInsideState";
 import type { CompanionInsideVm } from "@/lib/ipc/gen/CompanionInsideVm";
+import type { CompanionNeedPressVm } from "@/lib/ipc/gen/CompanionNeedPressVm";
 
 export type { CompanionInsideLeaveVm, CompanionInsideVm };
 
@@ -109,4 +110,35 @@ export async function listenCompanionInside(
     offChange();
     throw raw;
   }
+}
+
+/** The person pressed a notice of keeper's that an agent needs them. */
+export const COMPANION_NEED_PRESSED_EVENT = "companion://need-pressed";
+
+/** Hear each press on such a notice; of several conversations it names none. */
+export async function listenNeedPressed(
+  onPressed: (target: Pick<CompanionTarget, "threadId" | "environmentId">) => void,
+): Promise<() => void> {
+  return await listen<unknown>(COMPANION_NEED_PRESSED_EVENT, ({ payload }) => {
+    const said = (typeof payload === "object" && payload !== null ? payload : {}) as Partial<
+      Record<keyof CompanionNeedPressVm, unknown>
+    >;
+    const [threadId, environmentId] = [idOf(said.threadId), idOf(said.environmentId)];
+    if (threadId === null) onPressed({});
+    else onPressed({ threadId, ...(environmentId === null ? {} : { environmentId }) });
+  });
+}
+
+/** keeper's window comes forward: what the person pressed opens in it. */
+export async function companionForward(): Promise<void> {
+  await invoke<void>("companion_forward");
+}
+
+/** Whether keeper tells the person when an agent needs them. */
+export async function companionTellGet(): Promise<boolean> {
+  return await invoke<boolean>("companion_tell_get");
+}
+
+export async function companionTellSet(on: boolean): Promise<void> {
+  await invoke<void>("companion_tell_set", { on });
 }

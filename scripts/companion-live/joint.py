@@ -11,10 +11,11 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 
 from page import Page
-from inside import World, copied, draggable, picture, pictures, same, wait, went_along
+from inside import HERE, World, copied, draggable, picture, pictures, same, wait, went_along
 
 # A drive of the test's own on this device; its server answers nobody.
 DRIVE = "harbor"
@@ -463,9 +464,12 @@ def ways(world):
     world.state("ready", threadId=first, within=40)
     print(f"  ready {time.monotonic() - began:.1f} s after the press")
     world.shows("Pack the sandwiches.")
-    same(world.stands("wide"), (336, 40, 1080, 870), "beside the list")
     wait("the keyboard is in T3", world.in_view)
     world.keep()
+    # From the map it stands on the stone (`stone.py`); the bar's button gives it the window.
+    same(world.own("document.querySelector('[data-place-stone=conversation]') !== null"), True, "on the stone")
+    world.tap(world.one("[data-slot=companion-fill]"))
+    same(world.stands("wide"), (336, 40, 1080, 870), "beside the list")
 
     # The list away and back, by its button.
     world.tap(world.one("[data-slot=companion-conversations]"))
@@ -858,6 +862,10 @@ def keys(world):
     world.shown_now("the conversation")
     wait("then it goes in", world.in_view, 8)
     same([world.draft(), messages()], [word, before], "the held key sent nothing")
+    # It went in on the stone; the key in T3 gives it the window, and the keyboard stays.
+    world.key("shift+F11")
+    wait("the whole window", lambda: world.views() == "Companion")
+    wait("the keyboard stayed in T3", world.in_view, 8)
 
     # Alt+T: a new conversation, in T3's own page.
     world.key("F6")
@@ -902,7 +910,8 @@ def asks(world):
         world.type("boats ")
         assert time.monotonic() - began < 25, f"the counts did not change: {needs()}"
     same(world.own("document.activeElement.type"), "search", "the keyboard stayed in the search")
-    assert re.fullmatch(r"(boats )+", world.own("document.activeElement.value")), "every letter arrived"
+    # The last ones may still be on their way.
+    wait("every letter arrived", lambda: re.fullmatch(r"(boats )+", world.own("document.activeElement.value")), 5)
     world.key("Escape")
 
     # Who needs the person, and no way to answer there.
@@ -922,6 +931,305 @@ def asks(world):
     world.shows("The person said: allow.", 15)
     wait("one is left", lambda: needs() == ["1", "1"], 15)
     assert another
+
+
+class Desktop:
+    """The scenario's own bus with a stand-in for the desktop's notices on it."""
+
+    def __init__(self, world):
+        bus = f"unix:path={world.home}/run/bus"
+        world.start(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={bus}"])
+        wait("the bus", lambda: os.path.exists(f"{world.home}/run/bus"))
+        world.env["DBUS_SESSION_BUS_ADDRESS"] = bus
+        self.log = world.home / "notices.jsonl"
+        service = subprocess.Popen(
+            [sys.executable, HERE / "notices.py"], env=world.env, text=True,
+            stdin=subprocess.PIPE, stdout=self.log.open("w"), start_new_session=True)
+        world.running.append(service)
+        self.presses = service.stdin
+        wait("the notices' service", lambda: self.said("ready"))
+
+    def said(self, what):
+        lines = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [line for line in lines if what in line]
+
+    def shown(self, many, what, within=20):
+        wait(what, lambda: len(self.said("id")) >= many, within)
+        same(len(self.said("id")), many, what)
+        return self.said("id")[-1]
+
+    def closed(self, one, what):
+        wait(what, lambda: {"closed": one["id"]} in self.said("closed"), 15)
+
+    def press(self, one):
+        self.presses.write(f"press {one['id']}\n")
+        self.presses.flush()
+
+
+def with_notices(world, *conversations):
+    """`begin`, on a desktop that shows notices from the start."""
+    display = world.display
+
+    def shows():
+        display()
+        world.desktop = Desktop(world)
+
+    world.display = shows
+    return world.begin(*conversations), world.desktop
+
+
+def told(world):
+    """An agent asks for approval and another a question while keeper shows the
+    map: one notice each, which takes no focus. A press opens the conversation and
+    answers nothing; what is answered or opened takes its notice back; what is
+    before the person, or asked while they want quiet, is not told."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    world.keep()
+    world.place_on_map("Companion")
+    world.hidden_now("the map is shown")
+    # Somebody writes in another program.
+    other = world.start(["python3", "-c", OTHER])
+    wait("another program's window", lambda: world.windows("elsewhere"))
+    world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
+    front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
+    same(front(), "elsewhere", "the other program has the focus")
+
+    shed = world.conversation("Tidy the shed", "ASK: 1", until_done=False)
+    one = desktop.shown(1, "a notice of the approval")
+    same((one["title"], one["body"]), ("An agent needs you", "“Tidy the shed” asks for approval"), "its words")
+    same(one["actions"], ["default", "Open"], "no button")
+    fence = world.conversation("Paint the fence", "QUESTION: 1", until_done=False)
+    two = desktop.shown(2, "a notice of the question")
+    same(two["body"], "“Paint the fence” asks a question", "its words")
+    same(front(), "elsewhere", "no notice took the focus")
+    same(world.views(), "River", "keeper stayed on the map")
+    # Not `still`: a cursor blinks, and the picture never comes to rest.
+    world.shot("map")
+
+    # The press on the first: keeper comes, at that conversation, and nothing is answered.
+    desktop.press(one)
+    world.state("ready", threadId=shed, within=20)
+    wait("keeper came forward", lambda: front() == "keeper")
+    world.shown_now("the notice was pressed")
+    allow = "[...document.querySelectorAll('button')].find((e) => /^(Allow once|Approve once|Approve|Allow)$/.test(e.innerText.trim()))"
+    wait("T3 asks", lambda: world.view(f"Boolean({allow})"), 15)
+    time.sleep(1)
+    assert not world.view("document.body.innerText.includes('The person said')"), "the press answered nothing"
+    world.kept("the page was not loaded again")
+    assert world.views().startswith("Companion"), f"in the whole window: {world.views()}"
+    same(world.in_view(), False, "and the keyboard is keeper's")
+    world.shot("pressed")
+
+    # Shrunk, the map is where it was.
+    assert "Shrink to map" in world.text("[data-slot=companion-shrink]")
+    world.tap(world.one("[data-slot=companion-shrink]"))
+    wait("the same place on the map", lambda: world.text(".place-stone-title") == "Companion")
+    same(world.views(), "River", "and nowhere else")
+    # Its name in the menu says how many wait.
+    world.tap(world.one("[data-slot=companion-entry]"))
+    world.state("ready", threadId=shed)
+    world.shown_now("back again")
+
+    # The other one's notice goes once its conversation is opened from the list.
+    assert {"closed": two["id"]} not in desktop.said("closed"), "it waits still"
+    world.tap(world.list_row("Paint the fence"))
+    world.state("ready", threadId=fence)
+    desktop.closed(two, "opened, its notice is taken back")
+
+    # Asked in the conversation before them: nothing. Answered in it: nothing is left over.
+    world.tap(world.list_row("Tidy the shed"))
+    world.state("ready", threadId=shed)
+    world.press_in(allow)
+    world.shows("The person said: allow.", 15)
+    world.press_in(world.COMPOSER)
+    world.type("ASK: 1")
+    world.key("Return")
+    wait("T3 asks again", lambda: world.view(f"Boolean({allow})"), 20)
+    time.sleep(3)
+    same(len(desktop.said("id")), 2, "nothing of what is before them")
+    world.place_on_map("Companion")
+    time.sleep(3)
+    same(len(desktop.said("id")), 2, "nor after they left it")
+
+    # Switched off nothing is told; answered from elsewhere, a notice goes.
+    world.call("companion_tell_set", on=False)
+    world.conversation("Sort the tools", "ASK: 1", until_done=False)
+    time.sleep(6)
+    same(len(desktop.said("id")), 2, "it is switched off")
+    world.call("companion_tell_set", on=True)
+    three = desktop.shown(3, "what still waits is told once that is on again", 40)
+    same(three["body"], "“Sort the tools” asks for approval", "its words")
+    world.call("wire_settings_set", change={"companion": False})
+    desktop.closed(three, "the companion is off: its notice goes")
+    assert other.poll() is None
+
+
+def told_apart(world):
+    """Where conversations open in the separate window, a press brings that one
+    forward and leaves keeper's be; what is asked in it is not told while it has
+    the focus, and is once another window has."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    world.tap(world.named("Separate window"))
+    world.state("ready", place="window")
+    wait("the window", lambda: world.windows("Companion"))
+    front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
+    world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
+    world.place_on_map("Companion")
+    shed = world.conversation("Tidy the shed", "ASK: 1", until_done=False)
+    one = desktop.shown(1, "a notice")
+    desktop.press(one)
+    world.state("ready", threadId=shed, place="window", within=20)
+    wait("its window came forward", lambda: front() == "Companion")
+    same(world.views(), "River", "keeper stayed on the map")
+    world.shot("pressed")
+
+    # Another request in the conversation before them, by the server's own hand.
+    allow = "[...document.querySelectorAll('button')].find((e) => /^(Allow once|Approve once|Approve|Allow)$/.test(e.innerText.trim()))"
+    wait("T3 asks", lambda: world.view(f"Boolean({allow})"), 15)
+    again = lambda: world.cli("thread", "send", shed, "ASK: 1", "--json")
+    world.view(f"({allow}.click(), 1)")
+    world.shows("The person said: allow.", 15)
+    same(front(), "Companion", "it has the focus")
+    again()
+    wait("T3 asks again", lambda: world.view(f"Boolean({allow})"), 20)
+    time.sleep(3)
+    same(len(desktop.said("id")), 1, "nothing of what is before them")
+    world.view(f"({allow}.click(), 1)")
+    wait("answered", lambda: world.view(f"!({allow})"), 15)
+    world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
+    again()
+    desktop.shown(2, "the third request, with the focus elsewhere")
+
+
+def told_keys(world):
+    """The keyboard was in one conversation's question and is in another program
+    now, where a key is held and more are typed as a notice of a second one is
+    pressed: none of it reaches T3, and nothing is answered."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    fence = world.conversation("Paint the fence", "QUESTION: 0", until_done=False)
+    world.tap(world.list_row("Paint the fence"))
+    world.state("ready", threadId=fence)
+    choice = "[...document.querySelectorAll('button')].find((e) => e.innerText.includes('green'))"
+    wait("T3 asks", lambda: world.view(f"Boolean({choice})"), 20)
+    # A question that is chosen from has no box to write in: one digit answers it.
+    world.press_in("[...document.querySelectorAll('*')].findLast((e) => e.innerText === 'Which colour for the north side?')")
+    wait("the keyboard is in the question", world.in_view)
+    world.view("(window.keys = [], addEventListener('keydown', (e) => keys.push(e.key), true), 1)")
+    world.start(["python3", "-c", OTHER])
+    wait("another program's window", lambda: world.windows("elsewhere"))
+    world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
+    front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
+    same(front(), "elsewhere", "the other program has the focus")
+
+    # The first may have asked before it was opened: that notice is gone by now.
+    had = len(desktop.said("id"))
+    shed = world.conversation("Tidy the shed", "ASK: 0", until_done=False)
+    one = desktop.shown(had + 1, "a notice of the second")
+    assert "Tidy the shed" in one["body"], one["body"]
+    world.run("xdotool", "keydown", "1")
+    desktop.press(one)
+    wait("keeper came forward", lambda: front() == "keeper", 15)
+    world.run("xdotool", "key", "Return")
+    time.sleep(1.5)
+    world.run("xdotool", "keyup", "1")
+    # Whoever goes on typing types into keeper.
+    world.type("1")
+    world.key("Return")
+    world.state("ready", threadId=shed, within=20)
+    time.sleep(2)
+    same(world.view("window.keys"), [], "T3 heard no key")
+    same(world.in_view(), False, "the keyboard is keeper's")
+    said = "document.body.innerText.includes('The person said')"
+    allow = "[...document.querySelectorAll('button')].find((e) => /^(Allow once|Approve once|Approve|Allow)$/.test(e.innerText.trim()))"
+    wait("the second waits still", lambda: world.view(f"Boolean({allow}) && !{said}"), 15)
+    world.shot("second")
+    world.call("companion_inside_open", threadId=fence)
+    world.state("ready", threadId=fence)
+    wait("the first waits still", lambda: world.view(f"Boolean({choice}) && !{said}"), 15)
+    same(world.draft(), "", "and nothing is written in it")
+
+
+def told_keys_apart(world):
+    """The same where conversations open in the separate window, while the view
+    stands inside keeper: that window comes up empty, and its page is loaded after
+    it. What is held and typed until the page is there answers nothing, and the
+    same key pressed anew does."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    world.tap(world.named("Separate window"))
+    world.state("ready", place="window")
+    wait("the window", lambda: world.windows("Companion"))
+    world.close("Companion")
+    world.state("ready", place="inside")
+    wait("the window is gone", lambda: not world.windows("Companion"))
+    world.place_on_map("Companion")
+    world.start(["python3", "-c", OTHER])
+    wait("another program's window", lambda: world.windows("elsewhere"))
+    world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
+    front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
+    same(front(), "elsewhere", "the other program has the focus")
+
+    fence = world.conversation("Paint the fence", "QUESTION: 0", until_done=False)
+    one = desktop.shown(1, "a notice of the question")
+    world.run("xdotool", "keydown", "1")
+    desktop.press(one)
+    wait("the separate window came forward", lambda: front() == "Companion", 15, 0.02)
+    # Before its page is there.
+    world.run("xdotool", "key", "2")
+    world.run("xdotool", "key", "Return")
+    world.state("ready", threadId=fence, place="window", within=20)
+    choice = "[...document.querySelectorAll('button')].find((e) => e.innerText.includes('green'))"
+    wait("T3 asks", lambda: world.view(f"Boolean({choice})"), 20)
+    # Held on for longer than any guard: it is the same press.
+    time.sleep(2)
+    world.run("xdotool", "keyup", "1")
+    time.sleep(1)
+    said = "document.body.innerText.includes('The person said')"
+    same(world.view(f"Boolean({choice}) && !{said}"), True, "the question waits still")
+    world.shot("waits")
+    same(front(), "Companion", "the window kept the focus")
+    # So the keys would have been heard: one of them, meant for it, is.
+    world.key("1")
+    time.sleep(1)
+    if not world.view(said):
+        world.key("Return")
+    world.shows("The person said: green.", 15)
+
+
+def told_two(world):
+    """An approval asked beside a question in one conversation: two notices, and
+    the question's stays while it waits, the approval answered or not."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    fence = world.conversation("Paint the fence", "BOTH: 25", until_done=False)
+    world.tap(world.list_row("Paint the fence"))
+    world.state("ready", threadId=fence)
+    # Hidden, the page stays there: its buttons can be reached from here.
+    world.place_on_map("Companion")
+    world.hidden_now("the map is shown")
+    question = desktop.shown(1, "a notice of the question", 40)
+    same(question["body"], "“Paint the fence” asks a question", "its words")
+    approval = desktop.shown(2, "a notice of the approval", 40)
+    same(approval["body"], "“Paint the fence” asks for approval", "its words")
+    time.sleep(3)
+    same(desktop.said("closed"), [], "both wait")
+    allow = "[...document.querySelectorAll('button')].find((e) => /^(Allow once|Approve once|Approve|Allow)$/.test(e.innerText.trim()))"
+    wait("T3 asks", lambda: world.view(f"Boolean({allow})"), 15)
+    world.view(f"({allow}.click(), 1)")
+    desktop.closed(approval, "answered, its notice is taken back")
+    time.sleep(2)
+    same(desktop.said("closed"), [{"closed": approval["id"]}], "the question waits still")
+    same(len(desktop.said("id")), 2, "and is not told anew")
+
+
+# A window of another program, for the focus to be in.
+OTHER = (
+    "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk;"
+    " w = Gtk.Window(title='elsewhere'); w.add(Gtk.Entry()); w.set_default_size(300, 80); w.show_all(); Gtk.main()"
+)
 
 
 def apart(world):
@@ -1155,6 +1463,6 @@ def heard_away(world):
 
 
 SCENARIOS = [
-    *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks],
+    *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart, told_keys, told_keys_apart, told_two],
     *[apart, server_goes, access, handed, heard_away],
 ]

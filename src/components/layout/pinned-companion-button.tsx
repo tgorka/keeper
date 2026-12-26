@@ -19,13 +19,13 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { IconHint } from "@/components/ui/tooltip";
-import { type CompanionWhere, PLACE_WORDS, useOtherPlace } from "@/lib/stores/companion-inside";
+import { type CompanionWhere, PLACE_WORDS, useOtherPlaces } from "@/lib/stores/companion-inside";
 import { openPinnedConversation, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 
 export function PinnedCompanionButton({ collapsed }: { collapsed: boolean }) {
   const pinned = usePinnedCompanion((s) => s.pinned);
   const [opening, setOpening] = useState(false);
-  const other = useOtherPlace();
+  const others = useOtherPlaces();
 
   if (pinned === null) return null;
 
@@ -40,15 +40,19 @@ export function PinnedCompanionButton({ collapsed }: { collapsed: boolean }) {
       .finally(() => setOpening(false));
   };
 
-  // Where it can open in two places, its menu offers the one a press does not take.
+  // Where it can open in several places, its menu offers those a press does not take.
   const placed = (button: ReactNode) =>
-    other === null ? (
+    others.length === 0 ? (
       button
     ) : (
       <ContextMenu>
         <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
         <ContextMenuContent>
-          <ContextMenuItem onSelect={() => open(other)}>{PLACE_WORDS[other]}</ContextMenuItem>
+          {others.map((other) => (
+            <ContextMenuItem key={other} onSelect={() => open(other)}>
+              {PLACE_WORDS[other]}
+            </ContextMenuItem>
+          ))}
         </ContextMenuContent>
       </ContextMenu>
     );
