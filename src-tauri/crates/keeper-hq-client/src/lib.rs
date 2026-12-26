@@ -548,6 +548,33 @@ fn sentence(error: impl std::fmt::Display) -> HqError {
     HqError::Sentence(error.to_string())
 }
 
+/// Put what `server` said on the disk, and tell whether it is there. When it
+/// cannot be written and this device may read `less` than before, the word
+/// before it goes: a restart without the server then opens nothing by it.
+async fn keep(
+    authorization: &Authorization,
+    data_dir: &std::path::Path,
+    server: &ServerUrl,
+    less: bool,
+) -> bool {
+    let (said, dir, at) = (authorization.clone(), data_dir.to_owned(), server.clone());
+    let kept = tokio::task::spawn_blocking(move || {
+        said.save(&dir, &at).inspect_err(|_| {
+            if less {
+                if let Err(error) = Authorization::forget(&dir, &at) {
+                    tracing::warn!(%error, "what the agents server said before could not be dropped");
+                }
+            }
+        })
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    if let Err(error) = &kept {
+        tracing::warn!(%error, "what the agents server said about this device could not be kept; it is written again later");
+    }
+    kept.is_ok()
+}
+
 /// Close every replica's network at once, then wait for every owner to stop.
 /// Whether each owner returned from its stop, in `retired.replicas`' order.
 async fn retire(retired: Retired) -> Vec<bool> {
@@ -1426,16 +1453,28 @@ impl Hq {
                 }
             }
             .map(|authorization| {
-                inner.authorization = authorization.clone();
-                (server, pairing, authorization)
+                // Whether this device may read less than it might until now.
+                let less = authorization.removed
+                    || (inner.authorization.open.iter())
+                        .any(|name| !authorization.open.contains(name));
+                (server, pairing, authorization, less)
             })
         };
-        let Some((server, pairing, authorization)) = decided else {
+        let Some((server, pairing, authorization, less)) = decided else {
             self.publish();
             return Ok(());
         };
-        if let Err(error) = authorization.save(&data_dir, &server) {
-            tracing::warn!(%error, "what the agents server said about this device could not be kept");
+        // On the disk before anything here acts upon it: a process killed in
+        // between must not read by the word before, at its next start without
+        // the server (`Hq::domain_here`).
+        let kept = keep(&authorization, &data_dir, &server, less).await;
+        {
+            let mut inner = lock(&self.inner);
+            inner.authorization = authorization.clone();
+            if !kept {
+                let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
+                inner.tasks.push(task);
+            }
         }
 
         let now = Instant::now();
@@ -1698,6 +1737,37 @@ impl Hq {
             self.tell_push_target();
         }
         Ok(())
+    }
+
+    /// Write what the server said in configuration `generation` until it is
+    /// on the disk. Meanwhile this run goes by it from memory.
+    fn keep_later(
+        &self,
+        generation: u64,
+        data_dir: PathBuf,
+        server: ServerUrl,
+        less: bool,
+    ) -> JoinHandle<()> {
+        let me = self.me.clone();
+        let wait = self.rediscovery();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(hq) = me.upgrade() else { return };
+                // No answer is applied meanwhile, so none is written over.
+                let _lifecycle = hq.lifecycle.lock().await;
+                let authorization = {
+                    let inner = lock(&hq.inner);
+                    if inner.generation != generation {
+                        return;
+                    }
+                    inner.authorization.clone()
+                };
+                if keep(&authorization, &data_dir, &server, less).await {
+                    return;
+                }
+            }
+        })
     }
 
     /// Delete this device's copy of `database` for `actor`, whose replica is
