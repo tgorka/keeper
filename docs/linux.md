@@ -209,7 +209,9 @@ a systemd user unit, `keeperd.service` (the tarball's
   process to be gone, and stops `keeperd` after it; `systemctl --user stop keeperd`
   alone does both.
 - **The text of a file nobody saved** is kept in keeper's data directory from a moment
-  after it was typed until it is saved or discarded: a file for each text,
+  after it was typed until it is saved or discarded (up to a second and a half of typing,
+  and what stands in a note before its own save has failed, is lost to a kill or a power
+  cut): a file for each text,
   `~/.local/share/dev.tgorka.keeper/unsaved-files/<author>-<id>.json` (below
   `$XDG_DATA_HOME` where that is set, and on a Mac in
   `~/Library/Application Support/dev.tgorka.keeper/unsaved-files/`). The folder is this
@@ -221,7 +223,8 @@ a systemd user unit, `keeperd.service` (the tarball's
   kept there too, and are in the list "Unsaved text". Where the disk does not take a text
   keeper says so while you type.
   What was typed before keeper knew who is signed in is its author's if they are who
-  worked here last, by the same sign-in. Otherwise its author is `unknown`: it is offered
+  worked here last, by the same sign-in: that is written down as soon as they are known.
+  Otherwise its author is `unknown`: it is offered
   while nobody is signed in to the agents server, and whoever signs in is told only that
   there is such a text. A file there that is no text, or whose name and content disagree
   about the author, is not deleted: it is renamed to `<name>.<when>.unread` and left.

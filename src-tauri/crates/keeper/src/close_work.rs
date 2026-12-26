@@ -64,6 +64,9 @@ pub struct EditReport {
     /// Texts it was offered and that the person needs no more.
     #[serde(default)]
     refused: Vec<TextEndVm>,
+    /// Those of its texts that no editor holds any more, by their ids.
+    #[serde(default)]
+    loose: Vec<String>,
 }
 
 /// A page's answer to its first word: its number, the turn it is, and the texts that
@@ -77,6 +80,8 @@ pub struct OpenedEditsVm {
     // somebody else may be here: what is in an editor is not theirs.
     pub turn: Turn,
     pub texts: Vec<KeptTextVm>,
+    // Nobody is signed in: `texts` were typed here by somebody keeper does not know.
+    pub of_nobody: bool,
     // This device keeps a text of somebody keeper does not know, and shows it to nobody
     // who is signed in.
     pub strangers: bool,
@@ -93,8 +98,9 @@ pub enum EditsWordVm {
     // keeper ends: write what waits to be written, and say so with these two
     // ([`window_edits_told`]). A page may hear it before it knows its own number.
     Quitting { page: u32, token: u32 },
-    // Whoever works here, or what waits for them, is another now: look again.
-    Look,
+    // What waits for whoever works here is another now, or they are: look again. Whose turn
+    // it is the page knows from this word alone, whatever becomes of its look.
+    Look { turn: Turn },
 }
 
 type Hears = Box<dyn Fn(EditsWordVm) -> bool + Send>;
@@ -147,13 +153,17 @@ pub(crate) fn works_here(data_dir: &std::path::Path, who: Who) {
         change
     };
     if change != Change::Nothing {
-        say_to_all(EditsWordVm::Look);
+        say_to_look();
         kept_texts::remember(data_dir, &who);
+        let dir = data_dir.to_owned();
+        // Off the thread that says it: a disk may take its time.
+        tauri::async_runtime::spawn_blocking(move || kept_texts::named(&dir));
     }
 }
 
-fn say_to_all(word: EditsWordVm) {
-    say(|_| word);
+fn say_to_look() {
+    let turn = kept_texts::turn();
+    say(|_| EditsWordVm::Look { turn });
 }
 
 /// Tell every page. One that does not hear any more is no more, and lets go of its texts.
@@ -175,7 +185,7 @@ fn say(word: impl Fn(&Page) -> EditsWordVm) {
 fn let_go(gone: Vec<u32>) {
     tauri::async_runtime::spawn_blocking(move || {
         kept_texts::let_go(&gone);
-        say_to_all(EditsWordVm::Look);
+        say_to_look();
     });
 }
 
@@ -295,6 +305,7 @@ async fn waits_for(state: &AppState, page: u32, before: Option<u32>) -> OpenedEd
     let offered = read.unwrap_or_else(|error| kept_texts::Offered {
         turn: kept_texts::turn(),
         texts: Vec::new(),
+        of_nobody: false,
         strangers: false,
         unread: Some(error),
     });
@@ -309,6 +320,7 @@ async fn waits_for(state: &AppState, page: u32, before: Option<u32>) -> OpenedEd
         page,
         turn: offered.turn,
         texts: offered.texts,
+        of_nobody: offered.of_nobody,
         strangers: offered.strangers,
         unread,
     }
@@ -353,9 +365,10 @@ pub async fn window_report_edits(
         texts,
         ended,
         refused,
+        loose,
         ..
     } = report;
-    if texts.is_empty() && ended.is_empty() && refused.is_empty() {
+    if texts.is_empty() && ended.is_empty() && refused.is_empty() && loose.is_empty() {
         return Ok(());
     }
     let failed = if texts.is_empty() {
@@ -365,12 +378,14 @@ pub async fn window_report_edits(
     };
     let given = on_the_disk(&state, failed, move |dir| {
         let still = || is_current(&label, page);
-        let Ok((withdrawn, taken)) = kept_texts::take(&dir, page, still, turn, texts, ended) else {
+        let took = kept_texts::take(&dir, page, still, turn, texts, ended, &loose);
+        let Ok((withdrawn, taken)) = took else {
             return Ok(Err(NeverGiven));
         };
         let (too, refused) = kept_texts::refuse(&dir, page, turn, refused);
-        if withdrawn || too {
-            say_to_all(EditsWordVm::Look);
+        // One that is in no editor any more is offered in the other windows too.
+        if withdrawn || too || !loose.is_empty() {
+            say_to_look();
         }
         taken.and(refused).map(Ok)
     })
@@ -402,7 +417,7 @@ pub async fn window_claim_text(
         Ok(kept_texts::claim(&dir, page, still, turn, &id, version))
     })
     .await?;
-    say_to_all(EditsWordVm::Look);
+    say_to_look();
     Ok(text)
 }
 
@@ -420,7 +435,7 @@ pub async fn window_unclaim_text(
         Ok(())
     })
     .await?;
-    say_to_all(EditsWordVm::Look);
+    say_to_look();
     Ok(())
 }
 

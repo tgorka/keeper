@@ -5,4 +5,4 @@ import type { KeptTextVm } from "./KeptTextVm";
  * A page's answer to its first word: its number, the turn it is, and the texts that
  * wait for whoever's turn it is.
  */
-export type OpenedEditsVm = { page: number, turn: number, texts: Array<KeptTextVm>, strangers: boolean, unread: string | null, };
+export type OpenedEditsVm = { page: number, turn: number, texts: Array<KeptTextVm>, ofNobody: boolean, strangers: boolean, unread: string | null, };

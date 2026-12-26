@@ -29,6 +29,7 @@ fn text(id: &str, version: u32, words: &str) -> KeptTextVm {
         name: format!("{id}.md"),
         text: words.to_owned(),
         base_text: "before".to_owned(),
+        at: 0,
     }
 }
 
@@ -61,6 +62,8 @@ impl Run {
             let folder = self.dir.join(FOLDER);
             make(&folder).expect("folder");
             authors::remember(&folder, &who).expect("remembered");
+            self.kept.follow(&self.turns);
+            let _ = self.kept.look(&self.dir);
         }
     }
 
@@ -99,7 +102,7 @@ impl Run {
 
     fn offers(&mut self, page: Page) -> Vec<KeptTextVm> {
         self.kept.follow(&self.turns);
-        self.kept.read(&self.dir).expect("read");
+        self.kept.look(&self.dir).0.expect("read");
         if self.turns.is_known() {
             self.kept.offered(page, self.turns.author())
         } else {
@@ -180,27 +183,30 @@ fn a_text_is_on_the_disk_as_it_is_told_and_goes_when_it_was_saved() {
     assert_eq!(words_on_disk(&dir), [""; 0]);
 }
 
-/// Two files of one name are two texts: a person who quits without the one keeps the other,
-/// and what was typed in the first after they were asked.
+/// Three texts of one name: one waits since an earlier run, two are typed in now. A person
+/// who quits without them gives up what they were asked about, all of it and as it was
+/// then: not the one that waits, and not what was typed since.
 #[test]
 fn two_files_of_one_name_are_given_up_each_by_itself() {
     let (_home, dir) = place();
-    let mut run = Run::of(&dir, ANA);
     let plan = |id: &str, version: u32, words: &str| KeptTextVm {
         name: "plan.md".to_owned(),
         ..text(id, version, words)
     };
+    Run::of(&dir, ANA).types(9, plan("w", 1, "waits"));
+    let mut run = Run::of(&dir, ANA);
+    run.offers(1);
     run.types(1, plan("a", 1, "one"));
     run.types(2, plan("d", 1, "two"));
-    let mut asked = run.asked();
-    assert_eq!(asked.len(), 2);
-    asked.retain(|one| one.key.1 == "a");
-    run.discards(asked);
-    assert_eq!(words_on_disk(&dir), ["two"]);
+    // As `quitting.rs` has it: what was asked is what goes, and nobody chooses among it.
     let asked = run.asked();
+    assert_eq!(asked.len(), 2);
     run.types(2, plan("d", 2, "two and more"));
     run.discards(asked);
-    assert_eq!(words_on_disk(&dir), ["two and more"]);
+    assert_eq!(words_on_disk(&dir), ["two and more", "waits"]);
+    let asked = run.asked();
+    run.discards(asked);
+    assert_eq!(words_on_disk(&dir), ["waits"]);
 }
 
 /// Whoever types in one text writes that one, and not the nine beside it.
@@ -272,6 +278,98 @@ fn what_the_remembered_person_typed_early_is_theirs() {
     run.works(who(ANA, 2));
     assert_eq!(on_disk(&dir)[0], (None, "somebody's".to_owned()));
     assert_eq!(run.offers(1), [text("a", 2, "typed early, and on")]);
+}
+
+/// She types, is known a while later, and says nothing more. Wherever keeper is killed from
+/// then on, nobody else is shown it: the disk says whose it is without another word.
+#[test]
+fn a_name_is_on_the_disk_without_another_word() {
+    let (_home, dir) = place();
+    drop(Run::of(&dir, ANA));
+    let mut run = Run::starts(&dir);
+    run.types(1, text("a", 1, "typed early"));
+    let nobodys = file(&dir, "a");
+    let as_it_was = std::fs::read(&nobodys).expect("nobody's file");
+    run.works(who(ANA, 1));
+    assert_eq!(on_disk(&dir), [(by(ANA), "typed early".to_owned())]);
+    drop(run);
+    let hers = file(&dir, "a");
+
+    let mut others = Vec::new();
+    // Killed after both steps, and between them; and the same where hers does not read.
+    for (between, reads) in [(false, true), (true, true), (true, false)] {
+        for other in [who(BO, 1), Who::Nobody] {
+            if between {
+                std::fs::write(&nobodys, &as_it_was).expect("nobody's is there still");
+            }
+            let away = dir.join("away");
+            if !reads {
+                std::fs::rename(&hers, &away).expect("away");
+                std::fs::create_dir(&hers).expect("in its place");
+            }
+            let mut run = Run::starts(&dir);
+            run.works(other);
+            run.kept.follow(&run.turns);
+            let _ = run.kept.look(&dir);
+            others.extend(run.kept.offered(1, run.turns.author()));
+            assert_eq!(run.kept.of(None).count(), 0, "and nobody is told of it");
+            if !reads {
+                assert!(nobodys.exists(), "not gone while hers is not read");
+                std::fs::remove_dir(&hers).expect("out of the way");
+                std::fs::rename(&away, &hers).expect("back");
+            }
+        }
+        if between {
+            std::fs::write(&nobodys, &as_it_was).expect("nobody's is there still");
+        }
+        assert_eq!(Run::of(&dir, ANA).offers(1), [text("a", 1, "typed early")]);
+        assert_eq!(on_disk(&dir), [(by(ANA), "typed early".to_owned())]);
+    }
+    assert_eq!(others, []);
+}
+
+/// Under one id the disk has two texts of one version with other words. Nobody can say which
+/// is the later one: she is offered both, and nobody else either.
+#[test]
+fn two_states_that_do_not_follow_are_both_the_authors() {
+    let (_home, dir) = place();
+    Run::of(&dir, ANA).types(1, text("a", 2, "hers"));
+    let mut run = Run::starts(&dir);
+    run.types(1, text("a", 2, "typed early"));
+    assert_eq!(Run::of(&dir, BO).offers(1), []);
+    let both = |run: &mut Run| {
+        let mut words: Vec<_> = run.offers(1).into_iter().map(|one| one.text).collect();
+        words.sort();
+        words
+    };
+    assert_eq!(both(&mut Run::of(&dir, ANA)), ["hers", "typed early"]);
+    let hers = |words: &str| (by(ANA), words.to_owned());
+    let mut disk = on_disk(&dir);
+    disk.sort();
+    assert_eq!(disk, [hers("hers"), hers("typed early")]);
+    assert_eq!(both(&mut Run::of(&dir, ANA)), ["hers", "typed early"]);
+}
+
+/// The disk is full as she is named: her text is hers here, nobody's file stays until her
+/// own is there, and the next page that looks writes it.
+#[test]
+fn a_name_that_the_disk_did_not_take_is_tried_again() {
+    let (home, _) = place();
+    let dir = home.path().join("data");
+    std::fs::create_dir(&dir).expect("data");
+    drop(Run::of(&dir, ANA));
+    let mut run = Run::starts(&dir);
+    run.types(1, text("a", 1, "typed early"));
+    let folder = dir.join(FOLDER);
+    // Her own file cannot be put there: a folder stands in its place.
+    let hers = folder.join(format!("{}-a.json", authors::tag(by(ANA).as_deref())));
+    std::fs::create_dir(&hers).expect("in its place");
+    run.works(who(ANA, 1));
+    assert_eq!(run.asked().len(), 1, "hers here");
+    assert!(folder.join("unknown-a.json").exists());
+    std::fs::remove_dir(&hers).expect("out of the way");
+    run.offers(2);
+    assert_eq!(on_disk(&dir), [(by(ANA), "typed early".to_owned())]);
 }
 
 /// Ana's text is in an editor as Bo signs in. To him it is not there, also when he quits,
@@ -383,6 +481,43 @@ fn a_write_that_fails_is_said_and_costs_nothing_that_was_kept() {
     let taken = run.says(1, turn, vec![], vec![]);
     taken.expect("given").expect("taken");
     assert_eq!(words_on_disk(&dir), ["one, and more"]);
+}
+
+/// One text cannot be written, for as long as it takes. What was saved goes all the same: a
+/// kill brings nothing back that has nothing to do with it.
+#[test]
+fn a_write_that_fails_holds_up_no_deletion() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    run.types(1, text("saved", 1, "one"));
+    run.types(1, text("stuck", 1, "two"));
+    let stuck = file(&dir, "stuck");
+    std::fs::remove_file(&stuck).expect("out of the way");
+    std::fs::create_dir(&stuck).expect("in its place");
+    let turn = run.turn();
+    let more = vec![text("stuck", 2, "two, and more")];
+    let taken = run.says(1, turn, more, vec![end("saved", 1)]);
+    assert!(taken.expect("given").is_err(), "the page is told");
+    std::fs::remove_dir(&stuck).expect("away");
+    assert_eq!(on_disk(&dir), []);
+}
+
+/// A text that no editor holds any more only waits: a quit asks about none such, and takes
+/// none with it. One that is written on again is in an editor again.
+#[test]
+fn a_text_in_no_editor_is_no_quits() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    run.types(1, text("a", 1, "of a note that was closed"));
+    let turn = run.turn();
+    assert_eq!(run.asked().len(), 1);
+    let author = run.turns.author().cloned();
+    run.kept
+        .loosen((1, turn), author.as_ref(), &["a".to_owned()]);
+    assert_eq!(run.asked(), []);
+    assert_eq!(run.kept.waiting(author.as_ref()), 1);
+    run.types(1, text("a", 2, "and on"));
+    assert_eq!(run.asked().len(), 1);
 }
 
 /// The first read fails. What is typed meanwhile is kept, and what could not be read is
@@ -556,10 +691,16 @@ fn life(seed: u64) {
                 let one = if mine.is_empty() || roll(3) == 0 {
                     next += 1;
                     // A page never gives an id twice, and any other one may have given it.
-                    let id = (0..)
-                        .map(|n| format!("t{n}"))
-                        .find(|id| page.ids.insert(id.clone()));
-                    let id = id.expect("one is free");
+                    // Of somebody unknown none is given twice at all: it is by its id
+                    // that a text is known again once its author is.
+                    let id = if run.turns.author().is_none() {
+                        format!("u{next}")
+                    } else {
+                        let id = (0..)
+                            .map(|n| format!("t{n}"))
+                            .find(|id| page.ids.insert(id.clone()));
+                        id.expect("one is free")
+                    };
                     page.open.push((turn, id, 0, format!("{sits} {next}|")));
                     page.open.len() - 1
                 } else {

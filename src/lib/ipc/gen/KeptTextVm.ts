@@ -3,4 +3,4 @@
 /**
  * The text of one file, as one editor of it has it.
  */
-export type KeptTextVm = { id: string, version: number, domain: string, entryId: string, nodeId: string, name: string, text: string, baseText: string, };
+export type KeptTextVm = { id: string, version: number, domain: string, entryId: string, nodeId: string, name: string, text: string, baseText: string, at: number, };

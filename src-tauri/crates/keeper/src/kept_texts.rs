@@ -24,6 +24,9 @@
 //! - **A file that cannot be read** is no reason to lose another: it is left as it is and
 //!   tried again, and nothing is written or deleted in its place. One that is no text, or
 //!   whose name and content disagree about the author, is set aside under another name.
+//! - **A name is written down.** What somebody typed before they were known is theirs on
+//!   the disk as soon as they are known ([`named`]): their file first, then nobody's goes.
+//!   A stop between the two leaves both, and nobody's is read as what it is then: theirs.
 //!
 //! Nothing here runs on the thread of the windows: a disk may take its time.
 
@@ -63,6 +66,11 @@ pub struct KeptTextVm {
     pub text: String,
     // The text the file held when the editing began.
     pub base_text: String,
+    // When the words became these, in milliseconds since 1970: two texts of one note are
+    // told apart by it. 0 where an earlier keeper did not say.
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub at: u64,
 }
 
 /// A text was saved or discarded as it was at `version`.
@@ -103,6 +111,9 @@ struct Kept {
     unread: BTreeSet<String>,
     /// The texts whose files are not as `texts` has them, or has them no more.
     behind: BTreeSet<Key>,
+    /// The texts that are kept under another key now, and which: the old file goes only
+    /// once the new one is there. No other file waits for one that cannot be written.
+    moved: BTreeMap<Key, Key>,
     /// Said to be over, up to a version, and who wrote it.
     ended: BTreeMap<Key, (u32, Writer)>,
     /// The turn that `held` is of.
@@ -131,21 +142,72 @@ impl Kept {
             return Ok(());
         }
         let found = read(dir)?;
-        for (key, text) in found.texts {
-            // What was said since is newer, and an end that came before it holds.
-            if self.has_ended(&key, text.version) {
-                self.behind.insert(key);
-            } else {
-                self.texts.entry(key).or_insert(text);
-            }
-        }
+        let (nobodys, theirs): (Vec<_>, Vec<_>) = found
+            .texts
+            .into_iter()
+            .partition(|((author, _), _)| author.is_none());
         self.unread = found.unread;
+        // An id is one text's alone. Under a person's name as well, it is what they typed
+        // before they were known, and this was stopped before nobody's file was gone.
+        let authors: BTreeMap<_, _> = theirs
+            .iter()
+            .map(|((author, id), _)| (id.clone(), author.clone()))
+            .collect();
+        for (key, text) in theirs {
+            self.found(key, text);
+        }
+        for (key, mut text) in nobodys {
+            let Some(author) = authors.get(&key.1) else {
+                // The same where the person's own does not read now: it is nobody else's.
+                let twin = format!("-{}", key.1);
+                if self.unread.iter().any(|name| name.ends_with(&twin)) {
+                    self.unread.insert(stem(&key));
+                } else {
+                    self.found(key, text);
+                }
+                continue;
+            };
+            let mut own = (author.clone(), key.1.clone());
+            let has = self.texts.get(&own);
+            if has.is_some_and(|has| has.version == text.version && has.text != text.text) {
+                // Neither is a later state of the other: both are theirs, side by side.
+                own.1 = crate::ids::new_ulid();
+                text.id.clone_from(&own.1);
+                self.behind.insert(own.clone());
+            }
+            self.moved.insert(key.clone(), own.clone());
+            self.behind.insert(key);
+            if self
+                .texts
+                .get(&own)
+                .is_some_and(|has| has.version < text.version)
+            {
+                self.behind.insert(own.clone());
+                self.texts.remove(&own);
+            }
+            self.found(own, text);
+        }
         match found.why {
             Some(why) => Err(why),
             None => {
                 self.read = true;
                 Ok(())
             }
+        }
+    }
+
+    /// Read what is there, and bring the disk to what is held here: whoever looks tries
+    /// again what it did not take before.
+    fn look(&mut self, dir: &Path) -> (std::io::Result<()>, std::io::Result<()>) {
+        (self.read(dir), self.write(dir))
+    }
+
+    fn found(&mut self, key: Key, text: KeptTextVm) {
+        // What was said since is newer, and an end that came before it holds.
+        if self.has_ended(&key, text.version) {
+            self.behind.insert(key);
+        } else {
+            self.texts.entry(key).or_insert(text);
         }
     }
 
@@ -191,6 +253,7 @@ impl Kept {
             self.texts.insert(after.clone(), text);
             self.behind.insert(after.clone());
             self.behind.insert(before.clone());
+            self.moved.insert(before.clone(), after.clone());
         }
         if let Some(over) = self.ended.remove(&before) {
             self.ended.insert(after.clone(), over);
@@ -317,6 +380,7 @@ impl Kept {
     /// Bring the disk to what is held here: only what changed, and each on its own, so
     /// that one that fails holds up no other. What is written comes first: a text that
     /// got another name is there twice for a moment, and never not at all.
+    /// What was saved or discarded goes whatever else the disk refuses.
     fn write(&mut self, dir: &Path) -> std::io::Result<()> {
         if self.behind.is_empty() {
             return Ok(());
@@ -331,15 +395,22 @@ impl Kept {
                 Err(std::io::Error::other("its file could not be read before"))
             } else if let Some(text) = self.texts.get(&key) {
                 write(&folder, &key, text)
-            } else if why.is_some() {
-                // Something was not written: nothing is removed on that ground.
-                Err(std::io::Error::other("another text was not written"))
+            } else if self
+                .moved
+                .get(&key)
+                .is_some_and(|to| self.behind.contains(to))
+            {
+                Err(std::io::Error::other(
+                    "it is not written under its new name yet",
+                ))
             } else {
                 remove(&folder, &key)
             };
             if let Err(error) = done {
                 self.behind.insert(key);
                 why = why.or(Some(error));
+            } else {
+                self.moved.remove(&key);
             }
         }
         why.map_or(Ok(()), Err)
@@ -378,6 +449,13 @@ impl Kept {
     fn unclaim(&mut self, page: Page, key: &Key) {
         if self.held.get(key) == Some(&page) {
             self.held.remove(key);
+        }
+    }
+
+    fn loosen(&mut self, writer: Writer, author: Option<&Author>, ids: &[String]) {
+        for id in ids {
+            let key = self.key(writer, author, id);
+            self.unclaim(writer.0, &key);
         }
     }
 
@@ -448,6 +526,15 @@ pub(crate) fn remember(dir: &Path, who: &Who) {
     }
 }
 
+/// What somebody typed before they were known is theirs on the disk too. Where that does
+/// not take it, it is theirs here, and tried again whenever a page looks or says a word.
+pub(crate) fn named(dir: &Path) {
+    let (_, written) = with(dir, |kept, _, dir| kept.look(dir));
+    if let Err(error) = written {
+        tracing::warn!(kind = ?error.kind(), "a kept text is not written under its author's name yet");
+    }
+}
+
 /// [`Kept::waiting`] as it was last, for those who must not wait for the disk; -1 until
 /// that is known of whoever works here.
 static WAITING: AtomicI64 = AtomicI64::new(-1);
@@ -474,7 +561,8 @@ fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
 }
 
 /// [`Kept::take`] for `page`, while `still` says that it is there; and whether a text that
-/// other pages offer is over, which is so whatever the disk says.
+/// other pages offer is over, which is so whatever the disk says. `loose` are those it has
+/// in no editor any more: they only wait from now on, and a quit takes none of them.
 pub(crate) fn take(
     dir: &Path,
     page: Page,
@@ -482,11 +570,13 @@ pub(crate) fn take(
     turn: Turn,
     texts: Vec<KeptTextVm>,
     ended: Vec<TextEndVm>,
+    loose: &[String],
 ) -> Result<(bool, std::io::Result<()>), NeverGiven> {
     with(dir, |kept, turns, dir| {
         let author = turns.author_of(turn)?;
         // Asked under the lock: a page that is gone by now holds nothing.
         let taken = kept.take(dir, (page, still()), (turn, author), texts, ended);
+        kept.loosen((page, turn), author, loose);
         Ok((std::mem::take(&mut kept.withdrawn), taken))
     })
 }
@@ -544,6 +634,8 @@ pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str) {
 pub(crate) struct Offered {
     pub turn: Turn,
     pub texts: Vec<KeptTextVm>,
+    /// They are of nobody known: it is certain that nobody is signed in.
+    pub of_nobody: bool,
     /// There are texts here whose author nobody can vouch for, and somebody is signed in,
     /// who is not shown them.
     pub strangers: bool,
@@ -553,7 +645,7 @@ pub(crate) struct Offered {
 
 pub(crate) fn offered(dir: &Path, page: Page) -> Offered {
     with(dir, |kept, turns, dir| {
-        let unread = kept.read(dir).err();
+        let unread = kept.look(dir).0.err();
         let author = turns.author();
         let texts = if turns.is_known() {
             kept.offered(page, author)
@@ -563,6 +655,7 @@ pub(crate) fn offered(dir: &Path, page: Page) -> Offered {
         Offered {
             turn: turns.now(),
             texts,
+            of_nobody: turns.is_known() && author.is_none(),
             strangers: author.is_some() && kept.of(None).next().is_some(),
             unread,
         }

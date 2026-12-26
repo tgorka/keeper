@@ -3891,6 +3891,8 @@ export interface EditReport {
   ended: readonly TextEndVm[];
   /** Offered texts that the person needs no more. */
   refused: readonly TextEndVm[];
+  /** Texts of this page that no editor holds any more, by their ids. */
+  loose: readonly string[];
 }
 
 /** This page begins: what happens to keeper it hears on `onWord`. Answers with its number, and what waits for the person here. */

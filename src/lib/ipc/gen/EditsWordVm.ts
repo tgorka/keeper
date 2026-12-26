@@ -3,4 +3,4 @@
 /**
  * What a page is told.
  */
-export type EditsWordVm = { "kind": "quitting", page: number, token: number, } | { "kind": "look" };
+export type EditsWordVm = { "kind": "quitting", page: number, token: number, } | { "kind": "look", turn: number, };
