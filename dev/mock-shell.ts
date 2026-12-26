@@ -4824,6 +4824,12 @@ function hqFixture(): HqStatusVm {
       return hqPairedStatus("connected");
     case "notopen":
       return hqPairedStatus("notOpen");
+    // ?hq=offline — the server of every drive on the river does not answer.
+    case "offline":
+      return {
+        ...hqPairedStatus("offline"),
+        databases: ["tgdrive", "neuradrive", "makidrive"].map((name) => hqDb(name, "offline")),
+      };
     case "removed":
       return {
         server: HQ_SERVER,

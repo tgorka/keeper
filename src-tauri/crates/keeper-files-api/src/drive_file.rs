@@ -229,8 +229,14 @@ pub fn untrusted_globs(configured: &[String]) -> Vec<String> {
 /// matched against the whole path, one without a `/` against the file name.
 /// `*` is any run of characters, `/` included, `?` one character, and every
 /// other character — `[`, `]`, `{`, `}`, `,` and `\` too — is literal.
+///
+/// Before any glob, and whatever `globs` are, a saved panel is outside content
+/// by its own name ([`is_a_saved_panel`]).
 #[must_use]
 pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
+    if is_a_saved_panel(rel) {
+        return true;
+    }
     globs.iter().any(|pattern| {
         if let Some(prefix) = pattern.strip_suffix("**").filter(|p| p.ends_with('/')) {
             return rel.starts_with(prefix);
@@ -247,6 +253,23 @@ pub fn is_untrusted(globs: &[String], rel: &str) -> bool {
             rel.rsplit('/').next().unwrap_or(rel)
         };
         wildcard(pattern.as_bytes(), subject.as_bytes())
+    })
+}
+
+/// Whether the file at `rel` is a saved panel's: `<name>.panel.json`, the
+/// page `<name>.panel.md`, or a copy of either, whatever keeper, a connection or
+/// a person put after `.panel`. Its own name alone tells, by its fold: it ends in
+/// `.json` or `.md`, and holds `.panel` before a character that is no ASCII letter
+/// or digit. A person saved it and an agent wrote what is in it, so the author of
+/// the file says nothing of its text. [`is_untrusted`] asks this itself; it is
+/// for whoever has a name and no globs.
+#[must_use]
+pub fn is_a_saved_panel(rel: &str) -> bool {
+    let name = fold(rel.rsplit('/').next().unwrap_or(rel));
+    let ends = [".json", ".md"].iter().any(|end| name.ends_with(end));
+    ends && name.match_indices(".panel").any(|(at, word)| {
+        let next = name[at + word.len()..].chars().next();
+        next.is_some_and(|c| !c.is_ascii_alphanumeric())
     })
 }
 

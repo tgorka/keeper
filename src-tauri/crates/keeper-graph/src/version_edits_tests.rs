@@ -604,6 +604,37 @@ async fn a_variant_is_tied_where_the_import_was_quicker() {
         .is_some_and(|text| text.contains("untrusted")));
 }
 
+/// A copy of a saved panel is outside content under any name a person gives it:
+/// the name of what was copied says so, though its node has no mark, as one that
+/// the server's import made. A variant of that variant has the mark from it, and
+/// a copy of an ordinary file has none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_variant_of_a_saved_panel_keeps_the_mark() {
+    for (name, outside) in [
+        ("Trip.panel.md", true),
+        ("before.PANEL.json", true),
+        ("solar.panels.md", false),
+    ] {
+        let w = connected();
+        put(&w, copies());
+        put(&w, vec![plan_at(E + NOTES, name, 10)]);
+        let source = w.row("kg_nodes", &id(PLAN));
+        let held = source["properties"].as_str().expect("text");
+        assert!(!held.contains("okf:integrity"), "the source has no mark");
+        let first = w.say(from(ACME, &id(PLAN))).await;
+        let acme = first.created_node.expect("its node");
+        let second = w.say(from(BOLT, &acme)).await;
+        let bolt = second.created_node.expect("its node");
+        for made in [&acme, &bolt] {
+            let row = w.row("kg_nodes", made);
+            let held: Value =
+                serde_json::from_str(row["properties"].as_str().expect("text")).expect("JSON");
+            let mark = outside.then(|| json!("untrusted"));
+            assert_eq!(held.get("okf:integrity"), mark.as_ref(), "{name}: {held}");
+        }
+    }
+}
+
 /// A main file that is gone is no main file: a variant of what was its variant is
 /// tied to that. Nothing is tied to itself, and only files are tied.
 #[tokio::test(flavor = "current_thread")]

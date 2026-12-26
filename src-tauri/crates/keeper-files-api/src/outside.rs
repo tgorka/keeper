@@ -180,7 +180,8 @@ fn persons_own(facts: &Facts) -> Option<bool> {
 /// Whether `path` is outside content for no other reason than that it lies in
 /// an inbox zone. A glob of the drive written exactly as one of the zones is
 /// the zone; any other that matches the path is the drive's own word, which
-/// nothing here lifts.
+/// nothing here lifts. So is a saved panel's name: [`is_untrusted`] says yes to it
+/// under any globs, the `others` here too.
 fn outside_by_inbox_alone(path: &str, own: &[String]) -> bool {
     let zones = INBOX_ZONES.map(str::to_owned);
     let others: Vec<String> = untrusted_globs(own)
@@ -192,8 +193,9 @@ fn outside_by_inbox_alone(path: &str, own: &[String]) -> bool {
 
 /// Whether a file anywhere in a drive is outside content for an agent: what a
 /// download grant that names an agent's context answers as [`GRANT_MEMBER`].
-/// In a zone or under a glob of the drive it is [`judge`]'s word, elsewhere
-/// none is needed. A path or a list that could not be read is outside content.
+/// In a zone, under a glob of the drive and for a saved panel it is [`judge`]'s
+/// word, elsewhere none is needed. A path or a list that could not be read is
+/// outside content.
 /// What a connection says of its folder is not known here
 /// (`keeper-settings-api`, `connections::untrusted`).
 #[must_use]
