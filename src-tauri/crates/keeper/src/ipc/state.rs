@@ -360,6 +360,9 @@ impl AppState {
             tracing::error!(error = %e, "could not resolve data dir; archive falls back to temp");
             std::env::temp_dir().join("dev.tgorka.keeper")
         });
+        // Before the archive opens: a computer has told before its launcher.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        crate::tell_how_the_data_stands(keeper_keyed::begin(), Some(data_dir.clone()));
         // The recorder shares the platform port (for sidecar resolution) on
         // desktop; a phone or tablet is the honest Unsupported impl (see
         // `PlatformRecorder`).

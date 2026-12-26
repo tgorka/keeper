@@ -1,0 +1,178 @@
+//! What the hook cannot see, found in the text of keeper's code.
+
+use std::path::{Path, PathBuf};
+
+fn crates() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates")
+        .to_owned()
+}
+
+/// Every Rust file below `dir`, by its path from there.
+fn rust(dir: &Path, at: &Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).expect("lists") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name != "target") {
+                rust(&path, at, found);
+            }
+        } else if path.extension().is_some_and(|ending| ending == "rs") {
+            let name = path.strip_prefix(at).expect("below").display().to_string();
+            found.push((name, std::fs::read_to_string(&path).expect("reads")));
+        }
+    }
+}
+
+/// The code of what keeper builds for a person, without comments and tests.
+fn shipped() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    rust(&crates(), &crates(), &mut found);
+    let copy = crates().join("../../tools/syncular-client/src");
+    rust(&copy, &copy, &mut found);
+    assert!(found.len() > 300, "only {} files", found.len());
+    found.retain(|(name, _)| {
+        !name.contains("/tests") && !name.contains("test") && !name.contains("/examples/")
+    });
+    for (_, code) in &mut found {
+        // A test module written out stands last in its file; one that is only
+        // named may stand anywhere.
+        let end = code
+            .match_indices("#[cfg(test)]\nmod ")
+            .find(|(at, found)| {
+                let rest = &code[at + found.len()..];
+                rest.lines().next().is_some_and(|line| line.ends_with('{'))
+            })
+            .map_or(code.len(), |(at, _)| at);
+        *code = code[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    found
+}
+
+/// Whether `code` has `word` standing alone.
+fn says(code: &str, word: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        !code[..at].chars().next_back().is_some_and(part)
+            && !code[at + word.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// The files that say one of `words`, but for `allowed`.
+fn naming(words: &[&str], allowed: &[&str]) -> Vec<String> {
+    shipped()
+        .into_iter()
+        .filter(|(name, code)| {
+            !allowed.contains(&name.as_str()) && words.iter().any(|word| says(code, word))
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// `ATTACH` calls no hook: from a connection without a key it makes a plain
+/// file. `VACUUM INTO` attaches, and so does nobody here.
+#[test]
+fn nobody_attaches_a_database() {
+    let attaches: Vec<_> = shipped()
+        .into_iter()
+        .filter(|(_, code)| {
+            let upper = code.to_ascii_uppercase();
+            says(code, "ATTACH")
+                || upper.contains("ATTACH DATABASE")
+                || upper.contains("VACUUM INTO")
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(attaches, Vec::<String>::new());
+}
+
+/// No database asks SQLite for temporary files, and none goes by the shim.
+#[test]
+fn nobody_sends_sqlite_to_the_disk_or_by_the_shim() {
+    for (name, code) in shipped() {
+        for line in code.lines().filter(|line| line.contains("temp_store")) {
+            assert!(line.contains("MEMORY"), "{name}: {line}");
+        }
+    }
+    let ways = ["open_with_flags_and_vfs", "open_with_vfs", "vfs="];
+    assert_eq!(naming(&ways, &[]), Vec::<String>::new());
+}
+
+#[test]
+fn the_hook_is_this_crates_alone() {
+    let words = [
+        "auto_extension",
+        "register_auto_extension",
+        "cancel_auto_extension",
+        "reset_auto_extension",
+        "sqlite3_vfs_register",
+        "sqlite3_vfs_unregister",
+        "sqlite3_key",
+        "sqlite3_rekey",
+    ];
+    let own = ["keeper-keyed/src/hook.rs", "keeper-keyed/src/shim.rs"];
+    assert_eq!(naming(&words, &own), Vec::<String>::new());
+}
+
+/// The programs that open databases, and where each begins and tells.
+const PROGRAMS: [&[&str]; 3] = [
+    &["keeper/src/lib.rs", "keeper/src/ipc/state.rs"],
+    &["keeperd/src/main.rs"],
+    &["keeper-cli/src/state.rs"],
+];
+
+/// Every program tells, and none can yet say that the data is open: there is no
+/// vault to give a key.
+#[test]
+fn every_program_tells_and_none_opens() {
+    let mut all: Vec<&str> = PROGRAMS.concat();
+    // They ask whether the data is protected, or say that they made a file.
+    all.extend([
+        "keeper/src/notes_vault.rs",
+        "keeper-cli/src/search.rs",
+        "keeper-daemon/src/search.rs",
+        "keeper-daemon/src/state.rs",
+    ]);
+    let elsewhere: Vec<_> = naming(&["keeper_keyed"], &all)
+        .into_iter()
+        .filter(|name| !name.starts_with("keeper-keyed/"))
+        .collect();
+    assert_eq!(elsewhere, Vec::<String>::new());
+    let code = shipped();
+    for files in PROGRAMS {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| files.contains(&name.as_str()))
+            .map(|(_, code)| code.as_str())
+            .collect();
+        assert!(text.contains("keeper_keyed::begin()"), "{files:?}");
+        assert!(text.contains(".without_a_key("), "{files:?}");
+        for word in [
+            "locked(",
+            "unlock(",
+            "never_protected(",
+            "keeper_keyed::Key",
+        ] {
+            assert!(!text.contains(word), "{files:?} says {word}");
+        }
+    }
+}
+
+/// The parameter is written out where a crate may not reach this one.
+#[test]
+fn the_parameter_is_spelled_as_it_is_read() {
+    let mut makers = naming(&[keeper_keyed::JUST_MADE], &[]);
+    makers.sort();
+    assert_eq!(
+        makers,
+        [
+            "keeper-keyed/src/lib.rs",
+            "keeper-keyed/src/shim.rs",
+            "keeper-search/src/store.rs"
+        ]
+    );
+}

@@ -24,6 +24,35 @@ pub fn app_data_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|base| base.join(APP_DATA_DIR))
 }
 
+/// Tells how the data stands in every directory this call may reach: the app's,
+/// and each one its arguments name (D-118). keeper-cli has no key, so where
+/// anything of protection stands, or where that cannot be told, the databases
+/// below are locked for it: nothing is opened, made or taken for damaged.
+pub fn tell(args: &[std::ffi::OsString]) -> Result<(), keeper_keyed::Failed> {
+    let untold = keeper_keyed::begin()?;
+    untold.without_a_key(&places(args)).map(drop)
+}
+
+/// The app's data directory, and every directory an argument names, alone or
+/// behind an option's `=`.
+fn places(args: &[std::ffi::OsString]) -> Vec<keeper_keyed::Device> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let named = args.iter().skip(1).map(|arg| {
+        let bytes = arg.as_bytes();
+        let value = bytes
+            .iter()
+            .position(|byte| *byte == b'=')
+            .filter(|_| bytes.starts_with(b"-"))
+            .map_or(bytes, |at| &bytes[at + 1..]);
+        PathBuf::from(std::ffi::OsStr::from_bytes(value))
+    });
+    app_data_dir()
+        .into_iter()
+        .chain(named.filter(|path| path.is_dir()))
+        .map(|dir| keeper_keyed::Device::new(dir, &["keeper.db", "wire/state.db"]))
+        .collect()
+}
+
 /// Claim `state` for keeper-cli: create it (mode 0700) when absent, accept
 /// it when it carries the marker, refuse it when it lies in the app's data
 /// directory or holds the app's layout without a marker, and otherwise

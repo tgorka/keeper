@@ -342,7 +342,7 @@ impl IndexFile {
     fn readable(&self) -> Result<(), Trouble> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
         let look = || {
-            let looked = connect(&untouched(&self.path), flags)
+            let looked = connect(&address(&self.path, "immutable"), flags)
                 .map_err(Trouble::from)
                 .and_then(|db| number(&db, "schema_version"));
             match looked {
@@ -386,9 +386,9 @@ fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-/// `path` as SQLite opens a file that nobody changes: it neither locks it nor
-/// looks for a log.
-fn untouched(path: &Path) -> PathBuf {
+/// `path` as an address with the parameter `flag` set. `immutable`: a file that
+/// nobody changes, which SQLite neither locks nor looks for a log of.
+fn address(path: &Path, flag: &str) -> PathBuf {
     #[cfg(unix)]
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     #[cfg(not(unix))]
@@ -402,7 +402,7 @@ fn untouched(path: &Path) -> PathBuf {
             _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
-    uri.push_str("?immutable=1");
+    uri.push_str(&format!("?{flag}=1"));
     uri.into()
 }
 
@@ -462,6 +462,7 @@ fn existing(path: &Path) -> Result<Connection, Trouble> {
 /// this breaks off none is there, and the next one to make it begins with what
 /// was left beside it.
 fn make(path: &Path) -> Result<Connection, Trouble> {
+    may_be_made(path)?;
     for suffix in SIDES {
         gone(&beside(path, suffix))?;
     }
@@ -480,8 +481,22 @@ fn make(path: &Path) -> Result<Connection, Trouble> {
     made
 }
 
+/// Asks, before anything goes, whether a connection is let in to a new file
+/// here: while keeper's data is locked none is (`keeper-keyed`, D-118), and what
+/// is there has to stay. The name asked for is never made.
+fn may_be_made(path: &Path) -> Result<(), Trouble> {
+    match connect(&beside(path, "-new"), OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(Trouble::from) {
+        Err(trouble @ Trouble::Refused(_)) => Err(trouble),
+        _ => Ok(()),
+    }
+}
+
+/// Opens the empty file at `path` as one made just now: where keeper's data is
+/// protected any other empty one is damage (`keeper_keyed::JUST_MADE`; plain
+/// SQLite ignores the parameter).
 fn fill(path: &Path) -> Result<Connection, Trouble> {
-    let mut db = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+    let mut db = connect(&address(path, "keeper_just_made"), flags)?;
     db.execute_batch(LOOSE)?;
     settle(&db)?;
     let tx = db.transaction()?;

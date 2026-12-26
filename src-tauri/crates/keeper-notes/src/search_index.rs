@@ -311,6 +311,7 @@ impl SearchIndex {
 
     /// The index made anew, whatever is there: for a person who said so.
     pub fn make_anew(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+        may_be_made(path)?;
         // The file goes first: where this breaks off none is there, and SQLite
         // takes in no log whose file is new.
         for suffix in SIDES {
@@ -909,6 +910,20 @@ fn untouched(path: &Path) -> PathBuf {
 /// What SQLite keeps an index in: the file itself and those beside it. Never an
 /// adjacent user file or the enclosing .keeper directory.
 const SIDES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Asks, before anything goes, whether a connection is let in to a new file
+/// here: while keeper's data is locked none is (`keeper-keyed`, D-118), and what
+/// is there has to stay. The name asked for is never made.
+fn may_be_made(path: &Path) -> Result<(), SearchIndexError> {
+    match Connection::open_with_flags(beside(path, "-new"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Err(error)
+            if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(()),
+    }
+}
 
 fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();

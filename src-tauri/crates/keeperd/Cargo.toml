@@ -20,6 +20,8 @@ workspace = true
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-daemon = { path = "../keeper-daemon" }
 keeper-wire-api = { path = "../keeper-wire-api" }
+# SQLCipher in place of plain SQLite, and how this device's data stands (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 

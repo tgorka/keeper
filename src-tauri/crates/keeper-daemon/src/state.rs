@@ -137,6 +137,44 @@ fn enables(value: &str) -> bool {
     value.trim() == "1"
 }
 
+/// Asks SQLite, where nothing is at `path`, whether a database may be made
+/// there: while keeper's data is locked, or where this one is missed, the
+/// opening is refused, and no empty file is to be left behind (D-118).
+fn may_be_made(path: &Path) -> rusqlite::Result<()> {
+    if path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Err(error)
+            if error.sqlite_error_code()
+                == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied) =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Makes the file at `path`, or narrows the one that is there, to 0600, never
+/// through a link. Whether it was made.
+fn private(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let (file, made) = match options.clone().create_new(true).open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            (options.open(path)?, false)
+        }
+        file => (file?, true),
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok(made)
+}
+
 impl StateStore {
     /// Holding `lock`: make `wire/` (0700), create `wire/state.db` (0600)
     /// when absent and narrow an existing one to 0600 — never through a
@@ -162,31 +200,25 @@ impl StateStore {
             }
             (Ok(_), None) => logical.clone(),
         };
-        {
-            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-            let io = |error| StateError::Io {
-                path: path.clone(),
-                error,
-            };
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(&path)
-                .map_err(io)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(io)?;
-        }
-        store::opened(STATE_DB);
         let sqlite = |error| StateError::Sqlite {
             path: path.clone(),
             error,
         };
+        may_be_made(&path).map_err(sqlite)?;
+        let made = private(&path).map_err(|error| StateError::Io {
+            path: path.clone(),
+            error,
+        })?;
+        store::opened(STATE_DB);
+        // On a device whose data is protected an empty database is damage,
+        // unless whoever made it says so.
+        let name = if made {
+            keeper_keyed::just_made(&path)
+        } else {
+            path.clone()
+        };
         let conn = Connection::open_with_flags(
-            &path,
+            name,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sqlite)?;
