@@ -9,7 +9,6 @@
 import type { CoreClient } from "@/lib/core";
 import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
-import { hqStatusSubscribe, hqStatusUnsubscribe } from "@/lib/ipc/client";
 import {
   type JournalHead,
   type JournalLocks,
@@ -17,6 +16,7 @@ import {
   journalLocks,
   journalStore,
 } from "./journal-store";
+import { type FollowLink, followStatus, type Linked } from "./link";
 import { isPageOpen, onPagesChanged, openPageSession, pagesChanged } from "./open-page";
 import { type CacheReads, type DomainTarget, pageFiles } from "./page-files";
 import { type OpenedPage, orNull, type PageSessionOptions } from "./page-session";
@@ -34,28 +34,7 @@ const PAUSE_MS = 250;
 
 const logSending = logFailure("keeperbook.send");
 
-/** Whether a domain is linked with its server now; `null` while nobody knows. */
-export type Linked = (domain: string) => boolean | null;
-/** Follows the link: tells it at once and at every change, until the returned function is called. */
-export type FollowLink = (told: (linked: Linked) => void) => () => void;
-
-export const followStatus: FollowLink = (told) => {
-  let subscription: string | null = null;
-  let over = false;
-  const leave = (id: string) => void hqStatusUnsubscribe(id).catch(logSending);
-  hqStatusSubscribe(({ databases }) => {
-    if (over) return;
-    const states = new Map(databases.map(({ name, state }) => [name, state === "connected"]));
-    told((domain) => states.get(domain) ?? null);
-  }).then((id) => {
-    if (over) leave(id);
-    else subscription = id;
-  }, logSending);
-  return () => {
-    over = true;
-    if (subscription !== null) leave(subscription);
-  };
-};
+export type { FollowLink, Linked };
 
 export interface SenderOptions extends Pick<PageSessionOptions, "createModel" | "store" | "locks"> {
   readonly reads?: CacheReads;

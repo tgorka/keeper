@@ -122,6 +122,8 @@ export interface SurfaceHandle {
 }
 
 export interface PageSurfaceProps extends SurfaceEvents {
+  /** Whether a key that came from there is the page's, with the focus nowhere above all; without it one from nowhere is. */
+  readonly isMine?: (target: EventTarget | null) => boolean;
   readonly model: PageModel;
   readonly writable: boolean;
   readonly tools: ToolState;

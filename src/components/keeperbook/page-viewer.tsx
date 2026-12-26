@@ -26,7 +26,7 @@ type Found =
   | { readonly kind: "place"; readonly place: PagePlace }
   | { readonly kind: "still"; readonly session: PageSession };
 
-export default function PageViewer({ file }: ViewerProps) {
+export default function PageViewer({ file, fileFrame, onHolds }: ViewerProps) {
   const mayChange = useMayChange();
   const [found, setFound] = useState<Found>({ kind: "looking" });
   const [attempt, setAttempt] = useState(0);
@@ -84,9 +84,15 @@ export default function PageViewer({ file }: ViewerProps) {
       );
     case "place":
       return (
-        <PageView location={found.place} readOnly={file.writeRefusal !== null} shown={!mayChange} />
+        <PageView
+          location={found.place}
+          readOnly={file.writeRefusal !== null}
+          shown={!mayChange}
+          fileFrame={fileFrame}
+          onHolds={onHolds}
+        />
       );
     case "still":
-      return <PageView session={found.session} />;
+      return <PageView session={found.session} fileFrame={fileFrame} />;
   }
 }

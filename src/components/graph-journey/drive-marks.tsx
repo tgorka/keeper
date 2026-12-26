@@ -11,6 +11,7 @@ import type { DomainVm } from "@/lib/core/gen/operations";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { cn } from "@/lib/utils";
 import { type Atlas, driveKey } from "./atlas";
+import type { KeeperbookPort } from "./page-parts";
 
 export interface DriveLook {
   atlas: Atlas | null;
@@ -20,6 +21,8 @@ export interface DriveLook {
   icons: ReadonlyMap<string, string>;
   /** The links of what other windows of keeper show now (epic-journey-places, E06-REQ-19). */
   elsewhere?: ReadonlySet<string>;
+  /** What Keeperbook draws on this map, where keeper's shell brings it. */
+  pages?: KeeperbookPort;
 }
 
 export const DriveLookContext = createContext<DriveLook>({

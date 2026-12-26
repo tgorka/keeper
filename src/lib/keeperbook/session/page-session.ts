@@ -18,7 +18,7 @@ import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
-import { isConflictCopy } from "../page-name";
+import { isConflictCopy, pageTitle } from "../page-name";
 import { foldName, safeName } from "../page-naming";
 import type { PageNames } from "../shelf";
 import {
@@ -36,6 +36,8 @@ import {
 } from "../types";
 import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
+import { type FollowLink, followStatus, OFFLINE_AFTER_MS } from "./link";
+import { pageMap } from "./on-the-map";
 import {
   type CacheReads,
   type DomainTarget,
@@ -90,6 +92,8 @@ const REJOINS = 2;
 const LOCAL = "new-";
 
 export const newLocalId = (): string => `${LOCAL}${crypto.randomUUID()}`;
+/** Whether the drive has not named the page yet. */
+export const isLocalId = (entryId: string): boolean => entryId.startsWith(LOCAL);
 export const logPage = logFailure("keeperbook.session");
 /** A failure that only means "nothing there": in the log, and `null`. */
 export const orNull =
@@ -116,6 +120,8 @@ export interface PageSessionOptions {
   readonly principal?: string | null;
   readonly reads?: CacheReads;
   readonly pictureTools?: PictureTools;
+  /** Tells whether this device is linked with the page's server, unless a test has its own. */
+  readonly follow?: FollowLink;
 }
 
 /** The page's own session, with what the shelf asks beside the contract. */
@@ -237,6 +243,10 @@ export class Page {
   private trouble: Trouble = null;
   private offline = false;
   private wasOffline = false;
+  /** Whether this device is linked with the page's server, as keeper says; `null` while nobody knows. */
+  private linked: boolean | null = null;
+  private unfollow: (() => void) | null = null;
+  private linkGone: ReturnType<typeof setTimeout> | null = null;
   private overLive = false;
   /** Whether the server has live files for this page, as far as it was asked. */
   private liveHere = true;
@@ -417,8 +427,9 @@ export class Page {
     if (this.journal.failed && unsent) return "device_failed";
     if (this.unread) return "device_unread";
     if (this.still) return "still";
-    if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
+    // First of the two: a deleted page counts as unsent, and whoever only reads it lost no right.
     if (this.trouble === "gone") return "deleted";
+    if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
     if (this.tooLarge) return "too_large";
     if (this.trouble === "not_held") return unsent ? "not_held" : null;
     if (this.trouble === "outdated") return "outdated";
@@ -427,7 +438,7 @@ export class Page {
     if (this.live?.state.noEligibleWriter === true) return "no_writer";
     if (this.overLive) return this.busy && unsent ? "busy" : "full";
     if (this.bytes >= PAGE_ROOMY_BYTES) return "nearly_full";
-    if (this.wasOffline && unsent && !this.offline) return "syncing";
+    if (this.wasOffline && unsent && !this.isOffline) return "syncing";
     return null;
   }
 
@@ -441,7 +452,7 @@ export class Page {
       if (this.unread) return "failed";
       // Every other word says that at least this device has it.
       if (!this.journal.kept) return "saving";
-      if (this.offline) return "offline";
+      if (this.isOffline) return "offline";
       if (this.live?.state.noEligibleWriter === true) return "unsaved";
       if (!unsent) return "saved";
       return this.live !== null || this.saving !== null ? "saving" : "unsaved";
@@ -450,10 +461,13 @@ export class Page {
       save,
       live: this.live !== null,
       writable: this.writable,
-      peers: this.offline ? [] : this.peers(),
+      peers: this.isOffline ? [] : this.peers(),
       bytes: this.bytes,
       notice,
-      message: notice === null ? null : noticeSentence(notice, this.journal.kept),
+      message:
+        notice === null
+          ? null
+          : noticeSentence(notice, this.journal.kept, !this.reads || this.hasOwn),
       late:
         this.live === null &&
         (this.noPlace || (!this.liveHere && performance.now() - this.othersMs < TIMES.others)),
@@ -478,8 +492,12 @@ export class Page {
 
   /** Whether something written here is not known to be with the others. */
   get hasUnsent(): boolean {
-    const { unborn, gone } = this.journal.head;
-    return unborn || gone || this.actsToSend || this.picturesWait;
+    return this.journal.head.gone || this.hasOwn;
+  }
+
+  /** The same without a page that was deleted: all of that one is only here, whoever wrote it. */
+  private get hasOwn(): boolean {
+    return this.journal.head.unborn || this.actsToSend || this.picturesWait;
   }
 
   private get actsToSend(): boolean {
@@ -1285,6 +1303,10 @@ export class Page {
 
   private isBorn(): void {
     this.joinLater = true;
+    // However it came to its drive: at once, as a copy, or long after it was written offline.
+    if (this.journal.head.unborn && this.at !== null) {
+      void pageMap(this.client).made(this.target, this.entryId, pageTitle(nameOf(this.at.path)));
+    }
     this.journal.update({ unborn: false });
     this.settleMade(this.entryId);
   }
@@ -1488,6 +1510,38 @@ export class Page {
     else this.saveSoon();
   }
 
+  /**
+   * What the drive answers tells of the connection only when something is asked of it: a page that is opened with its work in
+   * this device's queue already asks nothing that would. The link itself is told at once.
+   */
+  followLink(follow: FollowLink = followStatus): void {
+    if (this.unfollow !== null || this.closed) return;
+    this.unfollow = follow((linked) => {
+      const now = linked(this.target.domain);
+      if (now === false) {
+        // Told again and again while it lasts: the first word counts.
+        this.linkGone ??= setTimeout(() => this.hearLink(false), OFFLINE_AFTER_MS);
+        return;
+      }
+      if (this.linkGone !== null) clearTimeout(this.linkGone);
+      this.linkGone = null;
+      this.hearLink(now);
+    });
+  }
+
+  private hearLink(now: boolean | null): void {
+    if (now === this.linked || this.closed) return;
+    const back = this.linked === false && now === true;
+    this.linked = now;
+    if (now === false && this.hasUnsent) this.wasOffline = true;
+    this.tell();
+    if (back) void this.look();
+  }
+
+  private get isOffline(): boolean {
+    return this.offline || this.linked === false;
+  }
+
   private readonly onOnline = (): void => {
     void this.look();
   };
@@ -1578,6 +1632,10 @@ export class Page {
     }
     if (titleNow() !== title) this.model.apply({ kind: "meta", meta: { title } });
     await this.journal.settled();
+    // A page still on its way is put on the map by its name of then.
+    if (this.at !== null && !this.journal.head.unborn) {
+      void pageMap(this.client).named(this.files, this.target, this.entryId, this.at);
+    }
     return null;
   }
 
@@ -1695,6 +1753,8 @@ export class Page {
     document.removeEventListener("visibilitychange", this.onVisibility);
     window.removeEventListener("pagehide", this.onHidden);
     window.removeEventListener("online", this.onOnline);
+    this.unfollow?.();
+    if (this.linkGone !== null) clearTimeout(this.linkGone);
     this.pictures.close();
     this.tell();
     this.listeners.clear();

@@ -31,6 +31,7 @@ import {
 import {
   type ReactNode,
   type RefObject,
+  useContext,
   useEffect,
   useId,
   useImperativeHandle,
@@ -38,6 +39,7 @@ import {
   useState,
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
+import { PageIcon } from "@/components/keeperbook/river/page-mark";
 import { SourceCard } from "@/components/viewers/source-card";
 import { coreClient } from "@/lib/core";
 import type {
@@ -60,11 +62,14 @@ import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import { DriveMark } from "./drive-marks";
+import type { FinderHit } from "./atlas";
+import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
+import { factsPart, pageAt } from "./page-at";
 import { CommandRow, type CommandRowProps } from "./places/command-row";
+import { usePressed } from "./pressed";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
@@ -461,6 +466,8 @@ function SummaryHighlight({
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
 export interface WaterInspectorProps extends PressedRowProps {
+  /** The inspected file as the list or the search has it: it may be a page of Keeperbook. */
+  file?: FinderHit | null;
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -516,9 +523,19 @@ export interface WaterInspectorProps extends PressedRowProps {
   command?: CommandRowProps;
 }
 
+/** What the graph knows stands there without it, and its failure is in the log. */
+const NOBODY = { refuse() {} };
+
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
+  const { pages } = useContext(DriveLookContext);
+  const page = pageAt(
+    pages,
+    props.file,
+    drive === null || props.node === null ? null : { drive, id: props.node },
+  );
+  const PageFacts = usePressed(factsPart(pages), page !== null, NOBODY);
   const inspector = useInspector(props.drive, props.node, props.tick);
   usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
@@ -630,9 +647,11 @@ export function WaterInspector(props: WaterInspectorProps) {
       ? ""
       : isCollection && currentStone !== null && model.node.id === currentStone.node.id
         ? `Collection · ${countsLine(currentStone)}`
-        : [model.node.kind, model.locator?.format == null ? null : capital(model.locator.format)]
-            .filter((part) => part !== null)
-            .join(" · ");
+        : page !== null
+          ? `${model.node.kind} · Keeperbook page`
+          : [model.node.kind, model.locator?.format == null ? null : capital(model.locator.format)]
+              .filter((part) => part !== null)
+              .join(" · ");
 
   const drawableIncoming =
     model?.incoming.some((link) => link.relation === LINKS_TO && link.collection != null) ?? false;
@@ -906,6 +925,8 @@ export function WaterInspector(props: WaterInspectorProps) {
                         ) : (
                           <FolderOpen className="size-5" />
                         )
+                      ) : page !== null ? (
+                        <PageIcon className="size-5" />
                       ) : (
                         <FileText className="size-5" />
                       )}
@@ -1023,6 +1044,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </div>
                     </>
                   )}
+                  {page !== null && PageFacts !== null && <PageFacts at={page} />}
                   <NodeTimes times={model.times} />
                 </div>
 

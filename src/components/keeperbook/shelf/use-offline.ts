@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
+import { OFFLINE_AFTER_MS } from "@/lib/keeperbook/session/link";
 import type { Shelf, ShelfPlace } from "@/lib/keeperbook/shelf";
-
-/** A start and a change of network pass by without a word. */
-export const OFFLINE_AFTER_MS = 3_000;
 
 /** Whether the drive's server has been out of reach for a moment: the shelf shows what this device holds. */
 export function useOffline(shelf: Shelf, place: ShelfPlace | null): boolean {

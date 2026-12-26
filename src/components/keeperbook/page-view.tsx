@@ -16,10 +16,15 @@ import {
 import type { PageSession } from "@/lib/keeperbook/types";
 import { useAccountStore } from "@/lib/stores/account";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
+import type { FileFrame } from "@/lib/viewers/file-frame";
+import type { ViewerProps } from "@/lib/viewers/types";
 import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
-import { keeperbookShelf, placeOfEntry } from "./shelf-host";
+import { placeOfEntry } from "./place-of-entry";
+import { openMade } from "./river/made-page";
+import { keeperbookShelf } from "./shelf-host";
+import { newPagePlace, useNewPagePlace } from "./use-new-page-place";
 import { usePageSession } from "./use-page-session";
 
 export type PageViewProps = {
@@ -31,6 +36,10 @@ export type PageViewProps = {
   readonly readOnly?: boolean;
   /** The page is only shown here, whoever may write in it elsewhere: nothing is made of it or beside it. */
   readonly shown?: boolean;
+  /** The frame of an opened file, which has the heading and the bar. */
+  readonly fileFrame?: FileFrame;
+  /** Told what has to be asked before the page goes. */
+  readonly onHolds?: ViewerProps["onHolds"];
 } & ({ readonly session: PageSession } | { readonly location: PagePlace });
 
 export function PageView(props: PageViewProps) {
@@ -43,16 +52,27 @@ export function PageView(props: PageViewProps) {
   );
   if (location === null) {
     const { session } = props as { session: PageSession };
-    return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;
+    return (
+      <Page
+        session={session}
+        location={null}
+        reading
+        onBack={props.onBack}
+        onOpen={setOther}
+        fileFrame={props.fileFrame}
+      />
+    );
   }
   if (opening.kind === "open") {
     return (
       <Page
         session={opening.session}
         location={location}
+        reading={props.shown}
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
-        shown={props.shown}
+        fileFrame={props.fileFrame}
+        onHolds={props.onHolds}
       />
     );
   }
@@ -96,16 +116,21 @@ function notebookOf(path: string): string | null {
 function Page({
   session,
   location,
+  reading = false,
   onBack,
   onOpen,
-  shown = false,
+  fileFrame,
+  onHolds,
 }: {
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
   location: PagePlace | null;
+  /** It is only shown, here or because it is an older version: it has no tools, and nothing is made of it. */
+  reading?: boolean;
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
-  shown?: boolean;
+  fileFrame?: FileFrame;
+  onHolds?: ViewerProps["onHolds"];
 }) {
   const account = useAccountStore((state) => state.vm.id);
   const handle = useRef<PageHandle | null>(null);
@@ -119,6 +144,8 @@ function Page({
     server === undefined || domain === undefined || at === null
       ? null
       : { server, domain, drive: at.drive };
+
+  const beside = useNewPagePlace(reading ? null : place, () => lies()?.path);
 
   // A copy may go to another page of the same account and domain, and nowhere else (INV-2).
   const clipboard = useMemo((): PageClipboard | null => {
@@ -138,10 +165,30 @@ function Page({
     return () => setWithin(null);
   }, [onBack]);
 
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
   // Written on while the other one was made, this page is asked once more. One that was left meanwhile opens nothing.
   const show = useCallback(
-    async (made: PageEntry) => handle.current?.leave(() => onOpen(placeOfEntry(made))),
-    [onOpen],
+    async (made: PageEntry) =>
+      handle.current?.leave(() => {
+        // The path, the heading and the way back are the frame's, so it opens the file, by the entry the drive gives it.
+        if (fileFrame === undefined) return onOpen(placeOfEntry(made));
+        return openMade(placeOfEntry(made), {
+          gone: () => !shown.current,
+          open: ({ server, domain, entryId }) => {
+            const { drive, path } = made;
+            const name = path.slice(path.lastIndexOf("/") + 1);
+            fileFrame.openFile({ server, domain, drive, entryId, name });
+          },
+        });
+      }),
+    [onOpen, fileFrame],
   );
   const nowhere = () =>
     Promise.reject(new ShelfFailure("no_drive", "Choose a drive to start writing."));
@@ -155,21 +202,26 @@ function Page({
           notebookName={at === null ? null : notebookOf(at.path)}
           account={account ?? undefined}
           onClose={onBack}
+          fileFrame={fileFrame}
+          reading={reading}
+          onHolds={onHolds}
           onNewPage={
-            shown
+            beside === null || reading
               ? undefined
               : async ({ template, title }) => {
-                  const path = lies()?.path;
-                  if (place === null || path === undefined) return nowhere();
                   const shelf = keeperbookShelf();
-                  const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-                  const books = await shelf.notebooks(place);
-                  const notebook = books.find((one) => one.path === folder) ?? null;
-                  await show(await shelf.createPage(place, notebook, template, title ?? undefined));
+                  // The right may have gone since it was offered.
+                  const now = await newPagePlace(shelf, beside.place, lies()?.path ?? "");
+                  if (now === null) {
+                    throw new ShelfFailure("failed", "You can only read this notebook.");
+                  }
+                  const { place, notebook } = now;
+                  const name = title ?? undefined;
+                  await show(await shelf.createPage(notebook ?? place, notebook, template, name));
                 }
           }
           onRename={
-            place === null || at === null
+            place === null || at === null || reading
               ? undefined
               : async (title, over) => {
                   const path = lies()?.path ?? at.path;
@@ -190,7 +242,7 @@ function Page({
                 }
           }
           onSaveCopy={
-            shown || place === null
+            place === null || reading
               ? undefined
               : async () => {
                   const { title } = session.model.doc.meta;

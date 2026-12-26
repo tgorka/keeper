@@ -99,6 +99,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "docked conversation view over AG-UI, loaded only when a file's chat opens (CV/AD-3, CV/AD-8)",
   },
+  {
+    name: "Keeperbook's session",
+    module: /\/src\/lib\/keeperbook\/(session\/made|page-model)\.ts$/,
+    reason:
+      "what Keeperbook's own view keeps, reads and sends pages with; the map's parts share it",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
@@ -141,6 +147,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).
   /\/src\/components\/workspace\/(file-workspace|open-file-workspace|file-rooms-aside)\.tsx$/,
+  // What Keeperbook draws on the map (story 3.4): a page's preview and facts, a notebook's bar and shelf.
+  /\/src\/components\/keeperbook\/river\/(page-preview|page-facts|notebook-on-stone|notebook-shelf)\.tsx$/,
 ];
 
 const KB = 1024;

@@ -5,7 +5,7 @@
  * `after`, and watch ticks (E02-REQ-27 … E02-REQ-29).
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphFindInput, GraphRiverInput } from "@/lib/core/gen/operations";
 import type { DesktopVm } from "@/lib/ipc/client";
@@ -16,8 +16,11 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
+import { FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
 import { MAX_MOUNTED } from "./virtual-list";
+
+beforeAll(() => FACE_FILTER.load());
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport(options);

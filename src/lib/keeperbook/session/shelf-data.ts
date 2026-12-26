@@ -33,6 +33,8 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
+import { type FollowLink, followStatus } from "./link";
+import { pageMap } from "./on-the-map";
 import {
   editedHere,
   onPagesChanged,
@@ -54,7 +56,6 @@ import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
 import { type Owner, onPrincipal, ownerNow } from "./principal";
 import { type FileText, recovered } from "./recover";
-import { type FollowLink, followStatus } from "./send-waiting";
 
 export const FIRST_NOTEBOOK = "My notebook";
 export const FIRST_TEMPLATE: PageTemplate = "dots";
@@ -79,14 +80,13 @@ export interface ShelfOptions {
   readonly locks?: JournalLocks;
   /** The account at work, `null` for nobody. */
   readonly principal?: () => string | null;
-  /** Which domains are connected; keeper's own status, unless given. */
-  readonly follow?: FollowLink;
   readonly reads?: CacheReads;
   readonly roots?: () => Promise<readonly DriveRoot[]>;
   readonly createModel?: (text: string) => PageModel;
   readonly newText?: (page: { title: string; template: PageTemplate }) => string;
   /** Where the last notebook and ruling are remembered; `null` for nowhere. */
   readonly memory?: Pick<Storage, "getItem" | "setItem"> | null;
+  readonly follow?: FollowLink;
 }
 
 async function shellRoots(): Promise<readonly DriveRoot[]> {
@@ -167,6 +167,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   const locks = options.locks ?? journalLocks();
   const roots = options.roots ?? shellRoots;
   const memory = options.memory === undefined ? localMemory() : options.memory;
+  const map = pageMap(client, options.follow);
   /** For whom an act is done, from its beginning to its end, and the drive as it is asked for them alone. */
   const begun = (): Own => {
     const owner = ownerNow(options.principal);
@@ -202,6 +203,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
+      follow: options.follow,
     });
 
   const remember = (key: string, value: string): void => {
@@ -341,6 +343,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         revision: head === undefined ? revision : `${revision}+${head.changedMs}`,
         state: head === undefined && !waiting.has(file.id) ? "saved" : "unsaved",
         conflictCopy: isConflictCopy(file.name),
+        nodeId: file.node?.lifecycle === "active" ? file.node.id : null,
       };
     };
     try {
@@ -350,10 +353,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const listed = await Promise.all(
         folders.map((path) => own.files(place).list({ drive, path })),
       );
-      const found = listed
+      const files = listed
         .flatMap((one) => one ?? [])
-        .filter((one) => !one.dir && isPageName(one.name))
-        .map(entry);
+        .filter((one) => !one.dir && isPageName(one.name));
+      // The computer that meets a page without a node adds it: a tablet has no map to put it on.
+      if (books.some((one) => one.writable)) void map.met(place, files);
+      const found = files.map(entry);
       const [paths, ids] = [found.map((one) => one.path), found.map((one) => one.id)];
       for (const { unborn, gone, place: lies, entryId, title, changedMs } of unsent) {
         // What no folder has: a page still to be made, or one that was deleted while work of it was here.
@@ -474,6 +479,28 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       if (stat !== null && text !== null) file = { ...stat, text };
     }
     return recovered(file, kept)?.text ?? null;
+  }
+
+  /** The page without asking the network, not even for a newer one. */
+  async function pageHere(
+    own: Own,
+    page: Pick<PageEntry, "server" | "domain" | "id">,
+  ): Promise<string | null> {
+    const id = presentId(page, page.id, own.principal);
+    const open = await openedText(page, id, own.principal);
+    if (open !== null) return open;
+    const kept = await journalsOf(own, { ...page, drive: "" }, id).catch(orNull(logShelf));
+    // With work that waits here, the page is as it was when that was done.
+    const waiting = kept === null ? null : recovered(null, kept);
+    if (waiting !== null) return waiting.text;
+    try {
+      return await own.files(page).text(id);
+    } catch (error: unknown) {
+      const refusal = refusalOf(error);
+      // "Not cached" is an answer, not a failure.
+      if (refusal.kind !== "offline") logShelf(refusal);
+      return null;
+    }
   }
 
   /** A picture of a page as this device has it: waiting beside its journal, or in the cache. */
@@ -733,6 +760,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     notes: act(notes),
     pageText: act(pageText),
     pageImage: act(pageImage),
+    pageHere: act(pageHere),
     noteText: act((own, note: OrdinaryNote) => textOf(own, note, note.id)),
     createNotebook: act(createNotebook),
     createPage: act(createPage),
