@@ -546,9 +546,8 @@ function JourneyMap(
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
   const showPins = props.pins !== undefined;
-  const drawn = place?.face.draw && feature;
-  const writing = useMemo(() => {
-    const layout =
+  const layout = useMemo(
+    () =>
       measured &&
       writingLayout(
         measured,
@@ -556,9 +555,11 @@ function JourneyMap(
         bottomReserve,
         filled.split(",").map((up) => up === "true"),
         showPins,
-      );
-    return drawn && layout ? drawn.wide(layout, size) : layout;
-  }, [measured, size, id, bottomReserve, filled, showPins, drawn]);
+      ),
+    [measured, id, bottomReserve, filled, showPins],
+  );
+  // The same one for as long as that is.
+  const writing = place?.face.draw && layout && feature ? feature.wide(layout, size) : layout;
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -2556,7 +2557,7 @@ export default function RiverView({
       });
     }
   };
-  useRequestedPlace(places.byId, goPlace, detached, walk.landing, !frame);
+  useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -2674,11 +2675,9 @@ export default function RiverView({
     if (places.doc === null || frame === null || atlas === null) return null;
     if (keptHere !== null)
       return { pin: { kind: "search", id: keptHere.id }, title: keptHere.name };
-    if (standing) return null;
+    if (standing || placeHere?.face.draw) return null;
     if (placeHere !== null)
-      return placeHere.face.draw
-        ? null
-        : { pin: { kind: "place", id: placeHere.id }, title: placeHere.title };
+      return { pin: { kind: "place", id: placeHere.id }, title: placeHere.title };
     const picked = rowToo ? (selection?.node ?? null) : null;
     if (picked !== null) return pinOf(picked);
     if (places.inFolder !== null) {
@@ -2801,7 +2800,7 @@ export default function RiverView({
   // comes after the map (`talk/talk-host.tsx`).
   const companion = places.byId.get("companion");
   const talkPort =
-    companion !== undefined && companion.reading.unknown !== "yet" && !placeHere?.face.draw
+    !placeHere?.face.draw && companion !== undefined && companion.reading.unknown !== "yet"
       ? shell?.talk
       : undefined;
   const before =

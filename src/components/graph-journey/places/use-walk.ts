@@ -17,6 +17,7 @@ import type { River } from "../use-river";
 import type { KeptPlace } from "./place-stone";
 import { type UseVisits, useVisits } from "./use-visits";
 import {
+  drawnAt,
   type KeptFile,
   type KeptRow,
   leave as leaveFrom,
@@ -240,7 +241,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     view.setFilterOpen(visit.filter?.open ?? false);
     leavingPlace.current = false;
     const { stand } = visit;
-    if (stand.at === "place") {
+    // Another place comes a moment after the map. What a drawn face showed is there now, or has gone.
+    if (stand.at === "place" && (drawnAt(visit) === undefined || view.placeIsHere(stand.id))) {
       const { id, onlyFresh, kept = null } = stand;
       view.placeKept.current = kept;
       setStanding({ id, onlyFresh });
@@ -328,16 +330,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     if (before === null) return;
     // Another person's drives, or fewer: their titles are not offered here.
     if (before.drives !== now.current.view.drives) now.current.visits.clear();
-    else if (resume) {
-      const { here } = before;
-      const { stand } = here;
-      // Another place comes a moment after the map. What a drawn face showed is there, or has gone.
-      const gone =
-        stand.at === "place" &&
-        stand.kept?.at !== undefined &&
-        !now.current.view.placeIsHere(stand.id);
-      void go(gone ? { ...here, stand: { at: "map" } } : here, true);
-    }
+    else if (resume) void go(before.here, true);
   }, [before, resume, frame, go]);
   const at = keep?.at;
   const client = keep?.client;

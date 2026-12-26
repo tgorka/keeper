@@ -110,13 +110,13 @@ describe("useRequestedPlace", () => {
     const landing = { current: "a visit" as string | null };
     requestRiverPlace(COMPANION_PLACE_ID);
     const { rerender } = renderHook(
-      ({ waits }) => useRequestedPlace(places, go, false, landing, waits),
-      { initialProps: { waits: true } },
+      ({ drawn }) => useRequestedPlace(places, go, false, drawn ? landing : null),
+      { initialProps: { drawn: false } },
     );
-    rerender({ waits: false });
+    rerender({ drawn: true });
     expect(go).not.toHaveBeenCalled();
     landing.current = null;
-    rerender({ waits: false });
+    rerender({ drawn: true });
     expect(go).toHaveBeenCalledOnce();
   });
 

@@ -134,28 +134,28 @@ registerLegacySessionsRedirect(() => {
   }
 });
 
+const LANDED = { current: null };
+
 /**
  * Follow requested places in the main river window once each requested place is published. `landing`: the
  * step the map is on its way with, as one that is mounted anew goes back to where it was left; what is asked
- * for waits for that, or the way back would take its place.
+ * for waits for that, or the way back would take its place. `null`: the map has drawn no frame yet.
  * Each is answered once, whichever map does it: one that is mounted later stands where it was left.
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
   goPlace: (id: string) => unknown,
   detached: boolean,
-  landing?: { readonly current: unknown },
-  /** It has drawn no frame yet. */
-  waits = false,
+  landing: { readonly current: unknown } | null = LANDED,
 ): void {
   const goPlaceRef = useRef(goPlace);
   goPlaceRef.current = goPlace;
 
   // At every drawing: the map says nothing else when it has come.
   useEffect(() => {
-    if (detached || waits) return;
+    if (detached || landing === null) return;
     const tryOpen = () => {
-      if (landing != null && landing.current !== null) return;
+      if (landing.current !== null) return;
       const { placeId, seq } = requestedPlaceStore.getState();
       if (placeId === null || !placesById.has(placeId)) return;
       requestedPlaceStore.setState({ placeId: null, seq });

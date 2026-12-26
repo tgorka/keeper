@@ -742,6 +742,15 @@ export function wide(
   layout: WritingLayout,
   size: { width: number; height: number },
 ): WritingLayout {
+  const made = WIDE.get(layout) ?? widened(layout, size);
+  WIDE.set(layout, made);
+  return made;
+}
+
+/** One for each layout, which is another one with each size: the map asks at every drawing. */
+const WIDE = new WeakMap<WritingLayout, WritingLayout>();
+
+function widened(layout: WritingLayout, size: { width: number; height: number }): WritingLayout {
   const { river, side, parent, house } = layout;
   const room = stoneRoom(size, house.left + LIGHT_PX);
   // An Inspector takes of the height too.
