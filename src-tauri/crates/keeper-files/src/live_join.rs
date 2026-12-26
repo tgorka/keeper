@@ -266,6 +266,16 @@ impl Files {
             let Some((_, draft)) = left.first() else {
                 continue;
             };
+            // The file is gone, and nobody opens it any more: its words come back beside it.
+            let gone = |entry: keeper_files_api::rows::Entry| {
+                entry.lifecycle != keeper_files_api::rows::Lifecycle::Live
+            };
+            if self.entry(&found.entry_id)?.is_some_and(gone) {
+                for (place, draft) in &left {
+                    drafts.set_aside(place, draft)?;
+                }
+                continue;
+            }
             let mut on_the_way = false;
             for commit in left.iter().flat_map(|(_, draft)| &draft.commits) {
                 on_the_way |= self.source.replica.delivery(commit)? == Delivery::Pending;

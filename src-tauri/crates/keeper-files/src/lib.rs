@@ -299,9 +299,10 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
-    /// How often this process has left the domain ([`local::leave`]). Whoever keeps something of it
-    /// on the disk stops when this moves: the mark in the store goes with the next opening.
-    pub(crate) departures: std::sync::atomic::AtomicU64,
+    /// How often this process has left the domain ([`local::leave`]), held for the moment of a
+    /// write into its state ([`Membership::write`]) and while that state is taken away. Never while
+    /// anybody is asked over the network.
+    pub(crate) departures: Mutex<u64>,
     /// True while a non-blocking read-triggered background flush is scheduled or
     /// running for this layout so concurrent reads never spawn duplicate tasks.
     #[cfg(feature = "module")]
@@ -319,6 +320,44 @@ pub(crate) struct LayoutLocks {
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
+/// The time a domain was held from one joining to the next leaving, as whoever began in it knows it.
+/// The mark in the store alone does not tell: it goes with the next opening.
+#[derive(Clone)]
+pub(crate) struct Membership {
+    locks: Arc<LayoutLocks>,
+    departures: u64,
+}
+
+impl std::fmt::Debug for Membership {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Membership({})", self.departures)
+    }
+}
+
+impl Membership {
+    pub(crate) fn now(locks: &Arc<LayoutLocks>) -> Self {
+        let departures = *locks
+            .departures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self {
+            locks: Arc::clone(locks),
+            departures,
+        }
+    }
+
+    /// `write` into the domain's state, unless the domain was left since: not between its look and
+    /// its end either. `None`: it was left, and nothing was written.
+    pub(crate) fn write<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let departures = self
+            .locks
+            .departures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (*departures == self.departures).then(write)
+    }
+}
+
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<LayoutLocks>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -330,7 +369,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
-                departures: std::sync::atomic::AtomicU64::new(0),
+                departures: Mutex::new(0),
                 #[cfg(feature = "module")]
                 bg_flush: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "module")]
@@ -396,13 +435,14 @@ impl Files {
         if local.left()?.is_some() {
             let _ = local.clear_left()?;
         }
+        let locks = layout_locks(&layout.local_db);
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
                 domain: source.database.clone(),
             },
             cache: Cache::open(&layout.cache_dir)?,
-            queue: Queue::new(layout.queue_file.clone()),
+            queue: Queue::new(layout.queue_file.clone()).of(Membership::now(&locks)),
             local: Arc::new(local),
             layout: layout.clone(),
             source,
@@ -412,7 +452,7 @@ impl Files {
             fetch_budget: None,
             cache_ceiling: None,
             marks: None,
-            locks: layout_locks(&layout.local_db),
+            locks,
             facts: facts::shipped(),
             logs_hidden: false,
             #[cfg(test)]

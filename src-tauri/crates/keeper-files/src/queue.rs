@@ -133,12 +133,24 @@ impl Pending {
 #[derive(Debug, Clone)]
 pub struct Queue {
     file: PathBuf,
+    membership: Option<crate::Membership>,
 }
 
 impl Queue {
     #[must_use]
     pub fn new(file: PathBuf) -> Self {
-        Self { file }
+        Self {
+            file,
+            membership: None,
+        }
+    }
+
+    /// Written only as long as the domain is held: what waited when it was left goes nowhere, also
+    /// not when the domain is joined again.
+    #[must_use]
+    pub(crate) fn of(mut self, membership: crate::Membership) -> Self {
+        self.membership = Some(membership);
+        self
     }
 
     /// Kept beside the queue, including offline, and isolated from other requests
@@ -170,10 +182,22 @@ impl Queue {
     }
 
     /// Replace the queue with `pending`, durably.
+    ///
+    /// # Errors
+    /// [`FilesError::Storage`], also when the domain was left since this began.
     pub fn save<'a>(
         &self,
         pending: impl IntoIterator<Item = &'a Pending>,
     ) -> Result<(), FilesError> {
+        match &self.membership {
+            Some(membership) => membership
+                .write(|| self.write(pending))
+                .unwrap_or_else(|| Err(FilesError::Storage("queue: the domain was left".into()))),
+            None => self.write(pending),
+        }
+    }
+
+    fn write<'a>(&self, pending: impl IntoIterator<Item = &'a Pending>) -> Result<(), FilesError> {
         let fail = |error: std::io::Error| FilesError::storage("queue", &error);
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;

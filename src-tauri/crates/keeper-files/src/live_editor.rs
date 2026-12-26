@@ -2623,18 +2623,20 @@ impl LiveSession {
             Vec::new()
         };
         self.drafts = Some(drafts);
-        // One goes on, and of several the one that has the others in it, or else the last.
-        let letters: Vec<_> = left
-            .iter()
-            .map(|(_, draft)| draft.letters().unwrap_or_default())
-            .collect();
-        let has_all = |n: &usize| letters.iter().all(|other| letters[*n].has(other));
+        // One goes on, and of several the one that has the others in it, or else the last. One whose
+        // document cannot be read is in none.
+        let letters: Vec<_> = left.iter().map(|(_, draft)| draft.letters()).collect();
+        let has = |one: usize, other: usize| match (&letters[one], &letters[other]) {
+            (Some(one), Some(other)) => one.has(other),
+            _ => false,
+        };
+        let has_all = |one: &usize| (0..left.len()).all(|other| *one == other || has(*one, other));
         let goes_on = (0..left.len()).find(has_all).unwrap_or(0);
-        for (n, (place, _)) in left.iter().enumerate() {
-            if n != goes_on && letters[goes_on].has(&letters[n]) {
+        for (n, (place, draft)) in left.iter().enumerate() {
+            if n != goes_on && has(goes_on, n) {
                 LiveDrafts::remove(place);
             } else if n != goes_on {
-                self.set_aside(place);
+                self.set_aside(place, draft);
             }
         }
         if goes_on < left.len() {
@@ -2645,7 +2647,7 @@ impl LiveSession {
                 Taken::DoesNotFit => self.draft_place = None,
                 Taken::Doubtful => {
                     self.draft_place = None;
-                    self.set_aside(&place);
+                    self.set_aside(&place, &draft);
                 }
             }
         }
@@ -2655,8 +2657,12 @@ impl LiveSession {
         }
     }
 
-    fn set_aside(&self, place: &Path) {
-        if let Err(error) = LiveDrafts::set_aside(place) {
+    fn set_aside(&self, place: &Path, draft: &LiveDraft) {
+        let aside = self
+            .drafts
+            .as_ref()
+            .map_or(Ok(()), |drafts| drafts.set_aside(place, draft).map(drop));
+        if let Err(error) = aside {
             tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not set aside");
         }
     }
@@ -2710,7 +2716,7 @@ impl LiveSession {
                 .ok()
                 .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok());
             let current = self.doc.text();
-            let splices = if draft.ground_is_sure {
+            let splices = if draft.ground_is_sure && old.is_some() {
                 self.carried(&self.doc, &draft.synced_text, &draft.sent(), &draft.text)
             } else if draft.text == current {
                 Vec::new()

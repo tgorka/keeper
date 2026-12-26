@@ -452,11 +452,14 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
         return Ok(());
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
-    store.mark_left()?;
-    // Before anything goes: what is written from here on is taken away by its writer.
-    crate::layout_locks(&layout.local_db)
+    let locks = crate::layout_locks(&layout.local_db);
+    // Until all of it is gone nobody writes into it, and nobody who began before does later.
+    let mut departures = locks
         .departures
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.mark_left()?;
+    *departures += 1;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
     remove_tree(&layout.live_drafts_dir())?;

@@ -597,7 +597,7 @@ impl Files {
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
-            let report = self.commit(pending, false, Relies::Nothing)?;
+            let report = self.commit_waiting(pending)?;
             self.record_accepted(&report)?;
             let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
@@ -606,6 +606,37 @@ impl Files {
             }
         }
         Ok(reports)
+    }
+
+    /// [`Files::commit`] of a put that waited. A conflict copy that is refused, by the store as by
+    /// the server, waits on by itself, and stops none behind it.
+    fn commit_waiting(&self, pending: Pending) -> Result<PutReport, FilesError> {
+        let (request_id, entry_id) = (pending.request_id.clone(), pending.entry_id().to_owned());
+        let copy = pending.conflict_of.is_some();
+        let error = match self.commit(pending, false, Relies::Nothing) {
+            Err(error) if copy => error,
+            answer => return answer,
+        };
+        // As far as it came: what of it is in the store already is known there.
+        let Some(waiting) = self.queue.load()?.into_iter().find(|put| {
+            put.request_id == request_id
+                || (put.conflict_of.is_some() && put.entry_id() == entry_id)
+        }) else {
+            return Err(error);
+        };
+        let report = PutReport {
+            request_id,
+            entry_id,
+            content_id: waiting.content_id.clone(),
+            size: waiting.size,
+            outcome: PutOutcome::Queued,
+            bytes_sent: 0,
+            parts_sent: 0,
+            parts_skipped: 0,
+            held: false,
+            revision: None,
+        };
+        self.keep_refused(waiting, report, error.to_string())
     }
 
     /// Claim the single background flush slot for this domain without blocking.
@@ -714,7 +745,7 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
-            let report = self.commit(pending, false, Relies::Nothing)?;
+            let report = self.commit_waiting(pending)?;
             self.record_accepted(&report)?;
             if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
                 break;
@@ -789,7 +820,7 @@ impl Files {
     /// Whether `pending` writes into its drive's `temp`, as the manifest
     /// holds its place now: the folder may have been renamed or moved since
     /// the put was planned. A place whose rows make no path is not known to.
-    fn goes_into_temp(&self, pending: &Pending) -> Result<bool, FilesError> {
+    pub(crate) fn goes_into_temp(&self, pending: &Pending) -> Result<bool, FilesError> {
         let (parent_id, name) = pending.place();
         let written = match &pending.op {
             PendingOp::Replace { entry_id, .. } => self.entry(entry_id)?,
@@ -1126,7 +1157,16 @@ impl Files {
     /// against the folder's live children, `None` from it being this put's
     /// refusal. Deleted on the server: a change beats a delete, so a new
     /// entry at the original's own name and folder.
-    pub(crate) fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
+    fn conflict_copy(&self, pending: &Pending) -> Result<Pending, FilesError> {
+        self.conflict_copy_among(pending, &[])
+    }
+
+    /// [`Files::conflict_copy`], whose name none of `queued` has either.
+    pub(crate) fn conflict_copy_among(
+        &self,
+        pending: &Pending,
+        queued: &[Pending],
+    ) -> Result<Pending, FilesError> {
         let (planned_parent, planned_name) = pending.place();
         let original_id = pending
             .conflict_of
@@ -1163,9 +1203,18 @@ impl Files {
                     .children(&parent_id)?
                     .into_iter()
                     .map(|child| child.name_fold)
+                    .chain(queued.iter().filter_map(|other| match &other.op {
+                        PendingOp::Create {
+                            parent_id: at,
+                            name,
+                            ..
+                        } if *at == parent_id => Some(keeper_files_api::names::fold(name)),
+                        _ => None,
+                    }))
                     .collect();
+                let short = keeper_files_api::names::with_room_for_a_copy(&base, device);
                 let name =
-                    keeper_files_api::names::conflict_copy_name(&base, &stamp, device, &taken)
+                    keeper_files_api::names::conflict_copy_name(&short, &stamp, device, &taken)
                         .ok_or_else(|| {
                             FilesError::Storage(format!("no free conflict name for {base}"))
                         })?;
@@ -1176,7 +1225,11 @@ impl Files {
             request_id: ulid::Ulid::new().to_string(),
             drive: pending.drive.clone(),
             op: PendingOp::Create {
-                entry_id: ulid::Ulid::new().to_string(),
+                // A copy that was refused its name is the same copy under another.
+                entry_id: match (&pending.conflict_of, &pending.op) {
+                    (Some(_), PendingOp::Create { entry_id, .. }) => entry_id.clone(),
+                    _ => ulid::Ulid::new().to_string(),
+                },
                 parent_id,
                 name,
             },
