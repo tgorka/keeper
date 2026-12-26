@@ -11,6 +11,8 @@ import { asks, type KeptFile } from "../places/visits";
 import type { SearchQuestion } from "../search-question";
 
 export interface OpenLeaf extends KeptOpenLeaf {
+  /** Its row in the list it was opened from, which has the focus again when it is closed. */
+  row: string | null;
   /** What had the focus when it was opened. */
   returnTo: HTMLElement | null;
   /** The question of the answer it was opened from: it stands over that answer and under any other. */
@@ -66,7 +68,7 @@ export interface OpenFileState {
 export function useOpenFile(detached: boolean): OpenFileState {
   const [leaf, setLeaf] = useState<OpenLeaf | null>(() => {
     const kept = detached ? null : leafDraftsStore.getState().restorableOpenLeaf();
-    return kept && { ...kept, returnTo: null, over: null, step: false };
+    return kept && { ...kept, row: null, returnTo: null, over: null, step: false };
   });
   const [wanted, want] = useState<FileRoom>("stone");
   const [face, setFace] = useState<FileFace | null>(null);
@@ -121,8 +123,8 @@ export function walkFile({ leaf, open, leave }: OpenFileState, shown: boolean) {
   return {
     file: (under: boolean): KeptFile | null => {
       if (leaf === null || !leaf.step || !(under || shown)) return null;
-      const { node, place, path, over } = leaf;
-      return { node, place, path, over };
+      const { node, place, path, over, row } = leaf;
+      return { node, place, path, over, row };
     },
     openFile: (kept: KeptFile | null) => {
       if (kept === null) {

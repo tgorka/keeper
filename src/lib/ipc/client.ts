@@ -31,6 +31,7 @@ import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DeviceFactsVm } from "./gen/DeviceFactsVm";
 import type { DeviceSourceAnswerVm } from "./gen/DeviceSourceAnswerVm";
+import type { DeviceWarningKind } from "./gen/DeviceWarningKind";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
@@ -3819,6 +3820,15 @@ export async function firstRunSetupSkippedSet(skipped: boolean): Promise<void> {
   await invoke<void>("first_run_setup_skipped_set", { skipped });
 }
 
+/**
+ * Whether first-run setup has nothing left to do here, so neither a start nor a link opens it: the
+ * person skipped it for good, is signed in to an organisation account, or has paired this device.
+ * Read from what the device holds, without the network.
+ */
+export async function firstRunSetupDone(): Promise<boolean> {
+  return await invoke<boolean>("first_run_setup_done");
+}
+
 /** Which primary view keeper starts on when the person has not moved yet (`ui.start_view`). */
 export type StartView = "journey" | "inbox" | "home" | "agents";
 
@@ -7520,6 +7530,14 @@ export async function deviceSourceSync(): Promise<string | null> {
 /** Whether that device is synced by itself: why the switch was not kept, or `null`. */
 export async function deviceSourceAutomatic(on: boolean): Promise<string | null> {
   return await invoke<string | null>("device_source_automatic", { on });
+}
+
+/** The person has seen that device's warning `kind` of `atMs`: why that was not kept, or `null`. */
+export async function deviceSourceSeen(
+  kind: DeviceWarningKind,
+  atMs: number,
+): Promise<string | null> {
+  return await invoke<string | null>("device_source_seen", { kind, atMs });
 }
 
 /**

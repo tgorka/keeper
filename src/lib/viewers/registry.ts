@@ -111,7 +111,7 @@ const TRANSCRIPT_ENTRY = row({
   writable: true,
 });
 
-const KEEPERBOOK_ENTRY = row({
+export const KEEPERBOOK_ENTRY = row({
   viewer: "keeperbook-page",
   format: "keeperbook-page",
   label: "Keeperbook page",

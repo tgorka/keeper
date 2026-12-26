@@ -47,6 +47,21 @@ async fn file_icons_use_only_live_file_references_in_the_hits_domain() {
         hit(serde_json::from_value(result).expect("page")),
         Some("pdf".into())
     );
+    // A page of Keeperbook and a conflict copy of one: the row says no name, so this says it.
+    for page in [
+        "Ridge.page.html",
+        "RIDGE.PAGE.HTML",
+        "Ridge.page.sync-conflict-20261225-101112-tablet.html",
+    ] {
+        w.replica
+            .mutate(vec![entry(page, DB, "live")])
+            .expect("a page");
+        assert_eq!(hit(w.found(input.clone()).await), Some("page".into()));
+    }
+    w.replica
+        .mutate(vec![entry("Ridge.html", DB, "live")])
+        .expect("a web page");
+    assert_eq!(hit(w.found(input.clone()).await), Some("html".into()));
     for row in [
         entry(".hidden", DB, "live"),
         entry("report.bad suffix", DB, "live"),

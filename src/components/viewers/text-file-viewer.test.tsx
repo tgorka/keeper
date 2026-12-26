@@ -32,6 +32,7 @@ import type {
   SettingsPublicationVm,
   TextFileVm,
 } from "@/lib/ipc/client";
+import { newPageText } from "@/lib/keeperbook/format";
 import { withRangeRects } from "@/test/layout";
 
 const syncReadText = vi.fn<(profileId: string, subpath: string) => Promise<TextFileVm>>();
@@ -47,6 +48,9 @@ const settingsPublication =
 const settingsPublish =
   vi.fn<(file: EditedFile, text: string) => Promise<SettingsPublicationVm | null>>();
 
+vi.mock("@/components/keeperbook/page-viewer", () => ({
+  default: ({ file }: { file: ViewerFile }) => <p data-testid="the-page">{file.name}</p>,
+}));
 vi.mock("@/lib/ipc/client", () => ({
   settingsPublication: (file: EditedFile, text: string) => settingsPublication(file, text),
   settingsPublish: (file: EditedFile, text: string) => settingsPublish(file, text),
@@ -324,6 +328,18 @@ describe("the registry's `text` id really mounts this viewer", () => {
     expect(screen.getByText("8080")).toBeInTheDocument();
     // The path arrived as the listing produced it, and nothing was joined.
     expect(syncReadText).toHaveBeenCalledWith("profile-1", "inbox/config.json");
+  });
+
+  it("shows a page that a rename left as plain HTML as a page, under the host's own controls", async () => {
+    syncReadText.mockResolvedValue(
+      vm({ text: newPageText({ title: "South ridge", template: "dots" }) }),
+    );
+    openWithTheHostsRowHandedDown(
+      target({ name: "South ridge.html", relativePath: "South ridge.html" }),
+    );
+    expect(await screen.findByTestId("the-page")).toHaveTextContent("South ridge.html");
+    expect(screen.getByRole("button", { name: FRAME_CONTROL_LABEL })).toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).toBeNull();
   });
 
   it("says it is opening rather than flashing an empty editor", () => {

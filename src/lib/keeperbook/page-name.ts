@@ -1,8 +1,11 @@
-/** What the name of a file says of a page. Nothing here loads the rest of Keeperbook. */
+/**
+ * What the name of a file says of a page. Nothing here loads the rest of Keeperbook: every viewer has it. Giving names is in
+ * `page-naming.ts`, which only those load who do.
+ */
 import { PAGE_SUFFIX } from "./types";
 
 /** A copy keeper kept of a page two versions of which clashed (`keeper-paths`' conflict names). */
-const CONFLICT = /^(.+)\.page\.sync-conflict-[^/]*\.html$/i;
+export const CONFLICT = /^(.+)\.page\.sync-conflict-[^/]*\.html$/i;
 
 export const isConflictCopy = (name: string): boolean => CONFLICT.test(name);
 
@@ -18,20 +21,6 @@ export function pageTitle(name: string): string {
   return isPageName(name) ? name.slice(0, -PAGE_SUFFIX.length) : name;
 }
 
-/** The most a name may have: room for a number, the suffix and a conflict copy's mark in 255 bytes. */
-const NAME_BYTES = 160;
-
-/** `typed` as a file or a folder can be called, `null` where nothing is left of it. */
-export function safeName(typed: string): string | null {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what goes.
-  const plain = typed.replace(/[/\\\u0000-\u001f\u007f\ufffd]+/g, "-").replace(/\s+/g, " ");
-  let name = plain.trim().replace(/^\.+/, "").trim();
-  while (new TextEncoder().encode(name).length > NAME_BYTES) name = [...name].slice(0, -1).join("");
-  name = name.trim();
-  return name === "" || /^-+$/.test(name) ? null : name;
-}
-
-/** As a drive compares names: two that differ in case or Unicode form alone are one. */
-export const foldName = (name: string): string =>
-  // Up first: `Straße` and `STRASSE` are one name to the drive.
-  name.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+/** Whether the HTML `text` is a page of Keeperbook, however its file is called: its first tag says so. */
+export const saysPage = (text: string): boolean =>
+  /<html\b[^>]*\bdata-keeper-page="/.test(text.slice(0, 2048));

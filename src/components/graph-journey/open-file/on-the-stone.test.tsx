@@ -213,6 +213,23 @@ describe("a file on the writing stone", () => {
     expect(river()).toBe(RIVER_IDS.y2026);
   });
 
+  it("goes back to the row of the file, though another was picked when its arrow was pressed", async () => {
+    await atYear();
+    await waitFor(() => expect(row(LIGHT)).not.toBeNull());
+    fireEvent.click(row(LIGHT));
+    act(() => row(LIGHT).focus());
+    // The arrow takes no focus in a webview: it stays on the row picked before.
+    const arrow = row(WALK).closest("[data-index]")?.querySelector(".journey-face-detach");
+    fireEvent.click(arrow as Element);
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(crumbs().pop()).toContain("Harbor walk");
+    pressEscape(box());
+    await waitFor(() => expect(box()).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(row(WALK)));
+    expect(row(WALK)).toHaveAttribute("aria-current", "true");
+    expect(row(LIGHT)).not.toHaveAttribute("aria-current", "true");
+  });
+
   it("opens a file from Connections and returns to that group and member, with no lines over the file", async () => {
     await atYear({}, true);
     const count = await within(list() as HTMLElement).findByRole("button", {

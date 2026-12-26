@@ -141,6 +141,28 @@ fn refusal_backoff(streak: u32) -> Duration {
     Duration::from_secs(1u64 << exponent).min(MAX_REFUSAL_BACKOFF)
 }
 
+/// Whether this device holds a credential for the agents server its settings
+/// name: it was paired, or signed in. Read from the device alone, before the
+/// service has started and without the server; what cannot be read is none.
+/// Blocking (the keychain).
+pub fn paired_here(platform: &dyn Platform) -> bool {
+    let read = || -> Result<bool, CoreError> {
+        let Some(url) = keeper_core::registry::get_agents_server_url(&platform.data_dir()?)? else {
+            return Ok(false);
+        };
+        let Ok(Some(server)) = ServerUrl::parse(&url) else {
+            return Ok(false);
+        };
+        Ok(platform
+            .keychain_get(&keychain_key(&server))?
+            .is_some_and(|stored| serde_json::from_str::<Pairing>(&stored).is_ok()))
+    };
+    read().unwrap_or_else(|error| {
+        tracing::warn!(%error, "whether this device is paired could not be read");
+        false
+    })
+}
+
 /// Why an hq call failed. `Sentence` is shown to the person as it is.
 #[derive(Debug, thiserror::Error)]
 pub enum HqError {

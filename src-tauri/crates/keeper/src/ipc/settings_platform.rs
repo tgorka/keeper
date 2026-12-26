@@ -1129,6 +1129,31 @@ pub fn first_run_setup_skipped_get(state: State<'_, AppState>) -> Result<bool, I
     keeper_core::registry::get_first_run_setup_skipped(&data_dir).map_err(to_ipc_error)
 }
 
+/// Whether first-run setup has nothing left to do on this device, so that
+/// neither a start nor a link opens it (Keeperbook, story 4.2): the person said
+/// so ([`first_run_setup_skipped_get`]), is signed in to an organisation
+/// account, or has paired the device. A Matrix account is not asked for: without
+/// one keeper still holds the person's drives. On every target, from what the
+/// device itself holds, without the network.
+#[tauri::command]
+pub async fn first_run_setup_done(state: State<'_, AppState>) -> Result<bool, IpcError> {
+    let platform = std::sync::Arc::clone(&state.platform);
+    let data_dir = platform.data_dir().map_err(to_ipc_error)?;
+    if keeper_core::registry::get_first_run_setup_skipped(&data_dir).map_err(to_ipc_error)? {
+        return Ok(true);
+    }
+    // Off this thread: the keychain may block, and on Android it answers on the
+    // activity's thread.
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        // The page may ask before the start has read the account and the
+        // settings: whoever comes first reads them, the other waits.
+        crate::install_settings_layers(platform.as_ref());
+        crate::account_ipc::signed_in() || keeper_hq_client::paired_here(platform.as_ref())
+    })
+    .await
+    .unwrap_or(false))
+}
+
 /// Record the answer given in the first-run wizard's skip-confirm (spec *Skipping
 /// setup can stick*). Two-way, unlike the iOS disclosure latch above: the same
 /// checkbox is how setup comes back at startup, so `false` has to be writable.
