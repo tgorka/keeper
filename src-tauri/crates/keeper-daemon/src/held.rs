@@ -2,7 +2,7 @@
 //! keeperbook 4.1): when to bind, what a binding is bound to, and what outlives one.
 //!
 //! Which modules a binding has is not said here: `desktop.rs` binds all of them, `phone.rs` the
-//! files module alone. Both bind again whenever the paired server, the `Hq` or its domains
+//! files module and the graph's map. Both bind again whenever the paired server, the `Hq` or its domains
 //! change ([`DomainsKey`]), so a pairing, a sign-out or a start before the replicas are open
 //! needs no restart. The live files a page has open belong to the core and not to a binding:
 //! each binding only tells them which replicas there are now ([`LiveRegistry::hold`]).

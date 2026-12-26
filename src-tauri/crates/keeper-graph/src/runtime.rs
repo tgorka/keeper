@@ -183,11 +183,16 @@ impl Runtime {
 
     /// The per-spawn recheck (§4.5) and P6c, before any child, staging file
     /// or output exists. A failure invalidates the runtime.
+    // Where no class of worker is, nothing is ever admitted here and what follows is never reached.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        allow(unreachable_code, unused_variables)
+    )]
     pub(crate) fn before_spawn(&self) -> Result<(), QueryError> {
         if self.is_invalidated() {
             return Err(QueryError::Unavailable("runtime.invalidated"));
         }
-        let result = match &self.class {
+        let result: Result<(), QueryError> = match &self.class {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Class::Ledger(verified) => verified
                 .recheck()
