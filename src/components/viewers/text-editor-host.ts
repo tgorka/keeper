@@ -82,7 +82,7 @@ import { logFailure } from "@/lib/failure";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { FormatAction } from "../notes/editor/format-commands";
 import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
-import { applyCodeMirrorExternalContent } from "./minimal-change";
+import { applyCodeMirrorExternalContent, footRoom, holdsPlace } from "./minimal-change";
 
 /**
  * The largest file this surface will edit, in bytes.
@@ -430,6 +430,8 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
       doc: options.content,
       extensions: [
         view.EditorView.lineWrapping,
+        footRoom(view),
+        holdsPlace(view),
         // No capital or correction in a config file (Story 101.3).
         view.EditorView.contentAttributes.of(NO_TEXT_SUBSTITUTION_ATTRIBUTES),
         // A gutter, unlike the note editor. A note is prose and a line number
