@@ -132,6 +132,9 @@ export const RECORDINGS_ROW_DURABILITY_TESTID = "recording-row-durability";
 /** The row's ⋯, which holds its destructive action. */
 export const RECORDINGS_ROW_ACTIONS_LABEL = "More actions";
 
+/** The row's word for one that is nowhere but here; the list's filter says the same. */
+export const RECORDINGS_ROW_LOCAL_LABEL = DURABILITY_LOCAL_LABEL;
+
 /** What one durability word looks like: epic 41's word, and a glyph for it. */
 const DURABILITY_GLYPH: Record<string, { label: string; Icon: LucideIcon }> = {
   local: { label: DURABILITY_LOCAL_LABEL, Icon: HardDrive },
