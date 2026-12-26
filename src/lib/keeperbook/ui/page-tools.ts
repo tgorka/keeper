@@ -1,12 +1,16 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { isPenOnly, onPenOnly, setPenOnly } from "@/lib/pen-only";
+import { setPenOnly } from "@/lib/pen-only";
 import { isPhone } from "@/lib/stores/platform";
 import type { PenPreset, ToolId, ToolState } from "../tools";
 import {
+  changePen,
+  changePreferences,
   MARKER_PRESET,
+  onPreferences,
   type PagePreferences,
+  type PreferenceChange,
+  preferencesOf,
   readPreferences,
-  writePreferences,
 } from "./preferences";
 
 export interface PageToolsState {
@@ -20,12 +24,12 @@ export interface PageToolsState {
   choosePen(slot: number): void;
   /** Changes the pen in use; the slot keeps it. */
   editPen(change: Partial<PenPreset>): void;
-  prefer(change: Partial<PagePreferences>): void;
+  prefer(change: PreferenceChange): void;
   /** A finger draws, or does nothing at all: one switches the other off. */
   setFingerDraws(on: boolean): void;
   setPenOnly(on: boolean): void;
   /**
-   * The preferences are `account`'s from now on, and "Pen only" is taken over as it is set elsewhere, until the returned function is
+   * The preferences are `account`'s from now on, and each is taken over as it is set elsewhere, until the returned function is
    * called.
    */
   follow(account: string): () => void;
@@ -43,24 +47,25 @@ export function createPageTools(whose: string): PageTools {
   /** A phone's finger is its pen, until a real one came or the person switched it off. */
   let fingerIsPen = isPhone();
   return createStore<PageToolsState>((set, get) => {
-    const prefer = (change: Partial<PagePreferences>) => {
-      const preferences = { ...get().preferences, ...change };
-      set({ preferences });
-      writePreferences(account, preferences);
-    };
     const choose = (tool: ToolId) => {
       const { tool: present } = get();
       if (tool !== present) set({ tool, before: present });
     };
-    const takePenOnly = (penOnly: boolean) => {
-      set({
-        fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen),
-        preferences: { ...get().preferences, penOnly },
-      });
+    /** Takes over what is set by now, here or elsewhere. */
+    const take = (preferences: PagePreferences) => {
+      const { preferences: had, fingerDraws } = get();
+      if (preferences === had) return;
+      const { penOnly } = preferences;
+      if (penOnly === had.penOnly) {
+        set({ preferences });
+        return;
+      }
+      set({ preferences, fingerDraws: !penOnly && (fingerDraws || fingerIsPen) });
       // The rail has no "Move page" any more, and a finger moves the page again.
       const { tool, before } = get();
       if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
     };
+    const prefer = (change: PreferenceChange) => take(changePreferences(change, account));
     return {
       tool: "pen",
       before: "pen",
@@ -72,9 +77,8 @@ export function createPageTools(whose: string): PageTools {
         if (get().preferences.pen !== slot) prefer({ pen: slot });
       },
       editPen: (change) => {
-        const { pens, pen } = get().preferences;
-        const next = pens.map((one, i) => (i === pen ? { ...one, ...change } : one));
-        prefer({ pens: [next[0], next[1], next[2]] });
+        // The one the person sees in use here, whichever another window has chosen meanwhile.
+        take(changePen(get().preferences.pen, change, account));
       },
       prefer,
       setFingerDraws: (fingerDraws) => {
@@ -84,19 +88,13 @@ export function createPageTools(whose: string): PageTools {
       },
       setPenOnly: (penOnly) => {
         setPenOnly(penOnly, account);
-        takePenOnly(penOnly);
+        take(preferencesOf(account));
       },
       follow: (now) => {
-        if (now !== account) {
-          account = now;
-          set({ preferences: { ...readPreferences(now), penOnly: get().preferences.penOnly } });
-        }
-        const look = () => {
-          const penOnly = isPenOnly(account);
-          if (penOnly !== get().preferences.penOnly) takePenOnly(penOnly);
-        };
-        look();
-        return onPenOnly(look);
+        account = now;
+        const look = () => take(preferencesOf(account));
+        take(readPreferences(account));
+        return onPreferences(look);
       },
     };
   });

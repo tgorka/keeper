@@ -319,13 +319,18 @@ On a tablet held sideways the map has the whole screen, where that is at least 9
 bar with the way back. Under the breadcrumb are the way to the menu and **New Keeperbook page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
-shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu and **Pen only** are there.
+shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu, **Pen settings** and **Pen only** are there.
 Held upright, or on a smaller screen, the same is **New page** at the end of the bar.
 
 **Pen only** beside it, on a tablet, is for whoever writes with a pen and rests the hand on the glass: fingers and palms then do
 nothing on the stones, the rows and the flags, and the pen presses, scrolls and holds as before. The bars, the menus, the
 dialogs, the light, the pager, a preview's buttons and the Inspector still answer a finger, and so does the switch itself. It is
 the same setting as in Keeperbook, one for each account on this device. A hand beside a pen is refused also while it is off.
+
+**Pen settings** beside it, on a tablet, opens the panel a page opens from its pen: the three pens with their inks and widths,
+Hold for shapes, Left-handed, Hide tools while writing and Pen only. They are the page's own, one set for each account on this
+device: an open page follows at once, and another window with its next focus. **Draw with finger** is on the page's panel alone,
+for it is not kept. A finger always opens and closes the panel; a press beside it only closes it.
 
 ## For whoever adds a feature to it
 

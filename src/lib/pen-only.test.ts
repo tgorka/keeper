@@ -1,7 +1,11 @@
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
-import { readPreferences, writePreferences } from "./keeperbook/ui/preferences";
+import {
+  changePreferences,
+  forgetPreferencesForTest,
+  readPreferences,
+} from "./keeperbook/ui/preferences";
 import { forgetPenOnlyForTest, isPenOnly, onPenOnly, setPenOnly, usePenOnly } from "./pen-only";
 
 beforeEach(() => {
@@ -9,6 +13,7 @@ beforeEach(() => {
     writeCookie(`${pair.split("=")[0].trim()}=; path=/; max-age=0`);
   }
   forgetPenOnlyForTest();
+  forgetPreferencesForTest();
 });
 
 describe("Pen only", () => {
@@ -40,9 +45,9 @@ describe("Pen only", () => {
   });
 
   it("is not brought back by preferences that were read before it changed", () => {
-    const before = readPreferences("mia");
+    readPreferences("mia");
     setPenOnly(true, "mia");
-    writePreferences("mia", { ...before, leftHanded: true });
+    changePreferences({ leftHanded: true }, "mia");
     forgetPenOnlyForTest();
     expect(readPreferences("mia")).toMatchObject({ penOnly: true, leftHanded: true });
   });

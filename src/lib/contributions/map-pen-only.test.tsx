@@ -48,7 +48,11 @@ const say = (target: Element, type: string, more: object) => {
   for (const [key, value] of Object.entries(more)) {
     if (!(key in event)) Object.defineProperty(event, key, { value });
   }
-  return act(() => target.dispatchEvent(event));
+  let went = true;
+  act(() => {
+    went = target.dispatchEvent(event);
+  });
+  return went;
 };
 /** What a browser says of one press of `by`, and whether it may scroll from it. */
 function press(name: string, by: "touch" | "pen", { to = 0, wait = 0, told = true } = {}) {

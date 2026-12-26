@@ -2,7 +2,7 @@
  * What a tablet held sideways has over the map's corner, where the phone shell draws no bar of its own (the owner's
  * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. Where the shell has its bar, held upright or on
  * a smaller screen, the new page is at the end of that. The map stays read only (D-116): the page
- * is made and written in Keeperbook. Beside it is "Pen only" (`map-pen-only.tsx`).
+ * is made and written in Keeperbook. Beside it are the pen's settings and "Pen only" (`map-pen-only.tsx`).
  */
 import { Loader2, Menu, SquarePen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -68,7 +68,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
   const menu = useMenuFocus(wide);
   const shown = useCapabilitiesStore((s) => phoneSurfaceFor("keeperbook", s.capabilities) !== null);
   const mayWrite = useMayWrite((wide || bar !== null) && shown);
-  const penOnly = useMapPenOnly(wide ? "corner" : "bar");
+  const penOnly = useMapPenOnly(wide ? "corner" : "bar", onRefuse);
   const [making, setMaking] = useState(false);
   const here = useRef(true);
   useEffect(() => {

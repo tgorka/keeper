@@ -313,9 +313,9 @@ describe("from the stone to the whole window", () => {
   it("a menu of the writing bar hangs from the same tool there", () => {
     const { frame } = guest();
     press("Pen");
-    expect(screen.getByRole("dialog", { name: "Pen" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Pen settings" })).toBeVisible();
     go(frame, "full");
-    expect(screen.getByRole("dialog", { name: "Pen" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Pen settings" })).toBeVisible();
   });
 
   it("asks for the window to be shown as a board, where there is one to be had", () => {

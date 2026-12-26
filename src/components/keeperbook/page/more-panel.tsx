@@ -1,7 +1,8 @@
-import type { PagePreferences } from "@/lib/keeperbook/ui/preferences";
+import type { PagePreferences, PreferenceChange } from "@/lib/keeperbook/ui/preferences";
 import { PanelItem } from "./chrome-popover";
 import type { HeaderRoom } from "./page-header";
-import { PEN_ONLY, PEN_ONLY_WORDS } from "./rail";
+import { PEN_ONLY } from "./pen-panel";
+import { PEN_ONLY_WORDS } from "./rail";
 
 /** What More does by itself; the same for its panel and for a frame that has the menu. */
 export interface MoreActs {
@@ -11,7 +12,7 @@ export interface MoreActs {
   onTheme(): void;
   onFingerDraws(on: boolean): void;
   onPenOnly(on: boolean): void;
-  onPrefer(change: Partial<PagePreferences>): void;
+  onPrefer(change: PreferenceChange): void;
 }
 
 export interface MorePanelProps extends MoreActs {
