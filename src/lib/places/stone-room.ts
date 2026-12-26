@@ -15,6 +15,8 @@ export const DRAWN_FACE = { left: 0.13, top: 0.12, width: 0.77, height: 0.78 } a
 export interface StoneNeeds {
   /** What stands on the face, under the bar. */
   readonly width: number;
+  /** Preferred face width where the map has room for it; falls back to `width` minimum. */
+  readonly prefer?: number;
   readonly height: number;
   /** A map lower than this has none. */
   readonly map: number;
@@ -26,12 +28,10 @@ export interface StoneNeeds {
 export const OF_A_CONVERSATION: StoneNeeds = { ...LEAST_VIEW, map: 780, bank: 210 };
 
 /** A view of keeper's own has no neighbours; lower than 700 px there is no writing stone at all. One column scrolls from 320 px; two columns need 420. */
-export const ofAView = (width: number, height = 320): StoneNeeds => ({
-  width,
-  height,
-  map: 700,
-  bank: 0,
-});
+export const ofAView = (width: number, height = 320, prefer?: number): StoneNeeds =>
+  prefer === undefined
+    ? { width, height, map: 700, bank: 0 }
+    : { width, prefer, height, map: 700, bank: 0 };
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max));
 
@@ -55,15 +55,21 @@ export function stoneRoom(
   clear = 0,
   needs: StoneNeeds = OF_A_CONVERSATION,
 ): StoneRoom | null {
-  const asked = Math.ceil(needs.width / DRAWN_FACE.width);
-  const rock = clamp(Math.max(width * 0.65, asked), 842, 1247);
-  const channel = clamp(width * 0.013, 12, 24);
-  // With the bank its second channel goes: the water right of the rock is one.
-  const beside = needs.bank === 0 ? channel : 2 * channel + needs.bank;
-  const most = width - rock - beside;
-  const left = Math.max(width * 0.125, Math.min(clear - rock * DRAWN_FACE.left, most));
-  const bank = needs.bank === 0 ? 0 : Math.min(418, width - left - rock - 2 * channel);
-  return height < needs.map || asked > rock || left > most || bank < needs.bank
-    ? null
-    : { left, width: rock, channel, bank };
+  const sizeFor = (target: number): StoneRoom | null => {
+    const asked = Math.ceil(target / DRAWN_FACE.width);
+    const rock = clamp(Math.max(width * 0.65, asked), 842, 1247);
+    const channel = clamp(width * 0.013, 12, 24);
+    // With the bank its second channel goes: the water right of the rock is one.
+    const beside = needs.bank === 0 ? channel : 2 * channel + needs.bank;
+    const most = width - rock - beside;
+    const left = Math.max(width * 0.125, Math.min(clear - rock * DRAWN_FACE.left, most));
+    const bank = needs.bank === 0 ? 0 : Math.min(418, width - left - rock - 2 * channel);
+    return height < needs.map || asked > rock || left > most || bank < needs.bank
+      ? null
+      : { left, width: rock, channel, bank };
+  };
+  if (needs.prefer !== undefined && needs.prefer > needs.width) {
+    return sizeFor(needs.prefer) ?? sizeFor(needs.width);
+  }
+  return sizeFor(needs.width);
 }

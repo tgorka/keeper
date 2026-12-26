@@ -62,7 +62,12 @@ export interface LeafDraftsState {
   clearComments: (domain: string, entryId: string) => void;
   moveComments: (domain: string, fromEntryId: string, toEntryId: string, nodeId: string) => void;
   setOpenLeaf: (leaf: KeptOpenLeaf | null) => void;
-  setOpenLeafEntryId: (domain: string, nodeId: string, entryId: string) => void;
+  setOpenLeafEntryId: (
+    domain: string,
+    nodeId: string,
+    entryId: string,
+    nextNodeId?: string,
+  ) => void;
   renameOpenLeaf: (domain: string, nodeId: string, name: string) => void;
   /** Returns `openLeaf` while it still has a kept unsaved draft or unsaved comments. */
   restorableOpenLeaf: () => KeptOpenLeaf | null;
@@ -131,28 +136,50 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
     set((state) => {
       if (
         openLeaf !== null &&
-        openLeaf.entryId === undefined &&
         state.openLeaf !== null &&
         state.openLeaf.place.drive.domain === openLeaf.place.drive.domain &&
-        state.openLeaf.place.id === openLeaf.place.id &&
-        state.openLeaf.entryId !== undefined
+        state.openLeaf.place.id === openLeaf.place.id
       ) {
-        return { openLeaf: { ...openLeaf, entryId: state.openLeaf.entryId } };
+        const keptEntryId =
+          openLeaf.entryId === undefined ? state.openLeaf.entryId : openLeaf.entryId;
+        const keptNode =
+          openLeaf.node.id === openLeaf.place.id &&
+          state.openLeaf.node.id !== state.openLeaf.place.id
+            ? { ...openLeaf.node, id: state.openLeaf.node.id }
+            : openLeaf.node;
+        if (keptEntryId !== openLeaf.entryId || keptNode !== openLeaf.node) {
+          return {
+            openLeaf: {
+              ...openLeaf,
+              node: keptNode,
+              ...(keptEntryId === undefined ? {} : { entryId: keptEntryId }),
+            },
+          };
+        }
       }
       return { openLeaf };
     }),
-  setOpenLeafEntryId: (domain, nodeId, entryId) =>
+  setOpenLeafEntryId: (domain, nodeId, entryId, nextNodeId) =>
     set((state) => {
       const open = state.openLeaf;
       if (
         open === null ||
         open.place.drive.domain !== domain ||
-        (open.place.id !== nodeId && open.node.id !== nodeId) ||
-        open.entryId === entryId
+        (open.place.id !== nodeId && open.node.id !== nodeId)
       ) {
         return state;
       }
-      return { openLeaf: { ...open, entryId } };
+      const resolvedNodeId = nextNodeId ?? open.node.id;
+      if (open.entryId === entryId && open.node.id === resolvedNodeId) {
+        return state;
+      }
+      return {
+        openLeaf: {
+          ...open,
+          entryId,
+          node: resolvedNodeId === open.node.id ? open.node : { ...open.node, id: resolvedNodeId },
+        },
+      };
     }),
   renameOpenLeaf: (domain, nodeId, name) =>
     set((state) => {

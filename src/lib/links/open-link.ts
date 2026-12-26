@@ -70,8 +70,12 @@ function show(target: LinkTargetVm): boolean {
     return openCompanionConversations();
   }
   // Where Graph's commands are not linked (Linux), keeper://view/graph lands on the River map.
+  // Where Graph IS linked (macOS) but hidden in this device's home, refuse like any hidden view.
   const view =
-    presentView(target.view) ?? (target.view === "graph" ? presentView(RIVER_VIEW) : undefined);
+    presentView(target.view) ??
+    (target.view === "graph" && !capabilitiesStore.getState().capabilities.graphView
+      ? presentView(RIVER_VIEW)
+      : undefined);
   if (view === undefined) {
     console.info("keeper: a link opened a view this keeper does not show");
     return false;

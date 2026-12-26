@@ -757,16 +757,17 @@ export function wide(
 }
 
 /**
- * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor,
- * D-123). The bank is folded away under it, so what stands there keeps the room it had. The layout
- * comes back as it was where the map has no such stone.
+ * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor and
+ * preferred face width `prefer`, D-123). The bank is folded away under it, so what stands there
+ * keeps the room it had. The layout comes back as it was where the map has no such stone.
  */
 export const forRoom = (
   layout: WritingLayout | null,
   size: { width: number; height: number },
   width: number,
   height?: number,
-): WritingLayout | null => layout && widened(layout, size, ofAView(width, height));
+  prefer?: number,
+): WritingLayout | null => layout && widened(layout, size, ofAView(width, height, prefer));
 
 /**
  * One for each layout and what needs the room: a layout is another one with each size, and the map asks at every drawing. What
@@ -781,7 +782,7 @@ function widened(
 ): WritingLayout {
   const made = WIDE.get(layout) ?? new Map<string, WritingLayout>();
   WIDE.set(layout, made);
-  const key = [needs.width, needs.height, needs.map, needs.bank].join();
+  const key = [needs.width, needs.prefer ?? "", needs.height, needs.map, needs.bank].join();
   const known = made.get(key) ?? widen(layout, size, needs);
   made.set(key, known);
   return known;

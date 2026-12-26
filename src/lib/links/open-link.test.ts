@@ -104,6 +104,19 @@ describe("openLinkTarget", () => {
     info.mockRestore();
   });
 
+  it("refuses keeper://view/graph without routing to River when Graph is linked (macOS) but hidden in home", () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true, graphView: true });
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["graph"] }));
+    expect(openLinkTarget({ kind: "view", view: "graph" })).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(info).toHaveBeenCalledTimes(1);
+    homeStore.getState().reset();
+    info.mockRestore();
+  });
+
   it("only logs a view this device's home hides", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     homeStore.getState().applyHome(homeVm({ hiddenViews: ["files"] }));

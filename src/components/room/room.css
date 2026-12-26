@@ -154,7 +154,12 @@
 }
 
 .room[data-size="stone"] .room-pane > :is(section, main, aside, nav, .bg-background),
-.room[data-size="stone"] .room-pane > section > section.bg-background {
+.room[data-size="stone"] .room-pane > section > section.bg-background,
+.room[data-size="stone"]
+  .room-pane
+  > div
+  > :is(nav, div, section, aside):is(.bg-background, .bg-sidebar),
+.room[data-size="stone"] .room-pane > div > section > section.bg-background {
   background: transparent;
 }
 

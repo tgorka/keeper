@@ -21,7 +21,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   forces is never kept, and Escape out of full screen says nothing of what is preferred.
 - **One rock.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
   away and needs at least 640 × 320 under the bar for one column (648 × 320 for Files and Notes, widened dynamically for split panels or
-  the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph), on a map of 700 px at least.
+  the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph; Chats, Archive and Graph prefer 900 px
+  where the map fits it and fall back to 768 px), on a map of 700 px at least.
 - **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
   view. `setView` waits for that answer only while a view has something to ask.
   A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the

@@ -87,6 +87,30 @@ describe("in a box", () => {
     expect(folded()).toEqual(["notes-agent"]);
   });
 
+  it("folds columns to fit two open panels in a box without writing the fold cookie", () => {
+    const { rerender } = render(boxed(900));
+    expect(folded()).toEqual(["notes-agent"]);
+
+    act(() => {
+      panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
+      panelsStore.getState().openPanel({ kind: "note", vaultId: "v1", noteId: "n2" });
+    });
+    // At 900 px with 2 panels (544 px), folding notes-rail leaves 48 + 240 + 48 + 544 = 880 px <= 900.
+    expect(folded()).toEqual(["notes-rail", "notes-agent"]);
+    // At 840 px, both notes-rail and notes-list fold so both 272 px panels fit (688 px <= 840).
+    rerender(boxed(840));
+    expect(folded()).toEqual(["notes-rail", "notes-list", "notes-agent"]);
+    expect(readColumnFold(document.cookie)).toMatchObject({
+      "notes-rail": false,
+      "notes-list": false,
+    });
+
+    // Folding the second panel brings both columns back immediately.
+    const [, second] = panelsStore.getState().panels;
+    act(() => panelsStore.getState().toggleFold(second.id));
+    expect(folded()).toEqual(["notes-agent"]);
+  });
+
   it("keeps what the person opens and folds another", () => {
     render(boxed(648));
     toggle("notes-rail");

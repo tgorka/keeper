@@ -29,11 +29,11 @@ export const NOTE_FLOOR_PX = 272;
 /** How wide Notes asks its room to be when two or more panels are open beside it. */
 export const NOTES_SPLIT_NEED_PX = 840;
 
-/** The narrowest box Notes stands in with these columns folded. */
-export function notesFloor(fold: ColumnFold): number {
+/** The narrowest box Notes stands in with these columns folded and `openPanels` panels open. */
+export function notesFloor(fold: ColumnFold, openPanels = 1): number {
   return GIVES_WAY.reduce(
     (sum, id) => sum + (fold[id] ? FOLD_STRIP.widthPx : columnMinWidth(id)),
-    NOTE_FLOOR_PX,
+    Math.max(1, openPanels) * NOTE_FLOOR_PX,
   );
 }
 
@@ -41,11 +41,16 @@ export function notesFloor(fold: ColumnFold): number {
  * The columns there is no room for: `fold` is what the person chose, `opened` the one they opened
  * last, which stays.
  */
-export function notesAway(fold: ColumnFold, width: number, opened: SurfaceColumnId | null) {
+export function notesAway(
+  fold: ColumnFold,
+  width: number,
+  opened: SurfaceColumnId | null,
+  openPanels = 1,
+) {
   const away: SurfaceColumnId[] = [];
   let left = fold;
   for (const id of GIVES_WAY) {
-    if (notesFloor(left) <= width) break;
+    if (notesFloor(left, openPanels) <= width) break;
     if (id === opened || left[id]) continue;
     left = { ...left, [id]: true };
     away.push(id);
@@ -84,6 +89,7 @@ let decides: symbol | null = null;
 function useBoxRoom(boxed: boolean): void {
   const width = usePaneWidth();
   const { columns: fold, away, opened, putAway } = useColumnFold((state) => state);
+  const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
   const [me] = useState(() => Symbol("notes"));
 
   // Before the paint, so a narrow box never shows a frame of columns running out of it.
@@ -93,9 +99,9 @@ function useBoxRoom(boxed: boolean): void {
     if (decides !== me) return;
     const chosen = { ...fold };
     for (const id of away) chosen[id] = false;
-    const next = notesAway(chosen, width, opened);
+    const next = notesAway(chosen, width, opened, openPanels);
     if (next.join() !== away.join()) putAway(next);
-  }, [boxed, width, fold, away, opened, putAway, me]);
+  }, [boxed, width, fold, away, opened, openPanels, putAway, me]);
 
   useLayoutEffect(() => {
     if (!boxed) return;

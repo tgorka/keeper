@@ -184,6 +184,7 @@ function Standing({
     () => () => {
       way.current = null;
       asking.current = null;
+      setNeed(null);
     },
     [id],
   );
@@ -238,6 +239,7 @@ function Standing({
   // ── The map under it ──
 
   const width = view === null ? 0 : Math.max(ROOMS[view.id].width, need?.of === id ? need.px : 0);
+  const prefer = view === null ? undefined : ROOMS[view.id].prefer;
   const height = view === null ? undefined : ROOMS[view.id].height;
   const covered = id !== null && size === "full";
   const title = view?.title ?? "";
@@ -245,10 +247,16 @@ function Standing({
     () =>
       id === null
         ? null
-        : height === undefined
-          ? { view: id, title, width, covered, door }
-          : { view: id, title, width, height, covered, door },
-    [id, title, width, height, covered, door],
+        : {
+            view: id,
+            title,
+            width,
+            ...(prefer === undefined ? {} : { prefer }),
+            ...(height === undefined ? {} : { height }),
+            covered,
+            door,
+          },
+    [id, title, width, prefer, height, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";

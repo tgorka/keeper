@@ -1,4 +1,6 @@
 /** The room by itself: one view through both sizes, the ways out of it, whose a key is, and what a view may ask of it. */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -277,15 +279,63 @@ describe("focus, and whose a key is", () => {
     expect(owned(document.body)).toBe(false);
   });
 
-  it("makes way for the search on the stone, out of reach and still mounted", () => {
+  it("makes way for the search on the stone, out of reach, marked hidden, and still mounted", () => {
     const { again } = drawn();
+    expect(room.hidden).toBe(false);
     again({ makesWay: true });
     const hidden = document.querySelector<HTMLElement>(".room");
     expect(hidden).toHaveAttribute("data-hidden");
     expect(hidden).toHaveAttribute("inert");
+    expect(room.hidden).toBe(true);
     again({ makesWay: false });
     expect(box()).not.toHaveAttribute("inert");
+    expect(room.hidden).toBe(false);
     expect(mounts).toBe(1);
+  });
+
+  it("matches wrapped Notes columns with transparent background on the stone and not in full screen", () => {
+    const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
+    const match = css.match(/([^}]+)\{\s*background:\s*transparent;\s*\}/);
+    expect(match).not.toBeNull();
+    const selector = (match?.[1] ?? "").trim();
+
+    render(
+      <RoomOverRiver
+        view="notes"
+        title="Notes"
+        face={FACE}
+        makesWay={false}
+        handle={handle}
+        onLeave={vi.fn()}
+        onSize={vi.fn()}
+        onNeed={vi.fn()}
+      >
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <nav className="bg-sidebar" data-testid="notes-rail" />
+          <div className="bg-background" data-testid="notes-list" />
+          <section className="bg-background" data-testid="notes-strip">
+            <section className="bg-background" data-testid="notes-panel" />
+          </section>
+          <aside className="bg-background" data-testid="notes-dock" />
+        </div>
+      </RoomOverRiver>,
+    );
+
+    const targets = [
+      screen.getByTestId("notes-rail"),
+      screen.getByTestId("notes-list"),
+      screen.getByTestId("notes-strip"),
+      screen.getByTestId("notes-panel"),
+      screen.getByTestId("notes-dock"),
+    ];
+    for (const el of targets) {
+      expect(el.matches(selector)).toBe(true);
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    for (const el of targets) {
+      expect(el.matches(selector)).toBe(false);
+    }
   });
 
   it("is a region, no dialog: that would silence the companion's keys", () => {
@@ -333,7 +383,12 @@ describe("what a view may ask", () => {
 
   it("answers with the window where there is no room", () => {
     render(<View />);
-    expect([room.width, room.height, room.size]).toEqual([innerWidth, innerHeight, "full"]);
+    expect([room.width, room.height, room.size, room.hidden]).toEqual([
+      innerWidth,
+      innerHeight,
+      "full",
+      false,
+    ]);
     expect(room.leadToOpen({ domain: "harbor", node: "n" })).toBe(false);
     expect(() => {
       room.need(900);

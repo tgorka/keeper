@@ -615,6 +615,55 @@ describe("session composer attachments", () => {
     }
   });
 
+  it("ignores drops while the room is hidden (makesWay) or when hit-testing hits an ancestor", async () => {
+    const viewTree = (hidden: boolean) => (
+      <TooltipProvider>
+        <div data-slot="ground">
+          <div data-hidden={hidden ? "" : undefined} inert={hidden}>
+            <SessionView target={{ database: "beta", sessionId: "same.1" }} />
+          </div>
+        </div>
+      </TooltipProvider>
+    );
+    const { rerender, container } = render(viewTree(true));
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    act(() => mock.view?.(vm));
+    await waitFor(() => expect(mock.drop).not.toBeNull());
+
+    const groundEl = container.querySelector('[data-slot="ground"]') as HTMLElement;
+    const hit = vi.fn<() => Element | null>(() => groundEl);
+    document.elementFromPoint = hit as unknown as typeof document.elementFromPoint;
+    try {
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/hidden.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      act(() => mock.drop?.({ payload: { type: "drop", paths: ["/tmp/hidden-no-pos.md"] } }));
+      expect(screen.queryByRole("button", { name: /Remove hidden/ })).not.toBeInTheDocument();
+
+      rerender(viewTree(false));
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/over-ground.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      expect(
+        screen.queryByRole("button", { name: "Remove over-ground.md" }),
+      ).not.toBeInTheDocument();
+
+      hit.mockReturnValue(screen.getByRole("textbox", { name: "Message" }));
+      act(() =>
+        mock.drop?.({
+          payload: { type: "drop", paths: ["/tmp/inside-box.md"], position: { x: 200, y: 200 } },
+        }),
+      );
+      expect(await screen.findByRole("button", { name: "Remove inside-box.md" })).toBeVisible();
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
   it("commits nothing when a later file is refused at staging, releases what was staged, and retries whole", async () => {
     await draw();
     act(() => mock.drop?.({ payload: { type: "drop", paths: ["/tmp/notes.md"] } }));

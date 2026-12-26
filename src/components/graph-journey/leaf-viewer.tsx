@@ -939,7 +939,9 @@ export function LeafViewer({
       },
       (resolvedEntryId) => {
         if (live && !standalone) {
-          leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeId(), resolvedEntryId);
+          leafDraftsStore
+            .getState()
+            .setOpenLeafEntryId(domain.domain, nodeRef.current.id, resolvedEntryId);
         }
       },
     ).then(
@@ -1079,7 +1081,7 @@ export function LeafViewer({
       if (entryId !== current.entryId) {
         openedEntryRef.current = entryId;
         if (!standalone) {
-          leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeId(), entryId);
+          leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeRef.current.id, entryId);
         }
         setShown((prev) => (prev.kind === "text" ? { ...prev, entryId } : prev));
       }
@@ -1560,7 +1562,14 @@ export function LeafViewer({
             .moveComments(domain.domain, shown.entryId, res.entryId, nodeId());
           openedEntryRef.current = res.entryId;
           if (!standalone) {
-            leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeId(), res.entryId);
+            leafDraftsStore
+              .getState()
+              .setOpenLeafEntryId(
+                domain.domain,
+                nodeRef.current.id,
+                res.entryId,
+                res.nodeId ?? undefined,
+              );
           }
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }

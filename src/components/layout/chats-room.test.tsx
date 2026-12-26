@@ -144,14 +144,26 @@ describe("Chats and Archive in rooms over the River", () => {
 
     go("inbox");
     expect(await screen.findByRole("region", { name: "Chats" })).toBeInTheDocument();
-    expect(map.room).toMatchObject({ view: "inbox", width: 768, height: 420, covered: false });
+    expect(map.room).toMatchObject({
+      view: "inbox",
+      width: 768,
+      prefer: 900,
+      height: 420,
+      covered: false,
+    });
     expect(screen.getByRole("main")).toBeInTheDocument();
     expect(map.mounts).toBe(1);
 
     // Switching to Archive replaces the room over the same single River mount.
     go("archive");
     expect(await screen.findByRole("region", { name: "Archive" })).toBeInTheDocument();
-    expect(map.room).toMatchObject({ view: "archive", width: 768, height: 420, covered: false });
+    expect(map.room).toMatchObject({
+      view: "archive",
+      width: 768,
+      prefer: 900,
+      height: 420,
+      covered: false,
+    });
     expect(map.mounts).toBe(1);
 
     // Escape from composer blurs to heading first, then leaves the room, unmounting ConversationPane

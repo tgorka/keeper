@@ -8,6 +8,7 @@ import type {
   TimelineBatch,
   TimelineItemVm,
 } from "@/lib/ipc/client";
+import { type Room, RoomContext } from "@/lib/room/room";
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { accountsStore } from "@/lib/stores/accounts";
 import { roomsStore } from "@/lib/stores/rooms";
@@ -977,6 +978,138 @@ describe("ConversationPane", () => {
       });
     } finally {
       rectSpy.mockRestore();
+    }
+  });
+
+  it("rejects drops while the room makes way (hidden/inert) or when hit-testing lands on an ancestor", async () => {
+    const captured: { onBatch: ((b: TimelineBatch) => void) | null } = { onBatch: null };
+    const dropped: { handler: ((e: unknown) => void) | null } = { handler: null };
+    subscribeTimeline.mockImplementation((_a, _r, onBatch: (b: TimelineBatch) => void) => {
+      captured.onBatch = onBatch;
+      return Promise.resolve(1);
+    });
+    onDragDropEvent.mockImplementation((handler?: (e: unknown) => void) => {
+      dropped.handler = handler ?? null;
+      return Promise.resolve(() => {});
+    });
+    roomsStore.getState().selectRoom({ accountId: account.accountId, roomId: "!room:example.org" });
+    const renderInRoom = (hidden: boolean) => (
+      <div data-slot="ground">
+        <div data-hidden={hidden ? "" : undefined} inert={hidden}>
+          <ConversationPane {...noopProps()} />
+        </div>
+      </div>
+    );
+    const { rerender, container } = render(renderInRoom(true));
+    captured.onBatch?.({ ops: [message("k1", "@bob:example.org", "hi")] });
+    await waitFor(() => expect(dropped.handler).not.toBeNull());
+
+    const groundEl = container.querySelector('[data-slot="ground"]') as HTMLElement;
+    const hit = vi.fn<() => Element | null>(() => groundEl);
+    document.elementFromPoint = hit as unknown as typeof document.elementFromPoint;
+    try {
+      // Hidden room (`makesWay`): rejected with coordinates and without coordinates.
+      dropped.handler?.({
+        payload: { type: "drop", paths: ["/home/alice/hidden.png"], position: { x: 200, y: 200 } },
+      });
+      dropped.handler?.({
+        payload: { type: "drop", paths: ["/home/alice/hidden-no-pos.png"] },
+      });
+      expect(attachmentsStore.getState().pending).toHaveLength(0);
+
+      // Even after uncovering, a hit on ancestor `[data-slot="ground"]` (not inside the chat box)
+      // is rejected rather than accepted via `under.contains(box)`.
+      rerender(renderInRoom(false));
+      dropped.handler?.({
+        payload: {
+          type: "drop",
+          paths: ["/home/alice/over-ground.png"],
+          position: { x: 200, y: 200 },
+        },
+      });
+      expect(attachmentsStore.getState().pending).toHaveLength(0);
+
+      // Once hit-testing lands inside the conversation box, the drop is accepted.
+      hit.mockReturnValue(screen.getByText("hi"));
+      dropped.handler?.({
+        payload: {
+          type: "drop",
+          paths: ["/home/alice/on-message.png"],
+          position: { x: 200, y: 200 },
+        },
+      });
+      await waitFor(() => expect(attachmentsStore.getState().pending).toHaveLength(1));
+      expect(attachmentsStore.getState().pending[0]).toMatchObject({
+        kind: "path",
+        path: "/home/alice/on-message.png",
+      });
+    } finally {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+  });
+
+  it("pauses markRoomRead while the hosting room is hidden (makesWay) and resumes once uncovered", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const captured: { onBatch: ((b: TimelineBatch) => void) | null } = { onBatch: null };
+      subscribeTimeline.mockImplementation((_a, _r, onBatch: (b: TimelineBatch) => void) => {
+        captured.onBatch = onBatch;
+        return Promise.resolve(7);
+      });
+      roomsStore
+        .getState()
+        .selectRoom({ accountId: account.accountId, roomId: "!room:example.org" });
+      const makeRoom = (hidden: boolean): Room => ({
+        width: 900,
+        height: 500,
+        size: "stone",
+        hidden,
+        faces: null,
+        within: () => () => {},
+        beforeLeave: () => () => {},
+        need: () => {},
+        hold: () => () => {},
+        bar: () => {},
+        place: () => {},
+        leadToOpen: () => false,
+      });
+      const renderRoom = (hidden: boolean) => (
+        <div data-hidden={hidden ? "" : undefined} inert={hidden}>
+          <RoomContext value={makeRoom(hidden)}>
+            <ConversationPane {...noopProps()} />
+          </RoomContext>
+        </div>
+      );
+
+      const { rerender } = render(renderRoom(true));
+      await waitFor(() => expect(captured.onBatch).not.toBeNull());
+      act(() => captured.onBatch?.({ ops: [message("k1", "@bob:example.org", "while hidden")] }));
+      await act(async () => vi.advanceTimersByTime(3_000));
+      expect(markRoomRead).not.toHaveBeenCalled();
+
+      // Uncovering the room resumes marking read.
+      rerender(renderRoom(false));
+      await waitFor(() =>
+        expect(markRoomRead).toHaveBeenCalledWith(account.accountId, "!room:example.org", 7),
+      );
+      markRoomRead.mockClear();
+
+      // Hiding again prevents incoming messages from being marked read until uncovered.
+      rerender(renderRoom(true));
+      act(() =>
+        captured.onBatch?.({
+          ops: [{ op: "pushBack", item: message("k2", "@bob:example.org", "second while hidden") }],
+        }),
+      );
+      await act(async () => vi.advanceTimersByTime(3_000));
+      expect(markRoomRead).not.toHaveBeenCalled();
+
+      rerender(renderRoom(false));
+      await waitFor(() =>
+        expect(markRoomRead).toHaveBeenCalledWith(account.accountId, "!room:example.org", 7),
+      );
+    } finally {
+      vi.useRealTimers();
     }
   });
 

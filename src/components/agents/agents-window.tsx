@@ -71,9 +71,10 @@ export function AgentsWindow() {
     if (!newOpen) return;
     return room.within(() => {
       cancel();
+      if (!phone) newButton.current?.focus();
       return true;
     });
-  }, [room, newOpen, cancel]);
+  }, [room, newOpen, cancel, phone]);
   useEffect(() => {
     if (!phone || !showingDetail) return;
     const onKey = (event: KeyboardEvent) => {

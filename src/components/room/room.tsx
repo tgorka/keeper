@@ -360,9 +360,10 @@ export default function RoomOverRiver(props: RoomProps) {
       width: measured?.width ?? 0,
       height: measured?.height ?? 0,
       size,
+      hidden,
       faces: null,
     }),
-    [acts, measured, size],
+    [acts, measured, size, hidden],
   );
 
   if (waits) return null;

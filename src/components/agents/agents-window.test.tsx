@@ -1092,25 +1092,28 @@ describe("in a room over the river", () => {
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     await waitFor(() => expect(agentSessionsStore.getState().creating).toBe(true));
 
-    // Escape cancels New session and keeps the Agents room open.
+    // Escape cancels New session, restores focus to New session button, and keeps the Agents room open.
     const bar = document.querySelector<HTMLElement>(".room-bar");
     expect(bar).not.toBeNull();
     const heading = within(bar as HTMLElement).getByRole("heading", { name: "Agents", level: 1 });
+    const newSessionButton = screen.getByRole("button", { name: "New session" });
     heading.focus();
     fireEvent.keyDown(heading, { key: "Escape" });
     expect(agentSessionsStore.getState().creating).toBe(false);
+    expect(newSessionButton).toHaveFocus();
     expect(onLeave).not.toHaveBeenCalled();
 
-    // Alt+Left while New session is open cancels it too without leaving the room.
-    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    // Alt+Left while New session is open cancels it too, restores focus, and stays in the room.
+    fireEvent.click(newSessionButton);
     await waitFor(() => expect(agentSessionsStore.getState().creating).toBe(true));
     heading.focus();
     fireEvent.keyDown(heading, { key: "ArrowLeft", altKey: true });
     expect(agentSessionsStore.getState().creating).toBe(false);
+    expect(newSessionButton).toHaveFocus();
     expect(onLeave).not.toHaveBeenCalled();
 
-    // With New session closed, Escape closes the Agents room.
-    fireEvent.keyDown(heading, { key: "Escape" });
+    // With New session closed, Escape from the focused New session button closes the Agents room.
+    fireEvent.keyDown(newSessionButton, { key: "Escape" });
     expect(onLeave).toHaveBeenCalledOnce();
   });
 });

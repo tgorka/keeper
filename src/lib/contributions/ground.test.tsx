@@ -21,6 +21,7 @@ const FACE = { left: 260, top: 160, width: 720, height: 540 };
 const map = vi.hoisted(() => ({
   mounts: 0,
   room: null as RoomOnRiver | null,
+  seenWidths: [] as Array<{ view: string; width: number }>,
   throws: false,
   failed: undefined as ((failed: boolean) => void) | undefined,
 }));
@@ -35,6 +36,7 @@ vi.mock("@/lib/contributions/journey-shell", () => ({
     onFailed(failed: boolean): void;
   }) => {
     map.room = room;
+    if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
     useEffect(() => {
       map.mounts += 1;
@@ -95,7 +97,7 @@ const opened = async () => {
 };
 
 beforeEach(() => {
-  Object.assign(map, { mounts: 0, room: null });
+  Object.assign(map, { mounts: 0, room: null, seenWidths: [] });
   Object.assign(pane, { View: Queue, mounts: 0 });
   kept = [];
   went.mockClear();
@@ -177,12 +179,24 @@ describe("a view over the map", () => {
     expect([map.mounts, pane.mounts]).toEqual([1, 1]);
   });
 
-  it("asks for a wider stone while the view needs one", async () => {
+  it("asks for a wider stone while the view needs one and clears stale need when leaving", async () => {
     await opened();
     act(() => room.need(840));
     expect(map.room?.width).toBe(840);
     act(() => room.need(300));
     expect(map.room?.width).toBe(640);
+
+    // Leave while widened, then re-open the same view: it must never flash the stale 840 px width.
+    act(() => room.need(840));
+    expect(map.room?.width).toBe(840);
+    go("journey");
+    map.seenWidths = [];
+    go("sync");
+    await inRoom();
+    expect(map.seenWidths.length).toBeGreaterThan(0);
+    expect(map.seenWidths.every((entry) => entry.view === "sync" && entry.width === 640)).toBe(
+      true,
+    );
   });
 
   it("looks as beside the map while it stands on the stone, and as ever in full screen", async () => {
@@ -232,7 +246,7 @@ describe("a view over the map", () => {
     const graphButton = screen.getByRole("button", { name: "Graph" });
     fireEvent.click(graphButton);
     expect(await screen.findByRole("region", { name: "Graph" })).toBeInTheDocument();
-    expect(map.room).toMatchObject({ view: "graph", width: 768, height: 420 });
+    expect(map.room).toMatchObject({ view: "graph", width: 768, prefer: 900, height: 420 });
     expect(map.mounts).toBe(1);
   });
 });

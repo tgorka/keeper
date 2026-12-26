@@ -16,7 +16,7 @@ export const FILES_PANE_TITLE = "Files";
 export const FILES_PANE_SUBTITLE = "Everything in your drives.";
 
 const FILES_COLUMN_CLASS =
-  "flex min-w-0 shrink-0 flex-col border-border border-r bg-background last:border-r-0";
+  "flex min-w-0 shrink-0 in-data-[pane-box]:shrink flex-col border-border border-r bg-background last:border-r-0";
 
 export const FILES_REFRESH_LABEL = "Refresh";
 export const FILES_READING_SENTENCE = "Reading…";

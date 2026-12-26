@@ -58,7 +58,8 @@ import { syncErrorMessage } from "@/lib/stores/sync";
  * an unrelated element (such as the River beside an Agents stone) is ignored (census [12]).
  */
 function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | undefined): boolean {
-  if (at === undefined || box === null) return true;
+  if (box === null || box.closest("[inert], [data-hidden]") !== null) return false;
+  if (at === undefined) return true;
   const rect = box.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return false;
   if (at.x < rect.left || at.x > rect.right || at.y < rect.top || at.y > rect.bottom) {
@@ -68,7 +69,7 @@ function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | u
   if (under == null || under === document.body || under === document.documentElement) {
     return true;
   }
-  return box.contains(under) || under.contains(box);
+  return box.contains(under);
 }
 
 /**

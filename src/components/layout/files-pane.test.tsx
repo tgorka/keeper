@@ -196,4 +196,12 @@ describe("FilesPane — dynamic room width", () => {
     });
     expect(need).toHaveBeenLastCalledWith(0);
   });
+
+  it("shrinks down to its 220 px floor inside a room box while keeping shrink-0 outside", () => {
+    render(<FilesPane />);
+    const filesRegion = screen.getByRole("region", { name: FILES_PANE_TITLE });
+    expect(filesRegion).toHaveClass("shrink-0");
+    expect(filesRegion).toHaveClass("in-data-[pane-box]:shrink");
+    expect(filesRegion).toHaveStyle({ minWidth: `${SURFACE_COLUMNS["files-tree"].minWidth}px` });
+  });
 });

@@ -13,6 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { useQuitting } from "@/hooks/use-quitting";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
@@ -24,6 +25,7 @@ import {
   journeyOpenWindow,
   windowUnsavedFilesSet,
 } from "@/lib/ipc/client";
+import { type Room, useRoom } from "@/lib/room/room";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
 import { primaryViewStore, RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
@@ -84,6 +86,7 @@ function ViewSwitcher() {
 let fileBodies: Record<string, string>;
 let putCalls: unknown[];
 let putOutcome: Record<string, unknown>;
+let editOutcome: Record<string, unknown>;
 
 function setupDrive() {
   fileBodies = {
@@ -93,6 +96,7 @@ function setupDrive() {
   };
   putCalls = [];
   putOutcome = { outcome: "accepted" };
+  editOutcome = { ok: true, kept: false };
   vi.mocked(filesReadonlyGet)
     .mockReset()
     .mockImplementation(async (_domain, entryId) => ({
@@ -136,7 +140,7 @@ function setupDrive() {
           ],
         };
       }
-      if (operation === "graph.edit") return { ok: true, kept: false };
+      if (operation === "graph.edit") return editOutcome;
       return undefined;
     },
   });
@@ -471,5 +475,85 @@ describe("unsaved file drafts survive view switches, second files, and external 
 
     await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
     expect(leafDraftsStore.getState().openLeaf?.entryId).toBe(leafEntryId("f-2026-0"));
+  });
+
+  it("updates openLeaf entryId and node id on recreate so leadToOpen matches both", async () => {
+    const fileA = {
+      id: "f-2026-3",
+      kind: "Resource" as const,
+      title: "Jetty repairs",
+      priority: "normal" as const,
+      link: `keeper://d/${RIVER_DOMAIN.domain}/node/f-2026-3`,
+    };
+    const drive = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, drive: "harbor" };
+    leafDraftsStore.getState().setOpenLeaf({
+      node: fileA,
+      place: { drive, id: fileA.id },
+      path: [],
+    });
+
+    putOutcome = { outcome: "recreated", recreated: { entry_id: "e-recreated" } };
+    editOutcome = { ok: true, kept: false, created_node: "n-recreated" };
+
+    render(
+      <LeafViewer
+        domain={drive}
+        node={fileA}
+        path={[]}
+        embedded
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    expect(leafDraftsStore.getState().openLeaf?.entryId).toBe(leafEntryId("f-2026-3"));
+
+    typeIntoCodeMirror("version = 2\n");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(leafDraftsStore.getState().openLeaf?.entryId).toBe("e-recreated"));
+    expect(leafDraftsStore.getState().openLeaf?.node.id).toBe("n-recreated");
+    expect(leafDraftsStore.getState().openLeaf?.place.id).toBe("f-2026-3");
+
+    // Re-setting openLeaf from the River's original stone reference preserves recreated ids.
+    leafDraftsStore.getState().setOpenLeaf({
+      node: fileA,
+      place: { drive, id: fileA.id },
+      path: [],
+    });
+    expect(leafDraftsStore.getState().openLeaf?.entryId).toBe("e-recreated");
+    expect(leafDraftsStore.getState().openLeaf?.node.id).toBe("n-recreated");
+
+    // A room's leadToOpen matches synchronously by recreated entryId, recreated node, or original node.
+    let roomRef: Room | null = null;
+    function Probe() {
+      roomRef = useRoom();
+      return null;
+    }
+    const onLeave = vi.fn();
+    const handle = { current: null as RoomHandle | null };
+    render(
+      <RoomOverRiver
+        view="files"
+        title="Files"
+        face={{ left: 200, top: 120, width: 648, height: 500 }}
+        makesWay={false}
+        handle={handle}
+        onLeave={onLeave}
+        onSize={() => {}}
+        onNeed={() => {}}
+      >
+        <Probe />
+      </RoomOverRiver>,
+    );
+    const activeRoom = roomRef as Room | null;
+    expect(activeRoom).not.toBeNull();
+    expect(activeRoom?.leadToOpen({ domain: drive.domain, entryId: leafEntryId("f-2026-3") })).toBe(
+      false,
+    );
+    expect(activeRoom?.leadToOpen({ domain: drive.domain, entryId: "e-recreated" })).toBe(true);
+    expect(activeRoom?.leadToOpen({ domain: drive.domain, node: "n-recreated" })).toBe(true);
+    expect(activeRoom?.leadToOpen({ domain: drive.domain, node: "f-2026-3" })).toBe(true);
+    expect(onLeave).toHaveBeenCalledTimes(3);
   });
 });
