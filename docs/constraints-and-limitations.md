@@ -778,6 +778,14 @@ What the design does not cover, and what is done about it:
 - **Never protected** is not without any change: SQLCipher is compiled with `SQLITE_TEMP_STORE=2`, so
   what SQLite sorts stays in memory by default, where the plain build puts it in a file. The files a
   person has are the same to the byte.
+- **A `VACUUM` needs as much memory as the database is large**, for everybody and on every system: SQLite
+  builds the new one as a temporary database. A plain one of 200 MB took 225 MB at its peak on
+  2026-12-26, and 18 MB with a temporary file, as before. A computer bears that. On a phone it is to be
+  decided, with the phones' version of protection, whether a large replica may be vacuumed at all; on
+  Android the plain build kept such data in memory already.
+- **Speed** (one computer, 2026-12-26, medians): a folder of 80 files opens in 0.12 ms instead of 0.09, a
+  search and a first start take as long as before. A question that reads every page of a large table
+  takes three times as long (20,000 names: 7 ms instead of 2).
 
 ### Existing platform exceptions
 
