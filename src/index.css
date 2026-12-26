@@ -10,6 +10,45 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* The breakpoints of what stands in a pane: `sm`, `md` and `xl` asked of the pane's box
+   (`src/lib/room/pane-width.tsx`), and of the window where no box is around. A dialog or a menu is
+   rendered at the end of the document, outside the box, so it asks the window by itself; those keep the
+   plain variants all the same. Not one container on the root: until lately a container was also what
+   `position: fixed` stands against, and WebKitGTK is as old as the system it is on. */
+@custom-variant pane-sm {
+    @media (width >= 40rem) {
+        &:where(:not([data-pane-box] *)) {
+            @slot;
+        }
+    }
+    @container pane (width >= 640px) {
+        @slot;
+    }
+}
+@custom-variant pane-md {
+    @media (width >= 48rem) {
+        &:where(:not([data-pane-box] *)) {
+            @slot;
+        }
+    }
+    @container pane (width >= 768px) {
+        @slot;
+    }
+}
+@custom-variant pane-xl {
+    @media (width >= 80rem) {
+        &:where(:not([data-pane-box] *)) {
+            @slot;
+        }
+    }
+    @container pane (width >= 1280px) {
+        @slot;
+    }
+}
+[data-pane-box] {
+    container: pane / inline-size;
+}
+
 @theme inline {
     /* Instrument Sans is a grotesque with slightly narrowed forms — it sets 13px
        UI text densely without the roundness that reads as a web app. Headings use

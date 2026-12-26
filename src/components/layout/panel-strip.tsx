@@ -587,7 +587,7 @@ function PanelFrame({
         // strips side by side were not the same width.
         panel.folded
           ? cn(FOLD_STRIP.widthClass, "shrink-0 grow-0")
-          : cn(PANEL_MIN_WIDTH_CLASS, "flex-1"),
+          : cn(PANEL_MIN_WIDTH_CLASS, PANEL_BOX_MIN_WIDTH_CLASS, "flex-1"),
         // The active mark is the ring. An inset ring draws on all four sides,
         // so on top of this panel's own trailing edge the right side would be
         // 2px while the other three are 1px — the panel cancels its border
@@ -668,6 +668,10 @@ function PanelFrame({
  */
 export const PANEL_MIN_WIDTH_CLASS = "min-w-[280px]";
 
+/** The same floor in a pane's own box (`src/lib/room/pane-width.tsx`), whose narrowest is 648px:
+ * two folded strips and the 280px of an open assistant leave a note 272. */
+export const PANEL_BOX_MIN_WIDTH_CLASS = "in-data-[pane-box]:min-w-[272px]";
+
 /** The same number as a flex basis, so the strip claims it rather than
  * receiving whatever is left. */
 export const PANEL_BASIS_CLASS = "basis-[280px]";
@@ -695,7 +699,12 @@ export function PanelStrip({ emptySentence = PANEL_EMPTY_SENTENCE }: { emptySent
       // wins is decided by the order Tailwind happens to emit them in, not by
       // the order they are written here. Three explicit properties cannot
       // disagree.
-      className={cn("flex shrink grow overflow-x-auto", PANEL_BASIS_CLASS, PANEL_MIN_WIDTH_CLASS)}
+      className={cn(
+        "flex shrink grow overflow-x-auto",
+        PANEL_BASIS_CLASS,
+        PANEL_MIN_WIDTH_CLASS,
+        PANEL_BOX_MIN_WIDTH_CLASS,
+      )}
     >
       {panels.map((panel) => (
         <PanelFrame

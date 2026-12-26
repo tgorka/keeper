@@ -16,11 +16,13 @@ use keeper_ports::companion::{Cursor, ThreadRecord};
 
 use crate::{lock, Companion, Fault};
 
+mod needs;
 mod place;
 mod run;
 mod shelf;
 pub mod state;
 
+pub use needs::needs;
 use place::Mark;
 pub use run::run;
 
@@ -97,6 +99,8 @@ pub struct Slot {
     cached: Mutex<Cached>,
     /// Why the run has no list, or lost the server, last.
     reason: Mutex<Option<CompanionReason>>,
+    /// The requests that wait, for `companion.needs`.
+    asks: Mutex<needs::Asks>,
 }
 
 impl Slot {
@@ -215,6 +219,7 @@ impl Slot {
         cached.renew();
         cached.archive = None;
         drop(cached);
+        *lock(&self.asks) = needs::Asks::default();
         self.set_reason(None);
     }
 }

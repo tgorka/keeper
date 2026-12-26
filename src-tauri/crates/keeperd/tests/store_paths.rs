@@ -401,7 +401,7 @@ fn computed(found: &mut Patterns) {
         "settings-device-id", "settings-device-id.recovered", ".keeper-moving", ".keeper-moved",
         "unifiedpush-endpoint", "unifiedpush-distributor", "files/*/", "shell/attach/",
         "shell/blobs/", "device-source/program/", "companion/window/", "companion/window.current",
-        "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
+        "companion/told", "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
         "serviceworkers/", "deviceidhashsalts/", "mediakeyshashsalts/", "itp/", "applications/",
         "resourcemonitorthrottler/", "icondatabase/", "mediakeys/", "cookies",
         "hsts-storage.sqlite", "hq/local/local.sqlite.prev-context",
@@ -416,7 +416,7 @@ fn computed(found: &mut Patterns) {
     for path in [
         "hq/last-server.json", "hq/drive-settings.json", "hq/drive-ticks-seen.json",
         "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/window.current",
-        "companion/window.json",
+        "companion/window.json", "companion/told",
     ] {
         found.insert(format!("{path}.new"));
     }

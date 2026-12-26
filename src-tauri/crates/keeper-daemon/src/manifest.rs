@@ -252,6 +252,9 @@ pub static STORES: &[Store] = &[
     shell("cookies", Webview, Local, Browser, Folder),
     shell("hsts-storage.sqlite", Webview, Rebuildable, Browser, Folder),
     shell("companion/window/", Webview, Unsent, Browser, Folder).by(Owner::CompanionWindow),
+    // Digests of requests already shown on this device.
+    shell("companion/told", State, Local, Replace, Sealed),
+    shell("companion/told.new", State, Local, CreateNew, Sealed),
     shell("companion/window.current", State, Local, Replace, Sealed),
     shell("companion/window.json", State, Local, Replace, Sealed),
     shell("companion/window.current.new", State, Local, CreateNew, Sealed),

@@ -507,6 +507,12 @@
     {
       "class": "never",
       "family": false,
+      "key": "companion.tell_needs",
+      "settable": "never"
+    },
+    {
+      "class": "never",
+      "family": false,
       "key": "device.share_figures",
       "settable": "never"
     },

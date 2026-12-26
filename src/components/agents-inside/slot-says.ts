@@ -2,7 +2,7 @@
 import type { CompanionState } from "@/lib/stores/companion";
 import type { CompanionInsideStore } from "@/lib/stores/companion-inside";
 
-export type SlotAct = "settings" | "check" | "back" | "here";
+export type SlotAct = "settings" | "check" | "back" | "here" | "full";
 
 export interface SlotSays {
   title: string;
@@ -15,6 +15,13 @@ export interface SlotSays {
 
 const SETTINGS = { id: "settings", label: "Open Companion settings" } as const;
 const CHECK = { id: "check", label: "Try again" } as const;
+
+/** The stone became too small for T3's client: never a page for a phone, and never a place it was not sent to. */
+export const TOO_SMALL: SlotSays = {
+  title: "There is no room for the conversation here",
+  why: "It goes on, and nothing you wrote is lost.",
+  act: { id: "full", label: "Full screen" },
+};
 
 /** Why there is no conversation to show, by the companion's own word; `null` while it is well. */
 function unwell({ on, status }: Pick<CompanionState, "on" | "status">): SlotSays | null {
