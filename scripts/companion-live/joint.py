@@ -718,6 +718,17 @@ def covered(world):
     close = world.named("Cancel")
     over("account", account, form, lambda: world.tap(close) if world.own(f"Boolean({close})") else world.key("Escape"))
     same(world.own("document.activeElement?.getAttribute('aria-label')"), "Add account", "the keyboard is where it was opened")
+    # Closed by an Enter that stays down: it goes on in nothing.
+    account()
+    wait("the form", lambda: world.own(f"Boolean({form}) && Boolean({close})"))
+    world.own(f"({close}.focus(), 1)")
+    world.run("xdotool", "keydown", "Return")
+    wait("the form went", lambda: not world.own(f"Boolean({form})"))
+    time.sleep(1.5)
+    same(world.own(f"[Boolean({form}), Boolean({menu}), document.activeElement === document.body]"), [False, False, True], "the held key opens nothing")
+    world.run("xdotool", "keyup", "Return")
+    wait("then the keyboard is back", lambda: world.own("document.activeElement?.getAttribute('aria-label')") == "Add account", 5)
+    world.shown_now("the form went")
 
     # A hint of the menu's, over the slot's edge while the list is away.
     x, y, width, height = world.box(world.named("Files", "nav[aria-label=Views] button"))

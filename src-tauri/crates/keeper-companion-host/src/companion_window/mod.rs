@@ -1003,9 +1003,11 @@ fn follow<H: Host>(
                     inside::Last::Conversation(ids) => Some(ids.clone()),
                     _ => None,
                 };
-                last = there;
-                if let Err(error) = blocking(move || data::stands(&at, ids.as_ref())).await {
-                    tracing::debug!(%error, "companion: the last conversation was not kept");
+                match blocking(move || data::stands(&at, ids.as_ref())).await {
+                    Ok(()) => last = there,
+                    Err(error) => {
+                        tracing::debug!(%error, "companion: the last conversation was not kept");
+                    }
                 }
             }
             let Some((board, view)) = &board else {

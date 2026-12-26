@@ -5,6 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -15,7 +16,7 @@ use keeper_ports::companion::{
 use serde_json::{json, Value};
 
 use super::fake::{self, at, body, fixture, lock, Req, Resp, Scene, ENVIRONMENT, SESSION, TOKEN};
-use super::{connected, revoke_argv};
+use super::{connected, provider_timed, revoke_argv};
 use crate::mcp::Tool;
 use crate::T3Server;
 
@@ -484,6 +485,82 @@ async fn what_is_owed_waits_for_a_renewal_that_was_begun() {
     assert_eq!(owed(), LIST_SESSION);
     let _ = provider.list_access().await;
     assert!(scene.argv()[argv..].contains(&ended), "and then it is");
+}
+
+/// A slow list renewal that outlasts `list_access`'s wait finishes by itself:
+/// the timed-out call does not settle what is owed beside it, so the old record
+/// never overwrites the new one, and both old sessions are revoked when done.
+#[tokio::test]
+async fn a_slow_list_renewal_outlasting_check_keeps_new_record_and_settles_owed() {
+    let (scene, provider, said) = linked().await;
+    let day = 24 * 60 * 60 * 1000;
+    // Short list lifetimes (5 days each) keep the first credential valid across both renewals.
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("the list's credential");
+
+    // First renewal leaves `LIST_SESSION` owed and stores `list-session-2`.
+    let list = json!([{ "sessionId": LIST_SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    scene.cli_says("revoke", "", 1);
+    lock(&said).session = "list-session-2".to_owned();
+    scene.clock.advance(3 * day);
+    let renewed = provider.list_access().await.expect("renewed");
+    let ListAccess::Holds { expires_at_ms } = renewed else {
+        panic!("expected held list access, got {renewed:?}");
+    };
+    assert_eq!(kept(&scene).expect("kept")["sessionId"], "list-session-2");
+    assert_eq!(
+        kept(&scene).expect("kept")["owed"][0]["sessionId"],
+        LIST_SESSION
+    );
+
+    // Next renewal succeeds after 1 s while `list_access` waits only 150 ms.
+    let list =
+        json!([{ "sessionId": LIST_SESSION }, { "sessionId": "list-session-2" }]).to_string();
+    scene.cli_says("list", &list, 0);
+    scene.cli_says("revoke", "", 0);
+    lock(&said).session = "list-session-3".to_owned();
+    std::fs::write(scene.bin.join("pairing.sleep"), "1").expect("a pause");
+    scene.clock.advance(3 * day);
+    let timed = provider_timed(&scene, |timing| timing.check = Duration::from_millis(300));
+    let before = scene.argv().len();
+    assert_eq!(
+        timed.list_access().await,
+        Ok(ListAccess::Holds { expires_at_ms }),
+        "the still-valid session holds while the slow renewal runs on"
+    );
+    assert_eq!(
+        kept(&scene).expect("kept")["sessionId"],
+        "list-session-2",
+        "the slow renewal is still in flight when list_access returns"
+    );
+    assert!(
+        !scene.argv()[before..].contains(&revoke_argv(&scene, LIST_SESSION)),
+        "settle_again did not run beside the in-flight renewal"
+    );
+
+    // Wait for the spawned renewal to store the new session and revoke both old ones.
+    let mut done = false;
+    for _ in 0..200 {
+        let record = kept(&scene).expect("kept");
+        let argv = scene.argv();
+        let owed_empty = record["owed"].as_array().is_some_and(Vec::is_empty);
+        if record["sessionId"] == "list-session-3"
+            && owed_empty
+            && argv[before..].contains(&revoke_argv(&scene, LIST_SESSION))
+            && argv[before..].contains(&revoke_argv(&scene, "list-session-2"))
+        {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        done,
+        "slow renewal did not finish cleanly: record={:?}, argv={:?}",
+        kept(&scene),
+        scene.argv()
+    );
 }
 
 /// Disconnected, nobody asks for the list any more: what it owes T3 is tried again

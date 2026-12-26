@@ -1014,3 +1014,78 @@ async fn a_place_chosen_during_the_first_sign_in_does_not_replace_it() {
     assert_eq!(place.path(), "/thread/t1", "it goes there after");
     assert_eq!(shell.sign_in_calls.load(Ordering::SeqCst), 1);
 }
+
+/// When writing or clearing the last-conversation marker fails, the in-memory
+/// marker does not advance: a later report of the same destination tries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_last_conversation_write_or_clear_is_retried() {
+    let shell = Shell::new(STANDS_IN);
+    let web_data = data::make(&shell.data()).expect("made").at(&shell.data());
+    let (mut heard, _ready, said) = listener(None);
+    let (to, _rx) = mpsc::channel(8);
+    let (over_tx, over) = watch::channel(false);
+    let origin = Url::parse(ORIGIN).expect("origin");
+    let pairing = Arc::new(Mutex::new(Pairing::new(origin.clone(), origin)));
+    let board = Board::default();
+    let view = board.turn(
+        &shell,
+        CompanionInsideVm {
+            state: CompanionInsideState::Starting,
+            ..CompanionInsideVm::default()
+        },
+    );
+    follow(
+        Window {
+            host: shell.clone(),
+            to,
+            at: said.stands.clone(),
+        },
+        pairing,
+        (shell.data(), web_data.clone()),
+        said,
+        over,
+        Some((board.clone(), view)),
+    );
+
+    // First conversation stored cleanly.
+    heard(FromWindow::At {
+        path: "/env-1/t1".into(),
+    });
+    heard(FromWindow::Drawn {});
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
+
+    // Replacement fails while `last.new` cannot be replaced; the next report of
+    // the same conversation retries once the folder is writable again.
+    let blocked = web_data.join("last.new");
+    std::fs::create_dir(&blocked).expect("blocked");
+    heard(FromWindow::At {
+        path: "/env-1/t2".into(),
+    });
+    until(|| board.vm().thread_id.as_deref() == Some("t2")).await;
+    assert_eq!(data::last(&web_data), Some(("env-1".into(), "t1".into())));
+
+    std::fs::remove_dir(&blocked).expect("unblocked");
+    heard(FromWindow::At {
+        path: "/env-1/t2".into(),
+    });
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t2".into()))).await;
+
+    // Clearing for a new draft fails while `web_data` is read-only; the next
+    // report of the draft clears it once writable again.
+    let mode = |bits| {
+        std::fs::set_permissions(&web_data, std::fs::Permissions::from_mode(bits)).expect("mode");
+    };
+    mode(0o500);
+    heard(FromWindow::At {
+        path: "/draft/d1".into(),
+    });
+    until(|| board.vm().thread_id.is_none()).await;
+    assert_eq!(data::last(&web_data), Some(("env-1".into(), "t2".into())));
+
+    mode(0o700);
+    heard(FromWindow::At {
+        path: "/draft/d1".into(),
+    });
+    until(|| data::last(&web_data).is_none()).await;
+    over_tx.send_replace(true);
+}
