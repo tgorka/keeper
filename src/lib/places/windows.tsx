@@ -14,6 +14,7 @@ import { sayFailure } from "@/lib/failure";
 import { keeperWindowShow } from "@/lib/ipc/client";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import { usePlatformStore } from "@/lib/stores/platform";
+import { loadingPlace, WINDOWS_SIGN } from "./later";
 import { publishPlace } from "./published";
 import { type Heard, type OpenWindow, readWindowsAgain, useSignal, windowsSignal } from "./signals";
 
@@ -37,19 +38,16 @@ export async function showWindow(label: string): Promise<void> {
   }
 }
 
-/** `null` until the windows were read. */
-export function windowsVm({ value, failed }: Heard<OpenWindow[]>): PlaceVm | null {
-  if (value === null && failed === null) return null;
+/** Until the windows were read it says so, as while its code was on its way. */
+export function windowsVm({ value, failed }: Heard<OpenWindow[]>): PlaceVm {
+  if (value === null && failed === null) return loadingPlace(WINDOWS_SIGN);
   const windows = value ?? [];
   // Two windows on one file are one edge, which leads to the first of them.
   const shown = new Map<string, OpenWindow>();
   for (const one of windows)
     if (one.link !== null && !shown.has(one.link)) shown.set(one.link, one);
   return {
-    id: "windows",
-    title: "Windows",
-    icon: "window",
-    cloth: "plum",
+    ...WINDOWS_SIGN,
     folders: [],
     reading:
       value === null
@@ -101,7 +99,7 @@ export function WindowsPlace() {
 function WindowsHere() {
   const read = useSignal(windowsSignal);
   const vm = useMemo(() => windowsVm(read), [read]);
-  useEffect(() => publishPlace("windows", vm), [vm]);
-  useEffect(() => () => publishPlace("windows", null), []);
+  useEffect(() => publishPlace(WINDOWS_SIGN.id, vm), [vm]);
+  useEffect(() => () => publishPlace(WINDOWS_SIGN.id, null), []);
   return null;
 }
