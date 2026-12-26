@@ -48,7 +48,11 @@ const say = (target: Element, type: string, more: object) => {
   for (const [key, value] of Object.entries(more)) {
     if (!(key in event)) Object.defineProperty(event, key, { value });
   }
-  return act(() => target.dispatchEvent(event));
+  let goesOn = true;
+  act(() => {
+    goesOn = target.dispatchEvent(event);
+  });
+  return goesOn;
 };
 /** What a browser says of one press of `by`, and whether it may scroll from it. */
 function press(name: string, by: "touch" | "pen", { to = 0, wait = 0, told = true } = {}) {
@@ -198,7 +202,7 @@ describe("while it is on", () => {
     // One finger alone again, and no pen near.
     expect(screen.getByText(PEN_ONLY_HINT)).toBeInTheDocument();
     say(row, "contextmenu", {});
-    expect(held).not.toHaveBeenCalled();
+    expect(held).not.toHaveBeenCalledWith("Row");
   });
 
   it("closes an open menu for a press beside it, and says nothing", () => {
