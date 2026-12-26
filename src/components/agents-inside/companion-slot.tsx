@@ -13,10 +13,10 @@ import {
   bringBack,
   companionInsideStore,
   entered,
-  fillWindow,
   inView,
   onceReleased,
   openCompanion,
+  showCompanion,
   standsNow,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
@@ -69,7 +69,8 @@ function act(id: SlotAct): void {
       inView(openCompanion({}, { where: standsNow() }));
       return;
     case "full":
-      fillWindow();
+      // For want of room, and no choice: from a map that is wide again the stone is next.
+      showCompanion();
   }
 }
 

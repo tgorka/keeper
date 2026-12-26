@@ -36,6 +36,7 @@ import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
 import { goRound, RAIL, type Region } from "./regions";
+import { OUT_OF_REACH } from "./slot";
 import "./stone-face.css";
 
 const detach = () =>
@@ -114,7 +115,8 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
   const vm = useCompanionInside((s) => s.vm);
   const opening = useCompanionInside((s) => s.opening);
   const { threadId, environmentId } = vm;
-  const there = vm.state !== "none";
+  // In its own window it is not here: a step back takes it from nobody.
+  const there = vm.state !== "none" && vm.place === "inside";
   useEffect(() => {
     // Until the view is there nobody knows what stands in it.
     if (!there) return;
@@ -132,9 +134,10 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
   useEffect(() => {
     // What is on its way is not there yet, and what it takes the place of is not kept again.
     // Asked of the store: the effect before this one may have sent it on its way just now.
-    if (threadId === null || companionInsideStore.getState().opening !== null) return;
-    keep.current({ threadId, environmentId });
-  }, [threadId, environmentId, opening]);
+    if (!there || companionInsideStore.getState().opening !== null) return;
+    // One the person has just begun is none yet: nothing takes its place when they come back to it.
+    keep.current(threadId === null ? null : { threadId, environmentId });
+  }, [there, threadId, environmentId, opening]);
 
   // Nothing leads anywhere any more: there is no list of it.
   if (listing && links.length === 0) setListing(false);
@@ -169,6 +172,8 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
       if (key !== "F6" || altKey || ctrlKey || metaKey || isComposing) return;
       if (event.defaultPrevented || underDialog()) return;
+      // Under the unfolded search or an open file nothing of the stone is in reach.
+      if (bar.current?.closest(OUT_OF_REACH) != null) return;
       event.preventDefault();
       if (repeat) return;
       // From elsewhere on the map the bar is the nearest, and the menu the other way.

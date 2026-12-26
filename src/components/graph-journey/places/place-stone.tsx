@@ -606,8 +606,8 @@ export interface PlaceStoneProps extends FromPlace {
 export interface KeptPlace {
   row: string | null;
   top: number;
-  /** What stood on a drawn face. */
-  at?: ThreadAt;
+  /** What stood on a drawn face; `null`: none that has a name yet. Absent on every other stone. */
+  at?: ThreadAt | null;
 }
 
 /** Escape, and not the one that ends a composed letter. */
@@ -656,6 +656,9 @@ function DrawnStone({
   const [Face, setFace] = useState<ComponentType<DrawnFaceProps> | null>(null);
   const [failed, setFailed] = useState(false);
   const stone = useRef<HTMLLIElement>(null);
+  // Also of one that is left before its face came, a visit knows that it was a drawn one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as it comes to stand.
+  useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? null }), []);
   /** The title that goes as the face comes had the keyboard: the face's own has it then. */
   const had = useRef(false);
   useLayoutEffect(() => {

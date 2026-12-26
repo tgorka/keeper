@@ -52,7 +52,7 @@ const same = (a: CompanionInsideRect | null, b: CompanionInsideRect) =>
   a.shown === b.shown;
 
 /** What puts a slot out of reach though nothing floats over it. */
-const OUT_OF_REACH = "[inert], [data-sunk]";
+export const OUT_OF_REACH = "[inert], [data-sunk]";
 /** What of the elements around a slot may take it away or move it without its size changing. */
 const AROUND = { attributes: true, attributeFilter: ["inert", "data-sunk", "style", "class"] };
 

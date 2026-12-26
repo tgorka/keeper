@@ -50,6 +50,7 @@
   opacity: 0;
 }
 .stone-bar:focus-within .stone-hint {
+  flex: none;
   opacity: 1;
 }
 /* The key is written where there is room for it beside the title; it is said either way. */

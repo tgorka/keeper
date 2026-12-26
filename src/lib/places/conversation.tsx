@@ -4,16 +4,16 @@
  * the map loads as the person comes to stand there; what this says is its title and its neighbours.
  *
  * The neighbours are recorded facts of the conversation's row in keeper's own list: the file it is saved
- * in, the sessions its project is worked on in, and the rooms and people those list. Nothing is taken from
- * what an agent wrote, and nothing of it enters a graph or is kept. A conversation keeper has no row for,
- * as another machine's, has none.
+ * in, the sessions its project is worked on in, and the people those list. Their rooms are left out: a room
+ * opens outside the river, and nothing here leads out of it. Nothing is taken from what an agent wrote, and
+ * nothing of it enters a graph or is kept. A conversation keeper has no row for, as another machine's, has
+ * none.
  */
 import { useEffect, useMemo, useState } from "react";
 import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
 import { titleOf } from "@/lib/companion-rows";
 import { logFailure } from "@/lib/failure";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
-import { openRoom } from "@/lib/open-room";
 import { plain } from "@/lib/people/people";
 import { type ProjectLinks, projectLinks } from "@/lib/people/sessions";
 import { useSessionsRead } from "@/lib/people/use-sessions";
@@ -56,21 +56,7 @@ export function neighboursOf(
   }
   for (const one of session?.sessions ?? []) {
     const link = sessionLink(one);
-    links.push({ ...link, title: plain(link.title) });
-  }
-  for (const { at } of session?.rooms ?? []) {
-    // One room in several accounts is one neighbour: the first account's.
-    const [room] = at?.rooms ?? [];
-    if (room === undefined) continue;
-    const { accountId, roomId, name, network } = room;
-    links.push({
-      id: `room:${accountId}:${roomId}`,
-      verb: "Room",
-      title: plain(name),
-      detail: network,
-      icon: "mail",
-      target: { to: "elsewhere", run: () => openRoom({ accountId, roomId }) },
-    });
+    links.push({ ...link, title: plain(link.title), detail: link.detail && plain(link.detail) });
   }
   for (const person of session?.people ?? []) {
     if (person.state !== "here" || person.link === null) continue;
@@ -105,7 +91,9 @@ export function conversationVm(
 ): PlaceVm | null {
   const { vm, opening, refusal, access } = inside;
   const lives = vm.place === "inside" && vm.state !== "none";
-  if (!access || (!lives && opening === null && refusal === null)) return null;
+  // In its own window it is not on the map, whatever was refused here before.
+  const away = vm.place === "window" && vm.state !== "none" && opening === null;
+  if (!access || away || (!lives && opening === null && refusal === null)) return null;
   return {
     id: CONVERSATION_PLACE_ID,
     title: nameOf(inside, row),

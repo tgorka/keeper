@@ -53,7 +53,7 @@ pictures you had not sent; a dictation or a download that is going on ends.
 - **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
   the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other places. What
   you named last is what a plain press does next.
-- **Around the stone** stands what the conversation belongs to: the file it is saved in, the session it works in, that session's rooms and
+- **Around the stone** stands what the conversation belongs to: the file it is saved in, the session it works in, and that session's
   people. `n links` lists them all in T3 Code's place. A conversation of another machine has none, for keeper knows nothing of it.
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.

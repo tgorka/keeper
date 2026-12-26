@@ -52,7 +52,7 @@ const LINKS: PlaceLink[] = [
 let inside: InsideFake;
 let size = { width: 685, height: 503 };
 let resized = () => {};
-const kept: ThreadAt[] = [];
+const kept: (ThreadAt | null)[] = [];
 const onTarget = vi.fn<(target: PlaceTarget) => void>();
 
 function Stone(props: Partial<DrawnFaceProps>) {
@@ -223,11 +223,27 @@ describe("the keyboard", () => {
     expect(atlas).toHaveFocus();
   });
 
-  it("goes into the client for a press that named a conversation, and not for a step back", async () => {
-    await openCompanion({ threadId: "t-a" });
-    companionInsideStore.setState({ enters: true, main: true });
-    await ready();
+  it("goes into the client for a press that named a conversation", async () => {
+    const view = await stand();
+    await act(() => openCompanion({ threadId: "t-a" }));
     await waitFor(() => expect(inside.focused()).toBe(true));
+    view.unmount();
+  });
+
+  it("stays in keeper for a step back", async () => {
+    await ready({ kept: { environmentId: "env-fixture", threadId: "t-b" } });
+    await waitFor(() => expect(inside.vm().threadId).toBe("t-b"));
+    await act(() => new Promise((done) => setTimeout(done, 40)));
+    expect(inside.focused()).toBe(false);
+  });
+
+  it("is not taken behind the unfolded search by F6", async () => {
+    await ready();
+    document.getElementById("root")?.setAttribute("data-sunk", "");
+    const field = document.body.appendChild(document.createElement("input"));
+    field.focus();
+    press("F6");
+    expect(field).toHaveFocus();
   });
 });
 
@@ -272,7 +288,7 @@ describe("the conversation that stood there", () => {
     await ready({ kept: { environmentId: "env-fixture", threadId: "t-b" } });
     await waitFor(() => expect(opens()).toHaveLength(2));
     expect(opens()[1]).toEqual({ threadId: "t-b", environmentId: "env-fixture" });
-    await waitFor(() => expect(kept.map(({ threadId }) => threadId)).toEqual(["t-b"]));
+    await waitFor(() => expect(kept.map((at) => at?.threadId)).toEqual(["t-b"]));
     expect(inside.focused()).toBe(false);
     expect(inside.loads()).toBe(1);
   });
@@ -292,7 +308,29 @@ describe("the conversation that stood there", () => {
   it("is kept as T3 Code goes from one to another by itself", async () => {
     await ready();
     act(() => inside.say({ threadId: "t-d" }));
-    await waitFor(() => expect(kept.map(({ threadId }) => threadId)).toEqual(["t-a", "t-d"]));
+    await waitFor(() => expect(kept.map((at) => at?.threadId)).toEqual(["t-a", "t-d"]));
+  });
+
+  it("is a new one the person has just begun: coming back to it asks for no other", async () => {
+    const { unmount } = await ready();
+    act(() => inside.say({ threadId: null, environmentId: null }));
+    await waitFor(() => expect(kept[kept.length - 1]).toBeNull());
+    // An answer stood over the stone, and went.
+    unmount();
+    document.body.innerHTML = "";
+    await stand({ kept: kept[kept.length - 1] });
+    await waitFor(() => expect(shown()).toBe(true));
+    expect(opens()).toHaveLength(1);
+    expect(inside.vm().threadId).toBeNull();
+  });
+
+  it("is not taken out of its own window by a step back", async () => {
+    await inside.handlers.companion_inside_open({ threadId: "t-w" });
+    inside.say({ place: "window" });
+    await stand({ kept: { environmentId: "env-fixture", threadId: "t-a" } });
+    await act(() => new Promise((done) => setTimeout(done, 40)));
+    expect(opens()).toHaveLength(1);
+    expect(inside.vm().place).toBe("window");
   });
 });
 
@@ -307,6 +345,8 @@ describe("when there is no client to show", () => {
     const says = screen.getByRole("status");
     fireEvent.click(within(says).getByRole("button", { name: "Full screen" }));
     expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
+    // It was for want of room: no choice of the whole window for the next one.
+    expect(companionInsideStore.getState()).toMatchObject({ full: false, fromStone: true });
   });
 
   it("gives the room back when it is there again", async () => {

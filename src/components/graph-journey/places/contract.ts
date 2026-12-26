@@ -329,8 +329,8 @@ export interface DrawnFaceProps {
   onTarget(target: PlaceTarget): void;
   /** What stood there when the person left it, as a step back or the end of an answer brings them again. */
   kept: ThreadAt | null;
-  /** What stands there now: kept with the visit, in this window's memory alone. */
-  onKept(at: ThreadAt): void;
+  /** What stands there now, `null` for one that is no conversation yet: kept with the visit, in memory alone. */
+  onKept(at: ThreadAt | null): void;
 }
 
 /** What the stone says and does when the person stands on it. */

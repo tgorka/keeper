@@ -27,8 +27,9 @@ large stone, what it belongs to around it. It is now a place, `conversation`, wh
   map under it, as Escape does while keeper's bar has the keyboard; F6 leads from the client to that bar. In the whole window the map keeps
   the stone where it stood, so the way back is exact.
 - **Too little room is said, never solved by moving somebody.** A window that shrinks leaves a sentence and `Full screen` on the stone.
-- **Neighbours are recorded facts** of keeper's own row of the conversation: its saved file, the sessions of its project, their rooms and
-  people. Nothing is read from an answer, and nothing enters a graph.
+- **Neighbours are recorded facts** of keeper's own row of the conversation: its saved file, the sessions of its project and their people.
+  Nothing is read from an answer, and nothing enters a graph. A session's rooms are left out: a room opens outside the river, and the owner
+  wants nothing to lead out of it.
 - **"Ask about this…" writes one line and sends nothing:** the node's title and link, in the form keeper's small chat writes.
 - **Status / owner:** the owner asked for the stone on 2026-12-25 and for one key both ways on 2026-12-26; the map's thread agreed to the
   rest on 2026-12-26. Open: a file beside the conversation, and the pull requests of a conversation.
