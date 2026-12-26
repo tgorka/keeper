@@ -11,7 +11,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { GraphFindInput, GraphFindOutput, GraphRiverInput } from "@/lib/core/gen/operations";
+import type {
+  GraphFindInput,
+  GraphFindOutput,
+  GraphRiverInput,
+  ViewNode,
+} from "@/lib/core/gen/operations";
 import { journeyOpenWindow } from "@/lib/ipc/client";
 import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
 import { findNodes, RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
@@ -340,12 +345,15 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       "data-tone",
       "image",
     );
-    // Clicking the row selects it and asks nothing of it: the inspector is closed. A double-click
-    // opens inside keeper over the map; Ctrl+Enter opens a standalone window.
+    // Clicking the row selects it and opens the inspector, which asks of that file alone (D-111). A
+    // double-click opens inside keeper over the map; Ctrl+Enter opens a standalone window.
     fireEvent.click(row);
     expect(row).toHaveAttribute("aria-current", "true");
     expect(row).toBeInTheDocument();
-    expect(transport.calls.some((call) => call.operation === "graph.view_node")).toBe(false);
+    const inspector = await screen.findByRole("complementary", { name: "Inspector" });
+    await within(inspector).findByText("Reading list");
+    const inspected = transport.calls.filter((call) => call.operation === "graph.view_node");
+    expect(inspected.map(({ input }) => (input as ViewNode).node)).toEqual([row.dataset.row]);
     fireEvent.doubleClick(row);
     const workspace = await screen.findByTestId("file-workspace");
     expect(journeyOpenWindow).not.toHaveBeenCalled();

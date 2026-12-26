@@ -27,6 +27,8 @@ import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
+import { ReferenceMark, type Referring } from "./reference";
 import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
 import type { SearchQuestion } from "./search-question";
@@ -356,6 +358,7 @@ const TOOLS: AnswerTools = {
   of: SEARCH_STONE,
   fileType,
   DriveMark,
+  ReferenceMark,
   Arrow: ArrowUpRight,
   placeOf: hitPlace,
 };
@@ -513,6 +516,9 @@ function Reading({ words }: { words: string | null }) {
   );
 }
 
+/** A file that has no node: it was found by the drive's own row of it. */
+const FILE: Referring = { kind: "Resource", stands_for: "file" };
+
 function Found({
   hit,
   several,
@@ -606,7 +612,10 @@ function Found({
           </span>
         )}
         {reasons.length > 0 && <span className="sr-only">Matched by {reasons.join(", ")}.</span>}
-        <span className="journey-found-path">{hitPlace(hit)}</span>
+        <span className="journey-found-where">
+          <span className="journey-found-path">{hitPlace(hit)}</span>
+          <ReferenceMark node={placed?.node ?? FILE} />
+        </span>
         {several && (
           <span className="sr-only">
             {hitDrives(
@@ -629,13 +638,15 @@ export function FileInspector({
   canOpen,
   onOpen,
   onClose,
-}: {
+  ...row
+}: PressedRowProps & {
   hit: SearchHit;
   canOpen: boolean;
   onOpen(): void;
   onClose(): void;
 }) {
   const heading = useId();
+  usePressedRow(row, onClose);
   return (
     <aside
       className="journey-water-inspector"

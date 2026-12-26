@@ -17,6 +17,9 @@
 //!   `template/…` rows, the device's own values winning.
 //! - [`home`]: the channel, the features and the drives of keeper's home,
 //!   read from the `config_values` rows of every domain this device opens.
+//! - [`journey_command`]: the slash command of what a person saved on the river
+//!   map, made of its title (MW/AD-3);
+//! - [`journey_history`]: where a person was on the river map (MW/AD-5);
 //! - [`journey_places`]: the flags, the kept searches and the seen notices of
 //!   the river map: the one document of them, and every rule of its changes.
 //! - [`connections`]: what a drive follows outside keeper: its documents and
@@ -63,6 +66,8 @@ pub mod device;
 pub mod home;
 pub mod home_choose;
 pub mod identity;
+pub mod journey_command;
+pub mod journey_history;
 pub mod journey_places;
 pub mod left_out;
 #[cfg(feature = "module")]

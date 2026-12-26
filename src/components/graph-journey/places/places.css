@@ -575,6 +575,24 @@
   left: auto;
 }
 
+/* What its node stands for, at the foot of the cloth: on a phone the cloth stands alone. */
+.place-go > .journey-reference {
+  position: absolute;
+  bottom: 27%;
+  left: calc(var(--staff) + var(--flag-h) * 0.36);
+  z-index: 1;
+  width: 15px;
+  height: 15px;
+  border-radius: 5px;
+  padding: 2px;
+  background: var(--river-pill);
+  color: var(--journey-ink);
+}
+
+.place-flag[data-form="phone"] .place-go > .journey-reference {
+  bottom: 6%;
+}
+
 /* What its reading would say, as a shape: a dot for what runs, a diamond for what is new, the
  * warning's own sign for what needs the person. */
 .place-mark {

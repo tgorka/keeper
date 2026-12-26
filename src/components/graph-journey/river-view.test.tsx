@@ -365,10 +365,10 @@ describe("rows and display modes (E02-REQ-12, E02-REQ-13)", () => {
     const year = stoneOf(RIVER_IDS.y2026) as HTMLElement;
     const rows = within(year).getAllByRole("link");
     expect(rows.slice(0, 4).map((row) => row.textContent)).toEqual([
-      "Harbor walkMDHigh priority, 18 Dec",
-      "Winter lightHTML, 16 Dec",
-      "Pilot stationPDF, 13 Dec",
-      "Jetty repairsTOML, 11 Dec",
+      "Harbor walkMDHigh priority, File in the drive, 18 Dec",
+      "Winter lightHTML, File in the drive, 16 Dec",
+      "Pilot stationPDF, File in the drive, 13 Dec",
+      "Jetty repairsTOML, File in the drive, 11 Dec",
     ]);
     // 0.14.2 E04-REQ-05: 2026 renders all 32 entries in the blended scrollable rock face inside the map.
     expect(within(year).getByTestId("journey-map-leaf-list")).toBeInTheDocument();
@@ -498,7 +498,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
-    // The inspector is there only when asked for: I opens it, the first Escape closes it and keeps
+    // Enter opens no inspector, a press does: I opens it, the first Escape closes it and keeps
     // the row selected, the second deselects the row.
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(rows[1], { key: "i" });

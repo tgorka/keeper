@@ -172,14 +172,8 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_KEY_PATH: ${{ runner.temp }}/api_key.p8
-          # Signed auto-updates (Story 11.2, NFR-12). Tauri signs the updater artifacts
-          # with this minisign private key; the app verifies each download against the
-          # committed `plugins.updater.pubkey` before installing. Both come only from
-          # GitHub secrets — the private key is never in the repo. If either secret is
-          # empty (e.g. before a maintainer provisions their keypair per docs/release.md)
-          # the updater artifacts are simply not signed.
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # No updater key: CI never signs an update. Installed apps update themselves into
+          # whatever that key signs, so it is the owner's alone (scripts/sign-release.py).
         with:
           # This runner returns success only after scanning the built .app and sidecar.
           # tauri-action creates/uploads the draft only after its build runner succeeds.
@@ -189,7 +183,7 @@ jobs:
           releaseName: "keeper ${{ github.ref_name }}"
           releaseDraft: true
           prerelease: false
-          args: --config src-tauri/crates/keeper/tauri.conf.json --target aarch64-apple-darwin
+          args: --config src-tauri/crates/keeper/tauri.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}' --target aarch64-apple-darwin
 
       # Per-release egress diff note (Story 11.2, NFR-11, AD-23): docs/egress.md is the
       # canonical, diffable egress surface. Diff it against the previous tag into the job

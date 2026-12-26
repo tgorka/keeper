@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "63fc0189a0acb1f84476132d7b3db51053c061557f5f469dc204d18fcd13419d";
+export const MODULE_DIGEST = "abce33a1eb7fd6ec267ec6f6ced615df001313bd263d92b0f62a7fe9901bee4d";
 
 /**
  * `graph.acknowledge`.
@@ -775,6 +775,7 @@ export type GraphLocatorVm = {
   locator?: string | null;
   management?: string | null;
   needs_sign_in?: boolean;
+  path?: string;
   written_by?: GraphWriter;
 };
 
@@ -785,6 +786,13 @@ export type GraphNodeTextVm = {
   generated: boolean;
   stale?: boolean;
   text: string;
+};
+
+export type GraphNodeTimesVm = {
+  changed_by?: GraphWriter;
+  changed_ms?: number;
+  created_by?: GraphWriter;
+  created_ms?: number;
 };
 
 export type GraphNoteNodeVm = {
@@ -1031,7 +1039,7 @@ export type GraphRiverEdgeVm = {
 };
 
 /**
- * One frame of the river map (RJ/AD-3), from the replica.
+ * One frame of the river map.
  */
 export type GraphRiverInput = {
   /**
@@ -1051,8 +1059,7 @@ export type GraphRiverInput = {
    */
   min_priority?: GraphRiverPriority;
   /**
-   * A display mode for every stone, over its stored view (Chart's zoom
-   * stops, E02-REQ-19).
+   * A display mode for every stone, over its stored view.
    */
   mode?: GraphStoneMode | null;
   /**
@@ -1060,8 +1067,7 @@ export type GraphRiverInput = {
    */
   page?: number;
   /**
-   * Journey's child stones per page: 1 to 5, the landscape's right-bank
-   * slots (E02-REQ-47); 4 when absent.
+   * Journey's child stones per page: 1 to 5; 4 when absent.
    */
   page_size?: number | null;
   /**
@@ -1103,6 +1109,7 @@ export type GraphRiverNodeVm = {
   priority: GraphRiverPriority;
   priority_number?: number | null;
   source?: string;
+  stands_for?: GraphStandsFor;
   tag?: string | null;
   title: string;
 };
@@ -1305,6 +1312,8 @@ export type GraphSetRulesInput = {
   target: GraphEditTarget;
 };
 
+export type GraphStandsFor = "file" | "folder" | "setting" | "graph";
+
 export type GraphStatusOutput = {
   checkpoint?: unknown;
   fence?: unknown;
@@ -1367,6 +1376,7 @@ export type GraphVersionEditVm = {
 
 export type GraphViewNodeOutput = {
   can_vary?: boolean;
+  configures?: Array<GraphRiverNodeVm>;
   description?: string | null;
   domain: string;
   editable: boolean;
@@ -1386,6 +1396,7 @@ export type GraphViewNodeOutput = {
   sentence?: GraphNodeTextVm;
   tags: Array<string>;
   tags_removing?: Array<string>;
+  times?: GraphNodeTimesVm;
   variant_of?: GraphRiverNodeVm | null;
   variants?: Array<GraphRiverNodeVm>;
   view?: GraphStoneViewVm | null;

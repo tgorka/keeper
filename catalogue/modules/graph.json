@@ -1744,6 +1744,9 @@
               "source": {
                 "type": "string"
               },
+              "stands_for": {
+                "$ref": "#/$defs/GraphStandsFor"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -1768,6 +1771,15 @@
               "low",
               "normal",
               "high"
+            ],
+            "type": "string"
+          },
+          "GraphStandsFor": {
+            "enum": [
+              "file",
+              "folder",
+              "setting",
+              "graph"
             ],
             "type": "string"
           }
@@ -4067,6 +4079,9 @@
               "source": {
                 "type": "string"
               },
+              "stands_for": {
+                "$ref": "#/$defs/GraphStandsFor"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -4091,6 +4106,15 @@
               "low",
               "normal",
               "high"
+            ],
+            "type": "string"
+          },
+          "GraphStandsFor": {
+            "enum": [
+              "file",
+              "folder",
+              "setting",
+              "graph"
             ],
             "type": "string"
           }
@@ -6497,7 +6521,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "One frame of the river map (RJ/AD-3), from the replica.",
+        "description": "One frame of the river map.",
         "properties": {
           "budget": {
             "default": 9,
@@ -6530,7 +6554,7 @@
                 "type": "null"
               }
             ],
-            "description": "A display mode for every stone, over its stored view (Chart's zoom\nstops, E02-REQ-19)."
+            "description": "A display mode for every stone, over its stored view."
           },
           "page": {
             "default": 0,
@@ -6538,7 +6562,7 @@
             "type": "integer"
           },
           "page_size": {
-            "description": "Journey's child stones per page: 1 to 5, the landscape's right-bank\nslots (E02-REQ-47); 4 when absent.",
+            "description": "Journey's child stones per page: 1 to 5; 4 when absent.",
             "type": [
               "integer",
               "null"
@@ -6741,6 +6765,9 @@
               "source": {
                 "type": "string"
               },
+              "stands_for": {
+                "$ref": "#/$defs/GraphStandsFor"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -6873,6 +6900,15 @@
               "unfolded"
             ],
             "type": "object"
+          },
+          "GraphStandsFor": {
+            "enum": [
+              "file",
+              "folder",
+              "setting",
+              "graph"
+            ],
+            "type": "string"
           },
           "GraphStoneMode": {
             "enum": [
@@ -7405,6 +7441,9 @@
               "source": {
                 "type": "string"
               },
+              "stands_for": {
+                "$ref": "#/$defs/GraphStandsFor"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -7568,6 +7607,15 @@
                 "const": "absent"
               }
             ]
+          },
+          "GraphStandsFor": {
+            "enum": [
+              "file",
+              "folder",
+              "setting",
+              "graph"
+            ],
+            "type": "string"
           }
         },
         "properties": {
@@ -8142,6 +8190,9 @@
               "needs_sign_in": {
                 "type": "boolean"
               },
+              "path": {
+                "type": "string"
+              },
               "written_by": {
                 "$ref": "#/$defs/GraphWriter"
               }
@@ -8177,6 +8228,23 @@
               "generated",
               "conversation"
             ],
+            "type": "object"
+          },
+          "GraphNodeTimesVm": {
+            "properties": {
+              "changed_by": {
+                "$ref": "#/$defs/GraphWriter"
+              },
+              "changed_ms": {
+                "type": "integer"
+              },
+              "created_by": {
+                "$ref": "#/$defs/GraphWriter"
+              },
+              "created_ms": {
+                "type": "integer"
+              }
+            },
             "type": "object"
           },
           "GraphRiverLinkVm": {
@@ -8249,6 +8317,9 @@
               "source": {
                 "type": "string"
               },
+              "stands_for": {
+                "$ref": "#/$defs/GraphStandsFor"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -8273,6 +8344,15 @@
               "low",
               "normal",
               "high"
+            ],
+            "type": "string"
+          },
+          "GraphStandsFor": {
+            "enum": [
+              "file",
+              "folder",
+              "setting",
+              "graph"
             ],
             "type": "string"
           },
@@ -8348,6 +8428,12 @@
         "properties": {
           "can_vary": {
             "type": "boolean"
+          },
+          "configures": {
+            "items": {
+              "$ref": "#/$defs/GraphRiverNodeVm"
+            },
+            "type": "array"
           },
           "description": {
             "type": [
@@ -8446,6 +8532,9 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "times": {
+            "$ref": "#/$defs/GraphNodeTimesVm"
           },
           "variant_of": {
             "anyOf": [

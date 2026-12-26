@@ -2,7 +2,8 @@
  * What stands on a feature's stone (epic-journey-places, E06-REQ-10, E06-REQ-12): its rows in the
  * river's windowed list, and the acts of a row or of the stone.
  *
- * A click selects a row; Enter, a double click and its arrow open it. A row's acts come over its words
+ * A click selects a row; Enter, a double click and its arrow open it. One that {@link PlaceRow.opens} is
+ * opened by the click itself, and by a double click once. A row's acts come over its words
  * under the pointer, so a press there is the row's until the pointer went to an act ({@link useAim});
  * those that stay in sight ({@link PlaceRow.actsStay}) are pressed as any button.
  * An act is pressed once until it is settled, and what it refused is one sentence for the stone to say.
@@ -203,12 +204,31 @@ const STAYED_MS = 300;
 const WENT_PX = 8;
 
 /**
+ * One click opened something: the second of a double click lands on whatever stands there by then, a row of
+ * the stone that came, and is no press of it. By the browser's own count, not a clock: a new press is its
+ * first again, however slow the map was meanwhile.
+ */
+function ignoreSecond(): void {
+  const hear = (event: globalThis.MouseEvent) => {
+    if (event.detail < 2) {
+      window.removeEventListener("click", hear, true);
+      window.removeEventListener("dblclick", hear, true);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+  window.addEventListener("click", hear, true);
+  window.addEventListener("dblclick", hear, true);
+}
+
+/**
  * Whose a press over a row's acts is. They are drawn over the row's words once the pointer is on it, so
  * a press meant for the row can land on one: it is an act's only when the pointer went to that act once
  * it was there, and stayed a moment. Any other the row takes, as on its words. The keyboard, a finger
  * and a pen that does not hover find the acts where they are, and press them as ever.
  */
-function useAim(take: (row: HTMLElement, opens: boolean) => void) {
+function useAim(take: (row: HTMLElement, event: MouseEvent) => void) {
   /**
    * Where the pointer was as the acts came to be drawn, or as the row took a press of it; `null` when
    * they were drawn before it came, for the focus in the row.
@@ -218,12 +238,12 @@ function useAim(take: (row: HTMLElement, opens: boolean) => void) {
   /** The pointer was over the row before it pressed: a mouse is always, a pen when it hovers. */
   const hovers = useRef(false);
   const rows = useRef(false);
-  const taken = (opens: boolean) => (event: MouseEvent<HTMLElement>) => {
+  const taken = (event: MouseEvent<HTMLElement>) => {
     // A key's press has no count.
     if (!rows.current || event.detail === 0) return;
     event.stopPropagation();
     const row = event.currentTarget.closest<HTMLElement>(".place-row");
-    if (row !== null) take(row, opens);
+    if (row !== null) take(row, event);
   };
   return {
     row: {
@@ -262,8 +282,8 @@ function useAim(take: (row: HTMLElement, opens: boolean) => void) {
         // The act does not get the focus: the next key is the row's as well.
         if (rows.current) event.preventDefault();
       },
-      onClickCapture: taken(false),
-      onDoubleClickCapture: taken(true),
+      onClickCapture: taken,
+      onDoubleClickCapture: taken,
     },
   };
 }
@@ -457,14 +477,24 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
     select();
     if (target !== undefined) onTarget(target);
   };
-  const own = (does?: () => void) => (event: MouseEvent) => {
+  const own = (does?: (event: MouseEvent) => void) => (event: MouseEvent) => {
     event.stopPropagation();
-    does?.();
+    does?.(event);
   };
-  const aim = useAim((el, opens) => {
+  /** What a click on it does, and the double click that comes after two. */
+  const press = (event: MouseEvent) => {
+    const twice = event.type === "dblclick";
+    if (!row.opens) {
+      if (twice) open();
+      else select();
+    } else if (!twice) {
+      ignoreSecond();
+      open();
+    }
+  };
+  const aim = useAim((el, event) => {
     el.querySelector<HTMLElement>("[data-place-row]")?.focus();
-    if (opens) open();
-    else select();
+    press(event);
   });
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: the whole row takes the pointer; its first button is the control, and takes the keys.
@@ -475,8 +505,8 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
       data-fresh={row.fresh ? "" : undefined}
       data-returned={returned ? "" : undefined}
       data-inset={row.inset ? "" : undefined}
-      onClick={select}
-      onDoubleClick={open}
+      onClick={press}
+      onDoubleClick={press}
       {...aim.row}
     >
       <button
@@ -577,7 +607,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
           // Two conversations can be called the same: what they say tells them apart.
           aria-label={`Open ${row.title}${named === undefined ? "" : `, in ${named}`}${row.detail ? `, ${row.detail}` : ""}`}
           title={`Open ${row.title}`}
-          onClick={own(open)}
+          onClick={own(row.opens ? press : open)}
           onDoubleClick={own()}
         >
           <ArrowRight className="size-4" aria-hidden />

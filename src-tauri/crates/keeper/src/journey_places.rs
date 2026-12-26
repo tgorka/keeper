@@ -1,6 +1,7 @@
-//! The river map's flags, kept searches and seen notices, kept on this device
-//! (epic-journey-places, JP/AD-2): the two commands every window that draws the
-//! map asks, and the channel on which each of them hears of a change.
+//! The river map's pins, kept searches, their commands and seen notices, kept on
+//! this device (epic-journey-places, JP/AD-2; MW/AD-3): the two commands every
+//! window that draws the map asks, and the channel on which each of them hears of
+//! a change. Where the person was stands beside it (`journey_history`).
 //!
 //! What a document may hold and what a change does is
 //! `keeper_settings::journey_places`'; this reads the row, writes it and speaks.
@@ -34,7 +35,7 @@ static KEPT: Mutex<()> = Mutex::new(());
 
 /// Why a change was not kept.
 #[derive(Debug, thiserror::Error)]
-enum NotKept {
+pub(crate) enum NotKept {
     /// A bound of the document: the person can do something about it.
     #[error(transparent)]
     Refused(#[from] Refused),
@@ -44,17 +45,22 @@ enum NotKept {
     Spelling(#[from] serde_json::Error),
 }
 
-fn read(dir: &Path) -> Result<JourneyPlacesVm, CoreError> {
+/// `own` are the slash commands keeper has itself (`shell_registry`).
+fn read(dir: &Path, own: &[String]) -> Result<JourneyPlacesVm, CoreError> {
     let stored = keeper_core::registry::get_setting(dir, JOURNEY_PLACES_KEY)?;
-    Ok(JourneyPlacesVm::read(stored.as_deref()))
+    Ok(JourneyPlacesVm::read(stored.as_deref(), own))
 }
 
 /// `change` made to what `dir` keeps, and whether that moved anything.
-fn change(dir: &Path, change: JourneyPlacesChangeVm) -> Result<(JourneyPlacesVm, bool), NotKept> {
+fn change(
+    dir: &Path,
+    change: JourneyPlacesChangeVm,
+    own: &[String],
+) -> Result<(JourneyPlacesVm, bool), NotKept> {
     let _one_at_a_time = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = read(dir)?;
+    let before = read(dir, own)?;
     let mut kept = before.clone();
-    kept.apply(change)?;
+    kept.apply(change, own)?;
     let moved = kept != before;
     if moved {
         let text = serde_json::to_string(&kept)?;
@@ -63,7 +69,7 @@ fn change(dir: &Path, change: JourneyPlacesChangeVm) -> Result<(JourneyPlacesVm,
     Ok((kept, moved))
 }
 
-fn failed(error: impl std::fmt::Display, retriable: bool) -> IpcError {
+pub(crate) fn failed(error: impl std::fmt::Display, retriable: bool) -> IpcError {
     IpcError {
         code: IpcErrorCode::Internal,
         message: error.to_string(),
@@ -72,7 +78,7 @@ fn failed(error: impl std::fmt::Display, retriable: bool) -> IpcError {
     }
 }
 
-fn data_dir(state: &AppState) -> Result<PathBuf, IpcError> {
+pub(crate) fn data_dir(state: &AppState) -> Result<PathBuf, IpcError> {
     state
         .platform
         .data_dir()
@@ -85,7 +91,8 @@ pub async fn journey_places_get(
     state: tauri::State<'_, AppState>,
 ) -> Result<JourneyPlacesVm, IpcError> {
     let dir = data_dir(&state)?;
-    tauri::async_runtime::spawn_blocking(move || read(&dir))
+    let own = crate::shell_registry::own_slash_commands();
+    tauri::async_runtime::spawn_blocking(move || read(&dir, &own))
         .await
         .map_err(|error| failed(error, true))?
         .map_err(|error| failed(NotKept::from(error), true))
@@ -99,20 +106,25 @@ pub async fn journey_places_change(
     change: JourneyPlacesChangeVm,
 ) -> Result<JourneyPlacesVm, IpcError> {
     let dir = data_dir(&state)?;
-    let (kept, moved) = tauri::async_runtime::spawn_blocking(move || self::change(&dir, change))
-        .await
-        .map_err(|error| failed(error, true))?
-        .map_err(|error| {
-            let refused = matches!(error, NotKept::Refused(_));
-            if !refused {
-                tracing::warn!(%error, "river map: a change was not kept");
-            }
-            failed(error, !refused)
-        })?;
+    let own = crate::shell_registry::own_slash_commands();
+    let (kept, moved) =
+        tauri::async_runtime::spawn_blocking(move || self::change(&dir, change, &own))
+            .await
+            .map_err(|error| failed(error, true))?
+            .map_err(not_kept)?;
     if moved {
         WATCHING.say_to_all();
     }
     Ok(kept)
+}
+
+/// A refusal as the person reads it; anything else is logged too.
+pub(crate) fn not_kept(error: NotKept) -> IpcError {
+    let refused = matches!(error, NotKept::Refused(_));
+    if !refused {
+        tracing::warn!(%error, "river map: a change was not kept");
+    }
+    failed(error, !refused)
 }
 
 /// The page of the window that asks hears on `channel`, from here on, that what is
@@ -126,6 +138,7 @@ pub fn journey_places_watch(webview: tauri::Webview, channel: Channel<()>) {
 /// Window `label` is gone.
 pub(crate) fn forget(label: &str) {
     WATCHING.ends(label);
+    crate::journey_history::forget(label);
 }
 
 #[cfg(test)]
@@ -160,20 +173,21 @@ mod tests {
                 windows.spawn(move || {
                     for turn in 0..EACH {
                         let place = format!("{window}-{turn}");
-                        change(dir, pin(slot, &place)).expect("pinned");
+                        change(dir, pin(slot, &place), &[]).expect("pinned");
                         change(
                             dir,
                             JourneyPlacesChangeVm::See {
                                 notices: vec![place],
                                 at_ms: turn,
                             },
+                            &[],
                         )
                         .expect("seen");
                     }
                 });
             }
         });
-        let kept = read(dir).expect("read");
+        let kept = read(dir, &[]).expect("read");
         assert_eq!(kept.pins[0], Some(place("left-19")));
         assert_eq!(kept.pins[4], Some(place("right-19")));
         assert_eq!(kept.pins[1], Some(place("messages")), "untouched");
@@ -184,14 +198,15 @@ mod tests {
     fn a_damaged_value_shows_the_first_flags_and_the_next_change_mends_it() {
         let home = tempfile::tempdir().expect("a data directory");
         let dir = home.path();
-        assert_eq!(read(dir).expect("nothing kept"), JourneyPlacesVm::default());
+        let first = JourneyPlacesVm::read(None, &[]);
+        assert_eq!(read(dir, &[]).expect("nothing kept"), first);
         store(dir, "{\"pins\": [nul");
-        assert_eq!(read(dir).expect("damaged"), JourneyPlacesVm::default());
-        let (kept, moved) = change(dir, pin(4, "sync")).expect("pinned");
+        assert_eq!(read(dir, &[]).expect("damaged"), first);
+        let (kept, moved) = change(dir, pin(4, "sync"), &[]).expect("pinned");
         assert!(moved);
         assert_eq!(kept.pins[4], Some(place("sync")));
         // As a restart reads it: from the file alone.
-        assert_eq!(read(dir).expect("mended"), kept);
+        assert_eq!(read(dir, &[]).expect("mended"), kept);
     }
 
     #[test]
@@ -199,13 +214,13 @@ mod tests {
         let home = tempfile::tempdir().expect("a data directory");
         let dir = home.path();
         let sixth = u32::try_from(SLOTS).expect("small");
-        let error = change(dir, pin(sixth, "sync")).expect_err("no sixth slot");
+        let error = change(dir, pin(sixth, "sync"), &[]).expect_err("no sixth slot");
         assert!(error.to_string().contains("five flags"), "{error}");
         assert_eq!(
             keeper_core::registry::get_setting(dir, JOURNEY_PLACES_KEY).expect("read"),
             None
         );
-        let (_, moved) = change(dir, pin(0, "recordings")).expect("the flag that is there");
+        let (_, moved) = change(dir, pin(0, "recordings"), &[]).expect("the flag that is there");
         assert!(!moved, "no window is told of a change that is none");
     }
 }

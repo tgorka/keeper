@@ -27,6 +27,7 @@ import {
   RIVER_IDS,
   resetRiverFixture,
   riverFrame,
+  riverNode,
   shapeRiver,
   TEAM_DOMAIN,
   TEAM_IDS,
@@ -302,6 +303,27 @@ describe("a folder of one name in several drives", () => {
     const gone = atlas.idOf(RIVER_DOMAIN, "n-gone");
     const frame = await atlas.river({ ...ASK, focus: `${gone}+${sessions.id.split("+")[1]}` });
     expect(frame.focus).toBe(sessions.id);
+  });
+});
+
+describe("what a folder of several drives stands for (D-109)", () => {
+  it("is the first drive's word, but a folder in any drive on the map is more than the graph alone", async () => {
+    const stands = async (hidden: readonly string[] = []) => {
+      const { atlas } = open([RIVER_DOMAIN, TEAM_DOMAIN]);
+      const { stones } = await atlas.river({ ...ASK, hidden });
+      return stones.find(({ node }) => node.title === "Session records")?.node.stands_for;
+    };
+    const directory = (id: string, path: string) =>
+      Object.assign(riverNode(id)?.properties ?? {}, { "okf:directory": path });
+    expect(await stands()).toBe("graph");
+    directory(TEAM_IDS.sessions, "sessions");
+    expect(await stands()).toBe("folder");
+    // The drive that has it as a folder is off the map.
+    expect(await stands([driveKey(TEAM_DOMAIN)])).toBe("graph");
+    // The first drive's word stands where it is another.
+    Object.assign(riverNode(RIVER_IDS.root) ?? {}, { module: "settings" });
+    directory(RIVER_IDS.sessions, "sessions");
+    expect(await stands()).toBe("setting");
   });
 });
 
