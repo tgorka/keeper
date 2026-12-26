@@ -1,0 +1,371 @@
+{
+  "about": "Whether a note is marked `private` (syncular/README.md, Marked private). `tags[]`: whether a tag, however it is written, is the mark. `texts[]`: what a text says of itself, `private`, `open`, or `unknown` when its properties cannot be read as far as its tags go. A node that has such a tag marks its file as well; this file does not hold that.",
+  "tags": [
+    {
+      "tag": "private",
+      "private": true
+    },
+    {
+      "tag": "Private",
+      "private": true
+    },
+    {
+      "tag": " private ",
+      "private": true
+    },
+    {
+      "tag": "#private",
+      "private": true
+    },
+    {
+      "tag": "private/client",
+      "private": true
+    },
+    {
+      "tag": "private / client",
+      "private": true
+    },
+    {
+      "tag": "/private",
+      "private": true
+    },
+    {
+      "tag": "private/",
+      "private": true
+    },
+    {
+      "tag": "PRIVATE/A/B",
+      "private": true
+    },
+    {
+      "tag": "privateer",
+      "private": false
+    },
+    {
+      "tag": "private-life",
+      "private": false
+    },
+    {
+      "tag": "private life",
+      "private": false
+    },
+    {
+      "tag": "work/private",
+      "private": false
+    },
+    {
+      "tag": "",
+      "private": false
+    },
+    {
+      "tag": "#",
+      "private": false
+    },
+    {
+      "tag": "pri vate",
+      "private": false
+    }
+  ],
+  "texts": [
+    {
+      "name": "an empty text",
+      "text": "",
+      "judged": "open"
+    },
+    {
+      "name": "no properties, no tag",
+      "text": "Words.\n",
+      "judged": "open"
+    },
+    {
+      "name": "a list in the properties",
+      "text": "---\ntags: [work, private]\n---\nWords.\n",
+      "judged": "private"
+    },
+    {
+      "name": "a list over lines",
+      "text": "---\ntags:\n  - work\n  - private\ntitle: A\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "a list that is not indented",
+      "text": "---\ntags:\n- private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "one tag",
+      "text": "---\ntags: private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "one line split at commas",
+      "text": "---\ntags: private, work\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "one line split at spaces",
+      "text": "---\ntags: work private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "the singular key",
+      "text": "---\ntag: private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "the key in quotes and capitals",
+      "text": "---\n\"Tags\": ['Private']\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "a tag below the mark",
+      "text": "---\ntags: [private/client]\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "a number sign in the properties",
+      "text": "---\ntags: #private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "a number sign in a list",
+      "text": "---\ntags:\n  - \"#private\"\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "other tags",
+      "text": "---\ntags: [privateer, work/private, private-life]\n---\n",
+      "judged": "open"
+    },
+    {
+      "name": "the word under another key",
+      "text": "---\nstatus: private\ntitle: private matters\n---\n",
+      "judged": "open"
+    },
+    {
+      "name": "the word in the text",
+      "text": "This is private.\n",
+      "judged": "open"
+    },
+    {
+      "name": "a comment in the properties",
+      "text": "---\n# private\ntitle: A\n---\n",
+      "judged": "open"
+    },
+    {
+      "name": "line ends of Windows",
+      "text": "---\r\ntags: [private]\r\n---\r\nWords.\r\n",
+      "judged": "private"
+    },
+    {
+      "name": "a byte order mark",
+      "text": "﻿---\ntags: [private]\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "properties closed by dots",
+      "text": "---\ntags: [private]\n...\nWords.\n",
+      "judged": "private"
+    },
+    {
+      "name": "properties that never end",
+      "text": "---\ntitle: A\nWords.\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "properties that never end, and the tag in the text",
+      "text": "---\ntitle: A\n\n#private\n",
+      "judged": "private"
+    },
+    {
+      "name": "a block of text under tags",
+      "text": "---\ntags: |\n  work\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "a block of text under tags that names it",
+      "text": "---\ntags: |\n  private\n---\n",
+      "judged": "private"
+    },
+    {
+      "name": "a reference under tags",
+      "text": "---\nmine: &t [private]\ntags: *t\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "letters written as numbers",
+      "text": "---\ntags: [\"pri\\u0076ate\"]\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "a merged key",
+      "text": "---\n<<: *base\ntitle: A\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "properties as one map",
+      "text": "---\n{tags: [private]}\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "a line that is no property",
+      "text": "---\njust words\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "a no-break space beside the tag",
+      "text": "---\ntags: private\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "an invisible character is no empty line",
+      "text": "---\n﻿\n---\n",
+      "judged": "unknown"
+    },
+    {
+      "name": "a rule in the text is no properties",
+      "text": "Words.\n---\ntags: private\n---\n",
+      "judged": "open"
+    },
+    {
+      "name": "properties without tags",
+      "text": "---\ntitle: \"A: B\"\ndate: 2026-12-26\nlinks:\n  - https://example.org/#private\n---\nWords.\n",
+      "judged": "open"
+    },
+    {
+      "name": "in the text",
+      "text": "Words #private here.\n",
+      "judged": "private"
+    },
+    {
+      "name": "at the start",
+      "text": "#private\n",
+      "judged": "private"
+    },
+    {
+      "name": "in capitals",
+      "text": "#Private\n",
+      "judged": "private"
+    },
+    {
+      "name": "below the mark, in the text",
+      "text": "#private/client/a\n",
+      "judged": "private"
+    },
+    {
+      "name": "with a slash at the end",
+      "text": "#private/\n",
+      "judged": "private"
+    },
+    {
+      "name": "before a full stop",
+      "text": "A note, #private.\n",
+      "judged": "private"
+    },
+    {
+      "name": "in brackets",
+      "text": "A note (#private) of mine.\n",
+      "judged": "private"
+    },
+    {
+      "name": "in quotes",
+      "text": "A note \"#private\" of mine.\n",
+      "judged": "private"
+    },
+    {
+      "name": "bold",
+      "text": "**#private**\n",
+      "judged": "private"
+    },
+    {
+      "name": "in markup",
+      "text": "<p>#private</p>\n",
+      "judged": "private"
+    },
+    {
+      "name": "after a dash",
+      "text": "-#private\n",
+      "judged": "private"
+    },
+    {
+      "name": "other tags in the text",
+      "text": "#privateer #private-life #work/private #private_2\n",
+      "judged": "open"
+    },
+    {
+      "name": "an address",
+      "text": "https://example.org/#private and https://example.org/a#private\n",
+      "judged": "open"
+    },
+    {
+      "name": "a link to a heading",
+      "text": "[Private](#private) and [here](notes.md#private)\n",
+      "judged": "open"
+    },
+    {
+      "name": "an attribute",
+      "text": "<a href=\"#private\">x</a> <a href='#private'>y</a>\n",
+      "judged": "open"
+    },
+    {
+      "name": "escaped",
+      "text": "\\#private\n",
+      "judged": "open"
+    },
+    {
+      "name": "two number signs",
+      "text": "##private\n",
+      "judged": "open"
+    },
+    {
+      "name": "a heading",
+      "text": "# Private\n",
+      "judged": "open"
+    },
+    {
+      "name": "in a code span",
+      "text": "Write `#private` to mark it.\n",
+      "judged": "open"
+    },
+    {
+      "name": "in a longer code span",
+      "text": "Write ``a ` #private`` to mark it.\n",
+      "judged": "open"
+    },
+    {
+      "name": "after a span that never closes",
+      "text": "A ` and then #private\n",
+      "judged": "private"
+    },
+    {
+      "name": "in a block of code",
+      "text": "```\n#private\n```\nWords.\n",
+      "judged": "open"
+    },
+    {
+      "name": "in a block of tildes",
+      "text": "~~~ sh\n#private\n~~~\n",
+      "judged": "open"
+    },
+    {
+      "name": "after a block of code",
+      "text": "```\ncode\n```\n#private\n",
+      "judged": "private"
+    },
+    {
+      "name": "in a block that never closes",
+      "text": "```\n#private\n",
+      "judged": "private"
+    },
+    {
+      "name": "a block is not closed by a shorter or another one",
+      "text": "````\n```\n~~~\n#private\n````\n",
+      "judged": "open"
+    },
+    {
+      "name": "a letter with an accent before it",
+      "text": "é#private\n",
+      "judged": "open"
+    }
+  ]
+}
