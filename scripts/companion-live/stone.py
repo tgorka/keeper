@@ -84,7 +84,7 @@ def stone(world):
     """A row on the map puts T3 on the stone at its full size; a draft, a scroll
     and one page go to the whole window and back, by the key inside T3 and by the
     buttons, and are put away and brought back by the flag. Back leads to the list."""
-    first, _ = world.begin(("Plan the picnic", LONG), GARDEN)
+    [first] = world.begin(("Plan the picnic", LONG))
     world.flag_up()
     world.menu(False)
     world.from_the_list("Plan the picnic", first)
@@ -167,7 +167,7 @@ def stone(world):
 
 def stone_menu(world):
     """The same size of window with keeper's menu open beside the map."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.go("River")
     world.menu(True)
     world.from_the_list("Plan the picnic", first)
@@ -178,7 +178,7 @@ def stone_menu(world):
 def stone_covered(world):
     """What keeper lays over the stone hides T3 for as long as it is there: the
     search, its answer, Options, a dialog and the list of links."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.from_the_list("Plan the picnic", first)
     world.keep()
     world.write("Bring the blanket")
@@ -225,7 +225,7 @@ def stone_covered(world):
 def stone_small(world):
     """The window shrinks and grows: T3 is never shown as a phone's page, and the
     stone says why with one button."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.go("River")
     world.menu(False)
     world.from_the_list("Plan the picnic", first)
@@ -273,14 +273,15 @@ def stone_back(world):
 def stone_hears(world):
     """T3's own dictation on the stone: keeper asks for the microphone once, and T3
     hears on the stone and in the whole window, and nothing while put away."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.from_the_list("Plan the picnic", first)
     speak = "document.querySelector('button[aria-label=\"Start voice input\"]')"
     question = "Let T3 Code use the microphone\\?"
-    # Every stream T3 asks for is noted, with what becomes of its sound.
+    # Every stream T3 asks for is noted, with what becomes of its sound: on the prototype, for WebKit
+    # makes `navigator.mediaDevices` anew when nobody holds it.
     world.view(
-        "(() => { const all = window.sounds = [], media = navigator.mediaDevices, was = media.getUserMedia.bind(media);"
-        " media.getUserMedia = async (...a) => { const s = await was(...a), track = s.getAudioTracks()[0];"
+        "(() => { const all = window.sounds = [], proto = MediaDevices.prototype, was = proto.getUserMedia;"
+        " proto.getUserMedia = async function (...a) { const s = await was.apply(this, a), track = s.getAudioTracks()[0];"
         " const one = { track, was: [] }; for (const n of ['mute', 'unmute', 'ended']) track.addEventListener(n, () => one.was.push(n));"
         " all.push(one); return s; }; return 1; })()"
     )
@@ -297,11 +298,16 @@ def stone_hears(world):
     if asked == "T3":
         # Without a model on its server T3 records nothing yet: its page asks as T3's button would.
         world.key("Escape")
-        world.view("(navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 1), 1)")
+        time.sleep(1.5)
+        world.view("(navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 1, (e) => window.refused = String(e)), 1)")
         wait("keeper asks", lambda: world.windows(question))
     world.run("xdotool", "windowactivate", "--sync", world.windows(question)[-1])
+    time.sleep(0.5)
+    world.shot("asks")
     world.key("Tab", "Return")
     hears = lambda: world.view("[sounds.at(-1)?.track.readyState, sounds.at(-1)?.track.muted]") == ["live", False]
+    wait("the person's answer", lambda: world.view("window.refused ?? (sounds.length > 0 && 'given')"), 10)
+    same(world.view("window.refused ?? 'given'"), "given", "what the person answered")
     wait("it hears on the stone", hears, 10)
     world.press_in(world.COMPOSER)
     world.key("shift+F11")
@@ -320,7 +326,7 @@ def stone_hears(world):
 def asked_about(world):
     """A file's menu begins a conversation with one line that names it: it is in
     the composer, and nothing is sent."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     # The one drive is the top of its map.
     world.to_folder("Tides")
     row = world.map_row("Tide tables for the winter")
