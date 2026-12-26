@@ -85,7 +85,8 @@
         "Resources/NOTICE": "../../../NOTICE",
         "Resources/licenses/onnxruntime-1.28.0/LICENSE": "../../../licenses/onnxruntime-1.28.0/LICENSE",
         "Resources/licenses/onnxruntime-1.28.0/ThirdPartyNotices.txt": "../../../licenses/onnxruntime-1.28.0/ThirdPartyNotices.txt",
-        "Resources/licenses/FluidAudio-0.17.4/LICENSE": "../../../licenses/FluidAudio-0.17.4/LICENSE"
+        "Resources/licenses/FluidAudio-0.17.4/LICENSE": "../../../licenses/FluidAudio-0.17.4/LICENSE",
+        "Resources/licenses/sqlcipher-4.21.0/LICENSE": "../../../licenses/sqlcipher-4.21.0/LICENSE"
       }
     },
     "iOS": {

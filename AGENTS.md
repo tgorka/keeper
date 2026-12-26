@@ -79,6 +79,10 @@ Keeper is an open-source, Beeper-style Matrix messenger client (Apache-2.0). It 
   policy amendment, 2026-07-11, story 14.7.) The iPhone notification extension's crate
   `keeper-nse` may carry the same for its two C-ABI exports and nothing else (Epic 98,
   rung `agents-98-nse`).
+- `keeper-keyed` gives every database below the data directory its key (D-118) and may carry the
+  nine allowances K01–K09 of the same inventory and no other. A program that opens databases calls
+  `keeper_keyed::begin()` first and tells how the data stands; no `ATTACH`, no `temp_store` but
+  `MEMORY`, and a store that makes its own file says so (`keeper_keyed::JUST_MADE`).
 - `keeper-graph-query` (the separate graph worker executable) may carry exactly the eleven
   function-scoped allowances U01–U11 in docs/constraints-and-limitations.md: six named
   exports and three safe callbacks without allowances (`scripts/check-graph-boundary.py`

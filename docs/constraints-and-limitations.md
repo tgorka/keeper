@@ -320,7 +320,8 @@ why (`docs/android.md` has the whole list):
 Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
 the desktop-only `keeper-companion-host` crate may carry function-level, audited
 `#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
-`keeper-graph-query` carries exactly the eleven below (OD-1).
+`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the nine that
+give a database its key (D-118).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)
@@ -731,6 +732,47 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `agents_choices` and the first `agents_sessions` batch and logs `agents probe: rows=<n>`
   (target `keeper::shell`), so the real-window end-to-end test proves the Agents window answers
   from keeperd. A release build has no such seam.
+
+### The key of every database: `keeper-keyed` (D-118)
+
+SQLite calls a program back only through C, and a database key is given through C. That is all this
+crate does with `unsafe`: nine function-level allowances in two files, none on a crate or a module.
+`keeper-vault`, which makes the key, has none. A person's data passes through these functions, so
+an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment.
+
+| ID | Function | Boundary |
+|---|---|---|
+| K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), puts `xOpen` in the copy and registers it |
+| K02 | `shim::remove` | Makes SQLite's own layer the default again and takes the copy off the list |
+| K03 | `shim::open` | `xOpen`: asks the judgement, then calls SQLite's own `xOpen`, or hands out a file on no disk |
+| K04 | `shim::is_plain` | Reads the first 16 bytes of an open file through SQLite's own `xRead` |
+| K05 | `shim::nothing` | `xRead` of a refused file: zeroes the buffer SQLite gives, as past the end of a file |
+| K06 | `shim::empty` | `xFileSize` of a refused file: writes 0 where SQLite asks |
+| K07 | `hook::install` | Registers the auto-extension |
+| K08 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal with its words out |
+| K09 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
+
+Eight safe, unexported C-ABI callbacks answer for the rest of a refused file and hold no allowance; a
+tenth allowance reads a layer's name in a test. The hook alone does not do: SQLite has made the file by
+the time it runs, so a refusal would leave an empty one behind.
+
+What the design does not cover, and what is done about it:
+
+- **`ATTACH`** calls no hook. A test over the text of keeper's code and of the vendored syncular client
+  forbids it (`keeper-keyed/tests/scans.rs`).
+- **The graph's projection** (`<actor>.projection`) stays a plain database below the data directory.
+  A separate, confined worker writes and reads it, which has neither the hook nor a key. It holds the
+  titles and texts of the graph's nodes. It moves into the closed folder before anybody can switch
+  protection on. The worker gets the name of a projection alone, and keeper hands it none that does
+  not begin as a plain database (`keeper-graph`'s `projection::header_ok`), so it cannot take a closed
+  store for a damaged one.
+- **What SQLite sorts and its temporary tables** pass by the key. They stay in memory while the data is
+  protected; a file for them is refused whatever a pragma asks for.
+- **A copy of a page put back in its place** is accepted, by SQLCipher as by any encryption of a disk.
+  Nothing here is proof against somebody who can write to the disk and gives the device back.
+- **Never protected** is not without any change: SQLCipher is compiled with `SQLITE_TEMP_STORE=2`, so
+  what SQLite sorts stays in memory by default, where the plain build puts it in a file. The files a
+  person has are the same to the byte.
 
 ### Existing platform exceptions
 
