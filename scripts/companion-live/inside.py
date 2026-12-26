@@ -23,6 +23,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 KEEPER = "tauri://localhost"
 LABEL = "keeper window"
+# What a scenario has of the environment it is started in: where programs, GTK's
+# descriptions and the engine's codecs are, where that is no fixed place (Nix).
+PASSED = ("PATH", "GI_TYPELIB_PATH", "GSETTINGS_SCHEMA_DIR", "GST_PLUGIN_SYSTEM_PATH_1_0")
 # Where keeper's page has the view in these scenarios.
 SLOT = {"x": 260, "y": 40, "width": 1100, "height": 800}
 
@@ -70,10 +73,33 @@ def children(parent, name="WebKit"):
     return found
 
 
+def group_lives(process):
+    """Whether anything of a process's group is there still."""
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def begun_by(pid, ancestor):
+    """Whether a process is this one, or one it began, or one that one began."""
+    while pid > 1:
+        if pid == ancestor:
+            return True
+        said = stat(pid)
+        pid = said[2] if said else 0
+    return False
+
+
 class World:
     """A keeper, a T3 server, a display and a home, all of one scenario's own."""
 
     screen = 1400, 900
+    scale = 1
+    # Under X; `wayland.py` puts another screen here.
+    wayland = False
 
     def __init__(self, options):
         self.keeper_program, self.t3 = options.keeper, options.server
@@ -90,7 +116,7 @@ class World:
         process = subprocess.Popen(
             [str(one) for one in arguments],
             env=env or self.env,
-            stdin=subprocess.DEVNULL,
+            stdin=more.pop("stdin", subprocess.DEVNULL),
             stdout=more.pop("stdout", subprocess.DEVNULL),
             stderr=more.pop("stderr", subprocess.DEVNULL),
             start_new_session=True,
@@ -101,40 +127,33 @@ class World:
 
     def end(self):
         for process in reversed(self.running):
+            # With all it began, which may take longer to go than itself.
             for how in (signal.SIGTERM, signal.SIGKILL):
-                if process.poll() is not None:
-                    break
-                os.killpg(process.pid, how)
                 try:
-                    process.wait(5)
-                except subprocess.TimeoutExpired:
-                    pass
+                    os.killpg(process.pid, how)
+                except ProcessLookupError:
+                    break
+                until = time.monotonic() + 5
+                while time.monotonic() < until and group_lives(process):
+                    time.sleep(0.05)
         shutil.rmtree(self.home, ignore_errors=True)
 
     # ------------------------------------------------------------ the desktop
 
     def display(self):
-        read, write = os.pipe()
-        os.set_inheritable(write, True)
-        env = {"PATH": os.environ["PATH"], "HOME": str(self.home)}
+        env = self.env = {"HOME": str(self.home)}
+        env |= {name: os.environ[name] for name in PASSED if name in os.environ}
         boxed = subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True)
         if boxed.returncode != 0:
             (self.home / "tools").mkdir()
             (self.home / "tools/bwrap").symlink_to(HERE / "unboxed.py")
             env["PATH"] = f"{self.home}/tools:{env['PATH']}"
-        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
-        self.env = env
-        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
-        os.close(write)
-        number = os.read(read, 16).decode().strip()
         runtime = self.home / "run"
         runtime.mkdir(mode=0o700)
         for name in ("config", "data", "cache", "state"):
             (self.home / name).mkdir(mode=0o700)
             env[f"XDG_{name.upper()}_HOME"] = str(self.home / name)
         env |= {
-            "DISPLAY": f":{number}",
-            "GDK_BACKEND": "x11",
             "LANG": "C.UTF-8",
             "USER": "user",
             "SHELL": "/bin/sh",
@@ -147,6 +166,16 @@ class World:
             "https_proxy": "http://127.0.0.1:9",
             "no_proxy": "127.0.0.1,localhost",
         }
+        self.compositor()
+
+    def compositor(self):
+        """The screen, and what puts windows on it."""
+        read, write = os.pipe()
+        os.set_inheritable(write, True)
+        size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
+        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
+        os.close(write)
+        self.env |= {"DISPLAY": f":{os.read(read, 16).decode().strip()}", "GDK_BACKEND": "x11"}
         # No title bars, as under a tiling compositor: a window's page begins at
         # its corner.
         rules = self.home / "openbox.xml"
@@ -161,6 +190,9 @@ class World:
         )
         self.start(["openbox", "--config-file", rules])
         time.sleep(0.5)
+
+    def drawn_with(self):
+        """Without a graphics card here: nothing to ask."""
 
     def run(self, *arguments, check=True):
         done = subprocess.run(
@@ -240,7 +272,9 @@ class World:
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         self.t3_env = {
-            key: value for key, value in self.env.items() if key not in ("DISPLAY", "GDK_BACKEND")
+            key: value
+            for key, value in self.env.items()
+            if key not in ("DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "GDK_BACKEND")
         } | {
             "T3CODE_LAN": "false",
             "T3CODE_TELEMETRY_ENABLED": "false",
@@ -251,15 +285,18 @@ class World:
 
     def serve(self):
         at = ["--host", "127.0.0.1", "--port", self.port, "--base-dir", self.base]
+        # T3 Code may be behind a wrapper of its own, which ends with the thread
+        # that started it: that is the shell's, not one of this program's.
+        behind = ["sh", "-c", '"$@" & wait $!', "sh"]
         self.t3_process = self.start(
-            [self.t3, "serve", "--no-browser", *at, self.work], env=self.t3_env, cwd=self.work
+            [*behind, self.t3, "serve", "--no-browser", *at, self.work], env=self.t3_env, cwd=self.work
         )
         runtime = self.base / "userdata/server-runtime.json"
 
         def answers():
             # Not what one that was killed left behind.
             try:
-                lives = json.loads(runtime.read_text())["pid"] == self.t3_process.pid
+                lives = begun_by(json.loads(runtime.read_text())["pid"], self.t3_process.pid)
             except (OSError, ValueError, KeyError):
                 return False
             with socket.socket() as one:
@@ -325,6 +362,7 @@ class World:
             self.app = self.start([self.keeper_program], env=env, stdout=log, stderr=log)
         wait("keeper's page", lambda: self.own("Boolean(window.__TAURI_INTERNALS__)"), 60)
         self.own_engine = children(self.app.pid)
+        self.drawn_with()
         # Its window is at the display's corner, so that a place of its page is
         # one of the display.
         window = wait("keeper's window", lambda: self.windows("keeper"))[-1]
@@ -773,6 +811,8 @@ def stubborn(world):
     program = pathlib.Path(world.t3)
     own = world.home / "server"
     shutil.copytree(program.parent, own, symlinks=True)
+    # A package's files may be ones nobody writes.
+    subprocess.run(["chmod", "-R", "u+w", own], check=True)
     (own / "client/beat.js").write_text(WORKER)
     world.t3 = own / program.name
     first = world.ready()
@@ -1236,8 +1276,15 @@ def main():
     parser.add_argument("--seed")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--soak", type=float)
+    # By scripts/companion-inside-live.sh, which looks for the card and builds the hand.
+    parser.add_argument("--card")
+    parser.add_argument("--hand")
     parser.add_argument("--child")
     options = parser.parse_args()
+    if options.card:
+        import wayland
+
+        wayland.put_on(options)
     if options.child:
         child(options)
         return 0
@@ -1251,17 +1298,24 @@ def main():
     shots.mkdir(parents=True, exist_ok=True)
     names = ["soak"] if options.soak else list(scenarios())
     names = [one for one in names if not options.only or one in options.only.split(",")]
+    if options.card and not options.soak:
+        for name in [one for one in names if hasattr(scenarios()[one][1], "x11_only")]:
+            print(f"--   {name}: not on Wayland, {scenarios()[name][1].x11_only}")
+            names.remove(name)
     cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache")
     cache.mkdir(parents=True, exist_ok=True)
     # The person's own environment names their server, their desktop and their
     # secrets: a scenario has none of it.
-    env = {"PATH": os.environ["PATH"], "LIVE_CACHE": str(cache), "LANG": "C.UTF-8"}
+    env = {name: os.environ[name] for name in PASSED if name in os.environ}
+    env |= {"LIVE_CACHE": str(cache), "LANG": "C.UTF-8"}
 
     def run(name):
         began = time.monotonic()
         arguments = ["--keeper", options.keeper, "--server", options.server, "--shots", str(shots)]
         if options.seed:
             arguments += ["--seed", options.seed]
+        if options.card:
+            arguments += ["--card", options.card, "--hand", options.hand]
         if options.soak:
             arguments += ["--soak", str(options.soak)]
         limit = 300 + (options.soak or 0) * 60
@@ -1287,4 +1341,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # One module, however it is asked for: `wayland.py` changes its world.
+    sys.modules["inside"] = sys.modules["__main__"]
     sys.exit(main())

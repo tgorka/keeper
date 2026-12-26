@@ -324,6 +324,31 @@ It runs the real T3 Code server and its web client, the agent program as it is, 
 model and keeper's server are stand-ins. Run it when T3 Code's pin moves. A real model, a
 Wayland desktop and a Mac are outside it.
 
+## For maintainers: T3 Code inside keeper, live
+
+```sh
+bunx vite build
+cd src-tauri && cargo build -p keeper --bin keeper --features tauri/custom-protocol
+cargo build -p keeper-replica --example seed_drive && cd ..
+scripts/companion-inside-live.sh --keeper src-tauri/target/debug/keeper \
+  --seed src-tauri/target/debug/examples/seed_drive --server /path/to/t3 [--only ways,moved] [--wayland]
+```
+
+It runs keeper's own program and a T3 Code server of its own, each scenario with a home, a server and a screen that are
+gone afterwards, and presses what a person presses. Without `--wayland` the screen is Xvfb's, where nothing is drawn with a
+graphics card. **With `--wayland` it is sway without a screen, on this machine's card**: nothing of it is seen on the
+desktop you sit at. `ways_twice` is the one at scale 2. On NixOS or with Nix:
+
+```sh
+nix-shell -p sway grim wl-clipboard imagemagick nodejs gcc pkg-config wayland libxkbcommon dbus bubblewrap gtk3 \
+  gobject-introspection "python3.withPackages (p: [ p.pygobject3 ])" --run "scripts/companion-inside-live.sh … --wayland"
+```
+
+Run it with `--wayland` on a computer with a card **before merging anything that touches where the view stands, what
+window it is in or how it is drawn**, and when WebKitGTK or T3 Code's pin moves. Once a view that went to another window was
+black on a real card and well on Xvfb, and every other test was green. `heard_away` runs on X alone: on Wayland no program
+takes a key of the whole desktop's.
+
 ## For maintainers: moving the pin
 
 ```sh

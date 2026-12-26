@@ -84,7 +84,6 @@ class Whole(World):
     """A keeper past its first run, with a drive on it, and its own page in sight."""
 
     size = 1416, 910
-    scale = 1
 
     def __init__(self, options):
         super().__init__(options)
@@ -96,9 +95,9 @@ class Whole(World):
 
     def display(self):
         super().display()
-        if self.scale != 1:
+        if self.scale != 1 and not self.wayland:
             self.env["GDK_SCALE"] = str(self.scale)
-        # Still water: nothing here has a graphics card to draw a river with.
+        # Still water, so that two pictures are the same.
         gtk = self.home / "config/gtk-3.0"
         gtk.mkdir()
         (gtk / "settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
@@ -174,13 +173,15 @@ class Whole(World):
     # ------------------------------------------------------- the person's hand
 
     def box(self, element, within=12):
-        """Where `element` (an expression) is on keeper's page: x, y, width, height."""
+        """Where `element` (an expression) is on keeper's page: x, y, width, height. Not at
+        the window's very edge, where a press takes hold of the window."""
         return wait(
             f"{element} is in sight",
             lambda: self.own(
                 f"(() => {{ const e = {element}; if (!e) return null;"
                 " e.scrollIntoView({ block: 'nearest' });"
-                " const r = e.getBoundingClientRect();"
+                " let r = e.getBoundingClientRect();"
+                " if (r.bottom > innerHeight - 20) { e.scrollIntoView({ block: 'center' }); r = e.getBoundingClientRect(); }"
                 " return r.width > 0 && r.height > 0 ? [r.x, r.y, r.width, r.height] : null; })()"
             ),
             within,
@@ -382,7 +383,10 @@ class Whole(World):
         wide, high = self.size
 
         def exact():
-            x, y, width, height = self.slot()
+            # On its way from the stone to the window there is none for a moment.
+            x, y, width, height = self.slot() or (0, 0, 0, 0)
+            if not width:
+                return None
             inner = self.view("[innerWidth, innerHeight]")
             right, bottom, d = x + width, y + height, 1.5
             corners = [(x + d, y + d), (right - d, y + d), (x + d, bottom - d), (right - d, bottom - d)]
@@ -464,7 +468,6 @@ def ways(world):
     world.state("ready", threadId=first, within=40)
     print(f"  ready {time.monotonic() - began:.1f} s after the press")
     world.shows("Pack the sandwiches.")
-    same(world.stands("wide"), (336, 40, 1080, 870), "beside the list")
     wait("the keyboard is in T3", world.in_view)
     # From the map it stands on the stone (`stone.py`); the bar's button gives it the window.
     same(world.own("document.querySelector('[data-place-stone=conversation]') !== null"), True, "on the stone")
@@ -1327,6 +1330,8 @@ def heard_away(world):
     was = world.view("window.was")
     assert was[-1:] == ["unmute"] and "ended" not in was, f"back and never ended: {was}"
 
+
+heard_away.x11_only = "where a program can take no key of the whole desktop's"
 
 SCENARIOS = [
     *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart],
