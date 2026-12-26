@@ -85,4 +85,17 @@ describe("what fits in the bar", () => {
     expect([ids(bar), ids(more)]).toEqual(["undo", "minus level plus paper"]);
     expect(ids(fitControls(controls, 400).bar)).toBe("undo minus level plus paper");
   });
+
+  it("lets those that may go for the title go out of their group, first under More", () => {
+    const zoom = { group: "zoom" };
+    const controls = [
+      one("undo"),
+      one("minus", { ...zoom, spare: true }),
+      one("level", { ...zoom, text: "100%" }),
+      one("plus", { ...zoom, spare: true }),
+      one("about", { at: "more" }),
+    ];
+    const { bar, more } = fitControls(controls, 400, true);
+    expect([ids(bar), ids(more)]).toEqual(["undo level", "minus plus about"]);
+  });
 });
