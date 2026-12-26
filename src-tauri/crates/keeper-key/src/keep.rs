@@ -347,15 +347,15 @@ impl Keeping {
             return;
         }
         let state = self.holder.state(now);
-        // Never admit a replacement keeperd line once logout closing or
-        // shutting has begun: keep any existing line alive to finish saving
+        // Never admit a replacement keeperd line once logout/cut-off closing
+        // or shutting has begun: keep any existing line alive to finish saving
         // and closing, and refuse the newcomer.
         match state {
             State::Closing {
-                reason: Reason::Logout,
+                reason: Reason::Logout | Reason::CutOff,
                 ..
             } => {
-                tracing::info!(?state, "refusing replacement keeperd line after logout");
+                tracing::info!(?state, "refusing replacement keeperd line during teardown");
                 return;
             }
             State::Shutting { .. } => {

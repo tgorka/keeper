@@ -1617,3 +1617,92 @@ async fn a_signal_burst_does_not_stall_the_shared_dbus_connection() {
         began.elapsed()
     );
 }
+
+/// Astra re-check: `CutOff` outranks `Logout`, so both `CutOff -> Logout` and
+/// `Logout -> CutOff` leave the holder in `Closing(CutOff)`. Even if logind
+/// then reports the session active, an overlapping replacement `keeperd` line
+/// must be refused and obtain no keys while the existing line finishes saving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cutoff_and_logout_in_either_order_refuses_replacement_keeperd() {
+    for cutoff_first in [true, false] {
+        let mut machine = Machine::new().await;
+        machine.unlock().await.unwrap();
+        let existing = machine.line().await.unwrap();
+        assert!(matches!(
+            *existing.seen().borrow(),
+            Seen::State(State::Open { .. })
+        ));
+
+        if cutoff_first {
+            existing.lock_cut_off().await.unwrap();
+            let seen = sees(&existing, is_closing).await;
+            assert!(matches!(
+                seen,
+                Seen::State(State::Closing {
+                    reason: Reason::CutOff,
+                    ..
+                })
+            ));
+            // Logout arrives while already in Closing(CutOff); wait for the
+            // fast 50 ms poll to deliver SessionOver so both events have run.
+            machine.said.lock().unwrap().sessions[0].1 = "closing";
+            sleep(Duration::from_millis(150)).await;
+        } else {
+            machine.said.lock().unwrap().sessions[0].1 = "closing";
+            let seen = sees(&existing, is_closing).await;
+            assert!(matches!(
+                seen,
+                Seen::State(State::Closing {
+                    reason: Reason::Logout,
+                    ..
+                })
+            ));
+            // CutOff upgrades Closing(Logout) to Closing(CutOff).
+            existing.lock_cut_off().await.unwrap();
+            let seen = sees(&existing, |seen| {
+                matches!(
+                    seen,
+                    Seen::State(State::Closing {
+                        reason: Reason::CutOff,
+                        ..
+                    })
+                )
+            })
+            .await;
+            assert!(matches!(
+                seen,
+                Seen::State(State::Closing {
+                    reason: Reason::CutOff,
+                    ..
+                })
+            ));
+        }
+
+        // Logind reports active again so `check_session()` passes: `speaks()`
+        // must still refuse a replacement `keeperd` line during `Closing(CutOff)`.
+        machine.said.lock().unwrap().sessions[0].1 = "active";
+        let replacement = refused(machine.line().await);
+        assert!(
+            matches!(replacement, LineError::Ended | LineError::Io(_)),
+            "cutoff_first={cutoff_first}: {replacement}"
+        );
+        {
+            use tokio::io::AsyncWriteExt as _;
+            let mut raw = greets_as(&machine, Role::Keeperd, 1..=1, "test").await;
+            let _ = raw.write_all(&Ask::Key(KeyName::Database).frame()).await;
+            let _ = raw.shutdown().await;
+            let frame = timeout(SOON, read(&mut raw)).await.expect("in time");
+            assert!(
+                matches!(frame, Ok(None) | Err(_)),
+                "cutoff_first={cutoff_first}: pipelined replacement got {frame:?}"
+            );
+        }
+
+        // Existing line stays alive to finish saving and shut cleanly.
+        database(&existing).await.unwrap();
+        existing.settled().await.unwrap();
+        sees(&existing, is_shutting).await;
+        existing.closed().await.unwrap();
+        assert_eq!(machine.ended().await, Ended::Renew);
+    }
+}
