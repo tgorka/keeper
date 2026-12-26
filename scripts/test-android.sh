@@ -122,7 +122,27 @@ for name in "${CASES[@]}"; do
       ;;
   esac
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+  if [ "$name" = g1_keeperStandsStillAfterALine ]; then
+    # It never answers: its verdict is what `g2` finds.
+    lines=""
+    for one in 0:0.1 100:0.2 300:0.3 500:0.4; do
+      "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+      "$ADB" shell timeout 120 am instrument -w -r -e freezeAfter "${one%:*}" -e line "${one#*:}" \
+        -e class "$CLASS#$name" "$RUNNER" </dev/null >/dev/null || true
+      lines="$lines${lines:+,}${one#*:}"
+    done
+    RUNNER="-e lines $lines $RUNNER"
+    echo "done  $name, four times ($((SECONDS - started)) s)"
+    continue
+  fi
+  # Written with no server within reach: the ways to this computer are cut and laid again.
+  ways=""
+  if [ "$name" = f1_theDeviceChangesUnderThePage ]; then
+    ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk '{print $2 "=" $3}')"
+    "$ADB" reverse --remove-all </dev/null
+  fi
   answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.

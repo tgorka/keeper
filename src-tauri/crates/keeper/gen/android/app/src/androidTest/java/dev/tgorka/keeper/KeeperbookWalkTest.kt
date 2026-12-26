@@ -6,7 +6,11 @@ import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -299,6 +303,169 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
   }
 
+  /**
+   * The device changes under an open page, each time just after the pen lifted and with no server
+   * within reach (`scripts/test-android.sh` cuts the way for the cases that begin with `f1`): the
+   * window stays the one it was, the page too, and the new line, and the next one draws.
+   */
+  @Test
+  fun f1_theDeviceChangesUnderThePage() {
+    assumeNotNull(link)
+    openThePage()
+    js("window.mark = 'the same page'")
+    val native = shell("wm density").substringAfter("Physical density: ").substringBefore('\n').trim().toInt()
+    val report = StringBuilder("text zoom ${zoom()}\n")
+    val changes =
+      listOf(
+        "a larger font" to ("settings put system font_scale 1.3" to "settings put system font_scale 1.0"),
+        "a bolder font" to
+          ("settings put secure font_weight_adjustment 300" to "settings put secure font_weight_adjustment 0"),
+        "a larger display" to ("wm density ${native * 5 / 4}" to "wm density reset"),
+        "dark mode" to ("cmd uimode night yes" to "cmd uimode night no"),
+        "other colours" to
+          ("settings put secure theme_customization_overlay_packages $COLOURS" to
+            "settings delete secure theme_customization_overlay_packages"),
+      )
+    try {
+      for ((at, change) in changes.withIndex()) {
+        report.append(underAChange(change.first, 0.72f - at * 0.1f) { shell(change.second.first) })
+        shell(change.second.second)
+        SystemClock.sleep(1_500)
+      }
+      report.append(underAChange("a keyboard", 0.22f) { plugged("keyboard", KEYBOARD) })
+      report.append(underAChange("a mouse", 0.12f) { plugged("mouse", MOUSE) })
+      report.append(underAChange("another screen", 0.02f) { anotherScreen() })
+    } finally {
+      changes.forEach { shell(it.second.second) }
+      shell("settings delete global overlay_display_devices")
+      File(app.getExternalFilesDir(null), "device-test/changes.txt").writeText(report.toString())
+    }
+    until("saved on the device") { js("[...document.querySelectorAll('[title]')].some((e) => /on this device/.test(e.title))") == "true" }
+  }
+
+  /** Everything written in between was sent once the server was there, and is there in a new keeper. */
+  @Test
+  fun f2_whatWasWrittenUnderTheChangesIsThere() {
+    assumeNotNull(link)
+    openThePage()
+    until("saved", 60_000) { saved() }
+    picture("change-all")
+    val paper = paper()
+    // The view may lie a little elsewhere after so many changes, so the lines are counted.
+    val shot = screen()
+    val rows =
+      (paper.top.toInt() until paper.bottom.toInt()).filter { y ->
+        (0..20).count { reddish(shot.getPixel((paper.left + paper.width() * 0.94f).toInt() + it, y)) } > 10
+      }
+    val lines = rows.zipWithNext().count { (a, b) -> b - a > 20 } + if (rows.isEmpty()) 0 else 1
+    assertEquals("eight lines, in the rows $rows", 8, lines)
+  }
+
+  /**
+   * keeper's main thread stands still `freezeAfter` milliseconds after the pen lifted, as in the
+   * freeze wry had, until somebody ends the app. This case never answers: `scripts/test-android.sh`
+   * runs it with several times and `g2` looks for the lines.
+   */
+  @Test
+  fun g1_keeperStandsStillAfterALine() {
+    assumeNotNull(link)
+    val given = InstrumentationRegistry.getArguments()
+    val after = given.getString("freezeAfter")
+    assumeNotNull(after)
+    openThePage()
+    drawAt(paper(), given.getString("line")!!.toFloat())
+    SystemClock.sleep(after!!.toLong())
+    Handler(Looper.getMainLooper()).postAtFrontOfQueue { while (true) SystemClock.sleep(1_000) }
+    // A person waits a moment before they close it.
+    SystemClock.sleep(5_000)
+    Process.killProcess(Process.myPid())
+  }
+
+  @Test
+  fun g2_whatWasWrittenBeforeTheFreezeIsThere() {
+    assumeNotNull(link)
+    val lines = InstrumentationRegistry.getArguments().getString("lines")
+    assumeNotNull(lines)
+    openThePage()
+    SystemClock.sleep(3_000)
+    picture("after-the-freezes")
+    val paper = paper()
+    val gone = lines!!.split(',').filter { lineAt(paper, it.toFloat()) == null }
+    assertEquals("lines that are gone", emptyList<String>(), gone)
+  }
+
+  private fun openThePage() {
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    touch(of("document.querySelector('[data-page-tile]')"))
+    until("the page", 60_000) { has("Pen only") }
+    SystemClock.sleep(1_500)
+    touch("Pen 3, ")
+    SystemClock.sleep(300)
+  }
+
+  /** A short line on the right, where the walk wrote nothing. */
+  private fun drawAt(paper: RectF, line: Float) {
+    val y = paper.top + paper.height() * line
+    val pen = Pen(PEN)
+    pen.down(paper.left + paper.width() * 0.9f, y)
+    pen.to(paper.right - 20, y)
+    pen.up()
+  }
+
+  private fun lineAt(paper: RectF, line: Float): Rect? =
+    inkBox(paper.top + paper.height() * line, 25, paper.left + paper.width() * 0.88f)
+
+  private fun zoom(): Int {
+    var zoom = 0
+    instrumentation.runOnMainSync { zoom = web()!!.settings.textZoom }
+    return zoom
+  }
+
+  /** Draws, changes the device at once, and looks: the same window, the same page, the line. */
+  private fun underAChange(what: String, line: Float, change: () -> Unit): String {
+    val paper = paper()
+    val before = app.resources.configuration.toString()
+    drawAt(paper, line)
+    change()
+    SystemClock.sleep(3_000)
+    picture("change-$line")
+    val now = "$what: windows ${made.size}, mark ${js("window.mark")}, text zoom ${zoom()}, " +
+      "ratio ${js("devicePixelRatio")}, told ${front!!.resources.configuration.toString() != before}\n"
+    assertEquals("one window. $now", 1, made.size)
+    assertEquals("one page. $now", "\"the same page\"", js("window.mark"))
+    assertTrue("the ink is there. $now", ink(paper()) > 0)
+    return now
+  }
+
+  /** Android's `uinput` keeps a made-up device plugged in for as long as it runs. */
+  private fun plugged(kind: String, bits: String) {
+    val register =
+      "{\"id\":1,\"command\":\"register\",\"name\":\"walk $kind\",\"vid\":4660,\"pid\":22136,\"bus\":\"usb\",$bits}"
+    val pipes = instrumentation.uiAutomation.executeShellCommandRw("uinput -")
+    android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipes[1]).use {
+      it.write((register + "\n{\"id\":1,\"command\":\"delay\",\"duration\":2500}\n").toByteArray())
+      it.flush()
+      SystemClock.sleep(2_800)
+    }
+    pipes[0].close()
+  }
+
+  /** A second screen is there, keeper goes over to it and comes back. */
+  private fun anotherScreen() {
+    shell("settings put global overlay_display_devices 1920x1080/240")
+    SystemClock.sleep(1_500)
+    val other =
+      app.getSystemService(DisplayManager::class.java).displays.map { it.displayId }.filter { it != 0 }
+    assertTrue("a second screen", other.isNotEmpty())
+    val task = front!!.taskId
+    shell("am display move-stack $task ${other.last()}")
+    SystemClock.sleep(2_500)
+    shell("am display move-stack $task 0")
+    SystemClock.sleep(1_500)
+  }
+
   /** How high the on-screen keyboard is, in the screen's pixels. */
   private fun keys(): Int {
     var high = 0
@@ -331,13 +498,13 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assertTrue("what the page believes: $inside of $room", abs(inside - room) < 3)
   }
 
-  /** Around what is red within 60 pixels above and below [y]. */
-  private fun inkBox(y: Float): Rect? {
+  /** Around what is red within [reach] pixels above and below [y], right of [from]. */
+  private fun inkBox(y: Float, reach: Int = 60, from: Float = 0f): Rect? {
     val shot = screen()
     val found = Rect(Int.MAX_VALUE, Int.MAX_VALUE, -1, -1)
     val paper = paper()
-    for (row in (y - 60).toInt()..(y + 60).toInt()) {
-      for (x in paper.left.toInt() until paper.right.toInt()) {
+    for (row in (y - reach).toInt()..(y + reach).toInt()) {
+      for (x in maxOf(paper.left, from).toInt() until paper.right.toInt()) {
         if (reddish(shot.getPixel(x, row))) {
           found.set(minOf(found.left, x), minOf(found.top, row), maxOf(found.right, x), maxOf(found.bottom, row))
         }
@@ -441,6 +608,13 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val COLOURS =
+      "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"
+    // Linux's own numbers: UI_SET_EVBIT 100, UI_SET_KEYBIT 101, UI_SET_RELBIT 102.
+    val KEYBOARD =
+      "\"configuration\":[{\"type\":100,\"data\":[1]},{\"type\":101,\"data\":[${(1..88).joinToString(",")}]}]"
+    const val MOUSE =
+      "\"configuration\":[{\"type\":100,\"data\":[1,2]},{\"type\":101,\"data\":[272,273]},{\"type\":102,\"data\":[0,1]}]"
     const val PAIR = "Pair this device"
     const val BOX = "[role=textbox]"
     const val BUTTONS = "[...document.querySelectorAll('button')]"
