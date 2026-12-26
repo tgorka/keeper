@@ -75,6 +75,9 @@ async function readFile(domain: string, entryId: string): Promise<string> {
  * screen and in a chunk of its own: neither keeper's first one nor the map's holds a feature.
  */
 const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
+const PhonePlaceFeeds = lazy(async () => ({
+  default: (await import("@/lib/places/feeds")).PhonePlaceFeeds,
+}));
 
 const logListing = logFailure("journey.driveIcons");
 
@@ -220,6 +223,8 @@ export const desktopJourneyShell: JourneyShell = {
 export const phoneJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   changes: false,
+  queries: false,
+  touch: true,
   files: undefined,
   connections: undefined,
   leftOut: undefined,
@@ -231,9 +236,8 @@ export const phoneJourneyShell: JourneyShell = {
   conversation: undefined,
 };
 
-/** A computer's window, or a phone's: Rust says which, before the bundle runs. */
-const appJourneyShell = (): JourneyShell =>
-  platformStore.getState().disclosure === null ? desktopJourneyShell : phoneJourneyShell;
+/** Whether this is a phone's or a tablet's build: Rust says so before the bundle runs. */
+const onPhone = () => platformStore.getState().disclosure !== null;
 
 /**
  * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out,
@@ -273,13 +277,17 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
       live = false;
     };
   }, []);
+  const phone = onPhone();
+  const shell = props.detached
+    ? detachedJourneyShell
+    : phone
+      ? phoneJourneyShell
+      : desktopJourneyShell;
   return (
     <>
-      <JourneyView {...props} shell={props.detached ? detachedJourneyShell : appJourneyShell()} />
+      <JourneyView {...props} shell={shell} />
       {!props.detached && (
-        <Suspense fallback={null}>
-          <PlaceFeeds />
-        </Suspense>
+        <Suspense fallback={null}>{phone ? <PhonePlaceFeeds /> : <PlaceFeeds />}</Suspense>
       )}
     </>
   );

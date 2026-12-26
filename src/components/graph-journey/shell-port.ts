@@ -163,6 +163,13 @@ export interface JourneyShell {
    */
   changes?: boolean;
   /**
+   * Whether the map answers Cypher; `true` where nothing is said. `false` on a phone and a tablet: a
+   * query over a large drive takes more memory than they have (D-116).
+   */
+  queries?: boolean;
+  /** The map is used with a finger alone: a phone, a tablet. Its rows are 44 px high at least. */
+  touch?: boolean;
+  /**
    * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
    * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2).
    */

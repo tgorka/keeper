@@ -26,7 +26,7 @@ import {
   notHere,
   type SoFar,
 } from "./atlas";
-import type { CypherVocabulary } from "./cypher/contract";
+import { type CypherVocabulary, NOT_ASKED_HERE } from "./cypher/contract";
 import type { SearchQuestion } from "./search-question";
 import type { AnswerCell, AnswerPage, AnswerPart, Asked, Question } from "./use-search";
 
@@ -300,6 +300,20 @@ export async function askCypher(
   { question, hidden }: Asked,
   soFar?: SoFar<AnswerPage>,
 ): Promise<AnswerPage> {
+  if (!atlas.queries) {
+    // Said as what is wrong with the query: the answer then stands, and nothing asks it again.
+    return pageOf(atlas, question, {
+      parts: [],
+      apart: [],
+      isUnder: () => false,
+      problem: { message: NOT_ASKED_HERE, start: 0, end: 0, unfinished: false },
+      notes: [],
+      failed: [],
+      away: [],
+      underGone: false,
+      slow: [],
+    });
+  }
   // Read beside the query, so a table is drawn as soon as there is one.
   void import("./answer-table").catch(logTable);
   const answer = await atlas.cypherAll(

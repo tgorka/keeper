@@ -45,7 +45,7 @@ import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { ReferenceMark } from "./reference";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
-import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
+import { Boulder, FaceList, FaceRow, fileType, type Pitch, TOUCH } from "./stone-face";
 import type { TopicListProps } from "./topic-list";
 import type { Finder, FinderHit, SearchScope } from "./use-finder";
 
@@ -65,6 +65,8 @@ const SEARCH_SORT_OPTIONS = [
  * whatever the stone's width, the least a small map had: a wider stone must never show fewer rows.
  */
 const ENTRY_PITCH: Pitch = { share: 0, least: 34, most: 34 };
+/** The same under a finger. */
+const TOUCH_PITCH: Pitch = { share: 0, least: TOUCH, most: TOUCH };
 const MATCH_PITCH: Pitch = { share: 0, least: 48, most: 48 };
 const PAGER = { next: "Next files", first: "Back to first file" };
 
@@ -120,6 +122,8 @@ export interface RiverStoneFaceProps {
   onInspectStone(stone: GraphRiverStoneVm): void;
   onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
   onPickHit(hit: FinderHit): void;
+  /** Its rows are pressed with a finger. */
+  touch?: boolean;
   onNewFile?(stone: GraphRiverStoneVm): void;
   onNewFolder?(stone: GraphRiverStoneVm): void;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
@@ -158,6 +162,7 @@ export function RiverStoneFace({
   onInspectStone,
   onOpenRow,
   onPickHit,
+  touch = false,
   onNewFile,
   onNewFolder,
   onStoneContextMenu,
@@ -449,7 +454,7 @@ export function RiverStoneFace({
             failed={results.status === "failed"}
             label={filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`}
             idOf={idOf}
-            pitch={filtering ? MATCH_PITCH : ENTRY_PITCH}
+            pitch={filtering ? MATCH_PITCH : touch ? TOUCH_PITCH : ENTRY_PITCH}
             startAt={kept.key === key ? kept.top : 0}
             onTop={onTop}
             onMore={finder.loadMore}

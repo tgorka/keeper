@@ -158,3 +158,16 @@ export default function PlaceFeeds() {
     </>
   );
 }
+
+/**
+ * What says something on the map of a phone and a tablet (D-116): the chats and keeper's own settings. The
+ * other features read modules that are not bound there, and would stand on the map only to say so.
+ */
+export function PhonePlaceFeeds() {
+  return (
+    <>
+      <MessagesPlace />
+      <SettingsPlace />
+    </>
+  );
+}

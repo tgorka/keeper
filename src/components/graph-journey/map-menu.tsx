@@ -164,6 +164,8 @@ function menuFor({
 }: MenuTools) {
   const windows = places.byId.get("windows")?.ties;
   const { shown } = river;
+  // Where the map is only read, no menu has a way to change it (`may-change.ts`).
+  const mayChange = shell?.changes !== false;
   const ofFlag = (flag: Flag): RiverMenuEntry[] => {
     const { slot } = flag;
     return [
@@ -241,41 +243,47 @@ function menuFor({
       onSelect: () => copyText(node.link),
     },
   ];
-  const createEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] => [
-    {
-      kind: "item",
-      id: `${id}new-file`,
-      label: `New file in ${node.title}…`,
-      icon: <FilePlus className="size-3.5" />,
-      onSelect: () => createIn("create-file", node),
-    },
-    {
-      kind: "item",
-      id: `${id}add-files`,
-      label: `Add files to ${node.title}…`,
-      icon: <Files className="size-3.5" />,
-      onSelect: () => createIn("add-files", node),
-    },
-    {
-      kind: "item",
-      id: `${id}new-folder`,
-      label: `New folder in ${node.title}…`,
-      icon: <FolderPlus className="size-3.5" />,
-      onSelect: () => createIn("create-folder", node),
-    },
-    {
-      kind: "item",
-      id: `${id}add-page`,
-      label: `Add a web page to ${node.title}…`,
-      icon: <Globe className="size-3.5" />,
-      renamed: async () => {
-        const drives = atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
-        const { oneTakesPrograms } = await import("@/lib/sources/takes");
-        return (await oneTakesPrograms(client, drives)) ? `Add an address to ${node.title}…` : null;
-      },
-      onSelect: () => createIn("add-page", node),
-    },
-  ];
+  const createEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
+    !mayChange
+      ? []
+      : [
+          {
+            kind: "item",
+            id: `${id}new-file`,
+            label: `New file in ${node.title}…`,
+            icon: <FilePlus className="size-3.5" />,
+            onSelect: () => createIn("create-file", node),
+          },
+          {
+            kind: "item",
+            id: `${id}add-files`,
+            label: `Add files to ${node.title}…`,
+            icon: <Files className="size-3.5" />,
+            onSelect: () => createIn("add-files", node),
+          },
+          {
+            kind: "item",
+            id: `${id}new-folder`,
+            label: `New folder in ${node.title}…`,
+            icon: <FolderPlus className="size-3.5" />,
+            onSelect: () => createIn("create-folder", node),
+          },
+          {
+            kind: "item",
+            id: `${id}add-page`,
+            label: `Add a web page to ${node.title}…`,
+            icon: <Globe className="size-3.5" />,
+            renamed: async () => {
+              const drives =
+                atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
+              const { oneTakesPrograms } = await import("@/lib/sources/takes");
+              return (await oneTakesPrograms(client, drives))
+                ? `Add an address to ${node.title}…`
+                : null;
+            },
+            onSelect: () => createIn("add-page", node),
+          },
+        ];
   /** To the window that shows `node` already, in whichever of its drives. */
   const windowEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] => {
     const links = new Set(
@@ -294,13 +302,18 @@ function menuFor({
     ];
   };
   /** What the person tells whoever works in a place, the root too (D-92). */
-  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
-    kind: "item",
-    id: "rules",
-    label: "Rules for agents…",
-    icon: <ScrollText className="size-3.5" />,
-    onSelect: () => writeRules(node),
-  });
+  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] =>
+    !mayChange
+      ? []
+      : [
+          {
+            kind: "item",
+            id: "rules",
+            label: "Rules for agents…",
+            icon: <ScrollText className="size-3.5" />,
+            onSelect: () => writeRules(node),
+          },
+        ];
   /** A copy of the place and all below it, for others (D-96): keeper's app window alone has it. */
   const exportEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] =>
     shell?.pickFolder === undefined || node.kind !== "Collection"
@@ -315,7 +328,7 @@ function menuFor({
           },
         ];
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
-    frame?.path[0]?.id === node.id
+    !mayChange || frame?.path[0]?.id === node.id
       ? []
       : [
           ...(shell?.leftOut && node.kind === "Collection"
@@ -384,9 +397,9 @@ function menuFor({
         },
       },
       ...pinEntry(atlas?.isRoot(stone.node.id) === true ? null : pinOf(stone.node)),
-      { kind: "separator", id: "sep-manage" },
+      ...(mayChange ? [{ kind: "separator" as const, id: "sep-manage" }] : []),
       ...createEntries("", stone.node),
-      rulesEntry(stone.node),
+      ...rulesEntry(stone.node),
       ...exportEntry(stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
@@ -445,8 +458,8 @@ function menuFor({
         },
       },
       ...pinEntry(pinOf(node)),
-      { kind: "separator", id: "sep-manage" },
-      ...(isCollection ? [...createEntries("row-", node), rulesEntry(node)] : []),
+      ...(mayChange ? [{ kind: "separator" as const, id: "sep-manage" }] : []),
+      ...(isCollection ? [...createEntries("row-", node), ...rulesEntry(node)] : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
       laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
@@ -611,7 +624,7 @@ function menuFor({
             { kind: "separator" as const, id: "sep-map-open" },
           ]
         : []),
-      ...(current !== null
+      ...(mayChange && current !== null
         ? [
             ...createEntries("map-", current.node),
             { kind: "separator" as const, id: "sep-map-create" },
