@@ -17,10 +17,11 @@ export interface Rect {
 /** On the enlarged stone, with the river around it, or over all of the map. */
 export type RoomSize = "stone" | "full";
 
-/** A file of a drive, by its node there (`graphNodeOfEntry` says which node an entry has). */
+/** A file of a drive, by its graph node and/or its drive entry id. */
 export interface EntryRef {
   domain: string;
-  node: string;
+  node?: string;
+  entryId?: string;
 }
 
 /** Why a view is left. For `lock` nobody may be there: keep what can be kept and ask nothing. */
@@ -50,6 +51,8 @@ export interface Room {
   readonly width: number;
   readonly height: number;
   readonly size: RoomSize;
+  /** `true` while the room stands on the stone and makes way for something unfolded on the map. */
+  readonly hidden?: boolean;
   /** Several stones in the one box, by name; `null` where the view has one face. Not drawn yet. */
   readonly faces: Readonly<Record<string, Rect>> | null;
   /**
@@ -80,6 +83,7 @@ const windowRoom = (width: number, height: number): Room => ({
   width,
   height,
   size: "full",
+  hidden: false,
   faces: null,
   within: () => nothing,
   beforeLeave: () => nothing,

@@ -139,26 +139,73 @@ describe("the rock of a view of keeper's own", () => {
     expect(forRoom(before, size, 1000)).toBe(before);
   });
 
+  // Wide two-column rooms prefer 900 px where it fits and fall back to 768 px minimum (design.md).
+  it.each([
+    { width: 1440, height: 900, at: [900, 497] },
+    { width: 1416, height: 910, at: [900, 503] },
+    { width: 1200, height: 780, at: [768, 423] },
+    { width: 1920, height: 1080, at: [960, 614] },
+  ])("gives a two-column wide view $at on a map of $width x $height", ({ at, ...size }) => {
+    const before = layout(size);
+    const made = forRoom(before, size, 768, 420, 900);
+    expect(made).not.toBe(before);
+    expect(made === null ? null : face(made)).toEqual(at);
+  });
+
+  it("caches preferred and minimum rock widths separately on the same layout", () => {
+    const size = { width: 1440, height: 900 };
+    const before = layout(size);
+    const minimum = forRoom(before, size, 768, 420) as WritingLayout;
+    const preferred = forRoom(before, size, 768, 420, 900) as WritingLayout;
+    expect(face(minimum)[0]).toBe(768);
+    expect(face(preferred)[0]).toBe(900);
+    expect(forRoom(before, size, 768, 420)).toBe(minimum);
+    expect(forRoom(before, size, 768, 420, 900)).toBe(preferred);
+  });
+
+  it("holds a two-column view to its 420 px height floor while one column still fits", () => {
+    const tall = { width: 1200, height: 780 };
+    const tallBefore = layout(tall);
+    const tallTwoCol = forRoom(tallBefore, tall, 768, 420);
+    expect(tallTwoCol).not.toBe(tallBefore);
+    expect(face(tallTwoCol as WritingLayout)).toEqual([768, 423]);
+
+    const short = { width: 1200, height: 740 };
+    const shortBefore = layout(short);
+    const shortOneCol = forRoom(shortBefore, short, 768);
+    expect(shortOneCol).not.toBe(shortBefore);
+    expect(face(shortOneCol as WritingLayout)[1]).toBeGreaterThanOrEqual(320);
+    expect(face(shortOneCol as WritingLayout)[1]).toBeLessThan(420);
+    // Two columns would clip below 420 px under the bar, so the map offers no stone.
+    expect(forRoom(shortBefore, short, 768, 420)).toBe(shortBefore);
+  });
+
   it("stays clear of the light at the house, the flags and the edge of the map", () => {
     for (const scene of SCENES) {
       for (const [width, height] of [
         [1200, 780],
         [1260, 910],
+        [1416, 910],
         [1440, 900],
         [1920, 1080],
       ]) {
         const size = { width, height };
-        const { river, flags, house } = forRoom(layout(size, scene), size, 640) as WritingLayout;
-        const drawn = {
-          left: river.left + river.width * DRAWN_FACE.left,
-          top: river.top + river.height * DRAWN_FACE.top,
-          width: river.width * DRAWN_FACE.width,
-          height: river.height * DRAWN_FACE.height,
-        };
-        const light = { left: house.left - 53, top: house.top, width: 106, height: 32 };
-        expect([scene, width, apart(light, drawn)]).toEqual([scene, width, true]);
-        for (const flag of flags) if (flag !== null) expect(apart(flag, river)).toBe(true);
-        expect(river.left + river.width).toBeLessThan(width);
+        for (const made of [
+          forRoom(layout(size, scene), size, 640),
+          forRoom(layout(size, scene), size, 768, 420, 900),
+        ]) {
+          const { river, flags, house } = made as WritingLayout;
+          const drawn = {
+            left: river.left + river.width * DRAWN_FACE.left,
+            top: river.top + river.height * DRAWN_FACE.top,
+            width: river.width * DRAWN_FACE.width,
+            height: river.height * DRAWN_FACE.height,
+          };
+          const light = { left: house.left - 53, top: house.top, width: 106, height: 32 };
+          expect([scene, width, apart(light, drawn)]).toEqual([scene, width, true]);
+          for (const flag of flags) if (flag !== null) expect(apart(flag, river)).toBe(true);
+          expect(river.left + river.width).toBeLessThan(width);
+        }
       }
     }
   });

@@ -29,7 +29,13 @@ import { keepQuiet } from "@/lib/quiet";
 import { type RoomDoor, type RoomOnRiver, roomOnStoneStore } from "@/lib/room/ground";
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
 import type { Rect, RoomSize } from "@/lib/room/room";
-import { ROOMS, type RoomView, UNDER_FULL_SCREEN, type UnderFullScreen } from "@/lib/room/rooms";
+import {
+  ROOMS,
+  type RoomAsked,
+  type RoomView,
+  UNDER_FULL_SCREEN,
+  type UnderFullScreen,
+} from "@/lib/room/rooms";
 import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
@@ -221,6 +227,7 @@ function Standing({
       const abandoned = way.current;
       way.current = null;
       asking.current = null;
+      setNeed(null);
       abandoned?.stays?.();
     },
     [id],
@@ -277,12 +284,26 @@ function Standing({
 
   // ── The map under it ──
 
-  const width = view === null ? 0 : Math.max(ROOMS[view.id].width, need?.of === id ? need.px : 0);
+  const asked: RoomAsked | null = view === null ? null : ROOMS[view.id];
+  const width = asked === null ? 0 : Math.max(asked.width, need?.of === id ? need.px : 0);
+  const prefer = asked?.prefer;
+  const height = asked?.height;
   const covered = id !== null && size === "full";
   const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
-    () => (id === null ? null : { view: id, title, width, covered, door }),
-    [id, title, width, covered, door],
+    () =>
+      id === null
+        ? null
+        : {
+            view: id,
+            title,
+            width,
+            ...(prefer === undefined ? {} : { prefer }),
+            ...(height === undefined ? {} : { height }),
+            covered,
+            door,
+          },
+    [id, title, width, prefer, height, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";
@@ -321,7 +342,9 @@ function Standing({
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}
               onSize={setSize}
-              onNeed={(px) => setNeed({ of: view.id, px })}
+              onNeed={(px) =>
+                setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))
+              }
             >
               {pane}
             </Room>

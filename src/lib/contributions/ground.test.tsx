@@ -16,6 +16,7 @@ import type { OpenFileState } from "@/components/graph-journey/open-file/use-ope
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { behindRoom } from "@/components/graph-journey/use-room";
 import { AppShell } from "@/components/layout/app-shell";
+import { PANEL_STRIP_LABEL } from "@/components/layout/panel-strip";
 import { useKeptDraft } from "@/lib/kept-drafts";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import {
@@ -36,6 +37,7 @@ import {
   stoneAnew,
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 import { insideFake } from "../../../dev/companion-inside-fixture";
@@ -45,6 +47,7 @@ const FACE = { left: 260, top: 160, width: 720, height: 540 };
 const map = vi.hoisted(() => ({
   mounts: 0,
   room: null as RoomOnRiver | null,
+  seenWidths: [] as Array<{ view: string; width: number }>,
   throws: false,
   failed: undefined as ((failed: boolean) => void) | undefined,
 }));
@@ -59,6 +62,7 @@ vi.mock("@/lib/contributions/journey-shell", () => ({
     onFailed(failed: boolean): void;
   }) => {
     map.room = room;
+    if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
     useEffect(() => {
       map.mounts += 1;
@@ -119,7 +123,7 @@ const opened = async () => {
 };
 
 beforeEach(() => {
-  Object.assign(map, { mounts: 0, room: null });
+  Object.assign(map, { mounts: 0, room: null, seenWidths: [] });
   Object.assign(pane, { View: Queue, mounts: 0 });
   kept = [];
   went.mockClear();
@@ -132,6 +136,7 @@ afterEach(() => {
   cleanup();
   clearMocks();
   homeStore.getState().reset();
+  resetPanelsStoreForTest();
   primaryViewStore.setState({ view: "inbox" });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
   resetRequestedPlaceForTest();
@@ -207,12 +212,24 @@ describe("a view over the map", () => {
     expect([map.mounts, pane.mounts]).toEqual([1, 1]);
   });
 
-  it("asks for a wider stone while the view needs one", async () => {
+  it("asks for a wider stone while the view needs one and clears stale need when leaving", async () => {
     await opened();
     act(() => room.need(840));
     expect(map.room?.width).toBe(840);
     act(() => room.need(300));
     expect(map.room?.width).toBe(640);
+
+    // Leave while widened, then re-open the same view: it must never flash the stale 840 px width.
+    act(() => room.need(840));
+    expect(map.room?.width).toBe(840);
+    go("journey");
+    map.seenWidths = [];
+    go("sync");
+    await inRoom();
+    expect(map.seenWidths.length).toBeGreaterThan(0);
+    expect(map.seenWidths.every((entry) => entry.view === "sync" && entry.width === 640)).toBe(
+      true,
+    );
   });
 
   it("looks as beside the map while it stands on the stone, and as ever in full screen", async () => {
@@ -221,6 +238,49 @@ describe("a view over the map", () => {
     expect(menu).toHaveAttribute("data-river-menu");
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     expect(menu).not.toHaveAttribute("data-river-menu");
+  });
+
+  it("mounts PanelStrip beside Files in Ground and widens the room when 2+ panels open", async () => {
+    render(<AppShell />);
+    go("journey");
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: PANEL_STRIP_LABEL })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "files", width: 648, height: 320 });
+
+    act(() => {
+      panelsStore.getState().setActiveTarget({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "a.md",
+      });
+      panelsStore.getState().openPanel({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "b.md",
+      });
+    });
+    await waitFor(() => expect(map.room?.width).toBe(780));
+    expect(map.mounts).toBe(1);
+  });
+
+  it("hides Graph where graphView is off and opens Graph in a 768x420 room where it is on", async () => {
+    render(<AppShell />);
+    go("journey");
+    expect(screen.queryByRole("button", { name: "Graph" })).toBeNull();
+
+    act(() =>
+      capabilitiesStore.getState().applySnapshot({
+        ...DEFAULT_CAPABILITIES,
+        trayIcon: true,
+        graphView: true,
+      }),
+    );
+    const graphButton = screen.getByRole("button", { name: "Graph" });
+    fireEvent.click(graphButton);
+    expect(await screen.findByRole("region", { name: "Graph" })).toBeInTheDocument();
+    expect(map.room).toMatchObject({ view: "graph", width: 768, prefer: 900, height: 420 });
+    expect(map.mounts).toBe(1);
   });
 });
 
@@ -325,12 +385,12 @@ describe("leaving", () => {
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
     await opened();
-    const chats = screen.getByRole("button", { name: "Chats" });
-    chats.focus();
-    fireEvent.click(chats);
-    expect(view()).toBe("inbox");
+    const settings = screen.getByRole("button", { name: "Settings" });
+    settings.focus();
+    fireEvent.click(settings);
+    expect(view()).toBe("settings");
     expect(kept).toEqual(["the words"]);
-    expect(chats).toHaveFocus();
+    expect(settings).toHaveFocus();
   });
 
   it("takes the last way that was pressed while the view thinks", async () => {
