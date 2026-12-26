@@ -182,6 +182,7 @@ export const desktopJourneyShell: JourneyShell = {
   nodeOfEntry: async (domain, entryId) =>
     (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
   keeperbook: riverParts,
+  playsMedia: true,
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
@@ -259,6 +260,7 @@ const detachedJourneyShell: JourneyShell = {
   nodeOfEntry: undefined,
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
+  playsMedia: undefined,
   closeWindow: journeyClose,
   pictures: { read: readFile },
   nodeOpen: undefined,

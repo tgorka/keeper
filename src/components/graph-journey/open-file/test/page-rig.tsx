@@ -133,6 +133,7 @@ export async function atBook(
     media_type: "text/html",
     size_bytes: 10,
     fetched: false,
+    drive_id: null,
   }));
   const shell: JourneyShell = {
     ...shellWith(placesPort(placesFixture(0), docFixture(0))),

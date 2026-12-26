@@ -224,6 +224,11 @@ export interface JourneyShell {
   keeperbook?: typeof import("@/components/keeperbook/river/river-parts");
   /** Close the window this map stands in; only a node's own window can. */
   closeWindow?(): Promise<void>;
+  /**
+   * A `keeper-media` block in a text is drawn with its player. The app window alone: `window_gate.rs`
+   * keeps what the player asks for from a node's own window. Absent on the web.
+   */
+  playsMedia?: boolean;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

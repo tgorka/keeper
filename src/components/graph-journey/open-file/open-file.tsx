@@ -365,6 +365,7 @@ function Frame(props: OpenFileProps) {
           path={leaf.path}
           embedded
           frame={store.host}
+          playsMedia={shell.playsMedia}
           {...hooks}
           {...(onStone && talk?.open
             ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
