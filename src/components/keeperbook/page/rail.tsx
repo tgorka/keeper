@@ -241,7 +241,12 @@ export function Rail(props: RailProps) {
             label={PEN_ONLY}
             title={`${PEN_ONLY}. ${PEN_ONLY_WORDS}`}
             pressed={penOnly}
-            className={cn("relative size-11 p-0", penOnly && TICK)}
+            // Where a lying bar scrolls this stays at its end: one press away for a hand that is in the way.
+            className={cn(
+              "size-11 p-0",
+              along ? "sticky right-0 z-[1] bg-card" : "relative",
+              penOnly && TICK,
+            )}
             onClick={() => props.onPenOnly(!penOnly)}
           >
             <Icon name="penOnly" className="size-[22px]" />

@@ -140,6 +140,8 @@ describe("the page's bars", () => {
       expect(penOnly()).toBeNull();
       finger("pen");
       expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+      // With it the bar is wider than the phone: it stays at the end of what is seen.
+      expect(penOnly()).toHaveClass("sticky", "right-0");
       act(() => surface.props?.onPenSeen?.());
       expect(surface.props?.tools.fingerDraws).toBe(false);
     });
