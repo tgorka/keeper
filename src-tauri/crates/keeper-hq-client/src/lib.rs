@@ -1417,8 +1417,16 @@ impl Hq {
             else {
                 return Ok(());
             };
+            let mut was_left: Vec<keeper_accounts::LeftDomainVm> = Vec::new();
             match answer {
                 Ok(found) => {
+                    was_left = inner
+                        .domains
+                        .left
+                        .iter()
+                        .filter(|left| found.databases.contains(&left.name))
+                        .cloned()
+                        .collect();
                     inner.domains.discovered(&found.entries, sessions::now_ms());
                     for name in &found.databases {
                         let origin = found
@@ -1459,10 +1467,10 @@ impl Hq {
                 let less = authorization.removed
                     || (inner.authorization.open.iter())
                         .any(|name| !authorization.open.contains(name));
-                (server, pairing, authorization, less)
+                (server, pairing, authorization, less, was_left)
             })
         };
-        let Some((server, pairing, authorization, less)) = decided else {
+        let Some((server, pairing, authorization, less, was_left)) = decided else {
             self.publish();
             return Ok(());
         };
@@ -1488,7 +1496,7 @@ impl Hq {
             Answer::Listed(&authorization.open)
         };
         // What changes, decided under the lock; done outside it.
-        let (reopen, retired, leaving, next_retry) = {
+        let (mut reopen, retired, leaving, mut next_retry) = {
             let inner = lock(&self.inner);
             let held: Vec<String> = inner.dbs.iter().map(|db| db.name.clone()).collect();
             let mut reopen: Vec<(String, bool)> = Vec::new();
@@ -1664,6 +1672,60 @@ impl Hq {
                 ));
             }
             self.publish();
+        }
+        // INV-2: a settings document still waiting from before a departure must
+        // never publish automatically on rejoin — even if cleanup failed at
+        // departure (e.g., while unreadable/sealed) and the file later became
+        // readable. Drain stale waiting files BEFORE opening the rejoined
+        // domain; if draining still fails, defer reopening and keep the domain
+        // in `domains.left` for the next discovery round.
+        if !authorization.removed && !was_left.is_empty() {
+            let mut blocked_rejoins: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut deferred_left = Vec::new();
+            for departed in &was_left {
+                let waiting = databases::settings_waiting(
+                    &data_dir,
+                    &server,
+                    &departed.name,
+                    &pairing.actor_id,
+                );
+                let cleared = {
+                    let _one = lock(&self.publishing);
+                    keeper_settings::publish::drop_waiting(&waiting)
+                };
+                if let Err(error) = cleared {
+                    tracing::warn!(
+                        %error,
+                        database = %departed.name,
+                        "a rejoined domain's stale waiting settings could not be deleted; deferring rejoin"
+                    );
+                    blocked_rejoins.insert(departed.name.clone());
+                    deferred_left.push(departed.clone());
+                }
+            }
+            if !deferred_left.is_empty() {
+                {
+                    let mut inner = lock(&self.inner);
+                    if inner.generation != generation {
+                        return Ok(());
+                    }
+                    for departed in deferred_left {
+                        inner.domains.domains.retain(|d| d.name != departed.name);
+                        inner
+                            .authorization
+                            .open
+                            .retain(|open| open != &departed.name);
+                        if !inner.domains.left.iter().any(|l| l.name == departed.name) {
+                            inner.domains.left.insert(0, departed);
+                        }
+                    }
+                }
+                reopen.retain(|(name, _)| !blocked_rejoins.contains(name));
+                let retry = self.rediscovery();
+                next_retry = Some(next_retry.map_or(retry, |w| w.min(retry)));
+                self.publish();
+            }
         }
         // A domain the person rejoined serves files again; clear any left marker
         // from an earlier departure before readers check it (119.1).
@@ -2440,12 +2502,23 @@ fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result
     #[cfg(unix)]
     {
         use keeper_ports::sealed::{open_folder, LinkedFolder};
-        if open_folder(server_dir, LinkedFolder::Followed)?.is_none() {
+        // Never follow a symlinked server root during `forget()` so waiting
+        // documents outside `<data_dir>` cannot be deleted through a link.
+        if open_folder(server_dir, LinkedFolder::Refused)?.is_none() {
             return Ok(());
         }
     }
     #[cfg(not(unix))]
     {
+        match std::fs::symlink_metadata(server_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "refusing to forget through a symbolic link server directory",
+                ));
+            }
+            Ok(_) | Err(_) => {}
+        }
         match std::fs::metadata(server_dir) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {

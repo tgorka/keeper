@@ -803,4 +803,108 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         b"sealed-waiting"
     );
     restarted.shutdown().await;
+
+    // 5. INV-2: a waiting document whose cleanup failed at departure (e.g.,
+    //    unreadable `0o000`) MUST NOT publish automatically on rejoin once it
+    //    becomes readable again — neither when rejoining while still unreadable
+    //    nor when rejoining after it becomes readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+
+        // Save a waiting card offline in `crew`, then make it unreadable before departure.
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD).state,
+            State::Waiting
+        );
+        let address = ServerUrl::parse("https://hq.example.org")
+            .expect("parses")
+            .expect("an address");
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        assert!(waiting_file.exists());
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        // Depart `crew`: cleanup fails closed and preserves the unreadable file.
+        let without_crew: Vec<DomainEntry> = hers()
+            .into_iter()
+            .filter(|entry| entry.name != "crew")
+            .collect();
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew");
+        assert!(hq.domains().borrow().is_kept("crew"));
+
+        // Rejoin while STILL unreadable: rejoin must defer (not open `crew`, keep in `left`).
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("deferred rejoin");
+        assert!(
+            !hq.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "crew must stay deferred while pre-departure waiting file cannot be dropped"
+        );
+        assert!(hq.domains().borrow().is_kept("crew"));
+
+        // Now the stale waiting file becomes readable again: next discovery must
+        // wipe it BEFORE opening `crew` so it NEVER publishes to the server!
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("clean rejoin");
+        until("crew links again", || linked(&hq, "crew")).await;
+        assert!(
+            !waiting_file.exists(),
+            "stale pre-departure waiting file must be dropped on rejoin"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale pre-departure waiting document must NEVER publish on rejoin (INV-2)"
+        );
+        hq.shutdown().await;
+
+        // 6. `Hq::forget()` must refuse a symlinked server root so valid waiting
+        //    files outside `<data_dir>` are never deleted through a link.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        let real_server_dir = databases::server_dir(&world.data_dir(), &address);
+        let outside_root = tempfile::tempdir().expect("outside server root");
+        let outside_waiting = outside_root.path().join("crew").join("ana.settings");
+        std::fs::create_dir_all(&outside_waiting).expect("mkdir outside waiting");
+        let outside_card = outside_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &outside_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed outside card");
+        hq.shutdown().await;
+        std::fs::remove_dir_all(&real_server_dir).expect("replace server dir");
+        symlink(outside_root.path(), &real_server_dir).expect("symlink server dir");
+
+        let linked_hq = device(&world, &server, None).await;
+        assert!(
+            linked_hq.forget().await.is_err(),
+            "forget must refuse a symlinked server directory"
+        );
+        assert!(
+            outside_card.exists(),
+            "forget must not delete waiting files through a symlinked server directory"
+        );
+        linked_hq.shutdown().await;
+    }
 }

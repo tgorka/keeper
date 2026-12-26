@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use keeper_settings_api::credential::{credential_shaped, is_credential_choice};
+use keeper_settings_api::credential::{check_value, credential_shaped, is_credential_choice};
 use keeper_settings_api::keys::{self, Shape};
 use keeper_settings_api::record::{classify, parse_key, Device, RecordKey};
 use keeper_settings_api::travel::{Settable, Travel, TravelClass};
@@ -1549,6 +1549,9 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                 );
             }
             if inp.in_pending_set {
+                if let Err(refusal) = validate_outbound(inp.bare, local) {
+                    return refusal;
+                }
                 (
                     DiffOutcome::WouldPushToAccount,
                     "Pending local change with no account record yet; would push to account."
@@ -1653,6 +1656,9 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                     }
                     FirstSyncPolicy::LocalPendingWins => {
                         if inp.in_pending_set {
+                            if let Err(refusal) = validate_outbound(inp.bare, local) {
+                                return refusal;
+                            }
                             return (
                                 DiffOutcome::WouldPushToAccount,
                                 "HAZARD (local_pending_wins): stale pending local edit would overwrite the account record."
@@ -1670,6 +1676,23 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
             evaluate_inbound_safety(inp.bare, inp.category, Some(local), remote)
         }
     }
+}
+
+/// Validates an outbound pending local value before predicting
+/// [`DiffOutcome::WouldPushToAccount`], matching `keeper_settings::records::Settings::write`'s
+/// `check_value` guard and fail-closed `Shape` validation.
+fn validate_outbound(bare: &str, local: &str) -> Result<(), (DiffOutcome, String)> {
+    if check_value(bare, local).is_err() {
+        return Err((
+            DiffOutcome::Refused,
+            "Local value is refused by the credential/value guard and cannot be pushed to the account."
+                .to_owned(),
+        ));
+    }
+    if !is_valid_shape_literal(bare, local) {
+        return Err((DiffOutcome::Refused, MALFORMED_VALUE_REFUSAL.to_owned()));
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -2526,5 +2549,79 @@ mod tests {
             &DiffOutcome::ConflictNeedsChoice
         );
         assert_eq!(by_key["ui.start_view"], &DiffOutcome::LocalOnlyUnpublished);
+    }
+
+    /// S1: pending local values that `Settings::write` (`check_value`) or
+    /// fail-closed `Shape` validation would reject MUST return `Refused`,
+    /// never `WouldPushToAccount`.
+    #[test]
+    fn outbound_pending_values_validate_with_check_value_and_shape() {
+        let mut local = LocalSnapshot {
+            device_id: Some("01JDEV".to_owned()),
+            moved: true,
+            ..LocalSnapshot::default()
+        };
+        // Credential-shaped string on a normal preference:
+        local.keeper_settings.insert(
+            "favorites_collapsed".to_owned(),
+            "sk-ant-1234567890abcdefghijklmnop".to_owned(),
+        );
+        local
+            .pending_changed
+            .insert("favorites_collapsed".to_owned());
+        // Invalid credential choice on `sync.credential_source.*`:
+        local.keeper_settings.insert(
+            "sync.credential_source.primary".to_owned(),
+            "raw-token-value".to_owned(),
+        );
+        local
+            .pending_changed
+            .insert("sync.credential_source.primary".to_owned());
+        // Malformed shape literal (`recording.fps` allows only 15/30/60):
+        local
+            .keeper_settings
+            .insert("recording.fps".to_owned(), "45".to_owned());
+        local.pending_changed.insert("recording.fps".to_owned());
+
+        // 1. Absent on account (`AccountWinsDefault`): all three refused!
+        let rep_absent = diff(
+            &local,
+            &[],
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let by_absent: BTreeMap<&str, &DiffOutcome> = rep_absent
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), &e.outcome))
+            .collect();
+        assert_eq!(by_absent["favorites_collapsed"], &DiffOutcome::Refused);
+        assert_eq!(by_absent["recording.fps"], &DiffOutcome::Refused);
+        assert!(
+            rep_absent
+                .entries
+                .iter()
+                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+            "no invalid pending value may predict WouldPushToAccount: {:?}",
+            rep_absent.entries
+        );
+
+        // 2. Conflicting remote record (`LocalPendingWins`): still refused!
+        let rep_conflict = diff(
+            &local,
+            &[
+                person_record("favorites_collapsed", "false"),
+                person_record("recording.fps", "30"),
+            ],
+            FirstSyncPolicy::LocalPendingWins,
+            RedactionMode::Strict,
+        );
+        let by_conflict: BTreeMap<&str, &DiffOutcome> = rep_conflict
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), &e.outcome))
+            .collect();
+        assert_eq!(by_conflict["favorites_collapsed"], &DiffOutcome::Refused);
+        assert_eq!(by_conflict["recording.fps"], &DiffOutcome::Refused);
     }
 }
