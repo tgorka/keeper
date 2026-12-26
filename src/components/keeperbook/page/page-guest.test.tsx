@@ -204,6 +204,25 @@ describe("the writing bar", () => {
   });
 });
 
+describe("the paper beside the bar in the whole window", () => {
+  const wide = (width: number) =>
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
+  const surfaceBox = () => screen.getByTestId("surface").parentElement;
+
+  it("begins beside it on a tablet held upright, whose page has a margin too narrow for it", () => {
+    wide(752);
+    guest(new StandIn("full", false));
+    expect(rail()).toHaveAttribute("aria-orientation", "vertical");
+    expect(surfaceBox()).toHaveClass("left-[76px]");
+  });
+
+  it.each([390, 960, 1280])("has the whole width in a window of %d", (width) => {
+    wide(width);
+    guest(new StandIn("full", false));
+    expect(surfaceBox()?.className).not.toMatch(/left-|right-|bottom-/);
+  });
+});
+
 describe("from the stone to the whole window", () => {
   it("is the same page: tool, undo, selection and the text being written stay", () => {
     const { frame, session } = guest(new StandIn(), fakeSession([textOn(4, "Words")]));

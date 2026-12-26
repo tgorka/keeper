@@ -32,7 +32,7 @@ import {
   resetDriveIconsForTest,
 } from "./drive-icons";
 import { driveLetters } from "./drive-marks";
-import { RIVER_MENU } from "./pressed";
+import { FACE_FILTER, RIVER_MENU } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 import { FIRST_WAIT_MS } from "./use-river";
@@ -40,7 +40,7 @@ import { FIRST_WAIT_MS } from "./use-river";
 const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>';
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
-beforeAll(() => RIVER_MENU.load());
+beforeAll(() => Promise.all([RIVER_MENU.load(), FACE_FILTER.load()]));
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport({ domains: RIVER_DRIVES, ...options });

@@ -8,7 +8,7 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
@@ -34,8 +34,11 @@ import {
   riverLeafText,
   riverViewNode,
 } from "../../../dev/river-fixture";
+import { FACE_FILTER } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
+
+beforeAll(() => FACE_FILTER.load());
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),

@@ -202,6 +202,7 @@ import {
   BUNDLE_DIALOG,
   CONVERSATION_CHAT_DIALOG,
   came,
+  FACE_FILTER,
   FEATURE_STONE,
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
@@ -232,7 +233,12 @@ import {
   type StoneBox,
   useRowBoxes,
 } from "./river-edges";
-import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
+import {
+  type KeptTops,
+  NO_TOPS,
+  RiverStoneFace,
+  type RiverStoneFaceProps,
+} from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -468,6 +474,7 @@ function JourneyMap(
       ambience: Ambience;
       finder: Finder;
       filterOpen: boolean;
+      Filter: RiverStoneFaceProps["Filter"];
       onToggleFilter(open: boolean): void;
       onToggleDrive(drive: DomainVm): void;
       agentResolver?: NodeRefResolver;
@@ -1185,6 +1192,7 @@ function JourneyMap(
         selectedRow={selectedRow}
         finder={finder}
         filterOpen={filterOpen}
+        Filter={props.Filter}
         tops={tops}
         pin={props.pin}
         strip={props.strip}
@@ -2715,6 +2723,10 @@ export default function RiverView({
     />
   );
 
+  const Filter = usePressed(FACE_FILTER, mapFilterOpen || finder.searching, {
+    close: () => closeFilter(),
+    refuse: setRefusal,
+  });
   const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
     refuse: setRefusal,
   });
@@ -4972,6 +4984,7 @@ export default function RiverView({
                   ambience={ambience}
                   finder={finder}
                   filterOpen={mapFilterOpen}
+                  Filter={Filter}
                   onToggleFilter={(open) => {
                     if (open) startFilter();
                     else {

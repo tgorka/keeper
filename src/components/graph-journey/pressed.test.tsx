@@ -21,6 +21,7 @@ import { docFixture } from "../../../dev/river-places-fixture";
 import {
   ACTION_DIALOG,
   came,
+  FACE_FILTER,
   FEATURE_STONE,
   type PressedPart,
   pressedPart,
@@ -264,6 +265,51 @@ describe("the inspector of a saved thing that comes late", () => {
     await late.fail();
     expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the inspector.");
     expect(panel()).toBeNull();
+  });
+});
+
+describe("the filter that comes late", () => {
+  const field = () => screen.queryByRole("textbox", { name: "Filter Notes" });
+  const magnifier = () => river().querySelector("[data-filter-toggle]") as HTMLElement;
+
+  it("comes with its press and has the focus, and gives it back when it closes", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(FACE_FILTER);
+    fireEvent.click(magnifier());
+    await settle();
+    expect(field()).toBeNull();
+    // The list stands meanwhile.
+    expect(river().querySelector("[data-row]")).not.toBeNull();
+    await late.come();
+    await waitFor(() => expect(field()).toHaveFocus());
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(field()).toBeNull();
+    await waitFor(() => expect(magnifier()).toHaveFocus());
+  });
+
+  it("does not come once Escape took the press back", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(FACE_FILTER);
+    fireEvent.click(magnifier());
+    pressEscape();
+    await late.come();
+    expect(field()).toBeNull();
+    expect(magnifier()).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("says that it did not come, and the stone is as it was", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(FACE_FILTER);
+    fireEvent.click(magnifier());
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the filter.");
+    expect(magnifier()).toHaveAttribute("aria-expanded", "false");
   });
 });
 

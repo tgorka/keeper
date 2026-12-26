@@ -161,6 +161,9 @@ const SHORTCUTS: Readonly<Record<string, ToolId>> = {
   i: "picture",
   r: "room",
 };
+/** Between these a page is shown so small that its margin is narrower than the bar (a tablet held upright). */
+const PHONE_BELOW = 600;
+const MARGIN_FROM = 960;
 const RAIL_MENUS: ReadonlySet<PageMenu> = new Set(["pen", "marker", "eraser", "room"]);
 const MENU_TITLES: Readonly<Record<PageMenu, string>> = {
   rename: "Rename page",
@@ -931,8 +934,12 @@ function OpenPage(props: KeeperbookPageProps) {
     rail: railPlace === "rock" ? null : railPlace === "along" ? "bottom" : railSide,
   };
   const clearTop = header ? 64 : 12;
-  /** A bar that finds no place on the rock takes one of the small sheet instead of lying over it. */
-  const beside = onStone && !boardOn ? clear.rail : null;
+  /**
+   * A bar that finds no place on the rock takes one of the small sheet instead of lying over it, and so it does on a tablet
+   * held upright. In a wider window the page's own margin is wider than the bar, and on a phone the paper needs the width.
+   */
+  const upright = width >= PHONE_BELOW && width < MARGIN_FROM;
+  const beside = (onStone || upright) && !boardOn ? clear.rail : null;
 
   // Another room shows the same middle of the page; whoever was at its top is at its top again.
   const roomNow = stand?.room;
