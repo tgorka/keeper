@@ -325,6 +325,10 @@ function OpenPage(props: KeeperbookPageProps) {
   // --- words -----------------------------------------------------------------------------------------------------
 
   const [edited, setEdited] = useState<(EditedBox & { readonly key: number }) | null>(null);
+  // The hint of the Text tool has done its work, and would lie over the box.
+  useEffect(() => {
+    if (edited !== null) setToast((now) => (now?.words === HINTS.text ? null : now));
+  }, [edited]);
   const [heights] = useState(() => new Map<string, number>());
   const onHeight = useCallback(
     (id: string, height: number | null) => {

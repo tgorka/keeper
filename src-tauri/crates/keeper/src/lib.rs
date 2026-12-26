@@ -809,6 +809,9 @@ pub fn run_with(mode: Mode) {
     });
     let builder = builder
         .setup(|app| {
+            // Before the main window is drawn, and so before anything else.
+            #[cfg(target_os = "linux")]
+            companion_window::prepare(app.handle());
             telemetry_ipc::init(app);
             // The one account-layer transition (consent, then the default
             // agent; R488 × R496), before any layer is installed.

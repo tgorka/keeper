@@ -8,32 +8,53 @@
  * refusal sentence in a toast so the person knows what to do.
  */
 import { Pin } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { Button } from "@/components/ui/button";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import { IconHint } from "@/components/ui/tooltip";
+import { type CompanionWhere, PLACE_WORDS, useOtherPlace } from "@/lib/stores/companion-inside";
 import { openPinnedConversation, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 
 export function PinnedCompanionButton({ collapsed }: { collapsed: boolean }) {
   const pinned = usePinnedCompanion((s) => s.pinned);
   const [opening, setOpening] = useState(false);
+  const other = useOtherPlace();
 
   if (pinned === null) return null;
 
   const label = pinned.label;
-  const open = () => {
+  const open = (where?: CompanionWhere) => {
     if (opening) return;
     setOpening(true);
-    void openPinnedConversation()
+    void openPinnedConversation(undefined, { where })
       .then((refusal) => {
         if (refusal !== null) toast.error(refusal);
       })
       .finally(() => setOpening(false));
   };
 
+  // Where it can open in two places, its menu offers the one a press does not take.
+  const placed = (button: ReactNode) =>
+    other === null ? (
+      button
+    ) : (
+      <ContextMenu>
+        <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={() => open(other)}>{PLACE_WORDS[other]}</ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+    );
+
   if (collapsed) {
-    return (
+    return placed(
       <div className="flex shrink-0 justify-center border-border border-t p-1.5">
         <IconHint label={label} side="right">
           <Button
@@ -43,16 +64,16 @@ export function PinnedCompanionButton({ collapsed }: { collapsed: boolean }) {
             aria-label={label}
             data-slot="pinned-companion-open"
             disabled={opening}
-            onClick={open}
+            onClick={() => open()}
           >
             <Pin aria-hidden="true" />
           </Button>
         </IconHint>
-      </div>
+      </div>,
     );
   }
 
-  return (
+  return placed(
     <div className="border-border border-t px-2 py-1.5">
       <Button
         type="button"
@@ -62,11 +83,11 @@ export function PinnedCompanionButton({ collapsed }: { collapsed: boolean }) {
         disabled={opening}
         title={label}
         className="w-full justify-start gap-2"
-        onClick={open}
+        onClick={() => open()}
       >
         <Pin aria-hidden="true" className="size-4 shrink-0" />
         <span className="min-w-0 truncate">{label}</span>
       </Button>
-    </div>
+    </div>,
   );
 }

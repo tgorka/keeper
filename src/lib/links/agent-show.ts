@@ -14,6 +14,7 @@ import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { inClient } from "@/lib/stores/companion-inside";
 import { type FilesTarget, filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
 import { hiddenViews } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
@@ -172,7 +173,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     }
     set({ seenSeq: event.seq });
     // Never interrupt somebody typing, and never jump forward past the foreground rate limit.
-    if (!event.bringForward || isUserTyping()) {
+    if (!event.bringForward || isUserTyping() || inClient()) {
       set({ waiting: event });
       return;
     }

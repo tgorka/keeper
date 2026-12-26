@@ -67,6 +67,41 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("a flag with a press of its own", () => {
+  it("does it from the cloth and from the words, though the person stands there", () => {
+    const press = vi.fn();
+    const flags = fixture({
+      4: {
+        title: "Companion",
+        here: true,
+        reading: { tone: "warn", text: "3 working · 1 needs you", icon: "agent", press },
+      },
+    });
+    const { onGo, onReading } = up(flags);
+    fireEvent.click(button("Go to Companion"));
+    expect(press).toHaveBeenCalledTimes(1);
+    fireEvent.click(button(/3 working · 1 needs you/));
+    expect(press).toHaveBeenCalledTimes(2);
+    expect(onGo).not.toHaveBeenCalled();
+    expect(onReading).not.toHaveBeenCalled();
+  });
+
+  it("does nothing of it where its place is not here now", () => {
+    const press = vi.fn();
+    up(
+      fixture({
+        4: {
+          title: "Companion",
+          away: "It is not here.",
+          reading: { tone: "quiet", text: "All quiet", press },
+        },
+      }),
+    );
+    fireEvent.click(button(/Companion/));
+    expect(press).not.toHaveBeenCalled();
+  });
+});
+
 describe("a flag's two buttons", () => {
   it("goes to the place from the cloth and stays for the reading's own act", async () => {
     const pause = vi.fn(() => null);

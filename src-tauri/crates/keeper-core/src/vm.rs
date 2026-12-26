@@ -244,6 +244,10 @@ pub struct CapabilitiesVm {
     /// at runtime in the shell like `recording`. Says nothing about the
     /// models; `transcription_status` does.
     pub transcription: bool,
+    /// The companion's page can stand inside keeper's main window (AA/AD-7,
+    /// D-120): `true` only on desktop Linux, where the shell made room for it
+    /// when the window was made. Elsewhere it has the separate window.
+    pub companion_inside: bool,
 }
 
 /// What this build tells the webview about itself beyond what it offers

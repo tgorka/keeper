@@ -4,10 +4,18 @@
  * host and its viewer (`frame-store.ts`); the bar itself knows the way back, the room and More.
  */
 import { ArrowLeft, Maximize2, Minimize2, MoreHorizontal } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Lamp } from "@/components/ui/lamp";
 import { cn } from "@/lib/utils";
-import type { FileControl, FileRoom } from "@/lib/viewers/file-frame";
+import type { FileControl, FilePerson, FileRoom } from "@/lib/viewers/file-frame";
 import type { RiverMenuEntry, RiverMenuState } from "../context-menu";
 import { RiverContextMenu } from "../river-menu";
 import { fitControls, isPress, shownPress, TITLE_ROOM } from "./fit-controls";
@@ -23,6 +31,8 @@ export interface FileBarProps {
   title: string;
   /** Where the way back leads. */
   back: string;
+  /** Whether a pointer is down in the file: the bar stays as it is until it is up. */
+  isDown(): boolean;
   onBack(): void;
   onRoom(room: FileRoom): void;
   /** Where the views of a text go. */
@@ -81,6 +91,9 @@ function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): R
 
 /** What the way back, the state and the frame's own controls take of the one line in the full room. */
 const FIRST_LINE = 460;
+const NOBODY: readonly FilePerson[] = [];
+/** What gives way before the title is cut: the badge, and then the controls that may go too. */
+const WAYS = 2;
 
 const joined = (...parts: RiverMenuEntry[][]): RiverMenuEntry[] =>
   parts
@@ -88,12 +101,11 @@ const joined = (...parts: RiverMenuEntry[][]): RiverMenuEntry[] =>
     .flatMap((part, at) => (at === 0 ? part : [{ kind: "separator", id: `part-${at}` }, ...part]));
 
 export function FileBar(props: FileBarProps) {
-  const { store, room, rooms, width, title, back, onBack, onRoom, onViews } = props;
+  const { store, room, rooms, width, title, back, isDown, onBack, onRoom, onViews } = props;
   const said = useSyncExternalStore(store.subscribe, store.said);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
-  const { state, people = [], onPeople, host, viewer } = said;
-  const name = said.title?.text ?? title;
+  const { state, onPeople, host, viewer } = said;
   const { rename } = said.title ?? {};
   const firsts = host.filter(({ at }) => at !== "more");
   const ref = useRef<HTMLElement>(null);
@@ -105,8 +117,57 @@ export function FileBar(props: FileBarProps) {
     observer.observe(el);
     return () => observer.disconnect();
   }, [room]);
-  const left = room === "stone" ? width : whole - FIRST_LINE;
-  const { bar, more } = fitControls(viewer, left - TITLE_ROOM - (people.length > 0 ? 90 : 0));
+  // Under a pen nobody comes or goes in the bar and nothing in it moves: it settles when the pen is up.
+  const still = said.busy === true || isDown();
+  const now = {
+    people: said.people ?? NOBODY,
+    name: said.title?.text ?? title,
+    left: room === "stone" ? width : whole - FIRST_LINE,
+  };
+  const settled = useRef({ ...now, ways: 0 });
+  const { people, name, left } = still ? settled.current : now;
+  const space = left - TITLE_ROOM - (people.length > 0 ? 90 : 0);
+  const content = [
+    room,
+    name,
+    said.badge,
+    ...people.map((person) => person.name),
+    // The two lines are one in the full room.
+    ...(room === "full" ? [state?.words, ...firsts.map(({ id }) => id)] : []),
+    ...viewer.map(({ id, text }) => `${id} ${text}`),
+    "in the bar",
+    ...fitControls(viewer, space).bar.map(({ id }) => id),
+  ].join("\n");
+  /**
+   * How wide it has to be for the title to be whole, with everything there and then without the badge, once either was too
+   * narrow. What gives way follows from the width alone, so nothing it changes can call it back.
+   */
+  const [needs, setNeeds] = useState<{ content: string; widths: readonly number[] }>({
+    content,
+    widths: [],
+  });
+  const widths = needs.content === content ? needs.widths : [];
+  const enough = Array.from({ length: WAYS }, (_, way) => left >= (widths[way] ?? 0)).indexOf(true);
+  const ways = still ? settled.current.ways : enough < 0 ? WAYS : enough;
+  if (!still) settled.current = { ...now, ways };
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    const el = titleRef.current;
+    const short = el === null ? 0 : el.scrollWidth - el.clientWidth;
+    if (!still && short > 0 && ways < WAYS)
+      setNeeds({ content, widths: [...widths.slice(0, ways), left + short] });
+  });
+  const [, again] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!still) return;
+    window.addEventListener("pointerup", again, true);
+    window.addEventListener("pointercancel", again, true);
+    return () => {
+      window.removeEventListener("pointerup", again, true);
+      window.removeEventListener("pointercancel", again, true);
+    };
+  }, [still]);
+  const { bar, more } = fitControls(viewer, space, ways === WAYS);
   /** The viewer hears its own keys; with the focus up here they are heard for it. */
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
@@ -187,10 +248,12 @@ export function FileBar(props: FileBarProps) {
         )}
       </div>
       <div className="journey-file-line">
-        <h3 className="journey-file-title" title={said.fileName ?? name}>
+        <h3 ref={titleRef} className="journey-file-title" title={said.fileName ?? name}>
           {name}
         </h3>
-        {said.badge != null && <span className="journey-file-badge">{said.badge}</span>}
+        {said.badge != null && ways === 0 && (
+          <span className="journey-file-badge">{said.badge}</span>
+        )}
         <span className="journey-file-between" />
         {bar.map((control) => (
           <BarControl key={control.id} control={control} />

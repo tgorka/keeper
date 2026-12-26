@@ -1,0 +1,195 @@
+/** What gives way in the bar over an open file before its title is cut, and that nothing moves meanwhile. */
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FileControl, FilePerson, FileRoom } from "@/lib/viewers/file-frame";
+import { FileBar } from "./file-bar";
+import { createFrameStore } from "./frame-store";
+
+const control = (id: string, more: Partial<FileControl> = {}): FileControl => ({
+  id,
+  label: id,
+  icon: "·",
+  run: () => {},
+  ...more,
+});
+const ZOOM = { group: "zoom" };
+const PAGE = [
+  control("undo"),
+  control("minus", { ...ZOOM, spare: true }),
+  control("level", { ...ZOOM, icon: undefined, text: "100%" }),
+  control("plus", { ...ZOOM, spare: true }),
+];
+const ADA: FilePerson = { id: "ada", name: "Ada North", ink: { light: "#111", dark: "#eee" } };
+
+/** The line as a browser lays it out: 10 px a letter of the title, 40 a control or the badge, 90 the people, 400 what else. */
+const LETTER = 10;
+const lineOf = (title: Element) => title.closest(".journey-file-line") as HTMLElement;
+let wide = 0;
+const room = (title: Element) => {
+  const line = lineOf(title);
+  const taken =
+    40 * line.querySelectorAll("button:not([aria-label=More]), .journey-file-badge").length +
+    (line.querySelector(".journey-file-people") === null ? 0 : 90);
+  return Math.max(0, wide - 400 - taken);
+};
+const wanted = (title: Element) => (title.textContent?.length ?? 0) * LETTER;
+
+beforeEach(() => {
+  const of = (name: "clientWidth" | "scrollWidth", width: (title: Element) => number) =>
+    vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+      return this.matches(".journey-file-title") ? width(this) : 0;
+    });
+  of("clientWidth", (title) => Math.min(room(title), wanted(title)));
+  of("scrollWidth", wanted);
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const bar = (width: number, title = "North ridge", at: FileRoom = "stone") => {
+  const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });
+  store.host.say({ badge: "PAGE" });
+  const say = (more: object = {}) =>
+    act(() => store.host.viewer.say({ title: { text: title }, controls: PAGE, ...more }));
+  say();
+  let down = false;
+  const drawn = (to: number) => {
+    wide = to;
+    return (
+      <FileBar
+        store={store}
+        room={at}
+        rooms={["stone", "full"]}
+        width={to}
+        title="A file"
+        back="Back to list"
+        isDown={() => down}
+        onBack={() => {}}
+        onRoom={() => {}}
+        onViews={() => {}}
+      />
+    );
+  };
+  const { rerender } = render(drawn(width));
+  return {
+    say,
+    resize: (to: number) => rerender(drawn(to)),
+    press: () => {
+      down = true;
+    },
+    lift: () => {
+      down = false;
+      fireEvent.pointerUp(window);
+    },
+  };
+};
+const title = () => document.querySelector(".journey-file-title") as HTMLElement;
+/** What stands on the title's line, without More. */
+const stands = () => {
+  const there = lineOf(title()).querySelectorAll("button:not([aria-label=More])");
+  const names = [...there].map((one) => one.getAttribute("aria-label"));
+  return [document.querySelector(".journey-file-badge") && "badge", ...names]
+    .filter(Boolean)
+    .join(" ");
+};
+const isCut = () => title().scrollWidth > title().clientWidth;
+
+const ALL = "badge undo minus level plus";
+const BARE = "undo minus level plus";
+const LEAST = "undo level";
+
+describe("the title of an open file", () => {
+  it("has the badge go first and then what may go, and is cut last", () => {
+    // 110 it wants, 400 is taken elsewhere, 200 by the badge and four controls.
+    const { resize } = bar(710);
+    expect([stands(), isCut()]).toEqual([ALL, false]);
+    resize(709);
+    expect([stands(), isCut()]).toEqual([BARE, false]);
+    resize(669);
+    expect([stands(), isCut()]).toEqual([LEAST, false]);
+    resize(560);
+    expect([stands(), isCut()]).toEqual([LEAST, true]);
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getAllByRole("menuitem").map((one) => one.textContent)).toEqual([
+      expect.stringContaining("minus"),
+      expect.stringContaining("plus"),
+    ]);
+  });
+
+  it("has it all back as soon as there is room", () => {
+    const { resize } = bar(640);
+    expect(stands()).toBe(LEAST);
+    resize(670);
+    expect(stands()).toBe(BARE);
+    resize(710);
+    expect(stands()).toBe(ALL);
+  });
+
+  it("changes nothing in the bar with every pixel of the width, however long the title is", async () => {
+    const { resize } = bar(700, "A title that is far too long for any stone there is on the river");
+    expect([stands(), isCut()]).toEqual([LEAST, true]);
+    const changes = vi.fn();
+    const watch = new MutationObserver(changes);
+    watch.observe(document.querySelector(".journey-file-bar") as HTMLElement, {
+      childList: true,
+      subtree: true,
+    });
+    for (const width of [701, 702, 701, 700, 699, 700]) {
+      await act(async () => resize(width));
+      expect([stands(), isCut()]).toEqual([LEAST, true]);
+    }
+    watch.disconnect();
+    expect(changes).not.toHaveBeenCalled();
+  });
+
+  it("comes to rest where an observer speaks at once and again", () => {
+    const heard = new Set<() => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly tell: () => void) {}
+        observe() {
+          heard.add(this.tell);
+          this.tell();
+        }
+        unobserve() {}
+        disconnect() {
+          heard.delete(this.tell);
+        }
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1100);
+    bar(640, "North ridge", "full");
+    expect(stands()).toBe(LEAST);
+    for (let i = 0; i < 5; i += 1) act(() => heard.forEach((tell) => void tell()));
+    expect(heard.size).toBeGreaterThan(0);
+    expect(stands()).toBe(LEAST);
+  });
+});
+
+describe("the bar under a pen", () => {
+  const people = () => document.querySelector(".journey-file-people");
+
+  it("stays as it is while somebody comes, and settles when the pen is up", () => {
+    const { say, press, lift } = bar(720);
+    expect(stands()).toBe(ALL);
+    press();
+    say({ people: [ADA] });
+    expect([stands(), people()]).toEqual([ALL, null]);
+    lift();
+    expect(people()).toHaveTextContent("Ada");
+    expect([stands(), isCut()]).toEqual([LEAST, false]);
+  });
+
+  it("does the same while the viewer is busy", () => {
+    const { say, resize } = bar(720);
+    say({ busy: true, people: [ADA] });
+    resize(640);
+    expect([stands(), people()]).toEqual([ALL, null]);
+    say({ people: [ADA] });
+    expect(people()).toHaveTextContent("Ada");
+    expect(stands()).toBe(LEAST);
+  });
+});

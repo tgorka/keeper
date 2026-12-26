@@ -66,8 +66,12 @@ function Label({ x, y, children }: { x: number; y: number; children: string }) {
   );
 }
 
+/** A dot is never less than this from its middle on the screen: a smaller one covers no pixel, and its colour is gone. */
+const SPECK = "calc(0.72px / var(--kb-scale, 1))";
+
 function Dots({ step, r }: { step: number; r: number }) {
-  const dot = `radial-gradient(circle at center, ${DOT} ${r}px, transparent ${r + 0.4}px)`;
+  const edge = `max(${r}px, ${SPECK})`;
+  const dot = `radial-gradient(circle at center, ${DOT} ${edge}, transparent calc(${edge} + 0.4px))`;
   return <Box style={{ inset: 0, backgroundImage: dot, backgroundSize: `${step}px ${step}px` }} />;
 }
 

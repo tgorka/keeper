@@ -5,4 +5,4 @@
  * depend on `keeper-core`, so the flag is named here, and the frontend
  * asserts at type-check time that this union equals `keyof CapabilitiesVm`.
  */
-export type CapabilityFlag = "trayIcon" | "globalHotkey" | "launchAtLogin" | "inAppUpdater" | "nativeMenuBar" | "bridgeSidecar" | "revealInFileManager" | "shareOut" | "recording" | "notes" | "overlayTitleBar" | "transcription";
+export type CapabilityFlag = "trayIcon" | "globalHotkey" | "launchAtLogin" | "inAppUpdater" | "nativeMenuBar" | "bridgeSidecar" | "revealInFileManager" | "shareOut" | "recording" | "notes" | "overlayTitleBar" | "transcription" | "companionInside";
