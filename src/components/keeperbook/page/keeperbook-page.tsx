@@ -84,6 +84,7 @@ import {
   type NoticeAction,
   pageNotice,
   saveLabel,
+  TO_A_WRITER,
   UNREAD_NOTICE,
 } from "./save-state";
 import { TextBox } from "./text-boxes";
@@ -120,7 +121,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
-  onNewPage(next: NextPage): void | Promise<void>;
+  /** Absent where the page is only shown, as on a phone's map: nothing is made of it or beside it there. */
+  onNewPage?(next: NextPage): void | Promise<void>;
   /**
    * Renames the page and its file if it is still called `over`, right before each is written; else answers its newer name.
    * Without it only the page's own title changes. Rejects with a `ShelfFailure`.
@@ -620,7 +622,10 @@ function OpenPage(props: KeeperbookPageProps) {
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
   // What the session has to tell comes first; the page's own waits behind it.
-  const told = pageNotice(state) ?? (doc.unread.size > 0 ? UNREAD_NOTICE : null);
+  const said = pageNotice(state);
+  const told =
+    (onNewPage === undefined && said !== null && TO_A_WRITER.has(said.kind) ? null : said) ??
+    (doc.unread.size > 0 ? UNREAD_NOTICE : null);
   // Put away until something else is told: passing the same mark again is told again.
   if (dismissed !== null && dismissed !== told?.kind) setDismissed(null);
 
@@ -648,7 +653,7 @@ function OpenPage(props: KeeperbookPageProps) {
     leave(async () => {
       // Read now: the page may have another name or paper than when this was asked for.
       const { meta } = model.doc;
-      await onNewPage({ template: meta.template, title: title(meta.title) });
+      await onNewPage?.({ template: meta.template, title: title(meta.title) });
     });
   const copy = async () => {
     commitText.current?.();
@@ -1220,10 +1225,13 @@ function OpenPage(props: KeeperbookPageProps) {
                   onBoard={enterBoard}
                   onPeople={() => openMenu("people", null)}
                   onContents={() => openMenu("contents", null)}
-                  onNewPage={() => {
-                    closeMenu();
-                    void attempt(() => goOn(() => null));
-                  }}
+                  onNewPage={
+                    onNewPage &&
+                    (() => {
+                      closeMenu();
+                      void attempt(() => goOn(() => null));
+                    })
+                  }
                   onRedo={() => {
                     closeMenu();
                     undo(false);

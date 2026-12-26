@@ -58,7 +58,8 @@ export interface OutsideConflictProps {
   /** Why nothing can be chosen here at the moment: text that was not saved yet. */
   off?: string | null;
   /** Sends the choice: a sentence says why it was not. */
-  keep(side: Side): Promise<string | null>;
+  /** Absent where the choice is not to be made: the two texts are only read. */
+  keep?(side: Side): Promise<string | null>;
 }
 
 type Read =
@@ -129,14 +130,14 @@ export function OutsideConflict(props: OutsideConflictProps) {
   const why = useId();
   const source = PROVIDER_NAME[provider];
   const answer = read?.kind === "compared" ? read.answer : null;
-  const keeps = settle?.keeps ?? [];
+  const keeps = (keep && settle?.keeps) ?? [];
   const chosen = settle?.chosen ?? null;
 
   const choose = async (side: Side) => {
     setSending(true);
     setRefused(null);
     try {
-      setRefused(await keep(side));
+      setRefused((await keep?.(side)) ?? null);
     } catch (error: unknown) {
       log(error);
       setRefused(syncErrorMessage(error, NOT_SENT));
