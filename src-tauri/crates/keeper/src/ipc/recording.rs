@@ -2261,9 +2261,16 @@ fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
         };
         let sink = Box::new(move |event: RecordingEvent| {
             let has_begun = begins.load(Ordering::SeqCst);
-            if let (RecordingEvent::Failed { message }, false) = (&event, has_begun) {
-                *plain_lock(&fails) = Some(message.clone());
-                return;
+            if !has_begun {
+                match &event {
+                    RecordingEvent::Failed { message } => {
+                        *plain_lock(&fails) = Some(message.clone());
+                        return;
+                    }
+                    // How it ended, before it began: there is nothing to finish.
+                    RecordingEvent::Stopping | RecordingEvent::Finalized => return,
+                    _ => {}
+                }
             }
             let hears = matches!(event, RecordingEvent::CaptureStarted);
             if hears && !has_begun {
