@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::moved::NamedPlaces;
 use crate::FilesError;
 
-const LOCAL_STORE_SCHEMA_VERSION: i64 = 2;
+const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
@@ -105,10 +105,38 @@ CREATE TABLE IF NOT EXISTS brought (
     unnamed_since_ms INTEGER,
     PRIMARY KEY (server, domain, content_id)
 );
+CREATE TABLE IF NOT EXISTS mark_cleanups (
+    server TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    descriptor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    expected_revision TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (server, domain, id)
+);
 CREATE INDEX IF NOT EXISTS materialized_drive ON materialized(server, domain, drive);
 CREATE INDEX IF NOT EXISTS pins_drive ON pins(server, domain, drive);
 CREATE INDEX IF NOT EXISTS seen_drive ON seen(server, domain, drive);
 ";
+
+/// One durable mark-cleanup obligation tracked outside the byte-upload queue
+/// (`files-queue.json`): staged before sending `files.reverse` or
+/// `Files::restore`'s `files.put`, reconciled against `files_receipts` (and
+/// `files.history` if `expected_revision` was superseded), and deleted only
+/// once the command is known not to have landed or its file's mark is off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkCleanup {
+    pub id: String,
+    pub entry_id: String,
+    pub descriptor: String,
+    pub request_id: String,
+    pub expected_revision: String,
+    /// `true` once the command is known to have been accepted and only taking
+    /// the mark off `entry_id` remains.
+    pub confirmed: bool,
+}
 
 /// One `seen` row (119.2): the file in a drive's folder whose bytes this
 /// device last knew to be `content_id`, where it was and its identity then.
@@ -309,7 +337,7 @@ impl LocalStore {
             params![&self.server, &self.domain],
         )
         .map_err(db_err)?;
-        for table in ["pending", "seen", "brought"] {
+        for table in ["pending", "seen", "brought", "mark_cleanups"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2"),
                 params![&self.server, &self.domain],
@@ -2077,6 +2105,172 @@ impl LocalStore {
         Ok(gone)
     }
 
+    /// Persist durable mark-cleanup obligations in one transaction before
+    /// sending the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn stage_mark_cleanups(&self, items: &[MarkCleanup]) -> Result<(), FilesError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        for item in items {
+            tx.execute(
+                "INSERT OR REPLACE INTO mark_cleanups \
+                 (server, domain, id, entry_id, descriptor, request_id, expected_revision, confirmed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &self.server,
+                    &self.domain,
+                    &item.id,
+                    &item.entry_id,
+                    &item.descriptor,
+                    &item.request_id,
+                    &item.expected_revision,
+                    i64::from(item.confirmed),
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Every pending mark-cleanup obligation for this `(server, domain)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn mark_cleanups(&self) -> Result<Vec<MarkCleanup>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, entry_id, descriptor, request_id, expected_revision, confirmed \
+                 FROM mark_cleanups WHERE server = ?1 AND domain = ?2 ORDER BY id",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain], |r| {
+                Ok(MarkCleanup {
+                    id: r.get(0)?,
+                    entry_id: r.get(1)?,
+                    descriptor: r.get(2)?,
+                    request_id: r.get(3)?,
+                    expected_revision: r.get(4)?,
+                    confirmed: r.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Whether any mark-cleanup obligation waits for this `(server, domain)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn has_mark_cleanups(&self) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT 1 FROM mark_cleanups WHERE server = ?1 AND domain = ?2 LIMIT 1",
+            params![&self.server, &self.domain],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(db_err)
+    }
+
+    /// Delete the mark-cleanup obligations whose `id` is in `ids`, in one
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn delete_mark_cleanups(&self, ids: &[String]) -> Result<(), FilesError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        for id in ids {
+            tx.execute(
+                "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                params![&self.server, &self.domain, id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Mark the obligations whose `id` is in `ids` as confirmed accepted
+    /// (`confirmed = 1`), in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn confirm_mark_cleanups(&self, ids: &[String]) -> Result<(), FilesError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        for id in ids {
+            tx.execute(
+                "UPDATE mark_cleanups SET confirmed = 1 \
+                 WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                params![&self.server, &self.domain, id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// In one transaction after an accepted command: delete obligations whose
+    /// mark was cleared (`delete_ids`) and mark the rest `confirmed = 1`
+    /// (`confirm_ids`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn finish_mark_cleanups(
+        &self,
+        delete_ids: &[&str],
+        confirm_ids: &[&str],
+    ) -> Result<(), FilesError> {
+        if delete_ids.is_empty() && confirm_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        for id in delete_ids {
+            tx.execute(
+                "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                params![&self.server, &self.domain, id],
+            )
+            .map_err(db_err)?;
+        }
+        for id in confirm_ids {
+            tx.execute(
+                "UPDATE mark_cleanups SET confirmed = 1 \
+                 WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                params![&self.server, &self.domain, id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
     fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -2210,7 +2404,7 @@ mod tests {
     use rusqlite::OptionalExtension;
     use tempfile::TempDir;
 
-    use super::{LocalStore, PendingRow, Row, LOCAL_STORE_SCHEMA_VERSION};
+    use super::{LocalStore, MarkCleanup, PendingRow, Row, LOCAL_STORE_SCHEMA_VERSION};
 
     fn sample_row(entry_id: &str, drive: &str) -> Row {
         Row {
@@ -2372,6 +2566,26 @@ mod tests {
         store_a.upsert_pending(&pending_a).expect("local store");
         store_a.set_brought("cid-1").expect("local store");
         store_b.set_brought("cid-1").expect("local store");
+        store_a
+            .stage_mark_cleanups(&[MarkCleanup {
+                id: "mc-a".to_owned(),
+                entry_id: "e-1".to_owned(),
+                descriptor: "files.reverse".to_owned(),
+                request_id: "req-a".to_owned(),
+                expected_revision: "2".to_owned(),
+                confirmed: false,
+            }])
+            .expect("stage mark cleanup a");
+        store_b
+            .stage_mark_cleanups(&[MarkCleanup {
+                id: "mc-b".to_owned(),
+                entry_id: "e-2".to_owned(),
+                descriptor: "files.reverse".to_owned(),
+                request_id: "req-b".to_owned(),
+                expected_revision: "2".to_owned(),
+                confirmed: false,
+            }])
+            .expect("stage mark cleanup b");
 
         store_b
             .upsert(&sample_row("e-2", "work"))
@@ -2394,7 +2608,9 @@ mod tests {
         assert!(store_a.pin_rules("work").expect("local store").is_empty());
         assert!(store_a.pending_rows().expect("local store").is_empty());
         assert!(store_a.brought().expect("local store").is_empty());
+        assert!(store_a.mark_cleanups().expect("local store").is_empty());
 
+        assert_eq!(store_b.mark_cleanups().expect("local store").len(), 1);
         assert_eq!(
             store_b.brought().expect("local store"),
             vec![("cid-1".to_owned(), None)]
@@ -2635,5 +2851,52 @@ mod tests {
             store.drive_card_stats("empty").expect("card stats"),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn v2_store_upgrades_to_v3_with_mark_cleanups_and_survives_v2_reopen() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("v2.sqlite");
+        {
+            let store = LocalStore::open(&db, "https://srv.example", "dom").expect("open");
+            store
+                .conn()
+                .execute_batch(
+                    "DROP TABLE IF EXISTS mark_cleanups;
+                     PRAGMA user_version = 2;",
+                )
+                .expect("downgrade to v2");
+        }
+        let store = LocalStore::open(&db, "https://srv.example", "dom").expect("upgrade to v3");
+        let version: i64 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, LOCAL_STORE_SCHEMA_VERSION);
+        let ob = MarkCleanup {
+            id: "mc-1".to_owned(),
+            entry_id: "e-1".to_owned(),
+            descriptor: "files.reverse".to_owned(),
+            request_id: "req-1".to_owned(),
+            expected_revision: "2".to_owned(),
+            confirmed: false,
+        };
+        store
+            .stage_mark_cleanups(std::slice::from_ref(&ob))
+            .expect("stage");
+        assert!(store.has_mark_cleanups().expect("has"));
+        assert_eq!(store.mark_cleanups().expect("list"), vec![ob.clone()]);
+
+        // Simulated v2 client opening the v3 DB skips DDL (3 < 2 is false) and
+        // leaves mark_cleanups intact.
+        {
+            let raw = rusqlite::Connection::open(&db).expect("raw");
+            let v: i64 = raw
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("version");
+            assert!(v >= 2);
+        }
+        let reopened = LocalStore::open(&db, "https://srv.example", "dom").expect("reopen");
+        assert_eq!(reopened.mark_cleanups().expect("still there"), vec![ob]);
     }
 }

@@ -24,8 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::command::{code_of, refusal, unreachable, Delivered};
+use crate::local::MarkCleanup;
 use crate::put::{mtime_ms, place};
-use crate::queue::{Pending, PendingOp};
+use crate::queue::PendingOp;
 use crate::{Files, FilesError, Target};
 
 /// A change a caller asks to apply directly or submit as a proposal.
@@ -329,7 +330,7 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         match self.deliver("files.propose", &request_id, payload)? {
-            Delivered::Unreached => Err(FilesError::Offline(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.propose could not reach server".to_owned(),
             )),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
@@ -494,7 +495,7 @@ impl Files {
             &request_id,
             json!({ "decisions": decisions }),
         )? {
-            Delivered::Unreached => Err(FilesError::Offline(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(
                 "files.decide could not reach server".to_owned(),
             )),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),
@@ -685,48 +686,29 @@ impl Files {
             }
         }
         let request_id = ulid::Ulid::new().to_string();
-        let obligations: Vec<Pending> = given
+        let obligations: Vec<MarkCleanup> = given
             .iter()
             .filter_map(|op| {
                 let WireOp::Replace {
                     id,
                     expected_revision,
-                    content_id,
-                    size,
-                    mtime_ms,
                     ..
                 } = op
                 else {
                     return None;
                 };
-                let (drive, parent_id, name) = match self.entry(id).ok().flatten() {
-                    Some(entry) => {
-                        let drive = self
-                            .path_of(&entry)
-                            .map(|(drive, _)| drive)
-                            .unwrap_or_default();
-                        (drive, entry.parent_id, entry.name)
-                    }
-                    None => (String::new(), String::new(), id.clone()),
-                };
                 Some(Self::staged_obligation(
-                    drive,
-                    PendingOp::Replace {
-                        entry_id: id.clone(),
-                        expected_revision: expected_revision.clone(),
-                        parent_id,
-                        name,
-                    },
-                    ("files.reverse", &request_id),
-                    ulid::Ulid::new().to_string(),
-                    (content_id, *size, *mtime_ms),
+                    id,
+                    "files.reverse",
+                    &request_id,
+                    expected_revision,
                 ))
             })
             .collect();
-        self.stage_landed(&obligations)?;
+        self.local.stage_mark_cleanups(&obligations)?;
         let retire = || {
-            let ids: Vec<String> = obligations.iter().map(|ob| ob.request_id.clone()).collect();
-            if let Err(error) = self.retire_staged(&ids) {
+            let ids: Vec<String> = obligations.iter().map(|ob| ob.id.clone()).collect();
+            if let Err(error) = self.local.delete_mark_cleanups(&ids) {
                 tracing::warn!(%error, "files.reverse: staged cleanup retirement deferred");
             }
         };
@@ -735,8 +717,16 @@ impl Files {
             &request_id,
             json!({ "event_id": event_id }),
         )? {
-            // Ambiguous outcome: keep staged obligations for `flush` to
-            // reconcile against `files_receipts` under `request_id`.
+            // Refused locally before any network dispatch: nothing reached the
+            // server, so retire staged obligations immediately.
+            Delivered::NotSent => {
+                retire();
+                return Err(FilesError::Offline(
+                    "files.reverse could not reach server".to_owned(),
+                ));
+            }
+            // Ambiguous outcome: keep staged obligations in the local store for
+            // `flush` to reconcile against `files_receipts` under `request_id`.
             Delivered::Unreached => {
                 return Err(FilesError::Offline(
                     "files.reverse could not reach server".to_owned(),
@@ -950,7 +940,7 @@ impl Files {
         payload: Value,
     ) -> Result<Committed, FilesError> {
         match self.deliver(descriptor, &request_id, payload)? {
-            Delivered::Unreached => Err(FilesError::Offline(format!(
+            Delivered::NotSent | Delivered::Unreached => Err(FilesError::Offline(format!(
                 "{descriptor} could not reach server"
             ))),
             Delivered::Unseen => Err(FilesError::Unanswered(request_id)),

@@ -62,7 +62,7 @@ use crate::queue::PendingOp;
 use crate::tree::{Folders, Listed};
 use crate::{Files, FilesError, Layout, Target};
 
-pub use store::{DriveRow, FolderBinding, LocalStore, PendingRow, Row, Seen};
+pub use store::{DriveRow, FolderBinding, LocalStore, MarkCleanup, PendingRow, Row, Seen};
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;

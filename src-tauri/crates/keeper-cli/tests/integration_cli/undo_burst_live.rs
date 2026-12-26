@@ -569,7 +569,6 @@ fn unsent_changes_of_the_other_keeper_keep_their_file() {
         refused: None,
         written: false,
         landed: false,
-        landed_after: None,
     };
     let queue = Queue::new(app.join("files-queue.json"));
     queue

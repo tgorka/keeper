@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use keeper_files_api::history::{HistoryFilter, HistoryParams, LIMIT_MAX};
 use keeper_files_api::refusal::Refusal;
 use keeper_files_api::rows::{
     ApprovalBasis, Entry, Event, Kind, Op, Operation, OriginClass, Outcome,
@@ -31,9 +32,10 @@ use crate::command::{refusal, Delivered};
 use crate::editor::Unmarked;
 #[cfg(feature = "module")]
 use crate::live_draft::LiveDrafts;
+use crate::local::MarkCleanup;
 #[cfg(feature = "module")]
 use crate::outside::Side;
-use crate::queue::{LandedAfter, Pending, PendingOp, Queue};
+use crate::queue::{Pending, Queue};
 use crate::tree::Listed;
 use crate::{Fetched, Files, FilesError, Layout, Target};
 
@@ -482,7 +484,9 @@ impl Files {
     /// As [`Files::versions_at`]; [`FilesError::Marked`] when the mark stays;
     /// [`FilesError::Unanswered`] when it was sent and nobody said what became
     /// of it, so it may have been done; the server's refusal, `content_absent` for a content that it
-    /// does not hold and did not say it removed. Nothing is queued in any of them.
+    /// does not hold and did not say it removed. No byte upload is queued in
+    /// any of them; mark-cleanup obligations wait in the local store until
+    /// settled.
     pub fn restore(
         &self,
         target: &Target,
@@ -491,7 +495,7 @@ impl Files {
     ) -> Result<Restored, FilesError> {
         let entry = self.file_at(target)?;
         // The rules of any put: nothing is written into the drive's `temp`.
-        let (drive, _) = self.plan(&Target::Entry(entry.id.clone()))?;
+        let _ = self.plan(&Target::Entry(entry.id.clone()))?;
         let past = self.past(&entry.id)?;
         let wanted = past.at(revision).ok_or_else(|| no_version(revision))?;
         let (Some(newest), Some(present)) = (past.versions.last(), past.present()) else {
@@ -516,7 +520,7 @@ impl Files {
         let size = wanted
             .size
             .ok_or_else(|| FilesError::Row(format!("version {revision} has no size")))?;
-        let done = self.give_again(&entry, drive, present, &wanted.content_id, size)?;
+        let done = self.give_again(&entry, present, &wanted.content_id, size)?;
         if done == Restored::Restored && size <= AT_ONCE_MAX_BYTES && self.is_here(&entry)? {
             // What is open from the folder on this device is read again right
             // away. A larger one comes with the next round, as from any device.
@@ -619,10 +623,19 @@ impl Files {
         Ok(self.in_folder(entry)?.is_some_and(|file| file.is_file()))
     }
 
+    /// Pending mark-cleanup obligations tracked in the local store outside the
+    /// byte-upload queue.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Storage`] on local store failure.
+    pub fn mark_cleanups(&self) -> Result<Vec<MarkCleanup>, FilesError> {
+        self.local.mark_cleanups()
+    }
+
     fn give_again(
         &self,
         entry: &Entry,
-        drive: String,
         present: &str,
         content_id: &str,
         size: u64,
@@ -635,19 +648,9 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         let now = self.now();
-        let obligation = Self::staged_obligation(
-            drive,
-            PendingOp::Replace {
-                entry_id: entry.id.clone(),
-                expected_revision: present.to_owned(),
-                parent_id: entry.parent_id.clone(),
-                name: entry.name.clone(),
-            },
-            ("files.put", &request_id),
-            request_id.clone(),
-            (content_id, size, Some(now)),
-        );
-        self.stage_landed(std::slice::from_ref(&obligation))?;
+        let obligation = Self::staged_obligation(&entry.id, "files.put", &request_id, present);
+        self.local
+            .stage_mark_cleanups(std::slice::from_ref(&obligation))?;
         let operation = json!({
             "op": "replace",
             "id": entry.id,
@@ -658,8 +661,21 @@ impl Files {
         });
         let payload = json!({ "operation": operation });
         match self.deliver("files.put", &request_id, payload)? {
+            // Refused locally before any network dispatch: nothing reached the
+            // server, so retire the staged obligation immediately.
+            Delivered::NotSent => {
+                if let Err(error) = self
+                    .local
+                    .delete_mark_cleanups(std::slice::from_ref(&obligation.id))
+                {
+                    tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
+                }
+                return Err(FilesError::Offline(
+                    "files.put: replica is not syncing".to_owned(),
+                ));
+            }
             // The server may have heard it and not been heard: the staged
-            // obligation stays in the queue until the receipt settles it.
+            // obligation stays in the local store until the receipt settles it.
             Delivered::Unreached | Delivered::Unseen => {
                 return Err(FilesError::Unanswered(request_id))
             }
@@ -668,16 +684,18 @@ impl Files {
                 // Somebody was faster by a moment, or the file went: nothing
                 // landed, so retire the staged obligation.
                 Outcome::Conflict => {
-                    if let Err(error) =
-                        self.retire_staged(std::slice::from_ref(&obligation.request_id))
+                    if let Err(error) = self
+                        .local
+                        .delete_mark_cleanups(std::slice::from_ref(&obligation.id))
                     {
                         tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
                     }
                     return Ok(Restored::Changed);
                 }
                 Outcome::Rejected | Outcome::Proposed => {
-                    if let Err(error) =
-                        self.retire_staged(std::slice::from_ref(&obligation.request_id))
+                    if let Err(error) = self
+                        .local
+                        .delete_mark_cleanups(std::slice::from_ref(&obligation.id))
                     {
                         tracing::warn!(%error, "files.put: staged cleanup retirement deferred");
                     }
@@ -690,97 +708,171 @@ impl Files {
             },
         }
         // Another device may have marked it since it was asked: post-check and
-        // retire if clear, or promote to confirmed-landed until the mark is off.
+        // delete if clear, or confirm in the local store until the mark is off.
         self.finish_staged(std::slice::from_ref(&obligation))?;
         Ok(Restored::Restored)
     }
 
     /// Build a pre-send mark-cleanup obligation tied to `(descriptor,
-    /// command_request_id)`.
+    /// request_id, expected_revision)`.
     pub(crate) fn staged_obligation(
-        drive: String,
-        op: PendingOp,
-        (descriptor, command_request_id): (&str, &str),
-        obligation_id: String,
-        (content_id, size, mtime_ms): (&str, u64, Option<i64>),
-    ) -> Pending {
-        Pending {
-            request_id: obligation_id,
-            drive,
-            op,
-            content_id: content_id.to_owned(),
-            size,
-            mtime_ms,
-            body: None,
-            conflict_of: None,
-            recreates: false,
-            refused: None,
-            written: false,
-            landed: true,
-            landed_after: Some(LandedAfter {
-                descriptor: descriptor.to_owned(),
-                request_id: command_request_id.to_owned(),
-            }),
+        entry_id: &str,
+        descriptor: &str,
+        request_id: &str,
+        expected_revision: &str,
+    ) -> MarkCleanup {
+        MarkCleanup {
+            id: ulid::Ulid::new().to_string(),
+            entry_id: entry_id.to_owned(),
+            descriptor: descriptor.to_owned(),
+            request_id: request_id.to_owned(),
+            expected_revision: expected_revision.to_owned(),
+            confirmed: false,
         }
-    }
-
-    /// Persist durable pre-send mark-cleanup obligations before sending the
-    /// command, so a crash, lost response or slow commit never drops cleanup.
-    /// The caller holds the queue's lock.
-    pub(crate) fn stage_landed(&self, obligations: &[Pending]) -> Result<(), FilesError> {
-        if obligations.is_empty() {
-            return Ok(());
-        }
-        let waiting = self.queue.load()?;
-        self.queue.save(waiting.iter().chain(obligations.iter()))
-    }
-
-    /// Retire staged obligations whose `request_id` is in `ids`, once the
-    /// command is known not to have landed. The caller holds the queue's lock.
-    pub(crate) fn retire_staged(&self, ids: &[String]) -> Result<(), FilesError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let drop: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let waiting = self.queue.load()?;
-        let kept: Vec<&Pending> = waiting
-            .iter()
-            .filter(|put| !drop.contains(put.request_id.as_str()))
-            .collect();
-        if kept.len() == waiting.len() {
-            return Ok(());
-        }
-        self.queue.save(kept)
     }
 
     /// After an accepted command, post-check every staged target without
-    /// short-circuiting: targets whose mark is now off are retired, and any
-    /// whose mark still stands (or could not be asked) are promoted to
-    /// confirmed-landed (`landed_after = None`) so `flush` retries them until
-    /// clear. If updating the queue fails, every target has already been
-    /// post-checked and the pre-send obligations remain safely on disk. The
-    /// caller holds the queue's lock.
-    pub(crate) fn finish_staged(&self, staged: &[Pending]) -> Result<(), FilesError> {
+    /// short-circuiting: targets whose mark is now off are deleted, and any
+    /// whose mark still stands (or could not be asked) are confirmed
+    /// (`confirmed = true`) in one local-store transaction so `flush` retries
+    /// them until clear. If updating the local store fails, every target has
+    /// already been post-checked and the pre-send obligations remain safely on
+    /// disk. The caller holds the queue's lock.
+    pub(crate) fn finish_staged(&self, staged: &[MarkCleanup]) -> Result<(), FilesError> {
         if staged.is_empty() {
             return Ok(());
         }
-        let mut cleared: HashSet<&str> = HashSet::new();
-        let mut keep: HashSet<&str> = HashSet::new();
+        let mut delete_ids: Vec<&str> = Vec::new();
+        let mut confirm_ids: Vec<&str> = Vec::new();
         for obligation in staged {
-            if matches!(self.unmark(obligation.entry_id()), Ok(Unmarked::Done)) {
-                cleared.insert(obligation.request_id.as_str());
+            if matches!(self.unmark(&obligation.entry_id), Ok(Unmarked::Done)) {
+                delete_ids.push(obligation.id.as_str());
             } else {
-                keep.insert(obligation.request_id.as_str());
+                confirm_ids.push(obligation.id.as_str());
             }
         }
-        let mut waiting = self.queue.load()?;
-        waiting.retain(|put| !cleared.contains(put.request_id.as_str()));
-        for put in &mut waiting {
-            if keep.contains(put.request_id.as_str()) {
-                put.landed_after = None;
+        self.local.finish_mark_cleanups(&delete_ids, &confirm_ids)
+    }
+
+    /// Reconcile every durable mark-cleanup obligation in the local store
+    /// independently of FIFO byte uploads. Per-obligation errors are isolated
+    /// so remaining obligations and byte uploads still make progress; the first
+    /// error is returned after all obligations have been processed. The caller
+    /// holds the queue's lock.
+    pub(crate) fn reconcile_mark_cleanups(&self) -> Result<(), FilesError> {
+        let obligations = self.local.mark_cleanups()?;
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<FilesError> = None;
+        let mut synced = false;
+        for ob in obligations {
+            if let Err(err) = self.reconcile_one_mark_cleanup(&ob, &mut synced) {
+                first_err.get_or_insert(err);
             }
         }
-        self.queue.save(waiting.iter())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn reconcile_one_mark_cleanup(
+        &self,
+        ob: &MarkCleanup,
+        synced: &mut bool,
+    ) -> Result<(), FilesError> {
+        if ob.confirmed {
+            if matches!(self.unmark(&ob.entry_id), Ok(Unmarked::Done)) {
+                self.local
+                    .delete_mark_cleanups(std::slice::from_ref(&ob.id))?;
+            }
+            return Ok(());
+        }
+        let mut receipt = self.receipt_row(&ob.descriptor, &ob.request_id)?;
+        if receipt.is_none() && !*synced {
+            self.source.replica.sync_now();
+            *synced = true;
+            receipt = self.receipt_row(&ob.descriptor, &ob.request_id)?;
+        }
+        if let Some(receipt) = receipt {
+            return match receipt.outcome {
+                Outcome::Accepted => self.settle_accepted_mark_cleanup(ob),
+                Outcome::Conflict | Outcome::Rejected | Outcome::Proposed => self
+                    .local
+                    .delete_mark_cleanups(std::slice::from_ref(&ob.id)),
+            };
+        }
+        // Receipt absent: never retire while the command may still be in flight
+        // at `ob.expected_revision`. Only when the entry has moved past
+        // `expected_revision` do we check authoritative `files.history` to see
+        // whether `ob.request_id` itself landed (pruned receipt) or another
+        // write superseded `expected_revision` (crash-before-send / conflict).
+        if let Ok(Some(entry)) = self.entry(&ob.entry_id) {
+            if entry.revision != ob.expected_revision {
+                match self.history_outcome_of(ob) {
+                    Some(true) => return self.settle_accepted_mark_cleanup(ob),
+                    Some(false) => {
+                        return self
+                            .local
+                            .delete_mark_cleanups(std::slice::from_ref(&ob.id));
+                    }
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_accepted_mark_cleanup(&self, ob: &MarkCleanup) -> Result<(), FilesError> {
+        if matches!(self.unmark(&ob.entry_id), Ok(Unmarked::Done)) {
+            self.local
+                .delete_mark_cleanups(std::slice::from_ref(&ob.id))
+        } else {
+            self.local
+                .confirm_mark_cleanups(std::slice::from_ref(&ob.id))
+        }
+    }
+
+    /// Check authoritative `files.history` for `ob.entry_id` when its receipt
+    /// is absent and `expected_revision` is no longer current:
+    /// - `Some(true)` if `(ob.descriptor, ob.request_id)` landed in history;
+    /// - `Some(false)` if another event already consumed `ob.expected_revision`
+    ///   (so `ob.request_id` can never succeed);
+    /// - `None` if history could not be read or does not prove either.
+    fn history_outcome_of(&self, ob: &MarkCleanup) -> Option<bool> {
+        let filter = HistoryFilter {
+            entity_id: Some(ob.entry_id.clone()),
+            ..HistoryFilter::default()
+        };
+        let mut after = "0".to_owned();
+        let mut superseded = false;
+        loop {
+            let page = self
+                .history(&HistoryParams {
+                    version: 1,
+                    after: after.clone(),
+                    limit: LIMIT_MAX,
+                    filter: filter.clone(),
+                })
+                .ok()?;
+            for item in &page.events {
+                if item.event.request_id == ob.request_id && item.event.descriptor == ob.descriptor
+                {
+                    return Some(true);
+                }
+                if item.ops.iter().any(|op| {
+                    op.entity_id == ob.entry_id
+                        && op.before_revision.as_deref() == Some(ob.expected_revision.as_str())
+                }) {
+                    superseded = true;
+                }
+            }
+            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+                return superseded.then_some(false);
+            }
+            after = page.scanned_through;
+        }
     }
 }
 

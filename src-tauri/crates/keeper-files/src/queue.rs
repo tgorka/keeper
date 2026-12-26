@@ -70,15 +70,6 @@ impl PendingBody {
     }
 }
 
-/// The command a pre-send mark-cleanup obligation waits on before it may be
-/// retired: `flush` reconciles against `files_receipts` under `(descriptor,
-/// request_id)` and never retires early while the outcome is unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LandedAfter {
-    pub descriptor: String,
-    pub request_id: String,
-}
-
 /// One put waiting for its commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
@@ -113,12 +104,6 @@ pub struct Pending {
     /// go of only once that mark is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landed: bool,
-    /// When set on a `landed` item, this obligation was persisted before
-    /// sending the named command so a lost response, timeout or crash never
-    /// drops mark cleanup. Reconciled against `files_receipts` before retiring;
-    /// `None` once the command is known to have been accepted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landed_after: Option<LandedAfter>,
 }
 
 impl Pending {

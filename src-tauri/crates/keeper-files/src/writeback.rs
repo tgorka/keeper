@@ -4218,7 +4218,7 @@ impl Files {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
         Ok(match self.deliver("files.change", &request_id, payload)? {
-            Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
+            Delivered::NotSent | Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
             Delivered::Receipt(row) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,
                 outcome => {

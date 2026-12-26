@@ -556,7 +556,6 @@ impl Files {
             refused: None,
             written,
             landed: false,
-            landed_after: None,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
@@ -596,24 +595,38 @@ impl Files {
     }
 
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
+        // Reconcile mark-cleanup obligations in their own pass independent of
+        // FIFO byte uploads so a blocked upload never starves mark cleanup, and
+        // a single cleanup error never blocks unrelated uploads.
+        let cleanup_err = self.reconcile_mark_cleanups().err();
         let mut reports = Vec::new();
-        for pending in self.queue.load()? {
-            if pending.landed {
-                if let Some(report) = self.settle_landed(&pending)? {
-                    if pending.landed_after.is_none() {
-                        self.record_accepted(&report)?;
+        let mut upload_err = None;
+        match self.queue.load() {
+            Ok(queued) => {
+                for pending in queued {
+                    match self.commit(pending, false, Relies::Nothing) {
+                        Ok(report) => {
+                            if let Err(err) = self.record_accepted(&report) {
+                                upload_err.get_or_insert(err);
+                                break;
+                            }
+                            let unreached = report.outcome == PutOutcome::Queued && !report.held;
+                            reports.push(report);
+                            if unreached {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            upload_err.get_or_insert(err);
+                            break;
+                        }
                     }
-                    reports.push(report);
                 }
-                continue;
             }
-            let report = self.commit(pending, false, Relies::Nothing)?;
-            self.record_accepted(&report)?;
-            let unreached = report.outcome == PutOutcome::Queued && !report.held;
-            reports.push(report);
-            if unreached {
-                break;
-            }
+            Err(err) => upload_err = Some(err),
+        }
+        if let Some(err) = cleanup_err.or(upload_err) {
+            return Err(err);
         }
         Ok(reports)
     }
@@ -627,9 +640,7 @@ impl Files {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, PoisonError, TryLockError};
 
-        if self.transfer.is_none()
-            || self.source.replica.state().link != keeper_ports::LinkState::Connected
-        {
+        if self.source.replica.state().link != keeper_ports::LinkState::Connected {
             return None;
         }
         // Claim `bg_flush` before probing `locks.queue` so concurrent reads
@@ -647,11 +658,13 @@ impl Files {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let has_pending = self
-            .pending()
-            .ok()
-            .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
-        if !has_pending {
+        let has_puts = self.transfer.is_some()
+            && self
+                .pending()
+                .ok()
+                .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
+        let has_cleanups = self.local.has_mark_cleanups().unwrap_or(false);
+        if !has_puts && !has_cleanups {
             // Reset `bg_flush` before releasing `queue_guard` so any put queued
             // right after sees `bg_flush == false` on the next read.
             drop(bg_guard);
@@ -724,17 +737,6 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
-            if pending.landed {
-                if let Some(report) = self.settle_landed(&pending)? {
-                    if pending.landed_after.is_none() {
-                        self.record_accepted(&report)?;
-                    }
-                    if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
-                        break;
-                    }
-                }
-                continue;
-            }
             let report = self.commit(pending, false, Relies::Nothing)?;
             self.record_accepted(&report)?;
             if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
@@ -876,7 +878,7 @@ impl Files {
             revision: None,
         };
         if pending.landed {
-            return Ok(self.settle_landed(&pending)?.unwrap_or(report));
+            return self.settle_landed(&pending, report);
         }
         let mut unmarked = unmarked;
         for _ in 0..COPY_ATTEMPTS {
@@ -1110,56 +1112,13 @@ impl Files {
         )))
     }
 
-    /// A put or staged cleanup obligation whose bytes the server took (or may
-    /// have taken): reconciled against `files_receipts` when `landed_after` is
-    /// set, and let go of only once its outcome is known and (if accepted) its
-    /// file's mark is off. Returns `None` when a staged obligation is retired
-    /// because its command did not land.
-    fn settle_landed(&self, pending: &Pending) -> Result<Option<PutReport>, FilesError> {
-        let mut report = PutReport {
-            request_id: pending.request_id.clone(),
-            entry_id: pending.entry_id().to_owned(),
-            content_id: pending.content_id.clone(),
-            size: pending.size,
-            outcome: PutOutcome::Sent,
-            bytes_sent: 0,
-            parts_sent: 0,
-            parts_skipped: 0,
-            held: false,
-            revision: None,
-        };
-        if let Some(after) = &pending.landed_after {
-            let mut receipt = self.receipt_row(&after.descriptor, &after.request_id)?;
-            if receipt.is_none() {
-                self.source.replica.sync_now();
-                receipt = self.receipt_row(&after.descriptor, &after.request_id)?;
-            }
-            let Some(receipt) = receipt else {
-                // Outcome is not yet known (the command may still be in flight
-                // on the server): keep waiting without retiring early or
-                // replaying bytes.
-                return Ok(Some(report));
-            };
-            match receipt.outcome {
-                Outcome::Accepted => match self.unmark_for(pending) {
-                    Ok(Unmarked::Done) => {
-                        self.queue.settle(&pending.request_id, None)?;
-                        report.outcome = PutOutcome::Accepted;
-                        return Ok(Some(report));
-                    }
-                    Ok(Unmarked::Waiting) | Err(_) => {
-                        let mut confirmed = pending.clone();
-                        confirmed.landed_after = None;
-                        self.queue.settle(&pending.request_id, Some(&confirmed))?;
-                        return Ok(Some(report));
-                    }
-                },
-                Outcome::Conflict | Outcome::Rejected | Outcome::Proposed => {
-                    self.queue.settle(&pending.request_id, None)?;
-                    return Ok(None);
-                }
-            }
-        }
+    /// A put whose bytes the server took while a mark may have stood over
+    /// them: let go of once it is off.
+    fn settle_landed(
+        &self,
+        pending: &Pending,
+        mut report: PutReport,
+    ) -> Result<PutReport, FilesError> {
         report.outcome = match self.unmark_for(pending) {
             Ok(Unmarked::Done) => {
                 self.queue.settle(&pending.request_id, None)?;
@@ -1167,7 +1126,7 @@ impl Files {
             }
             Ok(Unmarked::Waiting) | Err(_) => PutOutcome::Sent,
         };
-        Ok(Some(report))
+        Ok(report)
     }
 
     /// [`Files::unmark`] for a put of new bytes into a file, unless keeper's
@@ -1253,7 +1212,6 @@ impl Files {
             refused: None,
             written: pending.written,
             landed: false,
-            landed_after: None,
         })
     }
 
@@ -1582,7 +1540,7 @@ impl Files {
             &pending.request_id,
             json!({"operation": operation}),
         )? {
-            Delivered::Unreached => Ok(Sent::Unreached),
+            Delivered::NotSent | Delivered::Unreached => Ok(Sent::Unreached),
             Delivered::Unseen => Ok(Sent::Unseen),
             Delivered::Receipt(row) => Ok(Sent::Answer(row)),
         }
