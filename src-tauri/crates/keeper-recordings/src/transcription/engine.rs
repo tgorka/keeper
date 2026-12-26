@@ -38,6 +38,24 @@ pub trait SpeechEngine: Send + Sync {
     fn diarize(&self, samples: &[f32]) -> Result<DiarOutput, EngineError>;
     /// One embedding for a single-speaker clip (dominant speaker), None when too short/silent.
     fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>, EngineError>;
+    /// From which likeness on two voices this engine told apart in one part are
+    /// one person after all ([`super::SAME_VOICE`] for the Mac's diarizer, which
+    /// splits a voice more than it joins two).
+    fn same_voice(&self) -> f32 {
+        super::SAME_VOICE
+    }
+    /// From which likeness on a voice of one file is a voice of an earlier file
+    /// of the same recording ([`super::LINK`] for the Mac's).
+    fn same_across_files(&self) -> f32 {
+        super::LINK
+    }
+    /// How long a part is, of which the file said `said_s` seconds and
+    /// `samples` were decoded. The Mac's decoder is asked by the same framework
+    /// that told the length, so what it said stands.
+    fn length(&self, said_s: f64, samples: usize) -> f64 {
+        let _ = samples;
+        said_s
+    }
 }
 
 /// One audio track of a media file. `index` is the track's position among

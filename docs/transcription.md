@@ -13,7 +13,9 @@ leaves it for this, there is no transcription server, no NAS option and no cloud
   at `tools/fluidaudio-rs/`. macOS 14 is not enough: FluidAudio's community-1 diarizer crashes
   there (upstream issue #878). keeper itself needs macOS 14 or later since Epic 87, the floor
   of FluidAudio's statically linked Swift library.
-- **Nowhere else yet.** On an Intel Mac, older macOS, Linux, Windows and the phone the
+- **Nowhere else in the app.** A server the drive's owner runs may do it too, once switched on for a drive
+  (D-117): `keeper-cli transcripts` moves the files and `keeper-transcribe` hears them. Neither is part of
+  the app. On an Intel Mac, older macOS, Linux, Windows and the phone the
   capability is off and the surfaces are absent. Transcripts, the bank and the dictionary are
   files, so they still sync to, and can be read on, every device.
 - **With models present.** Settings › Transcription shows their state: ready, missing (with
