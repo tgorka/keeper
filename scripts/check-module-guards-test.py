@@ -381,6 +381,8 @@ with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
         ("daemon-lean", "keeper-daemon", "dependencies", "keeper-wire", "../keeper-wire"),
         ("vault-free", "keeper-cli", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
         ("vault-free", "keeper-nse", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
+        # A program of its own that no other rule names together with the vault.
+        ("vault-free", "keeper-web-host", "dependencies", "keeper-vault", "../vendor/keeper-vault"),
         ("cli-a2ui-free", "keeper-cli", "dependencies", "keeper-a2ui-api", "../keeper-a2ui-api"),
     ]
 
