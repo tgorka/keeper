@@ -627,8 +627,40 @@ impl Files {
 
     /// Reverse `event_id` through `files.reverse`.
     pub fn reverse(&self, event_id: &str) -> Result<Committed, FilesError> {
-        let request_id = ulid::Ulid::new().to_string();
-        self.expect_committed("files.reverse", request_id, json!({ "event_id": event_id }))
+        self.reverse_as(event_id, &ulid::Ulid::new().to_string())
+    }
+
+    /// [`Files::reverse`] under a request id of the caller's (a ULID): sent again
+    /// under the same one it is answered from its receipt and done once.
+    ///
+    /// # Errors
+    /// As [`Files::reverse`].
+    pub fn reverse_as(&self, event_id: &str, request_id: &str) -> Result<Committed, FilesError> {
+        self.expect_committed(
+            "files.reverse",
+            request_id.to_owned(),
+            json!({ "event_id": event_id }),
+        )
+    }
+
+    /// Apply `operations` as one event, whole or not at all, under a request id
+    /// and a change set id of the caller's (both ULIDs); at most
+    /// [`CHANGE_LIMIT`] of them. Nothing is queued.
+    ///
+    /// # Errors
+    /// The server's refusal, [`FilesError::Offline`] when it was not reached and
+    /// [`FilesError::Unanswered`] when it may have been done.
+    pub fn change_as(
+        &self,
+        operations: &[WireOp],
+        change_set_id: &str,
+        request_id: &str,
+    ) -> Result<Committed, FilesError> {
+        self.expect_committed(
+            "files.change",
+            request_id.to_owned(),
+            json!({ "operations": operations, "change_set_id": change_set_id }),
+        )
     }
 
     /// One page of `files.history`.

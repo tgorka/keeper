@@ -25,6 +25,8 @@ mod rooms_bridge;
 mod standin;
 mod transfer_live;
 mod transfer_verb;
+mod undo_burst;
+mod undo_burst_live;
 mod vector_live;
 mod version;
 mod workflows;
