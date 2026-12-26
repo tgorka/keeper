@@ -54,6 +54,7 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { openRoom } from "@/lib/open-room";
 import type { RoomRef } from "@/lib/people/contract";
+import { plain } from "@/lib/people/people";
 import {
   asWritten,
   type PersonLink,
@@ -509,8 +510,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     ];
     const thread: PlaceRow = {
       id: `thread:${row.machine.here ? row.id : conversationKey(row)}`,
-      title: titleOf(row),
-      detail: detail.filter(Boolean).join(" · ") || null,
+      // What the companion or another machine wrote: a sign that hides or turns letters is seen.
+      title: plain(titleOf(row)),
+      detail: plain(detail.filter(Boolean).join(" · ")) || null,
       icon: "agent",
       ...(savedState?.kind === "node" ? { drive: { domain: savedState.domain } } : {}),
       ...(inset ? { inset: true } : {}),
@@ -530,7 +532,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       ? [
           {
             id: `project:${project.key}`,
-            title: [projectTitleOf(project), machineOf(projectRows[0])].filter(Boolean).join(" · "),
+            title: plain(
+              [projectTitleOf(project), machineOf(projectRows[0])].filter(Boolean).join(" · "),
+            ),
             detail: joined(
               project.pinnedAtMs !== null ? "Pinned" : null,
               countConversations(projectRows.length),
@@ -543,7 +547,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       if (chunk.kind === "row") return renderThread(chunk.row, false);
       const groupHeading: PlaceRow = {
         id: `group:${project.key}:${chunk.group.id}`,
-        title: chunk.group.name,
+        title: plain(chunk.group.name),
         detail: countConversations(chunk.rows.length),
         icon: "bookmark",
       };

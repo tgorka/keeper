@@ -1236,6 +1236,34 @@ describe("the Companion feed", () => {
     expect(unpinQuick).toHaveBeenCalledOnce();
   });
 
+  it("marks the pinned conversation alone where another machine has one of the same id", () => {
+    const { machines, rows } = companionLinked(NOW);
+    const active = companionPage([companionThread("t-berths"), ...rows], { machines });
+    const marked = (environmentId: string) => {
+      const pinned = { label: "Harbor guide", threadId: "t-berths", environmentId };
+      const { rows: shown } = here({ active, pinned }).face;
+      return shown.filter(({ detail }) => detail?.includes("Quick open:")).map(({ id }) => id);
+    };
+    expect(marked("env-birch")).toEqual(["thread:env-birch/t-berths"]);
+    expect(marked("env-fixture")).toEqual(["thread:t-berths"]);
+  });
+
+  it("shows a sign that would turn or hide the letters of a title, a project or a group", () => {
+    const turned = "Harbor\u202Egnp.exe";
+    const [one] = companionLinked(NOW).rows;
+    const far = {
+      ...one,
+      title: turned,
+      project: { ...one.project, title: turned },
+      group: { id: "g", name: turned },
+      tags: [turned],
+    };
+    const { rows } = here({ active: companionPage([companionThread("t-berths"), far]) }).face;
+    const words = rows.map(({ title, detail }) => `${title} ${detail ?? ""}`).join("\n");
+    expect(words).not.toContain("\u202E");
+    expect(words.split("Harbor\uFFFDgnp.exe").length - 1).toBeGreaterThanOrEqual(3);
+  });
+
   it("shows immediate Opening… feedback on the clicked conversation row until companion_open settles", async () => {
     connect("on");
     let finishOpen: ((opened: boolean) => void) | undefined;
