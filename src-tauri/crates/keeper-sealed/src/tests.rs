@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
 
 use keeper_ports::sealed::{Of, Plain, Store};
 use keeper_vault::{EntryKey, Platform, Protection, RecoveryKey};
@@ -513,13 +514,17 @@ fn a_locking_waits_for_a_call_under_way_and_no_longer_than_it_may() {
     *held(&side.folders.log.gate) = Some((reached, may_go_on));
 
     std::thread::scope(|scope| {
+        // Ours here, so that a failure below lets the held call go.
+        let go_on = go_on;
         let first = scope.spawn(|| side.write(&queue(dir.path()), b"first"));
         has_reached.recv_timeout(LONG).unwrap();
         // It waits for the first to end, and must hold no key while it does.
         let second = scope.spawn(|| side.write(&queue(dir.path()), b"second"));
         std::thread::sleep(Duration::from_millis(100));
 
+        let began = Instant::now();
         assert!(!side.lock(Duration::from_millis(20)), "one is under way");
+        assert!(began.elapsed() < Duration::from_secs(3));
         assert!(keys.upgrade().is_some());
         let place = queue(dir.path());
         assert_eq!(answer(side.read(&place)), Err(Closed::Locked));
@@ -550,7 +555,12 @@ fn a_locking_returns_when_the_last_call_ends() {
         let write = scope.spawn(|| side.write(&queue(dir.path()), b"first"));
         has_reached.recv_timeout(LONG).unwrap();
         let locking = scope.spawn(|| {
+            let began = Instant::now();
             let ended = side.lock(LONG);
+            assert!(
+                began.elapsed() < LONG / 2,
+                "it is told, and does not wait on"
+            );
             (ended, keys.upgrade().is_none())
         });
         while held(&side.state).keys.is_some() {
