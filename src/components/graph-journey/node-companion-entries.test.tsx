@@ -275,9 +275,24 @@ describe("nodeCompanionEntries (story 2.6)", () => {
     ]);
     expect(acts.refuse).not.toHaveBeenCalled();
 
+    // Pressed twice in a hurry it is one conversation, and one again once that has opened.
+    let open = (_: boolean) => {};
+    ask.mockImplementationOnce(() => new Promise((done) => (open = done)));
+    const pressed = (times: number) =>
+      vi.waitFor(() => {
+        entry.onSelect();
+        expect(ask).toHaveBeenCalledTimes(times);
+      });
+    await pressed(2);
+    entry.onSelect();
+    expect(ask).toHaveBeenCalledTimes(2);
+    open(true);
+    await pressed(3);
+    await Promise.resolve();
+
     // It needs nothing the graph says of the node; what refuses it says why.
     const deaf = { call: vi.fn(async () => Promise.reject(new Error("no graph"))) } as never;
-    ask.mockRejectedValueOnce({ message: "The companion is asleep." });
+    ask.mockRejectedValue({ message: "The companion is asleep." });
     (await listed(deaf))[0].onSelect();
     await vi.waitFor(() => expect(acts.refuse).toHaveBeenCalledWith("The companion is asleep."));
 
