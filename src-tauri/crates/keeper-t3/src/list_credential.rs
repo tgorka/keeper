@@ -26,13 +26,15 @@ use sha2::{Digest as _, Sha256};
 use crate::cli::{Issued, LIST_LABEL, LIST_SCOPE};
 use crate::credential::{Asked, Credential, Held, Record, Token};
 use crate::discover::{plain_id, Found};
-use crate::{http, limits, refused, T3Server};
+use crate::{bounded, http, limits, refused, T3Server};
 
 /// Where T3 would send the person's browser: no program listens there, and none
 /// is asked to open it.
 const REDIRECT: &str = "http://127.0.0.1/cb";
 /// The longest a token of T3's is believed to hold.
 const HOLDS_MAX_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+/// How long after a renewal failed the next is tried: each runs T3's command line.
+const RENEW_AGAIN_MS: u64 = 10 * 60 * 1000;
 
 /// The home the list's record is kept under, beside the first credential's.
 pub(crate) fn home(environment_id: &str) -> String {
@@ -242,7 +244,7 @@ impl T3Server {
         let home = home(&found.facts.environment_id);
         let record = self.load(&home).await?.unwrap_or_default();
         let access = self.list_state(&held, &found, record).await;
-        let limit = self.inner().timing.check / 2;
+        let limit = self.inner().timing.check / 4;
         self.settle_again(&held, &found, Asked::List, limit).await;
         access
     }
@@ -260,19 +262,42 @@ impl T3Server {
             return Ok(ListAccess::None);
         }
         let expires_at_ms = record.expires_at_ms;
-        let near = self
-            .now_ms()
-            .saturating_add(self.inner().timing.renew_within_ms);
-        if expires_at_ms > near {
+        let (now, timing) = (self.now_ms(), &self.inner().timing);
+        if expires_at_ms > now.saturating_add(timing.renew_within_ms) {
             return Ok(ListAccess::Holds { expires_at_ms });
         }
-        // It stands on keeper's first, and is not renewed without it.
-        self.connected().await?;
-        let grant = self
-            .take_whole(held, found, Asked::List, Some(record), None)
-            .await?;
-        Ok(ListAccess::Holds {
-            expires_at_ms: grant.expires_at_ms,
-        })
+        // While it holds it is held, whatever becomes of the next.
+        let holds = expires_at_ms > now;
+        if now < self.inner().renews_list_at() {
+            return if holds {
+                Ok(ListAccess::Holds { expires_at_ms })
+            } else {
+                Err(refused(
+                    "keeper's access to your other machines has ended and could not be renewed, and keeper will try again",
+                ))
+            };
+        }
+        let renewed = async {
+            // It stands on keeper's first, and is not renewed without it.
+            self.connected().await?;
+            self.take_whole(held, found, Asked::List, Some(record), None)
+                .await
+        };
+        // Within what the whole check may take; begun, it finishes all the same.
+        match bounded(timing.check / 2, renewed).await {
+            Ok(grant) => Ok(ListAccess::Holds {
+                expires_at_ms: grant.expires_at_ms,
+            }),
+            Err(error) => {
+                self.inner()
+                    .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
+                tracing::warn!("companion: keeper's access to the list could not be renewed");
+                if holds {
+                    Ok(ListAccess::Holds { expires_at_ms })
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 }

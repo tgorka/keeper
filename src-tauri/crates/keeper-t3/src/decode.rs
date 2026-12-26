@@ -9,7 +9,7 @@ use keeper_ports::companion::{
     ThreadItem, ThreadRecord, ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript,
     WorkflowAskKindRecord, WorkflowQuestionChoiceRecord, WorkflowQuestionLinkRecord,
     WorkflowQuestionRecord, WorkflowRunRecord, WorkflowRunStepRecord, WorkflowSummaryRecord,
-    WorkflowsSnapshot,
+    WorkflowsSnapshot, THREAD_ID_MAX,
 };
 use serde_json::{json, Value};
 
@@ -257,6 +257,12 @@ fn called(value: &Value, field: &str) -> String {
         .collect()
 }
 
+/// An id another machine names a thing by: none longer than an id may be, since
+/// each is kept and copied with every page.
+fn named_by(value: &Value, field: &str) -> Option<String> {
+    owned(value, field).filter(|id| !id.is_empty() && id.chars().count() <= THREAD_ID_MAX)
+}
+
 fn next_page(value: &Value) -> Option<u64> {
     value.get("nextCursor").and_then(Value::as_u64)
 }
@@ -295,18 +301,24 @@ pub(crate) fn links(
 /// a conversation waits for the person, and not for what.
 fn linked_thread(value: &Value) -> Option<ThreadRecord> {
     let id = owned(value, "threadId").filter(|id| discover::thread_id(id))?;
-    let status = owned(value, "status").unwrap_or_default();
+    let status: String = text(value, "status")
+        .unwrap_or_default()
+        .chars()
+        .take(limits::LINKED_STATUS)
+        .collect();
     let updated_at_ms = time(value, "updatedAt").unwrap_or_default();
     let is = |field: &str| value.get(field).and_then(Value::as_bool) == Some(true);
     let subagent_of = (text(value, "relationshipToParent") == Some("subagent"))
-        .then(|| owned(value, "parentThreadId"))
+        .then(|| named_by(value, "parentThreadId"))
         .flatten();
-    let group = thread_group(value).map(|group| ThreadGroup {
-        name: group.name.chars().take(limits::LINKED_TEXT).collect(),
-        ..group
-    });
+    let group = thread_group(value)
+        .filter(|group| group.id.chars().count() <= THREAD_ID_MAX)
+        .map(|group| ThreadGroup {
+            name: group.name.chars().take(limits::LINKED_TEXT).collect(),
+            ..group
+        });
     Some(ThreadRecord {
-        project_id: owned(value, "projectId").unwrap_or_default(),
+        project_id: named_by(value, "projectId").unwrap_or_default(),
         title: called(value, "title"),
         active: ACTIVE.contains(&status.as_str()),
         pending: is("waitingForInput").then_some(Pending::Unsaid),
@@ -347,6 +359,7 @@ pub(crate) fn linked_projects(
     }
     let projects = rows(value, "projects")
         .filter_map(|row| {
+            named_by(row, "id")?;
             let project = project(row)?;
             let folder = project.workspace_root.as_deref().and_then(|root| {
                 root.split(['/', '\\'])

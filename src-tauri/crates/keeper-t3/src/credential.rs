@@ -698,6 +698,15 @@ impl T3Server {
         let state = self.grant_state(&held, &found).await;
         let limit = self.inner().timing.check / 2;
         self.settle_again(&held, &found, Asked::First, limit).await;
+        // Nobody asks for the list's while keeper is disconnected, and what it owes
+        // is owed all the same. Known without a look into the store: after a start
+        // the list's own check looks there.
+        let list = Asked::List.home(&found.facts.environment_id);
+        if matches!(self.cached_record(&list), Ok(Some(_)))
+            || !self.inner().remembered(&list).is_empty()
+        {
+            self.settle_again(&held, &found, Asked::List, limit).await;
+        }
         state
     }
 

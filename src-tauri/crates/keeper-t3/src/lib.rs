@@ -229,6 +229,8 @@ pub(crate) struct Inner {
     /// When `check` tries again to end what is owed an end
     /// ([`credential::Owed`]).
     owed_at_ms: [AtomicU64; 2],
+    /// Before when the list's credential is not renewed again: the last try failed.
+    renew_list_at_ms: AtomicU64,
     /// The session of `/mcp` keeper uses. No credential.
     mcp: std::sync::Mutex<Option<mcp::Session>>,
     /// What is owed an end and the store did not keep, by environment id. No
@@ -250,6 +252,14 @@ impl Inner {
 
     fn owed_due(&self, asked: Asked, now_ms: u64) -> bool {
         self.owed_at(asked).load(Ordering::Acquire) <= now_ms
+    }
+
+    fn renews_list_at(&self) -> u64 {
+        self.renew_list_at_ms.load(Ordering::Acquire)
+    }
+
+    fn renew_list_at(&self, at_ms: u64) {
+        self.renew_list_at_ms.store(at_ms, Ordering::Release);
     }
 
     fn mcp(&self) -> MutexGuard<'_, Option<mcp::Session>> {
@@ -329,6 +339,7 @@ impl T3Server {
                 last_environment: std::sync::Mutex::default(),
                 place_memo: std::sync::Mutex::default(),
                 owed_at_ms: Default::default(),
+                renew_list_at_ms: AtomicU64::new(0),
                 mcp: std::sync::Mutex::default(),
                 unkept: std::sync::Mutex::default(),
             }),

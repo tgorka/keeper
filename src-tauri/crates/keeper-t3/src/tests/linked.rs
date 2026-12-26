@@ -422,6 +422,65 @@ async fn it_is_taken_anew_in_its_last_days() {
     assert_eq!(ran[1], revoke_argv(&scene, LIST_SESSION));
 }
 
+/// The renewal fails: the one that is held holds for as long as T3 said, and the
+/// next try, which runs T3's command line, is ten minutes later.
+#[tokio::test]
+async fn a_renewal_that_fails_leaves_what_still_holds() {
+    let (scene, provider, said) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    let expires_at_ms = at(fake::NOW) + 30 * day;
+    scene.cli_says("pairing", "", 1);
+    scene.clock.advance(28 * day);
+    let argv = scene.argv().len();
+    let held = Ok(ListAccess::Holds { expires_at_ms });
+    assert_eq!(provider.list_access().await, held);
+    let tried = scene.argv().len();
+    assert!(tried > argv);
+    assert_eq!(provider.list_access().await, held);
+    assert_eq!(scene.argv().len(), tried, "not again at once");
+    provider.links().await.expect("it works");
+
+    // The command line answers again.
+    let code = fixture("mcp-cli-pairing-create")["stdout"].to_string();
+    scene.cli_says("pairing", &code, 0);
+    lock(&said).session = "list-session-2".to_owned();
+    scene.clock.advance(11 * 60 * 1000);
+    provider.list_access().await.expect("renewed");
+    assert_eq!(kept(&scene).expect("kept")["sessionId"], "list-session-2");
+
+    // Ran out with none in its place, it is not known to be off.
+    let (scene, provider, _) = listing().await;
+    scene.cli_says("pairing", "", 1);
+    scene.clock.advance(31 * day);
+    for _ in 0..2 {
+        assert!(provider.list_access().await.is_err());
+    }
+    assert!(kept(&scene).is_some());
+}
+
+/// Disconnected, nobody asks for the list any more: what it owes T3 is tried again
+/// with what keeper's first owes.
+#[tokio::test]
+async fn what_disconnecting_owes_is_tried_again() {
+    let (scene, provider, _) = listing().await;
+    scene.cli_says("revoke", "", 1);
+    let list = json!([{ "sessionId": LIST_SESSION }, { "sessionId": SESSION }]).to_string();
+    scene.cli_says("list", &list, 0);
+    assert!(provider.revoke_list().await.is_err());
+    assert!(provider.revoke().await.is_err());
+    assert!(kept(&scene).is_some());
+    scene.cli_says("revoke", "", 0);
+    for _ in 0..3 {
+        scene.clock.advance(11 * 60 * 1000);
+        let _ = provider.check().await;
+    }
+    assert_eq!(
+        kept(&scene),
+        None,
+        "the list's session is still owed its end"
+    );
+}
+
 /// The switch off ends its session in T3 and forgets the token; the first stays.
 /// Where none is held nothing is asked, and it is no failure.
 #[tokio::test]
@@ -570,6 +629,31 @@ async fn a_row_of_another_machine_is_read_with_care() {
         "a fork is a conversation of its own"
     );
     assert_eq!(list.projects[0].workspace_root.as_deref(), Some("meadow"));
+}
+
+/// An id or a status without an end is not kept: each is copied with every page.
+#[tokio::test]
+async fn no_id_of_another_machine_is_longer_than_an_id() {
+    let (scene, provider, said) = listing().await;
+    let long = "x".repeat(100_000);
+    let ids = long.clone();
+    script(&scene, &said, move |name, _| {
+        Some(tells(&if name == "t3_project_list" {
+            json!({ "projects": [{ "id": ids, "title": "P" }, { "id": "p", "title": "P" }],
+                    "nextCursor": null })
+        } else {
+            json!({ "threads": [
+                { "threadId": "t1", "projectId": ids, "status": ids,
+                  "group": { "id": ids, "name": "G" } },
+                { "threadId": "t2", "relationshipToParent": "subagent", "parentThreadId": ids },
+            ], "nextCursor": null })
+        }))
+    });
+    let list = provider.linked_threads(BIRCH, false).await.expect("rows");
+    let kept = format!("{list:?}");
+    assert!(!kept.contains(&long[..100]), "{} bytes", kept.len());
+    assert_eq!(list.projects.len(), 1);
+    assert_eq!(list.threads[0].group, None);
 }
 
 /// Pages are followed to the last; a list without an end is cut, and says so.

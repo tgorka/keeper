@@ -20,6 +20,8 @@ pub(crate) const LINKED_ROWS: usize = 400;
 /// The most characters of what a linked machine calls a conversation, a
 /// project, a group or itself: its text is another machine's.
 pub(crate) const LINKED_TEXT: usize = 300;
+/// And of a status it names: T3's longest has eleven.
+pub(crate) const LINKED_STATUS: usize = 32;
 /// A large one: a shell, or a transcript. T3 sends a transcript of up to
 /// 50 MiB (protocol note §3); the rest is what it is wrapped in.
 pub(crate) const LARGE_BODY: usize = 64 * MIB;
