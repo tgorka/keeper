@@ -37,8 +37,8 @@ const TICK =
   "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
 
 /**
- * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand. `rock`: beside the page,
- * in a place the frame leaves for it.
+ * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand, and on a phone. `rock`:
+ * beside the page, in a place the frame leaves for it.
  */
 export type RailPlace = "page" | "along" | "rock";
 
@@ -71,6 +71,8 @@ export interface RailProps {
   readonly preferences: PagePreferences;
   readonly side: "left" | "right";
   readonly place: RailPlace;
+  /** Lying at the foot it keeps to its side, for zoom stands at the other one. */
+  readonly aside?: boolean;
   /** The page's own header is above it. */
   readonly header: boolean;
   /** It stands on the River's stone. */
@@ -93,7 +95,7 @@ export interface RailProps {
 }
 
 export function Rail(props: RailProps) {
-  const { tool, preferences, side, place, header, night, hidden } = props;
+  const { tool, preferences, side, place, aside = false, header, night, hidden } = props;
   const { writable, board, hands, canUndo, canRedo } = props;
   const along = place === "along";
   const ref = useRef<HTMLDivElement>(null);
@@ -106,8 +108,10 @@ export function Rail(props: RailProps) {
     const active = rail?.querySelector<HTMLElement>("[data-active]");
     if (!rail || !active) return;
     const before = along ? active.offsetLeft - rail.scrollLeft : active.offsetTop - rail.scrollTop;
+    // "Pen only" is pinned over the end of a lying bar.
+    const pinned = along && hands ? BUTTON : 0;
     const after = along
-      ? before + active.offsetWidth - rail.clientWidth
+      ? before + active.offsetWidth + pinned - rail.clientWidth
       : before + active.offsetHeight - rail.clientHeight;
     const by = before < 0 ? before : Math.max(0, after);
     if (along) rail.scrollLeft += by;
@@ -118,7 +122,14 @@ export function Rail(props: RailProps) {
     "z-10 flex rounded-xl border border-border bg-card p-[3px] text-foreground transition-opacity duration-[120ms] ease-out [scrollbar-width:none] motion-reduce:transition-none",
     night && "dark",
     along
-      ? "absolute inset-x-1 bottom-1 mx-auto h-[52px] w-fit max-w-[calc(100%-8px)] overflow-x-auto"
+      ? [
+          "absolute h-[52px] w-fit overflow-x-auto",
+          aside ? (side === "left" ? "mr-auto" : "ml-auto") : "mx-auto",
+          night
+            ? "inset-x-1 bottom-1 max-w-[calc(100%-8px)]"
+            : // At the foot of a phone. The buttons give up a little width there, so that all are seen.
+              "[&>button]:min-w-8 [&>button]:shrink right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
+        ]
       : "w-[52px] flex-col overflow-y-auto",
     place === "rock" && "relative max-h-full",
     place === "page" && [
@@ -235,7 +246,12 @@ export function Rail(props: RailProps) {
             label={PEN_ONLY}
             title={`${PEN_ONLY}. ${PEN_ONLY_WORDS}`}
             pressed={penOnly}
-            className={cn("relative size-11 p-0", penOnly && TICK)}
+            // Where a lying bar scrolls this stays at its end: one press away for a hand that is in the way.
+            className={cn(
+              "size-11 p-0",
+              along ? "sticky right-0 z-[1] bg-card" : "relative",
+              penOnly && TICK,
+            )}
             onClick={() => props.onPenOnly(!penOnly)}
           >
             <Icon name="penOnly" className="size-[22px]" />

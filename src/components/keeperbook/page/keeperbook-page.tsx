@@ -37,6 +37,7 @@ import {
   type TextElement,
 } from "@/lib/keeperbook/types";
 import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
+import { isPhone } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 import type { FileFrame, FileRoom } from "@/lib/viewers/file-frame";
 import type { ViewerProps } from "@/lib/viewers/types";
@@ -148,6 +149,14 @@ export interface KeeperbookPageProps {
   readonly ref?: Ref<PageHandle>;
 }
 
+/** What zoom takes beside a bar that lies at the foot: itself, and what is left free around both. */
+const ZOOM_WIDTH = 184;
+/** The most a phone's screen loses at both sides to its notch and its corners. */
+const NOTCHES = 124;
+/** What a lying bar takes of the foot, with the home indicator under it. */
+const FOOT_BAR = 98;
+/** How much higher a notice stands where zoom is above the bar. */
+const ZOOM_ROW = 56;
 const TOAST_MS = 2100;
 /** Nearer to an edge than this, writing would go under a notice there. */
 const NOTICE_REACH = 180;
@@ -245,6 +254,8 @@ function OpenPage(props: KeeperbookPageProps) {
 
   const isMine = useWhose(root, rock, framed);
 
+  const [phone] = useState(isPhone);
+  const zoomIsAbove = useRef(false);
   const [width, setWidth] = useState(1280);
   /** `null` until the page was measured. */
   const [height, setHeight] = useState<number | null>(null);
@@ -595,7 +606,10 @@ function OpenPage(props: KeeperbookPageProps) {
     (clientY: number) => {
       if (root === null) return;
       const y = clientY - root.getBoundingClientRect().y;
-      const least = NOTICE_REACH + Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
+      const least =
+        NOTICE_REACH +
+        (zoomIsAbove.current ? ZOOM_ROW : 0) +
+        Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
       const low = y > root.clientHeight - least;
       const high = y < least;
       if (low && high) setNoticeAtTop(y > root.clientHeight / 2);
@@ -970,22 +984,27 @@ function OpenPage(props: KeeperbookPageProps) {
   const hasRail = !reading || boardOn;
   const railNeeds = railHeight({ penOnly: preferences.penOnly, hands });
   const railPlace: RailPlace =
-    rock !== null ? "rock" : onStone && (height ?? 0) < railNeeds ? "along" : "page";
+    rock !== null ? "rock" : phone || (onStone && (height ?? 0) < railNeeds) ? "along" : "page";
   const header = !boardOn && !framed;
   /** On the stone zoom is in the frame's bar, so that the whole small sheet can be written on. */
   const zoomStrip = !boardOn && !onStone;
+  /** A phone held upright has no room for zoom beside the lying bar. */
+  const barAtFoot = hasRail && railPlace === "along";
+  const zoomAbove = zoomStrip && barAtFoot && width < railNeeds + ZOOM_WIDTH + NOTCHES;
+  zoomIsAbove.current = zoomAbove;
   const clear: Clear = {
     header,
-    zoom: zoomStrip,
+    zoom: zoomStrip && (zoomAbove ? "above" : "foot"),
     rail: railPlace === "rock" || !hasRail ? null : railPlace === "along" ? "bottom" : railSide,
   };
   const clearTop = header ? 64 : 12;
+  const clearFoot = barAtFoot && !onStone ? FOOT_BAR : 0;
   /**
    * A bar that finds no place on the rock takes one of the small sheet instead of lying over it, and so it does on a tablet
-   * held upright. In a wider window the page's own margin is wider than the bar, and on a phone the paper needs the width.
+   * held upright and at a phone's foot. In a wider window the page's own margin is wider than the bar.
    */
   const upright = width >= PHONE_BELOW && width < MARGIN_FROM;
-  const beside = (onStone || upright) && !boardOn ? clear.rail : null;
+  const beside = (onStone || upright || phone) && !boardOn ? clear.rail : null;
 
   // Another room shows the same middle of the page; whoever was at its top is at its top again.
   const roomNow = stand?.room;
@@ -1071,6 +1090,7 @@ function OpenPage(props: KeeperbookPageProps) {
       preferences={preferences}
       side={railSide}
       place={railPlace}
+      aside={zoomStrip && barAtFoot && !zoomAbove}
       header={header}
       night={onStone}
       hidden={hidden}
@@ -1122,8 +1142,11 @@ function OpenPage(props: KeeperbookPageProps) {
             if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
               return;
             const area = root.getBoundingClientRect();
-            const fromRail =
-              railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
+            const fromRail = barAtFoot
+              ? area.bottom - event.clientY
+              : railSide === "left"
+                ? event.clientX - area.x
+                : area.right - event.clientX;
             if ((header && event.clientY - area.y < 52) || fromRail < 68) fold.reveal();
           }}
           onDragOver={(event) => {
@@ -1167,7 +1190,8 @@ function OpenPage(props: KeeperbookPageProps) {
             className={cn(
               "absolute inset-0",
               header && "top-[calc(52px+var(--safe-top))]",
-              beside === "bottom" && "bottom-[60px]",
+              beside === "bottom" &&
+                (onStone ? "bottom-[60px]" : "bottom-[calc(60px+var(--safe-bottom))]"),
               beside === "left" && "left-[76px]",
               beside === "right" && "right-[76px]",
             )}
@@ -1226,6 +1250,7 @@ function OpenPage(props: KeeperbookPageProps) {
                           view={view}
                           chrome={root}
                           clearTop={clearTop}
+                          clearFoot={clearFoot}
                           commit={commitText}
                           onTouch={touch}
                           onId={(id) =>
@@ -1280,6 +1305,7 @@ function OpenPage(props: KeeperbookPageProps) {
               view={view}
               hidden={hidden}
               side={otherSide}
+              bar={!barAtFoot ? null : zoomAbove ? "above" : "beside"}
               onZoom={(out) => zoomBy(surface.current, view, out)}
               onFit={() => surface.current?.fitWidth()}
             />
@@ -1309,7 +1335,12 @@ function OpenPage(props: KeeperbookPageProps) {
           )}
 
           {selectionBox !== null && selection.length > 0 && !editing && writable && (
-            <FloatingBar label="Selection" target={selectionBox} clearTop={clearTop}>
+            <FloatingBar
+              label="Selection"
+              target={selectionBox}
+              clearTop={clearTop}
+              clearFoot={clearFoot}
+            >
               {single?.type === "text" && linksIn(single.html).length > 0 && (
                 <ChromeButton
                   label="Links"
@@ -1356,7 +1387,13 @@ function OpenPage(props: KeeperbookPageProps) {
             className={cn(
               "pointer-events-none absolute inset-x-0 z-30 flex justify-center",
               // The small sheet has its notices and the selection's buttons at its foot.
-              onStone ? "top-3" : "bottom-[calc(20px+var(--safe-bottom))]",
+              onStone
+                ? "top-3"
+                : zoomAbove
+                  ? "bottom-[calc(132px+var(--safe-bottom))]"
+                  : barAtFoot
+                    ? "bottom-[calc(76px+var(--safe-bottom))]"
+                    : "bottom-[calc(20px+var(--safe-bottom))]",
             )}
           >
             {toast !== null && (
