@@ -980,7 +980,8 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
   person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
   again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
-  `a2ui.kept_remove`) are the person's alone, in keeper's window: to every door they are unknown operations.
+  `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
+  and retries until both succeed) are the person's alone, in keeper's window: to every door they are unknown operations.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.

@@ -507,4 +507,9 @@ pub struct KeptRemoveInput {
 pub struct KeptRemoveOutput {
     /// How many there were.
     pub removed: u64,
+    /// True when the removed bytes could not be rewritten off the disk yet
+    /// because another reader held the database open; the rewrite stays owed
+    /// and runs once readers release it. Omitted once disk erasure finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erasure_pending: bool,
 }

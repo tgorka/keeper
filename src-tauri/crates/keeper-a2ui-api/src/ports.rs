@@ -48,6 +48,8 @@ pub enum PortError {
     Codec(String),
     /// A blob that does not start with [`CODEC_HEADER`].
     Header,
+    /// A kept state named by a take or removal is no longer there.
+    UnknownKept,
 }
 
 impl fmt::Display for PortError {
@@ -56,6 +58,7 @@ impl fmt::Display for PortError {
             Self::Storage(detail) => write!(f, "a2ui storage failed: {detail}"),
             Self::Codec(detail) => write!(f, "a2ui state codec failed: {detail}"),
             Self::Header => f.write_str("a2ui blob has no known codec header"),
+            Self::UnknownKept => f.write_str("no such kept state"),
         }
     }
 }
@@ -238,9 +241,12 @@ pub struct KeptWhole {
     pub row: KeptRow,
     /// It has a title, which is not UTF-8.
     pub title_lost: bool,
+    /// Its stored `/state` cannot be read (non-UTF-8, wrong type, or missing
+    /// for a JSON-kept state): never read as an empty `{}`.
+    pub state_lost: bool,
     /// `None` where it is not UTF-8.
     pub definition: Option<String>,
-    /// `/state` as JSON; `None` where it is in `blobs`.
+    /// `/state` as JSON; `None` where it is in `blobs` or lost.
     pub state: Option<String>,
     /// A snapshot and the deltas after it, in order.
     pub blobs: Vec<Vec<u8>>,
@@ -288,10 +294,13 @@ pub enum Change {
     /// backend hands nothing of them on.
     KeepState(KeptState),
     /// A kept state is drawn in the place of its panel, and kept no more.
+    /// Fails with [`PortError::UnknownKept`] unless it removes exactly one row.
     TakeKept { kept_id: String },
-    /// The person removes one kept state, if it is there.
+    /// The person removes one kept state. Fails with [`PortError::UnknownKept`]
+    /// unless it removes exactly one row.
     RemoveKept { kept_id: String },
-    /// The person removes every kept state of a panel.
+    /// The person removes every kept state of a panel. Fails with
+    /// [`PortError::UnknownKept`] if none was there.
     RemoveKeptOf { panel_id: String },
     /// The person removes a surface the store left where it lies
     /// ([`StateBackend::set_aside`]), from this device only.

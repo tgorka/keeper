@@ -68,8 +68,8 @@ says of such a text whether it may be drawn, and draws it again.
   `a2ui.kept_list` names it, with its size and why, and `a2ui.kept_remove` removes it at the person's word. No damage to the
   tables of kept states keeps the panels from opening.
 - **Removed is off the disk.** SQLite overwrites what is deleted (`secure_delete`), but a cell that moved between pages before that may have left a piece where it was. So after
-  `a2ui.kept_remove` the file is written anew (`VACUUM`) and its log is cut. What goes otherwise leaves a stored sign that this is owed, and it is
-  done when the store opens or at the next `a2ui.kept_remove`, never on an agent's call: for what only a bound or its age let go
+  `a2ui.kept_remove` the file is written anew (`VACUUM`) and its log is cut (`PRAGMA wal_checkpoint(TRUNCATE)`). When another SQLite reader holds the database open and prevents that rewrite from finishing right away, the durable wipe marker stays set, `a2ui.kept_remove` answers `erasure_pending: true`, and subsequent store operations (reopen, `a2ui.kept_list`, `a2ui.kept_remove`, and follow-up calls) retry until both `VACUUM` and WAL truncation succeed before clearing the marker. What goes otherwise leaves a stored sign that this is owed, and it is
+  done when the store opens or at the next `a2ui.kept_remove` or `a2ui.kept_list`, never on an agent's call: for what only a bound or its age let go
   at most once a day, for it takes some 300 ms where 31 MB are kept. It is done once with the step to v7, for what was removed before.
   A panel that is still there may hold a removed value in its own history, until it goes.
 - **Exact numbers.** `keeper-a2ui` asks for `serde_json`'s `float_roundtrip`: without it a number of 17 digits could come back changed in its last one.

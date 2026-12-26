@@ -520,6 +520,46 @@
       }
     },
     {
+      "why": "tags that are null",
+      "with": {
+        "tags": null
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "an integer past i64 max that cannot be restored unchanged",
+      "with": {
+        "state": {
+          "big": 9223372036854775809
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a null object member in state that cannot be restored unchanged",
+      "with": {
+        "state": {
+          "k": null
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
       "why": "a tag that is no text",
       "with": {
         "tags": ["private", 7]

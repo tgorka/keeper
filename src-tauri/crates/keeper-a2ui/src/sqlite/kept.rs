@@ -7,6 +7,8 @@
 //! time of the table's own ([`Seen`]), which does not believe a clock at once
 //! that jumps.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{KeptContent, KeptRow, KeptState, KeptWhole, PortError, LIMITS};
 use rusqlite::types::ValueRef;
@@ -270,10 +272,33 @@ fn readable(row: &Row<'_>, column: usize) -> Option<String> {
     }
 }
 
+/// A nullable text column, distinguishing SQL `NULL` from invalid UTF-8 or a
+/// wrong SQLite storage class.
+enum TextColumn {
+    Null,
+    Text(String),
+    Unreadable,
+}
+
+fn text_column(row: &Row<'_>, column: usize) -> TextColumn {
+    match row.get_ref(column) {
+        Ok(ValueRef::Null) => TextColumn::Null,
+        Ok(ValueRef::Text(bytes)) => match std::str::from_utf8(bytes) {
+            Ok(text) => TextColumn::Text(text.to_owned()),
+            Err(_) => TextColumn::Unreadable,
+        },
+        _ => TextColumn::Unreadable,
+    }
+}
+
 /// A kept state's row at `now`; `None` where a column of it is not what it should
 /// be, and for a word of a why this keeper does not know.
 fn kept_row(row: &Row<'_>, seen: Seen, now: u64) -> Option<KeptRow> {
     let number = |column: usize| row.get(column).ok().map(from_sql);
+    let bytes = row
+        .get::<_, i64>(7)
+        .ok()
+        .and_then(|n| u64::try_from(n).ok())?;
     let age_ms = seen.told(now).saturating_sub(number(5)?);
     let kept_at_ms = number(4)?;
     Some(KeptRow {
@@ -288,7 +313,7 @@ fn kept_row(row: &Row<'_>, seen: Seen, now: u64) -> Option<KeptRow> {
         },
         age_ms,
         wire_authored: number(6)? != 0,
-        bytes: number(7)?,
+        bytes,
         raw: number(8)? != 0,
         title: readable(row, 9),
     })
@@ -337,24 +362,48 @@ pub(super) fn whole(
     let Some(Some((row, titled, seq))) = found else {
         return Ok(None);
     };
-    let (definition, state) = conn
+    let content = conn
         .query_row(
             "SELECT definition, state FROM kept_content WHERE seq = ?1",
             [seq],
-            |row| Ok((readable(row, 0), readable(row, 1))),
+            |row| Ok((text_column(row, 0), text_column(row, 1))),
         )
         .optional()
-        .map_err(storage)?
-        .unwrap_or_default();
-    let blobs = conn
-        .prepare("SELECT bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
-        .map_err(storage)?
-        .query_map([seq], |r| r.get(0))
-        .map_err(storage)?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(storage)?;
+    let mut blobs = Vec::new();
+    let mut blob_lost = false;
+    {
+        let mut stmt = conn
+            .prepare("SELECT bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
+            .map_err(storage)?;
+        let mut rows = stmt.query([seq]).map_err(storage)?;
+        while let Some(blob_row) = rows.next().map_err(storage)? {
+            match blob_row.get_ref(0) {
+                Ok(ValueRef::Blob(bytes)) => blobs.push(bytes.to_owned()),
+                _ => blob_lost = true,
+            }
+        }
+    }
+    let (definition, state, mut state_lost) = match content {
+        Some((definition, state)) => {
+            let definition = match definition {
+                TextColumn::Text(text) => Some(text),
+                TextColumn::Null | TextColumn::Unreadable => None,
+            };
+            let (state, state_lost) = match (row.raw, state) {
+                (false, TextColumn::Text(text)) => (Some(text), false),
+                (false, TextColumn::Null | TextColumn::Unreadable) => (None, true),
+                (true, TextColumn::Null) => (None, false),
+                (true, TextColumn::Text(_) | TextColumn::Unreadable) => (None, true),
+            };
+            (definition, state, state_lost)
+        }
+        None => (None, None, !row.raw || blobs.is_empty()),
+    };
+    state_lost |= blob_lost;
     Ok(Some(KeptWhole {
         title_lost: titled && row.title.is_none(),
+        state_lost,
         row,
         definition,
         state,
@@ -461,8 +510,8 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
         )
         .map_err(storage)?;
     }
-    trim(tx, &state.panel_id)?;
     let_go_of_old(tx, seen)?;
+    trim(tx, &state.panel_id)?;
     let there: bool = tx
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM kept WHERE seq = ?1)",
@@ -478,44 +527,207 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
     Ok(())
 }
 
+/// A raw SQLite value used as a grouping key for `panel_id` in [`trim`], so
+/// even a damaged non-UTF-8 or non-text `panel_id` groups cleanly without
+/// stopping unrelated saves.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PanelKey {
+    Null,
+    Int(i64),
+    Float(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+impl PanelKey {
+    fn of(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(n) => Self::Int(n),
+            ValueRef::Real(f) => Self::Float(f.to_bits()),
+            ValueRef::Text(bytes) => Self::Text(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+        }
+    }
+}
+
+struct TrimRow {
+    seq: i64,
+    panel: PanelKey,
+    rank: i8,
+    bytes: u64,
+}
+
 /// Let go what passes a bound now that a state of `panel_id` is kept: the panel's
 /// own past `a2uiKeptMaxStates`, the panels past `a2uiKeptMaxPanels` (one stands
 /// where its heaviest and newest state does), then whatever does not fit
-/// `a2uiKeptMaxBytes`.
+/// `a2uiKeptMaxBytes`. Computed in Rust over validated sizes and saturating
+/// `u128` sums so one damaged `bytes` or `weight` column never overflows SQLite
+/// or stops an unrelated save.
 fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
-    remove_by(
-        tx,
-        BY_A_BOUND,
-        "DELETE FROM kept WHERE panel_id = ?1 AND seq NOT IN \
-         (SELECT seq FROM kept WHERE panel_id = ?1 ORDER BY weight DESC, seq DESC LIMIT ?2)",
-        params![panel_id, to_sql(LIMITS.kept_max_states)],
-    )?;
-    remove_by(
-        tx,
-        BY_A_BOUND,
-        "DELETE FROM kept WHERE panel_id NOT IN \
-         (SELECT panel_id FROM kept GROUP BY panel_id \
-         ORDER BY MAX((weight << 56) + seq) DESC LIMIT ?1)",
-        [to_sql(LIMITS.kept_max_panels)],
-    )?;
-    remove_by(
-        tx,
-        BY_A_BOUND,
-        "DELETE FROM kept WHERE seq IN (SELECT seq FROM \
-         (SELECT seq, SUM(bytes) OVER (ORDER BY weight DESC, seq DESC) AS upto FROM kept) \
-         WHERE upto > ?1)",
-        [to_sql(LIMITS.kept_max_bytes)],
-    )
+    let mut blob_bytes: BTreeMap<i64, u64> = BTreeMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT kept_seq, length(CAST(bytes AS BLOB)) FROM kept_blob")
+            .map_err(storage)?;
+        let mut rows = stmt.query([]).map_err(storage)?;
+        while let Some(row) = rows.next().map_err(storage)? {
+            if let Ok(kept_seq) = row.get::<_, i64>(0) {
+                let len = row
+                    .get::<_, Option<i64>>(1)
+                    .ok()
+                    .flatten()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .unwrap_or(0);
+                let total = blob_bytes.entry(kept_seq).or_insert(0);
+                *total = total.saturating_add(len);
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT k.seq, k.panel_id, k.weight, k.bytes, \
+                 COALESCE(length(CAST(k.title AS BLOB)), 0), \
+                 c.seq IS NOT NULL, \
+                 COALESCE(length(CAST(c.definition AS BLOB)), 0), \
+                 COALESCE(length(CAST(c.state AS BLOB)), 0) \
+                 FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
+            )
+            .map_err(storage)?;
+        let mut query = stmt.query([]).map_err(storage)?;
+        while let Some(row) = query.next().map_err(storage)? {
+            let seq: i64 = row.get(0).map_err(storage)?;
+            let panel = PanelKey::of(row.get_ref(1).map_err(storage)?);
+            let rank = match row.get_ref(2) {
+                Ok(ValueRef::Integer(weight)) if (0..=3).contains(&weight) => {
+                    i8::try_from(weight).unwrap_or(-1)
+                }
+                _ => -1,
+            };
+            let stored = match row.get_ref(3) {
+                Ok(ValueRef::Integer(n)) => u64::try_from(n).ok(),
+                _ => None,
+            };
+            let length_at = |column: usize| -> u64 {
+                row.get::<_, Option<i64>>(column)
+                    .ok()
+                    .flatten()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .unwrap_or(0)
+            };
+            let has_content = row.get::<_, bool>(5).unwrap_or(false);
+            let blobs_len = blob_bytes.get(&seq).copied().unwrap_or(0);
+            let actual = length_at(4)
+                .saturating_add(length_at(6))
+                .saturating_add(length_at(7))
+                .saturating_add(blobs_len);
+            let bytes = if has_content || blobs_len > 0 {
+                actual
+            } else {
+                stored
+                    .filter(|&n| n <= LIMITS.kept_max_bytes)
+                    .unwrap_or(actual)
+            };
+            rows.push(TrimRow {
+                seq,
+                panel,
+                rank,
+                bytes,
+            });
+        }
+    }
+
+    let mut dropped = BTreeSet::new();
+
+    // 1. At most `a2uiKeptMaxStates` for `panel_id`.
+    let target = PanelKey::Text(panel_id.as_bytes().to_vec());
+    let mut of_panel: Vec<(i8, i64)> = rows
+        .iter()
+        .filter(|row| row.panel == target)
+        .map(|row| (row.rank, row.seq))
+        .collect();
+    of_panel.sort_by(|a, b| b.cmp(a));
+    let max_states = usize::try_from(LIMITS.kept_max_states).unwrap_or(usize::MAX);
+    for (_, seq) in of_panel.into_iter().skip(max_states) {
+        dropped.insert(seq);
+    }
+
+    // 2. At most `a2uiKeptMaxPanels` panels; each panel stands at its highest
+    // `(rank, seq)`.
+    let mut panel_top: BTreeMap<&PanelKey, (i8, i64)> = BTreeMap::new();
+    for row in &rows {
+        if dropped.contains(&row.seq) {
+            continue;
+        }
+        let key = (row.rank, row.seq);
+        panel_top
+            .entry(&row.panel)
+            .and_modify(|top| *top = (*top).max(key))
+            .or_insert(key);
+    }
+    let max_panels = usize::try_from(LIMITS.kept_max_panels).unwrap_or(usize::MAX);
+    if panel_top.len() > max_panels {
+        let mut ranked_panels: Vec<((i8, i64), &PanelKey)> = panel_top
+            .into_iter()
+            .map(|(panel, top)| (top, panel))
+            .collect();
+        ranked_panels.sort_by(|a, b| b.cmp(a));
+        let drop_panels: BTreeSet<&PanelKey> = ranked_panels
+            .into_iter()
+            .skip(max_panels)
+            .map(|(_, panel)| panel)
+            .collect();
+        for row in &rows {
+            if drop_panels.contains(&row.panel) {
+                dropped.insert(row.seq);
+            }
+        }
+    }
+
+    // 3. At most `a2uiKeptMaxBytes` together, summed safely in `u128`.
+    let mut surviving: Vec<&TrimRow> = rows
+        .iter()
+        .filter(|row| !dropped.contains(&row.seq))
+        .collect();
+    surviving.sort_by_key(|row| std::cmp::Reverse((row.rank, row.seq)));
+    let max_bytes = u128::from(LIMITS.kept_max_bytes);
+    let mut upto: u128 = 0;
+    for row in surviving {
+        upto = upto.saturating_add(u128::from(row.bytes));
+        if upto > max_bytes {
+            dropped.insert(row.seq);
+        }
+    }
+
+    if !dropped.is_empty() {
+        let mut stmt = tx
+            .prepare("DELETE FROM kept WHERE seq = ?1")
+            .map_err(storage)?;
+        let mut removed = 0usize;
+        for seq in dropped {
+            removed += stmt.execute([seq]).map_err(storage)?;
+        }
+        if removed > 0 {
+            owe_a_wipe(tx, BY_A_BOUND)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove what is `a2uiKeptTtlMs` old, by a clock that is believed. Every row is
 /// asked, one that cannot be read and one of a later keeper too.
 fn let_go_of_old(tx: &Transaction<'_>, seen: Seen) -> Result<(), PortError> {
+    let Some(cutoff) = seen.time.checked_sub(LIMITS.kept_ttl_ms) else {
+        return Ok(());
+    };
     remove_by(
         tx,
         BY_A_BOUND,
-        "DELETE FROM kept WHERE ?1 - counted_from_ms >= ?2",
-        params![to_sql(seen.time), to_sql(LIMITS.kept_ttl_ms)],
+        "DELETE FROM kept WHERE counted_from_ms <= ?1",
+        [to_sql(cutoff)],
     )
 }
 
@@ -532,22 +744,38 @@ pub(super) fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(), PortError>
     let_go_of_old(tx, seen)
 }
 
-/// Take out one that is drawn again.
+/// Take out one that is drawn again; requires deleting exactly one row so two
+/// concurrent restores cannot both consume the same kept state.
 pub(super) fn take(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
-    let sql = "DELETE FROM kept WHERE kept_id = ?1";
-    remove_by(tx, BY_A_BOUND, sql, [kept_id])
+    let changed = tx
+        .execute("DELETE FROM kept WHERE kept_id = ?1", [kept_id])
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(PortError::UnknownKept);
+    }
+    owe_a_wipe(tx, BY_A_BOUND)
 }
 
-/// Remove one.
+/// Remove one; requires deleting exactly one row.
 pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
-    let sql = "DELETE FROM kept WHERE kept_id = ?1";
-    remove_by(tx, BY_THE_PERSON, sql, [kept_id])
+    let changed = tx
+        .execute("DELETE FROM kept WHERE kept_id = ?1", [kept_id])
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(PortError::UnknownKept);
+    }
+    owe_a_wipe(tx, BY_THE_PERSON)
 }
 
-/// Remove every one of a panel.
+/// Remove every one of a panel; requires deleting at least one row.
 pub(super) fn remove_of(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
-    let sql = "DELETE FROM kept WHERE panel_id = ?1";
-    remove_by(tx, BY_THE_PERSON, sql, [panel_id])
+    let changed = tx
+        .execute("DELETE FROM kept WHERE panel_id = ?1", [panel_id])
+        .map_err(storage)?;
+    if changed == 0 {
+        return Err(PortError::UnknownKept);
+    }
+    owe_a_wipe(tx, BY_THE_PERSON)
 }
 
 /// A surface that was left where it lay went at the person's word.
@@ -1084,11 +1312,13 @@ mod tests {
         let backend = LocalSqliteBackend::open(dir.path()).expect("open");
         assert!(owed(&backend), "it is stored");
         backend.wipe(NOW + DAY).expect("rewritten");
-        backend
-            .commit(&[Change::RemoveKept {
+        assert_eq!(
+            backend.commit(&[Change::RemoveKept {
                 kept_id: "nobody".to_owned(),
-            }])
-            .expect("nothing to remove");
+            }]),
+            Err(PortError::UnknownKept),
+            "nothing to remove"
+        );
         assert!(!owed(&backend));
         let panel_id = "a".to_owned();
         backend
@@ -1124,5 +1354,99 @@ mod tests {
         assert!(length() > one, "it grows");
         put(&backend, state("a", 0, 1, NOW));
         assert_eq!(length(), 0, "a change that may have let go of a state");
+    }
+
+    /// MEDIUM 6: confirmed-expired rows are pruned before applying capacity
+    /// limits, so 20 dismissed panels reaching day 30 do not displace a newly
+    /// deleted panel.
+    #[test]
+    fn expired_states_are_pruned_before_capacity_trimming() {
+        let (_dir, backend) = open();
+        for n in 0..LIMITS.kept_max_panels {
+            let mut dismissed = state(&format!("d{n}"), 0, 1, NOW);
+            dismissed.why = KeptWhy::Dismissed;
+            put(&backend, dismissed);
+        }
+        assert_eq!(ids(&backend).len(), 20);
+        // Walk day by day so the clock is believed up to day 30.
+        for day in 1..30 {
+            expire(&backend, NOW + day * DAY);
+            assert_eq!(ids(&backend).len(), 20, "day {day}");
+        }
+        // Day 30: all 20 dismissed panels are expired; a newly deleted (weight 1)
+        // panel must survive instead of being evicted by the expired weight-3 rows.
+        let mut deleted = state("fresh", 0, 1, NOW + 30 * DAY);
+        deleted.why = KeptWhy::Deleted;
+        put(&backend, deleted);
+        assert_eq!(ids(&backend), ["fresh-0"]);
+    }
+
+    /// MEDIUM 7: a corrupt `bytes` column (`i64::MAX`, negative, non-integer, or
+    /// inconsistent with actual content) never causes SQLite `SUM(bytes)` integer
+    /// overflow or blocks unrelated saves/deletes.
+    #[test]
+    fn corrupt_bytes_metadata_never_blocks_unrelated_saves() {
+        // (a) i64::MAX in `bytes` (with content row) must not overflow on next keep.
+        {
+            let (_dir, backend) = open();
+            put(&backend, state("bad", 0, 50, NOW));
+            let conn = Connection::open(backend.path()).expect("db");
+            conn.execute(
+                "UPDATE kept SET bytes = ?1 WHERE kept_id = 'bad-0'",
+                [i64::MAX],
+            )
+            .expect("corrupted");
+            drop(conn);
+            put(&backend, state("good", 0, 50, NOW));
+            assert!(ids(&backend).contains(&"good-0".to_owned()));
+        }
+
+        // (b) Negative `bytes` (`-1` and `i64::MIN`) must not block unrelated saves
+        //     and must not appear as a giant u64 in `kept()`.
+        for neg in [-1_i64, i64::MIN] {
+            let (_dir, backend) = open();
+            put(&backend, state("neg", 0, 50, NOW));
+            let conn = Connection::open(backend.path()).expect("db");
+            conn.execute("UPDATE kept SET bytes = ?1 WHERE kept_id = 'neg-0'", [neg])
+                .expect("corrupted");
+            drop(conn);
+            put(&backend, state("good", 0, 50, NOW));
+            assert_eq!(ids(&backend), ["good-0"], "negative {neg}");
+        }
+
+        // (c) Inconsistent understated `bytes` (claims 1 byte while actual payload
+        //     is 20 MB) is reconciled against actual content length during trim.
+        {
+            let (_dir, backend) = open();
+            let twenty_mb = 20 * 1024 * 1024;
+            put(&backend, state("big1", 0, twenty_mb, NOW));
+            let conn = Connection::open(backend.path()).expect("db");
+            conn.execute("UPDATE kept SET bytes = 1 WHERE kept_id = 'big1-0'", [])
+                .expect("understated");
+            drop(conn);
+            put(&backend, state("big2", 0, twenty_mb, NOW));
+            assert_eq!(
+                ids(&backend),
+                ["big2-0"],
+                "actual 20 MB + 20 MB > 32 MB evicts older big1"
+            );
+        }
+
+        // (d) Corrupt `bytes = i64::MAX` + corrupt `weight` on an orphan row with
+        //     no `kept_content` row must still not block an unrelated save.
+        {
+            let (_dir, backend) = open();
+            let conn = Connection::open(backend.path()).expect("db");
+            conn.execute(
+                "INSERT INTO kept (kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+                 counted_from_ms, wire_authored, bytes, raw) \
+                 VALUES ('orphan', 'p0', 'old', 'evicted', 999, ?1, 0, 1, ?2, 0)",
+                params![to_sql(NOW), i64::MAX],
+            )
+            .expect("orphan");
+            drop(conn);
+            put(&backend, state("good", 0, 50, NOW));
+            assert!(ids(&backend).contains(&"good-0".to_owned()));
+        }
     }
 }

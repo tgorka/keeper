@@ -879,20 +879,38 @@ impl StateBackend for LocalSqliteBackend {
 
     /// `secure_delete` overwrites a cell that is deleted, and not what is left of
     /// one that moved to another page before that. Only a rewrite of the whole
-    /// file has none of it.
+    /// file followed by a clean WAL truncation has none of it.
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
         let conn = self.conn()?;
-        if !kept::wipe_due(&conn, now_ms)? {
+        let due = kept::wipe_due(&conn, now_ms)?;
+        let log_owed = self.log_owed.load(Ordering::SeqCst);
+        if !due && !log_owed {
             return Ok(());
         }
-        conn.execute_batch("VACUUM").map_err(storage)?;
         if !cut_the_log(&conn) {
             self.log_owed.store(true, Ordering::SeqCst);
             return Err(PortError::Storage(
                 "a2ui.db's log is being read and was not cut".to_owned(),
             ));
         }
-        kept::wiped(&conn, now_ms)
+        if due {
+            if let Err(error) = conn.execute_batch("VACUUM") {
+                self.log_owed.store(true, Ordering::SeqCst);
+                return Err(storage(error));
+            }
+            if !cut_the_log(&conn) {
+                self.log_owed.store(true, Ordering::SeqCst);
+                return Err(PortError::Storage(
+                    "a2ui.db's log is being read and was not cut".to_owned(),
+                ));
+            }
+            self.log_owed.store(false, Ordering::SeqCst);
+            kept::wiped(&conn, now_ms)?;
+            let _ = cut_the_log(&conn);
+        } else {
+            self.log_owed.store(false, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     fn floors(&self) -> Result<Floors, PortError> {

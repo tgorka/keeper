@@ -224,6 +224,7 @@ impl Inner {
     fn removed(&mut self, row: &SurfaceRow, deleted: bool) {
         let raised = self.floor(&row.surface_id).raised(row, deleted);
         self.floors.insert(row.surface_id.clone(), raised);
+        self.drop_kept_changed(&row.panel_id);
     }
 
     /// The key of the tombstone `id` was deleted under, if it was.
@@ -444,6 +445,9 @@ pub struct Store {
     peer: PeerId,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
+    /// A prior disk rewrite failed (e.g. a concurrent reader held the database
+    /// open); subsequent calls retry until `VACUUM` + WAL truncation succeed.
+    erasure_pending: AtomicBool,
     inner: RwLock<Inner>,
     /// Locked only while `inner` is (lock order: `inner`, then this).
     subscribers: Mutex<Vec<Subscriber>>,
@@ -868,7 +872,14 @@ impl Store {
             &mut floors,
             now,
         )?;
-        let kept = kept::kept_at_opening(backend.as_ref(), now);
+        let (kept, erasure_pending) = kept::kept_at_opening(backend.as_ref(), now);
+        let mut inner = Inner {
+            surfaces,
+            floors,
+            kept_changed: kept::last_changed(&kept),
+            left,
+        };
+        inner.prune_kept_changed(now);
         Ok(Self {
             backend,
             codec,
@@ -876,12 +887,8 @@ impl Store {
             clock,
             peer,
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
-            inner: RwLock::new(Inner {
-                surfaces,
-                floors,
-                kept_changed: kept::last_changed(&kept),
-                left,
-            }),
+            erasure_pending: AtomicBool::new(erasure_pending),
+            inner: RwLock::new(inner),
             subscribers: Mutex::new(Vec::new()),
         })
     }
@@ -892,6 +899,20 @@ impl Store {
     /// `INTERNAL`: the database cannot be opened or read.
     pub fn open_local(data_dir: &Path, clock: Arc<dyn Clock>) -> Result<Self, A2uiError> {
         Self::open(Box::new(LocalSqliteBackend::open(data_dir)?), clock)
+    }
+
+    /// Retry a previously deferred physical disk rewrite once readers release
+    /// the database; cheap no-op when none is pending.
+    pub(super) fn retry_erasure(&self) {
+        if !self.erasure_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.backend.wipe(self.clock.now_ms()) {
+            Ok(()) => self.erasure_pending.store(false, Ordering::SeqCst),
+            Err(error) => {
+                tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
+            }
+        }
     }
 
     /// The store's peer id.
@@ -1120,10 +1141,10 @@ impl Store {
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            self.upsert(caller, &input, bytes, declared).map(|out| {
-                let revision = out.revision;
-                (out, revision)
-            })
+            let out = self.upsert(caller, &input, bytes, declared)?;
+            let revision = out.revision;
+            self.retry_erasure();
+            Ok((out, revision))
         })
     }
 
@@ -1321,7 +1342,7 @@ impl Store {
 
         self.backend.commit(&changes)?;
 
-        inner.note_changed(kept);
+        inner.note_changed(kept, now);
         for victim in evicted {
             self.evicted(&mut inner, &victim);
         }
@@ -1379,10 +1400,10 @@ impl Store {
     ) -> Result<StatePatchOutput, A2uiError> {
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
-            self.patch(caller, &input, bytes).map(|out| {
-                let revision = out.revision;
-                (out, revision)
-            })
+            let out = self.patch(caller, &input, bytes)?;
+            let revision = out.revision;
+            self.retry_erasure();
+            Ok((out, revision))
         })
     }
 
@@ -1456,7 +1477,7 @@ impl Store {
         changes.extend(state_changes);
 
         self.backend.commit(&changes)?;
-        inner.note_changed(kept);
+        inner.note_changed(kept, now);
 
         // Resolved values, never the raw pointers: `-`, a list's shifting
         // null and a codec-dropped null would make a renderer's model
@@ -1517,6 +1538,7 @@ impl Store {
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
             let revision = self.delete(caller, &input, bytes)?;
+            self.retry_erasure();
             Ok((
                 SurfaceDeleteOutput {
                     surface_id: input.surface_id.clone(),
@@ -1677,7 +1699,11 @@ impl Store {
         input: ActionEmitInput,
     ) -> Result<ActionEmitOutput, A2uiError> {
         let bytes = input_bytes(&input)?;
-        traced(&input.surface_id, bytes, || self.emit_action(&input, bytes))
+        traced(&input.surface_id, bytes, || {
+            let outcome = self.emit_action(&input, bytes)?;
+            self.retry_erasure();
+            Ok(outcome)
+        })
     }
 
     fn emit_action(
@@ -2069,7 +2095,7 @@ impl Store {
         changes.extend(state_changes);
 
         self.backend.commit_arrival(&changes)?;
-        inner.note_changed(kept);
+        inner.note_changed(kept, now);
 
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(surface_id) {
@@ -2300,7 +2326,7 @@ impl Store {
         changes.extend(told);
         self.backend.commit_arrival(&changes)?;
 
-        inner.note_changed(kept);
+        inner.note_changed(kept, now);
         if let Some(victim) = evict {
             self.evicted(&mut inner, &victim);
         }
@@ -2442,6 +2468,12 @@ impl Store {
         self.subscribers
             .lock()
             .map_or(0, |subscribers| subscribers.len())
+    }
+
+    /// How many panels currently hold a replacement-throttle timestamp.
+    #[cfg(test)]
+    pub(crate) fn kept_changed_len(&self) -> usize {
+        self.read().map_or(0, |inner| inner.kept_changed.len())
     }
 
     /// The peer id of the surface's in-memory document (one peer per

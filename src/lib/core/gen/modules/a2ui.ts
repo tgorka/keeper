@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "e38891c74cd80846184cf1f825549b992eba6f35b28306f82d0821df9c8bb13b";
+export const MODULE_DIGEST = "d23b9aed6926590a860a3c1acc5b619594dac311a10c83cd50f934f958f29af1";
 
 export type { A2uiBatchVm };
 
@@ -161,6 +161,12 @@ export type KeptRemoveInput = {
  * A panel that is still there may hold the same values in its history.
  */
 export type KeptRemoveOutput = {
+  /**
+   * True when the removed bytes could not be rewritten off the disk yet
+   * because another reader held the database open; the rewrite stays owed
+   * and runs once readers release it. Omitted once disk erasure finishes.
+   */
+  erasure_pending?: boolean;
   /**
    * How many there were.
    */

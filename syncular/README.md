@@ -3040,10 +3040,11 @@ file; nothing about it is a row of these tables. It is one JSON object with thes
   pass the bound. It never holds an owner token, an action, a surface's id or its counters.
 - A higher `format`, a member that is not in the table, and a catalog of keeper's own that the reader does not
   hold mean that a newer keeper wrote it: `a2ui_saved_newer`. It is not drawn, and what can be read of it is shown.
-- What does not parse, or lacks a member or has one of another shape, is `a2ui_saved_damaged`; what is too large
-  `a2ui_saved_bytes`. Everything else is held against the rules of a drawn definition and its `/state`, with
-  their reasons: the definition within `a2uiBatchMaxBytes`, the state within `a2uiStateMaxBytes`, for patches may
-  have made it larger than a batch.
+- What does not parse, or lacks a member or has one of another shape (including `"tags": null` or a `/state`
+  value that cannot round-trip unchanged, such as a `null` object member or an integer past `i64::MAX`), is
+  `a2ui_saved_damaged`; what is too large `a2ui_saved_bytes`. Everything else is held against the rules of a
+  drawn definition and its `/state`, with their reasons: the definition within `a2uiBatchMaxBytes`, the state
+  within `a2uiStateMaxBytes`, for patches may have made it larger than a batch.
 - A `digest` that does not match, or none, says that somebody changed the file. That is a notice and no refusal:
   a digest anybody can compute vouches for nothing, and the checks above are what keeps a file harmless.
 - `origin` and `typed` are ignored where the panel is drawn.

@@ -24,9 +24,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 
-use super::kept::{last_state, saved_of};
+use super::kept::{last_state, saved_of, whole_of};
 use super::{
-    canonical_json, check_definition, full_batch, next_definition_rev, path_error, random,
+    blob_bytes, canonical_json, check_definition, full_batch, next_definition_rev, random,
     recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live, Store,
 };
 use crate::codec::LoroCodec;
@@ -214,8 +214,11 @@ impl Reading {
             .into_iter()
             .filter(|(key, _)| MEMBERS.contains(&key.as_str()))
             .collect();
-        let panel = serde_json::from_value::<SavedPanel>(Value::Object(known))
-            .ok()
+        // `tags`, whenever present, must be a JSON array (`null` is not a list).
+        let tags_ok = known.get("tags").is_none_or(Value::is_array);
+        let panel = tags_ok
+            .then(|| serde_json::from_value::<SavedPanel>(Value::Object(known)).ok())
+            .flatten()
             .filter(|panel| is_a_panel_id(&panel.panel_id))
             .and_then(|panel| {
                 let tags = tags_of(panel.tags.as_deref().unwrap_or_default())?;
@@ -233,6 +236,75 @@ impl Reading {
             refused,
         }
     }
+}
+
+/// Every value in a saved `/state` must survive Loro round-tripping unchanged:
+/// no `null` object member (which `LoroCodec`'s merge-patch drops) and no
+/// integer past `i64::MAX` (`u64` only, which Loro cannot store as an integer).
+fn lossless_saved_value(value: &Value) -> Result<(), A2uiError> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(n) => {
+            if n.is_i64() || (!n.is_u64() && n.as_f64().is_some_and(f64::is_finite)) {
+                Ok(())
+            } else {
+                Err(A2uiError::refuse(
+                    reason::SAVED_DAMAGED,
+                    "a saved state holds a number that cannot be restored unchanged",
+                ))
+            }
+        }
+        Value::Array(items) => items.iter().try_for_each(lossless_saved_value),
+        Value::Object(map) => lossless_saved_map(map),
+    }
+}
+
+fn lossless_saved_map(map: &Map<String, Value>) -> Result<(), A2uiError> {
+    for value in map.values() {
+        if value.is_null() {
+            return Err(A2uiError::refuse(
+                reason::SAVED_DAMAGED,
+                "a saved state holds a null object member that cannot be restored unchanged",
+            ));
+        }
+        lossless_saved_value(value)?;
+    }
+    Ok(())
+}
+
+/// Exact value equality, distinguishing integer vs float and `-0.0` vs `+0.0`.
+fn exact_value_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                xi == yi
+            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
+                xu == yu
+            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
+                !x.is_i64()
+                    && !x.is_u64()
+                    && !y.is_i64()
+                    && !y.is_u64()
+                    && xf.to_bits() == yf.to_bits()
+            } else {
+                false
+            }
+        }
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| exact_value_eq(x, y))
+        }
+        (Value::Object(xs), Value::Object(ys)) => exact_map_eq(xs, ys),
+        _ => false,
+    }
+}
+
+fn exact_map_eq(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|w| exact_value_eq(v, w)))
 }
 
 /// `panel` as the definition a surface drawn from it will store, with its text:
@@ -267,6 +339,7 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
     }
     check_definition(&definition, panel.title.as_deref())?;
     validate::scan_map(&panel.state, false)?;
+    lossless_saved_map(&panel.state)?;
     validate::post_state(&panel.state, &panel.components)?;
     Ok((definition, text))
 }
@@ -464,6 +537,46 @@ impl Store {
         })
     }
 
+    /// The one shared validation and conversion path used by `a2ui.state_check`,
+    /// `a2ui.surface_restore`, and undo-backup verification: validates the
+    /// definition and `/state`, builds the Loro document, verifies lossless
+    /// round-trip equality, and checks all live bounds on the resulting state
+    /// and snapshot.
+    fn draw_saved(&self, panel: &SavedPanel) -> Result<Drawn, A2uiError> {
+        let (definition, text) = drawable(panel, self.catalogs)?;
+        let mut doc = self.codec.empty(self.peer)?;
+        self.codec
+            .set(&mut doc, "/state", &Value::Object(panel.state.clone()))
+            .map_err(|error| match error {
+                keeper_a2ui_api::PortError::Codec(_) => A2uiError::refuse(
+                    reason::SAVED_DAMAGED,
+                    "a saved state holds a value that cannot be restored unchanged",
+                ),
+                other => A2uiError::from(other),
+            })?;
+        let state = LoroCodec::state(&doc);
+        if !exact_map_eq(&panel.state, &state) {
+            return Err(A2uiError::refuse(
+                reason::SAVED_DAMAGED,
+                "a saved state holds a value that cannot be restored unchanged",
+            ));
+        }
+        validate::scan_map(&state, false)?;
+        validate::post_state(&state, &definition.components)?;
+        let snapshot = SnapshotRow {
+            bytes: self.codec.snapshot(&doc)?,
+            version: self.codec.version(&doc)?,
+        };
+        blob_bytes(snapshot.bytes.len())?;
+        Ok(Drawn {
+            definition,
+            text,
+            snapshot,
+            state,
+            doc,
+        })
+    }
+
     /// `a2ui.state_check`: whether a file's text, or a kept state, may be drawn, what is in it,
     /// and how the panels of its id that are shown now differ from it. What
     /// is wrong with the text is the answer, not an error. The person alone
@@ -480,7 +593,7 @@ impl Store {
         let refused = match (&reading.refused, &reading.panel) {
             (Some(refused), _) => Some(refused.clone()),
             (None, None) => Some(damaged()),
-            (None, Some(panel)) => match drawable(panel, self.catalogs) {
+            (None, Some(panel)) => match self.draw_saved(panel) {
                 Ok(_) => None,
                 Err(error) if error.code() == Code::Internal => return Err(error),
                 Err(error) => Some(error),
@@ -499,6 +612,7 @@ impl Store {
                 (now, inner.places_of(&panel.panel_id, self))
             }
         };
+        self.retry_erasure();
         Ok(StateCheckOutput {
             drawable: refused.is_none(),
             reason: refused.and_then(|error| error.reason().map(str::to_owned)),
@@ -558,26 +672,8 @@ impl Store {
             if let Some(refused) = reading.refused {
                 return Err(refused);
             }
-            let mut panel = reading.panel.ok_or_else(damaged)?;
-            let (definition, text) = drawable(&panel, self.catalogs)?;
-            let mut doc = self.codec.empty(self.peer)?;
-            self.codec
-                .set(
-                    &mut doc,
-                    "/state",
-                    &Value::Object(std::mem::take(&mut panel.state)),
-                )
-                .map_err(path_error)?;
-            let drawn = Drawn {
-                definition,
-                text,
-                snapshot: SnapshotRow {
-                    bytes: self.codec.snapshot(&doc)?,
-                    version: self.codec.version(&doc)?,
-                },
-                state: LoroCodec::state(&doc),
-                doc,
-            };
+            let panel = reading.panel.ok_or_else(damaged)?;
+            let drawn = self.draw_saved(&panel)?;
             let (revision, undo) = if input.here.is_some() {
                 // A kept state that is drawn in the place of its panel is live again
                 // and kept no more: undoing to and fro takes two places among the
@@ -589,6 +685,7 @@ impl Store {
             } else {
                 (self.restore_beside(&id, panel, drawn)?, None)
             };
+            self.retry_erasure();
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
                 revision,
@@ -651,6 +748,20 @@ impl Store {
         let kept = last_state(live, KeptWhy::RestoredOver, now)?;
         if let Some(kept) = &kept {
             self.keepable(kept)?;
+            // Validate the backup through the exact restore path (including any
+            // digest and slot envelope added when restoring back `here`) so we
+            // never replace a live panel with an unusable undo (D-125).
+            let backup_reading = Reading::of_kept(whole_of(kept));
+            if let Some(refused) = backup_reading.refused {
+                return Err(refused);
+            }
+            let backup_panel = backup_reading.panel.ok_or_else(damaged)?;
+            let backup_drawn = self.draw_saved(&backup_panel)?;
+            if definition.slot.is_some() {
+                let mut undo_definition = backup_drawn.definition;
+                undo_definition.slot.clone_from(&definition.slot);
+                undo_definition.stored()?;
+            }
         }
         let undo = kept.as_ref().map(|kept| kept.kept_id.clone());
         let mut row = SurfaceRow {

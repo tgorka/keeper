@@ -103,19 +103,22 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     if definition.is_none() {
         lost.push(SavedPart::Definition);
     }
-    let state = match kept.state {
-        Some(text) => serde_json::from_str::<Map<String, Value>>(&text).ok(),
-        None => {
-            let doc = LoroDoc::new();
-            let read = kept.blobs.iter().take_while(|blob| {
-                LoroCodec::import_status(&doc, blob).is_ok_and(|status| !status.pending)
-            });
-            let read = read.count();
-            if 0 < read && read < kept.blobs.len() {
-                lost.push(SavedPart::LastChanges);
-            }
-            (read > 0 || kept.blobs.is_empty()).then(|| LoroCodec::state(&doc))
+    let state = if kept.state_lost {
+        None
+    } else if let Some(text) = kept.state {
+        serde_json::from_str::<Map<String, Value>>(&text).ok()
+    } else if !kept.row.raw {
+        None
+    } else {
+        let doc = LoroDoc::new();
+        let read = kept.blobs.iter().take_while(|blob| {
+            LoroCodec::import_status(&doc, blob).is_ok_and(|status| !status.pending)
+        });
+        let read = read.count();
+        if 0 < read && read < kept.blobs.len() {
+            lost.push(SavedPart::LastChanges);
         }
+        (read > 0 || kept.blobs.is_empty()).then(|| LoroCodec::state(&doc))
     };
     if state.is_none() {
         lost.push(SavedPart::State);
@@ -152,6 +155,58 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
             digest: None,
         });
     (saved, parts)
+}
+
+/// Reconstruct the [`KeptWhole`] that reading `state` back from storage would
+/// yield, so `restore_here` can validate an undo backup through the exact
+/// restore path before replacing a live panel.
+pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
+    let (title, definition, json, blobs, raw, state_lost) = match &state.content {
+        KeptContent::Json {
+            title,
+            definition,
+            state,
+        } => (
+            title.clone(),
+            Some(definition.clone()),
+            Some(state.clone()),
+            Vec::new(),
+            false,
+            false,
+        ),
+        KeptContent::Blob {
+            title,
+            definition,
+            snapshot,
+        } => (
+            title.clone(),
+            Some(definition.clone()),
+            None,
+            vec![snapshot.clone()],
+            true,
+            false,
+        ),
+        KeptContent::Held => (None, None, None, Vec::new(), true, true),
+    };
+    KeptWhole {
+        row: KeptRow {
+            kept_id: state.kept_id.clone(),
+            panel_id: state.panel_id.clone(),
+            surface_id: state.surface_id.clone(),
+            title,
+            why: state.why,
+            kept_at_ms: state.kept_at_ms,
+            age_ms: 0,
+            wire_authored: state.wire_authored,
+            bytes: state.bytes(),
+            raw,
+        },
+        title_lost: false,
+        state_lost,
+        definition,
+        state: json,
+        blobs,
+    }
 }
 
 fn unknown_kept() -> A2uiError {
@@ -194,10 +249,39 @@ impl Inner {
         }
     }
 
-    /// A state [`Inner::keep_changed`] answered was kept.
-    pub(super) fn note_changed(&mut self, kept: Option<(String, u64)>) {
+    /// A state [`Inner::keep_changed`] answered was kept; prune stale entries
+    /// so `kept_changed` stays bounded as panels come and go.
+    pub(super) fn note_changed(&mut self, kept: Option<(String, u64)>, now: u64) {
+        self.prune_kept_changed(now);
         if let Some((panel_id, at)) = kept {
             self.kept_changed.insert(panel_id, at);
+        }
+    }
+
+    /// Drop replacement timestamps whose rate-limit window has elapsed or whose
+    /// panel is no longer held in `surfaces`.
+    pub(super) fn prune_kept_changed(&mut self, now: u64) {
+        self.kept_changed.retain(|panel_id, last| {
+            let within_window = now
+                .checked_sub(*last)
+                .is_none_or(|age| age < LIMITS.kept_replaced_every_ms);
+            within_window
+                && self
+                    .surfaces
+                    .values()
+                    .any(|live| live.row.panel_id == *panel_id)
+        });
+    }
+
+    /// Forget a removed panel's replacement timestamp once no held surface
+    /// still carries its `panel_id`.
+    pub(super) fn drop_kept_changed(&mut self, panel_id: &str) {
+        if !self
+            .surfaces
+            .values()
+            .any(|live| live.row.panel_id == panel_id)
+        {
+            self.kept_changed.remove(panel_id);
         }
     }
 
@@ -377,18 +461,25 @@ pub(super) fn let_go_of_refused(
     Ok(left)
 }
 
-/// What is kept as the store opens, less what is too old. No failure of these
-/// tables keeps the panels from opening: it is said, and they count as empty.
-pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> Vec<KeptRow> {
+/// What is kept as the store opens, less what is too old, and whether a
+/// pending disk rewrite could not finish yet. No failure of these tables keeps
+/// the panels from opening: it is said, and they count as empty.
+pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> (Vec<KeptRow>, bool) {
     let kept = backend.kept(now).unwrap_or_else(|error| {
         tracing::warn!(%error, "a2ui: the kept states cannot be read");
         Vec::new()
     });
     let_go_of_old(backend, now);
-    if let Err(error) = backend.wipe(now) {
+    let erasure_pending = if let Err(error) = backend.wipe(now) {
         tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
-    }
-    kept.into_iter().filter(|row| !expired(row)).collect()
+        true
+    } else {
+        false
+    };
+    (
+        kept.into_iter().filter(|row| !expired(row)).collect(),
+        erasure_pending,
+    )
 }
 
 /// Look at the clock and remove what is too old. Asked also where no row that can
@@ -437,6 +528,13 @@ impl Store {
         let now_ms = self.clock.now_ms();
         let rows = self.backend.kept(now_ms)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
+        match self.backend.wipe(now_ms) {
+            Ok(()) => self.erasure_pending.store(false, Ordering::SeqCst),
+            Err(error) => {
+                self.erasure_pending.store(true, Ordering::SeqCst);
+                tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
+            }
+        }
         let inner = self.read()?;
         let kept = rows
             .into_iter()
@@ -519,10 +617,19 @@ impl Store {
                 ));
             }
         };
-        if let Err(error) = self.backend.wipe(now_ms) {
-            tracing::warn!(%error, "a2ui: the file is rewritten later, a state was removed");
-        }
-        Ok(KeptRemoveOutput { removed })
+        let erasure_pending = match self.backend.wipe(now_ms) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(%error, "a2ui: the file is rewritten later, a state was removed");
+                true
+            }
+        };
+        self.erasure_pending
+            .store(erasure_pending, Ordering::SeqCst);
+        Ok(KeptRemoveOutput {
+            removed,
+            erasure_pending,
+        })
     }
 
     /// Remove a surface that was left where it lay, and give its id back. As an

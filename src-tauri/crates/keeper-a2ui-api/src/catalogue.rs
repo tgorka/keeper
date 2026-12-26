@@ -211,8 +211,9 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "a2ui.kept_remove",
         (Kind::Command, Effect::Decide),
         "for the person alone: remove one kept state, all of one panel, or a panel that can \
-         neither be drawn nor kept, from this device and its disk; a panel that is still there \
-         may hold the same values in its own history",
+         neither be drawn nor kept, from this device and its disk (answering erasure_pending \
+         when another reader delays the disk rewrite); a panel that is still there may hold the \
+         same values in its own history",
         (schema::<KeptRemoveInput>, schema::<KeptRemoveOutput>),
         None,
         &["a2ui", "forget"],

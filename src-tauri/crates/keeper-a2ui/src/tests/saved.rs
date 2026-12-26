@@ -1101,3 +1101,92 @@ fn a_restored_panel_has_no_tags() {
     assert_eq!(again.get("tags"), None);
     assert_eq!(again["panel_id"], file["panel_id"]);
 }
+
+/// HIGH 4: saved `/state` values that Loro cannot represent losslessly
+/// (`u64 > i64::MAX` such as `9223372036854775809`, or object members with
+/// value `null`) are refused consistently by both `state_check` and
+/// `surface_restore`, while lossless boundary values round-trip unchanged.
+#[test]
+fn saved_values_that_cannot_round_trip_unchanged_are_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+    let make_file = |state_json: &str| {
+        let mut file = object(vectors["base"].clone());
+        let state: Value = serde_json::from_str(state_json).expect("valid JSON state");
+        file.insert("state".to_owned(), state);
+        file.insert("digest".to_owned(), json!(sha256_of(&file)));
+        Value::Object(file).to_string()
+    };
+
+    for (label, state_json) in [
+        (
+            "u64 > i64::MAX top-level",
+            r#"{"big": 9223372036854775809}"#,
+        ),
+        ("2^63 exact boundary", r#"{"big": 9223372036854775808}"#),
+        ("u64::MAX", r#"{"big": 18446744073709551615}"#),
+        (
+            "u64 > i64::MAX nested object",
+            r#"{"a": {"big": 9223372036854775809}}"#,
+        ),
+        (
+            "u64 > i64::MAX in array",
+            r#"{"arr": [1, 9223372036854775809]}"#,
+        ),
+        ("null object member top-level", r#"{"k": null}"#),
+        ("null object member nested", r#"{"a": {"k": null}}"#),
+        ("null object member inside array", r#"{"a": [{"k": null}]}"#),
+    ] {
+        let text = make_file(state_json);
+        let checked = check(&store, &text);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "state_check: {label}"
+        );
+        let restored = restore(&store, &text).expect_err(label);
+        assert_eq!(
+            restored.reason(),
+            Some(reason::SAVED_DAMAGED),
+            "surface_restore: {label}"
+        );
+    }
+
+    // Lossless values (i64 boundaries, exact floats, -0.0, null inside arrays)
+    // still check drawable and restore bit-for-bit equal.
+    let valid_json = r#"{
+        "max_i64": 9223372036854775807,
+        "min_i64": -9223372036854775808,
+        "neg_zero": -0.0,
+        "float": 0.30000000000000004,
+        "seats": [2, null, "window"]
+    }"#;
+    let valid_text = make_file(valid_json);
+    let checked = check(&store, &valid_text);
+    assert_eq!((checked.drawable, checked.reason), (true, None));
+    let drawn = restore(&store, &valid_text).expect("valid restores");
+    let expected: Value = serde_json::from_str(valid_json).expect("expected");
+    assert_eq!(state(&store, &drawn.surface_id), expected);
+}
+
+/// LOW 8: explicit `"tags": null` is not a list and is refused as
+/// `a2ui_saved_damaged` by both `state_check` and `surface_restore`.
+#[test]
+fn explicit_null_tags_is_refused_as_damaged() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+    let mut file = object(vectors["base"].clone());
+    file.insert("tags".to_owned(), Value::Null);
+    file.insert("digest".to_owned(), json!(sha256_of(&file)));
+    let text = Value::Object(file).to_string();
+
+    let checked = check(&store, &text);
+    assert_eq!(
+        (checked.drawable, checked.reason.as_deref()),
+        (false, Some(reason::SAVED_DAMAGED))
+    );
+    let refused = restore(&store, &text).expect_err("tags: null must be refused");
+    assert_eq!(refused.reason(), Some(reason::SAVED_DAMAGED));
+}

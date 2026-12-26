@@ -1768,3 +1768,515 @@ impl std::io::Write for Sink {
         Ok(())
     }
 }
+
+/// HIGH 1: invalid UTF-8, malformed JSON, wrong SQLite type, or SQL NULL in a
+/// JSON-kept state's `state` column is never treated as `{}` and never allows
+/// `surface_restore` (`here` or beside) to consume the damaged kept copy.
+#[test]
+fn unreadable_kept_state_json_is_refused_and_preserved() {
+    for (label, drop_strict, sql) in [
+        (
+            "invalid UTF-8",
+            false,
+            "UPDATE kept_content SET state = CAST(x'7b22ff227d' AS TEXT)",
+        ),
+        (
+            "malformed JSON",
+            false,
+            "UPDATE kept_content SET state = '{\"broken'",
+        ),
+        (
+            "SQL NULL when raw = 0",
+            false,
+            "UPDATE kept_content SET state = NULL",
+        ),
+        (
+            "wrong SQLite type (BLOB)",
+            true,
+            "UPDATE kept_content SET state = x'7b7d'",
+        ),
+        (
+            "wrong SQLite type (INTEGER)",
+            true,
+            "UPDATE kept_content SET state = 42",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        let _token = draw(&store, "orders", json!({"title": "precious"}));
+        dismiss(&store, "orders");
+        let list = kept(&store);
+        assert_eq!(list.len(), 1, "{label}");
+        let kept_id = list[0].kept_id.clone();
+        drop(store);
+
+        let conn = db(dir.path());
+        if drop_strict {
+            conn.execute_batch(
+                "PRAGMA writable_schema = ON; \
+                 UPDATE sqlite_master SET sql = replace(sql, ') STRICT', ')') \
+                 WHERE name = 'kept_content'; \
+                 PRAGMA writable_schema = RESET;",
+            )
+            .expect("drop strict");
+        }
+        conn.execute(sql, []).expect("corrupted kept_content.state");
+        drop(conn);
+
+        let store = open(dir.path(), &clock);
+        let checked = check(&store, &kept_id);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "{label}: state_check must reject"
+        );
+        assert!(checked.saved.is_none(), "{label}: must not synthesize {{}}");
+        let parts = checked.parts.expect("damaged parts reported");
+        assert!(parts.state.is_none(), "{label}: parts.state must be None");
+        assert!(
+            parts.lost.contains(&SavedPart::State),
+            "{label}: parts.lost must name State: {:?}",
+            parts.lost
+        );
+
+        // Neither restore beside nor restore here may succeed or consume the kept row.
+        assert_eq!(
+            why_not(restore(&store, &kept_id, None)),
+            Some(reason::SAVED_DAMAGED),
+            "{label}: restore beside"
+        );
+        assert_eq!(
+            why_not(restore(&store, &kept_id, Some("orders"))),
+            Some(reason::SAVED_DAMAGED),
+            "{label}: restore here"
+        );
+        assert_eq!(
+            count(dir.path(), "kept"),
+            1,
+            "{label}: damaged kept copy must not be consumed"
+        );
+        assert_eq!(kept(&store).len(), 1, "{label}: kept row stays listed");
+    }
+}
+
+/// Whether `word` stands anywhere in `a2ui.db`, `a2ui.db-wal`, or `a2ui.db-shm`.
+fn on_disk_all(dir: &Path, word: &str) -> [bool; 3] {
+    ["a2ui.db", "a2ui.db-wal", "a2ui.db-shm"].map(|file| {
+        let bytes = std::fs::read(dir.join("a2ui").join(file)).unwrap_or_default();
+        bytes
+            .windows(word.len())
+            .any(|window| window == word.as_bytes())
+    })
+}
+
+/// HIGH 2: when a concurrent SQLite reader blocks `VACUUM` + WAL truncation,
+/// `kept_remove` explicitly reports `erasure_pending: true` while leaving the
+/// durable wipe marker pending; once the reader closes and the next store call
+/// or reopen runs, physical erasure finishes, the marker clears, and zero
+/// occurrences of the removed plaintext remain in `a2ui.db`, `-wal`, or `-shm`.
+#[test]
+fn kept_remove_reports_erasure_pending_until_readers_close_and_completes_erasure() {
+    const MARKER: &str = "ASTRA-PLAINTEXT-ERASE-9981";
+    let owed = |dir: &Path| -> bool {
+        db(dir)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("meta")
+    };
+
+    for retry_via in ["kept_list", "state_patch", "reopen"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        let token = draw(&store, "orders", json!({"title": "live"}));
+        let many: Vec<String> = (0..300).map(|n| format!("{MARKER}-{n}")).collect();
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/many", json!(many)),
+            )
+            .expect("patched");
+        dismiss(&store, "orders");
+        // Clear the panel row so only the kept state holds the plaintext.
+        store
+            .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+            .expect("deleted");
+        let list = kept(&store);
+        assert_eq!(list.len(), 1, "{retry_via}");
+        let kept_id = list[0].kept_id.clone();
+        assert_ne!(
+            on_disk_all(dir.path(), MARKER),
+            [false; 3],
+            "{retry_via}: marker is on disk while kept"
+        );
+
+        // Hold a real concurrent SQLite reader open across `kept_remove`.
+        let reader = db(dir.path());
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+            .expect("reader holds snapshot");
+
+        let out = store
+            .kept_remove(&KeptRemoveInput {
+                kept_id: Some(kept_id),
+                ..KeptRemoveInput::default()
+            })
+            .expect("removed");
+        assert_eq!(out.removed, 1, "{retry_via}");
+        assert!(
+            out.erasure_pending,
+            "{retry_via}: must report erasure_pending while reader holds DB"
+        );
+        assert_eq!(
+            serde_json::to_value(&out).expect("JSON"),
+            json!({"removed": 1, "erasure_pending": true}),
+            "{retry_via}"
+        );
+        assert!(owed(dir.path()), "{retry_via}: durable wipe marker stays");
+        assert_eq!(count(dir.path(), "kept"), 0, "{retry_via}: row is gone");
+
+        // Release the reader and trigger completion via the next store call or reopen.
+        drop(reader);
+        match retry_via {
+            "kept_list" => {
+                assert!(kept(&store).is_empty());
+            }
+            "state_patch" => {
+                let other = draw(&store, "other", json!({"n": 1}));
+                store
+                    .state_patch(
+                        Caller::Agent,
+                        set("other", Some(&other), "/state/n", json!(2)),
+                    )
+                    .expect("patched");
+            }
+            "reopen" => {
+                drop(store);
+                let _reopened = open(dir.path(), &clock);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            !owed(dir.path()),
+            "{retry_via}: durable wipe marker must clear after VACUUM + checkpoint"
+        );
+        assert_eq!(
+            on_disk_all(dir.path(), MARKER),
+            [false; 3],
+            "{retry_via}: zero occurrences in a2ui.db, -wal, and -shm"
+        );
+    }
+
+    // Without a concurrent reader, erasure completes immediately and omits `erasure_pending`.
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    draw(&store, "clean", json!({"secret": MARKER}));
+    dismiss(&store, "clean");
+    let kept_id = kept(&store)[0].kept_id.clone();
+    let out = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: Some(kept_id),
+            ..KeptRemoveInput::default()
+        })
+        .expect("removed");
+    assert_eq!(out.removed, 1);
+    assert!(!out.erasure_pending);
+    assert_eq!(
+        serde_json::to_value(&out).expect("JSON"),
+        json!({"removed": 1})
+    );
+    assert!(!owed(dir.path()));
+    assert_eq!(on_disk_all(dir.path(), MARKER), [false; 3]);
+}
+
+/// HIGH 3: two simultaneous `surface_restore` (`here = true`) calls naming the
+/// same `kept_id` result in exactly 1 success and 1 `a2ui_unknown_kept`
+/// (`NOT_FOUND`) refusal, with only 1 `restored_over` backup and 1 revision bump.
+/// Same atomicity holds for concurrent `kept_remove` of the same `kept_id`.
+#[test]
+fn concurrent_restore_here_consumes_kept_state_only_once() {
+    use std::sync::Barrier;
+
+    for round in 0..8 {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(open(dir.path(), &ManualClock::at(T0)));
+        draw(&store, "orders", json!({"n": 1}));
+        let exported = export(&store, "orders");
+        store
+            .state_patch(Caller::Person, set("orders", None, "/state/n", json!(2)))
+            .expect("patched");
+        let first = restore_text(&store, &exported, Some("orders")).expect("first restore");
+        let undo_id = first.undo.expect("undo kept_id");
+        let rev_before = first.revision;
+
+        let workers = 4;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            let kept_id = undo_id.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.surface_restore(&SurfaceRestoreInput {
+                    text: None,
+                    kept_id: Some(kept_id),
+                    here: Some("orders".to_owned()),
+                })
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut not_found_count = 0usize;
+        for handle in handles {
+            match handle.join().expect("thread") {
+                Ok(out) => {
+                    assert_eq!(out.revision, rev_before + 1, "round {round}");
+                    ok_count += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), Code::NotFound, "round {round}: {error}");
+                    assert_eq!(
+                        error.reason(),
+                        Some(reason::UNKNOWN_KEPT),
+                        "round {round}: {error}"
+                    );
+                    not_found_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 1, "round {round}: exactly one restore succeeds");
+        assert_eq!(
+            not_found_count,
+            workers - 1,
+            "round {round}: every racer gets a2ui_unknown_kept"
+        );
+        let backups: Vec<KeptPanel> = kept(&store)
+            .into_iter()
+            .filter(|k| k.why == KeptWhy::RestoredOver)
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "round {round}: exactly one restored_over backup"
+        );
+        let live_rev = store
+            .state_snapshot(Caller::Person, surface("orders", None))
+            .expect("live")
+            .revision;
+        assert_eq!(
+            live_rev,
+            rev_before + 1,
+            "round {round}: only one revision committed"
+        );
+    }
+
+    // Concurrent `kept_remove` of the same `kept_id` also succeeds exactly once.
+    for round in 0..4 {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(open(dir.path(), &ManualClock::at(T0)));
+        draw(&store, "orders", json!({"n": 1}));
+        dismiss(&store, "orders");
+        let kept_id = kept(&store)[0].kept_id.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            let kept_id = kept_id.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.kept_remove(&KeptRemoveInput {
+                    kept_id: Some(kept_id),
+                    ..KeptRemoveInput::default()
+                })
+            }));
+        }
+        let mut ok = 0;
+        let mut unknown = 0;
+        for handle in handles {
+            match handle.join().expect("thread") {
+                Ok(out) => {
+                    assert_eq!(out.removed, 1, "round {round}");
+                    ok += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), Code::NotFound, "round {round}: {error}");
+                    assert_eq!(error.reason(), Some(reason::UNKNOWN_KEPT), "round {round}");
+                    unknown += 1;
+                }
+            }
+        }
+        assert_eq!((ok, unknown), (1, 1), "round {round}");
+    }
+}
+
+/// MEDIUM 5: a pre-existing `keeper:graph/v1` definition sitting right at
+/// `a2uiBatchMaxBytes` without a recorded `catalog_digest` opens cleanly, but
+/// reconstructing it for undo would add `catalog_digest` and exceed the bound.
+/// `surface_restore(here = true)` must refuse instead of returning an unusable
+/// `undo` kept_id.
+#[test]
+fn restore_here_refuses_when_present_panel_cannot_produce_restorable_undo() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    draw(&store, "edge", json!({"title": "original"}));
+    let small_saved = export(&store, "edge");
+    drop(store);
+
+    // Build a valid `keeper:graph/v1` definition WITHOUT `catalog_digest` whose
+    // serialized length is exactly `a2uiBatchMaxBytes`.
+    let bound = usize::try_from(LIMITS.batch_max_bytes).expect("bound");
+    let graph_id = keeper_a2ui_api::GRAPH_CATALOG_ID;
+    let text_comp = |n: usize, length: usize| {
+        object(json!({"id": format!("t{n}"), "component": "Text", "text": "y".repeat(length)}))
+    };
+    let mut components = vec![object(
+        json!({"id": "root", "component": "Column", "children": []}),
+    )];
+    components.extend((0..7).map(|n| text_comp(n, 8_000)));
+    components.push(text_comp(7, 0));
+    let stored_len = |comps: &[Map<String, Value>]| {
+        json!({"catalog_id": graph_id, "components": comps})
+            .to_string()
+            .len()
+    };
+    let left = bound - stored_len(&components);
+    components.pop();
+    components.push(text_comp(7, left.min(8_000)));
+    if left > 8_000 {
+        components.push(text_comp(8, 0));
+        let left = bound - stored_len(&components);
+        components.pop();
+        components.push(text_comp(8, left));
+    }
+    let at_limit_def = json!({"catalog_id": graph_id, "components": components}).to_string();
+    assert_eq!(
+        at_limit_def.len(),
+        bound,
+        "exact batch_max_bytes without digest"
+    );
+
+    db(dir.path())
+        .execute(
+            "UPDATE surface SET definition = ?1 WHERE surface_id = 'edge'",
+            [&at_limit_def],
+        )
+        .expect("updated to synthetic at-limit definition without digest");
+
+    // Reopen: the pre-existing surface opens cleanly and stays live.
+    let store = open(dir.path(), &clock);
+    let before = store
+        .state_snapshot(Caller::Person, surface("edge", None))
+        .expect("pre-existing at-limit panel opens");
+    assert_eq!(before.catalog_id, graph_id);
+    assert_eq!(before.state, object(json!({"title": "original"})));
+
+    // Restore `here` must refuse with `a2ui_batch_bytes` rather than return an
+    // unusable undo id, leaving the panel and kept table untouched.
+    let refused = restore_text(&store, &small_saved, Some("edge"))
+        .expect_err("must not replace live panel with unusable undo");
+    assert_eq!(refused.reason(), Some(reason::BATCH_BYTES));
+    assert_eq!(
+        store
+            .state_snapshot(Caller::Person, surface("edge", None))
+            .expect("still live")
+            .revision,
+        before.revision
+    );
+    assert!(kept(&store).is_empty(), "no unusable undo was kept");
+
+    // Restoring beside does not replace the live panel, so it still works.
+    let beside = restore_text(&store, &small_saved, None).expect("beside succeeds");
+    assert_ne!(beside.surface_id, "edge");
+}
+
+/// MEDIUM 6 (store-level): 20 dismissed panels reaching day 30 together are
+/// expired before capacity trimming, so a newly deleted panel survives.
+#[test]
+fn expired_dismissed_panels_do_not_displace_a_newly_deleted_panel() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    for n in 0..LIMITS.kept_max_panels {
+        let id = format!("old{n}");
+        let token = draw(&store, &id, json!({"n": n}));
+        dismiss(&store, &id);
+        store
+            .surface_delete(Caller::Agent, surface(&id, Some(&token)))
+            .expect("cleared dismissed row");
+    }
+    assert_eq!(kept(&store).len(), 20);
+    // Advance day by day so the clock is believed up to day 29.
+    for _ in 1..30 {
+        clock.advance(DAY);
+        assert_eq!(kept(&store).len(), 20);
+    }
+    let fresh_token = draw(&store, "fresh", json!({"title": "brand new"}));
+    clock.advance(DAY);
+    store
+        .surface_delete(Caller::Agent, surface("fresh", Some(&fresh_token)))
+        .expect("deleted");
+    let remaining = kept(&store);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].surface_id, "fresh");
+    assert_eq!(remaining[0].why, KeptWhy::Deleted);
+    assert_eq!(
+        kept_state(&store, &remaining[0].kept_id),
+        json!({"title": "brand new"})
+    );
+}
+
+/// LOW 9: `kept_changed` prunes timestamps for deleted/evicted panels and
+/// elapsed rate-limit windows so memory stays bounded.
+#[test]
+fn kept_changed_timestamps_are_pruned_for_gone_and_expired_panels() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+
+    // Create, replace (inserting into `kept_changed`), and delete 50 panels.
+    for n in 0..50 {
+        let id = format!("tmp{n}");
+        let token = draw(&store, &id, json!({"n": 0}));
+        store
+            .state_patch(
+                Caller::Agent,
+                set(&id, Some(&token), "/state", json!({"n": 1})),
+            )
+            .expect("replaced");
+        assert!(store.kept_changed_len() <= 1, "step {n}");
+        store
+            .surface_delete(Caller::Agent, surface(&id, Some(&token)))
+            .expect("deleted");
+        assert_eq!(store.kept_changed_len(), 0, "pruned on delete at {n}");
+    }
+
+    // Expired rate-limit entries for still-live panels are pruned on the next keep.
+    let t1 = draw(&store, "panel1", json!({"n": 0}));
+    let t2 = draw(&store, "panel2", json!({"n": 0}));
+    store
+        .state_patch(
+            Caller::Agent,
+            set("panel1", Some(&t1), "/state", json!({"n": 1})),
+        )
+        .expect("replaced panel1");
+    assert_eq!(store.kept_changed_len(), 1);
+    clock.advance(LIMITS.kept_replaced_every_ms + 1);
+    store
+        .state_patch(
+            Caller::Agent,
+            set("panel2", Some(&t2), "/state", json!({"n": 1})),
+        )
+        .expect("replaced panel2");
+    assert_eq!(
+        store.kept_changed_len(),
+        1,
+        "expired panel1 timestamp was pruned when panel2 recorded its own"
+    );
+}
