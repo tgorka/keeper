@@ -290,6 +290,7 @@ fn a_change_after_the_preview_stays() {
         scene.write(&ben, "all/k/n004.txt", "ben four");
     });
     assert!(run.text.contains("Left alone: 2."), "{}", run.text);
+    assert_eq!(scene.undoings(&span), 4, "each of the others by itself");
     assert_eq!(run.code, LEFT_ALONE, "{}", run.text);
     for path in ["all/k/n000.txt", "all/k/n004.txt"] {
         let said = format!("{path}: it was changed after this list was made");

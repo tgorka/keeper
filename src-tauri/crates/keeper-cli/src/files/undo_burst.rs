@@ -2315,6 +2315,13 @@ fn ends(plan: &Plan, outcome: &Outcome) -> Ends {
         .chain(&plan.left)
         .filter(|one| !outcome.open.contains_key(&one.entity) && seen.insert(one.entity.clone()))
         .cloned()
+        .map(|mut one| {
+            // What came back of it is where it is now.
+            if let Some(place) = outcome.places.get(&one.entity) {
+                one.path.clone_from(place);
+            }
+            one
+        })
         .partition(|one: &Left| outcome.done.contains_key(&one.entity));
     let back = outcome
         .done
@@ -2358,6 +2365,7 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
     let mut since = Since::new(plan);
     let busy = AtomicBool::new(false);
     while let Some((at, mut step)) = waiting.pop() {
+        let before = step.items.len();
         match judged_again(
             undoing,
             &mut since,
@@ -2381,10 +2389,8 @@ fn undo(undoing: &Undoing<'_>, plan: &Plan) -> Outcome {
         if step.items.is_empty() {
             continue;
         }
-        if !step.reverse
-            && step.items.len() > 1
-            && step.items.iter().any(|item| held.contains(&item.entity))
-        {
+        // Some of the event stays, so what is left of it goes file by file.
+        if step.items.len() < before && step.items.len() > 1 {
             one_by_one(&mut waiting, at, step);
             continue;
         }
