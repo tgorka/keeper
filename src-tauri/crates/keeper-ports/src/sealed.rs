@@ -7,25 +7,58 @@
 //! caller that takes [`Reading::Closed`] for "nothing yet" and starts anew
 //! would lose what a person has, so nothing is ever written over such a file.
 //!
-//! The program says once, at its start, which side holds ([`install`]):
-//! [`Plain`] where nothing was ever protected, the vault's side everywhere
-//! else, also while it is locked and also where the state could not be read.
-//! [`files`] before that is a mistake of the program: it panics where debug
-//! assertions are on, and is closed where they are not. It is never plain.
+//! The program says once, at its start, which side holds: [`install_plain`]
+//! where nothing was ever protected, [`install_side`] with the vault's side
+//! everywhere else, also while it is locked and also where the state could not
+//! be read. [`files`] before that is a mistake of the program: it panics where
+//! debug assertions are on, and is closed where they are not. It is never
+//! plain. Which programs may say it is pinned by the test
+//! `only_named_programs_install_a_side`.
+//!
+//! The plain side writes what a caller wrote before there was this port, byte
+//! by byte and under the same name. It is stricter in five cases, each of which
+//! is closed where a rename used to go over it:
+//!
+//! - a file that may not be read;
+//! - a file that is a symbolic link, wherever it leads;
+//! - a folder reached through a link that leads nowhere;
+//! - a file beside which a sealed one stands, or a sealed one alone;
+//! - a pipe or anything else that is no regular file.
+//!
+//! And a mode that a person gave a file stays. The folder may be a link: a
+//! person may keep keeper's state on another disk.
+//!
+//! Four files are no [`Store`] and stay plain, because they are read before
+//! anything is unlocked, by programs that hold no key among them:
+//! `last-server.json`, `domains.json`, `authorization.json` and
+//! `settings-device-id`.
+//!
+//! What a side answers the disk has, too: see [`Settled`].
 //!
 //! One process holds the folders. Two threads may write at once; a caller that
 //! reads, changes and writes needs a lock of its own around the three.
 
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use keeper_paths::names::same_entry_folded;
+
+#[cfg(unix)]
+mod folder;
+#[cfg(unix)]
+mod plain;
+mod settled;
+
+#[cfg(unix)]
+pub use folder::{make_folder, open_folder, settle_folder, LinkedFolder};
+pub use settled::{Change, Settled};
 
 /// What a sealed file is called: the plain name with this after it.
 pub const SEALED_ENDING: &str = ".kseal";
-/// The most a sealed file holds. [`Plain`] keeps more, and says so
+/// The most a sealed file holds. The plain side keeps more, and says so
 /// ([`Kept::Beyond`]).
 pub const MOST_CONTENT: usize = 64 * 1024 * 1024;
 
@@ -70,16 +103,16 @@ pub enum Store {
     AgentChoices,
     /// The messages sent again without their note.
     FocusWithheld,
-    /// The server this device last synced with.
-    LastServer,
-    /// The person's domains as last shown.
-    Domains,
-    /// What the server last said about this device.
-    Authorization,
+    /// The drives' ticks whose warning the person has seen.
+    DriveTicksSeen,
+    /// The last good copy of the settings that lie in the person's drive.
+    DriveSettings,
     /// What is known of a drive's recordings.
     RecordingsKnown,
     /// How the last runs of a recorder that is plugged in went.
     DeviceRuns,
+    /// Which recordings were transcribed by themselves.
+    TranscriptionArrivals,
 }
 
 impl Store {
@@ -89,22 +122,21 @@ impl Store {
             Self::FilesQueue | Self::JobsQueue => Purpose::Queue,
             Self::UploadPlan | Self::UploadHandoff => Purpose::Plan,
             Self::LiveDraft => Purpose::Draft,
-            Self::SettingsWaiting => Purpose::Settings,
+            Self::SettingsWaiting | Self::DriveSettings => Purpose::Settings,
             Self::AgentDecisions
             | Self::AgentChoices
             | Self::FocusWithheld
-            | Self::LastServer
-            | Self::Domains
-            | Self::Authorization
+            | Self::DriveTicksSeen
             | Self::RecordingsKnown
-            | Self::DeviceRuns => Purpose::State,
+            | Self::DeviceRuns
+            | Self::TranscriptionArrivals => Purpose::State,
         }
     }
 
     /// Whether the plain file is for its owner alone (0600), whatever the
     /// process' mask says.
     fn is_owners_alone(self) -> bool {
-        matches!(self, Self::SettingsWaiting)
+        matches!(self, Self::SettingsWaiting | Self::DriveSettings)
     }
 
     /// The first word of the logical names. It is part of what a sealed file is
@@ -120,11 +152,11 @@ impl Store {
             Self::AgentDecisions => "agent-decisions",
             Self::AgentChoices => "agent-choices",
             Self::FocusWithheld => "focus-withheld",
-            Self::LastServer => "last-server",
-            Self::Domains => "domains",
-            Self::Authorization => "authorization",
+            Self::DriveTicksSeen => "drive-ticks-seen",
+            Self::DriveSettings => "drive-settings",
             Self::RecordingsKnown => "recordings-known",
             Self::DeviceRuns => "device-runs",
+            Self::TranscriptionArrivals => "transcription-arrivals",
         }
     }
 
@@ -138,12 +170,13 @@ impl Store {
             | Self::LiveDraft
             | Self::SettingsWaiting
             | Self::RecordingsKnown => matches!(of, Of::Domain { .. }),
-            Self::Domains | Self::Authorization => matches!(of, Of::Server(_)),
             Self::AgentDecisions
             | Self::AgentChoices
             | Self::FocusWithheld
-            | Self::LastServer
-            | Self::DeviceRuns => matches!(of, Of::Device),
+            | Self::DriveTicksSeen
+            | Self::DriveSettings
+            | Self::DeviceRuns
+            | Self::TranscriptionArrivals => matches!(of, Of::Device),
         }
     }
 
@@ -155,16 +188,17 @@ impl Store {
         match self {
             Self::LiveDraft | Self::RecordingsKnown => format!("{stem}.tmp"),
             Self::UploadHandoff => format!("{stem}.json.tmp"),
-            Self::LastServer | Self::Domains | Self::Authorization => format!("{stem}.json.new"),
+            Self::DriveTicksSeen | Self::DriveSettings => format!("{stem}.json.new"),
             Self::DeviceRuns => format!("{stem}.part"),
-            // The last four had none or a random one.
+            // The last five had none or a random one.
             Self::FilesQueue
             | Self::JobsQueue
             | Self::UploadPlan
             | Self::SettingsWaiting
             | Self::AgentDecisions
             | Self::AgentChoices
-            | Self::FocusWithheld => format!("{file}.tmp"),
+            | Self::FocusWithheld
+            | Self::TranscriptionArrivals => format!("{file}.tmp"),
         }
     }
 
@@ -207,12 +241,9 @@ impl Store {
 pub enum Of<'a> {
     /// This device.
     Device,
-    /// One server, by the name of its directory
-    /// ([`crate::server::ServerUrl::dir_name`]).
-    Server(&'a str),
     /// One person's copy of one database of a server.
     Domain {
-        /// As in [`Of::Server`].
+        /// The name of its directory ([`crate::server::ServerUrl::dir_name`]).
         server: &'a str,
         database: &'a str,
         actor: &'a str,
@@ -223,7 +254,6 @@ impl<'a> Of<'a> {
     fn parts(self) -> impl Iterator<Item = &'a str> {
         let parts = match self {
             Self::Device => [None; 3],
-            Self::Server(server) => [Some(server), None, None],
             Self::Domain {
                 server,
                 database,
@@ -234,14 +264,26 @@ impl<'a> Of<'a> {
     }
 }
 
-/// One segment that leaves room for every ending, and has none of them.
+/// One segment that leaves room for every ending, and has none of them, in any
+/// case: on a Mac's disk `a.KSEAL` is the sealed file of `a`, and `a.TMP` is
+/// what a write of `a` clears.
 fn is_file_name(name: &str) -> bool {
     let most = MOST_FILE_NAME - MOST_ENDING;
     (1..=most).contains(&name.len())
         && !name.starts_with('.')
         && !name.contains(['/', '\\', '\0'])
-        && !name.ends_with(SEALED_ENDING)
-        && !UNFINISHED.iter().any(|ending| name.ends_with(ending))
+        && without_ending(name, SEALED_ENDING).is_none()
+        && UNFINISHED
+            .iter()
+            .all(|ending| without_ending(name, ending).is_none())
+}
+
+/// `name` without `ending`, if a disk that tells no case apart takes its end
+/// for one.
+fn without_ending<'a>(name: &'a str, ending: &str) -> Option<&'a str> {
+    let (at, _) = name.rmatch_indices('.').next()?;
+    let (stem, end) = name.split_at(at);
+    same_entry_folded(end, ending).then_some(stem)
 }
 
 /// A name that no small file can have.
@@ -282,16 +324,21 @@ impl<'a> Place<'a> {
         &self.logical
     }
 
-    fn plain(&self) -> PathBuf {
+    /// Where the plain file lies. A side knows a place by it ([`Settled`]) and
+    /// opens nothing by it.
+    #[must_use]
+    pub fn path(&self) -> std::path::PathBuf {
         self.folder.join(self.file)
     }
 
-    fn sealed(&self) -> PathBuf {
-        self.folder.join(format!("{}{SEALED_ENDING}", self.file))
+    #[cfg(unix)]
+    fn sealed(&self) -> String {
+        format!("{}{SEALED_ENDING}", self.file)
     }
 
-    fn unfinished(&self) -> PathBuf {
-        self.folder.join(self.store.unfinished(self.file))
+    #[cfg(unix)]
+    fn unfinished(&self) -> String {
+        self.store.unfinished(self.file)
     }
 }
 
@@ -404,32 +451,44 @@ pub trait SmallFiles: Send + Sync {
 
 static INSTALLED: OnceLock<Arc<dyn SmallFiles>> = OnceLock::new();
 
-/// The program has said already which side holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the side of the small files is chosen once, at the start")]
-pub struct AlreadyInstalled;
+/// Say which side holds for this process, before the first use. A program
+/// calls it from its start, before it opens anything.
+///
+/// # Panics
+///
+/// A side was named already. The program must not go on: part of it would use
+/// one side and believe in the other.
+pub fn install_side(side: Arc<dyn SmallFiles>) {
+    let is_first = INSTALLED.set(side).is_ok();
+    assert!(is_first, "the side of the small files is chosen twice");
+}
 
-/// Say which side holds for this process, before the first use.
+/// Say that this device was never protected: its small files lie plain. This
+/// is the only way to the plain side.
 ///
-/// # Errors
+/// # Panics
 ///
-/// [`AlreadyInstalled`]: the side that was named first stays.
-pub fn install(side: Arc<dyn SmallFiles>) -> Result<(), AlreadyInstalled> {
-    INSTALLED.set(side).map_err(|_| AlreadyInstalled)
+/// As [`install_side`].
+#[cfg(unix)]
+pub fn install_plain() {
+    install_side(Arc::new(plain::Plain::new()));
 }
 
 /// The side that was installed.
 ///
 /// # Panics
 ///
-/// Before [`install`], where debug assertions are on. Without them every call
+/// Before [`install_side`], where debug assertions are on. Without them every call
 /// is then answered with [`Closed::NotInstalled`].
 #[must_use]
 pub fn files() -> &'static dyn SmallFiles {
     match INSTALLED.get() {
         Some(side) => side.as_ref(),
         None => {
-            debug_assert!(false, "a small file was asked for before sealed::install");
+            debug_assert!(
+                false,
+                "a small file was asked for before a side was installed"
+            );
             &NotInstalled
         }
     }
@@ -462,7 +521,7 @@ pub fn plain_names(entries: impl IntoIterator<Item = OsString>) -> Vec<String> {
         .into_iter()
         // A name that is not UTF-8 is none of ours.
         .filter_map(|name| name.into_string().ok())
-        .map(|name| match name.strip_suffix(SEALED_ENDING) {
+        .map(|name| match without_ending(&name, SEALED_ENDING) {
             Some(plain) => plain.to_owned(),
             None => name,
         })
@@ -473,238 +532,5 @@ pub fn plain_names(entries: impl IntoIterator<Item = OsString>) -> Vec<String> {
     names
 }
 
-/// The side of a device that is not protected: the plain name and the caller's
-/// bytes, nothing else.
-///
-/// It does look whether a sealed file stands under the name. Only a device
-/// that was protected has one, and there "nothing yet" would be a lie.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Plain;
-
-impl SmallFiles for Plain {
-    fn read(&self, place: &Place<'_>) -> Reading {
-        let read = open(place).and_then(|found| match found {
-            None => Ok(Reading::Absent),
-            Some((mut file, _)) => {
-                let mut bytes = Vec::new();
-                io::Read::read_to_end(&mut file, &mut bytes).map_err(unreadable)?;
-                Ok(Reading::Open(Content::new(bytes)))
-            }
-        });
-        read.unwrap_or_else(Reading::Closed)
-    }
-
-    fn write(&self, place: &Place<'_>, content: &[u8]) -> Result<Kept, Refused> {
-        write(&Real, place, content)
-    }
-
-    fn list(&self, folder: &Path) -> Result<Vec<String>, Closed> {
-        let entries = match fs::read_dir(folder) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(unreadable(error)),
-        };
-        let names: io::Result<Vec<OsString>> = entries
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect();
-        names.map(plain_names).map_err(unreadable)
-    }
-
-    fn remove(&self, place: &Place<'_>) -> Result<bool, Refused> {
-        remove(&Real, place)
-    }
-}
-
-fn unreadable(error: io::Error) -> Closed {
-    Closed::Unreadable(error.kind())
-}
-
-/// The plain file at `place`; `None` says that nothing at all stands there.
-fn open(place: &Place<'_>) -> Result<Option<(File, Metadata)>, Closed> {
-    let path = place.plain();
-    let sealed = stands(&place.sealed())?;
-    let found = match fs::metadata(&path) {
-        Ok(found) => found,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            // A link to what is away just now is not "nothing there".
-            return match (sealed, is_link(&path)) {
-                (true, true) => Err(Closed::Both),
-                (true, false) => Err(Closed::StillSealed),
-                (false, true) => Err(unreadable(error)),
-                (false, false) => Ok(None),
-            };
-        }
-        Err(error) => return Err(unreadable(error)),
-    };
-    if sealed {
-        return Err(Closed::Both);
-    }
-    // Before it is opened: a pipe under this name must not hold keeper up.
-    if !found.is_file() {
-        return Err(Closed::Unreadable(ErrorKind::InvalidData));
-    }
-    match File::open(&path) {
-        Ok(file) => Ok(Some((file, found))),
-        // Another thread removed it just now.
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(unreadable(error)),
-    }
-}
-
-fn stands(path: &Path) -> Result<bool, Closed> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(unreadable(error)),
-    }
-}
-
-fn is_link(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
-}
-
-/// What stands at `place`, read to its end: a file that breaks off half way is
-/// not one to write over.
-fn look(place: &Place<'_>) -> Result<Option<Metadata>, Closed> {
-    let Some((mut file, found)) = open(place)? else {
-        return Ok(None);
-    };
-    io::copy(&mut file, &mut io::sink()).map_err(unreadable)?;
-    Ok(Some(found))
-}
-
-/// The steps that change the disk, in the order a write takes them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    MakeFolder,
-    Clear,
-    Create,
-    Write,
-    Sync,
-    Rename,
-    Remove,
-    SyncFolder,
-}
-
-/// Takes each step, so that a test can end the process between any two.
-trait Steps {
-    fn take<T>(&self, step: Step, act: impl FnOnce() -> io::Result<T>) -> io::Result<T>;
-
-    fn write(&self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-        self.take(Step::Write, || file.write_all(bytes))
-    }
-}
-
-struct Real;
-
-impl Steps for Real {
-    fn take<T>(&self, _: Step, act: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        act()
-    }
-}
-
-/// One change at a time in this process, however a folder is spelled. These
-/// files are few and small.
-static CHANGING: Mutex<()> = Mutex::new(());
-
-fn write(steps: &impl Steps, place: &Place<'_>, content: &[u8]) -> Result<Kept, Refused> {
-    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = look(place)?;
-    let beside = place.unfinished();
-    let written = steps
-        .take(Step::MakeFolder, || fs::create_dir_all(place.folder))
-        .and_then(|()| clear(steps, &beside))
-        .and_then(|()| {
-            let put = write_beside(steps, place, before.as_ref(), &beside, content)
-                .and_then(|()| steps.take(Step::Rename, || fs::rename(&beside, place.plain())));
-            if put.is_err() {
-                // Best effort: the next write clears it too.
-                let _ = clear(steps, &beside);
-            }
-            put
-        })
-        .and_then(|()| steps.take(Step::SyncFolder, || sync_folder(place.folder)));
-    match written {
-        Ok(()) if content.len() > MOST_CONTENT => Ok(Kept::Beyond),
-        Ok(()) => Ok(Kept::Within),
-        Err(error) => Err(Refused::Failed(error.kind())),
-    }
-}
-
-/// Removes what an interrupted write left. It may be a link or another's file:
-/// it is never written into.
-fn clear(steps: &impl Steps, beside: &Path) -> io::Result<()> {
-    steps.take(Step::Clear, || match fs::remove_file(beside) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    })
-}
-
-fn write_beside(
-    steps: &impl Steps,
-    place: &Place<'_>,
-    before: Option<&Metadata>,
-    beside: &Path,
-    content: &[u8],
-) -> io::Result<()> {
-    let mut file = steps.take(Step::Create, || create(place.store, before, beside))?;
-    steps.write(&mut file, content)?;
-    steps.take(Step::Sync, || file.sync_all())
-}
-
-/// An empty file with the mode it is to have: the one that stands there, or
-/// for a new file what the process' mask leaves.
-#[cfg(unix)]
-fn create(store: Store, before: Option<&Metadata>, path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let kept = match before {
-        _ if store.is_owners_alone() => Some(0o600),
-        Some(before) => Some(before.permissions().mode() & 0o777),
-        None => None,
-    };
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(kept.map_or(0o666, |_| 0o600))
-        .open(path)?;
-    if let Some(mode) = kept {
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn create(_: Store, _: Option<&Metadata>, path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-fn remove(steps: &impl Steps, place: &Place<'_>) -> Result<bool, Refused> {
-    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    if look(place)?.is_none() {
-        return Ok(false);
-    }
-    steps
-        .take(Step::Remove, || fs::remove_file(place.plain()))
-        .and_then(|()| steps.take(Step::SyncFolder, || sync_folder(place.folder)))
-        .map(|()| true)
-        .map_err(|error| Refused::Failed(error.kind()))
-}
-
-/// Returns when names made, changed and removed before are on the disk.
-#[cfg(unix)]
-fn sync_folder(folder: &Path) -> io::Result<()> {
-    let folder = match folder.as_os_str().is_empty() {
-        true => Path::new("."),
-        false => folder,
-    };
-    File::open(folder)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_folder(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
-#[path = "sealed_tests.rs"]
 mod tests;

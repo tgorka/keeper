@@ -5239,6 +5239,7 @@ dependencies = [
  "futures-core",
  "hex",
  "keeper-paths",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5378,6 +5379,7 @@ dependencies = [
  "keeper-ports",
  "keeper-vault",
  "tempfile",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
