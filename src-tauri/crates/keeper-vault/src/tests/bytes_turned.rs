@@ -119,7 +119,8 @@ fn a_latch_that_was_cut_grew_or_turned_calls_for_recovery() {
         for refusal in stays_shut(&world, Platform::Linux) {
             assert!(matches!(
                 refusal,
-                VaultError::Recovery(Recovery::LatchDiffers) | VaultError::Format(_)
+                VaultError::Recovery(Recovery::LatchDiffers)
+                    | VaultError::OtherVersion { file: "latch" }
             ));
         }
     }
@@ -167,8 +168,8 @@ fn lengths(right: u32) -> impl Iterator<Item = u32> {
         0,
         1,
         0xffff,
-        1 << 24,
-        (1 << 24) + 1,
+        1 << 26,
+        (1 << 26) + 1,
         i32::MAX.unsigned_abs(),
         u32::MAX,
     ]

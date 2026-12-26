@@ -339,6 +339,7 @@ fn vault() -> Vault {
         envelope: envelope.unwrap(),
         root: root(),
         latch_due: false,
+        unwritten: None,
     }
 }
 
@@ -540,21 +541,63 @@ fn pair_table(lines: &mut Vec<String>) {
     }
 }
 
+/// One case of `judge`, and the policy after it.
+fn judge_row(
+    lines: &mut Vec<String>,
+    paragraph: &str,
+    name: &str,
+    policy: &Policy,
+    wish: Option<Wish>,
+    now_ms: u64,
+) -> Policy {
+    let times = Times {
+        now_ms,
+        last_unlock_ms: 5_000_000,
+    };
+    let verdict = judge(policy, wish.as_ref(), times);
+    let asked = wish.map(|wish| {
+        json!({ "rev": wish.rev, "idle": wish.idle_s, "hard": wish.hard_s, "lock_ms": wish.lock_ms })
+    });
+    let next = verdict.next().map(|next| HEXLOWER.encode(&next.bytes()));
+    let question = verdict.question().map(|question| {
+        let next = verdict.next().unwrap();
+        let (from, to) = (question.from(), question.to());
+        json!({
+            "policy_rev": next.rev,
+            "wish_rev": next.wish,
+            "idle": (to.idle_s != from.idle_s).then_some(to.idle_s),
+            "hard": (to.hard_s != from.hard_s).then_some(to.hard_s),
+        })
+    });
+    lines.push(format!(
+        "{{ \"paragraph\": {}, \"name\": {}, \"policy\": {}, \"now_ms\": {}, \"last_unlock_ms\": {}, \"wish\": {}, \"next policy\": {}, \"locks\": {}, \"question\": {} }}",
+        json!(paragraph),
+        json!(name),
+        hex(&policy.bytes()),
+        times.now_ms,
+        times.last_unlock_ms,
+        json!(asked),
+        json!(next),
+        verdict.locks(),
+        json!(question),
+    ));
+    verdict.next().copied().unwrap_or(*policy)
+}
+
 /// What `judge` answers, at 10,000 seconds, after an unlock at 5,000.
 fn judge_table(lines: &mut Vec<String>) {
     let mut policy = Policy::FIRST;
     policy.wish = 3;
     policy.lock_seen_ms = 6_000_000;
-    let times = Times {
-        now_ms: 10_000_000,
-        last_unlock_ms: 5_000_000,
-    };
+    let now_ms = 10_000_000;
     let wish = |rev, idle_s, hard_s, lock_ms| Wish {
         rev,
         idle_s,
         hard_s,
         lock_ms,
     };
+    let lock = |rev, at| wish(rev, None, None, Some(at));
+    let far = wish(4, Some(600), None, Some(10_300_001));
     let cases = [
         ("a deleted wish", None),
         (
@@ -578,52 +621,42 @@ fn judge_table(lines: &mut Vec<String>) {
             "one acts, one asks",
             Some(wish(4, Some(3_600), Some(3_600), None)),
         ),
-        ("a lock", Some(wish(4, None, None, Some(9_000_000)))),
-        (
-            "a lock 300 s ahead",
-            Some(wish(4, None, None, Some(10_300_000))),
-        ),
-        (
-            "a lock further ahead",
-            Some(wish(4, Some(600), None, Some(10_300_001))),
-        ),
-        (
-            "a lock seen before",
-            Some(wish(4, None, None, Some(6_000_000))),
-        ),
-        (
-            "a lock before the last unlock",
-            Some(wish(4, None, None, Some(4_000_000))),
-        ),
+        ("a lock", Some(lock(4, 9_000_000))),
+        ("a lock 300 s ahead", Some(lock(4, 10_300_000))),
+        ("a lock further ahead", Some(far)),
+        ("a lock seen before", Some(lock(4, 6_000_000))),
+        ("a lock before the last unlock", Some(lock(4, 4_000_000))),
     ];
     for (name, wish) in cases {
-        let verdict = judge(&policy, wish.as_ref(), times);
-        let asked = wish.map(|wish| {
-            json!({ "rev": wish.rev, "idle": wish.idle_s, "hard": wish.hard_s, "lock_ms": wish.lock_ms })
-        });
-        let next = verdict.next().map(|next| HEXLOWER.encode(&next.bytes()));
-        let question = verdict.question().map(|question| {
-            let next = verdict.next().unwrap();
-            let (from, to) = (question.from(), question.to());
-            json!({
-                "policy_rev": next.rev,
-                "wish_rev": next.wish,
-                "idle": (to.idle_s != from.idle_s).then_some(to.idle_s),
-                "hard": (to.hard_s != from.hard_s).then_some(to.hard_s),
-            })
-        });
-        lines.push(format!(
-            "{{ \"paragraph\": \"44 to 46, 64\", \"name\": {}, \"policy\": {}, \"now_ms\": {}, \"last_unlock_ms\": {}, \"wish\": {}, \"next policy\": {}, \"locks\": {}, \"question\": {} }}",
-            json!(name),
-            hex(&policy.bytes()),
-            times.now_ms,
-            times.last_unlock_ms,
-            json!(asked),
-            json!(next),
-            verdict.locks(),
-            json!(question),
-        ));
+        judge_row(lines, "44 to 46, 64, 68", name, &policy, wish, now_ms);
     }
+
+    // A wish that would switch off all later ones, and an honest lock after it.
+    let hostile = [
+        ("a step at the limit", 1_000_003),
+        ("a step one above the limit", 1_000_004),
+        ("the greatest rev", u64::MAX),
+    ];
+    for (name, rev) in hostile {
+        let hostile = Some(wish(rev, Some(60), None, None));
+        let after = judge_row(lines, "67", name, &policy, hostile, now_ms);
+        let honest = Some(lock(after.wish + 1, 9_000_000));
+        let name = format!("an honest lock after {name}");
+        judge_row(lines, "67", &name, &after, honest, now_ms);
+    }
+    let after = judge_row(
+        lines,
+        "68",
+        "a lock too far ahead",
+        &policy,
+        Some(far),
+        now_ms,
+    );
+    let honest = Some(lock(5, 9_000_000));
+    let name = "an honest lock after a lock too far ahead";
+    judge_row(lines, "68", name, &after, honest, now_ms);
+    let name = "the lock too far ahead, when its time has come";
+    judge_row(lines, "68", name, &after, Some(far), 10_300_001);
 }
 
 fn file() -> String {

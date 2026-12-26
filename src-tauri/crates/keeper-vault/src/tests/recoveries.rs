@@ -310,11 +310,72 @@ fn a_newer_format_is_not_recovered_over() {
         let unlocked = refused(by_entry(&mut protection, 4));
         let recovered = refused(recover(&mut protection, Source::Previous));
         for refusal in [unlocked, recovered] {
+            // It names the file, for a person may have to move it aside.
+            assert!(refusal.to_string().contains(&format!("'{name}'")));
             assert!(matches!(
                 refusal,
-                VaultError::Format(crate::FormatError::Unknown)
+                VaultError::OtherVersion { file } if file == name
             ));
         }
         assert_eq!(world.snapshot(), before);
     }
+}
+
+/// Moving the file aside is the way out that the message names: then the state
+/// is one that can be recovered.
+#[test]
+fn a_file_of_another_version_that_was_moved_aside_is_recovered() {
+    let mut on = written();
+    let mut newer = on.envelopes[2].clone();
+    newer[4] = 2;
+    on.world.put(0, "envelope", &newer);
+    for source in [Source::Present, Source::Given(&newer)] {
+        let refusal = refused(recover(&mut on.protection, source));
+        assert!(matches!(refusal, VaultError::OtherVersion { .. }));
+    }
+    on.world.take_away(0, "envelope");
+    on.world.put(0, "moved aside", &newer);
+    let opened = recover(&mut on.protection, Source::Previous).unwrap();
+    assert_eq!(opened.vault.seq(), 4);
+    assert_eq!(on.world.snapshot()[0]["moved aside"], newer);
+}
+
+/// Paragraph 74: a backup of an earlier root opens in folders of its own, with
+/// the keys of that day, and the newer root notices nothing.
+#[test]
+fn a_backup_of_an_earlier_root_opens_at_its_own_place() {
+    let mut on = written();
+    let key = |vault: &Vault| vault.database_key().unwrap().raw().to_string();
+    let earlier = key(&on.vault);
+    let backup = on.envelopes[2].clone();
+    let again = on
+        .protection
+        .give_again(&on.vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    let (new_entry, new_recovery) = (entry(6), recovery(7));
+    let new = on
+        .protection
+        .next_root(&on.vault, &new_entry, &new_recovery, again)
+        .unwrap();
+    let newer = on.protection.replace_root(&mut on.vault, new).unwrap();
+    let before = on.world.snapshot();
+
+    // With the envelope laid there, and with the envelope given.
+    let laid = World::default();
+    laid.put(0, "envelope", &backup);
+    let opened = by_entry(&mut protection(&laid, Platform::Linux, 81), 4).unwrap();
+    assert_eq!(opened.latch, LatchFound::Missing);
+    let empty = World::default();
+    let mut elsewhere = protection(&empty, Platform::Linux, 82);
+    let given = recover(&mut elsewhere, Source::Given(&backup)).unwrap();
+    for (world, opened) in [(&laid, &opened.vault), (&empty, &given.vault)] {
+        assert_eq!(key(opened), earlier);
+        assert_eq!(opened.header().generation(), 1);
+        let again = by_recovery(&mut protection(world, Platform::Linux, 83), 5).unwrap();
+        assert_eq!(again.latch, LatchFound::Fitting);
+    }
+
+    assert_eq!(on.world.snapshot(), before);
+    assert_ne!(key(&newer.vault), earlier);
+    assert!(by_entry(&mut on.protection, 6).is_ok());
 }

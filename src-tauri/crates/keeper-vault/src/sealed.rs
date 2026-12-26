@@ -21,7 +21,7 @@ const VERSION: u8 = 1;
 const HEAD_LEN: usize = 73;
 const TAG_LEN: usize = 16;
 /// The most a sealed file may hold.
-pub const MOST_CONTENT: usize = 16 * 1024 * 1024;
+pub const MOST_CONTENT: usize = 64 * 1024 * 1024;
 const MOST_FILE: usize = HEAD_LEN + MOST_CONTENT + TAG_LEN;
 const ENDING: &str = ".kseal";
 /// The longest file name of the usual file systems.
@@ -197,6 +197,7 @@ impl SealingKey {
             .ok()
             .filter(|length| *length <= MOST_CONTENT)
             .ok_or(Closed::Malformed)?;
+        // The bytes that are really there: the length alone reserves nothing.
         let sealed = take.bytes(length).map_err(malformed)?;
         let tag = take.array().map_err(malformed)?;
         take.end().map_err(malformed)?;
@@ -246,8 +247,23 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         name: Name,
         content: &[u8],
     ) -> Result<(), SealError> {
+        self.write_over(file, key, key, name, content)
+    }
+
+    /// The same for the journalled change of a root: what stands there may also
+    /// be open under `old`, the key of the root before for the same name.
+    pub fn write_over(
+        &mut self,
+        file: FileName,
+        old: &SealingKey,
+        key: &SealingKey,
+        name: Name,
+        content: &[u8],
+    ) -> Result<(), SealError> {
         if let Reading::Closed(closed) = self.read(file, key, name) {
-            return Err(closed.into());
+            if !matches!(self.read(file, old, name), Reading::Open(_)) {
+                return Err(closed.into());
+            }
         }
         let sealed = key.seal(name, content, &mut self.random)?;
         let place = file.sealed();

@@ -19,6 +19,8 @@ pub struct Vault {
     pub(crate) envelope: Envelope,
     pub(crate) root: Secret,
     pub(crate) latch_due: bool,
+    /// A policy that holds already and could not be written yet.
+    pub(crate) unwritten: Option<Policy>,
 }
 
 /// One completed unlock by a person. It makes one [`crate::Grant`].
@@ -51,8 +53,15 @@ impl Vault {
         &self.envelope.header
     }
 
+    /// The policy that holds, also while it could not be written yet.
     pub fn policy(&self) -> &Policy {
-        &self.envelope.policy
+        self.unwritten.as_ref().unwrap_or(&self.envelope.policy)
+    }
+
+    /// Whether the policy could not be written yet. Every later change writes
+    /// it too, and [`crate::Protection::mend`] tries it by itself.
+    pub fn note_is_due(&self) -> bool {
+        self.unwritten.is_some()
     }
 
     /// Counts the envelopes written, from 1.
@@ -209,6 +218,7 @@ impl<'k> NewRoot<'k> {
                 envelope,
                 root,
                 latch_due: true,
+                unwritten: None,
             },
             entry,
             recovery,

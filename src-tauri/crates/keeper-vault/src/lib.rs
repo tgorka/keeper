@@ -47,14 +47,14 @@ mod tests;
 pub use dir::Dir;
 pub use envelope::{
     Envelope, HardwareDraft, HardwareRequest, HardwareSlot, Header, Kind, NewHardware, Platform,
-    SlotId,
+    RootId, SlotId,
 };
 pub use error::{Bounds, FormatError, RandomFailed, Recovery, TextError, VaultError};
 pub use folder::Folder;
 pub use grant::{Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
 pub use keys::{CacheNameKey, DatabaseKey, FolderId, FolderPassword, JournalKey, SqlcipherSalt};
 pub use policy::{judge, Limits, Policy, Question, Times, Verdict, Wish};
-pub use protection::{LatchFound, Protection, Source, Standing, Unlocked};
+pub use protection::{LatchFound, Noted, Protection, Source, Standing, Unlocked};
 pub use random::{Random, SystemRandom};
 pub use sealed::{
     Closed, FileName, Name, Purpose, Reading, SealError, SealedFiles, SealingKey, MOST_CONTENT,

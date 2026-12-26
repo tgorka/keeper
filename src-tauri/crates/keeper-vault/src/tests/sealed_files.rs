@@ -152,6 +152,40 @@ fn a_closed_or_damaged_file_is_never_overwritten() {
     }
 }
 
+/// Only for the change of a root, and only over what opens under the root
+/// before for the same name.
+#[test]
+fn a_file_of_the_root_before_is_written_over_by_name_alone() {
+    let world = World::default();
+    let mut files = files(&world);
+    let before = vault();
+    let after = {
+        let (entry, recovery) = (entry(6), recovery(7));
+        let new = crate::NewRoot::after(&before, &entry, &recovery, &mut Dice(8));
+        new.unwrap().vault
+    };
+    let [old, new] = [&before, &after].map(|vault| vault.sealing_key(Purpose::Pair).unwrap());
+    let state = before.sealing_key(Purpose::State).unwrap();
+    let (file, right) = (file("a"), name("a"));
+    files.write(file, &old, right, b"of before").unwrap();
+    let stands = world.snapshot();
+    assert!(files.write(file, &new, right, b"new").is_err());
+    assert!(files.write_over(file, &new, &new, right, b"new").is_err());
+    assert!(files.write_over(file, &state, &new, right, b"new").is_err());
+    assert!(files
+        .write_over(file, &old, &new, name("b"), b"new")
+        .is_err());
+    assert_eq!(world.snapshot(), stands);
+
+    files.write_over(file, &old, &new, right, b"new").unwrap();
+    // Again, for whoever was ended after it.
+    files.write_over(file, &old, &new, right, b"new").unwrap();
+    assert_eq!(
+        answer(files.read(file, &new, right)),
+        Ok(Some(b"new".to_vec()))
+    );
+}
+
 /// A folder whose reading fails otherwise than with "not there".
 struct Failing(io::ErrorKind);
 
@@ -314,15 +348,48 @@ fn names_have_their_bounds() {
 }
 
 #[test]
-fn a_content_has_its_bound() {
+fn a_content_at_its_bound_comes_back() {
     let key = key();
-    let most = vec![1; MOST_CONTENT + 1];
-    let sealed = key
-        .seal(name("a"), &most[..MOST_CONTENT], &mut Dice(1))
-        .unwrap();
-    assert!(key.open(name("a"), &sealed).is_ok());
-    let refusal = refused(key.seal(name("a"), &most, &mut Dice(1)));
+    let most = vec![1; 64 * 1024 * 1024];
+    assert_eq!(most.len(), MOST_CONTENT);
+    let sealed = key.seal(name("a"), &most, &mut Dice(1)).unwrap();
+    assert_eq!(sealed.len(), most.len() + 89);
+    assert!(key.open(name("a"), &sealed).is_ok_and(|open| *open == most));
+}
+
+/// Refused before anything is encrypted, decrypted or written.
+#[test]
+fn a_content_one_byte_above_its_bound_is_refused() {
+    let world = World::default();
+    let (mut files, key) = (files(&world), key());
+    let above = vec![1; MOST_CONTENT + 1];
+    let refusal = refused(files.write(file("a"), &key, name("a"), &above));
     assert!(matches!(refusal, SealError::Bounds(_)));
+    assert_eq!(world.snapshot(), Snapshot::default());
+
+    // A whole file whose length field and content are one byte above.
+    let mut sealed = key.seal(name("a"), b"", &mut Dice(1)).unwrap();
+    sealed[69..73].copy_from_slice(&u32::try_from(above.len()).unwrap().to_be_bytes());
+    sealed.splice(73..73, above);
+    world.put(0, "a.kseal", &sealed);
+    assert_eq!(
+        answer(files.read(file("a"), &key, name("a"))),
+        Err(Closed::Malformed)
+    );
+}
+
+/// The length field says the most there may be, and four bytes are there.
+#[test]
+fn a_length_without_its_bytes_is_refused() {
+    let key = key();
+    let mut sealed = key.seal(name("a"), b"four", &mut Dice(1)).unwrap();
+    for length in [MOST_CONTENT, MOST_CONTENT + 1, 5, 3] {
+        sealed[69..73].copy_from_slice(&u32::try_from(length).unwrap().to_be_bytes());
+        assert!(matches!(
+            key.open(name("a"), &sealed),
+            Err(Closed::Malformed)
+        ));
+    }
 }
 
 #[cfg(unix)]

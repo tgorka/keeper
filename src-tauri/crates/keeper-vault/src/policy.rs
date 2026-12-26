@@ -11,6 +11,9 @@ const IDLE_S: std::ops::RangeInclusive<u32> = 60..=3_600;
 const HARD_S: std::ops::RangeInclusive<u32> = 3_600..=604_800;
 /// How far the clock of the device that asked for a lock may run ahead.
 const CLOCKS_DIFFER_MS: u64 = 300_000;
+/// How far the revision of a wish may run ahead of the last one. Who writes a
+/// wish takes the revision the device last reported, plus one.
+const MOST_STEPS: u64 = 1_000_000;
 const NS_PER_S: u64 = 1_000_000_000;
 
 /// The two limits, in seconds: without input at the computer, and since a
@@ -164,6 +167,14 @@ pub struct Wish {
 }
 
 impl Wish {
+    /// Whether this is the next wish after `last`: newer, and not so far ahead
+    /// that no honest wish could follow it (paragraph 67).
+    fn follows(&self, last: u64) -> bool {
+        self.rev
+            .checked_sub(last)
+            .is_some_and(|steps| (1..=MOST_STEPS).contains(&steps))
+    }
+
     fn in_bounds(&self) -> bool {
         self.idle_s.is_none_or(|idle| IDLE_S.contains(&idle))
             && self.hard_s.is_none_or(|hard| HARD_S.contains(&hard))
@@ -177,8 +188,11 @@ pub struct Times {
     pub last_unlock_ms: u64,
 }
 
-/// What [`judge`] decided. Write it with [`crate::Protection::note`] first, and
-/// only then lock or ask.
+/// What [`judge`] decided. Give it to [`crate::Protection::note`] first, and
+/// then do what [`crate::Noted`] says.
+///
+/// "First" is the order, not a condition: a lock that cannot be noted, on a
+/// full disk for example, is carried out all the same (paragraph 70).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verdict {
     pub(crate) judged: Policy,
@@ -193,7 +207,8 @@ impl Verdict {
         self.next.as_ref()
     }
 
-    /// Whether everything locks now, once.
+    /// Whether everything locks now, once. It holds whether the verdict can be
+    /// written or not.
     pub fn locks(&self) -> bool {
         self.locks
     }
@@ -237,9 +252,13 @@ impl Question {
 /// What a wish may do. A pure function: the same policy, wish and times always
 /// give the same verdict.
 ///
-/// - A bad, deleted, older or repeated wish changes nothing.
+/// - A bad, deleted, older or repeated wish changes nothing, and neither does
+///   one whose revision is so far ahead that no honest wish could follow.
 /// - A tighter limit acts at once, a looser one becomes a question.
 /// - A lock acts once, and never from further ahead than two clocks differ.
+///
+/// An open question lives in memory only. After a restart the stricter value
+/// stands, and whoever wants another asks anew (paragraph 69).
 pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
     let nothing = Verdict {
         judged: *policy,
@@ -247,7 +266,7 @@ pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
         locks: false,
         question: None,
     };
-    let Some(wish) = wish.filter(|wish| wish.rev > policy.wish && wish.in_bounds()) else {
+    let Some(wish) = wish.filter(|wish| wish.follows(policy.wish) && wish.in_bounds()) else {
         return nothing;
     };
     let Ok(mut next) = policy.raised() else {
@@ -270,12 +289,12 @@ pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
     };
 
     let mut locks = false;
-    if let Some(at) = wish.lock_ms {
-        locks = at <= times.now_ms.saturating_add(CLOCKS_DIFFER_MS)
-            && at > times.last_unlock_ms
-            && at > policy.lock_seen_ms;
-        // Every request that was seen is noted, also one that did not act: it
-        // must not act later, when a clock was set back or time has passed.
+    let latest = times.now_ms.saturating_add(CLOCKS_DIFFER_MS);
+    // A request from further ahead does not act and is not noted either: it
+    // would swallow every honest lock until then. Its wish is spent, so it does
+    // not act later (paragraph 68).
+    if let Some(at) = wish.lock_ms.filter(|at| *at <= latest) {
+        locks = at > times.last_unlock_ms && at > policy.lock_seen_ms;
         next.lock_seen_ms = policy.lock_seen_ms.max(at);
     }
 

@@ -67,6 +67,21 @@ pub struct Unlocked {
     pub latch: LatchFound,
 }
 
+/// What became of a decision to lock or to change the policy.
+///
+/// This is no `Result` on purpose. A lock is carried out whether it could be
+/// noted or not, so it must not get lost with a `?` (paragraph 70).
+#[must_use = "a lock that was decided has to be carried out"]
+pub struct Noted {
+    /// Everything locks now, whatever `written` says.
+    pub locks: bool,
+    /// What only a person at this device may allow, while it stands.
+    pub question: Option<Question>,
+    /// Whether it is on the disk. If not, the vault keeps it, it holds all the
+    /// same, and the next write tries again.
+    pub written: Result<(), VaultError>,
+}
+
 /// Which envelope a person chose to recover from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source<'a> {
@@ -138,7 +153,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// before it asks its hardware.
     pub fn envelope(&self) -> Result<Envelope, VaultError> {
         match self.envelopes.read(ENVELOPE.present, ENVELOPE.most + 1)? {
-            Some(bytes) => self.parse(&bytes),
+            Some(bytes) => self.parse(&bytes, ENVELOPE.present),
             None if self.standing(false)? == Standing::Never => Err(VaultError::NotProtected),
             None => Err(Recovery::EnvelopeMissing.into()),
         }
@@ -180,6 +195,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             envelope,
             root,
             latch_due: latch != LatchFound::Fitting,
+            unwritten: None,
         };
         self.try_latch(&mut vault);
         Ok(unlocked(vault, latch))
@@ -190,19 +206,26 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// proven, and then the latch.
     ///
     /// Refused while the present envelope stands, and refused when it would go
-    /// back to an earlier root.
+    /// back to an earlier root: a backup of one is opened with a
+    /// [`Protection`] over folders of its own (paragraph 74).
     pub fn recover(&mut self, source: Source, way: &WayIn) -> Result<Unlocked, VaultError> {
         if matches!(way, WayIn::Hardware(_)) {
             return Err(VaultError::KeyNeeded);
         }
         let present = self.envelopes.read(ENVELOPE.present, ENVELOPE.most + 1)?;
         let chosen = match source {
-            Source::Present => self.parse(present.as_ref().ok_or(Recovery::EnvelopeMissing)?)?,
+            Source::Present => {
+                let present = present.as_ref().ok_or(Recovery::EnvelopeMissing)?;
+                self.parse(present, ENVELOPE.present)?
+            }
             Source::Previous => {
                 let previous = self.envelopes.read(ENVELOPE.previous, ENVELOPE.most + 1)?;
-                self.parse(&previous.ok_or(Recovery::EnvelopeMissing)?)?
+                self.parse(
+                    &previous.ok_or(Recovery::EnvelopeMissing)?,
+                    ENVELOPE.previous,
+                )?
             }
-            Source::Given(bytes) => self.parse(bytes)?,
+            Source::Given(bytes) => self.parse(bytes, "recovery bundle")?,
         };
         let (_, _, root) = chosen.unwrap(way).ok_or(VaultError::KeyRefused)?;
         if !chosen.mac_fits(&root) {
@@ -262,6 +285,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             envelope: next,
             root,
             latch_due: true,
+            unwritten: None,
         };
         self.write_envelope(&vault.envelope, &vault.root, &[], keep)?;
         self.write_latch(&mut vault, false)?;
@@ -289,12 +313,26 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         })
     }
 
-    /// Writes the latch if that is still due.
-    pub fn mend_latch(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
-        if vault.latch_due {
-            self.write_latch(vault, true)?;
+    /// Writes what is still due: a policy that could not be noted, and the
+    /// latch. A caller does it when there may be room again.
+    pub fn mend(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
+        self.write_due_policy(vault)?;
+        self.mend_latch(vault)
+    }
+
+    /// The policy alone: a latch that fails after it stays due.
+    fn write_due_policy(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
+        let Some(due) = vault.unwritten else {
+            return Ok(());
+        };
+        match self.look_again(vault) {
+            // The write that seemed to fail did arrive.
+            Err(VaultError::MovedOn) if *vault.policy() == due => Ok(()),
+            looked => {
+                looked?;
+                self.change_policy(vault, &due)
+            }
         }
-        Ok(())
     }
 
     // ---- ways in ----
@@ -387,16 +425,39 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
 
     // ---- policy ----
 
-    /// Writes what [`crate::judge`] decided. Lock and ask after this, not
-    /// before.
-    pub fn note(&mut self, vault: &mut Vault, verdict: &Verdict) -> Result<(), VaultError> {
-        self.look_again(vault)?;
-        if verdict.judged != *vault.policy() {
-            return Err(VaultError::MovedOn);
+    /// Writes what [`crate::judge`] decided, before anybody locks or asks.
+    ///
+    /// The order is no condition: if it cannot be written, `locks` is still
+    /// true and the caller locks all the same. Until it is written the vault
+    /// keeps it, so the same request does not lock twice; only when the vault
+    /// goes before that can it lock once more.
+    pub fn note(&mut self, vault: &mut Vault, verdict: &Verdict) -> Noted {
+        let now = *vault.policy();
+        let current = verdict.judged == now;
+        let seen_ms = verdict.next.map_or(0, |next| next.lock_seen_ms);
+        // Given twice, a verdict locks once.
+        let locks = verdict.locks() && seen_ms > now.lock_seen_ms;
+        let due = if current {
+            verdict.next
+        } else {
+            // Judged over an earlier policy: the wish is judged again, but its
+            // lock counts now and is not to come a second time.
+            let seen = |policy| Policy {
+                lock_seen_ms: seen_ms,
+                ..policy
+            };
+            now.raised().ok().filter(|_| locks).map(seen)
+        };
+        vault.unwritten = due.or(vault.unwritten);
+        let mut written = self.write_due_policy(vault);
+        if !current && written.is_ok() {
+            written = Err(VaultError::MovedOn);
         }
-        match verdict.next {
-            Some(policy) => self.change_policy(vault, &policy),
-            None => Ok(()),
+        let question = verdict.question();
+        Noted {
+            locks,
+            question: question.filter(|question| question.stands(vault.policy())),
+            written,
         }
     }
 
@@ -468,25 +529,29 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         self.change_policy(vault, &policy)
     }
 
-    /// Notes a cut-off of this device's present pairing. `false` says that it
-    /// was known already. Lock after this, not before.
-    pub fn cut_off(
-        &mut self,
-        vault: &mut Vault,
-        enrolment: [u8; 16],
-        number: u64,
-    ) -> Result<bool, VaultError> {
-        self.look_again(vault)?;
-        if vault.policy().enrolment() != Some(enrolment) || number == 0 {
-            return Err(VaultError::Pairing);
+    /// Notes a cut-off of this device's present pairing. `locks` is false when
+    /// it was known already or belongs to another pairing. As with
+    /// [`Self::note`], a cut-off that cannot be written locks all the same.
+    pub fn cut_off(&mut self, vault: &mut Vault, enrolment: [u8; 16], number: u64) -> Noted {
+        let now = *vault.policy();
+        let mut noted = Noted {
+            locks: false,
+            question: None,
+            written: Ok(()),
+        };
+        if now.enrolment() != Some(enrolment) || number == 0 {
+            noted.written = Err(VaultError::Pairing);
+        } else if number > now.cut {
+            noted.locks = true;
+            noted.written = now.raised().map_err(Into::into).and_then(|policy| {
+                vault.unwritten = Some(Policy {
+                    cut: number,
+                    ..policy
+                });
+                self.write_due_policy(vault)
+            });
         }
-        if number <= vault.policy().cut {
-            return Ok(false);
-        }
-        let mut policy = vault.policy().raised()?;
-        policy.cut = number;
-        self.change_policy(vault, &policy)?;
-        Ok(true)
+        noted
     }
 
     // ---- a new root ----
@@ -517,7 +582,10 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// before stays as the previous one.
     ///
     /// Ended between envelope and latch, the latch names the root before: the
-    /// next unlock then asks for a recovery from [`Source::Present`].
+    /// next unlock then asks for a recovery, and the new root's keys open
+    /// [`Source::Present`]. A journal that names the root ([`NewRoot::header`])
+    /// can compare it with [`Self::envelope`]'s before anybody gives a key, and
+    /// word it as finishing the change of keys (paragraph 71).
     pub fn replace_root(
         &mut self,
         vault: &mut Vault,
@@ -536,10 +604,11 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
 
     // ---- the steps on the disk ----
 
-    fn parse(&self, bytes: &[u8]) -> Result<Envelope, VaultError> {
+    fn parse(&self, bytes: &[u8], file: &'static str) -> Result<Envelope, VaultError> {
         Envelope::parse(bytes, self.platform).map_err(|error| match error {
             FormatError::Malformed => Recovery::EnvelopeDamaged.into(),
-            other => other.into(),
+            FormatError::Unknown => VaultError::OtherVersion { file },
+            FormatError::OtherPlatform => error.into(),
         })
     }
 
@@ -551,7 +620,9 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             Ok(latch) => Ok(latch
                 .proven_seq()
                 .map_or(LatchState::Differs(Some(latch.header)), LatchState::Proven)),
-            Err(FormatError::Unknown) => Err(FormatError::Unknown.into()),
+            Err(FormatError::Unknown) => Err(VaultError::OtherVersion {
+                file: LATCH.present,
+            }),
             Err(_) => Ok(LatchState::Differs(None)),
         }
     }
@@ -567,7 +638,11 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         latch_is_ours: bool,
     ) -> Result<Option<u64>, VaultError> {
         let present = match Envelope::parse(bytes, self.platform) {
-            Err(FormatError::Unknown) => return Err(FormatError::Unknown.into()),
+            Err(FormatError::Unknown) => {
+                return Err(VaultError::OtherVersion {
+                    file: ENVELOPE.present,
+                });
+            }
             parsed => parsed.ok(),
         };
         let whole =
@@ -611,6 +686,9 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             return Err(Recovery::EnvelopeOlder.into());
         }
         vault.envelope = present;
+        // What was not written yet was decided over an earlier policy. Its wish
+        // is not noted on the disk, so it is judged again.
+        vault.unwritten = None;
         vault.latch_due = true;
         self.try_latch(vault);
         Err(VaultError::MovedOn)
@@ -674,6 +752,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     ) -> Result<(), VaultError> {
         self.write_envelope(&next, &vault.root, fresh, true)?;
         vault.envelope = next;
+        vault.unwritten = None;
         vault.latch_due = true;
         self.try_latch(vault);
         Ok(())
@@ -726,6 +805,13 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             Latch::read(bytes, root, header).is_ok_and(|latch| latch.proven_seq() == Some(seq))
         })?;
         vault.latch_due = false;
+        Ok(())
+    }
+
+    fn mend_latch(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
+        if vault.latch_due {
+            self.write_latch(vault, true)?;
+        }
         Ok(())
     }
 

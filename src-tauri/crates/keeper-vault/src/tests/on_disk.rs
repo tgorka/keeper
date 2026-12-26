@@ -154,7 +154,7 @@ fn a_latch_that_cannot_be_written_stays_due() {
     assert!(!world.snapshot()[1].contains_key("latch"));
 
     world.no_trouble();
-    protection.mend_latch(&mut vault).unwrap();
+    protection.mend(&mut vault).unwrap();
     assert!(!vault.latch_is_due());
     assert!(world.snapshot()[1].contains_key("latch"));
 }
@@ -367,7 +367,9 @@ fn a_verdict_is_written_before_it_acts() {
     };
     let verdict = judge(vault.policy(), Some(&wish), TIMES);
     assert!(verdict.locks());
-    protection.note(&mut vault, &verdict).unwrap();
+    let noted = protection.note(&mut vault, &verdict);
+    assert!(noted.locks && noted.written.is_ok());
+    assert_eq!(noted.question, verdict.question());
     let on_disk = by_entry(&mut protection, 4).unwrap().vault;
     assert_eq!(on_disk.policy(), verdict.next().unwrap());
     assert_eq!(on_disk.policy().lock_seen_ms(), 900);
@@ -375,11 +377,14 @@ fn a_verdict_is_written_before_it_acts() {
     assert!(!judge(on_disk.policy(), Some(&wish), TIMES).locks());
 
     // A verdict over an earlier policy is not written.
-    let refusal = refused(protection.note(&mut vault, &verdict));
-    assert!(matches!(refusal, VaultError::MovedOn));
+    let again = protection.note(&mut vault, &verdict);
+    // Its question still stands, but it does not lock again.
+    assert!(!again.locks && again.question == verdict.question());
+    assert!(matches!(refused(again.written), VaultError::MovedOn));
     // One that changes nothing writes nothing.
     let nothing = judge(vault.policy(), None, TIMES);
-    protection.note(&mut vault, &nothing).unwrap();
+    let noted = protection.note(&mut vault, &nothing);
+    assert!(!noted.locks && noted.written.is_ok());
     assert_eq!(vault.seq(), 2);
 }
 
@@ -393,9 +398,9 @@ fn a_looser_limit_waits_for_a_key_given_again() {
         ..Wish::default()
     };
     let first = judge(vault.policy(), Some(&looser(1, 1_200)), TIMES);
-    protection.note(&mut vault, &first).unwrap();
+    protection.note(&mut vault, &first).written.unwrap();
     let second = judge(vault.policy(), Some(&looser(2, 1_800)), TIMES);
-    protection.note(&mut vault, &second).unwrap();
+    protection.note(&mut vault, &second).written.unwrap();
     assert_eq!(vault.policy().limits().idle_s, 900);
 
     let again = |protection: &super::Simulated, vault: &Vault| {
@@ -454,20 +459,27 @@ fn a_person_at_the_device_sets_limits_too() {
 
 #[test]
 fn a_cut_off_counts_once_and_until_a_new_pairing() {
-    let (_, mut protection, unlocked) = protected();
+    let (world, mut protection, unlocked) = protected();
     let mut vault = unlocked.vault;
-    for (enrolment, number) in [([0; 16], 1), ([1; 16], 1)] {
-        let refusal = refused(protection.cut_off(&mut vault, enrolment, number));
-        assert!(matches!(refusal, VaultError::Pairing));
+    let mut cut_off = |vault: &mut Vault, enrolment, number| {
+        let noted = protection.cut_off(vault, enrolment, number);
+        (noted.locks, noted.written)
+    };
+    for enrolment in [[0; 16], [1; 16]] {
+        let (locks, written) = cut_off(&mut vault, enrolment, 1);
+        assert!(!locks && matches!(refused(written), VaultError::Pairing));
     }
-    protection.enrol(&mut vault, [1; 16], None).unwrap();
-    assert!(protection.cut_off(&mut vault, [2; 16], 7).is_err());
-    assert!(protection.cut_off(&mut vault, [1; 16], 0).is_err());
-    assert!(protection.cut_off(&mut vault, [1; 16], 7).unwrap());
-    for known in [7, 6, 1] {
-        assert!(!protection.cut_off(&mut vault, [1; 16], known).unwrap());
+    let mut enrolling = super::protection(&world, Platform::Linux, 3);
+    enrolling.enrol(&mut vault, [1; 16], None).unwrap();
+    for (enrolment, number) in [([2; 16], 7), ([1; 16], 0)] {
+        let (locks, written) = cut_off(&mut vault, enrolment, number);
+        assert!(!locks && written.is_err());
     }
-    assert_eq!(vault.policy().cut(), Some(7));
+    for (number, new) in [(7, true), (7, false), (6, false), (1, false), (8, true)] {
+        let (locks, written) = cut_off(&mut vault, [1; 16], number);
+        assert!(locks == new && written.is_ok(), "{number}");
+    }
+    assert_eq!(vault.policy().cut(), Some(8));
 
     // The pairing that was cut does not come back, and another needs a key.
     assert!(protection.enrol(&mut vault, [1; 16], None).is_err());
@@ -649,4 +661,146 @@ fn what_does_not_read_back_and_open_takes_nobodys_place() {
     protection
         .write_envelope(&next, &vault.root, &fresh, true)
         .unwrap();
+}
+
+/// Paragraph 70: a lock that cannot be noted is carried out all the same, does
+/// not come twice while the vault is there, and is noted at the next chance.
+#[test]
+fn a_lock_that_cannot_be_noted_locks_all_the_same() {
+    let wish = Wish {
+        rev: 1,
+        idle_s: Some(60),
+        hard_s: Some(604_800),
+        lock_ms: Some(900),
+    };
+    let steps = {
+        let (world, mut protection, unlocked) = protected();
+        let mut vault = unlocked.vault;
+        world.no_trouble();
+        let verdict = judge(vault.policy(), Some(&wish), TIMES);
+        protection.note(&mut vault, &verdict).written.unwrap();
+        world.steps()
+    };
+    let mut failed = 0;
+    for trouble in [Trouble::NoSpace, Trouble::Kill] {
+        for step in 0..steps {
+            let (world, mut protection, unlocked) = protected();
+            let mut vault = unlocked.vault;
+            let verdict = judge(vault.policy(), Some(&wish), TIMES);
+            world.trouble(step, trouble);
+            let noted = protection.note(&mut vault, &verdict);
+            assert!(noted.locks, "{step}");
+            // The tighter limit holds and the looser one is asked for.
+            assert_eq!(vault.policy(), verdict.next().unwrap());
+            assert_eq!(noted.question, verdict.question());
+            assert_eq!(vault.note_is_due(), noted.written.is_err());
+            failed += usize::from(noted.written.is_err());
+            assert!(!judge(vault.policy(), Some(&wish), TIMES).locks());
+            let again = protection.note(&mut vault, &verdict);
+            assert!(!again.locks, "{step}");
+
+            if trouble == Trouble::NoSpace {
+                world.no_trouble();
+                protection.mend(&mut vault).unwrap();
+                assert!(!vault.note_is_due() && !vault.latch_is_due());
+            }
+            // Whatever is left opens, and at worst it locks once more.
+            let left = World::of(&world.snapshot());
+            let mut later = super::protection(&left, Platform::Linux, 9);
+            let on_disk = by_entry(&mut later, 4).unwrap().vault;
+            let more = judge(on_disk.policy(), Some(&wish), TIMES);
+            assert!(!(trouble == Trouble::NoSpace && more.locks()), "{step}");
+            if more.locks() {
+                let unlocked = Times {
+                    now_ms: 1_200,
+                    last_unlock_ms: 1_100,
+                };
+                assert!(!judge(on_disk.policy(), Some(&wish), unlocked).locks());
+            }
+        }
+    }
+    // Every step of the envelope, in both ways; those of the latch are due.
+    assert_eq!(failed, steps);
+}
+
+/// What could not be noted goes out with whatever is written next.
+#[test]
+fn a_change_takes_along_what_was_not_noted() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let wish = Wish {
+        rev: 1,
+        hard_s: Some(3_600),
+        lock_ms: Some(900),
+        ..Wish::default()
+    };
+    let verdict = judge(vault.policy(), Some(&wish), TIMES);
+    world.trouble(2, Trouble::NoSpace);
+    let noted = protection.note(&mut vault, &verdict);
+    assert!(noted.locks && noted.written.is_err());
+    // A longer grant than the policy that holds is not given either.
+    assert!(vault.policy().is_over(0, 3_600_000_000_000));
+
+    let again = protection
+        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .unwrap();
+    protection.add_entry(&mut vault, &entry(6), again).unwrap();
+    assert!(!vault.note_is_due());
+    let on_disk = by_entry(&mut protection, 6).unwrap().vault;
+    assert_eq!(on_disk.policy(), verdict.next().unwrap());
+}
+
+/// A verdict over a policy that a person changed meanwhile: the wish is judged
+/// again, and its lock neither gets lost nor comes twice.
+#[test]
+fn a_lock_judged_over_an_earlier_policy_still_locks_once() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let wish = Wish {
+        rev: 1,
+        hard_s: Some(3_600),
+        lock_ms: Some(900),
+        ..Wish::default()
+    };
+    let verdict = judge(vault.policy(), Some(&wish), TIMES);
+    let tighter = Limits {
+        idle_s: 60,
+        ..Limits::FIRST
+    };
+    protection.set_limits(&mut vault, tighter, None).unwrap();
+    let noted = protection.note(&mut vault, &verdict);
+    assert!(noted.locks);
+    assert!(matches!(refused(noted.written), VaultError::MovedOn));
+
+    let verdict = judge(vault.policy(), Some(&wish), TIMES);
+    assert!(!verdict.locks());
+    protection.note(&mut vault, &verdict).written.unwrap();
+    let on_disk = by_entry(&mut protection, 4).unwrap().vault;
+    assert_eq!(
+        on_disk.policy().limits(),
+        Limits {
+            idle_s: 60,
+            hard_s: 3_600,
+        }
+    );
+    assert_eq!(
+        (on_disk.policy().wish(), on_disk.policy().lock_seen_ms()),
+        (1, 900)
+    );
+}
+
+/// The same for a cut-off: it locks, and the vault knows it, written or not.
+#[test]
+fn a_cut_off_that_cannot_be_noted_locks_all_the_same() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    protection.enrol(&mut vault, [1; 16], None).unwrap();
+    world.trouble(2, Trouble::NoSpace);
+    let noted = protection.cut_off(&mut vault, [1; 16], 7);
+    assert!(noted.locks && noted.written.is_err());
+    assert_eq!(vault.policy().cut(), Some(7));
+    assert!(!protection.cut_off(&mut vault, [1; 16], 7).locks);
+    protection.mend(&mut vault).unwrap();
+    let on_disk = by_entry(&mut protection, 4).unwrap().vault;
+    assert_eq!(on_disk.policy().cut(), Some(7));
 }

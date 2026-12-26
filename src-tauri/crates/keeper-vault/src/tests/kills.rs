@@ -7,8 +7,8 @@ use super::{
 };
 use crate::secret::WayIn;
 use crate::{
-    judge, LatchFound, Limits, Platform, Recovery, Source, Standing, Times, Unlocked, VaultError,
-    Wish,
+    judge, Envelope, LatchFound, Limits, Platform, Recovery, Source, Standing, Times, Unlocked,
+    VaultError, Wish,
 };
 
 type Act = fn(&mut Simulated) -> Result<(), VaultError>;
@@ -99,7 +99,7 @@ fn a_changed_policy_is_the_old_one_or_the_new_one() {
             last_unlock_ms: 5,
         };
         let verdict = judge(vault.policy(), Some(&wish), times);
-        protection.note(&mut vault, &verdict)
+        protection.note(&mut vault, &verdict).written
     };
     at_every_step(&first(), Platform::Linux, act, |world| {
         let opened = by_entry(&mut protection(world, Platform::Linux, 52), 4).unwrap();
@@ -220,6 +220,12 @@ fn a_replaced_root_opens_with_the_old_keys_or_the_new_ones() {
             }
             Err(VaultError::Recovery(Recovery::LatchDiffers)) => {
                 recoveries.set(recoveries.get() + 1);
+                // Paragraph 71: before anybody gives a key, a journal can see
+                // that the envelope is of the root it names and not of the old.
+                let stands = *protection.envelope().unwrap().header();
+                let old = Envelope::parse(&first()[0]["envelope"], Platform::Linux).unwrap();
+                assert_ne!(stands.root(), old.header().root());
+                assert_eq!(stands.generation(), old.header().generation() + 1);
                 // Never back to the old root by this way.
                 let old = WayIn::Entry(&entry(4));
                 let back = protection.recover(Source::Previous, &old);

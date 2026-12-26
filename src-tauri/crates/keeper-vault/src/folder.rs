@@ -36,6 +36,42 @@ pub trait Folder {
     fn sync_folder(&self) -> io::Result<()>;
 }
 
+impl<F: Folder> Folder for &F {
+    type New = F::New;
+
+    fn names(&self) -> io::Result<Vec<OsString>> {
+        (**self).names()
+    }
+
+    fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
+        (**self).read(name, most)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Self::New> {
+        (**self).create(name)
+    }
+
+    fn write(&self, new: &mut Self::New, bytes: &[u8]) -> io::Result<()> {
+        (**self).write(new, bytes)
+    }
+
+    fn sync(&self, new: Self::New) -> io::Result<()> {
+        (**self).sync(new)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        (**self).rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<bool> {
+        (**self).remove(name)
+    }
+
+    fn sync_folder(&self) -> io::Result<()> {
+        (**self).sync_folder()
+    }
+}
+
 /// The ending of a file that is being written. One that is found is an
 /// interrupted write: never read, removed by the next write (paragraph 50).
 pub(crate) const UNFINISHED: &str = ".new";

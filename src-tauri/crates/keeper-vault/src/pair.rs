@@ -11,9 +11,10 @@
 
 use crate::bytes::{raised, Take};
 use crate::crypto;
-use crate::envelope::Header;
+use crate::envelope::{Header, RootId};
 use crate::error::{Bounds, FormatError};
 use crate::keys::FolderId;
+use crate::sealed::{Reading, SealingKey};
 use crate::secret::Secret;
 
 /// The logical name of the directory's half.
@@ -93,6 +94,50 @@ impl Marker {
     }
 }
 
+/// Which pair a half belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairOf {
+    pub root: RootId,
+    pub folder: FolderId,
+}
+
+/// What stands in the place of one half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found<T> {
+    Missing,
+    /// A half that opened under the keys of `root`.
+    Opens {
+        root: RootId,
+        half: T,
+    },
+    /// Something that opens under no key it was tried with.
+    Closed,
+}
+
+impl<T> Found<T> {
+    /// What was found under the keys of another root, if these opened nothing.
+    pub fn or(self, other: Self) -> Self {
+        match self {
+            Self::Closed => other,
+            found => found,
+        }
+    }
+}
+
+impl Directory {
+    /// What a reading of the sealed half with `key` found.
+    pub fn found(reading: &Reading, key: &SealingKey) -> Found<Self> {
+        match reading {
+            Reading::Absent => Found::Missing,
+            Reading::Open(content) => Self::read(content).map_or(Found::Closed, |half| {
+                let root = key.header.root();
+                Found::Opens { root, half }
+            }),
+            Reading::Closed(_) => Found::Closed,
+        }
+    }
+}
+
 /// The key of one closed folder's half.
 pub struct PairKey {
     pub(crate) key: Secret,
@@ -115,6 +160,25 @@ impl PairKey {
         let mac = crypto::mac(&self.key, &out)?;
         out.extend_from_slice(&mac);
         Ok(out)
+    }
+
+    /// The pair this key belongs to.
+    pub fn pair(&self) -> PairOf {
+        PairOf {
+            root: self.header.root(),
+            folder: self.folder,
+        }
+    }
+
+    /// What stands in the marker's place; `None` where there is no file.
+    pub fn found(&self, bytes: Option<&[u8]>) -> Found<Marker> {
+        let Some(bytes) = bytes else {
+            return Found::Missing;
+        };
+        self.read(bytes).map_or(Found::Closed, |half| Found::Opens {
+            root: self.header.root(),
+            half,
+        })
     }
 
     /// Reads a marker that this root made for this folder.
@@ -149,7 +213,7 @@ fn parse(bytes: &[u8]) -> Result<(Header, Marker), FormatError> {
 /// The halves do not belong together. Nothing is changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PairRefused {
-    #[error("the closed folder's mark is damaged")]
+    #[error("a half of the pair does not open")]
     Damaged,
     #[error("the closed folder belongs to another installation, root or folder")]
     OtherFolder,
@@ -159,6 +223,8 @@ pub enum PairRefused {
     FolderOlder,
     #[error("the data directory and the closed folder are not in use together")]
     NotOpen,
+    #[error("another pair stands here already")]
+    Stands,
     #[error("the number of the pair is at its limit")]
     Limit,
 }
@@ -186,13 +252,52 @@ pub struct PairStart {
     pub writes: Vec<PairWrite>,
 }
 
-/// The first writes for a new folder id: at the migration and for a new root.
-pub fn begin(folder: FolderId) -> [PairWrite; 2] {
-    let phase = Phase::Sealed { day: 1 };
-    [
-        PairWrite::Directory(Directory { folder, phase }),
-        PairWrite::Marker(1),
-    ]
+/// The first writes of the pair `new`: at the migration, for a new root and for
+/// a new folder id (paragraphs 59 and 72).
+///
+/// It repeats itself after a crash: nothing may stand, or what the first of
+/// these writes, or both, left. Over anything else it refuses, unless
+/// `replaces` names the root and folder id of the pair that stands there. Only
+/// the journalled migration names one.
+///
+/// A half that opens under neither root is refused in any case: what it is
+/// cannot be told, so nobody can say that it is the one to be replaced.
+pub fn begin(
+    new: PairOf,
+    directory: &Found<Directory>,
+    marker: &Found<Marker>,
+    replaces: Option<PairOf>,
+) -> Result<[PairWrite; 2], PairRefused> {
+    let first = Directory {
+        folder: new.folder,
+        phase: Phase::Sealed { day: 1 },
+    };
+    let replaced = |root, folder| {
+        let stands = PairOf { root, folder };
+        stands != new && replaces == Some(stands)
+    };
+    let mut begun = false;
+    let directory_fits = match *directory {
+        Found::Missing => true,
+        Found::Opens { root, half } => {
+            begun = root == new.root && half == first;
+            begun || replaced(root, half.folder)
+        }
+        Found::Closed => return Err(PairRefused::Damaged),
+    };
+    let marker_fits = match *marker {
+        Found::Missing => true,
+        Found::Opens { root, half } => {
+            let folder = half.folder;
+            let ours = PairOf { root, folder } == new && half.day == 1;
+            (begun && ours) || replaced(root, folder)
+        }
+        Found::Closed => return Err(PairRefused::Damaged),
+    };
+    if !(directory_fits && marker_fits) {
+        return Err(PairRefused::Stands);
+    }
+    Ok([PairWrite::Directory(first), PairWrite::Marker(1)])
 }
 
 /// Whether the halves belong together at a start, and what to write then.

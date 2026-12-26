@@ -104,7 +104,7 @@ fn a_bad_deleted_older_or_repeated_wish_changes_nothing() {
     assert!(judge(&policy, Some(&tight(6)), NOW).locks());
 }
 
-/// Paragraphs 18, 46 and 64.
+/// Paragraphs 18, 46, 64 and 68.
 #[test]
 fn a_lock_acts_once_and_not_from_further_ahead_than_clocks_differ() {
     let lock = |at| Wish {
@@ -112,30 +112,104 @@ fn a_lock_acts_once_and_not_from_further_ahead_than_clocks_differ() {
         idle_s: Some(600),
         ..wish(1)
     };
+    let latest = NOW.now_ms + 300_000;
     let cases = [
         (NOW.last_unlock_ms - 1, false),
         (NOW.last_unlock_ms, false),
         (NOW.last_unlock_ms + 1, true),
         (NOW.now_ms, true),
-        (NOW.now_ms + 300_000, true),
-        (NOW.now_ms + 300_001, false),
+        (latest, true),
+        (latest + 1, false),
         (u64::MAX, false),
     ];
     for (at, locks) in cases {
         let verdict = judge(&Policy::FIRST, Some(&lock(at)), NOW);
         assert_eq!(verdict.locks(), locks, "{at}");
         let next = verdict.next().unwrap();
-        // Seen in any case, and the other fields count.
-        assert_eq!(next.lock_seen_ms, at);
-        assert_eq!(next.limits.idle_s, 600);
+        // Seen, unless it is too far ahead; the other fields count in any case.
+        assert_eq!(next.lock_seen_ms, if at > latest { 0 } else { at });
+        assert_eq!((next.limits.idle_s, next.wish), (600, 1));
 
-        let again = Wish { rev: 2, ..lock(at) };
+        // The wish is spent: it does not act when its time has come.
         let later = Times {
             now_ms: at,
             last_unlock_ms: 0,
         };
-        assert!(!judge(next, Some(&again), later).locks(), "{at}");
+        assert!(judge(next, Some(&lock(at)), later).next().is_none());
+        if at <= latest {
+            let again = Wish { rev: 2, ..lock(at) };
+            assert!(!judge(next, Some(&again), later).locks(), "{at}");
+        }
     }
+}
+
+/// Paragraph 67: from a wish of the greatest revision no honest one could go on.
+#[test]
+fn a_wish_does_not_run_ahead_of_all_that_could_follow() {
+    let mut policy = Policy::FIRST;
+    policy.wish = 5;
+    let tight = |rev| Wish {
+        idle_s: Some(60),
+        lock_ms: Some(NOW.now_ms),
+        ..wish(rev)
+    };
+    for (rev, counts) in [
+        (6, true),
+        (1_000_005, true),
+        (1_000_006, false),
+        (u64::MAX - 1, false),
+        (u64::MAX, false),
+    ] {
+        let verdict = judge(&policy, Some(&tight(rev)), NOW);
+        assert_eq!(verdict.next().is_some(), counts, "{rev}");
+        assert_eq!(verdict.locks(), counts, "{rev}");
+        assert!(verdict.question().is_none());
+    }
+    // At the end of the numbers no wish counts, and nothing overflows.
+    policy.wish = u64::MAX;
+    for rev in [0, 1, u64::MAX] {
+        assert!(judge(&policy, Some(&tight(rev)), NOW).next().is_none());
+    }
+}
+
+/// After a hostile wish of either kind an honest lock still works, and also
+/// after all of them in a row.
+#[test]
+fn no_hostile_wish_switches_the_lock_off() {
+    let far = |last, lock_ms| Wish {
+        lock_ms: Some(lock_ms),
+        ..wish(last + 1)
+    };
+    let hostile = |last: u64| {
+        [
+            wish(u64::MAX),
+            wish(last + 1_000_000),
+            wish(last + 1_000_001),
+            far(last, u64::MAX),
+            far(last, NOW.now_ms + 300_001),
+        ]
+    };
+    let honest_locks = |policy: &Policy| {
+        let honest = Wish {
+            rev: policy.wish + 1,
+            lock_ms: Some(NOW.now_ms),
+            ..Wish::default()
+        };
+        judge(policy, Some(&honest), NOW).locks()
+    };
+    let after = |policy: &Policy, wish: &Wish| {
+        let verdict = judge(policy, Some(wish), NOW);
+        assert!(!verdict.locks(), "{wish:?}");
+        verdict.next().copied().unwrap_or(*policy)
+    };
+    let mut policy = Policy::FIRST;
+    for at in 0..hostile(0).len() {
+        let alone = after(&Policy::FIRST, &hostile(0)[at]);
+        assert!(honest_locks(&alone), "{at}");
+        policy = after(&policy, &hostile(policy.wish)[at]);
+        assert!(honest_locks(&policy), "{at}");
+    }
+    assert_eq!(policy.wish, 1_000_002);
 }
 
 #[test]
@@ -158,12 +232,14 @@ fn no_run_of_wishes_loosens_anything_or_locks_twice() {
         policy.cut = 3;
         let (mut now_ms, mut last_unlock_ms) = (HOUR_MS, 0);
         let mut locked_at = Vec::new();
+        let mut latest_ms = now_ms;
         for _ in 0..200 {
             match dice.below(8) {
                 0 => last_unlock_ms = now_ms,
                 1 => now_ms = now_ms.saturating_sub(dice.next() % HOUR_MS),
                 _ => now_ms += dice.next() % 60_000,
             }
+            latest_ms = latest_ms.max(now_ms);
             let idle = [0, 59, 60, 600, 900, 901, 3_600, 3_601, u32::MAX];
             let hard = [0, 3_599, 3_600, 86_400, 259_200, 604_800, 604_801];
             let moment = [
@@ -174,7 +250,13 @@ fn no_run_of_wishes_loosens_anything_or_locks_twice() {
                 u64::MAX,
             ];
             let forged = Wish {
-                rev: dice.pick(&[0, 1, policy.wish, policy.wish + 1, dice.0 % 300]),
+                rev: dice.pick(&[
+                    0,
+                    policy.wish,
+                    policy.wish + 1,
+                    policy.wish + 1 + dice.0 % 2_000_000,
+                    u64::MAX,
+                ]),
                 idle_s: (dice.below(2) == 0).then(|| dice.pick(&idle)),
                 hard_s: (dice.below(2) == 0).then(|| dice.pick(&hard)),
                 lock_ms: (dice.below(2) == 0).then(|| dice.pick(&moment)),
@@ -206,6 +288,20 @@ fn no_run_of_wishes_loosens_anything_or_locks_twice() {
                 assert!(question.to().in_bounds(), "seed {seed}");
             }
             policy = next;
+
+            // Whatever came before, whoever may write a wish can still lock:
+            // no request is noted that is further ahead than clocks differ.
+            assert!(policy.lock_seen_ms <= latest_ms + 300_000, "seed {seed}");
+            let honest = Wish {
+                rev: policy.wish + 1,
+                lock_ms: Some(latest_ms + 300_001),
+                ..Wish::default()
+            };
+            let then = Times {
+                now_ms: latest_ms + 300_001,
+                last_unlock_ms: latest_ms,
+            };
+            assert!(judge(&policy, Some(&honest), then).locks(), "seed {seed}");
         }
     }
 }

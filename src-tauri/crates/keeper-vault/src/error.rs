@@ -59,9 +59,15 @@ pub enum VaultError {
     KeyRefused,
     #[error("recovery is needed: {0}")]
     Recovery(#[from] Recovery),
+    /// Never written over, even if one turned bit made it so.
+    #[error(
+        "the file '{file}' was written by another version of keeper: \
+         use a newer keeper, or move the file aside by hand"
+    )]
+    OtherVersion { file: &'static str },
     #[error("the present envelope stands, so there is nothing to recover")]
     NothingToRecover,
-    #[error("this would go back to an earlier root")]
+    #[error("this would go back to an earlier root: open it in folders of its own")]
     EarlierRoot,
     #[error("this envelope belongs to another device")]
     OtherDevice,

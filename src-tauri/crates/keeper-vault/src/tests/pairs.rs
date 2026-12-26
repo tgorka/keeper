@@ -7,11 +7,16 @@ use super::disk::Trouble;
 use super::{protected, refused, Dice, World};
 use crate::folder::write_beside;
 use crate::pair::{
-    begin, in_use, start, stop, Directory, Marker, PairRefused, PairWrite, Phase, PAIR_NAME,
+    begin, in_use, start, stop, Directory, Found, Marker, PairOf, PairRefused, PairWrite, Phase,
+    PAIR_NAME,
 };
-use crate::{FileName, Folder, FolderId, Name, Purpose, Reading, SealedFiles, Vault};
+use crate::{FileName, Folder, FolderId, Name, Purpose, Reading, RootId, SealedFiles, Vault};
 
 const FOLDER: FolderId = FolderId([7; 16]);
+const PAIR: PairOf = PairOf {
+    root: RootId([1; 16]),
+    folder: FOLDER,
+};
 
 /// Both halves as they stand on the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +28,8 @@ struct Halves {
 impl Halves {
     /// After the first writes of paragraph 59.
     fn begun() -> Self {
-        let [PairWrite::Directory(directory), PairWrite::Marker(day)] = begin(FOLDER) else {
+        let begun = begin(PAIR, &Found::Missing, &Found::Missing, None).unwrap();
+        let [PairWrite::Directory(directory), PairWrite::Marker(day)] = begun else {
             panic!("the directory's half comes first");
         };
         Self {
@@ -301,15 +307,13 @@ fn a_number_at_its_limits_is_refused() {
 fn a_start_on_a_real_disk_ends_anywhere_and_goes_on() {
     let vault = protected().2.vault;
     let world = World::default();
-    for write in begin(FOLDER) {
-        carry_out(&world, &vault, write).unwrap();
-    }
-    let (directory, marker) = halves(&world, &vault).unwrap();
+    begin_on(&world, &vault, None).unwrap();
+    let (directory, marker) = halves(&world, &vault);
     let base = world.snapshot();
     world.no_trouble();
     let run = |world: &World| -> std::io::Result<()> {
         for write in start(&directory, &marker).unwrap().writes {
-            carry_out(world, &vault, write)?;
+            carry_out(world, &vault, None, write)?;
         }
         Ok(())
     };
@@ -323,11 +327,11 @@ fn a_start_on_a_real_disk_ends_anywhere_and_goes_on() {
         for ending in world.endings() {
             left += 1;
             let world = World::of(&ending);
-            let (directory, marker) = halves(&world, &vault).unwrap();
+            let (directory, marker) = halves(&world, &vault);
             for write in start(&directory, &marker).unwrap().writes {
-                carry_out(&world, &vault, write).unwrap();
+                carry_out(&world, &vault, None, write).unwrap();
             }
-            let (directory, marker) = halves(&world, &vault).unwrap();
+            let (directory, marker) = halves(&world, &vault);
             assert!(in_use(&directory, &marker).is_ok());
         }
     }
@@ -352,16 +356,232 @@ fn a_marker_of_another_root_or_folder_is_refused() {
     assert_eq!(other.read(&marker), Err(PairRefused::OtherFolder));
 }
 
-fn carry_out(world: &World, vault: &Vault, write: PairWrite) -> std::io::Result<()> {
+/// The states of paragraph 72, each half by itself.
+#[test]
+fn a_pair_begins_where_nothing_or_its_own_beginning_stands() {
+    let old = PairOf {
+        root: RootId([2; 16]),
+        folder: FolderId([8; 16]),
+    };
+    let other_folder = PairOf {
+        folder: FolderId([8; 16]),
+        ..PAIR
+    };
+    let stranger = PairOf {
+        root: RootId([3; 16]),
+        folder: FOLDER,
+    };
+    let directory = |of: PairOf, phase| Found::Opens {
+        root: of.root,
+        half: Directory {
+            folder: of.folder,
+            phase,
+        },
+    };
+    let marker = |of: PairOf, day| Found::Opens {
+        root: of.root,
+        half: Marker {
+            folder: of.folder,
+            day,
+        },
+    };
+    let (sealed, open) = (|day| Phase::Sealed { day }, |day| Phase::Open { day });
+
+    // The one state of each half that its own beginning leaves.
+    let begun = directory(PAIR, sealed(1));
+    let marked = marker(PAIR, 1);
+    let own = [
+        (Found::Missing, Found::Missing),
+        (begun, Found::Missing),
+        (begun, marked),
+    ];
+    let mut directories = vec![
+        Found::Missing,
+        begun,
+        directory(PAIR, sealed(2)),
+        directory(PAIR, open(1)),
+        directory(PAIR, Phase::Advancing { from: 1 }),
+        Found::Closed,
+    ];
+    let mut markers = vec![Found::Missing, marked, marker(PAIR, 2), Found::Closed];
+    for of in [old, other_folder, stranger] {
+        directories.extend([directory(of, sealed(1)), directory(of, open(9))]);
+        markers.extend([marker(of, 1), marker(of, 9)]);
+    }
+    let named = [
+        None,
+        Some(old),
+        Some(other_folder),
+        Some(stranger),
+        Some(PAIR),
+    ];
+    let mut allowed = 0;
+    for replaces in named {
+        // Naming itself replaces nothing: that would set its count back.
+        let named = replaces.filter(|named| *named != PAIR);
+        let of_named = |root, folder| named == Some(PairOf { root, folder });
+        for directory in &directories {
+            for marker in &markers {
+                let from_named = match (directory, marker) {
+                    (Found::Closed, _) | (_, Found::Closed) => false,
+                    (directory, marker) => {
+                        let directory_fits = match directory {
+                            Found::Opens { root, half } => {
+                                *directory == begun || of_named(*root, half.folder)
+                            }
+                            _ => true,
+                        };
+                        let marker_fits = match marker {
+                            Found::Opens { root, half } => {
+                                (*directory, *marker) == (begun, marked)
+                                    || of_named(*root, half.folder)
+                            }
+                            _ => true,
+                        };
+                        named.is_some() && directory_fits && marker_fits
+                    }
+                };
+                let expected = own.contains(&(*directory, *marker)) || from_named;
+                let answer = begin(PAIR, directory, marker, replaces);
+                let state = format!("{directory:?} {marker:?} {replaces:?}");
+                match answer {
+                    Ok(writes) => {
+                        assert!(expected, "{state}");
+                        let first = Halves::begun().directory;
+                        assert_eq!(writes, [PairWrite::Directory(first), PairWrite::Marker(1)]);
+                        allowed += 1;
+                    }
+                    Err(refusal) => {
+                        assert!(!expected, "{state}");
+                        let closed = Found::Closed == *directory || Found::Closed == *marker;
+                        let why = match closed {
+                            true => PairRefused::Damaged,
+                            false => PairRefused::Stands,
+                        };
+                        assert_eq!(refusal, why, "{state}");
+                    }
+                }
+            }
+        }
+    }
+    // Three of its own with and without a name, and for each of three named
+    // pairs: its directory (2) by nothing or its marker (3), and nothing or the
+    // beginning by its marker (2 * 2).
+    assert_eq!(allowed, 5 * 3 + 3 * (2 * 3 + 2 * 2));
+}
+
+/// Begun where nothing stands and in the place of another root's pair, ended at
+/// every step: it can begin again, and then a session starts.
+#[test]
+fn a_beginning_that_ended_anywhere_begins_again() {
+    let old = protected().2.vault;
+    let new = new_root(&old);
+    let empty = World::default();
+    let taken = World::default();
+    begin_on(&taken, &old, None).unwrap();
+    let (directory, marker) = halves(&taken, &old);
+    for write in start(&directory, &marker).unwrap().writes {
+        carry_out(&taken, &old, None, write).unwrap();
+    }
+    // Without the name of what it replaces it changes nothing.
+    let before = taken.snapshot();
+    let refusal = begin_on(&taken, &new, None);
+    assert!(refusal.is_err() && taken.snapshot() == before);
+
+    for (base, replaces) in [(empty, None), (taken, Some(&old))] {
+        let base = base.snapshot();
+        let whole = World::of(&base);
+        begin_on(&whole, &new, replaces).unwrap();
+        assert!(whole.is_kept());
+        let steps = whole.steps();
+        for step in 0..steps {
+            for trouble in [Trouble::Kill, Trouble::NoSpace] {
+                let world = World::of(&base);
+                world.trouble(step, trouble);
+                assert!(begin_on(&world, &new, replaces).is_err());
+                for ending in world.endings() {
+                    let world = World::of(&ending);
+                    begin_on(&world, &new, replaces).unwrap();
+                    let (directory, marker) = halves(&world, &new);
+                    assert!(start(&directory, &marker).unwrap().clean);
+                    for folder in world.snapshot() {
+                        assert_eq!(folder.len(), 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A half that is damaged is replaced by nobody, named or not.
+#[test]
+fn a_beginning_leaves_a_damaged_half_alone() {
+    let old = protected().2.vault;
+    let new = new_root(&old);
+    for (at, name) in [(0, "pair.kseal"), (1, "marker")] {
+        let world = World::default();
+        begin_on(&world, &old, None).unwrap();
+        let mut damaged = world.snapshot()[at][name].clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        world.put(at, name, &damaged);
+        let before = world.snapshot();
+        for (vault, replaces) in [(&old, None), (&new, Some(&old))] {
+            assert!(begin_on(&world, vault, replaces).is_err());
+            assert_eq!(world.snapshot(), before);
+        }
+    }
+}
+
+fn new_root(old: &Vault) -> Vault {
+    let (entry, recovery) = (super::entry(6), super::recovery(7));
+    crate::NewRoot::after(old, &entry, &recovery, &mut Dice(8))
+        .unwrap()
+        .vault
+}
+
+/// Begins as the migration does: looks at both halves with the keys of the new
+/// root and of the one it replaces, asks, and carries the writes out.
+fn begin_on(world: &World, vault: &Vault, replaces: Option<&Vault>) -> std::io::Result<()> {
+    let [inside, closed] = world.folders();
+    let bytes = closed.read("marker", 200)?;
+    let look = |vault: &Vault| {
+        let key = vault.sealing_key(Purpose::Pair).unwrap();
+        let files = SealedFiles::new(&inside);
+        let name = Name::new(PAIR_NAME).unwrap();
+        let reading = files.read(FileName::new("pair").unwrap(), &key, name);
+        let marker = vault.pair_key(FOLDER).unwrap().found(bytes.as_deref());
+        (Directory::found(&reading, &key), marker)
+    };
+    let (mut directory, mut marker) = look(vault);
+    if let Some(old) = replaces {
+        let before = look(old);
+        (directory, marker) = (directory.or(before.0), marker.or(before.1));
+    }
+    let pair = |vault: &Vault| vault.pair_key(FOLDER).unwrap().pair();
+    let writes = begin(pair(vault), &directory, &marker, replaces.map(pair));
+    for write in writes.map_err(std::io::Error::other)? {
+        carry_out(world, vault, replaces, write)?;
+    }
+    Ok(())
+}
+
+/// One write, whole. `replaces` is the root before, whose half may stand there.
+fn carry_out(
+    world: &World,
+    vault: &Vault,
+    replaces: Option<&Vault>,
+    write: PairWrite,
+) -> std::io::Result<()> {
     let [inside, closed] = world.folders();
     match write {
         PairWrite::Directory(directory) => {
             let mut files = SealedFiles::with_random(inside, Dice(world.steps() as u64 + 1));
-            let key = vault.sealing_key(Purpose::Pair).unwrap();
+            let key = |vault: &Vault| vault.sealing_key(Purpose::Pair).unwrap();
             let name = Name::new(PAIR_NAME).unwrap();
             let file = FileName::new("pair").unwrap();
+            let old = key(replaces.unwrap_or(vault));
             files
-                .write(file, &key, name, &directory.bytes().unwrap())
+                .write_over(file, &old, &key(vault), name, &directory.bytes().unwrap())
                 .map_err(std::io::Error::other)
         }
         PairWrite::Marker(day) => {
@@ -373,15 +593,15 @@ fn carry_out(world: &World, vault: &Vault, write: PairWrite) -> std::io::Result<
     }
 }
 
-fn halves(world: &World, vault: &Vault) -> Option<(Directory, Marker)> {
+fn halves(world: &World, vault: &Vault) -> (Directory, Marker) {
     let [inside, closed] = world.folders();
     let files = SealedFiles::new(inside);
     let key = vault.sealing_key(Purpose::Pair).unwrap();
     let name = Name::new(PAIR_NAME).unwrap();
     let Reading::Open(half) = files.read(FileName::new("pair").unwrap(), &key, name) else {
-        return None;
+        panic!("the directory's half does not open");
     };
-    let marker = closed.read("marker", 200).unwrap()?;
+    let marker = closed.read("marker", 200).unwrap().unwrap();
     let marker = vault.pair_key(FOLDER).unwrap().read(&marker).unwrap();
-    Some((Directory::read(&half).unwrap(), marker))
+    (Directory::read(&half).unwrap(), marker)
 }

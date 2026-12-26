@@ -64,6 +64,11 @@ impl Kind {
     }
 }
 
+/// `J`: which root something belongs to. Not a secret, and what the journal of
+/// a change names it by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RootId(pub [u8; 16]);
+
 /// `B`: which installation and which root. It stays while the root stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
@@ -79,8 +84,11 @@ impl Header {
         self.installation
     }
 
-    pub fn root(&self) -> [u8; 16] {
-        self.root
+    /// Which root this is. An envelope that nobody has opened yet names it too:
+    /// after a crash between a new root's envelope and its latch, that is how
+    /// keeper sees that the change its journal speaks of only wants finishing.
+    pub fn root(&self) -> RootId {
+        RootId(self.root)
     }
 
     /// Counts the roots of this installation from 1.
