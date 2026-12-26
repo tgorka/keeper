@@ -17,6 +17,7 @@ import { FileIcon, FileVideo, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useGivenMedia } from "@/hooks/use-given-media";
 import { formatFileSize } from "@/lib/file-size";
 import type { MediaVm } from "@/lib/ipc/client";
 import { useMediaShed } from "@/lib/stores/lifecycle";
@@ -109,6 +110,7 @@ export function MediaAttachment({
     [media.thumbnailUrl, nonce],
   );
   const fullSrc = useMemo(() => withCacheBust(media.url, nonce), [media.url, nonce]);
+  const given = useGivenMedia(fullSrc);
 
   // Reserve layout from intrinsic dimensions so the thumbnail never reflows.
   const aspectStyle =
@@ -229,7 +231,7 @@ export function MediaAttachment({
             branch above carries the whole memory win. */}
           {/* biome-ignore lint/a11y/useMediaCaption: user-sent voice/audio clips have no caption track. */}
           <audio
-            src={fullSrc}
+            ref={given}
             controls
             preload="metadata"
             onError={onError}

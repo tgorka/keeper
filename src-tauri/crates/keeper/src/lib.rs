@@ -106,6 +106,8 @@ mod menu;
 // The `keeper-note://` asset scheme (AD-59). Every target since Epic 66: a
 // vault is a synced folder, and the phone has folder sync now (AD-198).
 mod note_protocol;
+#[cfg(all(test, target_os = "linux"))]
+mod playback_tests;
 // The notes surface. The module links everywhere; what needs a window, the
 // tray or a file manager is `#[cfg(desktop)]` inside it, with `Unsupported`
 // twins in `ipc` so the handler list is identical on every target. Whether

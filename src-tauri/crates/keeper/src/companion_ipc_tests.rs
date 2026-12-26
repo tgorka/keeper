@@ -520,3 +520,14 @@ fn only_the_opener_calls_what_no_page_may() {
         ]
     );
 }
+
+/// A phone, which links nothing of the companion's, says "no view" in the words
+/// the contract has for it.
+#[test]
+fn a_phone_says_that_there_is_no_view_as_a_computer_does() {
+    let computers = keeper_companion_api::CompanionInsideVm::default();
+    assert_eq!(
+        serde_json::to_value(computers).expect("the contract's own"),
+        super::no_view()
+    );
+}

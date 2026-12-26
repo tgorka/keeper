@@ -49,7 +49,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // that test, not for the whole file, or the property above stops being tested.
 
 import { FRAME_PRIME_SECONDS } from "@/components/notes/editor/media-playback";
+import type { DesktopVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { platformStore } from "@/lib/stores/platform";
 import {
   resolveViewer,
   UNKNOWN_VIEWER_OPEN_LABEL,
@@ -369,6 +371,22 @@ describe("a file keeper cannot decode says so, with its name and its size", () =
     // make "the volume went away" and "this machine has no decoder" look like
     // the same problem, and only one of them is worth unplugging a drive over.
     expect(seen.size).toBe(4);
+  });
+
+  it("says that a file is too large where it can only be played from memory", async () => {
+    vi.stubGlobal("fetch", async () => ({
+      ok: true,
+      headers: new Headers({ "Content-Range": "bytes 0-8388607/9000000000" }),
+      blob: async () => new Blob(["bytes"]),
+    }));
+    platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
+    openThroughTheRegistry(target({ name: "clip.mkv" }));
+    expect(element().hasAttribute("src")).toBe(false);
+    expect(await screen.findByTestId(UNKNOWN_VIEWER_TESTID)).toHaveTextContent(
+      "clip.mkv is too large to play inside keeper on this device",
+    );
+    platformStore.setState({ desktop: null });
+    vi.unstubAllGlobals();
   });
 
   it("says keeper does not know why, rather than guessing, when there is no code", () => {
