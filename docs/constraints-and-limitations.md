@@ -748,6 +748,14 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
   it; `keeperd` starts a window with one on both.
+- keeper's window detects a closed `keeperd` pair behind unread bytes on macOS via
+  `rustix::event::kqueue::kevent` (`EVFILT_READ` + `EV_ADD | EV_ONESHOT`, zero timeout, reading
+  `EV_EOF | EV_ERROR`): one function-level `#[allow(unsafe_code)]` on `shell_mode::is_closed`
+  (`#[cfg(target_os = "macos")]`), `crates/keeper/src/shell_mode.rs`, with a `// SAFETY:`
+  comment. `rustix`'s `kevent` is `unsafe` because a `kqueue` can outlive raw descriptors
+  registered on it; here `kq` is a local `OwnedFd` dropped before `is_closed` returns while
+  `stream` is borrowed via `AsFd` for the whole call. The Linux half uses safe
+  `rustix::event::poll`.
 - A notice's press brings keeper's window up under Wayland (agents-in-atlas S5, A4-REQ-01): one
   function-level `#[allow(unsafe_code)]`, `activation::hand_over` in
   `crates/keeper/src/activation.rs`, with a `// SAFETY:` comment, for

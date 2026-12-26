@@ -97,12 +97,18 @@ pub fn check(data: &Path) {
 
 #[test]
 fn store_manifest_walk_skips_managed_trees_and_vanished_directories() {
-    use std::os::unix::ffi::OsStrExt as _;
     let root = tempfile::tempdir().unwrap();
     let tree = root.path().join("accounts/one/sdk");
     std::fs::create_dir_all(&tree).unwrap();
-    // Names inside a managed tree need not even be Unicode.
-    std::fs::write(tree.join(std::ffi::OsStr::from_bytes(&[0xff])), []).unwrap();
+    // An unlisted file inside a managed tree is skipped without recursing into it.
+    std::fs::write(tree.join("unlisted-inside-managed"), []).unwrap();
+    // APFS on macOS requires valid UTF-8 filenames and rejects raw bytes with EILSEQ;
+    // elsewhere also prove non-Unicode names inside a managed tree are never inspected.
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::fs::write(tree.join(std::ffi::OsStr::from_bytes(&[0xff])), []).unwrap();
+    }
     check(root.path());
     walk(root.path(), &root.path().join("gone"), &mut Vec::new()).unwrap();
     assert!(present::<()>(Err(io::ErrorKind::PermissionDenied.into())).is_err());

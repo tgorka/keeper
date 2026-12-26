@@ -463,6 +463,7 @@ async fn closed(stream: &tokio::net::UnixStream) {
 
 /// Asked of the channel and not read from it: what keeperd wrote last may still lie there
 /// before its end, and nobody reads it any more.
+#[cfg(not(target_os = "macos"))]
 fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     let now = Timespec {
@@ -475,6 +476,45 @@ fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
         Ok(_) => end[0]
             .revents()
             .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+        Err(error) => error != rustix::io::Errno::INTR,
+    }
+}
+
+/// Asked of the channel and not read from it: what keeperd wrote last may still lie there
+/// before its end, and nobody reads it any more.
+///
+/// On macOS, `poll` with an empty event mask misses `POLLHUP` when unread bytes remain
+/// in the receive buffer; `kqueue`'s `EVFILT_READ` reports `EV_EOF` as soon as the peer
+/// has closed (`SS_CANTRCVMORE`), even behind unread bytes, without consuming them.
+/// Audited function-level `#[allow(unsafe_code)]`
+/// (`docs/constraints-and-limitations.md`, *Audited unsafe FFI*).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
+    use std::mem::MaybeUninit;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    use rustix::event::kqueue::{kevent, kqueue, Event, EventFilter, EventFlags};
+
+    let kq = match kqueue() {
+        Ok(kq) => kq,
+        Err(error) => return error != rustix::io::Errno::INTR,
+    };
+    let change = [Event::new(
+        EventFilter::Read(stream.as_fd().as_raw_fd()),
+        EventFlags::ADD | EventFlags::ONESHOT,
+        std::ptr::null_mut(),
+    )];
+    let mut out = [MaybeUninit::<Event>::uninit(); 1];
+    // SAFETY: `kevent` requires every file descriptor named in `change` to remain valid
+    // for the lifetime of `kq`. `stream` is borrowed via `AsFd` for this whole call, and
+    // `kq` is a local `OwnedFd` dropped before `is_closed` returns.
+    match unsafe { kevent(&kq, &change, &mut out, Some(Duration::ZERO)) } {
+        Ok((ready, _)) => ready.iter().any(|event| {
+            event
+                .flags()
+                .intersects(EventFlags::EOF | EventFlags::ERROR)
+        }),
         Err(error) => error != rustix::io::Errno::INTR,
     }
 }
@@ -817,13 +857,25 @@ mod tests {
         }
     }
 
-    /// The end of the channel is seen also behind words nobody read.
+    /// The end of the channel is seen also behind words nobody read, without reading them.
     #[test]
     fn a_closed_channel_is_seen_behind_what_was_written_last() {
-        use std::io::Write as _;
-        let (ours, mut keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::io::{Read as _, Write as _};
+        let (mut ours, mut keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(!super::is_closed(&ours));
         keeperds.write_all(b"{}\n").unwrap();
+        assert!(!super::is_closed(&ours));
+        drop(keeperds);
+        assert!(super::is_closed(&ours));
+        let mut unread = Vec::new();
+        ours.read_to_end(&mut unread).unwrap();
+        assert_eq!(unread, b"{}\n");
+    }
+
+    /// An empty closed channel is seen at once.
+    #[test]
+    fn an_empty_closed_channel_is_seen() {
+        let (ours, keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
         assert!(!super::is_closed(&ours));
         drop(keeperds);
         assert!(super::is_closed(&ours));
