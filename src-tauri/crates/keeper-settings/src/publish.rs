@@ -669,9 +669,14 @@ mod waiting_io {
     }
 
     #[cfg(unix)]
-    fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
+    fn check_dir_mode(dir: &Path, follow_leaf: bool) -> Result<bool, SettingsError> {
         use keeper_ports::sealed::{open_folder, LinkedFolder};
-        match open_folder(dir, LinkedFolder::Followed) {
+        let linked = if follow_leaf {
+            LinkedFolder::Followed
+        } else {
+            LinkedFolder::Refused
+        };
+        match open_folder(dir, linked) {
             Ok(Some(_)) => Ok(true),
             Ok(None) => Ok(false),
             Err(error) => Err(waiting_error(&error)),
@@ -679,7 +684,17 @@ mod waiting_io {
     }
 
     #[cfg(not(unix))]
-    fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
+    fn check_dir_mode(dir: &Path, follow_leaf: bool) -> Result<bool, SettingsError> {
+        if !follow_leaf {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SettingsError::Table(
+                        "refusing to delete through a symbolic link waiting folder".to_owned(),
+                    ));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
         match std::fs::metadata(dir) {
             Ok(meta) if meta.is_dir() => {
                 let _ = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;
@@ -716,6 +731,10 @@ mod waiting_io {
             }
             Err(error) => Err(waiting_error(&error)),
         }
+    }
+
+    fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
+        check_dir_mode(dir, true)
     }
 
     fn has_sealed_companion(path: &Path) -> Result<bool, SettingsError> {
@@ -901,7 +920,9 @@ mod waiting_io {
 
     pub(super) fn drop_dir(dir: &Path) -> Result<(), SettingsError> {
         let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        if !check_dir(dir)? {
+        // Never follow a symlinked waiting directory during cleanup so files
+        // outside `<data_dir>` cannot be deleted through a linked folder.
+        if !check_dir_mode(dir, false)? {
             return Ok(());
         }
         let entries = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;

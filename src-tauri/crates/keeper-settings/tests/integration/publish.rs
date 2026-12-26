@@ -681,6 +681,30 @@ fn corrupt_sealed_and_unreadable_waiting_files_fail_closed_and_stay_untouched() 
         assert!(drop_waiting(&unlistable).is_err());
         std::fs::set_permissions(&unlistable, std::fs::Permissions::from_mode(0o700))
             .expect("restore 0700");
+
+        // Symlinked waiting directory must be refused by `drop_waiting` so it
+        // cannot delete valid files outside the waiting directory.
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+        let outside_waiting = outside_dir.path().join("drive-card.toml.json");
+        std::fs::write(
+            &outside_waiting,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed outside waiting file");
+        let linked_waiting = parent_tmp.path().join("linked-waiting");
+        symlink(outside_dir.path(), &linked_waiting).expect("symlink waiting dir");
+        assert!(
+            drop_waiting(&linked_waiting).is_err(),
+            "drop_waiting must refuse a symlinked waiting directory"
+        );
+        assert!(
+            outside_waiting.exists(),
+            "drop_waiting must not delete files inside a symlink target"
+        );
+        assert!(std::fs::symlink_metadata(&linked_waiting)
+            .expect("symlink untouched")
+            .file_type()
+            .is_symlink());
     }
 
     // 6. Valid waiting file is cleanly removed by `drop_waiting`.

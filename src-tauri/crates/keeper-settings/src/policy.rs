@@ -896,7 +896,10 @@ fn is_secret_material(key: &str, value: Option<&str>) -> bool {
 }
 
 fn is_address_or_offer(key: &str, category: KeyCategory) -> bool {
-    if matches!(category, KeyCategory::Offer | KeyCategory::DriveRoles) {
+    if matches!(
+        category,
+        KeyCategory::Offer | KeyCategory::DriveRoles | KeyCategory::ManagedProtocol
+    ) {
         return true;
     }
     let bare = key.strip_prefix("pin:").unwrap_or(key);
@@ -1356,6 +1359,7 @@ pub fn diff_with_context(
                         bare,
                         is_pin: is_pin_slot,
                         category,
+                        account_synced: matches!(account_state, AccountState::Synced),
                         local_val,
                         remote_val,
                         remote_is_blob,
@@ -1402,6 +1406,7 @@ struct EvalInput<'a> {
     bare: &'a str,
     is_pin: bool,
     category: KeyCategory,
+    account_synced: bool,
     local_val: Option<&'a str>,
     remote_val: Option<&'a str>,
     remote_is_blob: bool,
@@ -1434,6 +1439,29 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
         if !is_valid_shape_literal(inp.bare, remote) {
             return (DiffOutcome::Refused, MALFORMED_VALUE_REFUSAL.to_owned());
         }
+    }
+
+    // 2.5. When account state is unknown/unpulled (`UnknownNotSynced`), never
+    //      emit actionable sync decisions (`WouldDeleteLocally`,
+    //      `WouldApplyFromAccount`, `WouldPushToAccount`, `WouldDeleteOnAccount`):
+    //      missing account records do not prove a remote deletion.
+    if !inp.account_synced {
+        return match (inp.local_val, inp.remote_val) {
+            (None, None) => (
+                DiffOutcome::Unchanged,
+                "Absent locally; account state is unknown (not synced).".to_owned(),
+            ),
+            (Some(_), None) if inp.base_val.is_none() && !inp.in_pending_set => (
+                DiffOutcome::LocalOnlyUnpublished,
+                "Set locally; account state is unknown (not synced) until settings_owner has pulled."
+                    .to_owned(),
+            ),
+            _ => (
+                DiffOutcome::ConflictNeedsChoice,
+                "Account state is unknown (not synced); cannot plan apply, push, or deletion until settings_owner has pulled."
+                    .to_owned(),
+            ),
+        };
     }
 
     // 3. Pin records (`*/pin:<bare>`, `<device>/pin:<bare>`): compared against
@@ -1966,6 +1994,10 @@ mod tests {
                 "offer:matrix:@alice:matrix.example.test",
                 r#"{"homeserver":"https://matrix.example.test"}"#,
             ),
+            person_record(
+                "drives.retired",
+                r#"[{"drive":"private-vault","device":"01JDEV999","remote":"/Users/alice/PrivateVault"}]"#,
+            ),
             person_record("favorites_collapsed", "true\r\nFAKE_LINE\x1b[31mRED"),
         ];
 
@@ -1991,6 +2023,9 @@ mod tests {
                     "@alice:matrix.example.test",
                     "files.example.test",
                     "matrix.example.test",
+                    "private-vault",
+                    "01JDEV999",
+                    "/Users/alice/PrivateVault",
                 ] {
                     assert!(
                         !table.contains(strict_hidden) && !json_out.contains(strict_hidden),
@@ -2421,5 +2456,75 @@ mod tests {
             .expect("wrong-scope entry");
         assert_eq!(git.outcome, DiffOutcome::Refused);
         assert_eq!(git.reason, WRONG_SCOPE_REFUSAL);
+    }
+
+    /// S1: `UnknownNotSynced` must NEVER produce actionable sync decisions
+    /// (`WouldDeleteLocally`, `WouldApplyFromAccount`, `WouldPushToAccount`,
+    /// `WouldDeleteOnAccount`), even when a matching `synced_base` or pending
+    /// local edit exists.
+    #[test]
+    fn unknown_account_state_never_produces_actionable_decisions() {
+        let mut local = LocalSnapshot {
+            device_id: Some("01JDEV".to_owned()),
+            moved: true,
+            ..LocalSnapshot::default()
+        };
+        // Matching synced_base that would look like a remote deletion if synced:
+        local
+            .keeper_settings
+            .insert("favorites_collapsed".to_owned(), "true".to_owned());
+        local
+            .synced_base
+            .insert("favorites_collapsed".to_owned(), "true".to_owned());
+        // Pending local edit that would look like WouldPushToAccount if synced:
+        local
+            .keeper_settings
+            .insert("sync.list_folded".to_owned(), "20".to_owned());
+        local.pending_changed.insert("sync.list_folded".to_owned());
+        // Local-only key without base or pending:
+        local
+            .keeper_settings
+            .insert("ui.start_view".to_owned(), "river".to_owned());
+
+        let report = diff_with_context(
+            &local,
+            &[person_record("notify.dnd_global", "1")],
+            AccountState::UnknownNotSynced("settings_owner not pulled".to_owned()),
+            None,
+            FirstSyncPolicy::AccountWinsAll,
+            RedactionMode::Strict,
+        );
+        for entry in &report.entries {
+            assert!(
+                !matches!(
+                    entry.outcome,
+                    DiffOutcome::WouldDeleteLocally
+                        | DiffOutcome::WouldApplyFromAccount
+                        | DiffOutcome::WouldPushToAccount
+                        | DiffOutcome::WouldDeleteOnAccount
+                ),
+                "UnknownNotSynced must not emit actionable outcome for {}: {:?}",
+                entry.key,
+                entry.outcome
+            );
+        }
+        let by_key: BTreeMap<&str, &DiffOutcome> = report
+            .entries
+            .iter()
+            .map(|e| (e.key.as_str(), &e.outcome))
+            .collect();
+        assert_eq!(
+            by_key["favorites_collapsed"],
+            &DiffOutcome::ConflictNeedsChoice
+        );
+        assert_eq!(
+            by_key["sync.list_folded"],
+            &DiffOutcome::ConflictNeedsChoice
+        );
+        assert_eq!(
+            by_key["notify.dnd_global"],
+            &DiffOutcome::ConflictNeedsChoice
+        );
+        assert_eq!(by_key["ui.start_view"], &DiffOutcome::LocalOnlyUnpublished);
     }
 }

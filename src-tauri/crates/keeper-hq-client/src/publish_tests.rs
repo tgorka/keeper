@@ -29,6 +29,8 @@ struct Server {
     online: AtomicBool,
     /// A domain whose directory unit was never pulled on this device.
     not_pulled: Mutex<Option<&'static str>>,
+    /// A domain whose `Opener::open` fails (for simultaneous-departure error tests).
+    fail_open: Mutex<Option<&'static str>>,
     /// The replicas opened last, by domain.
     open: Mutex<BTreeMap<String, Arc<HubReplica>>>,
 }
@@ -39,6 +41,7 @@ impl Server {
             hubs: domains.iter().map(|name| (*name, Hub::new())).collect(),
             online: AtomicBool::new(true),
             not_pulled: Mutex::default(),
+            fail_open: Mutex::default(),
             open: Mutex::default(),
         })
     }
@@ -76,6 +79,11 @@ impl Opener for Server {
     /// The device's copy as it last synced, its link live only when the
     /// server is online and the replica was opened with one.
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, keeper_ports::ReplicaError> {
+        if *lock(&self.fail_open) == Some(spec.database.as_str()) {
+            return Err(keeper_ports::ReplicaError::Client(
+                "simulated open failure".to_owned(),
+            ));
+        }
         let hub = self.hubs.get(spec.database.as_str()).cloned();
         let replica = hub
             .unwrap_or_default()
@@ -743,4 +751,56 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             .expect("forget succeeds once clean");
         restarted.shutdown().await;
     }
+
+    // 4. Simultaneous departure + `open_all` failure on another domain must
+    //    STILL persist the departed domain's `kept = true` state so an offline
+    //    restart does not reopen it.
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive", "extra"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    until("crew links", || linked(&hq, "crew")).await;
+
+    let address = ServerUrl::parse("https://hq.example.org")
+        .expect("parses")
+        .expect("an address");
+    let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+    std::fs::create_dir_all(&crew_waiting).expect("mkdir waiting");
+    let sealed = crew_waiting.join("drive-card.toml.json.kseal");
+    std::fs::write(&sealed, b"sealed-waiting").expect("seed sealed");
+
+    *lock(&server.fail_open) = Some("extra");
+    let mut next_entries: Vec<DomainEntry> = hers()
+        .into_iter()
+        .filter(|entry| entry.name != "crew")
+        .collect();
+    next_entries.push(entry("extra", Group));
+    assert!(
+        hq.apply_discovery(generation(&hq), Ok(described(&next_entries)))
+            .await
+            .is_err(),
+        "open_all failure for extra should propagate"
+    );
+    assert!(
+        hq.domains().borrow().is_kept("crew"),
+        "departed crew must be recorded as kept even when open_all fails for extra"
+    );
+    hq.shutdown().await;
+    *lock(&server.fail_open) = None;
+    server.online.store(false, Ordering::SeqCst);
+    let restarted = device(&world, &server, None).await;
+    assert!(
+        !restarted
+            .status()
+            .borrow()
+            .databases
+            .iter()
+            .any(|db| db.name == "crew"),
+        "offline restart must not reopen crew after simultaneous open_all failure"
+    );
+    assert_eq!(
+        std::fs::read(&sealed).expect("sealed file untouched"),
+        b"sealed-waiting"
+    );
+    restarted.shutdown().await;
 }

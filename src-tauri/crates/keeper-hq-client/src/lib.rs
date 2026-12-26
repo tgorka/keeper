@@ -1634,6 +1634,37 @@ impl Hq {
             }
             left.push((name.clone(), unsent));
         }
+        // Record departed domains and persist `domains.json` BEFORE `open_all`
+        // so a simultaneous error opening another domain can never leave a
+        // departed domain's retained replica unrecorded and eligible for
+        // offline reopening on restart.
+        if !left.is_empty() {
+            let left_at = sessions::now_ms();
+            {
+                let mut inner = lock(&self.inner);
+                if inner.generation != generation {
+                    return Ok(());
+                }
+                for (name, unsent) in &left {
+                    inner.dbs.retain(|db| db.name != *name);
+                    inner.refusals.remove(name);
+                    inner.stores.remove(name);
+                    inner.domains.leave(name, *unsent, left_at);
+                }
+            }
+            // A settings document still waiting for a domain the person left is
+            // not theirs to publish, not even when they are let in again. Once
+            // the domain is off the list, no Save can add another.
+            for (name, _) in &left {
+                self.drop_waiting_settings(&databases::settings_waiting(
+                    &data_dir,
+                    &server,
+                    name,
+                    &pairing.actor_id,
+                ));
+            }
+            self.publish();
+        }
         // A domain the person rejoined serves files again; clear any left marker
         // from an earlier departure before readers check it (119.1).
         if !authorization.removed {
@@ -1677,13 +1708,6 @@ impl Hq {
                 }
                 return Ok(());
             }
-            let left_at = sessions::now_ms();
-            for (name, unsent) in &left {
-                inner.dbs.retain(|db| db.name != *name);
-                inner.refusals.remove(name);
-                inner.stores.remove(name);
-                inner.domains.leave(name, *unsent, left_at);
-            }
             for ((name, linked), replica) in reopen.into_iter().zip(opened) {
                 inner.dbs.retain(|db| db.name != name);
                 let task = self.watch_replica(Some(name.clone()), &replica, generation);
@@ -1722,17 +1746,6 @@ impl Hq {
             }
             stale
         };
-        // A settings document still waiting for a domain the person left is
-        // not theirs to publish, not even when they are let in again. Once
-        // the domain is off the list, no Save can add another.
-        for (name, _) in &left {
-            self.drop_waiting_settings(&databases::settings_waiting(
-                &data_dir,
-                &server,
-                name,
-                &pairing.actor_id,
-            ));
-        }
         drop(stale_contact);
         self.publish();
         if authorization.removed {
