@@ -11,6 +11,7 @@ import { createPageModel } from "@/lib/keeperbook/page-model";
 import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
 import { lineOfElement } from "@/lib/keeperbook/session/page-lines";
 import type { InkName, PageDoc, PageTemplate, StrokeElement } from "@/lib/keeperbook/types";
+import { lakeAtNoon, northRidge } from "./keeperbook-handwriting";
 import {
   entryName,
   mapStrings,
@@ -62,11 +63,15 @@ function written(
   title: string,
   template: PageTemplate,
   words: string,
-  lines: number,
+  lines: number | ((bands: PageDoc["bands"], newId: () => string) => StrokeElement[]),
 ): string {
   const newId = idsOf(entryId);
   const model = createPageModel(newPageText({ title, template }, newId));
   const { bands } = model.doc;
+  if (typeof lines === "function") {
+    model.apply({ kind: "add", elements: lines(bands, newId) });
+    return model.text;
+  }
   model.apply({
     kind: "add",
     elements: [
@@ -101,9 +106,9 @@ function seed(): void {
   for (const folder of ["wiki", BOOKS]) drive.folders.add(folder);
   if (how === "empty") return;
   for (const book of ["Fieldwork", "Meetings"]) drive.folders.add(`${BOOKS}/${book}`);
-  const pages: [string, string, PageTemplate, string, number][] = [
-    ["kb-north", "Fieldwork/North ridge", "dots", "North ridge, the way up", 9],
-    ["kb-lake", "Fieldwork/Lake at noon", "ruled", "What the lake looked like at noon", 5],
+  const pages: [string, string, PageTemplate, string, Parameters<typeof written>[4]][] = [
+    ["kb-north", "Fieldwork/North ridge", "dots", "", northRidge],
+    ["kb-lake", "Fieldwork/Lake at noon", "ruled", "", lakeAtNoon],
     ["kb-week", "Meetings/Week 52", "meeting", "Week 52", 4],
     ["kb-plan", "Meetings/Plan on the board", "board", "The plan", 12],
   ];
