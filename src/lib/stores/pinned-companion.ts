@@ -100,8 +100,9 @@ async function openPinned(prompt: string | undefined, opening: CompanionOpening)
   const where = opening.where ?? companionWhere();
   const pinned = where === "here" ? await ensurePinnedCompanion() : null;
   if (pinned === null) {
-    if (opening.where !== undefined) choosePlace(opening.where);
-    return await companionOpenPinned(prompt);
+    const opened = await companionOpenPinned(prompt);
+    if (opened && opening.where !== undefined) choosePlace(opening.where);
+    return opened;
   }
   const { threadId, environmentId } = pinned;
   return await openCompanion(

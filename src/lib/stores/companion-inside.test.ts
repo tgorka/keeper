@@ -22,6 +22,7 @@ import { primaryViewStore, RIVER_VIEW } from "./primary-view";
 const last = <T>(all: readonly T[]): T | undefined => all[all.length - 1];
 let fake: InsideFake;
 let windows: { command: string; input: unknown }[];
+let refuseWindow = false;
 let stop = () => {};
 const state = () => companionInsideStore.getState();
 const view = () => primaryViewStore.getState().view;
@@ -41,6 +42,14 @@ const shell = (options?: Parameters<typeof insideFake>[1]) => {
       const input = (payload ?? {}) as Record<string, unknown>;
       if (command in fake.handlers) return fake.handlers[command](input);
       if (command.startsWith("companion_open")) {
+        if (refuseWindow) {
+          return Promise.reject({
+            code: "UNAVAILABLE",
+            reason: "off",
+            message: "No.",
+            retryable: false,
+          });
+        }
         windows.push({ command, input });
         return true;
       }
@@ -58,6 +67,7 @@ const follow = async () => {
 beforeEach(() => {
   // biome-ignore lint/suspicious/noDocumentCookie: the jar is a test's own.
   document.cookie = "keeper_companion_view=; path=/; max-age=0";
+  refuseWindow = false;
   resetCompanionInsideForTest();
   primaryViewStore.setState({ view: RIVER_VIEW });
   has(true);
@@ -166,9 +176,37 @@ describe("going away and coming back", () => {
     await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
     expect(state().vm.threadId).toBe("t-1");
   });
+
+  it("hides that view also when it says something before it is asked", async () => {
+    await fake.handlers.companion_inside_open({ threadId: "t-1" });
+    await fake.handlers.companion_inside_place({ x: 9, y: 9, width: 9, height: 9, shown: true });
+    const answer = fake.handlers.companion_inside_state;
+    fake.handlers.companion_inside_state = async (input) => {
+      const vm = answer(input);
+      fake.say({ threadId: "t-2" });
+      await vi.waitFor(() => expect(state().vm.threadId).toBe("t-2"));
+      return vm;
+    };
+    await follow();
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
+    expect(state().vm.threadId).toBe("t-2");
+  });
 });
 
 describe("what goes wrong", () => {
+  it("keeps the place of the last one when the separate window did not open", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    fake.handlers.companion_inside_detach = () => false;
+    expect(await detachCompanion()).toBe(false);
+    expect(state().window).toBe(false);
+    refuseWindow = true;
+    await expect(openCompanion({ threadId: "t-2" }, { where: "window" })).rejects.toBeDefined();
+    expect(state().window).toBe(false);
+    await openCompanion({ threadId: "t-3" });
+    expect(fake.vm().threadId).toBe("t-3");
+  });
+
   it("keeps the sentence of a refusal and goes to the same place, with the draft, again", async () => {
     shell({ scene: "refused" });
     await follow();

@@ -5,6 +5,11 @@
  */
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@/lib/ipc/client";
+import type { CompanionInsideLeaveVm } from "@/lib/ipc/gen/CompanionInsideLeaveVm";
+import type { CompanionInsideState } from "@/lib/ipc/gen/CompanionInsideState";
+import type { CompanionInsideVm } from "@/lib/ipc/gen/CompanionInsideVm";
+
+export type { CompanionInsideLeaveVm, CompanionInsideVm };
 
 /** What the view goes to: `companion_open`'s own input rules. Nothing named: as it was. */
 export interface CompanionTarget {
@@ -16,17 +21,7 @@ export interface CompanionTarget {
   workflowQuestionId?: string;
 }
 
-const STATES = ["none", "starting", "ready", "failed"] as const;
-export type CompanionInsideState = (typeof STATES)[number];
-
-export interface CompanionInsideVm {
-  state: CompanionInsideState;
-  /** In keeper's own window, or the same live view in a window of its own. */
-  place: "inside" | "window";
-  threadId: string | null;
-  /** The one in T3's address, for this device's own server too. */
-  environmentId: string | null;
-}
+const STATES: readonly CompanionInsideState[] = ["none", "starting", "ready", "failed"];
 
 /** In CSS pixels of this page. `shown: false` hides the view and keeps its page. */
 export interface CompanionInsideRect {
@@ -41,13 +36,6 @@ export interface CompanionInsideRect {
 export const COMPANION_INSIDE_EVENT = "companion://inside";
 /** The person pressed a way out inside the view; this page has the focus already. */
 export const COMPANION_INSIDE_LEAVE_EVENT = "companion://inside-leave";
-
-export interface CompanionInsideLeave {
-  /** Shift+F6: to what stands before the view; F6 goes to what stands after it. */
-  back: boolean;
-  /** Shift+F11: the view is to be put away, too. */
-  shrink: boolean;
-}
 
 export const NO_VIEW: CompanionInsideVm = {
   state: "none",
@@ -101,7 +89,7 @@ export async function companionInsideState(): Promise<CompanionInsideVm> {
 /** Hear every change of the view, and the way out of it; resolves with an unlisten function. */
 export async function listenCompanionInside(
   onChange: (vm: CompanionInsideVm) => void,
-  onLeave: (leave: CompanionInsideLeave) => void,
+  onLeave: (leave: CompanionInsideLeaveVm) => void,
 ): Promise<() => void> {
   const offChange = await listen<unknown>(COMPANION_INSIDE_EVENT, ({ payload }) =>
     onChange(vmOf(payload)),
@@ -109,7 +97,7 @@ export async function listenCompanionInside(
   try {
     const offLeave = await listen<unknown>(COMPANION_INSIDE_LEAVE_EVENT, ({ payload }) => {
       const said = (typeof payload === "object" && payload !== null ? payload : {}) as Partial<
-        Record<keyof CompanionInsideLeave, unknown>
+        Record<keyof CompanionInsideLeaveVm, unknown>
       >;
       onLeave({ back: said.back === true, shrink: said.shrink === true });
     });

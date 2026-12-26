@@ -2,11 +2,12 @@
  * The home mirror (makidrive home, E01-REQ-04, INV-3): the hidden views, and leaving one whoever
  * set it, in the same step.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { hiddenViews, homeSettled, homeStore } from "@/lib/stores/home";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, primaryViewStore } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm, noOrganisation } from "@/test/home-vm";
 
@@ -123,5 +124,29 @@ describe("homeSettled", () => {
       await waiting;
       await homeSettled();
     }
+  });
+});
+
+describe("the companion's own view, which no module contributes (D-120)", () => {
+  const stands = (companionInside: boolean) => {
+    resetCompanionInsideForTest({ main: true });
+    capabilitiesStore
+      .getState()
+      .applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true, companionInside } as never);
+  };
+  afterEach(() => resetCompanionInsideForTest());
+
+  it("stands with Chats hidden while the shell can lay its client, and is left when it cannot", () => {
+    stands(true);
+    hide("inbox");
+    setView("notes");
+    setView(COMPANION_VIEW);
+    expect(view()).toBe(COMPANION_VIEW);
+    setView("inbox");
+    expect(view()).toBe(COMPANION_VIEW);
+    stands(false);
+    expect(view()).not.toBe(COMPANION_VIEW);
+    setView(COMPANION_VIEW);
+    expect(view()).not.toBe(COMPANION_VIEW);
   });
 });

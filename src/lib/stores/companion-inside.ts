@@ -28,11 +28,15 @@ import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
 import { hiddenViews } from "@/lib/stores/hidden-views";
-import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  COMPANION_VIEW,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
-/** The shell's own view: no module contributes it, and the menu does not list it. */
-export const COMPANION_VIEW = "companion" as PrimaryView;
+export { COMPANION_VIEW };
 
 export type CompanionWhere = "here" | "window";
 
@@ -121,6 +125,16 @@ export function choosePlace(where: CompanionWhere): void {
   if (opensHere()) keep({ window: where === "window" });
 }
 
+/**
+ * Whether the person is in the client, for all this page can tell: the focus of a native view is none of
+ * the page's. Whoever would interrupt somebody typing waits then, too.
+ */
+export const inClient = (): boolean => {
+  const { state, place } = getState().vm;
+  const stands = place === "inside" && (state === "ready" || state === "starting");
+  return stands && primaryViewStore.getState().view === COMPANION_VIEW;
+};
+
 /** The place a press may choose instead; `null` where there is only the separate window. */
 export function useOtherPlace(): CompanionWhere | null {
   const here = useOpensHere();
@@ -162,6 +176,8 @@ async function goInside(target: CompanionTarget, enters: boolean): Promise<boole
     enters: named && enters,
     ...(named ? { last: target } : {}),
   });
+  // The list that covered the last one does not cover this.
+  donePicking();
   // Only now: a view that comes up with nothing on its way asks for the companion as it was.
   show();
   try {
@@ -201,8 +217,12 @@ export async function openCompanion(
   { where, enters = true }: CompanionOpening = {},
 ): Promise<boolean> {
   if (!opensHere()) return await companionOpen(target);
-  if (where !== undefined) choosePlace(where);
-  if (getState().window) return await companionOpen(target);
+  if ((where ?? companionWhere()) === "window") {
+    const opened = await companionOpen(target);
+    if (opened && where !== undefined) choosePlace(where);
+    return opened;
+  }
+  if (where !== undefined) choosePlace("here");
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
   if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
@@ -228,12 +248,16 @@ export function bringBack(): Promise<boolean> {
   );
 }
 
-/** The same conversation in a window of its own. The person chose it, so the next one opens there too. */
+/**
+ * The same conversation in a window of its own. The person chose it, so the next one opens there too: once
+ * it did, for a press on a row would else take the live conversation out of keeper.
+ */
 export async function detachCompanion(): Promise<boolean> {
   const { vm, last } = getState();
-  keep({ window: true });
-  if (vm.state === "none") return await companionOpen(last ?? {});
-  return await companionInsideDetach();
+  const opened =
+    vm.state === "none" ? await companionOpen(last ?? {}) : await companionInsideDetach();
+  if (opened) keep({ window: true });
+  return opened;
 }
 
 const goBackTo = (view: PrimaryView | null): void => {
@@ -246,7 +270,7 @@ const goBackTo = (view: PrimaryView | null): void => {
 /** To the map, which stands where it was left; the view is hidden and keeps its page. */
 export const leaveToAtlas = (): void => goBackTo(RIVER_VIEW);
 
-/** Put the companion away: back to exactly where the person came from. Its agents work on. */
+/** Put the companion away: back to the view the person came from. Its agents work on. */
 export const shrinkCompanion = (): void => goBackTo(getState().cameFrom);
 
 /** The companion again as it was, wherever its conversations open: the view says where that is. */
@@ -346,10 +370,10 @@ export function followCompanionInside(): () => void {
     }
     off = unlisten;
     const vm = await companionInsideState();
+    if (!live) return;
     // What was heard meanwhile is newer.
-    if (!live || heard) return;
-    setState({ vm });
-    if (vm.state !== "none" && primaryViewStore.getState().view !== COMPANION_VIEW) {
+    if (!heard) setState({ vm });
+    if (getState().vm.state !== "none" && primaryViewStore.getState().view !== COMPANION_VIEW) {
       await companionInsidePlace({ x: 0, y: 0, width: 0, height: 0, shown: false });
     }
   };
@@ -357,6 +381,7 @@ export function followCompanionInside(): () => void {
   const offKeys = followKeys();
   const offView = primaryViewStore.subscribe(({ view }, before) => {
     if (view === COMPANION_VIEW && before.view !== view) setState({ cameFrom: before.view });
+    if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
   });
   return () => {
     live = false;

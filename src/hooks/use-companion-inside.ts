@@ -5,6 +5,7 @@
  */
 import { useEffect } from "react";
 import { useMedia } from "@/hooks/use-media";
+import { underDialog } from "@/lib/chord";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
   canBeMade,
@@ -21,7 +22,16 @@ export function useCompanionInsideHere(): void {
     const unfollow = followCompanionInside();
     const both = (event: KeyboardEvent) => {
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
-      if (key !== "F11" || !shiftKey || altKey || ctrlKey || metaKey || isComposing) return;
+      if (
+        key !== "F11" ||
+        !shiftKey ||
+        altKey ||
+        ctrlKey ||
+        metaKey ||
+        isComposing ||
+        underDialog()
+      )
+        return;
       event.preventDefault();
       if (!repeat) toggleCompanion();
     };

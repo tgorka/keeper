@@ -8,7 +8,7 @@
  * `__keeperInside.say({state: "failed"})` and `.leave({shrink: true})` say what the shell would.
  */
 import type {
-  CompanionInsideLeave,
+  CompanionInsideLeaveVm,
   CompanionInsideRect,
   CompanionInsideVm,
   CompanionTarget,
@@ -27,7 +27,7 @@ export interface InsideFake {
   place(): CompanionInsideRect | null;
   focused(): boolean;
   say(change: Partial<CompanionInsideVm>): void;
-  leave(leave?: Partial<CompanionInsideLeave>): void;
+  leave(leave?: Partial<CompanionInsideLeaveVm>): void;
   handlers: Record<string, (input: Record<string, unknown>) => unknown>;
 }
 

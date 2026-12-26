@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
+import { AddAccountOverlay } from "@/components/auth/add-account-overlay";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { AppShell } from "@/components/layout/app-shell";
 import { AppToaster } from "@/components/layout/app-toaster";
@@ -32,7 +33,6 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
-import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
@@ -177,8 +177,6 @@ function App() {
   useA2uiSurfaces();
   const hydrated = useAccountsStore((s) => s.hydrated);
   const hasAccount = useAccountsStore((s) => s.accounts.length > 0);
-  const addAccountOpen = useAddAccountStore((s) => s.open);
-  const closeAddAccount = useAddAccountStore((s) => s.closeAddAccount);
   const reducedPlatform = useIsReducedCapabilityPlatform();
   const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
   const accountEntryOpen = useAccountStore((s) => s.entryOpen);
@@ -476,11 +474,7 @@ function App() {
     return (
       <>
         <AppShell />
-        {addAccountOpen && (
-          <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm">
-            <LoginScreen addMode onDone={closeAddAccount} />
-          </div>
-        )}
+        <AddAccountOverlay />
       </>
     );
   }
