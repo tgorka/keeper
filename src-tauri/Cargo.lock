@@ -5372,6 +5372,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-sealed"
+version = "0.14.4"
+dependencies = [
+ "keeper-ports",
+ "keeper-vault",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-search"
 version = "0.14.4"
 dependencies = [

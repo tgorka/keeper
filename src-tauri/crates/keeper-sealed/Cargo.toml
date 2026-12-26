@@ -1,0 +1,23 @@
+[package]
+name = "keeper-sealed"
+description = "The vault's side of the port of the small state files: sealed, or closed while keeper is locked. Only a program that installs it links it"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The port (`sealed`).
+keeper-ports = { path = "../keeper-ports" }
+# The keys and the sealed files.
+keeper-vault = { path = "../keeper-vault" }
+# The buffer that is wiped when an opened file is let go of. Already in the
+# lock. MIT OR Apache-2.0.
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }
