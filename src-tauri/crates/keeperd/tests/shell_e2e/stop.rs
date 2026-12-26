@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window as XWindow,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, KeyPressEvent,
+    Window as XWindow, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -375,6 +376,46 @@ impl Display {
         self.connection
             .send_event(false, window, EventMask::NO_EVENT, message)
             .unwrap();
+        self.connection.flush().unwrap();
+    }
+
+    /// Press the OK of the question `window`, by its letter.
+    fn accept(&self, window: XWindow) {
+        const ALT: u16 = 1 << 3;
+        let setup = self.connection.setup();
+        let (first, last) = (setup.min_keycode, setup.max_keycode);
+        let keys = self
+            .connection
+            .get_keyboard_mapping(first, last - first + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let each = usize::from(keys.keysyms_per_keycode);
+        let place = keys.keysyms.chunks(each).position(|one| one[0] == 0x6f);
+        let key = first + u8::try_from(place.expect("a key for o")).unwrap();
+        for (kind, mask) in [
+            (KEY_PRESS_EVENT, EventMask::KEY_PRESS),
+            (KEY_RELEASE_EVENT, EventMask::KEY_RELEASE),
+        ] {
+            let event = KeyPressEvent {
+                response_type: kind,
+                detail: key,
+                sequence: 0,
+                time: x11rb::CURRENT_TIME,
+                root: self.root,
+                event: window,
+                child: x11rb::NONE,
+                root_x: 1,
+                root_y: 1,
+                event_x: 1,
+                event_y: 1,
+                state: ALT.into(),
+                same_screen: true,
+            };
+            self.connection
+                .send_event(false, window, mask, event)
+                .unwrap();
+        }
         self.connection.flush().unwrap();
     }
 }
@@ -1011,8 +1052,51 @@ fn what_the_remembered_person_typed_early_is_theirs() {
     let mut rig = Rig::over(home, &keeper, &steps(&[typed(TYPED)]), None);
     rig.page("steps=done");
     works_here(&rig.home, Some((ANA, 1)));
+    // The page says nothing more: it is written because she is named, and a kill leaves it.
     let hers = || rig.kept() == [(Some(ANA.to_owned()), TYPED.to_owned())];
     assert!(until(Duration::from_secs(10), hers), "{:?}", rig.kept());
+    rig.shell.signal("KILL");
+    assert!(until(Duration::from_secs(5), || gone(rig.shell.0)));
+    rig.keeperd_ends();
+    let Rig { home, .. } = rig;
+    works_here(&home, None);
+    let mut rig = Rig::over(home, &keeper, &steps(&[]), None);
+    assert!(
+        !rig.page("kept=").contains(TYPED),
+        "nobody else is shown it"
+    );
+    rig.keeperd_ends();
+    rig.the_text_is_kept();
+}
+
+/// Two files of one name: one waits since an earlier run, the other is typed in now. She
+/// quits without saving. What she was asked about goes, and the other one stays.
+#[test]
+fn a_quit_without_saving_takes_only_what_it_asked_about() {
+    let Some(keeper) = keeper() else { return };
+    let mut rig = Rig::new(&keeper, &steps(&[typed(TYPED)]));
+    rig.page("steps=done");
+    rig.keeperd_ends();
+    let Rig { home, .. } = rig;
+    let other = json!({"do": "report", "seq": 5, "texts": [{
+        "id": "t-2", "version": 1, "domain": "alpha", "entryId": "e-2", "nodeId": "e-2",
+        "name": "plan.md", "text": "typed now", "baseText": "",
+    }]});
+    let mut rig = Rig::over(home, &keeper, &steps(&[other]), None);
+    rig.page("steps=done");
+    assert_eq!(rig.kept_words(), [TYPED, "typed now"]);
+    let display = Display::new();
+    for one in display.titled(rig.shell.0, "keeper") {
+        display.close(one);
+    }
+    let questions = || display.titled(rig.shell.0, "Quit keeper?");
+    assert!(until(Duration::from_secs(10), || !questions().is_empty()));
+    let accepted = || {
+        questions().into_iter().for_each(|one| display.accept(one));
+        gone(rig.shell.0)
+    };
+    assert!(until(Duration::from_secs(20), accepted), "she quits");
+    rig.the_text_is_kept();
     rig.keeperd_ends();
 }
 
