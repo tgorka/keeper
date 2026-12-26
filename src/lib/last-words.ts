@@ -2,8 +2,8 @@
  * keeper ends (`keeper/src/last_words.rs`): this page writes what still waits in it, the drafts of its
  * chats and its notes, and says when it is done. Rust waits for that for a while.
  *
- * Where nobody is asked, the texts of files nobody saved are handed over beside it. None of the two waits
- * for the other: a note that is slow keeps no text from the disk.
+ * Once keeper ends for certain, the texts of files nobody saved are handed over beside it. None of the two
+ * waits for the other: a note that is slow keeps no text from the disk.
  */
 import { draftsWritten, writeAllNow } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";

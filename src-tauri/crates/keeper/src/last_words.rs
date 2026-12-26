@@ -6,8 +6,8 @@
 //! names the window, from the webview, and gives the page its number: what a page says
 //! that is no more changes nothing.
 //!
-//! **The text of a file nobody saved** has no other place where keeper ends and asks
-//! nobody. The page hands it over then ([`window_end_keep`]), and it is put on the disk
+//! **The text of a file nobody saved** has no other place where keeper ends and nobody
+//! gave it up ([`give_up`]). The page hands it over then ([`window_end_keep`]), and it is put on the disk
 //! as a new file of its own in keeper's data directory ([`FOLDER`]), for this user alone.
 //! Nothing here reads, shows or removes one. Whose it is keeper does not know at that
 //! moment, and says so in it.
@@ -28,6 +28,9 @@ use crate::ipc::AppState;
 /// `<data directory>/unsaved-files/unknown-<ULID>.json`.
 const FOLDER: &str = "unsaved-files";
 
+/// The window whose unsaved files the question before a quit is about.
+const MAIN_WINDOW: &str = "main";
+
 /// How long the disk may take over the texts of one page. The recording is finished
 /// beside this and waits for none of it.
 const KEPT_WITHIN: Duration = Duration::from_secs(2);
@@ -40,7 +43,7 @@ pub struct EndingVm {
     // The page's own number, and that of this end: it answers with both.
     pub page: u32,
     pub token: u32,
-    // Nobody is asked, so the texts of files nobody saved are handed over.
+    // keeper ends for certain, so the texts of files nobody saved are handed over.
     pub keep: bool,
 }
 
@@ -99,6 +102,26 @@ fn opened(label: &str, hears: Hears) -> u32 {
     number
 }
 
+/// The names of the main window's files that the person quits without: the question named
+/// them, and that was the answer.
+static GIVEN_UP: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(desktop)]
+pub(crate) fn give_up(named: Vec<String>) {
+    *GIVEN_UP.lock().unwrap_or_else(PoisonError::into_inner) = named;
+}
+
+/// What of the `texts` of the window `label` nobody gave up. The question speaks of the
+/// main window's files alone.
+fn not_given_up(label: &str, texts: Vec<UnsavedText>) -> Vec<UnsavedText> {
+    if label != MAIN_WINDOW {
+        return texts;
+    }
+    let given_up = GIVEN_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_kept = |text: &UnsavedText| !given_up.contains(&text.name);
+    texts.into_iter().filter(is_kept).collect()
+}
+
 /// The page of the window that asks begins, and hears on `channel` that keeper ends. An
 /// earlier page of the window is no more.
 #[tauri::command]
@@ -109,7 +132,7 @@ pub fn window_end_follow(webview: tauri::Webview, channel: Channel<EndingVm>) ->
     )
 }
 
-/// The page hands over the texts nobody saved, once at each end that asks nobody.
+/// The page hands over the texts nobody saved, once at each end.
 /// Answers when they are on the disk, or their time is over.
 #[tauri::command]
 pub async fn window_end_keep(
@@ -119,7 +142,11 @@ pub async fn window_end_keep(
     token: u32,
     texts: Vec<UnsavedText>,
 ) -> Result<(), IpcError> {
-    if texts.is_empty() || !may_hand_over(webview.label(), page, token) {
+    if !may_hand_over(webview.label(), page, token) {
+        return Ok(());
+    }
+    let texts = not_given_up(webview.label(), texts);
+    if texts.is_empty() {
         return Ok(());
     }
     let dir = state
@@ -295,6 +322,27 @@ mod tests {
             "a page that is no more"
         );
         assert!(!may_hand_over("another", page, 3));
+    }
+
+    /// Dropped is only what the question named and the person answered: neither another
+    /// file of the main window nor one of the same name in another window.
+    #[test]
+    fn only_a_text_that_was_given_up_is_dropped() {
+        let texts = || {
+            let mut other = text("two");
+            other.name = "another.md".to_owned();
+            vec![text("one"), other]
+        };
+        let left = |label: &str| -> Vec<String> {
+            let left = not_given_up(label, texts());
+            left.into_iter().map(|one| one.text).collect()
+        };
+        let main = MAIN_WINDOW;
+        assert_eq!(left(main), ["one", "two"], "nobody was asked");
+        give_up(vec!["secret plan.md".to_owned()]);
+        assert_eq!(left(main), ["two"]);
+        assert_eq!(left("file-1"), ["one", "two"]);
+        give_up(Vec::new());
     }
 
     #[cfg(unix)]

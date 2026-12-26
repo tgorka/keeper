@@ -194,15 +194,16 @@ a systemd user unit, `keeperd.service` (the tarball's
   A script closes keeper by `SIGTERM` to the window, waits up to 15 seconds for that
   process to be gone, and stops `keeperd` after it; `systemctl --user stop keeperd`
   alone does both.
-- **The text of a file nobody saved** is put on the disk when the system ends keeper, or
-  a restart for an update does, since nobody is asked then: a new file for each text,
+- **The text of a file nobody saved** is put on the disk whenever keeper ends, unless a
+  person who quits was asked about that very file and quits without it (the question
+  speaks of the main window's files, not of another window's): a new file for each text,
   `~/.local/share/dev.tgorka.keeper/unsaved-files/unknown-<ULID>.json` (below
   `$XDG_DATA_HOME` where that is set, and on a Mac in
   `~/Library/Application Support/dev.tgorka.keeper/unsaved-files/`). keeper does not show these files,
   removes none, and does not know whose text one is (`"owner": null`); inside are the name
   of the file, its place in the drive, the text, and what the file held when the editing
   began. The folder is this user's alone, and whoever can read this account's files can
-  read them. A person's own quit asks first, as ever, and writes none.
+  read them. A Mac's own Quit and the end of its session leave no time for this.
 - `Environment=MALLOC_…`: glibc keeps freed memory for each thread, and
   keeperd's reading of a large drive's list of files left hundreds of megabytes
   that way. The three settings bound it (`docs/performance.md` § *keeperd's

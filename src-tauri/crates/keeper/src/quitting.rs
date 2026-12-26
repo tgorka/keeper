@@ -1,12 +1,14 @@
 //! How keeper ends on a desktop. Every end but a kill comes through here, once:
 //!
 //! 1. **The pages write what waits** ([`last_words::all_written`]): the composers' drafts
-//!    and the notes younger than their autosave's pause; where nobody is asked, the texts
-//!    of files nobody saved too.
+//!    and the notes younger than their autosave's pause; the last time, when keeper ends
+//!    for certain, the texts of files nobody saved too.
 //!    T3 Code's page inside keeper's window (AA/AD-2) writes late as well, and has its
 //!    time beside them.
 //! 2. **A person who quits is asked** about a recording under way and about what is
-//!    unsaved, and may stay. Nobody else is asked.
+//!    unsaved in the main window, and may stay. Nobody else is asked. Only a text that
+//!    the question named, and that the person gave up by the answer, is dropped: every
+//!    other one is put on the disk ([`last_words::give_up`]).
 //! 3. **What runs is put away** ([`put_away`]): the recording, the agent
 //!    panels, the search, the device program, the accounts, the sign-in's last answer.
 //! 4. The event loop is told to go.
@@ -25,7 +27,8 @@
 //!
 //! A restart for an update ([`window_relaunch`]) takes the same steps and asks nobody. A
 //! Mac's own Quit and the end of its session ask keeper nothing and come to the last
-//! event as they are: there the same is done at once ([`exiting`]).
+//! event as they are: there the same is done at once ([`exiting`]), but for the pages,
+//! which cannot say anything any more: they are heard on the thread that ends then.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -120,13 +123,13 @@ fn left_until(bound: Duration, stops_by: Option<Instant>) -> Duration {
     })
 }
 
-/// What becomes of the text of a file nobody saved.
+/// Whether keeper ends for certain, or a person may still stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Unsaved {
-    /// Nobody was asked: it is put on the disk ([`last_words`]).
-    Keep,
-    /// The person was asked, and quits without it.
-    Drop,
+enum Round {
+    /// They may: what a page has unsaved stays in it.
+    First,
+    /// The texts nobody saved are handed over ([`last_words`]).
+    Last,
 }
 
 /// The event loop is asked to go with `code`.
@@ -155,10 +158,10 @@ pub(crate) fn exit_requested(app: &AppHandle, code: Option<i32>, api: &tauri::Ex
 /// whoever came last would pay for the others. **All of them are waited for**, each for
 /// its own time: what is first done cuts nobody off, and a slow one delays nobody's work.
 /// Only then is put away what they write with ([`put_the_rest_away`]).
-async fn all_write(unsaved: Unsaved, also: impl std::future::Future<Output = ()>) {
+async fn all_write(round: Round, also: impl std::future::Future<Output = ()>) {
     let token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1;
     let within = left(WRITTEN_WITHIN);
-    let pages = last_words::all_written(token, unsaved == Unsaved::Keep, within);
+    let pages = last_words::all_written(token, round == Round::Last, within);
     // It has a shorter bound of its own (2 s), and this one where less is left.
     #[cfg(target_os = "linux")]
     let t3 = keeper_companion_host::companion_window::write_down();
@@ -206,7 +209,7 @@ async fn off<T: Send + 'static>(
 }
 
 async fn person_quits(app: AppHandle, code: i32) {
-    all_write(Unsaved::Drop, async {}).await;
+    all_write(Round::First, async {}).await;
     let looks = app.clone();
     let found = off("look", LOOKED_WITHIN, move || {
         ipc::is_recording(&looks.state::<AppState>())
@@ -214,9 +217,9 @@ async fn person_quits(app: AppHandle, code: i32) {
     .await;
     // One that does not answer is being started: that is a recording too.
     let recording = found.unwrap_or(true);
-    let Some(message) = window_launch::quit_confirm_message(recording) else {
+    let Some((message, named)) = window_launch::quit_confirm_message(recording) else {
         if go(&PHASE, &[Phase::Person], Phase::Ending) {
-            end(app, Unsaved::Drop, code).await;
+            end(app, code).await;
         }
         return;
     };
@@ -236,7 +239,8 @@ async fn person_quits(app: AppHandle, code: i32) {
                 // Nothing to go back to where the system ended keeper meanwhile.
                 go(&PHASE, &[Phase::Person], Phase::Open);
             } else if go(&PHASE, &[Phase::Person], Phase::Ending) {
-                tauri::async_runtime::spawn(end(answered, Unsaved::Drop, code));
+                last_words::give_up(named);
+                tauri::async_runtime::spawn(end(answered, code));
             }
         });
 }
@@ -264,7 +268,7 @@ pub(crate) fn by_system(app: &AppHandle, why: &'static str) {
     tauri::async_runtime::spawn(async move {
         // A person's quit that is carried out already goes on, by this deadline.
         if go(&PHASE, &[Phase::Open, Phase::Person], Phase::Ending) {
-            end(app, Unsaved::Keep, 0).await;
+            end(app, 0).await;
         }
     });
     if let Err(error) = armed {
@@ -297,8 +301,8 @@ fn kill_this_process() {
 }
 
 /// Put everything away and let the event loop go with `code`.
-async fn end(app: AppHandle, unsaved: Unsaved, code: i32) {
-    put_away(&app, unsaved).await;
+async fn end(app: AppHandle, code: i32) {
+    put_away(&app).await;
     if RESTARTS_SERVICE.load(Ordering::SeqCst) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         off("service", left(SERVICE_WITHIN), || {
@@ -314,8 +318,8 @@ async fn end(app: AppHandle, unsaved: Unsaved, code: i32) {
     }
 }
 
-async fn put_away(app: &AppHandle, unsaved: Unsaved) {
-    all_write(unsaved, ipc::finish_recording(app)).await;
+async fn put_away(app: &AppHandle) {
+    all_write(Round::Last, ipc::finish_recording(app)).await;
     put_the_rest_away(app).await;
 }
 
@@ -380,7 +384,7 @@ pub(crate) fn exiting(app: &AppHandle) {
 #[tauri::command]
 pub fn window_relaunch(app: AppHandle) {
     if go(&PHASE, &[Phase::Open], Phase::Ending) {
-        tauri::async_runtime::spawn(end(app, Unsaved::Keep, tauri::RESTART_EXIT_CODE));
+        tauri::async_runtime::spawn(end(app, tauri::RESTART_EXIT_CODE));
     }
 }
 
