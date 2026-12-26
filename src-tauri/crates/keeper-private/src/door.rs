@@ -1,0 +1,1008 @@
+//! Where a call from the socket meets a domain's rows and texts.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+    ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
+};
+use serde_json::{json, Map, Value};
+use tokio::sync::watch;
+
+use crate::hidden::{Hidden, Unread};
+use crate::judged::{Judgements, MOST};
+use crate::rows::{Rows, TABLES};
+use crate::sql::{self, Told};
+use crate::told::{all_ids, Sight};
+use crate::{let_in, Agreement};
+
+/// Reads texts of a domain's files, for judging them alone.
+pub trait Texts: Send + Sync {
+    /// The bytes of `content`, of the entry `entry`, when they are on this
+    /// device and at most `most`. Asks no server.
+    fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>>;
+    /// The same, brought here from the server.
+    fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>>;
+}
+
+/// An entry of a domain of a server.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub server: &'a str,
+    pub domain: &'a str,
+    pub entry: &'a str,
+}
+
+/// Of a composition without files: nothing can be read, so whatever can hold a
+/// tag stays unread.
+struct NoTexts;
+
+impl Texts for NoTexts {
+    fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+        None
+    }
+    fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// How long one call judges what is on this device.
+const LOOKS: Duration = Duration::from_millis(250);
+/// How many files one call has brought, how large they may be and how long it
+/// goes on starting another one.
+const FETCHES: usize = 4;
+const FETCH_MOST: u64 = 1024 * 1024;
+const FETCH_LOOKS: Duration = Duration::from_secs(2);
+/// How long nothing is asked for after the server gave nothing.
+const RESTS: Duration = Duration::from_secs(60);
+/// How long a text that was not on this device is not looked for again.
+const AWAY: Duration = Duration::from_secs(60);
+/// How often a statement is read again when the rows moved under it.
+const AGAIN: usize = 5;
+
+/// One reading of a domain's rows and what follows from it.
+struct Kept {
+    revision: Option<String>,
+    rows: Arc<Rows>,
+    judged: u64,
+    hidden: Arc<Hidden>,
+}
+
+type Held = Arc<Mutex<Option<Kept>>>;
+
+struct Inner {
+    judged: Judgements,
+    texts: Arc<dyn Texts>,
+    held: Mutex<HashMap<(String, String), Held>>,
+    away: Mutex<HashMap<String, Instant>>,
+    rests: Mutex<Option<Instant>>,
+    /// Notes a person let into one conversation. Nothing fills it
+    /// ([`crate::ONE_NOTE_FOR_ONE_CONVERSATION`]).
+    agreed: Vec<Agreement>,
+}
+
+type LesserMap = HashMap<(String, String), Arc<Lesser>>;
+
+/// Stands between whoever calls over the socket and the domains of this device.
+#[derive(Clone)]
+pub struct Door {
+    inner: Arc<Inner>,
+    /// The lesser replica of each domain, one for as long as its own is the same:
+    /// what is worked out over one is kept by which replica it is.
+    lesser: Arc<Mutex<LesserMap>>,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Door {
+    /// A door that keeps what each text said at `kept` and reads texts through
+    /// `texts`. Several share one, so that a text is judged once.
+    #[must_use]
+    pub fn new(kept: Option<&Path>, texts: Arc<dyn Texts>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                judged: Judgements::at(kept),
+                texts,
+                held: Mutex::default(),
+                away: Mutex::default(),
+                rests: Mutex::default(),
+                agreed: Vec::new(),
+            }),
+            lesser: Arc::default(),
+        }
+    }
+
+    /// The door of a composition that gave none: no text can be read, so no file
+    /// that can hold a tag is shown.
+    #[must_use]
+    pub fn unread() -> Self {
+        Self::new(None, Arc::new(NoTexts))
+    }
+
+    /// `source` without what is left out of its domain on `server`.
+    #[must_use]
+    pub fn source(&self, server: &str, source: &Source) -> Source {
+        let key = (server.to_owned(), source.database.clone());
+        let mut all = lock(&self.lesser);
+        let kept = all
+            .get(&key)
+            .filter(|kept| Arc::ptr_eq(&kept.inner, &source.replica));
+        let lesser = match kept {
+            Some(kept) => Arc::clone(kept),
+            None => {
+                let lesser = Arc::new(Lesser {
+                    inner: Arc::clone(&source.replica),
+                    door: Arc::clone(&self.inner),
+                    server: server.to_owned(),
+                    domain: source.database.clone(),
+                });
+                // What was kept of another replica of this name says nothing of it.
+                lock(&self.inner.held).remove(&key);
+                all.insert(key, Arc::clone(&lesser));
+                lesser
+            }
+        };
+        Source {
+            replica: lesser,
+            ..source.clone()
+        }
+    }
+
+    /// Whether `text`, wherever it was read, may go out: it has no mark, and that
+    /// can be told.
+    #[must_use]
+    pub fn open_text(&self, text: &str) -> bool {
+        let content = crate::judged::content_id(text.as_bytes());
+        let open = self.inner.judged.open(&content);
+        open.or_else(|| self.inner.judged.judge(&content, text.as_bytes())) == Some(true)
+    }
+
+    /// Whether `input` names something that is left out of `source`: an id, a
+    /// link, or a path with or without its drive. `changes` asks also for what
+    /// lies in a folder it names. A file it names that nobody has read is read
+    /// for this, from the server too.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn names(
+        &self,
+        server: &str,
+        source: &Source,
+        input: &Value,
+        changes: bool,
+    ) -> Result<bool, ReplicaError> {
+        let replica = source.replica.as_ref();
+        let mut hidden = self.inner.current(server, &source.database, replica)?;
+        let mut named = self.named(replica, &hidden, input, changes)?;
+        let waits: Vec<Unread> = hidden
+            .unread
+            .iter()
+            .filter(|unread| {
+                named.contains(&unread.entry) || self.is_node_of(&hidden, &named, unread)
+            })
+            .cloned()
+            .collect();
+        if !waits.is_empty()
+            && self
+                .inner
+                .bring(server, &source.database, &waits, MOST, waits.len())
+        {
+            hidden = self.inner.current(server, &source.database, replica)?;
+            named = self.named(replica, &hidden, input, changes)?;
+        }
+        named.retain(|id| !let_in(&self.inner.agreed, id, None));
+        Ok(!named.is_empty())
+    }
+
+    /// Whether a node was named, so that its unread file has to be read to tell.
+    fn is_node_of(&self, hidden: &Hidden, named: &HashSet<String>, unread: &Unread) -> bool {
+        let nodes = hidden.of_entry.get(&unread.entry);
+        nodes.is_some_and(|nodes| nodes.iter().any(|node| named.contains(node)))
+    }
+
+    /// What of `input` is left out.
+    fn named(
+        &self,
+        replica: &dyn Replica,
+        hidden: &Hidden,
+        input: &Value,
+        changes: bool,
+    ) -> Result<HashSet<String>, ReplicaError> {
+        let mut ids = HashSet::new();
+        all_ids(input, &mut ids);
+        let mut named = hidden_among(replica, hidden, &ids)?;
+        if changes {
+            named.extend(ids.into_iter().filter(|id| hidden.holding.contains(id)));
+        }
+        paths(input, &mut |drive, path| {
+            named.extend(hidden.at_path(drive, path).cloned());
+            if changes && hidden.below_path(drive, path) {
+                named.insert(path.to_owned());
+            }
+        });
+        Ok(named)
+    }
+
+    /// [`Door::names`] of a note of `drive` that `input` names by its `path`. The
+    /// notes of a vault are told by their paths below the vault's own folder, which
+    /// lies somewhere in the drive.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn names_note(
+        &self,
+        server: &str,
+        source: &Source,
+        drive: &str,
+        input: &Value,
+    ) -> Result<bool, ReplicaError> {
+        self.look(server, source, |sight| {
+            let path = input.get("path").and_then(Value::as_str);
+            path.is_some_and(|path| sight.hidden.ends_at(drive, path))
+        })
+    }
+
+    /// [`Door::without`] of an answer about the notes of a vault in `drive`.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn without_notes(
+        &self,
+        server: &str,
+        source: &Source,
+        drive: &str,
+        answer: Value,
+    ) -> Result<Option<Value>, ReplicaError> {
+        self.look(server, source, |sight| {
+            without_notes(&answer, &|path| sight.hidden.ends_at(drive, path))
+        })
+    }
+
+    /// Which of `notes`, paths below a folder of `drive`, are left out.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn notes_left_out(
+        &self,
+        server: &str,
+        source: &Source,
+        drive: &str,
+        notes: &[&str],
+    ) -> Result<HashSet<String>, ReplicaError> {
+        self.look(server, source, |sight| {
+            let left = notes
+                .iter()
+                .filter(|path| sight.hidden.ends_at(drive, path));
+            left.map(|path| (*path).to_owned()).collect()
+        })
+    }
+
+    /// `answer` without what in it says something of what is left out; `None`
+    /// when it is about that itself.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn without(
+        &self,
+        server: &str,
+        source: &Source,
+        answer: Value,
+    ) -> Result<Option<Value>, ReplicaError> {
+        self.look(server, source, |sight| sight.without(answer))
+    }
+
+    /// Whether nothing at all is left out of `source`: then what reads it whole
+    /// may run for anybody.
+    ///
+    /// # Errors
+    /// The rows could not be read.
+    pub fn leaves_out_nothing(&self, server: &str, source: &Source) -> Result<bool, ReplicaError> {
+        self.look(server, source, |sight| sight.hidden.nothing())
+    }
+
+    /// Whether `input` names a proposal or an event, by its id, that says something
+    /// of what is left out of `source`: who decides on one has to be the person.
+    ///
+    /// # Errors
+    /// The rows could not be read: then nobody knows.
+    pub fn names_a_change(
+        &self,
+        server: &str,
+        source: &Source,
+        input: &Value,
+    ) -> Result<bool, ReplicaError> {
+        let mut ids = HashSet::new();
+        all_ids(input, &mut ids);
+        let ids = json!(json!(ids).to_string());
+        let hidden = self
+            .inner
+            .current(server, &source.database, source.replica.as_ref())?;
+        let lesser = self.source(server, source);
+        for (table, id) in [
+            ("kg_proposals", "proposal_id"),
+            ("files_proposals", "proposal_id"),
+            ("kg_events", "id"),
+            ("files_events", "id"),
+        ] {
+            if !hidden.columns.contains_key(table) {
+                continue;
+            }
+            let sql = format!(
+                "SELECT count(*) AS many FROM {table} \
+                 WHERE {id} IN (SELECT value FROM json_each(?1))"
+            );
+            let count = |replica: &dyn Replica| -> Result<Option<i64>, ReplicaError> {
+                let rows = replica.query(&sql, std::slice::from_ref(&ids))?;
+                Ok(rows.first().and_then(|row| row.get("many")?.as_i64()))
+            };
+            if count(source.replica.as_ref())? != count(lesser.replica.as_ref())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// How many files of `source` are left out for want of having been read, in
+    /// `folder` or in all of it. For a folder a few of them are read first.
+    ///
+    /// # Errors
+    /// The rows could not be read.
+    pub fn unread_in(
+        &self,
+        server: &str,
+        source: &Source,
+        folder: Option<&str>,
+    ) -> Result<usize, ReplicaError> {
+        let replica = source.replica.as_ref();
+        let of = |hidden: &Hidden| -> Vec<Unread> {
+            let unread = hidden.unread.iter();
+            unread
+                .filter(|unread| folder.is_none() || unread.parent.as_deref() == folder)
+                .cloned()
+                .collect()
+        };
+        let mut unread = of(self
+            .inner
+            .current(server, &source.database, replica)?
+            .as_ref());
+        if folder.is_some()
+            && !unread.is_empty()
+            && self
+                .inner
+                .bring(server, &source.database, &unread, FETCH_MOST, FETCHES)
+        {
+            unread = of(self
+                .inner
+                .current(server, &source.database, replica)?
+                .as_ref());
+        }
+        Ok(unread.len())
+    }
+
+    /// Read what of `source` nobody has read yet, for at most `most` time: for what
+    /// goes over a whole drive again and again. How many are left.
+    ///
+    /// # Errors
+    /// The rows could not be read.
+    pub fn read_all(
+        &self,
+        server: &str,
+        source: &Source,
+        most: Duration,
+    ) -> Result<usize, ReplicaError> {
+        let (started, replica) = (Instant::now(), source.replica.as_ref());
+        loop {
+            let hidden = self.inner.current(server, &source.database, replica)?;
+            let waits: Vec<Unread> = hidden.unread.iter().take(FETCHES).cloned().collect();
+            let more = started.elapsed() < most;
+            if waits.is_empty()
+                || !more
+                || !self
+                    .inner
+                    .bring(server, &source.database, &waits, MOST, waits.len())
+            {
+                return Ok(hidden.unread.len());
+            }
+        }
+    }
+
+    /// Judge a few of `versions` of `entry` (a content and its size) that nobody
+    /// has judged, the first ones first.
+    pub fn read_versions(
+        &self,
+        server: &str,
+        domain: &str,
+        entry: &str,
+        versions: &[(String, u64)],
+    ) {
+        let waits: Vec<Unread> = versions
+            .iter()
+            .filter(|(content, _)| self.inner.judged.open(content).is_none())
+            .map(|(content, size)| Unread {
+                entry: entry.to_owned(),
+                parent: None,
+                content: content.clone(),
+                size: Some(*size),
+            })
+            .collect();
+        self.inner
+            .bring(server, domain, &waits, FETCH_MOST, FETCHES);
+    }
+
+    /// See with what is left out of `source` now.
+    fn look<T>(
+        &self,
+        server: &str,
+        source: &Source,
+        see: impl FnOnce(&Sight<'_>) -> T,
+    ) -> Result<T, ReplicaError> {
+        let hidden = self
+            .inner
+            .current(server, &source.database, source.replica.as_ref())?;
+        Ok(see(&Sight {
+            hidden: &hidden,
+            judged: &self.inner.judged,
+            also: HashSet::new(),
+            from_elsewhere: false,
+        }))
+    }
+}
+
+impl Inner {
+    /// What is left out of the rows as they are now, for what no statement
+    /// checks afterwards.
+    fn current(
+        &self,
+        server: &str,
+        domain: &str,
+        replica: &dyn Replica,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        let (_, now) = replica.query_at("SELECT 1 AS one", &[])?;
+        let moved = now != self.revision(server, domain);
+        self.hidden(server, domain, replica, moved)
+    }
+
+    /// The revision what is kept of the domain is of.
+    fn revision(&self, server: &str, domain: &str) -> Option<String> {
+        let held = self.held(server, domain);
+        let kept = lock(&held);
+        kept.as_ref().and_then(|kept| kept.revision.clone())
+    }
+
+    fn held(&self, server: &str, domain: &str) -> Held {
+        let key = (server.to_owned(), domain.to_owned());
+        Arc::clone(lock(&self.held).entry(key).or_default())
+    }
+
+    /// What is left out of the domain, as far as is known: kept until a statement
+    /// finds the rows moved on (`moved`), or a text was judged since.
+    fn hidden(
+        &self,
+        server: &str,
+        domain: &str,
+        replica: &dyn Replica,
+        moved: bool,
+    ) -> Result<Arc<Hidden>, ReplicaError> {
+        let held = self.held(server, domain);
+        let mut kept = lock(&held);
+        let judged = self.judged.moved();
+        // Where a replica does not tell its revision, nothing is kept.
+        let stands = kept
+            .as_ref()
+            .filter(|kept| kept.revision.is_some() && !moved);
+        if let Some(stands) = stands {
+            if stands.judged == judged {
+                return Ok(Arc::clone(&stands.hidden));
+            }
+        }
+        let (rows, revision) = match stands {
+            Some(stands) => (Arc::clone(&stands.rows), stands.revision.clone()),
+            None => {
+                let (rows, revision) = Rows::read(replica)?;
+                (Arc::new(rows), revision)
+            }
+        };
+        let mut hidden = Hidden::of(&rows, &self.judged);
+        if self.read_here(server, domain, &hidden.unread) {
+            hidden = Hidden::of(&rows, &self.judged);
+        }
+        let hidden = Arc::new(hidden);
+        *kept = Some(Kept {
+            revision,
+            rows,
+            judged: self.judged.moved(),
+            hidden: Arc::clone(&hidden),
+        });
+        Ok(hidden)
+    }
+
+    /// Judge what of `unread` is on this device, for a moment. Whether anything
+    /// was judged.
+    fn read_here(&self, server: &str, domain: &str, unread: &[Unread]) -> bool {
+        let started = Instant::now();
+        let mut judged = false;
+        for unread in unread {
+            if started.elapsed() > LOOKS {
+                break;
+            }
+            let looked = lock(&self.away).get(&unread.content).copied();
+            if looked.is_some_and(|at| at.elapsed() < AWAY) {
+                continue;
+            }
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            match self.texts.here(at, &unread.content, MOST) {
+                Some(bytes) => judged |= self.judged.judge(&unread.content, &bytes).is_some(),
+                None => {
+                    lock(&self.away).insert(unread.content.clone(), Instant::now());
+                }
+            }
+        }
+        judged
+    }
+
+    /// Judge up to `count` of `unread`, each brought from the server where it is
+    /// not here and at most `most` long. Whether anything was judged.
+    fn bring(
+        &self,
+        server: &str,
+        domain: &str,
+        unread: &[Unread],
+        most: u64,
+        count: usize,
+    ) -> bool {
+        let started = Instant::now();
+        let mut judged = false;
+        let few = unread
+            .iter()
+            .filter(|unread| unread.size.is_some_and(|size| size <= most))
+            .take(count);
+        for unread in few {
+            if started.elapsed() > FETCH_LOOKS {
+                break;
+            }
+            let at = At {
+                server,
+                domain,
+                entry: &unread.entry,
+            };
+            let mut bytes = self.texts.here(at, &unread.content, most);
+            if bytes.is_none() {
+                if lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
+                    break;
+                }
+                let size = unread.size.unwrap_or(most);
+                bytes = self.texts.fetch(at, &unread.content, size, most);
+                *lock(&self.rests) = bytes.is_none().then(Instant::now);
+            }
+            if let Some(bytes) = bytes {
+                judged |= self.judged.judge(&unread.content, &bytes).is_some();
+            }
+        }
+        judged
+    }
+}
+
+/// Whether a change puts the mark on something, or carries a text that has it.
+fn marks(value: &Value) -> bool {
+    use keeper_graph_protocol::private::{is_private, judge, Judged};
+    match value {
+        Value::String(text) => judge(text) == Judged::Private,
+        Value::Array(all) => all.iter().any(marks),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let tag = matches!(key.as_str(), "tag" | "tags" | "keeper:tag" | "text");
+            (tag && value.as_str().is_some_and(is_private))
+                || (tag
+                    && value
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(is_private)))
+                || marks(value)
+        }),
+        _ => false,
+    }
+}
+
+/// `answer` without the members of its lists whose `path` is `left` out; `None`
+/// when it is about such a one itself.
+fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> {
+    match answer {
+        Value::Array(all) => {
+            let kept = all.iter().filter_map(|value| without_notes(value, left));
+            Some(Value::Array(kept.collect()))
+        }
+        Value::Object(fields) => {
+            let path = fields.get("path").and_then(Value::as_str);
+            // A tag is called by its path, too, and has a count.
+            if path.is_some_and(left) && !fields.contains_key("count") {
+                return None;
+            }
+            let kept = fields
+                .iter()
+                .map(|(key, value)| Some((key.clone(), without_notes(value, left)?)));
+            Some(Value::Object(kept.collect::<Option<_>>()?))
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Every place `input` names, with its drive where it says one.
+fn paths(input: &Value, found: &mut impl FnMut(Option<&str>, &str)) {
+    match input {
+        Value::Array(all) => all.iter().for_each(|value| paths(value, found)),
+        Value::Object(fields) => {
+            let of = |key: &str| fields.get(key).and_then(Value::as_str);
+            for key in ["path", "folder"] {
+                if let Some(path) = of(key) {
+                    found(of("drive"), path);
+                }
+            }
+            if let Some(to) = of("to") {
+                found(of("to_drive").or_else(|| of("drive")), to);
+            }
+            if let (Some(drive), None, None) = (of("drive"), of("path"), of("folder")) {
+                found(Some(drive), "");
+            }
+            fields.values().for_each(|value| paths(value, found));
+        }
+        _ => {}
+    }
+}
+
+/// Those of `ids` that are left out: nodes, entries, and the relations and texts
+/// of the map that belong to such a node.
+fn hidden_among(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+    ids: &HashSet<String>,
+) -> Result<HashSet<String>, ReplicaError> {
+    let (known, other): (Vec<&String>, Vec<&String>) =
+        ids.iter().partition(|id| hidden.known.contains(*id));
+    let mut out: HashSet<String> = known
+        .into_iter()
+        .filter(|id| hidden.nodes.contains(*id) || hidden.entries.contains(*id))
+        .cloned()
+        .collect();
+    if hidden.nodes.is_empty() || other.is_empty() {
+        return Ok(out);
+    }
+    for (table, sides) in [
+        ("kg_edges", &["from_id", "to_id"][..]),
+        ("kg_contents", &["owner_node_id"][..]),
+    ] {
+        if !hidden.columns.contains_key(table) {
+            continue;
+        }
+        let rows = replica.query(
+            &format!(
+                "SELECT id, {} FROM {table} WHERE id IN (SELECT value FROM json_each(?1))",
+                sides.join(", ")
+            ),
+            &[json!(json!(other).to_string())],
+        )?;
+        for row in rows {
+            let of = |key: &str| row.get(key).and_then(Value::as_str);
+            let is_out = sides
+                .iter()
+                .filter_map(|side| of(side))
+                .any(|node| hidden.nodes.contains(node));
+            if let (true, Some(id)) = (is_out, of("id")) {
+                out.insert(id.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A replica that has only what may go out over the socket.
+struct Lesser {
+    inner: Arc<dyn Replica>,
+    door: Arc<Inner>,
+    server: String,
+    domain: String,
+}
+
+/// What some tables' statements need besides ([`Told`]), read when they do.
+struct Asked<'a> {
+    judged: &'a Judgements,
+    hidden: &'a Hidden,
+    replica: &'a dyn Replica,
+}
+
+impl Told for Asked<'_> {
+    fn open_contents(&self) -> Vec<String> {
+        self.judged.all_open()
+    }
+
+    fn telling_nothing(&self, table: &str) -> Vec<String> {
+        let columns = if table == "jobs" {
+            "id, input, result, note, error_sentence, effects"
+        } else {
+            "id, change"
+        };
+        let rows = match self
+            .replica
+            .query(&format!("SELECT {columns} FROM {table}"), &[])
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, table, "what these rows name is not known");
+                return Vec::new();
+            }
+        };
+        let sight = Sight {
+            hidden: self.hidden,
+            judged: self.judged,
+            also: HashSet::new(),
+            // A job names files alone; a proposal names what it would make, too.
+            from_elsewhere: table == "jobs",
+        };
+        rows.into_iter()
+            .filter_map(|mut row| {
+                let id = row.remove("id")?.as_str()?.to_owned();
+                let quiet = row.into_iter().all(|(_, value)| {
+                    let value = match value {
+                        Value::String(text) => {
+                            serde_json::from_str(&text).unwrap_or(Value::String(text))
+                        }
+                        value => value,
+                    };
+                    !sight.tells(&value) && !marks(&value)
+                });
+                quiet.then_some(id)
+            })
+            .collect()
+    }
+}
+
+fn moves() -> ReplicaError {
+    ReplicaError::Client("the rows here moved while they were read: try again".to_owned())
+}
+
+impl Lesser {
+    /// `sql` over the lesser tables of `hidden`.
+    fn over(&self, sql: &str, hidden: &Hidden) -> Result<String, ReplicaError> {
+        let asked = Asked {
+            judged: &self.door.judged,
+            hidden,
+            replica: self.inner.as_ref(),
+        };
+        sql::over(sql, hidden, &asked)
+            .ok_or_else(|| ReplicaError::Client("this statement is not one that reads".to_owned()))
+    }
+
+    /// Read `sql` through `read`, which answers with the revision its rows are
+    /// of, until that is the one what is left out was worked out for.
+    fn steady<T>(
+        &self,
+        sql: &str,
+        read: impl Fn(&str) -> Result<(T, Option<String>), ReplicaError>,
+    ) -> Result<T, ReplicaError> {
+        if !sql::concerns(sql) {
+            return read(sql).map(|(rows, _)| rows);
+        }
+        let mut moved = false;
+        for _ in 0..AGAIN {
+            let hidden =
+                self.door
+                    .hidden(&self.server, &self.domain, self.inner.as_ref(), moved)?;
+            let (rows, revision) = read(&self.over(sql, &hidden)?)?;
+            if revision.is_none() || revision == self.door.revision(&self.server, &self.domain) {
+                return Ok(rows);
+            }
+            moved = true;
+        }
+        Err(moves())
+    }
+}
+
+impl Replica for Lesser {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.steady(sql, |sql| self.inner.query_at(sql, params))
+    }
+
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.steady(sql, |sql| {
+            let covered = self.inner.query_covered(sql, params, base, units)?;
+            // Revisions only rise: the same one after it is the same one in it.
+            let (_, revision) = self.inner.query_at("SELECT 1 AS one", &[])?;
+            Ok((covered, revision))
+        })
+    }
+
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner
+            .commit_with_blobs_superseding(blobs, ops, earlier)
+    }
+
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.row_unheard(table, row_id)
+    }
+
+    /// The values of a refused commit are rows, too: none of a table that may be
+    /// the lesser one is told.
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        if TABLES.contains(&table) {
+            return Ok(Vec::new());
+        }
+        self.inner.refused_commits(table)
+    }
+
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+
+    /// What the server answers, without what is left out of the domain here.
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let rows = self.inner.remote_query(operation_id, params)?;
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        let hidden = self
+            .door
+            .current(&self.server, &self.domain, self.inner.as_ref())?;
+        let mut ids = HashSet::new();
+        for value in rows.iter().flat_map(Map::values) {
+            all_ids(value, &mut ids);
+        }
+        let sight = Sight {
+            hidden: &hidden,
+            judged: &self.door.judged,
+            also: hidden_among(self.inner.as_ref(), &hidden, &ids)?,
+            from_elsewhere: true,
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match sight.without(Value::Object(row)) {
+                Some(Value::Object(row)) => Some(row),
+                _ => None,
+            })
+            .collect())
+    }
+
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+
+    /// The rows here move when its own move, and when a text was judged.
+    fn state(&self) -> ReplicaState {
+        let state = self.inner.state();
+        let judged = self.door.judged.moved();
+        ReplicaState {
+            rows: state.rows.wrapping_add(judged),
+            ..state
+        }
+    }
+
+    fn lets_out(&self, change: &Value) -> bool {
+        let hidden = self
+            .door
+            .current(&self.server, &self.domain, self.inner.as_ref());
+        let tells = hidden.map(|hidden| {
+            let sight = Sight {
+                hidden: &hidden,
+                judged: &self.door.judged,
+                also: HashSet::new(),
+                from_elsewhere: false,
+            };
+            sight.tells(change) || marks(change)
+        });
+        tells.is_ok_and(|tells| !tells)
+    }
+
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}

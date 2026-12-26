@@ -1,0 +1,658 @@
+//! The door over the contract's own tables: whatever is asked of the lesser
+//! replica, nothing of a note that is left out is in the answer.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use keeper_ports::{Replica as _, Source};
+use keeper_testkit::tables::Tables;
+use serde_json::{json, Map, Value};
+
+use crate::judged::content_id;
+use crate::{At, Door, Texts};
+
+type Row = Map<String, Value>;
+
+/// The texts of this device and of the server, by content id.
+#[derive(Default)]
+struct Shelf {
+    here: Mutex<HashMap<String, Vec<u8>>>,
+    there: Mutex<HashMap<String, Vec<u8>>>,
+    fetched: AtomicUsize,
+}
+
+impl Texts for Shelf {
+    fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+        self.here.lock().expect("here").get(content).cloned()
+    }
+    fn fetch(&self, _: At<'_>, content: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+        self.fetched.fetch_add(1, Ordering::SeqCst);
+        self.there.lock().expect("there").get(content).cloned()
+    }
+}
+
+const DOMAIN: &str = "mine";
+const SERVER: &str = "https://hq.example";
+const OPEN: &str = "Words.\n";
+
+/// A ULID that ends in `name`, which has none of the letters one lacks.
+fn id(name: &str) -> String {
+    let name = name.to_ascii_uppercase().replace(['I', 'L', 'O', 'U'], "0");
+    format!("01J{}{name}", "0".repeat(23 - name.len()))
+}
+
+struct World {
+    tables: Arc<Tables>,
+    shelf: Arc<Shelf>,
+    door: Door,
+    source: Source,
+}
+
+impl World {
+    fn new() -> Self {
+        let (tables, shelf) = (Arc::new(Tables::new()), Arc::new(Shelf::default()));
+        let world = Self {
+            door: Door::new(None, shelf.clone()),
+            source: Source {
+                database: DOMAIN.to_owned(),
+                replica: tables.clone(),
+                actor: "ana".to_owned(),
+                client: "device".to_owned(),
+            },
+            tables,
+            shelf,
+        };
+        world.folder("root", "root", "notes");
+        world
+    }
+
+    fn lesser(&self) -> Source {
+        self.door.source(SERVER, &self.source)
+    }
+
+    fn folder(&self, name: &str, parent: &str, called: &str) {
+        self.tables.put(
+            "files_entries",
+            json!({"id": id(name), "parent_id": id(parent), "name": called, "kind": "dir",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+        );
+    }
+
+    /// The file `<name>.md` in `folder`, its text on this device when `here`.
+    fn file(&self, name: &str, folder: &str, text: &str, here: bool) {
+        self.named(name, &format!("{name}.md"), folder, text, here);
+    }
+
+    fn named(&self, name: &str, called: &str, folder: &str, text: &str, here: bool) {
+        let content = content_id(text.as_bytes());
+        self.tables.put(
+            "files_entries",
+            json!({"id": id(name), "parent_id": id(folder), "name": called, "kind": "file",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": content, "size": text.len()}),
+        );
+        let shelf = if here {
+            &self.shelf.here
+        } else {
+            &self.shelf.there
+        };
+        shelf
+            .lock()
+            .expect("shelf")
+            .insert(content, text.as_bytes().to_vec());
+    }
+
+    fn node(&self, name: &str, kind: &str, more: Value) {
+        let mut row = json!({"id": id(&format!("n{name}")), "graph": DOMAIN, "kind": kind,
+            "title": format!("title-{name}"), "description": format!("words-{name}"),
+            "properties": {}, "lifecycle": "active"});
+        let fields = row.as_object_mut().expect("a row");
+        fields.extend(more.as_object().expect("fields").clone());
+        self.tables.put("kg_nodes", row);
+    }
+
+    fn node_of(&self, name: &str, kind: &str) {
+        self.node(name, kind, json!({}));
+        self.tables.put(
+            "kg_file_refs",
+            json!({"entry_id": id(name), "graph": DOMAIN, "node_id": id(&format!("n{name}")),
+                "node_kind": kind}),
+        );
+    }
+
+    fn tag(&self, node: &str, tag: &str) {
+        let known = self
+            .tables
+            .query("SELECT id FROM kg_tags WHERE text = ?1", &[json!(tag)])
+            .expect("tags");
+        if known.is_empty() {
+            self.tables.put(
+                "kg_tags",
+                json!({"id": id(&format!("t{tag}")), "graph": DOMAIN, "text": tag}),
+            );
+        }
+        self.tables.put(
+            "kg_node_tags",
+            json!({"id": format!("{node}/{tag}"), "graph": DOMAIN, "node_id": id(&format!("n{node}")),
+                "tag_id": id(&format!("t{tag}"))}),
+        );
+    }
+
+    fn edge(&self, from: &str, to: &str, kind: &str) {
+        self.tables.put(
+            "kg_edges",
+            json!({"id": id(&format!("e{from}{to}")), "graph": DOMAIN,
+                "from_id": id(&format!("n{from}")), "to_id": id(&format!("n{to}")),
+                "type": kind, "properties": {}, "lifecycle": "active"}),
+        );
+    }
+
+    /// The five notes every table is looked through with.
+    fn five() -> Self {
+        let world = Self::new();
+        world.folder("folder", "root", "folder");
+        for (name, text, here) in [
+            ("props", "---\ntags: [private]\n---\nsecret-props\n", true),
+            ("text", "secret-text #private/a\n", true),
+            ("node", "secret-node\n", true),
+            ("unread", "secret-unread\n", false),
+            ("open", OPEN, true),
+        ] {
+            world.file(name, "folder", text, here);
+            world.node_of(name, "Resource");
+            world.tag(name, "work");
+            world.tag(name, &format!("only{name}"));
+        }
+        world.tag("node", "private");
+        world.node_of("folder", "Collection");
+        for name in ["props", "text", "node", "unread", "open"] {
+            world.edge("folder", name, "contains");
+            world.edge("open", name, "mentions");
+        }
+        world
+    }
+
+    fn all(&self, table: &str) -> Vec<Row> {
+        self.lesser()
+            .replica
+            .query(&format!("SELECT * FROM {table}"), &[])
+            .unwrap_or_else(|error| panic!("{table}: {error}"))
+    }
+
+    fn ids(&self, table: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .all(table)
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn sees(&self, name: &str) -> bool {
+        self.ids("files_entries").contains(&id(name))
+    }
+}
+
+const LEFT: [&str; 4] = ["props", "text", "node", "unread"];
+
+/// Nothing in `rows` names one of the four.
+fn quiet(what: &str, rows: &[Row]) {
+    let said = json!(rows).to_string();
+    for name in LEFT {
+        for part in [
+            id(name),
+            id(&format!("n{name}")),
+            format!("title-{name}"),
+            format!("words-{name}"),
+            format!("{name}.md"),
+            format!("only{name}"),
+            format!("secret-{name}"),
+        ] {
+            assert!(!said.contains(&part), "{what} says {part}: {said}");
+        }
+    }
+    assert!(!said.contains("\"private"), "{what} names the mark: {said}");
+}
+
+#[test]
+fn no_table_says_anything_of_a_note_that_is_left_out() {
+    let world = World::five();
+    let (event, content) = (id("event"), content_id(b"secret-props\n"));
+    world.tables.put(
+        "files_events",
+        json!({"id": event, "domain": DOMAIN, "op_count": 5}),
+    );
+    for (at, name) in ["props", "text", "node", "unread", "open"]
+        .into_iter()
+        .enumerate()
+    {
+        world.tables.put(
+            "files_event_ops",
+            json!({"id": format!("{event}/{at}"), "event_id": event, "ordinal": at,
+                "entity_type": "entry", "entity_id": id(name), "operation": "move",
+                "after_value": {"name": format!("{name}.md")}}),
+        );
+        world.tables.put(
+            "files_facts",
+            json!({"id": format!("facts-{name}"), "domain": DOMAIN,
+                "content_id": world.source.replica
+                    .query("SELECT content_id FROM files_entries WHERE id = ?1", &[json!(id(name))])
+                    .expect("entry")[0]["content_id"],
+                "facts": {"title": format!("title-{name}")}}),
+        );
+        world.tables.put(
+            "kg_contents",
+            json!({"id": id(&format!("c{name}")), "graph": DOMAIN,
+                "owner_node_id": id(&format!("n{name}")),
+                "body": {"inline_text": format!("words-{name}")}}),
+        );
+        world.tables.put(
+            "kg_event_ops",
+            json!({"id": format!("g/{at}"), "event_id": "g", "ordinal": at, "graph": DOMAIN,
+                "entity_type": "node", "entity_id": id(&format!("n{name}")), "operation": "update",
+                "after_value": {"title": format!("title-{name}")}}),
+        );
+        world.tables.put(
+            "kg_proposals",
+            json!({"id": format!("p{at}/1"), "graph": DOMAIN, "proposal_id": format!("p{at}"),
+                "revision": "1", "status": "open", "created_at_ms": 1, "reviewers": [],
+                "source_labels": [], "change": {"ops": [{"update_node": {
+                    "id": id(&format!("n{name}")), "title": format!("title-{name}")}}]}}),
+        );
+        world.tables.put(
+            "jobs",
+            json!({"id": format!("job-{name}"), "domain": DOMAIN, "attempt": 1,
+                "input": {"entry_id": id(name)}, "note": format!("reads {name}.md")}),
+        );
+        world.tables.put(
+            "rooms",
+            json!({"id": format!("room-{name}"), "title": format!("title-{name}"),
+                "entry_id": id(name), "invite": []}),
+        );
+        world.tables.put(
+            "room_messages",
+            json!({"id": format!("message-{name}"), "room_id": format!("room-{name}"),
+                "body": format!("words-{name}"), "to_actors": []}),
+        );
+    }
+    world.tables.put(
+        "files_event_ops",
+        json!({"id": format!("{event}/9"), "event_id": event, "ordinal": 9, "entity_type": "entry",
+            "entity_id": id("open"), "operation": "replace", "before_content_id": content}),
+    );
+    world.tables.put(
+        "kg_events",
+        json!({"id": "g", "graph": DOMAIN, "op_count": 5}),
+    );
+
+    for (table, count) in [
+        ("files_entries", 3),
+        ("files_event_ops", 1),
+        ("files_events", 1),
+        ("files_facts", 1),
+        ("kg_nodes", 2),
+        ("kg_edges", 2),
+        ("kg_tags", 2),
+        ("kg_node_tags", 2),
+        ("kg_file_refs", 2),
+        ("kg_contents", 1),
+        ("kg_event_ops", 1),
+        ("kg_events", 1),
+        ("kg_proposals", 1),
+        ("jobs", 1),
+        ("rooms", 1),
+        ("room_messages", 1),
+    ] {
+        let rows = world.all(table);
+        quiet(table, &rows);
+        assert_eq!(rows.len(), count, "{table}: {rows:?}");
+    }
+    assert_eq!(world.all("files_events")[0]["op_count"], 1);
+    assert_eq!(world.all("kg_events")[0]["op_count"], 1);
+
+    // What the statement joins, counts and groups is over the lesser tables, too.
+    let counted = world
+        .lesser()
+        .replica
+        .query(
+            "WITH RECURSIVE below (id) AS (SELECT id FROM kg_nodes WHERE kind = ?1 \
+               UNION SELECT e.to_id FROM below b JOIN kg_edges e ON e.from_id = b.id) \
+             SELECT t.text AS tag, count(*) AS many FROM below b \
+               JOIN kg_node_tags m ON m.node_id = b.id JOIN kg_tags t ON t.id = m.tag_id \
+             GROUP BY t.text ORDER BY t.text",
+            &[json!("Collection")],
+        )
+        .expect("a statement of its own");
+    assert_eq!(
+        json!(counted),
+        json!([{"tag": "onlyopen", "many": 1}, {"tag": "work", "many": 1}])
+    );
+}
+
+#[test]
+fn a_mark_on_a_folder_or_a_collection_covers_what_lies_in_it() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.folder("inner", "folder", "inner");
+    world.file("deep", "inner", OPEN, true);
+    world.named("picture", "picture.png", "inner", "bytes", true);
+    world.node_of("folder", "Collection");
+    world.node_of("deep", "Resource");
+    world.node("place", "Collection", json!({}));
+    world.node("bare", "Concept", json!({}));
+    world.edge("place", "bare", "contains");
+    assert!(world.sees("deep") && world.sees("picture"));
+
+    world.tag("folder", "Private");
+    assert!(!world.sees("folder") && !world.sees("inner"));
+    assert!(!world.sees("deep") && !world.sees("picture") && world.sees("root"));
+    assert!(!world.ids("kg_nodes").contains(&id("ndeep")));
+    assert!(world.ids("kg_nodes").contains(&id("nbare")));
+
+    world.tag("place", "private/a");
+    assert!(world.ids("kg_nodes").is_empty());
+    let input = json!({"drive": "Notes", "path": "Folder/inner/new.md"});
+    let names = |input: &Value, changes| {
+        world
+            .door
+            .names(SERVER, &world.source, input, changes)
+            .expect("known")
+    };
+    assert!(names(&input, false), "a new file below it");
+    assert!(
+        names(&json!({"path": "folder/inner"}), false),
+        "without a drive"
+    );
+    assert!(!names(
+        &json!({"drive": "notes", "path": "other.md"}),
+        false
+    ));
+    // The drive's root is not private, but moving it moves what is.
+    let root = json!({"drive": "notes", "path": ""});
+    assert!(!names(&root, false) && names(&root, true));
+    assert!(names(&json!({"entry": id("root")}), true));
+    assert!(names(
+        &json!({"drive": "notes", "path": "a.md", "to": "folder/a.md"}),
+        true
+    ));
+}
+
+#[test]
+fn a_node_that_was_merged_and_a_node_of_the_same_file_share_the_mark() {
+    let world = World::new();
+    world.file("one", "root", OPEN, true);
+    world.node_of("one", "Resource");
+    world.node(
+        "old",
+        "Resource",
+        json!({"lifecycle": "merged", "merged_into_id": id("none")}),
+    );
+    assert!(world.sees("one"));
+    world.tag("old", "private");
+    assert!(!world.sees("one") && world.ids("kg_nodes").is_empty());
+}
+
+#[test]
+fn a_recording_is_private_as_a_whole() {
+    let world = World::new();
+    world.folder("take", "root", "2026-12-26 A talk");
+    world.folder("tracks", "take", "tracks");
+    world.named("manifest", "manifest.json", "take", "{}", true);
+    world.named("sound", "audio.m4a", "tracks", "sound", true);
+    world.file("transcript", "take", "Said.\n", true);
+    world.folder("code", "root", "code");
+    world.named("package", "manifest.json", "code", "{}", true);
+    world.file("readme", "code", "Read. #private\n", true);
+    world
+        .tables
+        .run("UPDATE files_entries SET name = 'transcript.md' WHERE name = 'transcript.md'");
+    for name in ["take", "manifest", "sound", "transcript"] {
+        assert!(world.sees(name), "{name}");
+    }
+    world.node_of("sound", "Resource");
+    world.tag("sound", "private");
+    for name in ["take", "manifest", "sound", "transcript"] {
+        assert!(!world.sees(name), "{name}");
+    }
+    // A folder that only has a manifest is no recording.
+    assert!(world.sees("package") && world.sees("code") && !world.sees("readme"));
+}
+
+#[test]
+fn a_folder_keeps_its_name_and_loses_the_words_a_model_made_of_its_members() {
+    let world = World::new();
+    world.folder("outer", "root", "outer");
+    world.folder("inner", "outer", "inner");
+    world.file("marked", "inner", "a #private\n", true);
+    let made = json!({"properties": {"okf:generator": "okf.describe", "okf:summary": {"$ref": 1},
+        "keeper:priority": 10}});
+    for name in ["outer", "inner"] {
+        world.node(name, "Collection", made.clone());
+        world.tables.put(
+            "kg_file_refs",
+            json!({"entry_id": id(name), "graph": DOMAIN, "node_id": id(&format!("n{name}")),
+                "node_kind": "Collection"}),
+        );
+    }
+    world.node("own", "Collection", json!({}));
+    world.edge("own", "inner", "contains");
+    let rows = world.all("kg_nodes");
+    let of = |name: &str| {
+        rows.iter()
+            .find(|row| row["id"] == json!(id(&format!("n{name}"))))
+            .unwrap_or_else(|| panic!("{name} is there"))
+    };
+    for name in ["outer", "inner"] {
+        assert_eq!(of(name)["title"], format!("title-{name}"));
+        assert_eq!(of(name)["description"], Value::Null);
+        let properties = of(name)["properties"].as_str().expect("properties");
+        assert!(!properties.contains("okf:summary") && properties.contains("keeper:priority"));
+    }
+    assert_eq!(
+        of("own")["description"],
+        "words-own",
+        "a person's own words"
+    );
+}
+
+#[test]
+fn a_text_the_map_holds_and_a_nodes_own_words_carry_the_mark_too() {
+    let world = World::new();
+    for name in ["body", "broken", "said", "open"] {
+        world.node(name, "Note", json!({}));
+    }
+    for (name, text) in [
+        ("body", "a #private b"),
+        ("broken", "---\ntags: [a\n"),
+        ("open", "a word on private life --- and more"),
+    ] {
+        world.tables.put(
+            "kg_contents",
+            json!({"id": id(&format!("c{name}")), "graph": DOMAIN,
+                "owner_node_id": id(&format!("n{name}")), "body": {"inline_text": text}}),
+        );
+    }
+    world
+        .tables
+        .run("UPDATE kg_nodes SET description = 'Kept #Private.' WHERE title = 'title-said'");
+    assert_eq!(world.ids("kg_nodes"), [id("nopen")]);
+    assert_eq!(world.ids("kg_contents"), [id("copen")]);
+}
+
+#[test]
+fn an_older_version_is_shown_once_it_was_judged_open_itself() {
+    let world = World::new();
+    world.file("note", "root", OPEN, true);
+    let (marked, plain) = ("Once. #private\n", "Once.\n");
+    for (at, text) in [marked, plain].into_iter().enumerate() {
+        world.tables.put(
+            "files_event_ops",
+            json!({"id": format!("e/{at}"), "event_id": "e", "ordinal": at, "entity_type": "entry",
+                "entity_id": id("note"), "operation": "replace",
+                "after_content_id": content_id(text.as_bytes())}),
+        );
+        world
+            .shelf
+            .there
+            .lock()
+            .expect("there")
+            .insert(content_id(text.as_bytes()), text.as_bytes().to_vec());
+    }
+    assert!(
+        world.ids("files_event_ops").is_empty(),
+        "nobody has read them"
+    );
+    let versions = [marked, plain].map(|text| (content_id(text.as_bytes()), text.len() as u64));
+    world
+        .door
+        .read_versions(SERVER, DOMAIN, &id("note"), &versions);
+    assert_eq!(world.ids("files_event_ops"), ["e/1"]);
+    world.node_of("note", "Resource");
+    world.tag("note", "private");
+    assert!(
+        world.ids("files_event_ops").is_empty(),
+        "the file is private now"
+    );
+}
+
+#[test]
+fn a_file_asked_for_by_name_is_read_and_a_list_says_how_many_were_not() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("first", "folder", OPEN, false);
+    for at in 0..6 {
+        world.file(
+            &format!("more{at}"),
+            "folder",
+            &format!("Words {at}.\n"),
+            false,
+        );
+    }
+    world.file("marked", "root", "a #private\n", false);
+    let unread = |folder: Option<&str>| {
+        world
+            .door
+            .unread_in(SERVER, &world.source, folder)
+            .expect("known")
+    };
+    assert_eq!(unread(None), 8);
+    assert_eq!(
+        world.shelf.fetched.load(Ordering::SeqCst),
+        0,
+        "a count reads none"
+    );
+
+    let asked = |name: &str| {
+        let input = json!({"entry": id(name)});
+        world
+            .door
+            .names(SERVER, &world.source, &input, false)
+            .expect("known")
+    };
+    assert!(!asked("first") && world.sees("first"));
+    assert!(asked("marked") && !world.sees("marked"));
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 2);
+    assert_eq!(unread(None), 6);
+
+    assert_eq!(
+        unread(Some(&id("folder"))),
+        2,
+        "four of them were read for it"
+    );
+    assert_eq!(unread(Some(&id("folder"))), 0);
+    assert!(world.sees("more5"));
+    assert_eq!(unread(None), 0);
+}
+
+#[test]
+fn a_text_that_cannot_be_had_stays_out_and_the_server_is_left_alone_for_a_while() {
+    let world = World::new();
+    world.file("lost", "root", OPEN, false);
+    world.shelf.there.lock().expect("there").clear();
+    let input = json!({"entry": id("lost")});
+    for _ in 0..3 {
+        assert!(world
+            .door
+            .names(SERVER, &world.source, &input, false)
+            .expect("known"));
+    }
+    assert_eq!(world.shelf.fetched.load(Ordering::SeqCst), 1);
+    assert!(!world.sees("lost"));
+}
+
+#[test]
+fn a_change_of_the_rows_is_seen_by_the_very_next_question() {
+    let world = World::new();
+    world.file("note", "root", OPEN, true);
+    let lesser = world.lesser();
+    let here = || {
+        lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("rows")
+            .len()
+    };
+    assert_eq!(here(), 1);
+    // The same file with other bytes, which nobody has read.
+    world.tables.run(&format!(
+        "UPDATE files_entries SET content_id = '{}' WHERE kind = 'file'",
+        content_id(b"other")
+    ));
+    assert_eq!(here(), 0);
+}
+
+#[test]
+fn what_the_server_answers_goes_through_the_same_door() {
+    let world = World::five();
+    let row = |name: &str| {
+        json!({"node": {"id": id(&format!("n{name}")), "title": format!("title-{name}"),
+            "lifecycle": "active"}})
+        .as_object()
+        .expect("a row")
+        .clone()
+    };
+    *world.tables.remote.lock().expect("remote") =
+        ["props", "text", "node", "unread", "open", "never"]
+            .map(row)
+            .to_vec();
+    let rows = world
+        .lesser()
+        .replica
+        .remote_query("graph.outline", json!({}))
+        .expect("rows");
+    quiet("graph.outline", &rows);
+    assert_eq!(rows, [row("open")]);
+}
+
+#[test]
+fn a_relation_or_a_text_of_a_private_node_is_named_like_the_node() {
+    let world = World::five();
+    let names = |id: String| {
+        world
+            .door
+            .names(
+                SERVER,
+                &world.source,
+                &json!({"change": {"ops": [{"id": id}]}}),
+                true,
+            )
+            .expect("known")
+    };
+    assert!(names(id("eopenprops")));
+    assert!(names(id("nprops")) && names(id("props")));
+    assert!(!names(id("eopenopen")) && !names(id("nopen")) && !names(id("nobody")));
+}
+
+#[test]
+fn a_door_that_can_read_nothing_shows_no_file_that_can_hold_a_tag() {
+    let world = World::five();
+    world.named("picture", "picture.png", "folder", "bytes", false);
+    let source = Door::unread().source(SERVER, &world.source);
+    let rows = source
+        .replica
+        .query("SELECT name FROM files_entries WHERE kind = 'file'", &[])
+        .expect("rows");
+    assert_eq!(json!(rows), json!([{"name": "picture.png"}]));
+}
