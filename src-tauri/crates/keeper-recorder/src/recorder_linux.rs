@@ -22,7 +22,7 @@
 //! segment means to a session are not decided here.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -369,17 +369,37 @@ struct Plan {
     microphone: Option<Microphone>,
     computer: bool,
     /// Whether anybody waits for this run ([`Wanted`]).
-    wanted: Arc<AtomicBool>,
+    wanted: Arc<Waited>,
+}
+
+/// Whether a run that is being opened is still waited for.
+#[derive(Debug)]
+struct Waited(Mutex<bool>);
+
+impl Waited {
+    fn lock(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The last thing before a run plays: one that nobody waits for never does, and one
+    /// that does is known as a writer from here on. Both are one step, so whoever gives
+    /// the wait up either finds the writer or knows that there is none and will be none.
+    fn begins(&self, writers: &Writers) -> Option<Writer> {
+        let waited = self.lock();
+        waited.then(|| writers.begins())
+    }
 }
 
 /// Says to a run that is still being opened when nobody waits for it any more: the wait
 /// was given up, or the person stopped. It may come to life later, when the sound server
 /// answers after all, and must not write over the segment of the run that came instead.
-struct Wanted(Option<Arc<AtomicBool>>);
+struct Wanted(Option<Arc<Waited>>);
 
 impl Wanted {
-    fn new() -> (Self, Arc<AtomicBool>) {
-        let wanted = Arc::new(AtomicBool::new(true));
+    fn new() -> (Self, Arc<Waited>) {
+        let wanted = Arc::new(Waited(Mutex::new(true)));
         (Self(Some(Arc::clone(&wanted))), wanted)
     }
 
@@ -392,7 +412,7 @@ impl Wanted {
 impl Drop for Wanted {
     fn drop(&mut self) {
         if let Some(wanted) = self.0.take() {
-            wanted.store(false, Ordering::SeqCst);
+            *wanted.lock() = false;
         }
     }
 }
@@ -451,7 +471,7 @@ impl Run {
         server: &dyn SoundServer,
         plan: &Plan,
         loudness: Loudness,
-        writes: Writer,
+        writers: &Writers,
     ) -> Result<Self, String> {
         let pipeline = gst::Pipeline::new();
         let (tx, signals) = mpsc::unbounded_channel();
@@ -540,8 +560,16 @@ impl Run {
             last_heard,
             epoch,
             ended: false,
-            writes: Some(writes),
+            writes: None,
         };
+        #[cfg(debug_assertions)]
+        if std::env::var("KEEPER_TEST_STALL").is_ok_and(|stalls| stalls == "lookup") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        let Some(writes) = plan.wanted.begins(writers) else {
+            return Err("nobody waits for this run any more".to_owned());
+        };
+        run.writes = Some(writes);
         if run.pipeline.set_state(gst::State::Playing).is_err() {
             // The state change only says that it failed; the element said why.
             let why =
@@ -553,7 +581,7 @@ impl Run {
                 );
             return Err(why.unwrap_or_else(|| "the sound could not be opened".to_owned()));
         }
-        if !plan.wanted.load(Ordering::SeqCst) {
+        if !*plan.wanted.lock() {
             return Err("nobody waits for this run any more".to_owned());
         }
         Ok(run)
@@ -682,7 +710,7 @@ fn sink_of(plan: &Plan) -> Result<gst::Element, String> {
     let extension = plan.format.extension();
     let wanted = Arc::clone(&plan.wanted);
     sink.connect("format-location", false, move |values| {
-        if !wanted.load(Ordering::SeqCst) {
+        if !*wanted.lock() {
             return Some("/dev/null".to_value());
         }
         let nth = values.get(1).and_then(|value| value.get::<u32>().ok());
@@ -945,8 +973,14 @@ impl Session {
         // Every start is raced with the stop: opening devices can take its whole wait.
         let opened = tokio::select! {
             biased;
-            () = &mut stop => Err("Stopped before anything was recorded".to_owned()),
-            opened = self.start() => opened,
+            // Nothing played, and nothing will: whoever began this session takes it back.
+            () = &mut stop => None,
+            opened = self.start() => Some(opened),
+        };
+        let opened = match opened {
+            None if !self.writers.any() => return,
+            None => Err("Stopped before anything was recorded".to_owned()),
+            Some(opened) => opened,
         };
         let mut run = match opened {
             Ok(run) => Some(run),
@@ -1116,10 +1150,9 @@ impl Session {
         };
         let loudness = self.loudness.clone();
         let deadline = tokio::time::Instant::now() + START_WAIT;
-        // From here, and not from the thread that opens it: that may begin later.
-        let writes = self.writers.begins();
+        let writers = self.writers.clone();
         let mut run = within(START_WAIT, move || {
-            Run::open(server.as_ref(), &plan, loudness, writes)
+            Run::open(server.as_ref(), &plan, loudness, &writers)
         })
         .await
         .ok_or("The sound server does not answer")??;
@@ -1365,7 +1398,18 @@ impl Session {
             return;
         }
         let ends = std::mem::take(&mut self.unresolved);
-        let mut resolved = resolve_partial_segments(&self.folder);
+        let mut resolved = match resolve_partial_segments(&self.folder) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::error!(target: "keeper::recording", %error, "the session's folder does not list");
+                if let Some((index, ..)) = ends.last() {
+                    self.unsaved = Some(format!("audio-{index:04}.{}", self.format.extension()));
+                }
+                // Looked into again when this session ends the next time, or by keeper.
+                self.unresolved = ends;
+                return;
+            }
+        };
         resolved.sort_by_key(|one| one.index);
         for one in resolved {
             let bounds = ends.iter().find(|(index, ..)| *index == one.index);
@@ -1377,7 +1421,9 @@ impl Session {
                 PartialSegmentOutcome::Finalized => {
                     self.closed_segment(*index, &self.folder.join(name), *began, *at);
                 }
-                PartialSegmentOutcome::Kept => self.unsaved = Some(name),
+                PartialSegmentOutcome::Kept | PartialSegmentOutcome::Open => {
+                    self.unsaved = Some(name);
+                }
                 PartialSegmentOutcome::Discarded => {}
             }
         }

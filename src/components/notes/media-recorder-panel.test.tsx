@@ -13,7 +13,7 @@ import type * as SessionHook from "@/hooks/use-recording-session";
 import { IDLE_RECORDING_STATUS } from "@/hooks/use-recording-session";
 import { hiddenViewSentence } from "@/lib/go-to-view";
 import type * as IpcClient from "@/lib/ipc/client";
-import type { RecordingStatusVm } from "@/lib/ipc/client";
+import type { RecordingStartedVm, RecordingStatusVm } from "@/lib/ipc/client";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { homeVm } from "@/test/home-vm";
 import {
@@ -40,7 +40,8 @@ vi.mock("@/lib/stores/recording-settings", () => ({
   useRecordingSettingsReadError: () => settingsUnread,
 }));
 
-const start = vi.fn(async (..._args: unknown[]) => true);
+const STARTED: RecordingStartedVm = { ...IDLE_RECORDING_STATUS, sessionId: ID, linked: true };
+const start = vi.fn(async (..._args: unknown[]): Promise<RecordingStartedVm | null> => STARTED);
 let status: RecordingStatusVm = IDLE_RECORDING_STATUS;
 vi.mock("@/hooks/use-recording-session", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionHook>()),
@@ -105,7 +106,7 @@ describe("MediaRecorderPanel", () => {
     status = IDLE_RECORDING_STATUS;
     settingsUnread = null;
     start.mockClear();
-    start.mockResolvedValue(true);
+    start.mockResolvedValue(STARTED);
     replaceSource.mockClear();
     saveNote.mockClear();
     recordStarted.mockReset();
@@ -147,14 +148,13 @@ describe("MediaRecorderPanel", () => {
     );
   });
 
-  it("names the session in its own fence once Start answers, and writes the note", async () => {
+  // Whether Rust could tag the note by then is no matter: the recording is there.
+  it.each([
+    true,
+    false,
+  ])("names the session in its own fence once Start answers, tagged %s, and writes the note", async (linked) => {
+    start.mockResolvedValue({ ...STARTED, linked });
     render(<MediaRecorderPanel {...props()} />);
-    linkedNote.mockResolvedValue({
-      profileId: "01VAULT",
-      path: "meetings/standup.md",
-      sessionId: ID,
-      title: "Standup",
-    });
     fireEvent.click(await screen.findByRole("button", { name: START_RECORDING_LABEL }));
 
     await waitFor(() => expect(saveNote).toHaveBeenCalledTimes(1));
@@ -170,7 +170,7 @@ describe("MediaRecorderPanel", () => {
   });
 
   it("names nothing when the start was refused", async () => {
-    start.mockResolvedValue(false);
+    start.mockResolvedValue(null);
     linkedNote.mockResolvedValue({
       profileId: "01VAULT",
       path: "meetings/standup.md",
@@ -193,7 +193,7 @@ describe("MediaRecorderPanel", () => {
     replaceSource.mockReturnValueOnce(false);
     start.mockImplementationOnce(async () => {
       status = LIVE;
-      return true;
+      return STARTED;
     });
     linkedNote.mockResolvedValue({
       profileId: "01VAULT",

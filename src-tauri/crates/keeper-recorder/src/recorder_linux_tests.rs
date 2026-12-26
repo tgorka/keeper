@@ -1019,10 +1019,12 @@ async fn a_stop_is_heard_while_the_first_microphone_is_opened() {
     let done = live.finish().await;
     let took = from.elapsed();
     assert!(took < Duration::from_millis(1_000), "{took:?}");
-    assert!(matches!(
-        done.events.last(),
-        Some(RecordingEvent::Failed { message }) if message == "Stopped before anything was recorded"
-    ));
+    // It never began, so it says nothing of an end: whoever began it takes it back.
+    assert_eq!(done.events, [RecordingEvent::PreflightStarted]);
+    seconds(2.0).await;
+    let names = std::fs::read_dir(&folder).expect("folder").flatten();
+    let names: Vec<_> = names.map(|one| one.file_name()).collect();
+    assert_eq!(names, ["manifest.json"], "the microphone came later");
 
     let room = Hanging {
         asked: AtomicU32::new(0),
@@ -1068,9 +1070,10 @@ async fn a_run_nobody_waits_for_writes_into_no_segment() {
         computer: false,
         wanted: Arc::clone(&wanted),
     };
-    let writes = crate::writers::Writers::default().begins();
-    let opened = super::Run::open(&Room::default(), &plan, Loudness::default(), writes);
+    let writers = crate::writers::Writers::default();
+    let opened = super::Run::open(&Room::default(), &plan, Loudness::default(), &writers);
     assert!(opened.is_err());
+    assert!(!writers.any(), "it never played");
     seconds(0.5).await;
     let left: Vec<_> = std::fs::read_dir(place.path())
         .expect("folder")

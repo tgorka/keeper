@@ -23,6 +23,7 @@ pub mod pause;
 pub mod recorder_linux;
 pub mod roots;
 pub mod session;
+pub mod session_lock;
 pub mod sidecar;
 pub mod status;
 pub mod writers;

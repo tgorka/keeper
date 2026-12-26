@@ -166,6 +166,7 @@ pub struct RecordingRun {
     pub(crate) pause: Option<PauseControl>,
     /// What of its recorder can still write its files, where that is a thread of this
     /// process; `None` for a sidecar.
+    #[cfg_attr(mobile, allow(dead_code))]
     pub(crate) writers: Option<keeper_recorder::writers::Writers>,
     /// The session's recorded time, the sink's own: read with each snapshot, because the
     /// computer may have slept since the last event.
@@ -179,6 +180,7 @@ pub struct RecordingRun {
 /// child is a local inside `run_session`).
 #[derive(Clone)]
 pub(crate) struct Driver {
+    #[cfg_attr(mobile, allow(dead_code))]
     abort: Option<tokio::task::AbortHandle>,
     ended: tokio::sync::watch::Receiver<Option<Ended>>,
 }
@@ -233,6 +235,7 @@ impl Driver {
         self.ended.borrow().is_some()
     }
 
+    #[cfg(desktop)]
     pub(crate) async fn ended(&self) -> Ended {
         let mut ended = self.ended.clone();
         // An error is a sender that is gone without a word, which none is.
@@ -240,6 +243,7 @@ impl Driver {
         said.ok().and_then(|said| *said).unwrap_or(Ended::CutOff)
     }
 
+    #[cfg(desktop)]
     pub(crate) fn abort(&self) {
         if let Some(abort) = &self.abort {
             abort.abort();

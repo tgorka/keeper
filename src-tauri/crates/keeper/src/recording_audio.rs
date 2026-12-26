@@ -287,6 +287,18 @@ async fn sidecar_hearable(state: &AppState) -> Result<Hearable, String> {
     })
 }
 
+/// The start every recorder shares. No note's block waits for this one's identity.
+async fn started<R: keeper_recordings::recording::Recorder + Send + Sync + 'static>(
+    app: tauri::AppHandle,
+    state: &AppState,
+    telemetry: &Arc<Telemetry>,
+    session: SessionStart,
+    recorder: impl FnOnce(Option<Arc<keeper_recorder::session_lock::SessionLock>>) -> Arc<R> + Send,
+) -> Result<RecordingStatusVm, IpcError> {
+    let started = ipc::start_recording_session(app, state, telemetry, session, recorder).await?;
+    Ok(started.status)
+}
+
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 const NOT_HERE: &str = "keeper records audio on Linux and on a Mac with macOS 13 or later.";
 
@@ -301,14 +313,15 @@ async fn begin(
     if test_destination().is_some() {
         let tone = Arc::new(keeper_recorder::recorder_linux::Tone);
         let recorder = linux_recorder(tone, &mut session).await?;
-        return ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder));
+        return started(app, state, telemetry, session, |_| Arc::new(recorder)).await;
     }
     let recorder = linux_recorder(
         Arc::new(keeper_recorder::recorder_linux::Pulse),
         &mut session,
     )
     .await?;
-    ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder))
+    // Its threads are this process's own: nothing of it outlives keeper.
+    started(app, state, telemetry, session, |_| Arc::new(recorder)).await
 }
 
 /// The recorder of one session, or why nothing can be recorded now: said before a session
@@ -399,7 +412,9 @@ async fn sidecar_begin(
     if let Some(why) = sidecar_refusal(microphone, screen) {
         return Err(refused(why));
     }
-    ipc::start_recording_session(app, state, telemetry, session, Arc::clone(&state.recorder))
+    let recorder = Arc::clone(&state.recorder);
+    let recorder = move |lock| Arc::new(recorder.for_session(lock));
+    started(app, state, telemetry, session, recorder).await
 }
 
 /// The drives whose recordings folder can be written now, in the order keeper lists them.

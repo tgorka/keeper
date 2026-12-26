@@ -23,6 +23,7 @@ import { logFailure, sayFailure } from "@/lib/failure";
 import { viewIsThere } from "@/lib/go-to-view";
 import type {
   RecordingNoteLink,
+  RecordingStartedVm,
   RecordingStatusVm,
   RecordingSummaryVm,
   RecordingTargetVm,
@@ -135,7 +136,7 @@ export interface UseRecordingSession {
    * and the Webcam card's camera selection (Story 20.1); omit for the
    * camera-off default (`cameraDeviceId` null = system default camera).
    * `note` links the session to the note whose record block started it.
-   * Resolves `true` when Rust started the session, `false` when it refused, or
+   * Resolves the session when Rust started it, `null` when it refused, or
    * when the Recording view is hidden, which is said. */
   start: (
     target?: RecordingTargetVm,
@@ -146,7 +147,7 @@ export interface UseRecordingSession {
     cameraDeviceId?: string | null,
     meta?: RecordingMetaWire,
     note?: RecordingNoteLink,
-  ) => Promise<boolean>;
+  ) => Promise<RecordingStartedVm | null>;
   /** Request the graceful stop-and-finalize (idempotent). */
   stop: () => Promise<void>;
   /** Acknowledge (dismiss) a terminal session's outcome via
@@ -274,7 +275,7 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
       note?: RecordingNoteLink,
     ) => {
       if (!viewIsThere("recording")) {
-        return false;
+        return null;
       }
       // A new session owns its own folder — the previous session's rename is
       // no longer anything a snapshot needs projecting through.
@@ -295,7 +296,7 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
         if (mounted.current) {
           setStatus(vm);
         }
-        return true;
+        return vm;
       } catch (raw) {
         logFailure("recording.start")(raw);
         // An honest failed snapshot — never a crash, never a silent no-op.
@@ -310,7 +311,7 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
             error: message,
           });
         }
-        return false;
+        return null;
       }
     },
     [],

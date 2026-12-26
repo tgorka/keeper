@@ -31,6 +31,9 @@ pub struct LiveFolderReservation {
     folder: PathBuf,
     /// Whether THIS guard is the one holding the entry (see [`Self::reserve`]).
     pub owned: bool,
+    /// The folders above it that the start made for it, from the root down: they go with
+    /// it where the start is taken back.
+    pub made_above: Vec<PathBuf>,
 }
 
 impl LiveFolderReservation {
@@ -48,6 +51,7 @@ impl LiveFolderReservation {
             reserved: reserved.clone(),
             folder,
             owned,
+            made_above: Vec::new(),
         }
     }
 

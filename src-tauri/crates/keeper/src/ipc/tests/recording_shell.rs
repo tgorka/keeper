@@ -35,8 +35,8 @@ use super::super::recording::{
     acknowledge_recording_slot, claim_for_removal, dismiss_stub,
     latch_recovered_session_acknowledgement, live_snapshot, locate_stub, mint_session_id,
     recording_hotkey_conflict, recording_note_stub, recording_note_stub_dismiss,
-    recording_note_stub_save, recording_session_summary, repoint_recording_slot_output,
-    stub_destination, stub_lookup, validate_recording_hotkey, write_recording_note_stub,
+    recording_note_stub_save, recording_session_summary, repoint_recording_slot_output, stop_run,
+    stub_destination, stub_lookup, validate_recording_hotkey, write_recording_note_stub, Made,
     RecordingSink, StubDestination,
 };
 use super::super::state::{slot_lock, RecordingRun};
@@ -2909,4 +2909,126 @@ fn a_retitle_outside_the_destination_root_repoints_nothing() {
         spy.writes()
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The session `id` in `root/2026/12/<name>`, as a start makes it, and what it made.
+fn a_start(root: &Path, name: &str, id: &str) -> Made {
+    use keeper_recorder::session::create_session_folder;
+    use keeper_recordings::recording::path_template::PathTemplate;
+    std::fs::create_dir_all(root).expect("a root");
+    let devices = SessionDevices {
+        system_audio: false,
+        microphone: true,
+        camera: false,
+    };
+    let meta = keeper_recordings::recording::SessionMeta {
+        session_id: Some(id.to_owned()),
+        ..Default::default()
+    };
+    let now = "2026-12-26T10:00:00+00:00"
+        .parse::<DateTime<chrono::Utc>>()
+        .expect("a time")
+        .with_timezone(&chrono::Local);
+    let (_, folder, reservation) = create_session_folder(
+        &Arc::default(),
+        root,
+        &PathTemplate::parse(&format!("a/b/{name}{{seq}}")).expect("a template"),
+        &now,
+        None,
+        |folder| {
+            let target = CaptureTarget::audio_only();
+            SessionManifest::create_with_meta(folder, target, devices, Some(meta.clone()), None)
+        },
+    )
+    .expect("a session");
+    Made {
+        data_dir: root.join("data"),
+        session_id: id.to_owned(),
+        folder,
+        above: reservation.made_above.clone(),
+    }
+}
+
+/// Taken back is what the start made and nothing else, whatever has come to lie there
+/// while it was slow.
+#[test]
+fn a_start_that_is_taken_back_takes_only_what_is_its_own() {
+    let place = tempfile::tempdir().expect("a place");
+    let root = place.path().join("rec");
+
+    let made = a_start(&root, "one", "1");
+    assert_eq!(made.above, [root.join("a"), root.join("a/b")]);
+    made.take_back();
+    assert!(!root.join("a").exists(), "all of it was made for this");
+
+    // Folders that were there before stay, empty as they were.
+    std::fs::create_dir_all(root.join("a/b")).expect("before");
+    let made = a_start(&root, "two", "2");
+    made.take_back();
+    assert!(!made.folder.exists() && root.join("a/b").is_dir());
+
+    // A file that somebody put in stays, and so does its folder.
+    let made = a_start(&root, "three", "3");
+    let foreign = made.folder.join("words.txt");
+    std::fs::write(&foreign, "mine").expect("a file");
+    made.take_back();
+    assert_eq!(std::fs::read_to_string(&foreign).expect("there"), "mine");
+    assert!(!made.folder.join("manifest.json").exists());
+
+    // Another session that lies there by now stays whole.
+    let made = a_start(&root, "four", "4");
+    std::fs::remove_file(made.folder.join("manifest.json")).expect("moved away");
+    std::fs::remove_dir(&made.folder).expect("moved away");
+    let other = a_start(&root, "four", "another");
+    assert_eq!(other.folder, made.folder);
+    std::fs::write(made.folder.join("audio-0000.ogg"), "sound").expect("its sound");
+    made.take_back();
+    std::fs::remove_file(made.folder.join("audio-0000.ogg")).expect("without sound");
+    made.take_back();
+    assert!(made.folder.join("manifest.json").is_file());
+
+    // And its own, once there is sound in it.
+    let made = a_start(&root, "five", "5");
+    std::fs::write(made.folder.join("audio-0000.ogg.partial"), "sound").expect("sound");
+    made.take_back();
+    assert!(made.folder.join("manifest.json").is_file());
+}
+
+/// A stop that was meant for one session stops no other that has come into its place.
+#[test]
+fn a_stop_is_for_the_session_it_was_meant_for() {
+    let slot = run_slot_in(RecordingUiState::Recording, None);
+    let (stop, mut stops) = tokio::sync::oneshot::channel();
+    slot_lock(&slot).as_mut().expect("a run").stop_tx = Some(stop);
+    let earlier = Arc::new(Mutex::new(RecordingStatusVm::idle()));
+    stop_run(&slot, |run| Arc::ptr_eq(&run.status, &earlier));
+    assert!(stops.try_recv().is_err());
+    assert!(slot_lock(&slot).as_ref().expect("a run").stop_tx.is_some());
+    stop_run(&slot, |_| true);
+    assert!(stops.try_recv().is_ok());
+}
+
+/// The recorder's last word closes no session that has a file under its in-progress name:
+/// the rule for a crash does, which takes that file in.
+#[test]
+fn a_last_word_does_not_close_a_session_with_an_open_file() {
+    let place = tempfile::tempdir().expect("a place");
+    let made = a_start(&place.path().join("rec"), "one", "1");
+    let partial = made.folder.join("audio-0000.ogg.partial");
+    std::fs::write(&partial, "OggS").expect("a partial");
+    let manifest = SessionManifest::load(&made.folder).expect("a manifest");
+    let mut sink = recording_sink_in(&place.path().join("sink"), None);
+    sink.manifest = manifest;
+    sink.finalize();
+    let status = || {
+        SessionManifest::load(&made.folder)
+            .expect("a manifest")
+            .status
+    };
+    assert_eq!(status(), ManifestStatus::Recording);
+    assert!(partial.is_file());
+    assert!(keeper_recordings::recording::close_abandoned_session(
+        &made.folder
+    ));
+    assert_eq!(status(), ManifestStatus::Recovered);
 }

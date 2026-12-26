@@ -1209,6 +1209,24 @@ pub fn rebuild_from_disk(
     rebuild_from_disk_within(conn, request, RECOVERY_MAX_VISITS)
 }
 
+/// Whether the archive has the session of `manifest` as that says it: its row, and one for
+/// each segment. A session without an identity has none to be asked for, and is had.
+pub fn holds_session(conn: &Connection, manifest: &SessionManifest) -> Result<bool, ArchiveError> {
+    let meta = manifest.meta.as_ref();
+    let Some(session_id) = meta.and_then(|meta| meta.session_id.as_deref()) else {
+        return Ok(true);
+    };
+    let (row, segments): (bool, usize) = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM recordings WHERE session_id = ?1), \
+             (SELECT COUNT(*) FROM recording_segments WHERE session_id = ?1)",
+            rusqlite::params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| ArchiveError::Sqlite(format!("could not look for a recording: {e}")))?;
+    Ok(row && segments == manifest.segments.len())
+}
+
 /// [`rebuild_from_disk`] with its visit budget as an argument, so the budget's
 /// own behaviour can be proven against a tree of a few folders rather than one
 /// of [`RECOVERY_MAX_VISITS`]. Every shipping caller goes through the public

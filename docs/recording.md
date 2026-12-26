@@ -78,7 +78,14 @@ numbering, so a recording made here opens there.
 - **A file whose writer does not stop** within that time is left as it is, with the
   manifest, and the next start of keeper finishes both. It finds every unfinished
   recording by its own folder, also where another one is recorded into by then
-  (`unfinished-recordings/` in keeper's data directory lists them).
+  (`unfinished-recordings/` in keeper's data directory lists them). A recorder that is a
+  program of its own, as on a Mac, may outlive keeper: it holds a lock there as long as it
+  lives, and its recording is finished once it is gone, in the same run.
+- **A recording is finished only whole**: its folder was listed to the end, and each file
+  with a `.partial` name was given its own name or found to hold nothing. Where one does
+  not read, or cannot be renamed, the recording stays unfinished with what it has, and
+  keeper tries again a minute later and at the next four starts, then once a week. A
+  folder that is not there (a drive that is away) is looked for for ninety days.
 - **A crash** (or a kill) costs the last two or three seconds: every segment is
   written through under its `.partial` name with its index renewed every two
   seconds, and the next start or launch finishes it or, if it holds no sound yet,

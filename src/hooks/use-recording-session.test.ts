@@ -46,7 +46,7 @@ const FAILED: RecordingStatusVm = {
 
 beforeEach(() => {
   mockStart.mockReset();
-  mockStart.mockResolvedValue(RECORDING);
+  mockStart.mockResolvedValue({ ...RECORDING, sessionId: "a-session", linked: false });
   mockStop.mockReset();
   mockStop.mockResolvedValue(undefined);
   mockStatus.mockReset();
