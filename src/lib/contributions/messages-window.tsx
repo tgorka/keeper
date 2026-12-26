@@ -7,6 +7,7 @@
  * It starts nothing the app window starts. Rust opens it at a room and may send it to another
  * (`messages_window.rs`); what it may call is `window_gate`'s list.
  */
+
 import { PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppCrashBoundary } from "@/components/app-crash-boundary";
@@ -27,6 +28,7 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Toaster } from "@/components/ui/sonner";
 import { IconHint, TooltipProvider } from "@/components/ui/tooltip";
+import { useCloseReport } from "@/hooks/use-close-report";
 import { useFollowedRoom } from "@/hooks/use-followed-room";
 import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { accountHueVar } from "@/lib/account-hue";
@@ -333,6 +335,7 @@ function OneRoom() {
 }
 
 export function MessagesWindow() {
+  useCloseReport();
   return (
     <>
       <AppCrashBoundary>

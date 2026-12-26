@@ -356,6 +356,10 @@ impl AppState {
             "no Platform implementation for this build target: the seam covers desktop, \
              iOS and Android; add a Platform port impl for other mobile targets"
         );
+        Self::with_platform(platform)
+    }
+
+    pub(super) fn with_platform(platform: Arc<dyn Platform>) -> Self {
         let data_dir = platform.data_dir().unwrap_or_else(|e| {
             tracing::error!(error = %e, "could not resolve data dir; archive falls back to temp");
             std::env::temp_dir().join("dev.tgorka.keeper")

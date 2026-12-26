@@ -1510,7 +1510,7 @@ pub async fn recording_start(
         pause: None,
     };
     let recorder = Arc::clone(&state.recorder);
-    start_recording_session(app, &state, telemetry.inner(), start, recorder)
+    start_recording_session(Some(app), &state, telemetry.inner(), start, recorder)
 }
 
 /// What one start asks for: [`recording_start`]'s arguments, and what only an audio
@@ -1537,21 +1537,9 @@ pub(crate) struct SessionStart {
     pub pause: Option<PauseControl>,
 }
 
-/// The terminal snapshot precedes the manifest and note writes. Keep the
-/// start's guard until the driver finishes, including on cancellation.
-pub(crate) fn spawn_driver(
-    busy: crate::close_work::Busy,
-    driver: impl std::future::Future<Output = ()> + Send + 'static,
-) -> tauri::async_runtime::JoinHandle<()> {
-    tauri::async_runtime::spawn(async move {
-        driver.await;
-        drop(busy);
-    })
-}
-
 /// The whole start, for whichever recorder records it ([`recording_start`]'s contract).
 pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
-    app: tauri::AppHandle,
+    app: Option<tauri::AppHandle>,
     state: &AppState,
     telemetry: &Arc<keeper_telemetry::Telemetry>,
     start: SessionStart,
@@ -1969,7 +1957,10 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     let task_clock = clock.clone();
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
-    let driver = spawn_driver(busy, async move {
+    let driver = tauri::async_runtime::spawn(async move {
+        // The terminal snapshot precedes the manifest and note writes.
+        // Keep the start guard through the entire driver, even on abort.
+        let _busy = busy;
         // Fold sidecar events through the platform-free machine into the shared
         // snapshot as they arrive (live — unlike `drive_session`'s buffered
         // replay), and hand every closed segment to the destination profile.
@@ -2030,9 +2021,9 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // (AD-33/AD-39).
     let guard_status = status.clone();
     let guard_platform = state.platform.clone();
-    let guard_app = app.clone();
     tauri::async_runtime::spawn(async move {
         use tauri::Manager;
+        let Some(guard_app) = app else { return };
         let mut latch = DiskGuardLatch::default();
         loop {
             tokio::time::sleep(DISK_GUARD_POLL).await;

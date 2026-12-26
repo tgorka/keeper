@@ -1345,7 +1345,7 @@ export function LeafViewer({
   const dirty =
     editableLocally && (liveActive ? liveState.dirty || draft !== savedText : draft !== savedText);
   useUnkeptFile(
-    standalone && dirty,
+    standalone && dirty && wroteRef.current,
     textEntryId === null ? undefined : leafDraftKey(domain.domain, textEntryId),
   );
   dirtyRef.current = dirty;

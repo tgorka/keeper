@@ -15,6 +15,7 @@
 import { useEffect, useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { threadDraftsChanged } from "@/lib/close-edits";
 import { sayFailure } from "@/lib/failure";
 import type { HeldRestoreVm, HeldSendVm } from "@/lib/ipc/client";
 import { cancelHeldSend } from "@/lib/ipc/client";
@@ -136,6 +137,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
     for (const key of [...waiting.keys()].filter(its)) {
       waiting.delete(key);
     }
+    reportThreads();
     set((state) => {
       const rooms = new Map([...state.rooms].filter(([key]) => !its(key)));
       return rooms.size === state.rooms.size ? state : { rooms };
@@ -144,6 +146,7 @@ export const outboxStore = createStore<OutboxState>()((set) => ({
   clear: () => {
     holders.clear();
     waiting.clear();
+    reportThreads();
     signedOut.clear();
     set({ rooms: new Map<string, readonly HeldSendVm[]>(), silent: new Set<string>() });
   },
@@ -176,8 +179,10 @@ const threads = new Set<() => boolean>();
 /** `unsent` answers for an open thread until the answer is called: its text is no draft of the room's. */
 export function answersForThread(unsent: () => boolean): () => void {
   threads.add(unsent);
+  reportThreads();
   return () => {
     threads.delete(unsent);
+    reportThreads();
   };
 }
 
@@ -186,7 +191,16 @@ export function answersForThread(unsent: () => boolean): () => void {
  * again: it goes with the page (D-53).
  */
 export function waitsHere(): boolean {
-  return waiting.size > 0 || [...threads].some((unsent) => unsent());
+  return waitingCount() > 0;
+}
+
+function waitingCount() {
+  return waiting.size + [...threads].filter((unsent) => unsent()).length;
+}
+
+/** Open and put-aside thread composers share one source of truth with the quit question. */
+export function reportThreads() {
+  threadDraftsChanged(waitingCount());
 }
 
 /** Each shown conversation's take of the restores waiting for its room. */
@@ -334,6 +348,7 @@ function giveBack(
     return;
   }
   waiting.set(key, [...(waiting.get(key) ?? []), given]);
+  reportThreads();
   for (const drain of [...drains]) {
     drain();
   }
@@ -378,6 +393,7 @@ export function keepUnsent(
   const key = placeKey(accountId, roomId, thread);
   const rest = (shown: RestoreStores) => shown.attachments.getState().addMany(files);
   waiting.set(key, [...(waiting.get(key) ?? []), { line: text, rest }]);
+  reportThreads();
 }
 
 /**
@@ -409,6 +425,7 @@ export function useHeldRestores(
       }
       waiting.delete(key);
       putBack(accountId, roomId, restores, stores);
+      reportThreads();
     };
     drain();
     drains.add(drain);

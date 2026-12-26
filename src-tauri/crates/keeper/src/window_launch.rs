@@ -173,6 +173,16 @@ pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<String> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         format_unsaved_quit(&guard)
     };
+    let risks = crate::close_work::at_risk();
+    let unsaved = if risks.is_empty() {
+        unsaved
+    } else {
+        let what = format!("Closing will discard unsaved work ({}).", risks.join(", "));
+        Some(format!(
+            "{what} {}",
+            unsaved.unwrap_or_else(|| "Quit without saving?".into())
+        ))
+    };
     match (recording_live, unsaved) {
         (true, Some(files)) => Some(format!(
             "Recording in progress — quit will stop and finalize the current segment. {files}"

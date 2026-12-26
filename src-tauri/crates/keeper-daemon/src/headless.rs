@@ -1905,7 +1905,23 @@ mod cooldown_tests {
         };
         assert_eq!(window.clone().facts().await.recording, Some(false));
         window.starting.lock().unwrap().active = true;
-        assert_eq!(window.facts().await.recording, None);
+        assert_eq!(window.clone().facts().await.recording, None);
+        window.starting.lock().unwrap().active = false;
+
+        // The first attached() was false, but the shell arrived before
+        // the blocking probe ran. A free lock alone proves nothing.
+        let reservation = window.link.reserve().unwrap();
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, _out) = tokio::sync::mpsc::unbounded_channel();
+        send.send(br#"{"wire":"keeper.wire.v1","type":"attach"}"#.to_vec())
+            .unwrap();
+        window
+            .link
+            .attach_lines(reservation, receive, reply, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(window.link.attached());
+        assert!(!window.absent());
     }
 
     /// Security review MED 5: a failed start cools the next one down for

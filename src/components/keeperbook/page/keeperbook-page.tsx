@@ -472,7 +472,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
   const unkept = state.notice === "device_failed" || pending.length > 0;
-  useUnkeptFile(unkept);
+  useUnkeptFile(unkept, undefined, "page");
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);

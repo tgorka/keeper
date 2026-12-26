@@ -39,12 +39,14 @@
  * summary exactly as before, because finalize already succeeded and this card
  * must keep saying so.
  */
+
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { RecordingMetaFieldSet } from "@/components/recording/recording-meta-fields";
 import { RecordingNoteStub } from "@/components/recording/recording-note-stub";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSessionMetaVm, RecordingSummaryVm } from "@/lib/ipc/client";
 import {
@@ -413,6 +415,7 @@ export function RecordingSummaryCard({
   // compare to, and sending a write from an unread editor would save the empty
   // seed over whatever is really in the file.
   const detailsChanged = stored !== null && !sameDetails(details, detailsOf(stored));
+  useUnkeptFile(editing && (titleChanged || detailsChanged), effectiveFolder, "recording");
   // Nothing to send when neither half changed (an empty title field on an
   // untitled session is exactly that case), and nothing to send twice while a
   // save is in flight.

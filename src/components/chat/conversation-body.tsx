@@ -105,6 +105,7 @@ import {
   giveBackRestored,
   keepUnsent,
   outboxStore,
+  reportThreads,
   undoHeldSend,
   useHeldRestores,
   useHeldSends,
@@ -398,13 +399,14 @@ export function ConversationBody({
   const threadName = useRef<string | null>(null);
   const onDraftChange = useCallback((text: string) => {
     unsent.current = text;
+    reportThreads();
   }, []);
   // What stands in a thread and is not sent goes with the page: a window that closes asks first.
   useEffect(() => {
     if (!inThread) {
       return;
     }
-    return answersForThread(() => {
+    const remove = answersForThread(() => {
       const { pending, submitting } = composer.getState();
       const files = tray.getState();
       return (
@@ -416,6 +418,13 @@ export function ConversationBody({
         (pending?.mode === "edit" ? beforeEdit : unsent).current.trim() !== ""
       );
     });
+    const files = tray.subscribe(reportThreads);
+    const sending = composer.subscribe(reportThreads);
+    return () => {
+      files();
+      sending();
+      remove();
+    };
   }, [inThread, composer, tray]);
 
   // The body to prefill the composer with when entering edit mode (the target
@@ -906,6 +915,7 @@ export function ConversationBody({
   const keepingUnsent = useCallback(
     async (send: () => Promise<void>) => {
       underWay.current += 1;
+      reportThreads();
       try {
         await send();
       } catch (raw) {
@@ -922,6 +932,7 @@ export function ConversationBody({
         throw raw;
       } finally {
         underWay.current -= 1;
+        reportThreads();
       }
     },
     [accountId, roomId, timeline],

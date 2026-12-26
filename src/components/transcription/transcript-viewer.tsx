@@ -51,6 +51,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { TextFileViewer } from "@/components/viewers/text-file-viewer";
 import { TextEditorSurface } from "@/components/viewers/text-viewer";
 import { readChord } from "@/lib/chord";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import {
   dictionaryAcceptSuggestion,
@@ -366,6 +367,12 @@ export function TranscriptViewer({
   const [suggestions, setSuggestions] = useState<DictionarySuggestion[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  useUnkeptFile(
+    editing !== null &&
+      vm?.transcript.utterances.find((line) => line.id === editing)?.text !== draft,
+    path,
+    "transcript",
+  );
   const [panel, setPanel] = useState<{ id: string; kind: "split" | "insert" } | null>(null);
   const [naming, setNaming] = useState<{ speakerId: string; mode: "rename" | "new" } | null>(null);
   const [tab, setTab] = useState<"transcript" | "source">("transcript");
@@ -1450,7 +1457,9 @@ function SpeakerNameForm({
   onCancel: () => void;
   fieldRef: Ref<HTMLInputElement>;
 }) {
-  const [name, setName] = useState(mode === "rename" ? speakerName(speaker) : "");
+  const initial = mode === "rename" ? speakerName(speaker) : "";
+  const [name, setName] = useState(initial);
+  useUnkeptFile(name !== initial, undefined, "transcript");
   return (
     <form
       className="flex min-w-0 flex-wrap items-center gap-2"
@@ -1520,6 +1529,7 @@ function AddSpeaker({
   const [open, setOpen] = useState(false);
   const [origin, setOrigin] = useState<TrackOrigin>(origins[0] ?? "mixed");
   const [label, setLabel] = useState("");
+  useUnkeptFile(open && label !== "", undefined, "transcript");
   if (!open)
     return (
       <Button size="xs" variant="ghost" disabled={busy} onClick={() => setOpen(true)}>
@@ -1627,6 +1637,7 @@ function InsertPanel({
 }) {
   const [speakerId, setSpeakerId] = useState(utterance.speaker);
   const [text, setText] = useState("");
+  useUnkeptFile(text !== "", undefined, "transcript");
   return (
     <form
       className="mt-2 flex min-w-0 flex-wrap gap-2 rounded-md border p-2"

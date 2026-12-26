@@ -534,10 +534,16 @@ Use `--deadline <seconds>` to change it.
 
 `recording` covers start through the driver's final manifest and note writes. `device_fetch` covers
 a sound-device sync. `transcription` covers jobs the person requested, including those queued only
-in memory. `unsaved_files` sums each window's edited files, including standalone files, files with
-passage comments and Keeperbook pages with work held only in memory. A file with both text and
-comments counts once in that window. `unsaved_drafts` includes text in agent session composers
-and text held in memory for editors the person left.
+in memory. `unsaved_files` counts work in file editors, Keeperbook pages, graph nodes, recording
+notes and details, and transcripts across windows. A file with both text and passage comments
+counts once in that window. Text received from another person through the live replica alone
+does not block closing. `unsaved_drafts` includes agent session text, thread text and attachments,
+message edits and approval edits. This includes work in the separate Messages window and drafts
+held in memory when the person leaves an editor.
+
+The quit question names the kinds of work at risk inside keeper. Only counts leave on the socket.
+Open **Unsaved text** in the main window to read, copy or discard text left behind when an editor
+closed, even if the original session or recording can no longer be opened.
 
 An unknown fact is `null`. A starting, unresponsive or detaching window can leave blockers unknown.
 With no window attached, keeperd can rule out window work only when no start is in progress and

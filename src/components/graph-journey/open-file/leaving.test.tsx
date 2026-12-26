@@ -1,7 +1,9 @@
 /** What a text answers when its frame asks whether it may be left: nothing lost, nobody asked needlessly. */
+
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { ViewNode } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
@@ -236,15 +238,18 @@ describe("whether a text may be left", () => {
     view.unmount();
     await waitFor(() => expect(draft()?.draft).toBe(HERS));
     expect(draft()?.others).toBe(true);
+    expect(editCounts().files).toBe(0);
 
     // Opened again, her words are there and are still not this person's to save.
     const again = await opened();
     await waitFor(() => expect(again.store.said().state?.words).toBe("Unsaved"));
+    expect(editCounts().files).toBe(0);
   });
 
   it("asks once the person wrote there too", async () => {
     const { store } = await opened(true);
     write("Mine. ");
+    expect(editCounts().files).toBe(1);
     act(() => void store.mayLeave());
     await waitFor(() => expect(question()).not.toBeNull());
   });

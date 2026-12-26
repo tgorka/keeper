@@ -716,6 +716,17 @@ async fn two_presses_are_one_run() {
 }
 
 #[tokio::test]
+async fn safe_to_close_clears_a_fetch_cancelled_before_its_first_poll() {
+    let rig = Rig::new(NOTHING);
+    let task = rig.source.start(false).await.unwrap();
+    assert!(rig.source.fetching());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(!rig.source.fetching());
+    assert!(rig.source.one.try_lock().is_ok());
+}
+
+#[tokio::test]
 async fn a_computer_without_the_file_has_no_device() {
     let rig = Rig::new(NOTHING);
     std::fs::remove_file(rig.path("data").join(FILE)).unwrap();

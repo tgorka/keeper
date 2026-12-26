@@ -20,6 +20,7 @@ import {
 import { TranscriptionJob } from "@/components/transcription/transcription-job";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { WINDOW_ROW_ATTR, WINDOW_VIEWPORT_ATTR } from "@/components/ui/window-list";
+import { editCounts } from "@/lib/close-edits";
 import * as ipc from "@/lib/ipc/client";
 import { transcriptionStore } from "@/lib/stores/transcription";
 import { resolveViewer } from "@/lib/viewers/registry";
@@ -138,6 +139,7 @@ describe("Transcript corrections", () => {
     // Edit text lands the reader in the field, not back on the ⋯.
     await waitFor(() => expect(field).toHaveFocus());
     fireEvent.change(field, { target: { value: "Kowalski will join us today." } });
+    expect(editCounts().kinds).toContain("transcript");
     fireEvent.keyDown(field, { key: "Enter" });
     await screen.findByRole("button", { name: "Accept" });
     expect(within(row("u1")).getByText("Kowalski will join us today.")).toBeVisible();
@@ -409,6 +411,7 @@ describe("Transcript corrections", () => {
     fireEvent.click(options[1]);
     await waitFor(() => expect(speaker).toHaveTextContent("Speaker 1"));
     fireEvent.change(text, { target: { value: "Sounds good." } });
+    expect(editCounts().kinds).toContain("transcript");
     fireEvent.click(screen.getByRole("button", { name: "Add line" }));
     expect(await screen.findByRole("button", { name: "Line actions u4" })).toBeInTheDocument();
     expect(ipc.transcriptInsertUtterance).toHaveBeenCalledWith(path, "u1", "S1", "Sounds good.");

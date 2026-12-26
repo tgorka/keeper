@@ -1,7 +1,14 @@
 import { act, render, screen } from "@testing-library/react";
 import { type FocusEvent, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { dropDraft, leaveKeepingDrafts, purgeDrafts, takeDraft, useKeptDraft } from "./kept-drafts";
+import {
+  dropDraft,
+  keepDraft,
+  leaveKeepingDrafts,
+  purgeDrafts,
+  takeDraft,
+  useKeptDraft,
+} from "./kept-drafts";
 
 let show: (shown: boolean) => void;
 function Editor({ name, always, device, onBlur }: Parameters<typeof Page>[0]) {
@@ -65,6 +72,14 @@ describe("unsaved text", () => {
     dropDraft("saved", "none of it");
     dropDraft("saved", "one");
     expect(takeDraft("saved")).toBeNull();
+  });
+
+  it("keeps a replacement handed back before the first take finishes", async () => {
+    keepDraft({ key: "same", text: "first" });
+    expect(takeDraft("same")?.text).toBe("first");
+    keepDraft({ key: "same", text: "new" });
+    await later();
+    expect(takeDraft("same")?.text).toBe("new");
   });
 
   it("goes with the account and the drive it belongs to; this device's own stays", async () => {

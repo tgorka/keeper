@@ -19,6 +19,7 @@
  * What programs on this computer drafted stands above them, in {@link DraftedSection}
  * (D-53): kept apart, with everything a person should know of a text that is not theirs.
  */
+
 import {
   type MouseEvent as ReactMouseEvent,
   useCallback,
@@ -36,6 +37,7 @@ import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
 import { accountHueVar } from "@/lib/account-hue";
 import { readChord } from "@/lib/chord";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatDraftAge } from "@/lib/format-time";
 import {
@@ -388,6 +390,7 @@ function ApprovalRow({
   onDiscard,
 }: ApprovalRowProps) {
   const [editValue, setEditValue] = useState(draft.body);
+  useUnkeptFile(editing && editValue !== draft.body, undefined, "approval");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // ---- Phone touch idioms (Story 13.6) ------------------------------------
   // Row-tap opens the inline editor, an explicit ≥44pt Approve button approves

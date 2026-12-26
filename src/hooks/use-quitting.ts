@@ -23,6 +23,7 @@ export function useQuitting(): void {
       const names = leafDraftsStore
         .getState()
         .listDrafts()
+        .filter((file) => file.others !== true)
         .map((entry) => entry.name);
       const nextKey = names.join("\0");
       if (!force && nextKey === lastKey) return;

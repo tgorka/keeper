@@ -43,12 +43,14 @@ use super::super::state::{slot_lock, RecordingRun};
 use crate::recording_audio::SessionClock;
 
 struct CapturingPlatform {
+    data: Option<PathBuf>,
     calls: Mutex<Vec<(String, String)>>,
 }
 
 impl CapturingPlatform {
     fn new() -> Self {
         Self {
+            data: None,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -60,7 +62,9 @@ impl CapturingPlatform {
 
 impl Platform for CapturingPlatform {
     fn data_dir(&self) -> Result<PathBuf, CoreError> {
-        Err(CoreError::Unsupported("test".to_owned()))
+        self.data
+            .clone()
+            .ok_or_else(|| CoreError::Unsupported("test".to_owned()))
     }
     fn keychain_set(&self, _key: &str, _value: &str) -> Result<(), CoreError> {
         Ok(())
@@ -2840,30 +2844,104 @@ fn a_retitle_outside_the_destination_root_repoints_nothing() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn safe_to_close_waits_for_the_driver_after_the_terminal_snapshot() {
+    use crate::ipc::{start_recording_session, AppState, SessionStart};
+    use keeper_core::vm::{RecordingCapabilitiesVm, RecordingSourcesVm, TccPermission};
+    use keeper_recordings::recording::{Recorder, SessionParams};
+    use tokio::sync::Notify;
+
+    struct Capture {
+        finalized: Notify,
+        finish: Notify,
+    }
+    impl Recorder for Capture {
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn run_session(
+            &self,
+            _: SessionParams,
+            _: impl std::future::Future<Output = ()> + Send + 'static,
+            mut tell: Box<dyn FnMut(RecordingEvent) + Send>,
+        ) -> Result<(), CoreError> {
+            tell(RecordingEvent::PreflightStarted);
+            tell(RecordingEvent::CaptureStarted);
+            tell(RecordingEvent::Stopping);
+            tell(RecordingEvent::Finalized);
+            self.finalized.notify_one();
+            self.finish.notified().await;
+            Ok(())
+        }
+        async fn get_capabilities(&self) -> Result<RecordingCapabilitiesVm, CoreError> {
+            unreachable!()
+        }
+        async fn list_sources(&self) -> Result<RecordingSourcesVm, CoreError> {
+            unreachable!()
+        }
+        async fn request_screen_recording(&self) -> Result<bool, CoreError> {
+            unreachable!()
+        }
+        async fn request_microphone(&self) -> Result<TccPermission, CoreError> {
+            unreachable!()
+        }
+        async fn request_camera(&self) -> Result<TccPermission, CoreError> {
+            unreachable!()
+        }
+    }
     let recording = || crate::daemon_shell::close_facts(std::iter::empty()).recording;
     let dir = tempfile::tempdir().expect("private folder");
-    let guard = crate::close_work::RECORDINGS.enter();
-    assert_eq!(recording(), Some(true));
-    let folder = dir
-        .path()
-        .canonicalize()
-        .expect("scratch root")
-        .join("session");
-    let mut sink = note_stub_sink(&folder, STUB_SESSION_A, Some("Weekly sync"));
-    let status = Arc::clone(&sink.status);
-    let (ended, terminal) = tokio::sync::oneshot::channel();
-    let (finish, wait) = tokio::sync::oneshot::channel();
-    let driver = crate::ipc::spawn_driver(guard, async move {
-        drive_synthetic_session(&mut sink, 1);
-        ended.send(()).expect("terminal");
-        wait.await.expect("finish");
+    let root = dir.path().canonicalize().expect("scratch root");
+    let state = AppState::with_platform(Arc::new(CapturingPlatform {
+        data: Some(root.clone()),
+        ..CapturingPlatform::new()
+    }));
+    let capture = Arc::new(Capture {
+        finalized: Notify::new(),
+        finish: Notify::new(),
     });
-    terminal.await.expect("recording ended");
-    assert!(!status_lock(&status).state.is_live());
-    assert!(folder.join("manifest.json").is_file());
-    assert_eq!(markdown_names(dir.path()).len(), 1);
+    let start = SessionStart {
+        busy: crate::close_work::RECORDINGS.enter(),
+        destination: Some(folder_destination(&root)),
+        target: None,
+        system_audio: Some(true),
+        microphone_enabled: Some(false),
+        microphone_device_id: None,
+        camera_enabled: Some(false),
+        camera_device_id: None,
+        meta_title: Some("Weekly sync".into()),
+        meta_participants: None,
+        meta_note: None,
+        meta_tags: None,
+        meta_custom: None,
+        note: None,
+        audio_extension: "m4a",
+        pause: None,
+    };
     assert_eq!(recording(), Some(true));
-    finish.send(()).expect("release");
-    driver.await.expect("driver completed");
+    let snapshot = start_recording_session(
+        None,
+        &state,
+        &keeper_telemetry::Telemetry::open(None, None),
+        start,
+        Arc::clone(&capture),
+    )
+    .expect("start");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        capture.finalized.notified(),
+    )
+    .await
+    .expect("terminal");
+    let mut run = slot_lock(&state.recording_run).take().expect("run");
+    assert!(!status_lock(&run.status).state.is_live());
+    let folder = PathBuf::from(snapshot.output_path.expect("session"));
+    assert!(folder.join("manifest.json").is_file());
+    assert_eq!(markdown_names(folder.parent().expect("root")).len(), 1);
+    assert_eq!(recording(), Some(true));
+    capture.finish.notify_one();
+    run.driver
+        .take()
+        .expect("driver")
+        .await
+        .expect("driver completed");
     assert_eq!(recording(), Some(false));
 }

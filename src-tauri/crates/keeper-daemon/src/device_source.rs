@@ -740,6 +740,19 @@ pub async fn seen(kind: DeviceWarningKind, at_ms: i64) -> Option<String> {
     kept.unwrap_or_else(|error| Some(error.to_string()))
 }
 
+// Construct before spawning so even cancellation before the first poll
+// clears progress. Release the run permit only after the flag is clear.
+struct Fetch {
+    source: Arc<DeviceSource>,
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.source.show(None);
+    }
+}
+
 impl DeviceSource {
     #[must_use]
     pub(crate) fn fetching(&self) -> bool {
@@ -901,11 +914,12 @@ impl DeviceSource {
             words: phase_words(&definition.name, ""),
             percent: None,
         }));
-        let me = Arc::clone(self);
+        let fetch = Fetch {
+            source: Arc::clone(self),
+            _permit: turn,
+        };
         Ok(tokio::spawn(async move {
-            me.run(definition, by_itself).await;
-            me.show(None);
-            drop(turn);
+            fetch.source.run(definition, by_itself).await;
         }))
     }
 

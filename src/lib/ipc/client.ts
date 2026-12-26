@@ -3877,8 +3877,12 @@ export async function windowUnsavedFilesSet(names: string[]): Promise<void> {
   await invoke<void>("window_unsaved_files_set", { names });
 }
 
-export async function windowReportEdits(files: number, drafts: number): Promise<void> {
-  await invoke<void>("window_report_edits", { files, drafts });
+export async function windowReportEdits(
+  files: number,
+  drafts: number,
+  kinds: readonly string[],
+): Promise<void> {
+  await invoke<void>("window_report_edits", { files, drafts, kinds });
 }
 
 /**

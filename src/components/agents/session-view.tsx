@@ -112,15 +112,18 @@ export function SessionView({
   useKeptDraft(() =>
     sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
   );
-  // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
+  // An unavailable or archived session must leave the kept text readable.
+  const editable = vm?.complete === true && !vm.readOnly;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a session is keyed by database and id
   useEffect(() => {
+    if (!editable) return;
     const kept = takeDraft(draftKey);
     if (kept !== null) {
       written.current = kept.text;
       reportDraft(kept.text !== "");
       stores.composer.getState().restore(database, sessionId, kept.text);
     }
-  }, []);
+  }, [editable]);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
   // session answers it: with drives the menu opens; without (the role or the agent's profile
   // changed since the row was drawn) the request is dropped, so it never opens later on its own.

@@ -6,7 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { editCounts } from "@/lib/close-edits";
 import type * as Ipc from "@/lib/ipc/client";
 import type { AgentChildSessionVm, AgentSessionViewVm } from "@/lib/ipc/client";
-import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { keepDraft, leaveKeepingDrafts, takeDraft } from "@/lib/kept-drafts";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 
 const mock = vi.hoisted(() => ({
@@ -339,6 +339,20 @@ describe("the composer's bar (owner ruling 2026-10-27)", () => {
     expect(screen.getByRole("button", { name: "Effort: Medium" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Model: beta-small" }));
     expect(await screen.findByRole("dialog", { name: "Choose a model" })).toBeInTheDocument();
+  });
+
+  it("leaves an archived session's text available for recovery", async () => {
+    const key = JSON.stringify(["session", "beta", "same.1"]);
+    keepDraft({ key, text: "unfinished reply" });
+    render(
+      <TooltipProvider>
+        <SessionView target={{ database: "beta", sessionId: "same.1" }} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(mock.view).not.toBeNull());
+    await act(async () => mock.view?.({ ...vm, archived: true, readOnly: true }));
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(takeDraft(key)?.text).toBe("unfinished reply");
   });
 
   it("keeps the reading on an archived session, and its untrusted chip offers no fresh chat (R598-03)", async () => {

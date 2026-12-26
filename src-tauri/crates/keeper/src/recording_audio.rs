@@ -302,7 +302,7 @@ async fn begin(
         &mut session,
     )
     .await?;
-    ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder))
+    ipc::start_recording_session(Some(app), state, telemetry, session, Arc::new(recorder))
 }
 
 /// The recorder of one session, or why nothing can be recorded now: said before a session
@@ -392,7 +392,13 @@ async fn sidecar_begin(
     if let Some(why) = sidecar_refusal(microphone, screen) {
         return Err(refused(why));
     }
-    ipc::start_recording_session(app, state, telemetry, session, Arc::clone(&state.recorder))
+    ipc::start_recording_session(
+        Some(app),
+        state,
+        telemetry,
+        session,
+        Arc::clone(&state.recorder),
+    )
 }
 
 /// The drives whose recordings folder can be written now, in the order keeper lists them.

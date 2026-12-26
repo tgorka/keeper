@@ -58,6 +58,7 @@
  * for the same reason `tracing::debug!` does not reach a packaged app's log.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { syncReadText, syncWriteEntry, type TextFileVm } from "@/lib/ipc/client";
 import { dropDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
@@ -240,10 +241,10 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   /** What the file was when the person's text was begun: another base only once it is saved. */
   const base = useRef("");
+  const dirty = !loading && loadedKey === draftKey && content !== persisted;
+  useUnkeptFile(dirty, draftKey);
   useKeptDraft(() =>
-    loading || loadedKey !== draftKey || content === persisted
-      ? null
-      : { key: draftKey, text: content, base: base.current },
+    !dirty ? null : { key: draftKey, kind: "file", text: content, base: base.current },
   );
   /** The buffer is a draft over a file that changed since: the next save says so, and no more. */
   const overChanged = useRef(false);

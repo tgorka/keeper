@@ -14,8 +14,10 @@
  * DW-162 names and an assertion on `syncWriteEntry` alone cannot tell "declined
  * for a reason" from "forgot to call it".
  */
+
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import type { TextFileVm } from "@/lib/ipc/client";
 
 const syncReadText = vi.fn<(id: string, subpath: string) => Promise<TextFileVm>>();
@@ -80,7 +82,9 @@ describe("useTextFile, left with unsaved text", () => {
   it("has it again, unsaved, when a link took the person away and they come back", async () => {
     syncReadText.mockResolvedValue(opened("on disk"));
     const { unmount } = await typed("on disk, and more");
+    expect(editCounts().kinds).toContain("file");
     leaveKeepingDrafts(unmount);
+    expect(editCounts().files).toBe(1);
 
     const other = await mounted("p1", "notes/b.md");
     expect(other.result.current.content).toBe("on disk");

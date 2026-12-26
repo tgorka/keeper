@@ -70,6 +70,7 @@ import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useInlineSlash } from "@/hooks/use-inline-slash";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
+import { useUnkeptFile } from "@/lib/close-edits";
 import {
   clearDraft,
   DraftsAtOnce,
@@ -715,6 +716,11 @@ export function Composer({
   );
 
   const attachments = useConversationAttachments((s) => s.pending);
+  useUnkeptFile(
+    (keepsDraft || transport === "session") && (attachments.length > 0 || reading.length > 0),
+    undefined,
+    "attachments",
+  );
   // The attach/paste affordances are available only when the parent wires the
   // attachment dispatcher and the composer is enabled.
   const attachEnabled = onSendAttachments != null && !disabled;
@@ -744,6 +750,7 @@ export function Composer({
   // draft is stashed first so cancel can restore it.
   const editTargetKey = pending?.mode === "edit" ? pending.targetKey : null;
   const prefilledFor = useRef<string | null>(null);
+  useUnkeptFile(editTargetKey !== null && draft !== (editPrefill ?? ""), undefined, "message");
   useEffect(() => {
     if (editTargetKey !== null && prefilledFor.current !== editTargetKey) {
       prefilledFor.current = editTargetKey;

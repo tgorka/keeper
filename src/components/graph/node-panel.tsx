@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { graphEdit, graphIntentDismiss } from "@/lib/ipc/client";
 import type { GraphConnectionVm } from "@/lib/ipc/gen/GraphConnectionVm";
@@ -265,12 +266,11 @@ function NodeHeader({
   const [confirm, setConfirm] = useState(false);
   // The one field that is open, when it holds another text than the node.
   const draftKey = (field: "title" | "description") => JSON.stringify([domain, node.id, field]);
-  useKeptDraft(() => {
-    if (editing === null || busy) return null;
-    const [text, was] =
-      editing === "title" ? [title, node.title] : [description, node.description ?? ""];
-    return text === was ? null : { key: draftKey(editing), text };
-  });
+  const [text, was] =
+    editing === "title" ? [title, node.title] : [description, node.description ?? ""];
+  const dirty = editing !== null && text !== was;
+  useUnkeptFile(dirty, editing === null ? undefined : draftKey(editing), "node");
+  useKeptDraft(() => (!dirty || busy ? null : { key: draftKey(editing), kind: "node", text }));
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
     const [aTitle, aDescription] = [
@@ -534,6 +534,14 @@ function Properties({ node, busy, edit }: { node: GraphNodeVm; busy: boolean; ed
   const [adding, setAdding] = useState(false);
   const [key, setKey] = useState("");
   const [removing, setRemoving] = useState<string | null>(null);
+
+  const original = node.properties.find((property) => property.key === editing);
+  useUnkeptFile(
+    (adding && (key !== "" || value !== "")) ||
+      (original !== undefined && (value !== original.display || type !== typeOf(original))),
+    undefined,
+    "node",
+  );
 
   const start = (property: GraphPropertyVm) => {
     setEditing(property.key);
@@ -842,6 +850,7 @@ function AddConnection({ node, busy, edit }: { node: GraphNodeVm; busy: boolean;
   const [outgoing, setOutgoing] = useState(true);
   const [newTitle, setNewTitle] = useState<string | null>(null);
   const [newKind, setNewKind] = useState(NODE_KINDS[0]);
+  useUnkeptFile(open && (relation !== "" || !!newTitle), undefined, "node");
 
   const connect = (change: GraphEditVm) =>
     void edit(change).then((kept) => {

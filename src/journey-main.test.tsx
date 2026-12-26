@@ -124,7 +124,7 @@ describe("the journey window's entry", () => {
       await waitFor(() =>
         expect(invoke).toHaveBeenCalledWith(
           "window_report_edits",
-          { files: 0, drafts: 0 },
+          { files: 0, drafts: 0, kinds: [] },
           undefined,
         ),
       );
@@ -139,7 +139,7 @@ describe("the journey window's entry", () => {
       await waitFor(() =>
         expect(invoke).toHaveBeenLastCalledWith(
           "window_report_edits",
-          { files: 1, drafts: 0 },
+          { files: 1, drafts: 0, kinds: [] },
           undefined,
         ),
       );

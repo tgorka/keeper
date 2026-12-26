@@ -52,6 +52,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import type { RecordingNoteStubVm } from "@/lib/ipc/client";
 import {
@@ -171,11 +172,19 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
   // does not chase it on the next render.
   const offeredFocus = useRef(false);
 
+  const dirty = stub !== null && outcome === null && draft !== committedBody.current;
+  useUnkeptFile(dirty, stub ? draftKey(stub.sessionId) : undefined, "note");
   useKeptDraft(
     () =>
-      stub === null || outcome !== null || draft === committedBody.current
+      !dirty
         ? null
-        : { key: draftKey(stub.sessionId), text: draft, base: base.current, device: true },
+        : {
+            key: draftKey(stub.sessionId),
+            kind: "note",
+            text: draft,
+            base: base.current,
+            device: true,
+          },
     true,
   );
 
@@ -210,7 +219,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       const foreign = before !== null && before.sessionId !== resolved.sessionId;
       if (foreign && words.current !== committedBody.current) {
         const key = draftKey(before.sessionId);
-        keepDraft({ key, text: words.current, base: base.current, device: true });
+        keepDraft({ key, kind: "note", text: words.current, base: base.current, device: true });
       }
       const kept = takeDraft(draftKey(resolved.sessionId));
       if (foreign || !touched.current) {

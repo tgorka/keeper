@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 
 // Mock the typed IPC client so the surface never touches Tauri.
 vi.mock("@/lib/ipc/client", () => ({
@@ -418,6 +419,7 @@ describe("RecordingNoteStub", () => {
     const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
 
     fireEvent.change(field, { target: { value: `${BODY}Ship date moved.` } });
+    expect(editCounts().kinds).toContain("note");
     fireEvent.blur(field);
 
     await waitFor(() =>
