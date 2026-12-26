@@ -145,9 +145,6 @@ pkgs.testers.runNixOSTest {
             f"journalctl _SYSTEMD_USER_UNIT={unit} --no-pager -o cat"
         )
 
-    def stand_in_journal():
-        return machine.succeed("journalctl _COMM=stand_in --no-pager -o cat")
-
     def until(what, condition, within=30):
         end = time.time() + within
         while time.time() < end:
@@ -406,7 +403,7 @@ pkgs.testers.runNixOSTest {
         assert "Closing { reason: Logout" in journal()
         until("locked", is_locked)
         assert not person_unlocks()
-        until("no login session logged", lambda: "there is no login session" in stand_in_journal())
+        assert "there is no login session" in journal()
         assert shows("keeper-key.service", "StatusText") == "locked"
 
         # Log back in, unlock, then log out leaving a background process so the
@@ -426,7 +423,7 @@ pkgs.testers.runNixOSTest {
         until("locked", is_locked)
         # Nobody sits there, so no key is taken.
         assert not person_unlocks()
-        until("no login session logged again", lambda: stand_in_journal().count("there is no login session") >= 2)
+        assert journal().count("there is no login session") >= 2
         assert shows("keeper-key.service", "StatusText") == "locked"
 
     with subtest("INV-3: no byte of a key on the disk, in a log or in a file in memory"):

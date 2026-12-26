@@ -123,13 +123,14 @@ mod linux {
                 changed = seen.changed() => changed?,
                 _ = unlocks.recv() => {
                     let lent = lend(&socket(data))?;
-                    let status = Command::new(std::env::current_exe()?)
+                    let output = Command::new(std::env::current_exe()?)
                         .arg("hand")
                         .args([data, entry_file])
                         .stdin(OwnedFd::from(lent))
-                        .status()
+                        .output()
                         .await?;
-                    println!("unlocked: {}", status.success());
+                    print!("{}", String::from_utf8_lossy(&output.stdout));
+                    println!("unlocked: {}", output.status.success());
                 }
                 _ = locks.recv() => line.lock_by_hand().await?,
             }
