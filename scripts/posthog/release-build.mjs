@@ -8,6 +8,9 @@ const expected = [
   "build",
   "--config",
   "src-tauri/crates/keeper/tauri.conf.json",
+  // CI has no updater key and makes nothing that would need one (scripts/sign-release.py).
+  "--config",
+  '{"bundle":{"createUpdaterArtifacts":false}}',
   "--target",
   "aarch64-apple-darwin",
 ];
