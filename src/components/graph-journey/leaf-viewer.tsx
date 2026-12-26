@@ -100,7 +100,6 @@ import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-actio
 import { useMayChange } from "./may-change";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
 import { type LeafActs, leafSays } from "./open-file/leaf-says";
-import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
 export { leafViewerKind };
@@ -349,6 +348,8 @@ type CommentsPanelComponent =
 let cachedCommentsPanel: CommentsPanelComponent | null = null;
 type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
 let cachedActionDialog: ActionDialogComponent | null = null;
+type MenuComponent = typeof import("./river-menu").RiverContextMenu;
+let cachedMenu: MenuComponent | null = null;
 type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-file").LiveStatusBar;
 let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
 const logLeafFailure = logFailure("journey.leafViewer");
@@ -783,16 +784,16 @@ export function LeafViewer({
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
+  const [MenuView, setMenuView] = useState<MenuComponent | null>(() => cachedMenu);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
   const [diskConflict, setDiskConflict] = useState<{ text: string; open: boolean } | null>(null);
   const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
   const [comments, setComments] = useState<readonly PassageComment[]>([]);
-  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentsAsked, setCommentsOpen] = useState(false);
   /** A comment is for a conversation, and where nothing is changed there is none to put it in. */
-  const commentable = useRef(mayChange);
-  commentable.current = mayChange;
+  const commentsOpen = mayChange && commentsAsked;
   const [commentComposing, setCommentComposing] = useState(false);
   const [CommentsPanelView, setCommentsPanelView] = useState<CommentsPanelComponent | null>(
     () => cachedCommentsPanel,
@@ -875,6 +876,26 @@ export function LeafViewer({
     };
   }, [commentsOpen]);
 
+  // The menu comes with its first press, for the same budget.
+  useEffect(() => {
+    if (menu === null || cachedMenu !== null) return;
+    let live = true;
+    import("./river-menu").then(
+      (mod) => {
+        cachedMenu = mod.RiverContextMenu;
+        if (live) setMenuView(() => mod.RiverContextMenu);
+      },
+      (error) => {
+        logLeafFailure(error);
+        // The next press asks for it again.
+        if (live) setMenu(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [menu]);
+
   // Load the rename/delete/variant action dialog only when first opened (keeps leaf-viewer &
   // standalone-file-window well under the 30 KB chunk budget).
   useEffect(() => {
@@ -914,7 +935,7 @@ export function LeafViewer({
           onFileResolvedRef.current?.({ entryId: next.entryId, fileName: next.file.name });
           const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
           setComments(keptComments);
-          if (keptComments.length > 0 && commentable.current) setCommentsOpen(true);
+          if (keptComments.length > 0) setCommentsOpen(true);
           const kept = standalone
             ? null
             : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
@@ -1611,7 +1632,6 @@ export function LeafViewer({
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
     if (
-      mayChange &&
       shown.kind === "text" &&
       event.altKey &&
       event.shiftKey &&
@@ -2393,7 +2413,7 @@ export function LeafViewer({
           </button>
         </footer>
       )}
-      <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
+      {MenuView !== null && <MenuView menu={menu} onClose={() => setMenu(null)} />}
       {actionDialog !== null && ActionDialogView !== null && (
         <ActionDialogView
           request={actionDialog}
