@@ -1,4 +1,4 @@
-import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
+import { isPenOnly, keepChoices, keptChoices } from "@/lib/pen-only";
 import type { PenPreset, ToolState } from "../tools";
 import { INKS, type InkName } from "../types";
 
@@ -15,7 +15,7 @@ export interface PagePreferences {
   readonly shapeHold: boolean;
   readonly leftHanded: boolean;
   readonly hideWhileWriting: boolean;
-  /** Fingers do nothing on the paper. */
+  /** Fingers do nothing on the paper: `pen-only.ts` keeps it, for the map as well. */
   readonly penOnly: boolean;
   /** Off with "Disable automatic scrolling". */
   readonly follow: boolean;
@@ -36,11 +36,6 @@ export const DEFAULT_PREFERENCES: PagePreferences = {
   follow: true,
 };
 
-/** Small choices of this device lie in keeper's cookies, as every fold and column width does. */
-const YEAR = 60 * 60 * 24 * 365;
-const cookieName = (account: string) =>
-  `keeper_keeperbook_${account.replace(/[^A-Za-z0-9]/g, (sign) => `.${sign.charCodeAt(0).toString(16)}`)}`;
-
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
@@ -52,17 +47,11 @@ function penFrom(value: unknown, fallback: PenPreset): PenPreset {
 }
 
 /** Whatever lies in the storage, the answer is a full set: an unknown value falls back alone. */
-export function parsePreferences(text: string | null): PagePreferences {
-  let value: unknown = null;
-  try {
-    value = text === null ? null : JSON.parse(text);
-  } catch {
-    value = null;
-  }
+export function readPreferences(account: string): PagePreferences {
+  const value = keptChoices(account);
   const base = DEFAULT_PREFERENCES;
-  if (!isRecord(value)) return base;
   const pens: readonly unknown[] = Array.isArray(value.pens) ? value.pens : [];
-  const flag = (name: "shapeHold" | "leftHanded" | "hideWhileWriting" | "penOnly" | "follow") =>
+  const flag = (name: "shapeHold" | "leftHanded" | "hideWhileWriting" | "follow") =>
     typeof value[name] === "boolean" ? (value[name] as boolean) : base[name];
   return {
     pens: [
@@ -75,25 +64,15 @@ export function parsePreferences(text: string | null): PagePreferences {
     shapeHold: flag("shapeHold"),
     leftHanded: flag("leftHanded"),
     hideWhileWriting: flag("hideWhileWriting"),
-    penOnly: flag("penOnly"),
+    penOnly: isPenOnly(account),
     follow: flag("follow"),
   };
 }
 
-export function readPreferences(account: string): PagePreferences {
-  const begin = `${cookieName(account)}=`;
-  const pair = readCookies()
-    .split(";")
-    .find((one) => one.trim().startsWith(begin));
-  if (pair === undefined) return DEFAULT_PREFERENCES;
-  try {
-    return parsePreferences(decodeURIComponent(pair.trim().slice(begin.length)));
-  } catch {
-    return DEFAULT_PREFERENCES;
-  }
-}
-
-export function writePreferences(account: string, preferences: PagePreferences): void {
-  const value = encodeURIComponent(JSON.stringify(preferences));
-  writeCookie(`${cookieName(account)}=${value}; path=/; max-age=${YEAR}; samesite=lax`);
+/** Remembers all of them but "Pen only", which has its own hand. */
+export function writePreferences(
+  account: string,
+  { penOnly: _, ...preferences }: PagePreferences,
+): void {
+  keepChoices(account, preferences);
 }

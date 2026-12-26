@@ -1,0 +1,72 @@
+import { act, renderHook } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
+import { readPreferences, writePreferences } from "./keeperbook/ui/preferences";
+import { forgetPenOnlyForTest, isPenOnly, onPenOnly, setPenOnly, usePenOnly } from "./pen-only";
+
+beforeEach(() => {
+  for (const pair of readCookies().split(";")) {
+    writeCookie(`${pair.split("=")[0].trim()}=; path=/; max-age=0`);
+  }
+  forgetPenOnlyForTest();
+});
+
+describe("Pen only", () => {
+  it("is off at first, and stays as it was set over a start of keeper", () => {
+    expect(isPenOnly()).toBe(false);
+    setPenOnly(true);
+    forgetPenOnlyForTest();
+    expect(isPenOnly()).toBe(true);
+  });
+
+  it("is still the one a build before this kept with the page's preferences", () => {
+    const kept = encodeURIComponent(JSON.stringify({ penOnly: true, leftHanded: true, pen: 1 }));
+    writeCookie(`keeper_keeperbook_.40mia.3aexample.2eorg=${kept}; path=/`);
+    expect(isPenOnly("@mia:example.org")).toBe(true);
+    expect(readPreferences("@mia:example.org")).toMatchObject({ penOnly: true, leftHanded: true });
+    setPenOnly(false, "@mia:example.org");
+    forgetPenOnlyForTest();
+    // Nothing else of theirs went with it.
+    expect(readPreferences("@mia:example.org")).toMatchObject({
+      penOnly: false,
+      leftHanded: true,
+      pen: 1,
+    });
+  });
+
+  it("is each account's own", () => {
+    setPenOnly(true, "mia");
+    expect([isPenOnly("mia"), isPenOnly("leo"), isPenOnly()]).toEqual([true, false, false]);
+  });
+
+  it("is not brought back by preferences that were read before it changed", () => {
+    const before = readPreferences("mia");
+    setPenOnly(true, "mia");
+    writePreferences("mia", { ...before, leftHanded: true });
+    forgetPenOnlyForTest();
+    expect(readPreferences("mia")).toMatchObject({ penOnly: true, leftHanded: true });
+  });
+
+  it("tells whoever follows it, once for each change", () => {
+    const heard = vi.fn();
+    const stop = onPenOnly(heard);
+    const { result } = renderHook(() => usePenOnly("mia"));
+    act(() => setPenOnly(true, "mia"));
+    act(() => setPenOnly(true, "mia"));
+    expect(result.current).toBe(true);
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+    act(() => setPenOnly(false, "mia"));
+    expect(result.current).toBe(false);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds for as long as keeper runs where nothing can be remembered", () => {
+    vi.spyOn(Document.prototype, "cookie", "set").mockImplementation(() => {});
+    vi.stubGlobal("localStorage", undefined);
+    setPenOnly(true);
+    expect(isPenOnly()).toBe(true);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+});

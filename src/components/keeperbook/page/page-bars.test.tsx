@@ -1,6 +1,8 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { readPreferences } from "@/lib/keeperbook/ui/preferences";
+import { setPenOnly } from "@/lib/pen-only";
 import { platformStore } from "@/lib/stores/platform";
 import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
@@ -188,6 +190,21 @@ describe("the page's bars", () => {
       finger();
       expect(penOnly()).not.toBeNull();
     });
+  });
+
+  it("hears Pen only as it is set beside it, and never brings its own old setting back", () => {
+    open();
+    finger();
+    act(() => setPenOnly(true));
+    expect(penOnly()).toHaveAttribute("aria-pressed", "true");
+    expect(surface.props?.tools).toMatchObject({ penOnly: true });
+    // Another of its choices is remembered, and that one alone.
+    press("More");
+    press("Left-handed");
+    expect(readPreferences("device")).toMatchObject({ penOnly: true, leftHanded: true });
+    act(() => setPenOnly(false));
+    expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+    expect(readPreferences("device")).toMatchObject({ penOnly: false, leftHanded: true });
   });
 
   it("Pen only is one press away, gives the pen a way to move the page, and stays on this device", () => {

@@ -230,6 +230,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const onNewPage = reading || state.notice === "role_lost" ? undefined : props.onNewPage;
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
+  useEffect(() => tools.getState().followPenOnly(), [tools]);
   const held = useStore(tools);
   const { tool, preferences, fingerDraws } = held;
   const toolState = useMemo(() => toolStateOf(held), [held]);

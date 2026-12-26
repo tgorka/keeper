@@ -1,4 +1,5 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { isPenOnly, onPenOnly, setPenOnly } from "@/lib/pen-only";
 import { isPhone } from "@/lib/stores/platform";
 import type { PenPreset, ToolId, ToolState } from "../tools";
 import {
@@ -23,6 +24,8 @@ export interface PageToolsState {
   /** A finger draws, or does nothing at all: one switches the other off. */
   setFingerDraws(on: boolean): void;
   setPenOnly(on: boolean): void;
+  /** Takes over "Pen only" as it was set elsewhere, now and until the returned function is called. */
+  followPenOnly(): () => void;
 }
 
 export type PageTools = StoreApi<PageToolsState>;
@@ -44,6 +47,15 @@ export function createPageTools(account: string): PageTools {
     const choose = (tool: ToolId) => {
       const { tool: present } = get();
       if (tool !== present) set({ tool, before: present });
+    };
+    const takePenOnly = (penOnly: boolean) => {
+      set({
+        fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen),
+        preferences: { ...get().preferences, penOnly },
+      });
+      // The rail has no "Move page" any more, and a finger moves the page again.
+      const { tool, before } = get();
+      if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
     };
     return {
       tool: "pen",
@@ -67,11 +79,16 @@ export function createPageTools(account: string): PageTools {
         if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
       },
       setPenOnly: (penOnly) => {
-        set({ fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen) });
-        prefer({ penOnly });
-        // The rail has no "Move page" any more, and a finger moves the page again.
-        const { tool, before } = get();
-        if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
+        setPenOnly(penOnly, account);
+        takePenOnly(penOnly);
+      },
+      followPenOnly: () => {
+        const look = () => {
+          const penOnly = isPenOnly(account);
+          if (penOnly !== get().preferences.penOnly) takePenOnly(penOnly);
+        };
+        look();
+        return onPenOnly(look);
       },
     };
   });

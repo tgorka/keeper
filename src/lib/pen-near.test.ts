@@ -1,0 +1,101 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onPenNear, penNear, usePenNear } from "./pen-near";
+
+/** A word of a pointer, as the window hears it from anywhere on the page. */
+function says(type: string, more: object = {}) {
+  const event = new MouseEvent(type, { bubbles: true });
+  const facts = { pointerType: "pen", pointerId: 7, buttons: 0, relatedTarget: null, ...more };
+  for (const [key, value] of Object.entries(facts)) Object.defineProperty(event, key, { value });
+  document.body.dispatchEvent(event);
+}
+const pass = (ms: number) => vi.advanceTimersByTime(ms);
+let heard = vi.fn<() => void>();
+let stop = () => {};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  heard = vi.fn();
+  stop = onPenNear(heard);
+});
+afterEach(() => {
+  stop();
+  vi.useRealTimers();
+});
+
+describe("a pen near the glass", () => {
+  it("is near from its first hover, and no longer a moment after it went", () => {
+    expect(penNear()).toBe(false);
+    says("pointermove");
+    expect(penNear()).toBe(true);
+    says("pointerout");
+    pass(349);
+    expect(penNear()).toBe(true);
+    pass(10);
+    expect(penNear()).toBe(false);
+    expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it("is near for as long as it lies on the glass, however still", () => {
+    says("pointerdown", { buttons: 1 });
+    pass(60_000);
+    expect(penNear()).toBe(true);
+    says("pointerup");
+    pass(360);
+    expect(penNear()).toBe(false);
+  });
+
+  it("is gone when it hovers and says nothing more, and stays while it trembles", () => {
+    for (let i = 0; i < 20; i += 1) {
+      says("pointermove");
+      pass(400);
+    }
+    expect(penNear()).toBe(true);
+    expect(heard).toHaveBeenCalledTimes(1);
+    pass(1_200);
+    expect(penNear()).toBe(false);
+    expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it("has lifted when it moves without touching, though nobody said so", () => {
+    says("pointerdown", { buttons: 1 });
+    says("pointermove");
+    pass(1_600);
+    expect(penNear()).toBe(false);
+  });
+
+  it("goes nowhere from one thing on the page to another", () => {
+    says("pointerdown", { buttons: 1 });
+    says("pointerout", { relatedTarget: document.body });
+    pass(5_000);
+    expect(penNear()).toBe(true);
+    says("pointercancel");
+  });
+
+  it("is no finger and no mouse", () => {
+    says("pointerdown", { pointerType: "touch", buttons: 1 });
+    says("pointermove", { pointerType: "mouse" });
+    expect(penNear()).toBe(false);
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  it("is gone behind another window, where its end is told to nobody", () => {
+    says("pointerdown", { buttons: 1 });
+    window.dispatchEvent(new Event("blur"));
+    expect(penNear()).toBe(false);
+    expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it("is listened for only while somebody follows it", () => {
+    stop();
+    says("pointermove");
+    expect(penNear()).toBe(false);
+    const { result, unmount } = renderHook(() => usePenNear());
+    act(() => says("pointermove"));
+    expect(result.current).toBe(true);
+    act(() => pass(1_600));
+    expect(result.current).toBe(false);
+    unmount();
+    stop = onPenNear(heard);
+  });
+});
