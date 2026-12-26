@@ -34,6 +34,7 @@ export default function KeeperbookView() {
         key={page.entryId}
         location={page}
         onBack={keeperbookStore.getState().closePage}
+        fromRiver={overMap}
         onOpen={
           overMap ? keeperbookStore.getState().openOverMap : keeperbookStore.getState().openPage
         }
