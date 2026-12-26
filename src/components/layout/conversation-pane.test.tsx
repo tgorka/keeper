@@ -928,6 +928,58 @@ describe("ConversationPane", () => {
     expect(pending[0]).toMatchObject({ kind: "path", path: "/home/alice/dropped.png" });
   });
 
+  it("ignores a file dropped outside the conversation box (census [12])", async () => {
+    const captured: { onBatch: ((b: TimelineBatch) => void) | null } = { onBatch: null };
+    const dropped: { handler: ((e: unknown) => void) | null } = { handler: null };
+    subscribeTimeline.mockImplementation((_a, _r, onBatch: (b: TimelineBatch) => void) => {
+      captured.onBatch = onBatch;
+      return Promise.resolve(1);
+    });
+    onDragDropEvent.mockImplementation((handler?: (e: unknown) => void) => {
+      dropped.handler = handler ?? null;
+      return Promise.resolve(() => {});
+    });
+    roomsStore.getState().selectRoom({ accountId: account.accountId, roomId: "!room:example.org" });
+    render(<ConversationPane {...noopProps()} />);
+    captured.onBatch?.({ ops: [message("k1", "@bob:example.org", "hi")] });
+    await waitFor(() => expect(dropped.handler).not.toBeNull());
+
+    const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 400,
+      y: 150,
+      left: 400,
+      top: 150,
+      right: 900,
+      bottom: 650,
+      width: 500,
+      height: 500,
+      toJSON: () => ({}),
+    } as DOMRect);
+    try {
+      // Dropped on the River beside the stone (x = 80 < left = 400): ignored.
+      dropped.handler?.({
+        payload: { type: "drop", paths: ["/home/alice/on-river.png"], position: { x: 80, y: 300 } },
+      });
+      expect(attachmentsStore.getState().pending).toHaveLength(0);
+
+      // Dropped inside the conversation box: accepted.
+      dropped.handler?.({
+        payload: {
+          type: "drop",
+          paths: ["/home/alice/in-chat.png"],
+          position: { x: 600, y: 300 },
+        },
+      });
+      await waitFor(() => expect(attachmentsStore.getState().pending).toHaveLength(1));
+      expect(attachmentsStore.getState().pending[0]).toMatchObject({
+        kind: "path",
+        path: "/home/alice/in-chat.png",
+      });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
   it("removes each attachment from the tray as it enqueues so a partial failure never re-sends it", async () => {
     const captured: { onBatch: ((b: TimelineBatch) => void) | null } = { onBatch: null };
     subscribeTimeline.mockImplementation((_a, _r, onBatch: (b: TimelineBatch) => void) => {

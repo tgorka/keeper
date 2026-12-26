@@ -183,6 +183,26 @@ function droppedOnThread(at: { x: number; y: number } | undefined): boolean {
   return under?.closest("[data-thread]") != null;
 }
 
+/**
+ * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)
+ * landed inside `box`. A drop without coordinates is kept; a drop outside `box`'s rectangle or over
+ * an unrelated element (such as the River beside a stone) is ignored so it never attaches twice
+ * (census [12]).
+ */
+function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | undefined): boolean {
+  if (at === undefined || box === null) return true;
+  const rect = box.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (at.x < rect.left || at.x > rect.right || at.y < rect.top || at.y > rect.bottom) {
+    return false;
+  }
+  const under = document.elementFromPoint?.(at.x, at.y);
+  if (under == null || under === document.body || under === document.documentElement) {
+    return true;
+  }
+  return box.contains(under) || under.contains(box);
+}
+
 interface ConversationBodyProps {
   /** The room's owning account, or `null` when no conversation is open. */
   accountId: string | null;
@@ -705,8 +725,13 @@ export function ConversationBody({
   // cross IPC), which are pushed into the composer's pending-attachment tray.
   const takeDrop = useCallback(
     (paths: string[], position: { x: number; y: number } | undefined) => {
-      // The room and its open thread both hear every drop; one of them takes it.
-      if (paths.length === 0 || droppedOnThread(position) !== inThread) {
+      // The room and its open thread both hear every drop; one of them takes it,
+      // and a drop outside this conversation's box (e.g. on the River beside a stone) is ignored.
+      if (
+        paths.length === 0 ||
+        droppedOnThread(position) !== inThread ||
+        !droppedInside(rootRef.current, position)
+      ) {
         return;
       }
       // A directory drop can't be read as a single attachment; the Rust file

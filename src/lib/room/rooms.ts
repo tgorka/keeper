@@ -16,7 +16,12 @@ export interface RoomAsked {
 /** What a view of one column asks: its rows with their buttons, as they are in a window of 800 px. */
 const ONE_COLUMN: RoomAsked = { width: 640 };
 
+/** What a two-column view asks: two columns side by side with a 420 px pane floor under the bar. */
+const TWO_COLUMNS: RoomAsked = { width: 768, height: 420 };
+
 export const ROOMS = {
+  inbox: TWO_COLUMNS,
+  archive: TWO_COLUMNS,
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
   approval: ONE_COLUMN,

@@ -292,12 +292,12 @@ describe("leaving", () => {
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
     await opened();
-    const chats = screen.getByRole("button", { name: "Chats" });
-    chats.focus();
-    fireEvent.click(chats);
-    expect(view()).toBe("inbox");
+    const settings = screen.getByRole("button", { name: "Settings" });
+    settings.focus();
+    fireEvent.click(settings);
+    expect(view()).toBe("settings");
     expect(kept).toEqual(["the words"]);
-    expect(chats).toHaveFocus();
+    expect(settings).toHaveFocus();
   });
 
   it("takes the last way that was pressed while the view thinks", async () => {

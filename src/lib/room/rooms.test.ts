@@ -19,21 +19,22 @@ afterEach(() => {
 
 describe("the views that stand in a room", () => {
   it("knows its own by their ids, and nothing an object has by itself", () => {
-    expect(isRoomView("sync")).toBe(true);
-    for (const id of ["inbox", "journey", "companion", "toString", "constructor"]) {
+    for (const id of ["inbox", "archive", "sync"]) {
+      expect(isRoomView(id)).toBe(true);
+    }
+    for (const id of ["journey", "companion", "settings", "toString", "constructor"]) {
       expect(isRoomView(id)).toBe(false);
     }
   });
 });
 
-it("names views the shell has, that are one column and have no panels beside them", () => {
+it("names views the shell has", () => {
   const views = shellRegistryStore.getState().registry?.views ?? [];
   expect(views.some(({ id }) => id === RIVER_VIEW)).toBe(true);
   for (const id of Object.keys(ROOMS)) {
-    expect(views.find((view) => view.id === id)).toMatchObject({
-      component: id,
-      documentArea: "none",
-    });
+    const view = views.find((candidate) => candidate.id === id);
+    expect(view).toBeDefined();
+    expect([id, null]).toContain(view?.component);
   }
 });
 
