@@ -938,6 +938,7 @@ fn store_manifest_rejects_unknown_siblings() {
         "unsaved-files/01AB.tmp",
         "unsaved-files/0123456789abcdef-01AB.json.01CD.unread",
         "unsaved-files/last-here",
+        "unsaved-files/kept.lock",
         "unfinished-recordings/session.json",
         "unfinished-recordings/session.tmp",
         "unfinished-recordings/session.lock",

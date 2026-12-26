@@ -113,6 +113,19 @@ impl Turns {
         self.who != Who::NotYet
     }
 
+    /// The remembered-person mark read from disk at startup, if any.
+    pub(crate) fn remembered(&self) -> Option<&str> {
+        self.remembered.as_deref()
+    }
+
+    /// Whoever works here now and their mark, when a signed-in person is confirmed.
+    pub(crate) fn current_person_mark(&self) -> Option<(&Author, String)> {
+        match &self.who {
+            Who::Person(person) => Some((&person.author, mark(person))),
+            Who::NotYet | Who::Nobody => None,
+        }
+    }
+
     pub(crate) fn works_here(&mut self, who: Who) -> Change {
         // That it is asked for again is no news of who it is.
         if who == Who::NotYet || who == self.who {

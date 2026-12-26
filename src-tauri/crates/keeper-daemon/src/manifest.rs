@@ -205,6 +205,13 @@ pub static STORES: &[Store] = &[
     shell("unsaved-files/*.unread", State, Unsent, Replace, Sealed),
     // Who worked here last, as a hash.
     shell("unsaved-files/last-here", State, Rebuildable, Overwrite, Sealed),
+    shell(
+        "unsaved-files/kept.lock",
+        Lock,
+        Rebuildable,
+        FileLock,
+        Plain("coordinate access to unsaved-files before reading or writing"),
+    ),
     shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
     shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
     shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),

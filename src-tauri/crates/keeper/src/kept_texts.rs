@@ -49,6 +49,7 @@ const FOLDER: &str = "unsaved-files";
 const TEXT: &str = "json";
 const ASIDE: &str = "unread";
 const CUT_OFF: &str = "tmp";
+const LOCK: &str = "kept.lock";
 
 /// The text of one file, as one editor of it has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -88,6 +89,10 @@ pub struct TextEndVm {
 struct Stored {
     /// `null` for one whose author nobody can vouch for.
     owner: Option<Author>,
+    /// Remembered-person mark when written before identity was confirmed. Never offered
+    /// while signed out; promoted to that person if the same credential confirms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provisional: Option<String>,
     #[serde(flatten)]
     text: KeptTextVm,
 }
@@ -101,10 +106,29 @@ type Page = u32;
 /// A page, in one turn of it: no two of them share an editor.
 type Writer = (Page, Turn);
 
+/// Exclusive ownership of `<dir>/unsaved-files/`: held until the store drops so no second
+/// process reads, cleans `.tmp`, writes or unlinks files in the same folder.
+struct FolderLock {
+    _file: std::fs::File,
+    dir: PathBuf,
+}
+
 #[derive(Default)]
 struct Kept {
+    /// Exclusive lock on `dir/unsaved-files/kept.lock`, taken before the first read,
+    /// cleanup, write or removal.
+    lock: Option<FolderLock>,
     /// What is to be kept. The disk has it, but for what is `behind`.
     texts: BTreeMap<Key, KeptTextVm>,
+    /// Texts stored under `None` before identity was confirmed while a remembered mark was
+    /// present, keyed by id -> remembered mark. Never offered while signed out.
+    provisional: BTreeMap<String, String>,
+    /// Remembered-person mark from `Turns`, refreshed by [`Kept::follow`].
+    remembered: Option<String>,
+    /// Confirmed signed-in person and their mark from `Turns`, refreshed by [`Kept::follow`].
+    current_person: Option<(Author, String)>,
+    /// Whether `Turns::is_known()` is true, refreshed by [`Kept::follow`].
+    known: bool,
     /// Every file there was read.
     read: bool,
     /// The files there that could not be read, by name: nobody writes or deletes them.
@@ -136,33 +160,77 @@ struct Kept {
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 impl Kept {
+    /// Acquire exclusive ownership of `<dir>/unsaved-files/` via `kept.lock`.
+    fn own(&mut self, dir: &Path) -> std::io::Result<&FolderLock> {
+        if self.lock.as_ref().is_some_and(|lock| lock.dir == dir) {
+            // Safe: checked `is_some_and` on the line above.
+            if let Some(ref lock) = self.lock {
+                return Ok(lock);
+            }
+        }
+        let folder = dir.join(FOLDER);
+        make(&folder)?;
+        let path = folder.join(LOCK);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+        );
+        let file = options.open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "another keeper process holds the unsaved-files folder",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        Ok(self.lock.insert(FolderLock {
+            _file: file,
+            dir: dir.to_path_buf(),
+        }))
+    }
+
     /// Read what an earlier run left. What cannot be read now is tried at the next word.
     fn read(&mut self, dir: &Path) -> std::io::Result<()> {
         if self.read {
+            self.own(dir)?;
             return Ok(());
         }
-        let found = read(dir)?;
+        let found = {
+            let lock = self.own(dir)?;
+            read(dir, lock)?
+        };
         let (nobodys, theirs): (Vec<_>, Vec<_>) = found
             .texts
             .into_iter()
-            .partition(|((author, _), _)| author.is_none());
+            .partition(|((author, _), _, _)| author.is_none());
         self.unread = found.unread;
         // An id is one text's alone. Under a person's name as well, it is what they typed
         // before they were known, and this was stopped before nobody's file was gone.
         let authors: BTreeMap<_, _> = theirs
             .iter()
-            .map(|((author, id), _)| (id.clone(), author.clone()))
+            .map(|((author, id), _, _)| (id.clone(), author.clone()))
             .collect();
-        for (key, text) in theirs {
+        for (key, _, text) in theirs {
             self.found(key, text);
         }
-        for (key, mut text) in nobodys {
+        for (key, provisional, mut text) in nobodys {
             let Some(author) = authors.get(&key.1) else {
                 // The same where the person's own does not read now: it is nobody else's.
                 let twin = format!("-{}", key.1);
                 if self.unread.iter().any(|name| name.ends_with(&twin)) {
                     self.unread.insert(stem(&key));
                 } else {
+                    if let Some(mark) = provisional {
+                        self.provisional.insert(key.1.clone(), mark);
+                    }
                     self.found(key, text);
                 }
                 continue;
@@ -187,11 +255,31 @@ impl Kept {
             }
             self.found(own, text);
         }
+        self.promote_provisional();
         match found.why {
             Some(why) => Err(why),
             None => {
                 self.read = true;
                 Ok(())
+            }
+        }
+    }
+
+    /// Promote any provisional unknown texts whose mark matches the confirmed signed-in person.
+    fn promote_provisional(&mut self) {
+        let Some((author, current_mark)) = self.current_person.clone() else {
+            return;
+        };
+        let matched: Vec<_> = self
+            .provisional
+            .iter()
+            .filter(|(_, mark)| **mark == current_mark)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in matched {
+            self.provisional.remove(&id);
+            if self.texts.contains_key(&(None, id.clone())) {
+                self.belongs_to(&author, id);
             }
         }
     }
@@ -213,6 +301,11 @@ impl Kept {
 
     /// Bring this to what is known of the turns by now, before anything is said of it.
     fn follow(&mut self, turns: &Turns) {
+        self.remembered = turns.remembered().map(str::to_owned);
+        self.current_person = turns
+            .current_person_mark()
+            .map(|(author, mark)| (author.clone(), mark));
+        self.known = turns.is_known();
         if self.turn != turns.now() {
             // Every editor of the turn before is taken down.
             self.held.clear();
@@ -223,12 +316,21 @@ impl Kept {
         for (id, turn) in std::mem::take(&mut self.early) {
             match turns.author_of(turn) {
                 Ok(Some(author)) => self.belongs_to(author, id),
+                Ok(None) if turns.is_known() && turn == turns.now() => {
+                    // Confirmed nobody is signed in during this first turn: the text belongs
+                    // to nobody after all, so clear its provisional mark on disk too.
+                    if self.provisional.remove(&id).is_some() {
+                        self.behind.insert((None, id));
+                    }
+                }
                 _ => drop(self.early.insert(id, turn)),
             }
         }
+        self.promote_provisional();
     }
 
     fn belongs_to(&mut self, author: &Author, id: String) {
+        self.provisional.remove(&id);
         let theirs = |id: &str| (Some(author.clone()), id.to_owned());
         let (before, mut after) = ((None, id.clone()), theirs(&id));
         let writer = self.writer.remove(&before);
@@ -297,8 +399,9 @@ impl Kept {
     }
 
     /// What `page` says of its texts of one turn, which is `author`'s; it holds them from
-    /// now on if it is there `still`. `Ok` once the disk has it. Where it does not, the texts are held
-    /// here all the same: a quit asks about them, and the next word tries the disk again.
+    /// now on if it is there `still` and not listed in `loose`. `Ok` once the disk has it.
+    /// Where the folder is owned by another process, nothing is read, mutated or written.
+    /// Returns whether what other windows are offered changed.
     fn take(
         &mut self,
         dir: &Path,
@@ -306,24 +409,36 @@ impl Kept {
         (turn, author): (Turn, Option<&Author>),
         texts: Vec<KeptTextVm>,
         ended: Vec<TextEndVm>,
-    ) -> std::io::Result<()> {
+        loose: &[String],
+    ) -> (bool, std::io::Result<()>) {
+        if let Err(error) = self.own(dir) {
+            return (false, Err(error));
+        }
         // A failed read is the look's to say; what is typed now is kept without it.
         let _ = self.read(dir);
+        let loose_ids: BTreeSet<&str> = loose.iter().map(String::as_str).collect();
+        let mut offered_changed = false;
         for end in ended {
             let key = self.own_key((page, turn), author, &end.id);
             self.end((page, turn), key, end.version);
         }
         for mut text in texts {
+            let is_loose = loose_ids.contains(text.id.as_str());
             let key = self.own_key((page, turn), author, &text.id);
             if self.has_ended(&key, text.version) {
                 continue;
             }
             self.writer.insert(key.clone(), (page, turn));
-            if still && turn == self.turn {
+            if still && turn == self.turn && !is_loose {
                 self.held.insert(key.clone(), page);
             }
             if author.is_none() && turn != UNKNOWN {
                 self.early.insert(key.1.clone(), turn);
+                if !self.known || turn != self.turn {
+                    if let Some(mark) = &self.remembered {
+                        self.provisional.insert(key.1.clone(), mark.clone());
+                    }
+                }
             }
             let has = self.texts.get(&key);
             if has.is_some_and(|has| has.version >= text.version) {
@@ -333,8 +448,13 @@ impl Kept {
             self.fresh.insert(key.clone());
             self.behind.insert(key.clone());
             self.texts.insert(key, text);
+            if is_loose || !still {
+                offered_changed = true;
+            }
         }
-        self.write(dir)
+        offered_changed |= self.loosen((page, turn), author, loose);
+        offered_changed |= std::mem::take(&mut self.withdrawn);
+        (offered_changed, self.write(dir))
     }
 
     fn has_ended(&self, key: &Key, version: u32) -> bool {
@@ -385,6 +505,13 @@ impl Kept {
         if self.behind.is_empty() {
             return Ok(());
         }
+        self.own(dir)?;
+        let Some(ref lock) = self.lock else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "another keeper process holds the unsaved-files folder",
+            ));
+        };
         let folder = dir.join(FOLDER);
         let mut why = None;
         let (written, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind)
@@ -394,7 +521,12 @@ impl Kept {
             let done = if self.unread.contains(&stem(&key)) {
                 Err(std::io::Error::other("its file could not be read before"))
             } else if let Some(text) = self.texts.get(&key) {
-                write(&folder, &key, text)
+                let provisional = if key.0.is_none() {
+                    self.provisional.get(&key.1).map(String::as_str)
+                } else {
+                    None
+                };
+                write(&folder, &key, text, provisional, lock)
             } else if self
                 .moved
                 .get(&key)
@@ -404,7 +536,7 @@ impl Kept {
                     "it is not written under its new name yet",
                 ))
             } else {
-                remove(&folder, &key)
+                remove(&folder, &key, lock)
             };
             if let Err(error) = done {
                 self.behind.insert(key);
@@ -429,9 +561,9 @@ impl Kept {
         &'a self,
         author: Option<&'a Author>,
     ) -> impl Iterator<Item = (&'a Key, &'a KeptTextVm)> {
-        self.texts
-            .iter()
-            .filter(move |(key, _)| key.0.as_ref() == author)
+        self.texts.iter().filter(move |(key, _)| {
+            key.0.as_ref() == author && !(author.is_none() && self.provisional.contains_key(&key.1))
+        })
     }
 
     /// `page` is gone, with its editors.
@@ -446,17 +578,21 @@ impl Kept {
         }
     }
 
-    fn unclaim(&mut self, page: Page, key: &Key) {
+    fn unclaim(&mut self, page: Page, key: &Key) -> bool {
         if self.held.get(key) == Some(&page) {
             self.held.remove(key);
+            return true;
         }
+        false
     }
 
-    fn loosen(&mut self, writer: Writer, author: Option<&Author>, ids: &[String]) {
+    fn loosen(&mut self, writer: Writer, author: Option<&Author>, ids: &[String]) -> bool {
+        let mut changed = false;
         for id in ids {
             let key = self.key(writer, author, id);
-            self.unclaim(writer.0, &key);
+            changed |= self.unclaim(writer.0, &key);
         }
+        changed
     }
 
     fn in_an_editor(&self, key: &Key) -> bool {
@@ -495,9 +631,38 @@ fn turns() -> MutexGuard<'static, Option<Turns>> {
     TURNS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Before any window is there: whom this disk remembers.
+/// On Linux, a second embedded process that did not win `keeper.lock` must never claim
+/// ownership of `unsaved-files/` ahead of the process that owns the data directory.
+fn process_may_own_folder() -> bool {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        crate::wire::held_elsewhere().is_none()
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        true
+    }
+}
+
+fn held_elsewhere_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ResourceBusy,
+        "another keeper process holds the unsaved-files folder",
+    )
+}
+
+/// Before any window is there: take ownership of the folder and read whom this disk
+/// remembers. A second process that does not own the folder reads nothing there.
 pub(crate) fn begin(dir: &Path) {
-    let remembered = authors::remembered(&dir.join(FOLDER));
+    let remembered = if process_may_own_folder() {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.get_or_insert_default();
+        kept.own(dir)
+            .ok()
+            .and_then(|_| authors::remembered(&dir.join(FOLDER)))
+    } else {
+        None
+    };
     turns().get_or_insert_with(|| Turns::begin(remembered));
 }
 
@@ -517,10 +682,15 @@ pub(crate) fn works_here(who: Who) -> Change {
     change
 }
 
-/// Who works here now is whom the next start remembers.
+/// Who works here now is whom the next start remembers. Only the folder's owner writes it.
 pub(crate) fn remember(dir: &Path, who: &Who) {
-    let folder = dir.join(FOLDER);
-    let kept = make(&folder).and_then(|()| authors::remember(&folder, who));
+    if !process_may_own_folder() {
+        return;
+    }
+    let kept = with(dir, |kept, _, dir| {
+        kept.own(dir)?;
+        authors::remember(&dir.join(FOLDER), who)
+    });
     if let Err(error) = kept {
         tracing::warn!(kind = ?error.kind(), "who works here is not remembered for the next start");
     }
@@ -529,6 +699,9 @@ pub(crate) fn remember(dir: &Path, who: &Who) {
 /// What somebody typed before they were known is theirs on the disk too. Where that does
 /// not take it, it is theirs here, and tried again whenever a page looks or says a word.
 pub(crate) fn named(dir: &Path) {
+    if !process_may_own_folder() {
+        return;
+    }
     let (_, written) = with(dir, |kept, _, dir| kept.look(dir));
     if let Err(error) = written {
         tracing::warn!(kind = ?error.kind(), "a kept text is not written under its author's name yet");
@@ -560,9 +733,9 @@ fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
     done
 }
 
-/// [`Kept::take`] for `page`, while `still` says that it is there; and whether a text that
-/// other pages offer is over, which is so whatever the disk says. `loose` are those it has
-/// in no editor any more: they only wait from now on, and a quit takes none of them.
+/// [`Kept::take`] for `page`, while `still` says that it is there; and whether what other
+/// pages offer changed. `loose` are those it has in no editor any more: they only wait from
+/// now on, and a quit takes none of them.
 pub(crate) fn take(
     dir: &Path,
     page: Page,
@@ -572,12 +745,13 @@ pub(crate) fn take(
     ended: Vec<TextEndVm>,
     loose: &[String],
 ) -> Result<(bool, std::io::Result<()>), NeverGiven> {
+    if !process_may_own_folder() {
+        return Ok((false, Err(held_elsewhere_error())));
+    }
     with(dir, |kept, turns, dir| {
         let author = turns.author_of(turn)?;
         // Asked under the lock: a page that is gone by now holds nothing.
-        let taken = kept.take(dir, (page, still()), (turn, author), texts, ended);
-        kept.loosen((page, turn), author, loose);
-        Ok((std::mem::take(&mut kept.withdrawn), taken))
+        Ok(kept.take(dir, (page, still()), (turn, author), texts, ended, loose))
     })
 }
 
@@ -590,7 +764,13 @@ pub(crate) fn claim(
     id: &str,
     version: u32,
 ) -> Option<KeptTextVm> {
+    if !process_may_own_folder() {
+        return None;
+    }
     with(dir, |kept, turns, dir| {
+        if kept.own(dir).is_err() {
+            return None;
+        }
         let _ = kept.read(dir);
         if turn != turns.now() || !turns.is_known() || !still() {
             return None;
@@ -607,7 +787,16 @@ pub(crate) fn refuse(
     turn: Turn,
     offered: Vec<TextEndVm>,
 ) -> (bool, std::io::Result<()>) {
+    if offered.is_empty() {
+        return (false, Ok(()));
+    }
+    if !process_may_own_folder() {
+        return (false, Err(held_elsewhere_error()));
+    }
     with(dir, |kept, turns, dir| {
+        if let Err(error) = kept.own(dir) {
+            return (false, Err(error));
+        }
         if turn != turns.now() || !turns.is_known() {
             return (false, Ok(()));
         }
@@ -621,13 +810,17 @@ pub(crate) fn refuse(
     })
 }
 
-pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str) {
+pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str) -> bool {
+    if !process_may_own_folder() {
+        return false;
+    }
     with(dir, |kept, turns, _| {
         if let Ok(author) = turns.author_of(turn) {
             let key = kept.key((page, turn), author, id);
-            kept.unclaim(page, &key);
+            return kept.unclaim(page, &key);
         }
-    });
+        false
+    })
 }
 
 /// What waits for whoever works here.
@@ -644,6 +837,15 @@ pub(crate) struct Offered {
 }
 
 pub(crate) fn offered(dir: &Path, page: Page) -> Offered {
+    if !process_may_own_folder() {
+        return Offered {
+            turn: turn(),
+            texts: Vec::new(),
+            of_nobody: false,
+            strangers: false,
+            unread: Some(held_elsewhere_error()),
+        };
+    }
     with(dir, |kept, turns, dir| {
         let unread = kept.look(dir).0.err();
         let author = turns.author();
@@ -673,6 +875,9 @@ pub(crate) fn let_go(pages: &[Page]) {
 /// The texts in an editor that whoever works here wrote on in this run: what a quit
 /// without saving costs them.
 pub(crate) fn unsaved(dir: &Path) -> Vec<Asked> {
+    if !process_may_own_folder() {
+        return Vec::new();
+    }
     with(dir, |kept, turns, _| kept.unsaved(turns.author()))
 }
 
@@ -684,7 +889,11 @@ pub(crate) fn waiting() -> Option<u32> {
 /// The person who was asked about `asked` quits without them. Each carries its author, so
 /// none of anybody else's goes with them, whoever works here by now.
 pub(crate) fn discard(dir: &Path, asked: Vec<Asked>) -> std::io::Result<()> {
+    if !process_may_own_folder() {
+        return Err(held_elsewhere_error());
+    }
     with(dir, |kept, _, dir| {
+        kept.own(dir)?;
         for one in asked {
             kept.end((0, UNKNOWN), one.key, one.version);
         }
@@ -694,7 +903,11 @@ pub(crate) fn discard(dir: &Path, asked: Vec<Asked>) -> std::io::Result<()> {
 
 /// keeper ends: what the disk did not take before is tried once more. How many stay.
 pub(crate) fn settle(dir: &Path) -> std::io::Result<usize> {
+    if !process_may_own_folder() {
+        return Err(held_elsewhere_error());
+    }
     with(dir, |kept, _, dir| {
+        kept.own(dir)?;
         kept.write(dir)?;
         Ok(kept.texts.len())
     })
@@ -703,14 +916,14 @@ pub(crate) fn settle(dir: &Path) -> std::io::Result<usize> {
 /// What an earlier run left in `dir`.
 #[derive(Default)]
 struct Found {
-    texts: Vec<(Key, KeptTextVm)>,
+    texts: Vec<(Key, Option<String>, KeptTextVm)>,
     /// The names of those files that could not be read, and why the first could not.
     unread: BTreeSet<String>,
     why: Option<std::io::Error>,
 }
 
-/// `Err` where not even the names are to be had.
-fn read(dir: &Path) -> std::io::Result<Found> {
+/// `Err` where not even the names are to be had. Requires the exclusive folder lock.
+fn read(dir: &Path, _lock: &FolderLock) -> std::io::Result<Found> {
     let mut found = Found::default();
     let folder = dir.join(FOLDER);
     let entries = match std::fs::read_dir(&folder) {
@@ -722,8 +935,7 @@ fn read(dir: &Path) -> std::io::Result<Found> {
         let path = entry?.path();
         let end = path.extension().and_then(|end| end.to_str());
         if end == Some(CUT_OFF) {
-            // One process holds the folder, and it writes one text at a time under a
-            // lock: this is what a write that was cut off left.
+            // Exclusive folder lock is held: this is what a write that was cut off left.
             if let Err(error) = std::fs::remove_file(&path) {
                 tracing::warn!(kind = ?error.kind(), "a cut-off write of a kept text stays");
             }
@@ -746,13 +958,22 @@ fn read(dir: &Path) -> std::io::Result<Found> {
 }
 
 /// The text in `path`; `None` for what is none, which is set aside.
-fn read_one(folder: &Path, path: &Path, name: &str) -> std::io::Result<Option<(Key, KeptTextVm)>> {
+fn read_one(
+    folder: &Path,
+    path: &Path,
+    name: &str,
+) -> std::io::Result<Option<(Key, Option<String>, KeptTextVm)>> {
     let bytes = std::fs::read(path)?;
     let (kind, line, column) = match serde_json::from_slice::<Stored>(&bytes) {
-        Ok(Stored { owner, text }) => {
+        Ok(Stored {
+            owner,
+            provisional,
+            text,
+        }) => {
             let key = (owner, text.id.clone());
             if stem(&key) == name {
-                return Ok(Some((key, text)));
+                let provisional = if key.0.is_none() { provisional } else { None };
+                return Ok(Some((key, provisional, text)));
             }
             ("not the one its name says", 0, 0)
         }
@@ -797,7 +1018,7 @@ fn file_of(folder: &Path, key: &Key) -> std::io::Result<PathBuf> {
     Ok(folder.join(format!("{}.json", stem(key))))
 }
 
-fn remove(folder: &Path, key: &Key) -> std::io::Result<()> {
+fn remove(folder: &Path, key: &Key, _lock: &FolderLock) -> std::io::Result<()> {
     match std::fs::remove_file(file_of(folder, key)?) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -821,12 +1042,19 @@ fn make(folder: &Path) -> std::io::Result<()> {
     }
 }
 
-fn write(folder: &Path, key: &Key, text: &KeptTextVm) -> std::io::Result<()> {
+fn write(
+    folder: &Path,
+    key: &Key,
+    text: &KeptTextVm,
+    provisional: Option<&str>,
+    _lock: &FolderLock,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     let path = file_of(folder, key)?;
     make(folder)?;
     let bytes = serde_json::to_vec(&Stored {
         owner: key.0.clone(),
+        provisional: provisional.map(str::to_owned),
         text: text.clone(),
     })?;
     let temporary = folder.join(format!("{}.tmp", crate::ids::new_ulid()));

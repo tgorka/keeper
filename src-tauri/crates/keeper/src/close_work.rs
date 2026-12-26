@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+#[cfg(desktop)]
 use std::time::Duration;
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -97,10 +98,16 @@ pub struct OpenedEditsVm {
 pub enum EditsWordVm {
     // keeper ends: write what waits to be written, and say so with these two
     // ([`window_edits_told`]). A page may hear it before it knows its own number.
-    Quitting { page: u32, token: u32 },
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    Quitting {
+        page: u32,
+        token: u32,
+    },
     // What waits for whoever works here is another now, or they are: look again. Whose turn
     // it is the page knows from this word alone, whatever becomes of its look.
-    Look { turn: Turn },
+    Look {
+        turn: Turn,
+    },
 }
 
 type Hears = Box<dyn Fn(EditsWordVm) -> bool + Send>;
@@ -108,6 +115,7 @@ type Hears = Box<dyn Fn(EditsWordVm) -> bool + Send>;
 struct Edits {
     files: u32,
     drafts: u32,
+    #[cfg_attr(not(desktop), allow(dead_code))]
     kinds: BTreeSet<Kind>,
 }
 
@@ -189,6 +197,7 @@ fn let_go(gone: Vec<u32>) {
     });
 }
 
+#[cfg(desktop)]
 fn say_that_keeper_ends(token: u32) {
     say(|page| EditsWordVm::Quitting {
         page: page.number,
@@ -271,6 +280,7 @@ fn why(error: &std::io::Error) -> &'static str {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
             "keeper may not use its folder"
         }
+        std::io::ErrorKind::ResourceBusy => "another keeper window is using this folder",
         _ => "its folder does not answer as it should",
     }
 }
@@ -379,12 +389,13 @@ pub async fn window_report_edits(
     let given = on_the_disk(&state, failed, move |dir| {
         let still = || is_current(&label, page);
         let took = kept_texts::take(&dir, page, still, turn, texts, ended, &loose);
-        let Ok((withdrawn, taken)) = took else {
+        let Ok((offered_changed, taken)) = took else {
             return Ok(Err(NeverGiven));
         };
         let (too, refused) = kept_texts::refuse(&dir, page, turn, refused);
-        // One that is in no editor any more is offered in the other windows too.
-        if withdrawn || too || !loose.is_empty() {
+        // Broadcast only when what other windows are offered actually changed, never on a
+        // repeated retry of the same failing report.
+        if offered_changed || too {
             say_to_look();
         }
         taken.and(refused).map(Ok)
@@ -417,7 +428,9 @@ pub async fn window_claim_text(
         Ok(kept_texts::claim(&dir, page, still, turn, &id, version))
     })
     .await?;
-    say_to_look();
+    if text.is_some() {
+        say_to_look();
+    }
     Ok(text)
 }
 
@@ -430,12 +443,13 @@ pub async fn window_unclaim_text(
     turn: Turn,
     id: String,
 ) -> Result<(), IpcError> {
-    on_the_disk(&state, not_opened, move |dir| {
-        kept_texts::unclaim(&dir, page, turn, &id);
-        Ok(())
+    let released = on_the_disk(&state, not_opened, move |dir| {
+        Ok(kept_texts::unclaim(&dir, page, turn, &id))
     })
     .await?;
-    say_to_look();
+    if released {
+        say_to_look();
+    }
     Ok(())
 }
 

@@ -255,6 +255,7 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         }
         "*.json" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.json".into(),
         "*.tmp" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.tmp".into(),
+        "kept.lock" if file == "keeper/src/kept_texts.rs" => "unsaved-files/kept.lock".into(),
         "*/*.json" if file == "keeper/src/unfinished_recordings.rs" => {
             "unfinished-recordings/*.json".into()
         }
@@ -586,9 +587,11 @@ fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
         assert_eq!(entry.write, write, "{path}");
         assert_eq!(entry.close, Close::Sealed, "{path}");
     }
-    let lock = store("unfinished-recordings/*.lock");
-    assert_eq!(lock.kind, Kind::Lock);
-    assert_eq!(lock.write, Write::FileLock);
-    assert_eq!(lock.recovery, Recovery::Rebuildable);
-    assert!(matches!(lock.close, Close::Plain(_)));
+    for path in ["unfinished-recordings/*.lock", "unsaved-files/kept.lock"] {
+        let lock = store(path);
+        assert_eq!(lock.kind, Kind::Lock, "{path}");
+        assert_eq!(lock.write, Write::FileLock, "{path}");
+        assert_eq!(lock.recovery, Recovery::Rebuildable, "{path}");
+        assert!(matches!(lock.close, Close::Plain(_)), "{path}");
+    }
 }

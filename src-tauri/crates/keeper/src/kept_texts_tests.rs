@@ -42,10 +42,14 @@ fn end(id: &str, version: u32) -> TextEndVm {
 
 impl Run {
     fn starts(dir: &Path) -> Self {
-        let remembered = authors::remembered(&dir.join(FOLDER));
+        let mut kept = Kept::default();
+        let remembered = kept
+            .own(dir)
+            .ok()
+            .and_then(|_| authors::remembered(&dir.join(FOLDER)));
         Self {
             turns: Turns::begin(remembered),
-            kept: Kept::default(),
+            kept,
             dir: dir.to_owned(),
         }
     }
@@ -59,9 +63,9 @@ impl Run {
 
     fn works(&mut self, who: Who) {
         if self.turns.works_here(who.clone()) != Change::Nothing {
-            let folder = self.dir.join(FOLDER);
-            make(&folder).expect("folder");
-            authors::remember(&folder, &who).expect("remembered");
+            if self.kept.own(&self.dir).is_ok() {
+                authors::remember(&self.dir.join(FOLDER), &who).expect("remembered");
+            }
             self.kept.follow(&self.turns);
             let _ = self.kept.look(&self.dir);
         }
@@ -78,12 +82,23 @@ impl Run {
         texts: Vec<KeptTextVm>,
         ended: Vec<TextEndVm>,
     ) -> Result<std::io::Result<()>, NeverGiven> {
+        self.says_loose(page, turn, texts, ended, &[])
+            .map(|(_, taken)| taken)
+    }
+
+    fn says_loose(
+        &mut self,
+        page: Page,
+        turn: Turn,
+        texts: Vec<KeptTextVm>,
+        ended: Vec<TextEndVm>,
+        loose: &[String],
+    ) -> Result<(bool, std::io::Result<()>), NeverGiven> {
         self.kept.follow(&self.turns);
         let author = self.turns.author_of(turn)?;
-        let taken = self
+        Ok(self
             .kept
-            .take(&self.dir, (page, true), (turn, author), texts, ended);
-        Ok(taken)
+            .take(&self.dir, (page, true), (turn, author), texts, ended, loose))
     }
 
     fn types(&mut self, page: Page, one: KeptTextVm) {
@@ -134,12 +149,28 @@ impl Run {
     }
 }
 
-/// Every text on the disk: whose, and its words.
+/// Every text on the disk: whose, and its words. Read-only inspection that does not take
+/// the folder lock or delete `.tmp` files while a `Run` holds the folder.
 fn on_disk(dir: &Path) -> Vec<(Option<Author>, String)> {
-    let found = read(dir).expect("read");
-    assert!(found.why.is_none(), "{:?}", found.why);
-    let words = |(key, text): (Key, KeptTextVm)| (key.0, text.text);
-    found.texts.into_iter().map(words).collect()
+    let folder = dir.join(FOLDER);
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some(TEXT) {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read");
+        let stored: Stored = serde_json::from_slice(&bytes).expect("stored");
+        found.push(((stored.owner, stored.text.id), stored.text.text));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+        .into_iter()
+        .map(|((owner, _), words)| (owner, words))
+        .collect()
 }
 
 fn words_on_disk(dir: &Path) -> Vec<String> {
@@ -247,6 +278,7 @@ fn what_was_typed_before_anybody_was_named_is_not_the_first_ones() {
     run.ends(1, end("a", 9));
     assert_eq!(on_disk(&dir), [(None, "ana's last".to_owned())]);
     assert_eq!(run.claims(1, run.turn(), "a", 2), None);
+    drop(run);
 
     let mut run = Run::of(&dir, BO);
     assert_eq!(run.offers(1), []);
@@ -272,6 +304,7 @@ fn what_the_remembered_person_typed_early_is_theirs() {
     run.types(1, text("a", 2, "typed early, and on"));
     assert_eq!(on_disk(&dir), [(by(ANA), "typed early, and on".to_owned())]);
     assert_eq!(run.asked().len(), 1);
+    drop(run);
     // By a credential that is new there was a sign-in, and that is no proof.
     let mut run = Run::starts(&dir);
     run.types(1, text("b", 1, "somebody's"));
@@ -336,6 +369,7 @@ fn two_states_that_do_not_follow_are_both_the_authors() {
     Run::of(&dir, ANA).types(1, text("a", 2, "hers"));
     let mut run = Run::starts(&dir);
     run.types(1, text("a", 2, "typed early"));
+    drop(run);
     assert_eq!(Run::of(&dir, BO).offers(1), []);
     let both = |run: &mut Run| {
         let mut words: Vec<_> = run.offers(1).into_iter().map(|one| one.text).collect();
@@ -528,6 +562,7 @@ fn a_read_that_fails_costs_neither_the_old_text_nor_the_new_one() {
     let mut run = Run::of(&dir, ANA);
     run.types(1, text("old", 1, "kept before"));
     run.types(1, text("fine", 1, "reads"));
+    drop(run);
     // A folder in the file's place cannot be read as one, whoever asks.
     let (there, away) = (file(&dir, "old"), dir.join("away"));
     std::fs::rename(&there, &away).expect("away");
@@ -540,6 +575,7 @@ fn a_read_that_fails_costs_neither_the_old_text_nor_the_new_one() {
     run.ends(1, end("old", 1));
     assert!(there.is_dir(), "nobody touched it");
     assert_eq!(run.asked().len(), 1, "a quit asks about the new one");
+    drop(run);
 
     std::fs::remove_dir(&there).expect("out of the way");
     std::fs::rename(&away, &there).expect("back");
@@ -555,6 +591,7 @@ fn what_is_no_text_is_set_aside() {
     for id in ["a", "b", "c"] {
         run.types(1, text(id, 1, id));
     }
+    drop(run);
     let folder = dir.join(FOLDER);
     std::fs::write(folder.join("x.tmp"), "{\"te").expect("cut off");
     std::fs::write(file(&dir, "a"), "{\"text\":\"wor").expect("damaged");
@@ -848,7 +885,191 @@ fn life(seed: u64) {
     }
 }
 
+/// Blocker 1: a text typed early while Ana is remembered is written with a provisional
+/// ownership association on its very first write. If keeper is killed after recognition
+/// before the named file is committed, or if the disk rejects the named file (ENOSPC),
+/// nobody signed out and no other person is ever offered the unknown file — while Ana
+/// herself still recovers it under the same credential.
+#[test]
+fn a_provisional_text_never_leaks_while_signed_out_before_rename() {
+    let (_home, dir) = place();
+    drop(Run::of(&dir, ANA));
+
+    // Scenario A: kill right after recognition, before `named()` writes Ana's file.
+    {
+        let mut run = Run::starts(&dir);
+        run.types(1, text("a", 1, "ana's early secret"));
+        assert_eq!(run.turns.works_here(who(ANA, 1)), Change::Known);
+        // Process dies here — `named()` never ran, only `unknown-a.json` is on disk.
+    }
+    assert!(dir.join(FOLDER).join("unknown-a.json").exists());
+
+    // Signed out: never offered, never counted as waiting or unsaved.
+    {
+        let mut signed_out = Run::starts(&dir);
+        signed_out.works(Who::Nobody);
+        assert_eq!(signed_out.offers(1), []);
+        assert_eq!(signed_out.asked(), []);
+        assert_eq!(signed_out.kept.waiting(None), 0);
+    }
+    // Another person: never offered, and `strangers` (`of(None)`) is empty.
+    {
+        let mut bo = Run::of(&dir, BO);
+        assert_eq!(bo.offers(1), []);
+        assert_eq!(bo.kept.of(None).count(), 0);
+    }
+    // Ana herself (same credential): recognized and promoted to her own file.
+    {
+        let mut ana = Run::of(&dir, ANA);
+        assert_eq!(ana.offers(1), [text("a", 1, "ana's early secret")]);
+        assert_eq!(on_disk(&dir), [(by(ANA), "ana's early secret".to_owned())]);
+    }
+
+    // Scenario B: ENOSPC / blocked rename while writing Ana's named file.
+    let (_home2, dir2) = place();
+    drop(Run::of(&dir2, ANA));
+    let hers = dir2
+        .join(FOLDER)
+        .join(format!("{}-b.json", authors::tag(by(ANA).as_deref())));
+    {
+        let mut run = Run::starts(&dir2);
+        run.types(1, text("b", 1, "ana's blocked rename"));
+        std::fs::create_dir(&hers).expect("block Ana's named file");
+        run.works(who(ANA, 1));
+        assert!(dir2.join(FOLDER).join("unknown-b.json").exists());
+    }
+    // After kill with the named file still blocked (or even once space returns before Ana returns),
+    // signed-out must NOT see the provisional unknown copy.
+    {
+        let mut signed_out = Run::starts(&dir2);
+        signed_out.works(Who::Nobody);
+        signed_out.kept.follow(&signed_out.turns);
+        let _ = signed_out.kept.look(&dir2);
+        assert_eq!(signed_out.kept.offered(1, None), []);
+        assert_eq!(signed_out.kept.of(None).count(), 0);
+    }
+    std::fs::remove_dir(&hers).expect("unblock");
+    {
+        let mut signed_out = Run::starts(&dir2);
+        signed_out.works(Who::Nobody);
+        assert_eq!(signed_out.offers(1), []);
+    }
+    // Ana returns and recovers it cleanly.
+    {
+        let mut ana = Run::of(&dir2, ANA);
+        assert_eq!(ana.offers(1), [text("b", 1, "ana's blocked rename")]);
+        assert_eq!(
+            on_disk(&dir2),
+            [(by(ANA), "ana's blocked rename".to_owned())]
+        );
+    }
+}
+
+/// Blocker 5: two stores on the same directory cannot both own `unsaved-files/`.
+/// Store B (losing the exclusive lock) reads nothing, cleans no `.tmp` file, claims nothing,
+/// writes nothing, and cannot unlink Store A's newer version.
+#[test]
+fn two_stores_on_one_folder_never_corrupt_or_unlink_each_others_files() {
+    let (_home, dir) = place();
+    Run::of(&dir, ANA).types(9, text("a", 1, "v1"));
+
+    // Store A takes exclusive ownership, reads v1, claims it and writes v2.
+    let mut a = Run::of(&dir, ANA);
+    assert_eq!(a.offers(1), [text("a", 1, "v1")]);
+    assert!(a.claims(1, a.turn(), "a", 1).is_some());
+    a.types(1, text("a", 2, "v2 from A"));
+    let in_flight = dir.join(FOLDER).join("inflight.tmp");
+    std::fs::write(&in_flight, "partial write from A").expect("tmp");
+
+    // Store B starts on the same directory while A is still alive.
+    let mut b = Run::starts(&dir);
+    b.works(who(ANA, 1));
+    assert!(b.kept.read(&dir).is_err(), "B must not read without lock");
+    assert!(
+        in_flight.exists(),
+        "B must not clean up A's .tmp file without lock"
+    );
+    assert_eq!(
+        b.claims(1, b.turn(), "a", 1),
+        None,
+        "B must not claim A's text"
+    );
+    let b_take = b
+        .says(1, b.turn(), vec![text("b", 1, "from B")], vec![end("a", 1)])
+        .expect("turn exists");
+    assert_eq!(
+        b_take.expect_err("B must fail write").kind(),
+        std::io::ErrorKind::ResourceBusy
+    );
+    // A's v2 and .tmp are still intact on disk.
+    assert_eq!(on_disk(&dir), [(by(ANA), "v2 from A".to_owned())]);
+    assert!(in_flight.exists());
+
+    // Once A exits (releases lock), a new store takes ownership cleanly.
+    drop(b);
+    drop(a);
+    let mut c = Run::of(&dir, ANA);
+    assert_eq!(c.offers(1), [text("a", 2, "v2 from A")]);
+    assert!(!in_flight.exists(), "owner cleans stale .tmp");
+}
+
+/// Blocker 4(b): retrying a failed report with a loose text does not repeatedly claim
+/// that offered texts changed (which previously caused an unbounded Look loop on full disk).
+#[test]
+fn retrying_a_failed_report_with_a_loose_text_does_not_repeat_look() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    let turn = run.turn();
+    // Block writing the file to simulate a full disk.
+    let blocked = dir
+        .join(FOLDER)
+        .join(format!("{}-a.json", authors::tag(by(ANA).as_deref())));
+    std::fs::create_dir(&blocked).expect("block");
+
+    let (changed1, err1) = run
+        .says_loose(
+            1,
+            turn,
+            vec![text("a", 1, "loose words")],
+            vec![],
+            &["a".to_owned()],
+        )
+        .expect("turn");
+    assert!(err1.is_err());
+    assert!(changed1, "first arrival of loose text changes offers once");
+
+    // Same report retried after disk error: nothing changed -> no second Look broadcast.
+    let (changed2, err2) = run
+        .says_loose(
+            1,
+            turn,
+            vec![text("a", 1, "loose words")],
+            vec![],
+            &["a".to_owned()],
+        )
+        .expect("turn");
+    assert!(err2.is_err());
+    assert!(
+        !changed2,
+        "retrying the same loose text must not broadcast Look again"
+    );
+
+    std::fs::remove_dir(&blocked).expect("unblock");
+    let (changed3, ok3) = run
+        .says_loose(
+            1,
+            turn,
+            vec![text("a", 1, "loose words")],
+            vec![],
+            &["a".to_owned()],
+        )
+        .expect("turn");
+    assert!(ok3.is_ok());
+    assert!(!changed3);
+}
+
 fn restart(run: &mut Run, pages: &mut [Editors], numbers: &mut Page, dir: &Path) {
+    run.kept.lock = None;
     *run = Run::starts(dir);
     for page in pages {
         *numbers += 1;
