@@ -1,0 +1,24 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      "authorization": "Bearer fake-list-token-one",
+      "mcp-session-id": "fake-mcp-session",
+      "mcp-protocol-version": "2025-06-18"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "method": "notifications/initialized"
+    }
+  },
+  "response": {
+    "status": 202,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": ""
+  }
+}

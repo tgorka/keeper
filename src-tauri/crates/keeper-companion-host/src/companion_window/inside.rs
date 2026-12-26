@@ -105,15 +105,20 @@ pub(super) fn state(stands: &Stands, pairing: &Pairing, signed: bool) -> Compani
 /// The conversation an address of the companion server's shows, and the
 /// environment that holds it.
 pub(super) fn conversation(at: &Url) -> (Option<String>, Option<String>) {
-    let parts: Vec<String> = at
+    let Some(parts): Option<Vec<String>> = at
         .path_segments()
         .into_iter()
         .flatten()
-        .filter_map(|part| {
-            let part = percent_encoding::percent_decode_str(part).decode_utf8();
-            part.ok().map(|part| part.into_owned())
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()
+                .map(|part| part.into_owned())
         })
-        .collect();
+        .collect()
+    else {
+        return (None, None);
+    };
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let (environment, thread) = match parts[..] {
         ["linked", _, environment, thread] | ["threads", environment, thread] => {
@@ -128,6 +133,47 @@ pub(super) fn conversation(at: &Url) -> (Option<String>, Option<String>) {
         return (None, None);
     }
     (Some(thread.to_owned()), Some(environment.to_owned()))
+}
+
+/// The address on `origin` of a conversation [`conversation`] read; `None` when
+/// it would be another one's.
+pub(super) fn address(origin: &Url, (environment, thread): &(String, String)) -> Option<Url> {
+    let mut at = origin.clone();
+    at.path_segments_mut()
+        .ok()?
+        .clear()
+        .extend([environment, thread]);
+    let same = conversation(&at) == (Some(thread.clone()), Some(environment.clone()));
+    same.then_some(at)
+}
+
+/// Which conversation is to stand there when the window is opened again as it
+/// was, of a page that `stands` where the person took it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Last {
+    Conversation((String, String)),
+    /// A new one, that has no id yet: also where the server's page goes from a
+    /// conversation that is gone.
+    New,
+    /// Nothing that changes it: a page of settings, or one passed through; or a
+    /// conversation shown through another machine's link, whose two ids alone
+    /// would not lead back to it.
+    Same,
+}
+
+pub(super) fn last(stands: &Stands, pairing: &Pairing) -> Last {
+    if !stands.drawn || !pairing.settled(stands) {
+        return Last::Same;
+    }
+    let at = pairing.is_at(stands);
+    if at.path().starts_with("/linked/") {
+        return Last::Same;
+    }
+    match conversation(&at) {
+        (Some(thread), Some(environment)) => Last::Conversation((environment, thread)),
+        _ if at.path().starts_with("/draft/") => Last::New,
+        _ => Last::Same,
+    }
 }
 
 #[cfg(test)]
@@ -238,8 +284,62 @@ mod tests {
         stands.fails();
         assert_eq!(is(&stands, &pairing), CompanionInsideState::Failed);
         assert_eq!(pairing.is_at(&stands), url("/env-1/t2"), "to come back to");
+        // Brought back, where it stands is said before that it is drawn.
+        stands.at("/env-1/t2".to_owned(), now);
+        assert_eq!(is(&stands, &pairing), CompanionInsideState::Starting);
         stands.drew();
         assert_eq!(is(&stands, &pairing), CompanionInsideState::Ready);
+    }
+
+    /// Only where the person took a page that is there counts, and an address is
+    /// the conversation's it was made of or none.
+    #[test]
+    fn the_last_one_is_the_one_the_person_was_at() {
+        let origin = Url::parse(ORIGIN).expect("o");
+        let ids = |e: &str, t: &str| (e.to_owned(), t.to_owned());
+        let at = |ids| address(&origin, &ids).map(|at| at.path().to_owned());
+        assert_eq!(at(ids("env-1", "t1")).as_deref(), Some("/env-1/t1"));
+        assert_eq!(
+            at(ids("env-1", "a b/c")).as_deref(),
+            Some("/env-1/a%20b%2Fc")
+        );
+        for (e, t) in [
+            ("..", "t1"),
+            ("env-1", "."),
+            ("", "t1"),
+            ("settings", "x"),
+            ("draft", "d"),
+        ] {
+            assert_eq!(at(ids(e, t)), None, "{e} {t}");
+        }
+
+        let now = Instant::now();
+        let mut pairing = Pairing::new(origin.clone(), origin.join("/env-1/t1").expect("u"));
+        let mut stands = Stands::default();
+        stands.at("/env-1/t1".to_owned(), now);
+        assert_eq!(last(&stands, &pairing), Last::Same, "it did not load yet");
+        stands.drew();
+        let first = Last::Conversation(ids("env-1", "t1"));
+        assert_eq!(last(&stands, &pairing), first);
+        for (path, then) in [
+            ("/settings/general", Last::Same),
+            ("/linked/env-1/env-2/t2", Last::Same),
+            ("/", Last::Same),
+            ("/draft/d1", Last::New),
+            ("/pair", Last::Same),
+        ] {
+            stands.at(path.to_owned(), now);
+            assert_eq!(last(&stands, &pairing), then, "{path}");
+        }
+        // Signed in again it passes through a page of its own.
+        assert_eq!(pairing.seen(&stands), Step::SignIn);
+        let code = WindowSignInVm {
+            url: format!("{ORIGIN}/pair#token=x"),
+            origin: ORIGIN.to_owned(),
+        };
+        pairing.code(&code).expect("on its origin");
+        stands.at("/draft/d2".to_owned(), now);
+        assert_eq!(last(&stands, &pairing), Last::Same);
     }
 
     #[test]
@@ -260,6 +360,8 @@ mod tests {
             ("/env-1/", (None, None)),
             ("//t1", (None, None)),
             ("/a/b/c/d/e", (None, None)),
+            ("/env-1/%ff/t1", (None, None)),
+            ("/%ff/env-1/t1", (None, None)),
         ] {
             let at = Url::parse(&format!("http://127.0.0.1:3773{path}")).expect(path);
             assert_eq!(conversation(&at), shows, "{path}");

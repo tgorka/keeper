@@ -8,8 +8,8 @@ import type { Rect } from "./room";
 
 /** The room's side of it, the same one for as long as the map stands. */
 export interface RoomDoor {
-  /** Out of the room once its view may be left, and then `go`. */
-  leave(go: () => void): void;
+  /** Out of the room once its view may be left, and then `go`; `stays` when it did not go. */
+  leave(go: () => void, stays?: () => void): void;
   /** What Escape does on the map while a room stands: a step inside the view, else out of it. */
   back(): void;
   /** The focus goes into the view, where it was last. */

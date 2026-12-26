@@ -262,8 +262,8 @@ pub static STORES: &[Store] = &[
     shell("companion/told.new", State, Local, CreateNew, Sealed),
     shell("companion/window.current", State, Local, Replace, Sealed),
     shell("companion/window.json", State, Local, Replace, Sealed),
-    shell("companion/window.current.new", State, Local, CreateNew, Sealed),
-    shell("companion/window.json.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.current.*.*.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.json.*.*.new", State, Local, CreateNew, Sealed),
 
     // Hq opens the replica family under keeper.lock. Its local replica
     // has no server. The server layout is server/domain/actor.

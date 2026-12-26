@@ -3,6 +3,7 @@ import type { CompanionChoiceVm } from "./CompanionChoiceVm";
 import type { CompanionDriveVm } from "./CompanionDriveVm";
 import type { CompanionServerVm } from "./CompanionServerVm";
 import type { CompanionStatusVm } from "./CompanionStatusVm";
+import type { OtherMachinesVm } from "./OtherMachinesVm";
 import type { ThreadProjectVm } from "./ThreadProjectVm";
 
 /**
@@ -15,6 +16,10 @@ export type CompanionSettingsVm = { status: CompanionStatusVm,
  * switch is off.
  */
 server: CompanionServerVm | null, 
+/**
+ * Whether the other machines' conversations are shown.
+ */
+otherMachines: OtherMachinesVm, 
 /**
  * The projects the server lists, by title.
  */

@@ -160,7 +160,7 @@ impl<'ast> Visit<'ast> for Names {
 fn helper(name: &str) -> bool {
     matches!(
         name,
-        "tests" | "tests.rs" | "testing.rs" | "fixtures" | "fixtures.rs"
+        "tests" | "tests.rs" | "testing.rs" | "fixtures" | "fixtures.rs" | "live_linked.rs"
     ) || name.starts_with("test_")
         || name.starts_with("tests_")
         || name.ends_with("_tests")
@@ -249,6 +249,10 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
     let path = match name {
         ".*.*.tmp" if file == "keeper-core/src/org_account/descriptor.rs" => {
             ".account.toml.*.tmp".into()
+        }
+        ".*.*.new" if file == "keeper-companion-host/src/companion_window/data.rs" => {
+            found.insert("companion/window.current.*.*.new".into());
+            "companion/window.json.*.*.new".into()
         }
         ".pull-only.lock" if file == "keeper-replica/src/lib.rs" => {
             format!("{actor}.sqlite.pull-only.lock")
@@ -418,8 +422,7 @@ fn computed(found: &mut Patterns) {
     }
     for path in [
         "hq/last-server.json", "hq/drive-settings.json", "hq/drive-ticks-seen.json",
-        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/window.current",
-        "companion/window.json", "companion/told",
+        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/told",
     ] {
         found.insert(format!("{path}.new"));
     }

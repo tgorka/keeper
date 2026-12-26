@@ -5,7 +5,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import type { RiverMenuEntry } from "./context-menu";
-import { type NodeCompanionActs, nodeCompanionEntries } from "./node-companion-entries";
+import {
+  ASKS_WITHIN_MS,
+  askAbout,
+  type NodeCompanionActs,
+  nodeCompanionEntries,
+} from "./node-companion-entries";
 import type { JourneyConversationShell, JourneyPromoteShell, TalkSubject } from "./shell-port";
 
 const ALPHA: DomainVm = { server: "https://hq.example", domain: "alpha" };
@@ -247,6 +252,37 @@ describe("nodeCompanionEntries (story 2.6)", () => {
     expect(acts.refuse).toHaveBeenCalledWith(
       "The other machine did not answer — it may be asleep or offline.",
     );
+  });
+
+  it("says so when a question about a node is never answered, and takes the next one", async () => {
+    vi.useFakeTimers();
+    try {
+      const ask = vi.fn((_: TalkSubject) => new Promise<boolean>(() => {}));
+      const conversation: JourneyConversationShell = {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+      };
+      const refuse = vi.fn();
+      const about = { title: "Winter tides", link: "keeper://d/alpha/node/n-1" };
+      askAbout(about, conversation, refuse);
+      vi.advanceTimersByTime(ASKS_WITHIN_MS - 1);
+      askAbout(about, conversation, refuse);
+      expect(ask).toHaveBeenCalledOnce();
+      expect(refuse).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(
+        "The conversation has not opened yet. Look at Companion before you ask again.",
+      );
+      ask.mockResolvedValueOnce(true);
+      askAbout(about, conversation, refuse);
+      expect(ask).toHaveBeenCalledTimes(2);
+      await vi.runAllTimersAsync();
+      expect(refuse).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("begins a conversation about any node, by title and link, in the first drive that has it", async () => {

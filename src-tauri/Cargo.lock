@@ -5508,6 +5508,7 @@ dependencies = [
 name = "keeper-t3"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures-core",
  "futures-util",
@@ -5515,11 +5516,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "keeper-companion",
+ "keeper-companion-api",
  "keeper-ports",
  "keeper-testkit",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
