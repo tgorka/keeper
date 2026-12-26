@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { growth, MOST_GROWTH, workOf } from "./counted-work";
 import { newElementId, newPageText, parsePage } from "./format";
 import { createPageModel } from "./page-model";
-import { bestTime, growth, letter, randomFrom } from "./page-model-harness";
+import { letter, randomFrom } from "./page-model-harness";
 import { smoothAndThin } from "./stroke-codec";
 import type { ImageElement, PageModel, StrokeElement, TextElement, TextSplice } from "./types";
 
@@ -906,11 +907,10 @@ describe("speed", () => {
 
   it("keeps up with the pen on a page of 5,000 strokes, and grows no faster than the page", () => {
     const [small, large] = [written(1250), written(5000)];
-    const [add, hear] = [bestTime(large.add, 4), bestTime(large.hear, 4)];
-    console.info(`5,000 strokes: apply ${add.toFixed(2)} ms, acceptRemote ${hear.toFixed(2)} ms`);
-    expect(add).toBeLessThan(4);
-    expect(hear).toBeLessThan(4);
-    expect(growth(small.add, large.add)).toBeLessThan(8);
-    expect(growth(small.hear, large.hear)).toBeLessThan(8);
+    // A walk over the page and a little for each stroke, in blocks and steps: about 30 and 17 when this was written.
+    expect(workOf(large.add) / 5000).toBeLessThan(45);
+    expect(workOf(large.hear) / 5000).toBeLessThan(26);
+    expect(growth(small.add, large.add)).toBeLessThan(MOST_GROWTH);
+    expect(growth(small.hear, large.hear)).toBeLessThan(MOST_GROWTH);
   });
 });
