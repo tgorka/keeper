@@ -23,6 +23,8 @@ symlinkJoin {
 
   # keeper's lib/systemd/user is a link into its own store path, and its
   # keeperd unit names its own keeperd: here both are this package's.
+  # keeper-key.service stays keeper's own and starts the program itself: the
+  # keeper of the key has nothing to do with the companion.
   postBuild = ''
     for program in keeper keeperd; do
       wrapProgram $out/bin/$program \
