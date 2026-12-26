@@ -65,7 +65,7 @@ impl Files {
         let entry = match target {
             Target::Entry(id) => match self.entry(id)?.filter(|entry| self.shows(entry)) {
                 Some(entry) => entry,
-                None if self.all_drive_rows_revoked()? => {
+                None if self.any_drive_missing_file_list()? => {
                     return Err(FilesError::NoFileList(
                         "this credential no longer receives the file list from the server; \
                          connect to keeper's local socket (without --state) or use a device \

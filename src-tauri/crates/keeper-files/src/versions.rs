@@ -84,8 +84,24 @@ struct Stood {
     change: VersionChange,
     size: Option<u64>,
     content_id: String,
+    #[cfg(feature = "module")]
+    name: Option<String>,
     removed_at_ms: Option<i64>,
     names: Vec<VersionName>,
+}
+
+/// One explicitly requested revision resolved against a file's history.
+#[cfg(feature = "module")]
+pub(crate) struct MatchedRevision {
+    pub(crate) version: FileVersion,
+    pub(crate) name: Option<String>,
+}
+
+/// All versions of a file plus the subset matching explicitly requested revisions.
+#[cfg(feature = "module")]
+pub(crate) struct RevisionHistory {
+    pub(crate) versions: Vec<FileVersion>,
+    pub(crate) matched: Vec<MatchedRevision>,
 }
 
 /// Everything a file held, the oldest first.
@@ -170,6 +186,13 @@ fn stood(event: &Event, op: &Op, content_id: &str, again: bool) -> Stood {
             .and_then(|value| value.get("size"))
             .and_then(Value::as_u64),
         content_id: content_id.to_owned(),
+        #[cfg(feature = "module")]
+        name: op
+            .after_value
+            .as_ref()
+            .and_then(|value| value.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         removed_at_ms: None,
         names: Vec::new(),
     }
@@ -423,6 +446,35 @@ impl Files {
             .rev()
             .map(|one| names.shown(one))
             .collect())
+    }
+
+    /// Every version of the file `entry` (newest first), plus each explicitly
+    /// requested revision that resolves in its history (including revisions from
+    /// moves or mode changes) paired with the version and name that stood there.
+    #[cfg(feature = "module")]
+    pub(crate) fn versions_and_revisions(
+        &self,
+        entry: &Entry,
+        revisions: &[String],
+    ) -> Result<RevisionHistory, FilesError> {
+        let past = self.past(&entry.id)?;
+        let mut names = self.names();
+        let versions = past
+            .versions
+            .iter()
+            .rev()
+            .map(|one| names.shown(one))
+            .collect();
+        let mut matched = Vec::new();
+        for rev in revisions {
+            if let Some(stood) = past.at(rev) {
+                matched.push(MatchedRevision {
+                    version: names.shown(stood),
+                    name: stood.name.clone(),
+                });
+            }
+        }
+        Ok(RevisionHistory { versions, matched })
     }
 
     /// The bytes the file `target` names held at `revision`, in the cache:

@@ -102,6 +102,16 @@ impl NotesVaults for ShellVaults {
             .collect())
     }
 
+    fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
+        let app = APP.get()?;
+        let held = notes_vault::vault(vault)?;
+        notes_vault::revision_text(app, &held, path, rev)
+    }
+
+    fn default_template(&self, vault: &str) -> Option<String> {
+        notes_vault::vault(vault).and_then(|held| held.config.default_template)
+    }
+
     /// Read from the folder opened from the vault's root descriptor, a link
     /// followed only inside the vault (`vault_fs`): a folder behind a link
     /// keeper does not follow, or one it cannot read, is refused, not empty.

@@ -395,28 +395,45 @@ impl Files {
             .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))
     }
 
-    /// Whether the server revoked this credential's synced rows for `drive`.
-    pub(crate) fn drive_rows_revoked(&self, drive: &str) -> Result<bool, FilesError> {
+    /// Whether this credential lacks the synced file list for `drive`: either the
+    /// server explicitly revoked its `files_drive` unit, or `files_entries` has
+    /// no grant for `drive` and the unit is not pending its first pull.
+    pub(crate) fn drive_missing_file_list(&self, drive: &str) -> Result<bool, FilesError> {
         let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
         let key = keeper_files_api::ids::drive_key(&self.at.domain, drive);
         let revoked = self.source.replica.revoked_units(&base)?;
-        Ok(revoked.iter().any(|unit| unit == &key))
-    }
-
-    /// Whether the server revoked this credential's synced rows for every drive
-    /// of the domain (at least one drive is named in `files_head`, and none of
-    /// them receives synced rows).
-    pub(crate) fn all_drive_rows_revoked(&self) -> Result<bool, FilesError> {
-        let drives = self.named_drives()?;
-        if drives.is_empty() {
+        if revoked.iter().any(|unit| unit == &key) {
+            return Ok(true);
+        }
+        let granted = self
+            .source
+            .replica
+            .granted("files_entries", crate::DRIVE_VARIABLE)?;
+        if granted.iter().any(|unit| unit == &key) {
             return Ok(false);
         }
-        let base = keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE);
-        let revoked = self.source.replica.revoked_units(&base)?;
-        Ok(drives.iter().all(|drive| {
+        let state = self.source.replica.window_state(&base)?;
+        Ok(!state.pending.iter().any(|unit| unit == &key))
+    }
+
+    /// Whether any user drive named in `files_head` lacks its synced file list
+    /// (its root entry is absent from `files_entries` and its `files_drive` unit
+    /// is revoked or ungranted and not pending).
+    pub(crate) fn any_drive_missing_file_list(&self) -> Result<bool, FilesError> {
+        let drives = self.named_drives()?;
+        for drive in &drives {
             let key = keeper_files_api::ids::drive_key(&self.at.domain, &drive.name);
-            revoked.iter().any(|unit| unit == &key)
-        }))
+            if is_reserved_drive_key(&key) {
+                continue;
+            }
+            let root_here = self
+                .entry(&drive.root_id)?
+                .is_some_and(|root| root.lifecycle == Lifecycle::Live);
+            if !root_here && self.drive_missing_file_list(&drive.name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The live entry a typed path names in `drive`: each segment is
@@ -440,7 +457,7 @@ impl Files {
             .filter(|root| root.lifecycle == Lifecycle::Live)
         {
             Some(root) => root,
-            None if self.drive_rows_revoked(&drive.name)? => {
+            None if self.drive_missing_file_list(&drive.name)? => {
                 return Err(FilesError::NoFileList(format!(
                     "this credential no longer receives the file list for drive {}; \
                      connect to keeper's local socket (without --state) or use a device \
@@ -477,7 +494,7 @@ impl Files {
                 .filter(|entry| self.shows(entry))
             {
                 Some(entry) => Ok(entry),
-                None if self.all_drive_rows_revoked()? => Err(FilesError::NoFileList(
+                None if self.any_drive_missing_file_list()? => Err(FilesError::NoFileList(
                     "this credential no longer receives the file list from the server; \
                      connect to keeper's local socket (without --state) or use a device \
                      credential that syncs the drive"

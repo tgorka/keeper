@@ -914,6 +914,21 @@ impl NotesVaults for DirVaults {
         Ok(revisions)
     }
 
+    fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        let file = root.join(".keeper").join("history_texts.json");
+        match std::fs::read_to_string(&file) {
+            Ok(raw) => {
+                let map: HashMap<String, HashMap<String, String>> =
+                    serde_json::from_str(&raw).ok()?;
+                map.get(path)?.get(rev).cloned()
+            }
+            // Existing tests without per-revision bodies use the note's own open source.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => self.source(vault, path),
+            Err(_) => None,
+        }
+    }
+
     /// As the shell's port: read from the folder opened without following a
     /// link (`vault_fs`), refused when one is on the way.
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {

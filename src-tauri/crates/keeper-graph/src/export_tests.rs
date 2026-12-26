@@ -1482,6 +1482,73 @@ async fn an_inline_mark_in_text_leaves_the_page_out_of_export() {
     assert_eq!(answer.private_left, 1);
 }
 
+/// Taggable non-Markdown assets (`.txt`, `.htm`, `manifest.json`, saved panels)
+/// are judged before copying when private inclusion is off, and oversized
+/// saved panels (> 2 MiB) fail closed.
+#[tokio::test(flavor = "current_thread")]
+async fn taggable_assets_and_oversized_panels_are_judged_before_export() {
+    const PRIV_TXT: u32 = 8_101;
+    const OPEN_TXT: u32 = 8_102;
+    const PRIV_HTM: u32 = 8_103;
+    const PRIV_MANIFEST: u32 = 8_104;
+    const PRIV_PANEL: u32 = 8_105;
+    const BIG_PANEL: u32 = 8_106;
+    const OPEN_PANEL: u32 = 8_107;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + PRIV_TXT, E + CHARTS, "secret.txt", false, true),
+            entry(E + OPEN_TXT, E + CHARTS, "open.txt", false, true),
+            entry(E + PRIV_HTM, E + CHARTS, "note.htm", false, true),
+            entry(E + PRIV_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + PRIV_PANEL, E + CHARTS, "secret.panel.json", false, true),
+            entry(E + BIG_PANEL, E + CHARTS, "huge.panel.json", false, true),
+            entry(E + OPEN_PANEL, E + CHARTS, "open.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("assets");
+    });
+    w.shelf.put(E + PRIV_TXT, b"Notes #private\n");
+    w.shelf.put(E + OPEN_TXT, b"Public note\n");
+    w.shelf.put(E + PRIV_HTM, b"<p>Hidden #private</p>");
+    w.shelf.put(
+        E + PRIV_MANIFEST,
+        br#"{"title":"Call","meta":{"tags":["private"]}}"#,
+    );
+    w.shelf.put(
+        E + PRIV_PANEL,
+        br#"{"format":1,"panel_id":"p1","tags":["private"],"state":{}}"#,
+    );
+    let pad = "x".repeat(keeper_private::PANEL_MAX_BYTES as usize + 64);
+    let huge = format!(r#"{{"format":1,"panel_id":"p2","tags":[],"pad":"{pad}"}}"#);
+    w.shelf.put(E + BIG_PANEL, huge.as_bytes());
+    w.shelf.put(
+        E + OPEN_PANEL,
+        br#"{"format":1,"panel_id":"p3","tags":["work"],"state":{"tags":["private"]}}"#,
+    );
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(bundle.holds("charts/open.txt"), "{:?}", bundle.names());
+    assert!(
+        bundle.holds("charts/open.panel.json"),
+        "{:?}",
+        bundle.names()
+    );
+    for left in [
+        "charts/secret.txt",
+        "charts/note.htm",
+        "charts/manifest.json",
+        "charts/secret.panel.json",
+        "charts/huge.panel.json",
+    ] {
+        assert!(
+            !bundle.holds(left),
+            "{left} should be omitted: {:?}",
+            bundle.names()
+        );
+    }
+}
+
 /// A topic brings what carries its tag; each page stands once, and every listing
 /// that has it leads there.
 #[tokio::test(flavor = "current_thread")]

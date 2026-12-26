@@ -118,6 +118,91 @@ impl OpenVaults {
         }
         Ok(())
     }
+
+    /// Refuse `notes.create` when `dest` lies in a private folder or when the
+    /// requested (or vault default) `template` is private by folder, node,
+    /// index tags, or content.
+    pub(crate) fn admit_create(&self, input: &CreateInput) -> Result<(), OpError> {
+        let vault = &input.vault;
+        let mut check_dest = vec![String::new()];
+        if let Some(dest) = input
+            .dest
+            .as_deref()
+            .map(|d| d.trim().trim_matches('/'))
+            .filter(|d| !d.is_empty())
+        {
+            check_dest.extend(ancestor_paths(dest));
+        }
+        let dest_refs: Vec<&str> = check_dest.iter().map(String::as_str).collect();
+        let left = self
+            .shut
+            .left_out(vault, &dest_refs)
+            .map_err(|_| private())?;
+        if !left.is_empty() {
+            return Err(private());
+        }
+        let template = input
+            .template
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.inner.default_template(vault));
+        if let Some(tpl) = template {
+            let mut candidates = vec![tpl.trim_matches('/').to_owned()];
+            if !tpl.contains('/') {
+                candidates.push(format!(
+                    "{}/{}",
+                    keeper_notes::templates::TEMPLATES_DIR,
+                    tpl.trim_matches('/')
+                ));
+            }
+            let mut all_paths = Vec::new();
+            for candidate in &candidates {
+                if !candidate.is_empty() {
+                    all_paths.extend(ancestor_paths(candidate));
+                }
+            }
+            let refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
+            if !refs.is_empty() {
+                let left = self.shut.left_out(vault, &refs).map_err(|_| private())?;
+                if !left.is_empty() {
+                    return Err(private());
+                }
+            }
+            let index = self.inner.index(vault).ok();
+            for candidate in &candidates {
+                if candidate.is_empty() {
+                    continue;
+                }
+                let indexed = index.as_ref().and_then(|snap| {
+                    snap.entries()
+                        .iter()
+                        .find(|entry| entry.path.eq_ignore_ascii_case(candidate))
+                });
+                if let Some(entry) = indexed {
+                    if entry.has_flag("private") || entry.tags.iter().any(|t| is_private(t)) {
+                        return Err(private());
+                    }
+                }
+                match self.inner.source(vault, candidate) {
+                    Some(text) if !self.shut.open_text(&text) => return Err(private()),
+                    None if indexed.is_some() => return Err(private()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every non-empty prefix of `path`, e.g. `a/b/c` -> `["a", "a/b", "a/b/c"]`.
+fn ancestor_paths(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    (1..=parts.len()).map(|n| parts[..n].join("/")).collect()
 }
 
 impl NotesVaults for OpenVaults {
@@ -179,7 +264,25 @@ impl NotesVaults for OpenVaults {
     }
 
     fn history(&self, vault: &str, path: &str, limit: u32) -> Result<Vec<Revision>, VaultError> {
-        self.inner.history(vault, path, limit)
+        let all = self.inner.history(vault, path, limit)?;
+        let open = all
+            .into_iter()
+            .filter(|rev| {
+                self.inner
+                    .revision_text(vault, path, &rev.rev)
+                    .is_some_and(|text| self.shut.open_text(&text))
+            })
+            .collect();
+        Ok(open)
+    }
+
+    fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
+        let text = self.inner.revision_text(vault, path, rev)?;
+        self.shut.open_text(&text).then_some(text)
+    }
+
+    fn default_template(&self, vault: &str) -> Option<String> {
+        self.inner.default_template(vault)
     }
 
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
@@ -195,6 +298,8 @@ impl NotesVaults for OpenVaults {
     }
 
     fn create(&self, vault: &str, note: &CreateInput) -> Result<CreateAnswer, VaultError> {
+        self.admit_create(note)
+            .map_err(|error| VaultError::Refused(error.detail))?;
         self.inner.create(vault, note)
     }
 

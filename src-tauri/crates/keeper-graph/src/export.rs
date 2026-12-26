@@ -1195,26 +1195,53 @@ impl Bundle<'_> {
                 What::Asset(entry) => (entry.clone(), false),
                 // Beside its file, which stands before it, or not at all.
                 What::About(of) => {
-                    self.items[at].lost = self.items[*of].lost;
+                    let of = *of;
+                    self.items[at].lost = self.items[of].lost;
+                    self.items[at].private |= self.items[of].private;
                     continue;
                 }
                 _ => continue,
             };
-            if self.hides(Member::Item(at)) || (self.asked.look && !page) {
+            let taggable = keeper_private::can_hold_a_tag(&self.items[at].name);
+            let judge_asset = !page && taggable && !self.asked.private;
+            if self.hides(Member::Item(at)) || (self.asked.look && !page && !judge_asset) {
                 continue;
             }
+            let max_bytes = keeper_private::max_bytes_for(&self.items[at].name);
             match self.bytes(&entry) {
                 // A page is read here already: one that names it may be written first.
-                Ok(here) if page => match std::fs::read_to_string(&here) {
-                    Ok(text) => {
-                        self.items[at].private |= self.says_private(&entry, &text)?;
-                        self.items[at].here = Some(here);
+                Ok(here) if page => {
+                    if !self.asked.private
+                        && std::fs::metadata(&here).map_or(true, |meta| meta.len() > max_bytes)
+                    {
+                        self.items[at].private = true;
+                        continue;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                        self.lose(at, NOT_UTF8.to_owned());
+                    match read_bounded(&here, max_bytes, !self.asked.private) {
+                        Ok(None) => self.items[at].private = true,
+                        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                self.items[at].private |= self.says_private(&entry, &text)?;
+                                self.items[at].here = Some(here);
+                            }
+                            Err(_) => self.lose(at, NOT_UTF8.to_owned()),
+                        },
+                        Err(error) => self.lose(at, away(&error.to_string())),
                     }
-                    Err(error) => self.lose(at, away(&error.to_string())),
-                },
+                }
+                Ok(here) if judge_asset => {
+                    match read_bounded(&here, max_bytes, true) {
+                        Ok(Some(bytes))
+                            if keeper_private::judge_bytes(&self.items[at].name, &bytes) =>
+                        {
+                            self.items[at].here = Some(here);
+                        }
+                        // Oversized, unreadable, non-UTF-8, or marked: fail closed.
+                        Ok(Some(_) | None) | Err(_) => {
+                            self.items[at].private = true;
+                        }
+                    }
+                }
                 Ok(here) => self.items[at].here = Some(here),
                 Err(why) => self.lose(at, away(&why)),
             }
@@ -1343,18 +1370,50 @@ impl Bundle<'_> {
         let whole = format!("{}{name}", self.folders[self.items[at].folder].path);
         let written = match self.items[at].what.clone() {
             What::Asset(entry) => {
-                let from = self.opened(at, &entry);
-                from.map_err(Lost::Source)
-                    .and_then(|mut from| dir.put(&name, &mut from))
+                if !self.asked.private && keeper_private::can_hold_a_tag(&name) {
+                    let max_bytes = keeper_private::max_bytes_for(&name);
+                    match self
+                        .opened(at, &entry)
+                        .and_then(|from| read_stream_bounded(from, max_bytes))
+                    {
+                        Err(error) => Err(Lost::Source(error)),
+                        Ok(None) => {
+                            self.items[at].private = true;
+                            return Ok(());
+                        }
+                        Ok(Some(bytes)) => {
+                            if !keeper_private::judge_bytes(&name, &bytes) {
+                                self.items[at].private = true;
+                                return Ok(());
+                            }
+                            dir.put(&name, &mut bytes.as_slice())
+                        }
+                    }
+                } else {
+                    let from = self.opened(at, &entry);
+                    from.map_err(Lost::Source)
+                        .and_then(|mut from| dir.put(&name, &mut from))
+                }
             }
             What::Page(entry) => {
-                let mut bytes = Vec::new();
-                let read = self
-                    .opened(at, &entry)
-                    .and_then(|mut from| std::io::Read::read_to_end(&mut from, &mut bytes));
+                let max_bytes = keeper_private::max_bytes_for(&name);
+                let read = self.opened(at, &entry).and_then(|from| {
+                    if self.asked.private {
+                        let mut bytes = Vec::new();
+                        let mut from = from;
+                        std::io::Read::read_to_end(&mut from, &mut bytes)?;
+                        Ok(Some(bytes))
+                    } else {
+                        read_stream_bounded(from, max_bytes)
+                    }
+                });
                 match read {
                     Err(error) => Err(Lost::Source(error)),
-                    Ok(_) => match String::from_utf8(bytes) {
+                    Ok(None) => {
+                        self.items[at].private = true;
+                        return Ok(());
+                    }
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
                         Err(_) => Err(Lost::Source(std::io::Error::other(NOT_UTF8))),
                         Ok(text) => {
                             // It may be another text by now.
@@ -1657,6 +1716,41 @@ pub(crate) fn asked_again(id: &str) -> Option<Arc<Run>> {
 
 pub(crate) fn told(id: &str) {
     runs().remove(id);
+}
+
+/// Read `path` into memory, returning `Ok(None)` if `bounded` is true and the
+/// file exceeds `max_bytes`.
+fn read_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    bounded: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    if bounded {
+        read_stream_bounded(file, max_bytes)
+    } else {
+        let mut bytes = Vec::new();
+        let mut file = file;
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
+/// Read `reader` into memory up to `max_bytes`; returns `Ok(None)` when more
+/// than `max_bytes` bytes are present.
+fn read_stream_bounded(
+    reader: impl std::io::Read,
+    max_bytes: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]

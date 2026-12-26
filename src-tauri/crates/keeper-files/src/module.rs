@@ -147,7 +147,9 @@ impl ToJudge {
         }
         let files = (chosen(&self.bindings, &target).ok()?.open)().ok()?;
         let files = Arc::new(files);
-        open.push((target, Instant::now(), Arc::clone(&files)));
+        if files.transfer.is_some() {
+            open.push((target, Instant::now(), Arc::clone(&files)));
+        }
         Some(files)
     }
 }
@@ -160,9 +162,15 @@ fn small(at: &std::path::Path, most: u64) -> Option<Vec<u8>> {
 
 impl keeper_private::Texts for ToJudge {
     fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        use sha2::{Digest as _, Sha256};
+
         let files = self.open(at)?;
         let cached = files.cache().path(content).ok()?;
-        small(&cached, most).or_else(|| small(&files.stands_at(at.entry)?, most))
+        small(&cached, most).or_else(|| {
+            let bytes = small(&files.stands_at(at.entry)?, most)?;
+            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+            (digest == content).then_some(bytes)
+        })
     }
 
     fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
@@ -174,7 +182,10 @@ impl keeper_private::Texts for ToJudge {
         match fetched {
             Ok(fetched) => small(&fetched.file, most),
             Err(error) => {
-                tracing::debug!(%error, "files: a text was not brought to be judged");
+                tracing::debug!(
+                    code = %code_of(&error),
+                    "files: a text was not brought to be judged"
+                );
                 None
             }
         }
@@ -1149,10 +1160,12 @@ impl For {
     }
 
     /// `files`, read first where `asked` is about one of its folders or files that
-    /// nobody has read yet, and how many of the folder stay unread.
-    fn open(&self, files: Files, asked: &Asked) -> (Files, Option<u32>) {
+    /// nobody has read yet, and how many of the folder stay unread. Refuses with
+    /// the uniform `private` error when an explicitly requested historical
+    /// revision exists and is private or unreadable.
+    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
         let Some(door) = &self.0 else {
-            return (files, None);
+            return Ok((files, None));
         };
         let mut unread = None;
         match asked {
@@ -1171,12 +1184,10 @@ impl For {
                     .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
             }
             Asked::Versions(at, first) => {
-                if let Err(error) = read_versions(&files, door, at, first) {
-                    tracing::debug!(%error, "files: older versions were not read");
-                }
+                admit_historical_revisions(&files, door, at, first)?;
             }
         }
-        (files.behind(door), unread)
+        Ok((files.behind(door), unread))
     }
 }
 
@@ -1188,25 +1199,91 @@ enum Asked {
     Versions(Target, Vec<String>),
 }
 
-/// Read a few versions of the file `at` that nobody has judged yet.
-fn read_versions(
+/// Uniform `private` refusal for files/versions.
+fn private_refusal() -> OpError {
+    OpError::new(
+        ErrorCode::Refused,
+        keeper_private::CODE,
+        keeper_private::SENTENCE,
+    )
+}
+
+/// Judge a few versions of the file `at` (requested `first` revisions first),
+/// and refuse with the uniform `private` error if any explicitly requested
+/// revision in `first` exists in the file's history and is private or
+/// unreadable.
+fn admit_historical_revisions(
     files: &Files,
     door: &Door,
     at: &Target,
     first: &[String],
-) -> Result<(), FilesError> {
-    let entry = files.file_ever(at)?;
-    if !keeper_private::can_hold_a_tag(&entry.name) {
+) -> Result<(), OpError> {
+    let entry = match files.file_ever(at) {
+        Ok(entry) => entry,
+        Err(error) => {
+            tracing::debug!(code = %code_of(&error), "files: older versions were not read");
+            return Ok(());
+        }
+    };
+    let taggable = keeper_private::can_hold_a_tag(&entry.name);
+    if !taggable && first.is_empty() {
         return Ok(());
     }
-    let mut versions = files.versions_of(&entry)?;
-    versions.sort_by_key(|version| !first.contains(&version.revision));
-    let versions: Vec<(String, u64)> = versions
-        .into_iter()
-        .filter_map(|version| Some((version.content_id, version.size?)))
-        .collect();
-    let at = files.at();
-    door.read_versions(&at.server, &at.domain, &entry.id, &versions);
+    let history = match files.versions_and_revisions(&entry, first) {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::debug!(code = %code_of(&error), "files: older versions were not read");
+            if !first.is_empty() {
+                return Err(op_error(&error));
+            }
+            return Ok(());
+        }
+    };
+    let mut versions = history.versions;
+    let matched = history.matched;
+    let any_taggable = taggable
+        || matched.iter().any(|item| {
+            item.name
+                .as_deref()
+                .is_some_and(keeper_private::can_hold_a_tag)
+        });
+    if any_taggable {
+        let matched_revs: Vec<&str> = matched
+            .iter()
+            .map(|item| item.version.revision.as_str())
+            .collect();
+        versions.sort_by_key(|version| {
+            !first.contains(&version.revision) && !matched_revs.contains(&version.revision.as_str())
+        });
+        let to_read: Vec<(String, u64)> = versions
+            .iter()
+            .filter_map(|version| Some((version.content_id.clone(), version.size?)))
+            .collect();
+        let domain_at = files.at();
+        door.read_versions(
+            &domain_at.server,
+            &domain_at.domain,
+            &entry.id,
+            &entry.name,
+            &to_read,
+        );
+    }
+    for item in &matched {
+        let check_name = item
+            .name
+            .as_deref()
+            .filter(|name| keeper_private::can_hold_a_tag(name))
+            .unwrap_or(&entry.name);
+        let check_taggable = taggable || keeper_private::can_hold_a_tag(check_name);
+        let blocked = if check_taggable {
+            !door.is_content_open(check_name, &item.version.content_id, item.version.size)
+        } else {
+            door.is_content_known_private(&item.version.content_id)
+        };
+        if blocked {
+            return Err(private_refusal());
+        }
+    }
     Ok(())
 }
 
@@ -1239,7 +1316,8 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        verb(&whom.open(files, &Asked::Nothing).0)
+        let (files, _) = whom.open(files, &Asked::Nothing)?;
+        verb(&files)
     })
     .await
     .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
@@ -1291,7 +1369,7 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        let (files, unread) = whom.open(files, &asked);
+        let (files, unread) = whom.open(files, &asked)?;
         let verb = move |files: &Files| {
             let mut answer = verb(files)?;
             if let Some(unread) = unread {
@@ -1315,7 +1393,7 @@ where
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(error) = files.flush_if_idle() {
-                tracing::debug!(%error, "files: background queue flush after read did not finish");
+                tracing::debug!(code = %code_of(&error), "files: background queue flush after read did not finish");
             }
         });
     }
@@ -1486,7 +1564,8 @@ impl Module for FilesModule {
                             let input: $input = $decode(raw)?;
                             let binding = chosen(&held, &input.target).ok()?;
                             let files = (binding.open)().ok()?;
-                            query(&whom.open(files, &Asked::Nothing).0, &input)
+                            let (files, _) = whom.open(files, &Asked::Nothing).ok()?;
+                            query(&files, &input)
                         })
                         .await
                         .ok()
@@ -1623,12 +1702,35 @@ impl Module for FilesModule {
             );
             versions_asked(at, [input.from.clone(), input.to.clone()])
         });
-        bind!(
-            write,
-            Write,
+        // A wire caller may not directly restore a private or unreadable
+        // historical revision of a currently open file.
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
+        bindings.write(
             "files.restore",
-            RestoreInput,
-            versions::restore
+            move |ctx: CallContext<Write>, input: RestoreInput| {
+                let (held, door) = (Arc::clone(&held), door.clone());
+                let wire = !ctx.caller().is_local();
+                async move {
+                    let dom = input.target.clone();
+                    blocking(&held, dom, run_round, move |files| {
+                        if wire {
+                            let at = target(
+                                input.drive.as_ref(),
+                                input.entry.as_ref(),
+                                input.path.as_ref(),
+                            )?;
+                            admit_historical_revisions(
+                                files,
+                                &door,
+                                &at,
+                                std::slice::from_ref(&input.revision),
+                            )?;
+                        }
+                        versions::restore(files, &input)
+                    })
+                    .await
+                }
+            },
         );
         bind!(write, Write, "files.copy", CopyInput, versions::copy);
         bind_read!(
@@ -2255,7 +2357,7 @@ mod tests {
             get(
                 &files,
                 &GetInput {
-                    target,
+                    target: target.clone(),
                     drive: None,
                     entry: Some("01J0000000000000000000FILE".to_owned()),
                     path: None,
@@ -2270,5 +2372,223 @@ mod tests {
             assert!(err.detail.contains("file list"), "{err}");
             assert!(err.detail.contains("local socket"), "{err}");
         }
+
+        // Case (a): single revoked drive alongside a synced drive.
+        // Case (b): ungranted direct drive with no revoked_units row yet.
+        for revoked_units in [vec!["mine/notes".to_owned()], Vec::new()] {
+            let mixed_tables = Arc::new(keeper_testkit::tables::Tables::new());
+            *mixed_tables.granted.lock().expect("granted") = vec!["mine/shared".to_owned()];
+            mixed_tables.put(
+                "files_head",
+                json!({"id": "mine", "domain": "mine", "seq": "2",
+                "drives": [
+                    {"name": "notes", "root_id": "01J000000000000000000NROOT"},
+                    {"name": "shared", "root_id": "01J000000000000000000SROOT"}
+                ]}),
+            );
+            mixed_tables.put(
+                "files_entries",
+                json!({"id": "01J000000000000000000SROOT", "parent_id": "01J000000000000000000SROOT",
+                    "name": "shared", "name_fold": "shared", "domain": "mine",
+                    "drive_key": "mine/shared", "kind": "dir", "lifecycle": "live",
+                    "revision": "1", "updated_seq": "1", "mode": "normal", "mtime_ms": 1}),
+            );
+            let mixed_source = Source {
+                database: "mine".to_owned(),
+                replica: Arc::new(RevokedDrive {
+                    inner: mixed_tables,
+                    revoked: revoked_units,
+                }),
+                actor: "ana".to_owned(),
+                client: "cli".to_owned(),
+            };
+            let mixed_state = tempfile::tempdir().expect("state");
+            let mixed = Files::new(
+                "https://hq.example",
+                mixed_source,
+                None,
+                &crate::Layout::under(mixed_state.path()),
+            )
+            .expect("files");
+            // Missing file list on `notes` returns `no_file_list`, even though `shared` is synced.
+            let notes_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("notes".to_owned()),
+                    entry: None,
+                    path: Some("open.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("notes missing file list");
+            assert_eq!(notes_err.code, ErrorCode::Refused, "{notes_err}");
+            assert_eq!(notes_err.reason, "no_file_list", "{notes_err}");
+
+            // Entry lookup when a drive lacks its file list returns `no_file_list`.
+            let entry_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: None,
+                    entry: Some("01J0000000000000000000FILE".to_owned()),
+                    path: None,
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("entry missing file list");
+            assert_eq!(entry_err.code, ErrorCode::Refused, "{entry_err}");
+            assert_eq!(entry_err.reason, "no_file_list", "{entry_err}");
+
+            // Ordinary missing path inside the synced `shared` drive still returns `not_found`.
+            let missing_err = get(
+                &mixed,
+                &GetInput {
+                    target: target.clone(),
+                    drive: Some("shared".to_owned()),
+                    entry: None,
+                    path: Some("absent.md".to_owned()),
+                    revision: None,
+                    out: None,
+                },
+            )
+            .expect_err("absent in synced drive");
+            assert_eq!(missing_err.code, ErrorCode::NotFound, "{missing_err}");
+            assert_eq!(missing_err.reason, "not_found", "{missing_err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn private_historical_revision_refused_for_get_compare_and_restore() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let priv_bytes = b"Secret #private\n";
+        let unread_bytes = b"Unread revision\n";
+        let open_bytes = b"Open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (priv_cid, unread_cid, open_cid) =
+            (cid(priv_bytes), cid(unread_bytes), cid(open_bytes));
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+        let entry_id =
+            server.create_file("ana", &root, "note.md", &priv_cid, priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_id, &unread_cid, unread_bytes.len() as u64);
+        server.replace_file("ana", &entry_id, &open_cid, open_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        // Cache priv and open bodies locally; leave unread_bytes uncached/unreadable.
+        files.stage_bytes(priv_bytes).expect("priv staged");
+        files.stage_bytes(open_bytes).expect("open staged");
+
+        let at = Target::Entry(entry_id.clone());
+        let entry = files.file_ever(&at).expect("entry");
+        let versions = files.versions_of(&entry).expect("versions");
+        let rev_of = |content: &str| {
+            versions
+                .iter()
+                .find(|v| v.content_id == content)
+                .expect("revision")
+                .revision
+                .clone()
+        };
+        let (priv_rev, unread_rev, open_rev) =
+            (rev_of(&priv_cid), rev_of(&unread_cid), rev_of(&open_cid));
+
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door.clone());
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        // Wire `files.get --revision`, `files.compare`, and `files.restore` all
+        // refuse private and unreadable historical revisions with the uniform
+        // `private` refusal without echoing the revision id or mutating the file.
+        for rev in [&priv_rev, &unread_rev] {
+            for (op, input) in [
+                (
+                    "files.get",
+                    json!({"target": target_json, "entry": entry_id, "revision": rev}),
+                ),
+                (
+                    "files.compare",
+                    json!({"target": target_json, "entry": entry_id, "from": rev, "to": open_rev}),
+                ),
+                (
+                    "files.restore",
+                    json!({"target": target_json, "entry": entry_id, "revision": rev, "over": open_rev}),
+                ),
+            ] {
+                let err = local.relayed(wire, op, input).await.expect_err(op);
+                assert_eq!(err.code, ErrorCode::Refused, "{op} {rev}: {err}");
+                assert_eq!(err.reason, keeper_private::CODE, "{op} {rev}: {err}");
+                assert_eq!(err.detail, keeper_private::SENTENCE, "{op} {rev}: {err}");
+                assert!(!err.detail.contains(rev), "{op} echoed revision id");
+            }
+        }
+        // Restoring a private or unread revision never modified the server's file.
+        assert_eq!(
+            server
+                .entry(&entry_id)
+                .expect("entry")
+                .content_id
+                .as_deref(),
+            Some(open_cid.as_str())
+        );
+
+        // Open historical revision is admitted; nonexistent revision yields NotFound.
+        admit_historical_revisions(&files, &door, &at, std::slice::from_ref(&open_rev))
+            .expect("open rev admitted");
+        let missing = local
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_id, "revision": "99999"}),
+            )
+            .await
+            .expect_err("missing rev not found");
+        assert_eq!(missing.code, ErrorCode::NotFound, "{missing}");
     }
 }
