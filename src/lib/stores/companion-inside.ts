@@ -283,7 +283,8 @@ export function stoneAnew(): boolean {
 }
 
 function toStone(): void {
-  const opens = primaryViewStore.getState().view !== RIVER_VIEW;
+  // Under a view of keeper's it stands there still, and nothing comes to stand.
+  const opens = primaryViewStore.getState().view !== RIVER_VIEW && !getState().onStone;
   anew = opens ? requestedPlaceStore.getState().seq + 1 : null;
   if (openOnRiver(CONVERSATION_PLACE_ID)) return;
   anew = null;

@@ -299,6 +299,18 @@ export default function RoomOverRiver(props: RoomProps) {
     observer.observe(pane);
     return () => observer.disconnect();
   }, [pane]);
+  // The room is the landmark by the view's name: the pane's own section, which has it too, is a group in it.
+  useLayoutEffect(() => {
+    if (pane === null) return;
+    const group = () => {
+      for (const own of pane.querySelectorAll(":scope > section"))
+        own.setAttribute("role", "group");
+    };
+    group();
+    const drawn = new MutationObserver(group);
+    drawn.observe(pane, { childList: true });
+    return () => drawn.disconnect();
+  }, [pane]);
   const acts = useMemo(() => {
     const listed =
       <T,>(list: { current: T[] }) =>

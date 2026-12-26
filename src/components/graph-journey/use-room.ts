@@ -32,6 +32,7 @@ export function walkBehind(walk: Walk, room: RoomOnRiver | null): Walk {
   const { leave } = room.door;
   return {
     ...walk,
+    back: "river",
     goBack: room.door.back,
     goForward: () => leave(walk.goForward),
     goStraight: (way, chosen) => leave(() => walk.goStraight(way, chosen)),
@@ -43,12 +44,14 @@ export const useBehindRoom = (file: OpenFileState, room: RoomOnRiver | null): Op
 
 /**
  * What of the map takes the stone from the room: the search while it unfolds over the stones, and for good the answer that somebody
- * asks for meanwhile. What was asked before the room opened, and is only read again, leads nobody out of it.
+ * asks for meanwhile: another question, or the same one once more (`presses`). What was asked before the room opened, and is only read
+ * again, leads nobody out of it.
  */
 export function useRoomGivesWay(
   room: RoomOnRiver | null,
   unfolded: boolean,
   question: SearchQuestion | null,
+  presses: number,
 ): void {
   const door = room?.door;
   const asked = question && asks(question);
@@ -57,12 +60,13 @@ export function useRoomGivesWay(
     door.makeWay(true);
     return () => door.makeWay(false);
   }, [door, unfolded]);
-  const stood = useRef(asked);
-  if (door === undefined) stood.current = asked;
+  const stood = useRef({ asked, presses });
+  if (door === undefined) stood.current = { asked, presses };
   useEffect(() => {
-    if (door === undefined || asked === null || asked === stood.current) return;
-    stood.current = asked;
+    if (door === undefined || asked === null) return;
+    if (asked === stood.current.asked && presses === stood.current.presses) return;
+    stood.current = { asked, presses };
     // Not while React runs its effects: the view is unmounted at once, and what is typed in it kept.
     queueMicrotask(() => door.leave(stay));
-  }, [door, asked]);
+  }, [door, asked, presses]);
 }

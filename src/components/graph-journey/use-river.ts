@@ -414,9 +414,13 @@ export function useRiver(start?: RiverFocus, queries = true): River {
   // once.
   const { atlas } = state;
   const [watchEpoch, setWatchEpoch] = useState(0);
+  /** What changed while it is quiet. A watch that is opened anew does not say it again, so it outlives the watch. */
+  const noted = useRef({ atlas, held: new Map<string, [DomainVm, GraphWatchOutput]>() });
   // biome-ignore lint/correctness/useExhaustiveDependencies: `watchEpoch` reopens the watch.
   useEffect(() => {
     if (atlas === null) return;
+    if (noted.current.atlas !== atlas) noted.current = { atlas, held: new Map() };
+    const { held } = noted.current;
     let stopped = false;
     const watches = new Map<string, ReturnType<CoreClient["watch"]>>();
     // Single flight: one re-read at a time, and at most one more after it for every event that
@@ -435,7 +439,6 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       reading = false;
     };
     // While it is quiet it is only noted that something changed, and read once when that is over.
-    const held = new Map<string, [DomainVm, GraphWatchOutput]>();
     const offQuiet = onQuiet(() => {
       if (isQuiet()) return;
       const all = [...held.values()];

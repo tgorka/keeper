@@ -1948,6 +1948,11 @@ export default function RiverView({
   /** The current stone's own filter, its field focused. The bar is another search. */
   const startFilter = () => {
     if (current === null) return;
+    // The stone it is on is out of reach under a view.
+    if (room !== null) return room.door.leave(filterHere);
+    filterHere();
+  };
+  const filterHere = () => {
     search.end();
     setMapFilterOpen(true);
     focusAfter.current = FILTER_FIELD;
@@ -2092,7 +2097,8 @@ export default function RiverView({
     // The stones are out of reach under a view, and what was asked leads off it by itself.
     if (room !== null) {
       search.fold();
-      room.door.focus();
+      if (to === "answer" && found !== null) room.door.leave(() => void focusFound());
+      else room.door.focus();
       return;
     }
     if (to === "answer") {
@@ -2206,7 +2212,7 @@ export default function RiverView({
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
 
-  useRoomGivesWay(room, search.unfolded, search.asking ?? answering);
+  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses);
   const walked = useWalk(
     {
       ...walkFile(file, filed),
@@ -3034,6 +3040,7 @@ export default function RiverView({
     revisit: river.revisit,
     ask: search.ask,
     endSearch: search.end,
+    room,
   });
   agentShowRef.current = {
     shown,
@@ -3046,6 +3053,7 @@ export default function RiverView({
     revisit: river.revisit,
     ask: search.ask,
     endSearch: search.end,
+    room,
   };
   useEffect(() => {
     if (detached) return;
@@ -3078,6 +3086,12 @@ export default function RiverView({
       if (active === null || active.seq <= followedAgentShow) return;
       if (active.kind === "path") return;
       followedAgentShow = active.seq;
+      // A view that stands over the map may say no: until then the map stays where it is.
+      const { room } = agentShowRef.current;
+      if (room === null) lead(active);
+      else room.door.leave(() => lead(active));
+    };
+    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>) => {
       const cur = agentShowRef.current;
       putFile(null);
       if (active.kind === "node") {
@@ -4077,7 +4091,8 @@ export default function RiverView({
     setInspector,
     inspectorOpen,
     ambience,
-    talk,
+    // It would unfold under a view, where nobody sees it.
+    talk: room === null ? talk : null,
     goPlace,
     within,
     searchChord,
@@ -4263,18 +4278,20 @@ export default function RiverView({
       : (rowOf(frame, selection.id) ?? selection.node);
   // A feature's own stone is at the top of the map, beside the drives' folders.
   const above = filed && openLeaf !== null ? openLeaf.path : [];
+  // So is a view of keeper's, whatever stands under it.
+  const named = room ?? placeHere;
   const crumbs =
-    above.length > 0 && above[above.length - 1].id !== frame?.focus
+    room === null && above.length > 0 && above[above.length - 1].id !== frame?.focus
       ? above
-      : placeHere === null
+      : named === null
         ? path
         : path.slice(0, 1);
   const lastCrumb =
-    filed && openLeaf !== null
+    room === null && filed && openLeaf !== null
       ? openLeaf.node
-      : placeHere === null
+      : named === null
         ? row
-        : { ...PLACE_STONE_VM.node, title: placeHere.title };
+        : { ...PLACE_STONE_VM.node, title: named.title };
 
   return (
     <DriveLookContext value={look}>
@@ -4635,7 +4652,7 @@ export default function RiverView({
                       replaceFlag !== false)
                   }
                   cameFrom={
-                    (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back
+                    (placeHere === null && !standing) || walk.backTo === "map" ? null : walked.back
                   }
                   onCameFrom={walk.goBack}
                   returnedTo={walk.returnedTo}

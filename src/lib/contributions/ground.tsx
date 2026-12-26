@@ -115,16 +115,17 @@ function Standing({
 
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
-  const way = useRef<(() => void) | null>(null);
-  const pass = useCallback((out: () => void) => {
+  const way = useRef<{ go(): void; toMap: boolean } | null>(null);
+  const pass = useCallback((out: () => void, toMap = false) => {
     const asking = way.current !== null;
-    way.current = out;
+    way.current = { go: out, toMap };
     // Whatever was pressed meanwhile, the last of it is taken.
     if (asking) return;
     const letGo = () => {
-      const go = way.current;
+      const go = way.current?.go;
       way.current = null;
-      if (go !== null) leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
+      if (go !== undefined)
+        leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
     };
     const asked = room.current?.ask("leave") ?? null;
     if (asked === null) letGo();
@@ -140,7 +141,14 @@ function Standing({
           else way.current = null;
         });
   }, []);
-  useEffect(() => (id === null ? undefined : holdViewDoor(pass)), [id, pass]);
+  useEffect(() => {
+    if (id === null) return;
+    return holdViewDoor((go, view) => {
+      const toMap = view === RIVER_VIEW;
+      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
+      if (!(toMap && way.current?.toMap)) pass(go, toMap);
+    });
+  }, [id, pass]);
 
   /** To the map, and `then` what the person asked of it; without that the focus goes back to where they came from. */
   const leave = useCallback(
@@ -152,7 +160,7 @@ function Standing({
           if (then !== undefined) then();
           else findOpener(opener.current, ground.current)?.focus({ preventScroll: true });
         });
-      }),
+      }, true),
     [pass],
   );
   const onLeave = useCallback(
@@ -178,9 +186,10 @@ function Standing({
 
   const width = view === null ? 0 : Math.max(ROOMS[view.id].width, need?.of === id ? need.px : 0);
   const covered = id !== null && size === "full";
+  const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
-    () => (id === null ? null : { view: id, width, covered, door }),
-    [id, width, covered, door],
+    () => (id === null ? null : { view: id, title, width, covered, door }),
+    [id, title, width, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";

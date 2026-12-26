@@ -82,7 +82,7 @@ const go = (view: string) => act(() => primaryViewStore.getState().setView(view 
 const view = () => primaryViewStore.getState().view;
 const roomBox = () => document.querySelector<HTMLElement>(".room");
 const inRoom = async () => {
-  await screen.findByRole("region", { name: "Queue" });
+  await screen.findByRole("group", { name: "Queue" });
   expect(roomBox()).not.toBeNull();
 };
 const opened = async () => {
@@ -190,6 +190,22 @@ describe("leaving", () => {
     expect([view(), went.mock.calls.length]).toEqual(["sync", 0]);
     may = true;
     await act(async () => void fireEvent.click(screen.getByRole("button", { name: "A flag" })));
+    expect(view()).toBe("journey");
+    expect(went).toHaveBeenCalledOnce();
+  });
+
+  it("still goes where it was led to when whoever leads asks for the River as well", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    const guard = () =>
+      new Promise<boolean>((done) => {
+        answer = done;
+      });
+    act(() => void room.beforeLeave(guard));
+    // As an agent's show does: the map is told where to, and then the view is set.
+    act(() => map.room?.door.leave(went));
+    go("journey");
+    await act(async () => answer(true));
     expect(view()).toBe("journey");
     expect(went).toHaveBeenCalledOnce();
   });

@@ -125,10 +125,15 @@ describe("the conversation on the map", () => {
       place: vi.fn(),
       makeWay: vi.fn(),
     };
-    under({ view: "sync", width: 640, covered: false, door });
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door });
     key();
     await settle();
     expect(panel()).toBeNull();
+    // Options does not offer it either.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    await screen.findByRole("menuitem", { name: /^Search / });
+    expect(screen.queryByRole("menuitem", { name: /^Ask Nixi/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     under(null);
     key();
     await waitFor(() => expect(panel()).toBeInTheDocument());

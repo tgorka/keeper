@@ -25,6 +25,7 @@ export interface RoomDoor {
 /** What the map is told of a room: the same object for as long as nothing of it changed. */
 export interface RoomOnRiver {
   readonly view: string;
+  readonly title: string;
   /** How wide its face has to be, in CSS px. */
   readonly width: number;
   /** It has full screen: nothing of the map is seen or heard. */

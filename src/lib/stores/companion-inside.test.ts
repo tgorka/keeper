@@ -389,6 +389,13 @@ describe("the map's stone", () => {
     await openCompanion({ threadId: "t-2" }, { where: "stone" });
     requestedPlaceStore.setState(({ seq }) => ({ placeId: null, seq: seq + 1 }));
     expect(stoneAnew()).toBe(false);
+    // Under a view of keeper's the stone stands there still: its flag opens nothing with the map.
+    const off = standOnStone();
+    primaryViewStore.setState({ view: "sync" });
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
+    expect(view()).toBe(RIVER_VIEW);
+    expect(stoneAnew()).toBe(false);
+    off();
   });
 
   it("has the person in the client in all three, by what stands on the screen", async () => {

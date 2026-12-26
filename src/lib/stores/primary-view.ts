@@ -83,9 +83,9 @@ export function registerLegacySessionsRedirect(handler: () => void): void {
 
 /**
  * What stands between a press and another view: the room the view stands in (D-123) asks the view first, and then lets `go`. While
- * nobody has to be asked it goes at once. Every way to a view leads through {@link PrimaryViewState.setView}, so none passes it by.
+ * nobody has to be asked it goes at once. `view` is where `go` leads. Every way to a view leads through {@link PrimaryViewState.setView}, so none passes it by.
  */
-type ViewDoor = (go: () => void) => void;
+type ViewDoor = (go: () => void, view: PrimaryView) => void;
 let viewDoor: ViewDoor | null = null;
 
 /** Holds the way to another view until the answer is called. */
@@ -110,7 +110,7 @@ export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
     }
     const go = () => set({ view });
     if (viewDoor === null || get().view === view) go();
-    else viewDoor(go);
+    else viewDoor(go, view);
   },
 }));
 
