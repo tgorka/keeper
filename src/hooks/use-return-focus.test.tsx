@@ -1,11 +1,19 @@
 /** The keyboard goes back to where it was once a dialog that a key opened is gone (E04 S6). */
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+const paletteQuery = vi.fn(() =>
+  Promise.resolve<unknown>({ contacts: [], chats: [], actions: [] }),
+);
+const dispatched = vi.fn();
+vi.mock("@/components/command-palette/actions", () => ({
+  dispatchPaletteAction: (id: string) => dispatched(id),
+}));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
   cheatSheetSections: () => Promise.resolve([]),
-  paletteQuery: () => Promise.resolve({ contacts: [], chats: [], actions: [] }),
+  paletteQuery: () => paletteQuery(),
   bridgeCatalog: () => Promise.resolve([]),
 }));
 vi.mock("@/components/auth/login-screen", () => ({
@@ -32,6 +40,7 @@ import {
 import { addAccountStore } from "@/lib/stores/add-account";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
+import { followCompanionInside, onceReleased } from "@/lib/stores/companion-inside";
 import { newChatStore } from "@/lib/stores/new-chat";
 
 const shut = () =>
@@ -41,8 +50,18 @@ const shut = () =>
     newChatStore.getState().close();
     addAccountStore.getState().closeAddAccount();
   });
-beforeEach(shut);
-afterEach(shut);
+let stop = () => {};
+beforeEach(() => {
+  shut();
+  mockIPC(() => null, { shouldMockEvents: true });
+  // keeper's main window, which knows the keys that are down.
+  stop = followCompanionInside();
+});
+afterEach(() => {
+  stop();
+  shut();
+  clearMocks();
+});
 
 const here = () => screen.getByRole("button", { name: "Here", hidden: true });
 
@@ -62,10 +81,68 @@ it.each([
     act(() => store.getState().open());
     const dialog = await screen.findByRole("dialog");
     await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
-    fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape" });
+    fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape", code: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(here()).toHaveFocus());
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    // Still down, the key would go on in what gets the focus.
+    expect(here()).not.toHaveFocus();
+    fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+    expect(here()).toHaveFocus();
   }
+});
+
+it.each([
+  ["the shortcut sheet", cheatSheetStore, CheatSheetOverlay],
+  ["New chat", newChatStore, NewChatDialog],
+])("gives it back after %s that the palette opened", async (_, store, Overlay) => {
+  paletteQuery.mockResolvedValue({
+    contacts: [],
+    chats: [],
+    actions: [{ id: "opens-it", title: "Opens it", shortcut: null, requiresOpenChat: false }],
+  });
+  dispatched.mockImplementation(() => store.getState().open());
+  render(
+    <>
+      <button type="button">Here</button>
+      <CommandPalette />
+      <Overlay />
+    </>,
+  );
+  here().focus();
+  act(() => commandPaletteStore.getState().open());
+  fireEvent.click(await screen.findByText("Opens it"));
+  await waitFor(() => expect(store.getState().isOpen).toBe(true));
+  await waitFor(() => expect(screen.getAllByRole("dialog")).toHaveLength(1));
+  await waitFor(() =>
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true),
+  );
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape", code: "Escape" });
+  fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+  await waitFor(() => expect(here()).toHaveFocus());
+});
+
+it("drops nothing that waits for the same key, and takes no focus somebody has", async () => {
+  render(
+    <>
+      <button type="button">Here</button>
+      <button type="button">There</button>
+      <CheatSheetOverlay />
+    </>,
+  );
+  const enters = vi.fn();
+  for (const there of [false, true]) {
+    here().focus();
+    act(() => cheatSheetStore.getState().open());
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.keyDown(dialog, { key: "Escape", code: "Escape" });
+    onceReleased(enters);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(() => new Promise((done) => setTimeout(done, 20)));
+    if (there) screen.getByRole("button", { name: "There" }).focus();
+    fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+    expect(there ? screen.getByRole("button", { name: "There" }) : here()).toHaveFocus();
+  }
+  expect(enters).toHaveBeenCalledTimes(2);
 });
 
 it("leaves it to the chat that was made", async () => {
@@ -99,12 +176,23 @@ it("gives it back to the menu's button after Add account", async () => {
     </>,
   );
   screen.getByRole("button", { name: "Add" }).focus();
-  fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "Enter" });
+  fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "Enter", code: "Enter" });
+  fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
   fireEvent.click(await screen.findByRole("menuitem"));
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   screen.getByRole("textbox", { name: "Homeserver" }).focus();
-  screen.getByRole("button", { name: "Cancel" }).focus();
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  const cancel = screen.getByRole("button", { name: "Cancel" });
+  cancel.focus();
+  // Enter goes down on it, and stays down.
+  fireEvent.keyDown(cancel, { key: "Enter", code: "Enter" });
+  fireEvent.click(cancel);
   expect(screen.queryByRole("dialog")).toBeNull();
+  const held = { key: "Enter", code: "Enter", repeat: true };
+  for (let repeat = 0; repeat < 3; repeat += 1) {
+    fireEvent.keyDown(document.activeElement ?? document.body, held);
+  }
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(addAccountStore.getState().open).toBe(false);
+  fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
   expect(screen.getByRole("button", { name: "Add" })).toHaveFocus();
 });

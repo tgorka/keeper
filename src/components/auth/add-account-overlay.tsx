@@ -5,6 +5,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { useAddAccountStore } from "@/lib/stores/add-account";
+import { refocusOnceReleased } from "@/lib/stores/companion-inside";
 
 export function AddAccountOverlay() {
   const open = useAddAccountStore((s) => s.open);
@@ -27,10 +28,9 @@ function Overlay({ onDone }: { onDone: () => void }) {
     return () => {
       document.removeEventListener("focusin", note);
       const { activeElement: now } = document;
-      const nowhere = now === null || now === document.body || own?.contains(now) === true;
-      if (nowhere && from instanceof HTMLElement && from.isConnected) {
-        from.focus({ preventScroll: true });
-      }
+      // The form is on its way out: what has the focus in it lets go first.
+      if (now instanceof HTMLElement && own?.contains(now)) now.blur();
+      if (from instanceof HTMLElement) refocusOnceReleased(from);
     };
   }, []);
   return (
