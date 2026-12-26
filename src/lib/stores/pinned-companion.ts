@@ -16,7 +16,7 @@ import {
 } from "@/lib/ipc/client";
 import {
   type CompanionOpening,
-  choosePlace,
+  chooseWindow,
   companionWhere,
   openCompanion,
 } from "@/lib/stores/companion-inside";
@@ -100,9 +100,9 @@ async function openPinned(prompt: string | undefined, opening: CompanionOpening)
   const where = opening.where ?? companionWhere();
   const pinned = where === "here" ? await ensurePinnedCompanion() : null;
   if (pinned === null) {
-    const opened = await companionOpenPinned(prompt);
-    if (opened && opening.where !== undefined) choosePlace(opening.where);
-    return opened;
+    return opening.where === "window"
+      ? await chooseWindow(() => companionOpenPinned(prompt))
+      : await companionOpenPinned(prompt);
   }
   const { threadId, environmentId } = pinned;
   return await openCompanion(

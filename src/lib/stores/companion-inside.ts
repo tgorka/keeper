@@ -119,9 +119,33 @@ export function useOpensHere(): boolean {
 export const companionWhere = (): CompanionWhere =>
   opensHere() && !getState().window ? "here" : "window";
 
-/** What a press chose stands for the next one; without the view there is nothing to choose. */
-export function choosePlace(where: CompanionWhere): void {
-  if (opensHere()) keep({ window: where === "window" });
+let choices = 0;
+
+/** A press chose the view here: that stands for the next one. */
+function chooseHere(): void {
+  choices += 1;
+  keep({ window: false });
+}
+
+/**
+ * A press chose the separate window, which `open` opens. It counts from the press on: the shell may have
+ * to stop the view here first, and what is here must not ask for the conversation back meanwhile. It is
+ * kept for the next press only once the window opened; else what was before counts again.
+ */
+export async function chooseWindow(open: () => Promise<boolean>): Promise<boolean> {
+  if (!opensHere()) return await open();
+  choices += 1;
+  const mine = choices;
+  const { window: before } = getState();
+  setState({ window: true });
+  let opened = false;
+  try {
+    opened = await open();
+    return opened;
+  } finally {
+    // A later choice stands.
+    if (mine === choices) keep({ window: opened || before });
+  }
 }
 
 /**
@@ -217,11 +241,11 @@ export async function openCompanion(
 ): Promise<boolean> {
   if (!opensHere()) return await companionOpen(target);
   if ((where ?? companionWhere()) === "window") {
-    const opened = await companionOpen(target);
-    if (opened && where !== undefined) choosePlace(where);
-    return opened;
+    return where === undefined
+      ? await companionOpen(target)
+      : await chooseWindow(() => companionOpen(target));
   }
-  if (where !== undefined) choosePlace("here");
+  if (where !== undefined) chooseHere();
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
   if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
@@ -253,10 +277,9 @@ export function bringBack(): Promise<boolean> {
  */
 export async function detachCompanion(): Promise<boolean> {
   const { vm, last } = getState();
-  const opened =
-    vm.state === "none" ? await companionOpen(last ?? {}) : await companionInsideDetach();
-  if (opened) keep({ window: true });
-  return opened;
+  return await chooseWindow(() =>
+    vm.state === "none" ? companionOpen(last ?? {}) : companionInsideDetach(),
+  );
 }
 
 const goBackTo = (view: PrimaryView | null): void => {

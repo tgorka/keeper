@@ -16,12 +16,13 @@ import * as saved from "@/lib/places/companion-saved";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
-import { chooseShelf, companionStore } from "@/lib/stores/companion";
+import { chooseShelf, companionSaid, companionStore } from "@/lib/stores/companion";
 import { COMPANION_VIEW, companionInsideStore, openCompanion } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { searchStore } from "@/lib/stores/search";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import {
   alt,
   asked,
@@ -37,7 +38,12 @@ import {
   shown,
 } from "@/test/companion-rig";
 import { homeVm } from "@/test/home-vm";
-import { companionProject, companionThread } from "../../../dev/companion-fixture";
+import {
+  COMPANION_SENTENCE,
+  companionProject,
+  companionStatus,
+  companionThread,
+} from "../../../dev/companion-fixture";
 
 const view = () => primaryViewStore.getState().view;
 const wait = (ms: number) => act(() => new Promise((done) => setTimeout(done, ms)));
@@ -328,6 +334,87 @@ it("looks for a saved file once, however often the companion answers", async () 
   }
   expect(read).toHaveBeenCalledTimes(1);
   expect(button).toHaveFocus();
+});
+
+describe("access that is taken back while a conversation is on screen", () => {
+  const SENTENCE = COMPANION_SENTENCE.revoked;
+  const take = () => act(() => companionSaid(companionStatus("revoked")));
+  const settles = async () => {
+    // T3 Code's page stays: what was typed there is in sight.
+    expect(shown()).toBe(true);
+    press(screen.getByRole("button", { name: "Open Companion settings" }));
+    expect(view()).toBe("settings");
+    expect(settingsUiStore.getState().reveal?.section).toBe("companion");
+  };
+
+  it("is said in the list with the one thing to do", async () => {
+    await draw();
+    await ready();
+    expect(screen.queryByRole("button", { name: "Open Companion settings" })).toBeNull();
+    take();
+    expect(within(list()).getByText(SENTENCE)).toBeInTheDocument();
+    await settles();
+  });
+
+  it("is said under the bar while the list is folded", async () => {
+    await draw();
+    await ready();
+    press(screen.getByRole("button", { name: "Conversations" }));
+    take();
+    expect(screen.getByText(SENTENCE)).toBeInTheDocument();
+    await settles();
+  });
+});
+
+describe("a separate window for which the shell must stop the old view first", () => {
+  const opens = () => inside.calls.filter(({ command }) => command === "open").length;
+  /** Opened from the map the slot never asked for the companion as it was, and could do it now. */
+  const fromTheMap = async () => {
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    await draw();
+    await waitFor(() => expect(companionStore.getState().active).not.toBeNull());
+    await act(() => openCompanion({ threadId: "t-tiles" }));
+    await ready();
+  };
+  const apart = async () => {
+    fireEvent.contextMenu(row(/^Export a route, /));
+    press(await screen.findByRole("button", { name: "Open in a separate window" }));
+  };
+
+  it.each([0, 5])("is not taken back into keeper between the two (%i ms)", async (ms) => {
+    await fromTheMap();
+    const before = opens();
+    inside.handlers.companion_open = async () => {
+      inside.say({ state: "none", threadId: null });
+      await new Promise((done) => setTimeout(done, ms));
+      inside.say({ state: "starting", place: "window", threadId: "t-export" });
+      await new Promise((done) => setTimeout(done, ms));
+      inside.say({ state: "ready" });
+      return true;
+    };
+    await apart();
+    expect(await screen.findByText("This conversation is in its own window")).toBeInTheDocument();
+    await wait(60);
+    expect(opens()).toBe(before);
+    expect(inside.vm()).toMatchObject({ place: "window", threadId: "t-export" });
+    expect(companionInsideStore.getState().window).toBe(true);
+  });
+
+  it("is no choice when it is refused: the conversation comes back into keeper", async () => {
+    await fromTheMap();
+    const before = opens();
+    inside.handlers.companion_open = async () => {
+      inside.say({ state: "none", threadId: null });
+      await new Promise((done) => setTimeout(done, 5));
+      throw { code: "UNAVAILABLE", reason: "asleep", message: "It is asleep.", retryable: true };
+    };
+    await apart();
+    expect(await within(list()).findByRole("alert")).toHaveTextContent("It is asleep.");
+    expect(companionInsideStore.getState().window).toBe(false);
+    expect(document.cookie).not.toContain("window%3A1");
+    await waitFor(() => expect(opens()).toBe(before + 1));
+    await waitFor(() => expect(shown()).toBe(true));
+  });
 });
 
 it("keeps the place of the last conversation when the separate window did not open", async () => {

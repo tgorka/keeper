@@ -44,6 +44,7 @@ import { showMoreActive, useCompanion } from "@/lib/stores/companion";
 import { foldPinned, useCompanionInside } from "@/lib/stores/companion-inside";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 import { cn } from "@/lib/utils";
+import { AccessLost } from "../access-lost";
 import { isField, startNew } from "../keys";
 import { attempt, open, useNotice } from "./acts";
 import {
@@ -751,7 +752,8 @@ export function AgentsSidebar({
         onScroll={(event) => listStore.setState({ scroll: event.currentTarget.scrollTop })}
       >
         {/* Without the client in sight, what stands in its place says this. */}
-        {status !== null && !connected && inClient && <Say>{status.sentence}</Say>}
+        {status !== null && !connected && !private_ && inClient && <Say>{status.sentence}</Say>}
+        <AccessLost className="px-2.5 py-2" />
         {page !== null && !live && !private_ && (
           <Say>Last updated {formatDraftAge(page.asOfMs, now)}.</Say>
         )}

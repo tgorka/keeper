@@ -9,6 +9,7 @@ import { useListFolded } from "@/hooks/use-companion-inside";
 import { useCompanion } from "@/lib/stores/companion";
 import { foldCompanion, useCompanionInside } from "@/lib/stores/companion-inside";
 import { useNewestToast } from "@/lib/stores/newest-toast";
+import { AccessLost } from "./access-lost";
 import { CompanionBar, detach } from "./companion-bar";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import "./companion-view.css";
@@ -201,6 +202,7 @@ export default function CompanionView() {
             toggle={toggle}
             onToggle={() => foldCompanion(!folded, narrow)}
           />
+          {folded && <AccessLost className="border-border border-b bg-card px-3 py-1.5" />}
           {folded && notice !== null && <NoticeLine notice={notice} className="border-b" />}
           <div className="relative flex min-h-0 min-w-0 flex-1">
             <CompanionSlot ref={slot} />

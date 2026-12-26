@@ -6,6 +6,9 @@ nav[data-companion-menu] {
   --background: color-mix(in srgb, var(--river-jade-deep) 25%, black);
   --accent: color-mix(in srgb, var(--river-jade-deep) 58%, var(--river-pill));
   --accent-foreground: var(--river-lantern-pane);
+  /* What a button of the menu wears under the pointer. */
+  --secondary: var(--accent);
+  --secondary-foreground: var(--accent-foreground);
   --border: color-mix(in srgb, var(--foreground) 18%, transparent);
   --sidebar: var(--background);
   --sidebar-foreground: var(--foreground);
