@@ -195,7 +195,20 @@ impl keeper_hq_client::approvals::card::DriveFiles for CardFiles {
 /// `domain` as a window brings one of its files here: a log of a device is
 /// not among them, which keeper's own window alone reads (`log_ipc`, D-94).
 fn open_to_fetch(hq: &Hq, domain: &str) -> Result<Files, String> {
-    open(hq, domain, true).map(Files::without_logs)
+    open_to_read(hq, domain, true).map(Files::without_logs)
+}
+
+/// `domain` for somebody who only reads: as [`open`] does, and before its server
+/// was reached since the start as this device holds it (`Hq::domain_here`), with no
+/// subscription, which the linked replica gets when it comes. The transfer asks the
+/// server first in both cases, and only one that cannot be reached lets the cache
+/// answer. A removed device and a domain the person left get [`open`]'s refusal.
+fn open_to_read(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+    open(hq, domain, transfer).or_else(|error| open_unlinked(hq, domain, transfer).ok_or(error))
+}
+
+fn open_unlinked(hq: &Hq, domain: &str, transfer: bool) -> Option<Files> {
+    files_of(&hq.domain_here(domain)?, transfer).ok()
 }
 
 /// `domain` as a reader of what this device holds: the replica as it is and
@@ -219,14 +232,10 @@ pub(crate) fn open_here(hq: &Hq, domain: &str) -> Result<Files, String> {
     Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
 
-fn open_held(service: &Hq, domain: &str) -> Option<Files> {
-    open_here(service, domain).ok()
-}
-
 /// `domain` to be read from its rows alone. Before the server was reached they are on
-/// this disk all the same (keeperd's `read_here`).
+/// this disk all the same (keeperd's `read_here`); a removed device reads none of them.
 pub(crate) fn read_here(service: &Hq, domain: &str) -> Result<Files, String> {
-    open(service, domain, false).or_else(|error| open_held(service, domain).ok_or(error))
+    open_to_read(service, domain, false)
 }
 
 /// `domain` as `keeper-hq-file://` reads it (119.6): the replica as it is
@@ -245,7 +254,10 @@ pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
     if crate::hq_ipc::in_daemon_mode() {
         return Err("keeper's background service serves this file".to_owned());
     }
-    build(hq, domain, true).map(|(_, files)| files.without_logs())
+    build(hq, domain, true)
+        .map(|(_, files)| files)
+        .or_else(|error| open_unlinked(hq, domain, true).ok_or(error))
+        .map(Files::without_logs)
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
@@ -260,8 +272,13 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
             format!("This device holds no copy of {domain}.")
         });
     };
+    let files = files_of(&link, transfer)?;
+    Ok((link, files))
+}
+
+fn files_of(link: &DomainLink, transfer: bool) -> Result<Files, String> {
     let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
-        Some(cached_transfer(&link)?)
+        Some(cached_transfer(link)?)
     } else {
         None
     };
@@ -282,10 +299,10 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         ..keeper_files::local::Probes::default()
     });
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let files = files.with_marks(keeper_daemon::ports::marks(&link));
+    let files = files.with_marks(keeper_daemon::ports::marks(link));
     #[cfg(not(desktop))]
     let files = files.with_fetch_budget(keeper_files::PHONE_FETCH_BUDGET_BYTES);
-    Ok((link, files))
+    Ok(files)
 }
 
 fn now_ms() -> i64 {
@@ -294,6 +311,31 @@ fn now_ms() -> i64 {
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or_default()
+}
+
+fn roots_of(hq: &Hq) -> Vec<ReadOnlyRootVm> {
+    let domains: Vec<(String, Option<Writes>)> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.files_writes.map(Writes::from)))
+        .collect();
+    let mut roots = Vec::new();
+    for (domain, domain_writes) in domains {
+        let answered = read_here(hq, &domain).and_then(|files| {
+            files
+                .drive_root_vms(domain_writes, now_ms())
+                .map_err(|error| error.to_string())
+        });
+        match answered {
+            Ok(found) => roots.extend(found),
+            Err(error) => {
+                tracing::info!(%domain, %error, "files: a drive root is not shown");
+            }
+        }
+    }
+    roots
 }
 
 /// The roots of every domain this device holds, on every target: a fenced
@@ -305,32 +347,9 @@ fn now_ms() -> i64 {
 pub async fn files_readonly_roots() -> Result<Relayed<Vec<ReadOnlyRootVm>>, IpcError> {
     relayed!("files_readonly_roots", serde_json::json!({}));
     let hq = hq()?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let domains: Vec<(String, Option<Writes>)> = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .map(|entry| (entry.name.clone(), entry.files_writes.map(Writes::from)))
-            .collect();
-        let mut roots = Vec::new();
-        for (domain, domain_writes) in domains {
-            let answered = open(&hq, &domain, false).and_then(|files| {
-                files
-                    .drive_root_vms(domain_writes, now_ms())
-                    .map_err(|error| error.to_string())
-            });
-            match answered {
-                Ok(found) => roots.extend(found),
-                Err(error) => {
-                    tracing::info!(%domain, %error, "files: a drive root is not shown");
-                }
-            }
-        }
-        Relayed::Here(roots)
-    })
-    .await
-    .map_err(|error| refusal(error.to_string()))
+    tauri::async_runtime::spawn_blocking(move || Relayed::Here(roots_of(&hq)))
+        .await
+        .map_err(|error| refusal(error.to_string()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -366,7 +385,7 @@ pub async fn files_readonly_list(
     );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let files = open(&hq, &domain, false)?;
+        let files = read_here(&hq, &domain)?;
         let limit = limit.map_or(DEFAULT_READ_ONLY_PAGE_LIMIT, |n| {
             usize::try_from(n).unwrap_or(usize::MAX)
         });
@@ -468,7 +487,7 @@ pub async fn files_readonly_get(
         let files = open_to_fetch(&hq, &domain)?;
         let (fetched, version) = files
             .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| keeper_files::readonly::not_brought(&error))?;
         Ok::<_, String>(Relayed::Here(ReadOnlyGetVm {
             size_bytes: version.map_or(fetched.entry.entry.size, |version| version.size),
             name: fetched.entry.entry.name,
@@ -1097,6 +1116,16 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(left_err, keeper_files_api::local::LEFT_SENTENCE);
+        for left in [
+            read_here(&hq, "crew"),
+            open_to_fetch(&hq, "crew"),
+            open_served(&hq, "crew"),
+        ] {
+            assert_eq!(
+                left.err().as_deref(),
+                Some(keeper_files_api::local::LEFT_SENTENCE)
+            );
+        }
 
         let missing_err = match open_cached(&hq, "never-held") {
             Ok(_) => panic!("unknown domain must not open"),
@@ -1119,6 +1148,80 @@ mod tests {
         );
 
         hq.shutdown().await;
+    }
+
+    /// D-108: a tablet started on a train reads what it holds, bodies too; the server
+    /// is asked first (nobody listens at the fixture's address) and only its absence
+    /// lets the cache answer. Its last word stands: a device it no longer knows and a
+    /// domain the person left are not read, on the train either. A real replica.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn started_without_its_server_a_device_reads_what_it_last_was_let() {
+        use keeper_daemon::test_support::{
+            holding_tgdrive_routed, seed_a_drive_holding, Discovers,
+        };
+
+        const HERE: &[u8] = b"a page";
+        let content = keeper_testkit::blob_id(HERE);
+        let seed = |path: &Path| seed_a_drive_holding(path, &content, HERE.len());
+        let body = |files: Result<Files, String>, entry: &str| {
+            let cached = files?
+                .cached_body("tgdrive", entry, None)
+                .map_err(|error| error.to_string())?;
+            std::fs::read(cached.file).map_err(|error| error.to_string())
+        };
+        for last_word in ["listed", "removed", "left"] {
+            let data_dir = TempDir::new().expect("data_dir");
+            let server = Discovers::open();
+            let hq = holding_tgdrive_routed(data_dir.path(), seed, Arc::clone(&server) as _).await;
+            until("tgdrive linked", || hq.domain_link("tgdrive").is_some()).await;
+            let files = open(&hq, "tgdrive", true).expect("opens");
+            let cached = files.cache().path(&content).expect("a path");
+            std::fs::create_dir_all(cached.parent().expect("a parent")).expect("cache dir");
+            std::fs::write(&cached, HERE).expect("a cached body");
+            drop(files);
+
+            match last_word {
+                "removed" => server.remove(),
+                "left" => server.leave(),
+                _ => {}
+            }
+            hq.start().await.expect("starts");
+            until(last_word, || {
+                hq.domain_link("tgdrive").is_some() == (last_word == "listed")
+                    && hq.removed() == (last_word == "removed")
+            })
+            .await;
+            // A leave looks like the moment before an answer.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // What a removal and a leave leave on the disk is there again for the door's sake.
+            std::fs::create_dir_all(cached.parent().expect("a parent")).expect("cache dir");
+            std::fs::write(&cached, HERE).expect("a cached body");
+
+            server.fall_silent();
+            hq.start().await.expect("starts on a train");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(hq.domain_link("tgdrive").is_none(), "nothing is linked");
+            let ways: [fn(&Hq, &str) -> Result<Files, String>; 3] =
+                [read_here, open_to_fetch, open_served];
+            if last_word == "listed" {
+                let roots = roots_of(&hq);
+                assert_eq!(roots.len(), 1, "its drive is shown");
+                assert!(roots[0].write.writable, "as its server last said");
+                for way in &ways[1..] {
+                    assert_eq!(body(way(&hq, "tgdrive"), "file1").as_deref(), Ok(HERE));
+                    let never_came = body(way(&hq, "tgdrive"), "file2");
+                    assert!(never_came.is_err_and(|why| why.contains("not cached")));
+                }
+            } else {
+                assert!(hq.domain_here("tgdrive").is_none(), "{last_word}");
+                assert!(roots_of(&hq).is_empty(), "{last_word}");
+                for way in ways {
+                    assert!(way(&hq, "tgdrive").is_err(), "{last_word}");
+                }
+            }
+            hq.shutdown().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

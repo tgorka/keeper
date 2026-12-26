@@ -355,6 +355,29 @@ pub fn seed_a_drive(path: &Path) {
     }
 }
 
+/// [`seed_a_drive`], `notes/a.md` (`file1`) of this content, and beside it `b.md`
+/// (`file2`) of one that never came to this device.
+pub fn seed_a_drive_holding(path: &Path, content_id: &str, size: usize) {
+    seed_a_drive(path);
+    let conn = rusqlite::Connection::open(path).expect("the replica");
+    conn.execute(
+        "UPDATE files_entries SET content_id = ?1, size = ?2 WHERE id = 'file1'",
+        rusqlite::params![content_id, size],
+    )
+    .expect("its content");
+    conn.execute(
+        "INSERT INTO files_entries (id, domain, drive_key, parent_id, name, name_fold, kind, \
+         content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, \
+         updated_event_id, updated_seq, author_actor, author_client, _syncular_version) \
+         SELECT 'file2', domain, drive_key, parent_id, 'b.md', 'b.md', kind, ?1, size, \
+         media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, \
+         updated_seq, author_actor, author_client, _syncular_version \
+         FROM files_entries WHERE id = 'file1'",
+        rusqlite::params![format!("sha256:{}", "cd".repeat(32))],
+    )
+    .expect("the other file");
+}
+
 /// [`seed_a_drive`], its drive holding `settings/tgdrive-card.toml` too.
 pub fn seed_a_settings_file(path: &Path) {
     seed_a_drive(path);
@@ -390,6 +413,7 @@ pub struct Discovers {
     groups: Vec<String>,
     removed: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
+    silent: std::sync::atomic::AtomicBool,
     /// The origin of the domain's object store, where it says one.
     store: std::sync::Mutex<Option<String>>,
     /// What more its entry of the domain has.
@@ -421,6 +445,7 @@ impl Discovers {
             groups: Vec::new(),
             removed: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
+            silent: std::sync::atomic::AtomicBool::new(false),
             store: std::sync::Mutex::default(),
             more: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
@@ -460,6 +485,11 @@ impl Discovers {
     /// From the next discovery on, the person is in the domain no more.
     pub fn leave(&self) {
         self.left.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// From the next discovery on, nobody answers: a laptop opened on a train.
+    pub fn fall_silent(&self) {
+        self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// From the next discovery on, the domain's files are kept at `origin`.
@@ -541,6 +571,9 @@ mod discovers {
             let mut databases = vec![domain];
             databases.extend(self.groups.iter().cloned());
             let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
+            if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+                return unreachable();
+            }
             Box::pin(async move {
                 if removed {
                     return Err(RouteError::Unauthorized);

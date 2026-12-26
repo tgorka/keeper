@@ -723,13 +723,34 @@ impl Hq {
     /// `None` with no server paired, the domain not held, not linked, or no
     /// data directory.
     pub fn domain_link(&self, database: &str) -> Option<DomainLink> {
+        self.link_of(&lock(&self.inner), database, false)
+    }
+
+    /// [`Hq::domain_link`], and the same for a domain this device holds while its
+    /// server has not answered since the start: a tablet is opened on a train.
+    /// Its credential goes along, so whoever reads by it still asks the server
+    /// first and obeys its no; the replica itself syncs nothing until discovery
+    /// links it. Its last word stands meanwhile: `None` for a domain it did not list
+    /// then, so for one the person left and whose copy is kept, and for every one
+    /// when it no longer knew this device. Both outlive a restart.
+    pub fn domain_here(&self, database: &str) -> Option<DomainLink> {
         let inner = lock(&self.inner);
+        let authorization = &inner.authorization;
+        let listed = authorization.open.iter().any(|name| name == database);
+        if authorization.removed || !listed {
+            return None;
+        }
+        self.link_of(&inner, database, true)
+    }
+
+    /// `database` linked, or with `unlinked` as it is held.
+    fn link_of(&self, inner: &Inner, database: &str, unlinked: bool) -> Option<DomainLink> {
         let server = inner.server.as_ref()?;
         let pairing = inner.pairing.as_ref()?;
         let db = inner
             .dbs
             .iter()
-            .find(|db| db.linked && db.name == database)?;
+            .find(|db| (db.linked || unlinked) && db.name == database)?;
         let data_dir = self.platform.data_dir().ok()?;
         let state_dir = databases::replica(&data_dir, server, database, &pairing.actor_id)
             .with_extension("files");

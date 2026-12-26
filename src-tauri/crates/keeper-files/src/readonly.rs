@@ -66,6 +66,22 @@ pub fn write_verdict(writes: Option<Writes>) -> WriteVerdict {
     }
 }
 
+/// What a person reads where a file's content is neither here nor to be had now.
+pub const NOT_HERE_SENTENCE: &str =
+    "This file is not on this device yet, and its server cannot be reached.";
+
+/// Why a file could not be brought here, in words for its reader.
+#[must_use]
+pub fn not_brought(error: &FilesError) -> String {
+    match error {
+        FilesError::Offline(_) => NOT_HERE_SENTENCE.to_owned(),
+        FilesError::Replica(error) if crate::command::unreachable(error) => {
+            NOT_HERE_SENTENCE.to_owned()
+        }
+        error => error.to_string(),
+    }
+}
+
 /// One cadence period in milliseconds; a copy is stale after two (NFR-E118-3).
 pub const PERIOD_MS: i64 = 24 * 3600 * 1000;
 
