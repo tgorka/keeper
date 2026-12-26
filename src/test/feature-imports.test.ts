@@ -77,6 +77,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "slash-menu/slash-menu": "the slash menu the composer and the editor share",
   "slash-menu/slash-menu-list": "the slash menu's list, shared with its inline form",
   "slash-menu/inline-slash-list": "the inline slash list the composer uses",
+  "graph-journey/art":
+    "the river's paintings, whose one importer it is: the companion's banner and bar show the bridge (D-119)",
   "files/outside-conflict":
     "the two texts of a file changed on two sides and the choice between them (D-95): the map's viewer shows the same as Sync",
   "viewers/compared-words":

@@ -1,5 +1,6 @@
-import { Tooltip as TooltipPrimitive } from "radix-ui";
+import { Slot, Tooltip as TooltipPrimitive } from "radix-ui";
 import type * as React from "react";
+import { createContext, useContext } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -85,6 +86,12 @@ export function HoverHint({
   );
 }
 
+/**
+ * Beside a native view that lies over the page a hint of the page's could stand under it, or would hide
+ * it: there the hint is the system's own, which is a window of its own.
+ */
+export const SystemHints = createContext(false);
+
 export function IconHint({
   label,
   side = "top",
@@ -94,6 +101,7 @@ export function IconHint({
   side?: "top" | "right" | "bottom" | "left";
   children: React.ReactNode;
 }): React.JSX.Element {
+  if (useContext(SystemHints)) return <Slot.Root title={label}>{children}</Slot.Root>;
   return (
     <HoverHint label={label} side={side}>
       {children}

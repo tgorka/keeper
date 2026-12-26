@@ -1,6 +1,8 @@
 import { type LucideIcon, Minimize2, WifiOff } from "lucide-react";
+import type { ReactNode } from "react";
 import { AccountStatusLine } from "@/components/account/account-status-line";
 import { AccountFooter } from "@/components/layout/account-footer";
+import { CompanionEntry } from "@/components/layout/companion-entry";
 import {
   FOLD_STRIP,
   FOLD_STRIP_SLOT,
@@ -28,6 +30,7 @@ import {
   capabilitiesStore,
   useCapabilitiesStore,
 } from "@/lib/stores/capabilities";
+import { COMPANION_VIEW } from "@/lib/stores/companion-inside";
 import { usePendingDraftCount } from "@/lib/stores/drafts";
 import { useFullscreen } from "@/lib/stores/fullscreen";
 import { hiddenViews, useHiddenViews } from "@/lib/stores/home";
@@ -185,6 +188,14 @@ function viewsOf(
   }));
 }
 
+/** `rows` of `views` with the companion's entry after Atlas, or before Settings where there is none. */
+function beside(views: readonly SidebarView[], rows: ReactNode[], entry: ReactNode): ReactNode[] {
+  const atlas = views.findIndex(({ view }) => view === RIVER_VIEW);
+  const settings = views.findIndex(({ view }) => view === "settings");
+  const at = atlas >= 0 ? atlas + 1 : settings >= 0 ? settings : rows.length;
+  return [...rows.slice(0, at), entry, ...rows.slice(at)];
+}
+
 export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   const offline = useShellOffline();
   // Controlled state for the Settings dialog (Story 2.6). Only the Settings view
@@ -257,6 +268,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
       // hides. {@link SIDEBAR_TITLE} is what the surface calls itself.
       aria-label="Views"
       data-river-menu={primaryView === RIVER_VIEW ? "" : undefined}
+      data-companion-menu={primaryView === COMPANION_VIEW ? "" : undefined}
       data-fold-strip={collapsed ? FOLD_STRIP_SLOT : undefined}
       className={cn(
         "flex h-full min-h-0 shrink-0 flex-col border-border border-r bg-sidebar last:border-r-0",
@@ -319,113 +331,117 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
               collapsed ? "items-center" : FOLD_STRIP.padClass,
             )}
           >
-            {views.map((view) => {
-              const Icon = view.icon;
-              // Every entry switches the primary view — Settings included, since
-              // it stopped being a dialog — and reflects it as `aria-current`.
-              const target = view.view;
-              const onClick = () => primaryViewStore.getState().setView(target);
-              const active = primaryView === target;
-              // The Bridges entry carries the worst-state health roll-up lamp
-              // (Story 6.1): shown only when at least one bridge reports
-              // non-null health. The dot it replaces was `aria-hidden` AND
-              // hue-only, so the rolled-up health of every bridge reached a
-              // screen reader not at all and a dichromat as one of three
-              // near-identical tints. Shape carries it on screen; the word is
-              // spliced into the row's own name below.
-              const showHealthLamp = view.view === "bridges" && bridgeHealth !== null;
-              const healthWord = bridgeHealth === null ? null : BRIDGE_HEALTH_LABEL[bridgeHealth];
-              const healthDot =
-                showHealthLamp && bridgeHealth !== null ? (
-                  <Lamp
-                    state={BRIDGE_HEALTH_LAMP[bridgeHealth]}
-                    label={null}
-                    data-slot="bridge-health-rollup"
-                    className="ml-auto"
-                  />
+            {beside(
+              views,
+              views.map((view) => {
+                const Icon = view.icon;
+                // Every entry switches the primary view — Settings included, since
+                // it stopped being a dialog — and reflects it as `aria-current`.
+                const target = view.view;
+                const onClick = () => primaryViewStore.getState().setView(target);
+                const active = primaryView === target;
+                // The Bridges entry carries the worst-state health roll-up lamp
+                // (Story 6.1): shown only when at least one bridge reports
+                // non-null health. The dot it replaces was `aria-hidden` AND
+                // hue-only, so the rolled-up health of every bridge reached a
+                // screen reader not at all and a dichromat as one of three
+                // near-identical tints. Shape carries it on screen; the word is
+                // spliced into the row's own name below.
+                const showHealthLamp = view.view === "bridges" && bridgeHealth !== null;
+                const healthWord = bridgeHealth === null ? null : BRIDGE_HEALTH_LABEL[bridgeHealth];
+                const healthDot =
+                  showHealthLamp && bridgeHealth !== null ? (
+                    <Lamp
+                      state={BRIDGE_HEALTH_LAMP[bridgeHealth]}
+                      label={null}
+                      data-slot="bridge-health-rollup"
+                      className="ml-auto"
+                    />
+                  ) : null;
+                // The "Approvals" entry carries an amber count badge (Story 7.3): the
+                // number of drafts that wait there, shown only when > 0 ("written,
+                // not sent"). Amber (`--held`) marks the badge — nothing else.
+                const showApprovalBadge = view.view === "approval" && pendingDraftCount > 0;
+                const approvalBadge = showApprovalBadge ? (
+                  <span
+                    data-slot="approval-count"
+                    aria-hidden="true"
+                    className="ml-auto inline-flex min-w-5 shrink-0 items-center justify-center rounded-full bg-held px-1.5 py-0.5 font-medium text-meta text-held-foreground leading-none"
+                  >
+                    {pendingDraftCount}
+                  </span>
                 ) : null;
-              // The "Approvals" entry carries an amber count badge (Story 7.3): the
-              // number of drafts that wait there, shown only when > 0 ("written,
-              // not sent"). Amber (`--held`) marks the badge — nothing else.
-              const showApprovalBadge = view.view === "approval" && pendingDraftCount > 0;
-              const approvalBadge = showApprovalBadge ? (
-                <span
-                  data-slot="approval-count"
-                  aria-hidden="true"
-                  className="ml-auto inline-flex min-w-5 shrink-0 items-center justify-center rounded-full bg-held px-1.5 py-0.5 font-medium text-meta text-held-foreground leading-none"
-                >
-                  {pendingDraftCount}
-                </span>
-              ) : null;
-              // One name, both rail widths. Folded, the button's `aria-label`
-              // replaces its contents outright; unfolded, a name built from
-              // contents would concatenate "Bridges" and the lamp's word with
-              // no separator between them — the accessible-name algorithm
-              // trims each text node before joining, so no amount of padding
-              // inside the lamp fixes it and the row would announce
-              // "BridgesDisconnected". Naming the row here settles both.
-              const rowName = [
-                view.label,
-                showApprovalBadge ? `${pendingDraftCount} pending` : null,
-                showHealthLamp ? healthWord : null,
-              ]
-                .filter((part) => part !== null)
-                .join(", ");
-              if (collapsed) {
+                // One name, both rail widths. Folded, the button's `aria-label`
+                // replaces its contents outright; unfolded, a name built from
+                // contents would concatenate "Bridges" and the lamp's word with
+                // no separator between them — the accessible-name algorithm
+                // trims each text node before joining, so no amount of padding
+                // inside the lamp fixes it and the row would announce
+                // "BridgesDisconnected". Naming the row here settles both.
+                const rowName = [
+                  view.label,
+                  showApprovalBadge ? `${pendingDraftCount} pending` : null,
+                  showHealthLamp ? healthWord : null,
+                ]
+                  .filter((part) => part !== null)
+                  .join(", ");
+                if (collapsed) {
+                  return (
+                    <li key={view.label}>
+                      <IconHint label={rowName} side="right">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size={FOLD_STRIP.controlSize}
+                          aria-label={rowName}
+                          aria-current={active ? "page" : undefined}
+                          className={cn("relative", active && "bg-accent text-accent-foreground")}
+                          onClick={onClick}
+                        >
+                          <Icon aria-hidden="true" />
+                          {showHealthLamp && bridgeHealth !== null && (
+                            <Lamp
+                              state={BRIDGE_HEALTH_LAMP[bridgeHealth]}
+                              label={null}
+                              data-slot="bridge-health-rollup"
+                              className={RAIL_INDICATOR}
+                            />
+                          )}
+                          {showApprovalBadge && (
+                            <span
+                              aria-hidden="true"
+                              data-slot="approval-count"
+                              className={cn(RAIL_INDICATOR, "size-1.5 rounded-full bg-held")}
+                            />
+                          )}
+                        </Button>
+                      </IconHint>
+                    </li>
+                  );
+                }
                 return (
                   <li key={view.label}>
-                    <IconHint label={rowName} side="right">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size={FOLD_STRIP.controlSize}
-                        aria-label={rowName}
-                        aria-current={active ? "page" : undefined}
-                        className={cn("relative", active && "bg-accent text-accent-foreground")}
-                        onClick={onClick}
-                      >
-                        <Icon aria-hidden="true" />
-                        {showHealthLamp && bridgeHealth !== null && (
-                          <Lamp
-                            state={BRIDGE_HEALTH_LAMP[bridgeHealth]}
-                            label={null}
-                            data-slot="bridge-health-rollup"
-                            className={RAIL_INDICATOR}
-                          />
-                        )}
-                        {showApprovalBadge && (
-                          <span
-                            aria-hidden="true"
-                            data-slot="approval-count"
-                            className={cn(RAIL_INDICATOR, "size-1.5 rounded-full bg-held")}
-                          />
-                        )}
-                      </Button>
-                    </IconHint>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label={rowName}
+                      aria-current={active ? "page" : undefined}
+                      className={cn(
+                        "w-full justify-start gap-2",
+                        active && "bg-accent text-accent-foreground",
+                      )}
+                      onClick={onClick}
+                    >
+                      <Icon aria-hidden="true" />
+                      {view.label}
+                      {healthDot}
+                      {approvalBadge}
+                    </Button>
                   </li>
                 );
-              }
-              return (
-                <li key={view.label}>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label={rowName}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "w-full justify-start gap-2",
-                      active && "bg-accent text-accent-foreground",
-                    )}
-                    onClick={onClick}
-                  >
-                    <Icon aria-hidden="true" />
-                    {view.label}
-                    {healthDot}
-                    {approvalBadge}
-                  </Button>
-                </li>
-              );
-            })}
+              }),
+              <CompanionEntry key={COMPANION_VIEW} collapsed={collapsed} />,
+            )}
           </ul>
           {/* SPACES group (Story 4.5): a single-select list of the Matrix Spaces
               the user belongs to, filtering the Unified Inbox. Rendered after

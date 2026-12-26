@@ -351,6 +351,8 @@ export interface PlaceVm {
   /** The folders it lives in, by link: its flag leads there. Empty: a stone of its own. */
   folders: string[];
   reading: PlaceReading;
+  /** What a press on its flag does instead of leading to its stone; the flag's menu still leads there. */
+  press?(): void;
   face: PlaceFace;
   ties: PlaceTie[];
   /**

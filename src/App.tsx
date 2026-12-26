@@ -2,8 +2,8 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { AppShell } from "@/components/layout/app-shell";
+import { AppToaster } from "@/components/layout/app-toaster";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
-import { Toaster } from "@/components/ui/sonner";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
 import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
 import { useAccountMirror } from "@/hooks/use-account-mirror";
@@ -365,7 +365,7 @@ function App() {
 
   return (
     <>
-      <Toaster />
+      <AppToaster />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
           the content gate, like the Toaster, only when reduced-tier gates open so
           closed-at-boot dialog chunks stay unmounted on desktop and before restore. */}

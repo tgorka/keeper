@@ -14,6 +14,12 @@ import {
   companionPinnedSet,
   type PinnedConversationVm,
 } from "@/lib/ipc/client";
+import {
+  type CompanionOpening,
+  choosePlace,
+  companionWhere,
+  openCompanion,
+} from "@/lib/stores/companion-inside";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export interface PinnedCompanionState {
@@ -89,13 +95,35 @@ export async function clearPinnedConversation(): Promise<void> {
 
 const NOT_OPENED = "The companion window did not open.";
 
+/** Here it is a conversation as any other; in the separate window Rust reads which one it is. */
+async function openPinned(prompt: string | undefined, opening: CompanionOpening): Promise<boolean> {
+  const where = opening.where ?? companionWhere();
+  const pinned = where === "here" ? await ensurePinnedCompanion() : null;
+  if (pinned === null) {
+    if (opening.where !== undefined) choosePlace(opening.where);
+    return await companionOpenPinned(prompt);
+  }
+  const { threadId, environmentId } = pinned;
+  return await openCompanion(
+    {
+      threadId,
+      ...(environmentId === null ? {} : { environmentId }),
+      ...(prompt === undefined ? {} : { prompt }),
+    },
+    opening,
+  );
+}
+
 /**
  * Open the pinned conversation, optionally with `prompt` filled in as a draft
  * and never sent. Returns `null` on success or an actionable refusal sentence.
  */
-export async function openPinnedConversation(prompt?: string): Promise<string | null> {
+export async function openPinnedConversation(
+  prompt?: string,
+  opening: CompanionOpening = {},
+): Promise<string | null> {
   try {
-    const opened = await companionOpenPinned(prompt);
+    const opened = await openPinned(prompt, opening);
     return opened ? null : NOT_OPENED;
   } catch (raw: unknown) {
     logFailure("companion.pinned.open")(raw);

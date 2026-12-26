@@ -235,6 +235,7 @@ export async function nodeCompanionEntries(
         ),
         onSelect: () => openSavedConversation(node, ref, conversation, acts),
       });
+      items.push(...(conversation.elsewhere?.(ref, opensChat) ?? []));
     }
   }
 

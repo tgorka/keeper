@@ -1,0 +1,39 @@
+/**
+ * keeper's toasts. Beside the companion's client they stand in the sidebar's column: one over the client
+ * would hide it, and with it whatever the person is writing there (AA/AD-5). Folded, the column has no
+ * room for one, and the view gives up a band under the client while there is a toast
+ * (`companion-view.tsx`); the client keeps the focus.
+ */
+import type { CSSProperties } from "react";
+import { Toaster } from "@/components/ui/sonner";
+import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
+import { usePrimaryView } from "@/lib/stores/primary-view";
+
+/** The agents' sidebar, open (design.md, state 2); its toasts are drawn to it. */
+export const AGENTS_SIDEBAR_PX = 288;
+const INSET_PX = 12;
+/** keeper's own rail stands before it (`FOLD_STRIP.widthPx`). */
+const RAIL_PX = 48;
+
+export function AppToaster() {
+  const beside = usePrimaryView() === COMPANION_VIEW;
+  const here = useOpensHere();
+  if (!beside || !here) return <Toaster />;
+  return (
+    <Toaster
+      position="bottom-left"
+      visibleToasts={1}
+      offset={{ left: RAIL_PX + INSET_PX, bottom: INSET_PX }}
+      // The toaster's own colours again: a `style` of the caller's takes the place of its own.
+      style={
+        {
+          "--normal-bg": "var(--popover)",
+          "--normal-text": "var(--popover-foreground)",
+          "--normal-border": "var(--border)",
+          "--border-radius": "var(--radius)",
+          "--width": `${AGENTS_SIDEBAR_PX - 2 * INSET_PX}px`,
+        } as CSSProperties
+      }
+    />
+  );
+}

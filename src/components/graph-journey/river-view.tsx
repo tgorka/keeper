@@ -76,7 +76,7 @@ import {
 } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
-import { useRequestedPlace } from "@/lib/places/requested-place";
+import { pressFlag, useRequestedPlace } from "@/lib/places/requested-place";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -4478,7 +4478,7 @@ export default function RiverView({
                   flags={places.flags}
                   pins={flagIds.includes(PINS_PLACE) ? undefined : places.byId.get(PINS_PLACE)}
                   ties={ties}
-                  onFlag={goFlag}
+                  onFlag={(slot) => pressFlag(places.doc?.pins[slot], places.byId) || goFlag(slot)}
                   onFlagReading={(slot) =>
                     goFlag(slot, places.flags[slot]?.reading.onlyFresh === true)
                   }

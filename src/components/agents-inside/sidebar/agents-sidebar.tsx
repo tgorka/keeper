@@ -1,0 +1,820 @@
+/**
+ * The agents' sidebar (design.md, state 2): new, search, who needs the person, who works, what is pinned,
+ * the projects with their groups, and at the foot machines, workflows and the other shelves. A list, or
+ * all about one conversation, takes the tree's place; nothing floats, so nothing ever covers the client.
+ *
+ * It works by keys alone: arrows go through every line, Right and Left open and fold, Shift+F10 or the
+ * menu key opens all about a line, Escape goes back a step in it. Nothing here answers an agent.
+ */
+import {
+  Archive,
+  Bookmark,
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  ListFilter,
+  Loader,
+  type LucideIcon,
+  Monitor,
+  Search,
+  SquarePen,
+  TriangleAlert,
+  Workflow,
+  X,
+} from "lucide-react";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
+import { artSources } from "@/components/graph-journey/art";
+import { Kbd } from "@/components/ui/kbd";
+import { useMedia } from "@/hooks/use-media";
+import { linuxChords } from "@/lib/chord";
+import { formatDraftAge } from "@/lib/format-time";
+import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { showMoreConversations, useCompanion } from "@/lib/stores/companion";
+import { foldPinned, useCompanionInside } from "@/lib/stores/companion-inside";
+import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
+import { cn } from "@/lib/utils";
+import { isField, startNew } from "../keys";
+import { attempt, open, useNotice } from "./acts";
+import {
+  clearSearch,
+  closePanel,
+  firstMet,
+  listStore,
+  matching,
+  needingRows,
+  once,
+  openPanel,
+  type Panel,
+  pathTo,
+  setOpen,
+  shortAge,
+  showList,
+  threadItemId,
+  treeOf,
+  useList,
+  workingRows,
+} from "./list-state";
+import { NoticeLine } from "./notice-line";
+import { Filters, Machines, openSaved, PanelHead, Say, ThreadDetails, Workflows } from "./panels";
+import { HeadRow, ROW, ThreadRow } from "./row";
+import { SEARCH_MOST, useNow, useShelfRows, useWorkflows } from "./shelves";
+
+export interface AgentsSidebarHandle {
+  /** Where the person was last in it, else its head. */
+  focus(): void;
+  search(): void;
+  /** The first line of the list that is open. */
+  focusList(): void;
+}
+
+const STEP = 100;
+/** Below this the lower lists scroll with the tree, and the banner is a line. */
+const SHORT = "(max-height: 805px)";
+
+// ── Keys ─────────────────────────────────────────────────────────────────────────────────────
+
+const LINES = "[data-item]";
+
+/** Arrows, Home, End, and what opens, folds or tells more of the line they stand on. */
+function onLineKeys(event: ReactKeyboardEvent<HTMLElement>, more: (id: string) => void): void {
+  const { key, shiftKey, altKey, ctrlKey, metaKey } = event;
+  if (altKey || ctrlKey || metaKey) return;
+  const line = (event.target as HTMLElement).closest<HTMLElement>(LINES);
+  const inField = isField(event.target);
+  if (line === null && !inField) return;
+  const lines = [...event.currentTarget.querySelectorAll<HTMLElement>(LINES)];
+  const at = line === null ? -1 : lines.indexOf(line);
+  const go = (to: HTMLElement | undefined) => {
+    event.preventDefault();
+    to?.focus();
+  };
+  if (line === null) {
+    // From the search its first result is one step away; Up goes where the lines above it are.
+    const results = lines.filter((one) => one.closest("[data-lines]") !== null);
+    if (key === "ArrowDown") go(results[0]);
+    else if (key === "ArrowUp") go(lines[0]);
+    return;
+  }
+  const level = Number(line.getAttribute("aria-level") ?? 0);
+  const expanded = line.getAttribute("aria-expanded");
+  switch (key) {
+    case "ArrowDown":
+      go(lines[at + 1]);
+      return;
+    case "ArrowUp":
+      go(lines[at - 1]);
+      return;
+    case "Home":
+      go(lines[0]);
+      return;
+    case "End":
+      go(lines[lines.length - 1]);
+      return;
+    case "ArrowRight":
+      if (expanded === "false") line.click();
+      else if (expanded === "true") go(lines[at + 1]);
+      event.preventDefault();
+      return;
+    case "ArrowLeft":
+      if (expanded === "true") line.click();
+      else if (level > 1) {
+        // The line above it that it lies in: a conversation of a group, or of the project itself.
+        const over = lines.slice(0, at).filter((one) => one.hasAttribute("aria-expanded"));
+        go(over.reverse().find((one) => Number(one.getAttribute("aria-level")) < level));
+      }
+      event.preventDefault();
+      return;
+    case "ContextMenu":
+    case "F10":
+      if ((key === "F10" && !shiftKey) || line.dataset.thread === undefined) return;
+      event.preventDefault();
+      more(line.dataset.thread);
+  }
+}
+
+// ── The parts ────────────────────────────────────────────────────────────────────────────────
+
+const BRIDGE = artSources("bridge");
+
+function Banner({ short }: { short: boolean }) {
+  return (
+    <header
+      className={cn(
+        "agents-banner relative isolate shrink-0 overflow-hidden",
+        short ? "h-13" : "h-30",
+      )}
+    >
+      {BRIDGE !== null && (
+        <picture>
+          <source type="image/avif" srcSet={BRIDGE.avif} sizes="540px" />
+          <img
+            alt=""
+            src={BRIDGE.fallback}
+            className="absolute inset-0 -z-10 size-full object-cover object-top"
+          />
+        </picture>
+      )}
+      <h2 className="absolute bottom-2.5 left-4 font-heading text-display">Companion</h2>
+    </header>
+  );
+}
+
+function Quick({
+  id,
+  icon: Icon,
+  label,
+  count,
+  hint,
+  className,
+  current,
+  onPress,
+}: {
+  id: string;
+  icon: LucideIcon;
+  label: string;
+  count?: number | null;
+  hint?: string;
+  className?: string;
+  current?: boolean;
+  onPress(): void;
+}) {
+  return (
+    <button
+      type="button"
+      data-item={id}
+      aria-current={current ? "true" : undefined}
+      aria-label={count == null ? label : `${label}, ${count.toLocaleString()}`}
+      className={cn(ROW, "h-8", current && "bg-secondary font-semibold", className)}
+      onClick={onPress}
+    >
+      <Icon aria-hidden="true" className="size-4" />
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {hint !== undefined && (
+        <Kbd aria-hidden="true" className="bg-transparent px-0 font-mono text-meta">
+          {hint}
+        </Kbd>
+      )}
+      {count != null && (
+        <span aria-hidden="true" className="font-mono text-xs tabular-nums">
+          {count.toLocaleString()}
+        </span>
+      )}
+    </button>
+  );
+}
+
+const SectionLabel = ({ id, children, end }: { id: string; children: string; end?: ReactNode }) => (
+  <div className="mt-3 mb-0.5 flex h-6 shrink-0 items-center pr-1 pl-2.5">
+    <h3
+      id={id}
+      className="min-w-0 flex-1 font-medium text-meta text-muted-foreground uppercase tracking-[0.08em]"
+    >
+      {children}
+    </h3>
+    {end}
+  </div>
+);
+
+const LABEL_BUTTON =
+  "flex size-6 items-center justify-center rounded-sm text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:inset-ring-2 focus-visible:inset-ring-ring aria-pressed:text-primary";
+
+interface ListProps {
+  rows: readonly ThreadRowVm[];
+  now: number;
+  current: string | null;
+  cursor: string | null;
+  onOpen(row: ThreadRowVm, byKey: boolean): void;
+  onMore(row: ThreadRowVm): void;
+}
+
+/** Conversations with their state in words, one under another. */
+function FlatList({ rows, label, ...rest }: ListProps & { label: string }) {
+  const { cursor, current, ...props } = rest;
+  const known = rows.some(({ id }) => threadItemId(id) === cursor);
+  return (
+    <div role="tree" aria-label={label} data-lines="" className="flex flex-col">
+      {rows.map((row, at) => (
+        <ThreadRow
+          key={row.id}
+          row={row}
+          told
+          current={row.id === current}
+          cursor={known ? threadItemId(row.id) === cursor : at === 0}
+          {...props}
+        />
+      ))}
+    </div>
+  );
+}
+
+const More = ({ onPress }: { onPress(): void }) => (
+  <button
+    type="button"
+    data-item="more"
+    className={cn(ROW, "h-8 text-muted-foreground")}
+    onClick={onPress}
+  >
+    Show more
+  </button>
+);
+
+function ShelfList({
+  shelf,
+  title,
+  ...props
+}: Omit<ListProps, "rows"> & { shelf: "settled" | "archived"; title: string }) {
+  const wanted = useList((s) => s.wanted);
+  const { rows, held, reading, failed } = useShelfRows(shelf, wanted);
+  return (
+    <section aria-label={title}>
+      <PanelHead title={title} count={held} />
+      {failed !== null && <Say alert>{failed}</Say>}
+      <FlatList rows={rows} label={title} {...props} />
+      {rows.length === 0 && failed === null && (
+        <Say>{reading ? "Reading them." : `Nothing is ${shelf} yet.`}</Say>
+      )}
+      {!reading && held !== null && held > rows.length && (
+        <More onPress={() => listStore.setState({ wanted: wanted + STEP })} />
+      )}
+    </section>
+  );
+}
+
+function SavedList(props: Omit<ListProps, "rows"> & { active: readonly ThreadRowVm[] }) {
+  const { active, now, onMore } = props;
+  const settled = useShelfRows("settled", SEARCH_MOST);
+  const archived = useShelfRows("archived", SEARCH_MOST);
+  const rows = once(active, settled.rows, archived.rows).filter(({ saved }) => saved !== null);
+  return (
+    <section aria-label="Saved conversations">
+      <PanelHead title="Saved conversations" count={rows.length} />
+      <FlatList
+        rows={rows}
+        label="Saved conversations"
+        now={now}
+        current={null}
+        cursor={props.cursor}
+        // Its file on this device is what is saved: that opens while T3 Code does not answer, too.
+        onOpen={(row) => void openSaved(row.saved ?? "")}
+        onMore={onMore}
+      />
+      {settled.reading || archived.reading ? (
+        <Say>Still reading the settled and archived ones.</Say>
+      ) : (
+        rows.length === 0 && (
+          <Say>
+            None is saved yet. Which conversations keeper saves as files is chosen in Settings.
+          </Say>
+        )
+      )}
+    </section>
+  );
+}
+
+function Results(props: Omit<ListProps, "rows"> & { active: readonly ThreadRowVm[] }) {
+  const { active, ...rest } = props;
+  const query = useList((s) => s.query);
+  const states = useList((s) => s.states);
+  const tags = useList((s) => s.tags);
+  const settled = useShelfRows("settled", SEARCH_MOST);
+  const archived = useShelfRows("archived", SEARCH_MOST);
+  const all = useMemo(
+    () => once(active, settled.rows, archived.rows),
+    [active, settled.rows, archived.rows],
+  );
+  const rows = useMemo(() => matching(all, { query, states, tags }), [all, query, states, tags]);
+  const reading = settled.reading || archived.reading;
+  const failed = settled.failed ?? archived.failed;
+  return (
+    <section aria-label="Conversations found">
+      <SectionLabel id="agents-found">Found</SectionLabel>
+      <p role="status" className="px-2.5 pb-1 text-muted-foreground text-xs">
+        {rows.length === 0 && !reading
+          ? "No conversations match."
+          : `${rows.length.toLocaleString()} found${reading ? ", still looking" : ""}`}
+      </p>
+      {failed !== null && <Say alert>{failed}</Say>}
+      <FlatList rows={rows} label="Conversations found" {...rest} />
+      {(rows.length === 0 || states.length + tags.length > 0) && !reading && (
+        <button
+          type="button"
+          data-item="clear"
+          className={cn(ROW, "h-8 text-primary")}
+          onClick={clearSearch}
+        >
+          Clear filters
+        </button>
+      )}
+    </section>
+  );
+}
+
+/** The whole of what stands where the tree does. */
+function PanelBody({
+  panel,
+  active,
+  settled,
+  workflows,
+  list,
+  live,
+  count,
+}: {
+  panel: Panel;
+  active: readonly ThreadRowVm[];
+  settled: readonly ThreadRowVm[];
+  workflows: ReturnType<typeof useWorkflows>;
+  list: Omit<ListProps, "rows">;
+  live: boolean;
+  count: number | null;
+}) {
+  const inShelf = panel.kind === "thread";
+  // One that left its shelf while its details are open is found on the next.
+  const others = useShelfRows("archived", inShelf ? STEP : 0);
+  switch (panel.kind) {
+    case "needs":
+    case "working": {
+      const needs = panel.kind === "needs";
+      const rows = needs ? needingRows(active) : workingRows(active);
+      const title = needs ? "Needs you" : "Working";
+      return (
+        <section aria-label={title}>
+          <PanelHead title={title} count={rows.length} />
+          <FlatList rows={rows} label={title} {...list} />
+          {rows.length === 0 && (
+            <Say>{needs ? "No agent needs you now." : "No agent works now."}</Say>
+          )}
+        </section>
+      );
+    }
+    case "machines":
+      return <Machines count={count} />;
+    case "workflows":
+      return <Workflows {...workflows} now={list.now} age={shortAge} />;
+    case "saved":
+      return <SavedList active={active} {...list} />;
+    case "settled":
+      return <ShelfList shelf="settled" title="Settled" {...list} />;
+    case "archived":
+      return <ShelfList shelf="archived" title="Archived" {...list} />;
+    case "filter":
+      return <Filters rows={once(active, settled)} />;
+    case "thread": {
+      const row = once(active, settled, others.rows).find(({ id }) => id === panel.id);
+      if (row !== undefined) return <ThreadDetails row={row} now={list.now} live={live} />;
+      return (
+        <section aria-label="Conversation">
+          <PanelHead title="Conversation" />
+          <Say>{others.reading ? "Reading it." : "It is not in T3 Code any more."}</Say>
+        </section>
+      );
+    }
+  }
+}
+
+// ── The whole ────────────────────────────────────────────────────────────────────────────────
+
+const NONE: readonly ThreadRowVm[] = [];
+const keyOf = (panel: Panel | undefined) =>
+  panel === undefined ? "tree" : panel.kind === "thread" ? `thread:${panel.id}` : panel.kind;
+
+export function AgentsSidebar({
+  ref,
+  picking = false,
+}: {
+  ref?: Ref<AgentsSidebarHandle>;
+  /** It stands over the client in a narrow window. */
+  picking?: boolean;
+}) {
+  const nav = useRef<HTMLElement>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const lastFocus = useRef<HTMLElement | null>(null);
+
+  const status = useCompanion((s) => s.status);
+  const page = useCompanion((s) => s.active);
+  const current = useCompanionInside((s) => s.vm.threadId);
+  const pinnedFolded = useCompanionInside((s) => s.pinnedFolded);
+  const connected = status?.connected === true;
+  // Whom they belong to is not known while keeper has no access: then none is shown.
+  const private_ = status?.reason === "not_connected" || status?.reason === "revoked";
+  const rows = private_ ? NONE : (page?.rows ?? NONE);
+  const live = connected && page?.live === true;
+  const now = useNow();
+  const workflows = useWorkflows();
+  const notice = useNotice();
+  const short = useMedia(SHORT);
+
+  const stack = useList((s) => s.stack);
+  const query = useList((s) => s.query);
+  const filtered = useList((s) => s.states.length + s.tags.length > 0);
+  const opened = useList((s) => s.open);
+  const cursor = useList((s) => s.cursor);
+  const panel = stack[stack.length - 1];
+  const searching = query.trim() !== "" || filtered;
+  const settled = useShelfRows(
+    "settled",
+    panel?.kind === "thread" || panel?.kind === "filter" ? STEP : 0,
+  );
+
+  // What is met for the first time is opened or folded once; the open conversation is always in sight.
+  useLayoutEffect(() => {
+    const met = firstMet(rows, opened);
+    if (Object.keys(met).length > 0) listStore.setState({ open: { ...opened, ...met } });
+  }, [rows, opened]);
+  const shownFor = useRef<string | null>(null);
+  useEffect(() => {
+    const row = rows.find(({ id }) => id === current);
+    if (row === undefined || shownFor.current === current) return;
+    shownFor.current = current;
+    for (const id of pathTo(row)) setOpen(id, true);
+  }, [rows, current]);
+
+  const tree = useMemo(() => treeOf(rows, opened), [rows, opened]);
+  const pinned = useMemo(() => rows.filter((row) => row.pinned), [rows]);
+  const needs = useMemo(() => needingRows(rows).length, [rows]);
+  const working = useMemo(() => workingRows(rows).length, [rows]);
+  const running = workflows.vm?.runs.filter(({ endedAtMs }) => endedAtMs === null).length ?? null;
+
+  const onOpen = useCallback(
+    (row: ThreadRowVm, byKey: boolean) => open({ threadId: row.id }, { enters: !byKey }),
+    [],
+  );
+  const onMore = useCallback((row: ThreadRowVm) => openPanel({ kind: "thread", id: row.id }), []);
+  const list = { now, current, cursor, onOpen, onMore };
+
+  // A list that comes in the tree's place takes the focus along, and gives it back to the line it left.
+  const showing = keyOf(panel);
+  const before = useRef(showing);
+  const leftFrom = useRef(new Map<string, string>());
+  const inside = useRef(false);
+  useLayoutEffect(() => {
+    const was = before.current;
+    if (was === showing) return;
+    before.current = showing;
+    if (!inside.current) return;
+    const back = leftFrom.current.get(showing);
+    const line =
+      back === undefined
+        ? null
+        : nav.current?.querySelector<HTMLElement>(`[data-item="${CSS.escape(back)}"]`);
+    (line ?? nav.current?.querySelector<HTMLElement>("[data-panel-head]"))?.focus();
+  }, [showing]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus() {
+        const was = lastFocus.current;
+        const head = nav.current?.querySelector<HTMLElement>("[aria-current='true'], [data-item]");
+        (was?.isConnected ? was : head)?.focus();
+      },
+      search() {
+        listStore.setState({ stack: [] });
+        field.current?.focus();
+        field.current?.select();
+      },
+      focusList() {
+        // The list is drawn once this has gone through.
+        requestAnimationFrame(() => {
+          const line = nav.current?.querySelector<HTMLElement>("[data-lines] [data-item]");
+          (line ?? nav.current?.querySelector<HTMLElement>("[data-panel-head]"))?.focus();
+        });
+      },
+    }),
+    [],
+  );
+
+  // It comes back as it was left: the list, and how far down it.
+  useLayoutEffect(() => {
+    if (scroller.current !== null) scroller.current.scrollTop = listStore.getState().scroll;
+  }, []);
+
+  /** One step back in the list, and never out of it: Escape changes nothing around the client. */
+  const step = () => {
+    if (stack.length > 0) closePanel();
+    else if (searching) clearSearch();
+  };
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (!event.repeat) step();
+      return;
+    }
+    if (event.key === "Enter" && event.target === field.current) {
+      event.preventDefault();
+      nav.current?.querySelector<HTMLElement>("[data-lines] [data-item]")?.focus();
+      return;
+    }
+    onLineKeys(event, (id) => openPanel({ kind: "thread", id }));
+  };
+
+  const library = (
+    <div
+      data-slot="agents-library"
+      className={cn("shrink-0", short ? "mt-2 pt-1" : "border-border border-t px-3 py-2")}
+    >
+      {(
+        [
+          ["machines", Monitor, "Machines", null],
+          ["workflows", Workflow, "Workflows", running],
+          ["saved", Bookmark, "Saved conversations", null],
+          ["settled", CircleCheck, "Settled", null],
+          ["archived", Archive, "Archived", null],
+        ] as const
+      ).map(([kind, icon, label, count]) => (
+        <Quick
+          key={kind}
+          id={`list:${kind}`}
+          icon={icon}
+          label={label}
+          count={count === 0 ? null : count}
+          current={panel?.kind === kind}
+          className="[&>svg]:text-muted-foreground"
+          onPress={() => {
+            listStore.setState({ wanted: STEP });
+            showList({ kind });
+          }}
+        />
+      ))}
+    </div>
+  );
+
+  const treeKnown = tree.some(({ id }) => id === cursor);
+  return (
+    <nav
+      ref={nav}
+      aria-label="Conversations"
+      data-slot="agents-sidebar"
+      className={cn(
+        "flex h-full min-h-0 flex-col border-border bg-card",
+        picking ? "w-full max-w-[540px] border-x" : "w-72 shrink-0 border-r last:border-r-0",
+      )}
+      onKeyDown={onKeyDown}
+      onFocus={(event) => {
+        inside.current = true;
+        lastFocus.current = event.target;
+        const line = event.target.closest<HTMLElement>(LINES);
+        if (line === null) return;
+        const id = line.dataset.item ?? "";
+        leftFrom.current.set(showing, id);
+        if (line.getAttribute("role") === "treeitem") listStore.setState({ cursor: id });
+      }}
+      onBlur={(event) => {
+        // A line that goes away says no blur's target; the window that is left says none either.
+        if (event.relatedTarget !== null) {
+          inside.current = event.currentTarget.contains(event.relatedTarget);
+        }
+      }}
+    >
+      <Banner short={short} />
+      <div className="shrink-0 px-3 pt-3 pb-1">
+        <Quick
+          id="new"
+          icon={SquarePen}
+          label="New conversation"
+          hint={linuxChords() ? "Alt T" : undefined}
+          className="font-semibold text-primary"
+          onPress={startNew}
+        />
+        <div className="mt-1.5 mb-2.5 flex h-8 items-center gap-2.5 rounded-md border border-input bg-background px-2.5 text-muted-foreground focus-within:inset-ring-2 focus-within:inset-ring-ring">
+          <Search aria-hidden="true" className="size-4 shrink-0" />
+          <input
+            {...NO_TEXT_SUBSTITUTION}
+            ref={field}
+            type="search"
+            aria-label="Search conversations"
+            aria-keyshortcuts="Alt+/"
+            placeholder="Search conversations"
+            value={query}
+            className="appearance-none min-w-0 flex-1 bg-transparent text-foreground text-sm outline-none placeholder:text-muted-foreground [&::-webkit-search-cancel-button]:hidden"
+            onChange={(event) =>
+              listStore.setState({ query: event.target.value, stack: [], scroll: 0 })
+            }
+          />
+          {query !== "" ? (
+            <button
+              type="button"
+              aria-label="Clear the search"
+              title="Clear the search"
+              className={LABEL_BUTTON}
+              onClick={() => {
+                listStore.setState({ query: "" });
+                field.current?.focus();
+              }}
+            >
+              <X aria-hidden="true" className="size-4" />
+            </button>
+          ) : (
+            linuxChords() && (
+              <Kbd aria-hidden="true" className="bg-transparent px-0 font-mono text-meta">
+                Alt /
+              </Kbd>
+            )
+          )}
+        </div>
+        <Quick
+          id="needs"
+          icon={TriangleAlert}
+          label="Needs you"
+          count={needs}
+          current={panel?.kind === "needs"}
+          className={needs > 0 ? "text-held" : "text-muted-foreground"}
+          onPress={() => showList({ kind: "needs" })}
+        />
+        <Quick
+          id="working"
+          icon={Loader}
+          label="Working"
+          count={working}
+          current={panel?.kind === "working"}
+          className={working > 0 ? "text-bridge-healthy" : "text-muted-foreground"}
+          onPress={() => showList({ kind: "working" })}
+        />
+      </div>
+      <div
+        ref={scroller}
+        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-1.5 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]"
+        onScroll={(event) => listStore.setState({ scroll: event.currentTarget.scrollTop })}
+      >
+        {status !== null && !connected && <Say>{status.sentence}</Say>}
+        {page !== null && !live && !private_ && (
+          <Say>Last updated {formatDraftAge(page.asOfMs, now)}.</Say>
+        )}
+        {panel !== undefined ? (
+          <PanelBody
+            panel={panel}
+            active={rows}
+            settled={settled.rows}
+            workflows={workflows}
+            list={list}
+            live={live}
+            count={private_ ? null : (page?.counts.active ?? null)}
+          />
+        ) : searching ? (
+          <Results active={rows} {...list} />
+        ) : (
+          <>
+            {pinned.length > 0 && (
+              <section aria-labelledby="agents-pinned">
+                <SectionLabel
+                  id="agents-pinned"
+                  end={
+                    <button
+                      type="button"
+                      aria-label={pinnedFolded ? "Show what is pinned" : "Fold what is pinned"}
+                      aria-expanded={!pinnedFolded}
+                      className={LABEL_BUTTON}
+                      onClick={() => foldPinned(!pinnedFolded)}
+                    >
+                      {pinnedFolded ? (
+                        <ChevronRight aria-hidden="true" className="size-3.5" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" className="size-3.5" />
+                      )}
+                    </button>
+                  }
+                >
+                  Pinned
+                </SectionLabel>
+                {!pinnedFolded && (
+                  <div role="tree" aria-label="Pinned" data-lines="" className="flex flex-col">
+                    {pinned.map((row, at) => (
+                      <ThreadRow
+                        key={row.id}
+                        row={row}
+                        now={now}
+                        pinned
+                        // The tree says which one is open; its shortcut is marked where the tree hides it.
+                        current={row.id === current}
+                        cursor={at === 0}
+                        onOpen={onOpen}
+                        onMore={onMore}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+            <section aria-labelledby="agents-projects">
+              <SectionLabel
+                id="agents-projects"
+                end={
+                  <button
+                    type="button"
+                    aria-label="Filter conversations"
+                    title="Filter conversations"
+                    className={LABEL_BUTTON}
+                    onClick={() => openPanel({ kind: "filter" })}
+                  >
+                    <ListFilter aria-hidden="true" className="size-4" />
+                  </button>
+                }
+              >
+                Projects
+              </SectionLabel>
+              <div role="tree" aria-label="Projects" data-lines="" className="flex flex-col">
+                {tree.map((item, at) => {
+                  const stands = treeKnown ? item.id === cursor : at === 0;
+                  return item.kind === "thread" ? (
+                    <ThreadRow
+                      key={item.id}
+                      row={item.row}
+                      level={item.level}
+                      now={now}
+                      current={item.row.id === current}
+                      cursor={stands}
+                      onOpen={onOpen}
+                      onMore={onMore}
+                    />
+                  ) : (
+                    <HeadRow key={item.id} item={item} cursor={stands} onToggle={setOpen} />
+                  );
+                })}
+              </div>
+              {rows.length === 0 && (
+                <Say>
+                  {private_
+                    ? "Connect to see your conversations."
+                    : page === null
+                      ? "Reading your conversations."
+                      : "No active conversations."}
+                </Say>
+              )}
+              {page !== null && page.counts.active > rows.length && rows.length > 0 && (
+                <>
+                  <Say>
+                    The first {rows.length.toLocaleString()} of{" "}
+                    {page.counts.active.toLocaleString()}.
+                  </Say>
+                  <More
+                    onPress={() =>
+                      void attempt(
+                        "companion.sidebar.more",
+                        showMoreConversations,
+                        "There is no more of them now.",
+                      )
+                    }
+                  />
+                </>
+              )}
+            </section>
+          </>
+        )}
+        {short && library}
+      </div>
+      {notice !== null && <NoticeLine notice={notice} className="border-t" />}
+      {!short && library}
+    </nav>
+  );
+}
