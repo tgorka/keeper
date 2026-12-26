@@ -19,7 +19,7 @@ CODES = {
     **{"ctrl": 29, "shift": 42, "alt": 56, "super": 125, "ISO_Level3_Shift": 100, "Escape": 1},
     **{"BackSpace": 14, "Tab": 15, "Return": 28, "KP_Enter": 96, "space": 57, "slash": 53},
     **{"Home": 102, "End": 107, "Delete": 111, "Insert": 110, "Page_Up": 104, "Page_Down": 109},
-    **{"Up": 103, "Down": 108, "Left": 105, "Right": 106, " ": 57, "\n": 28},
+    **{"Up": 103, "Down": 108, "Left": 105, "Right": 106, "bracketleft": 26, "bracketright": 27, " ": 57, "\n": 28},
 }
 for row, first in (("1234567890-=", 2), ("qwertyuiop[]", 16), ("asdfghjkl;'`", 30), ("\\zxcvbnm,./", 43)):
     CODES |= {character: first + at for at, character in enumerate(row)}

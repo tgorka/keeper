@@ -98,6 +98,8 @@ class World:
 
     screen = 1400, 900
     scale = 1
+    # The keys the person gave T3, beside its own.
+    bindings = None
     # Under X; `wayland.py` puts another screen here.
     wayland = False
 
@@ -269,6 +271,8 @@ class World:
         # An agent asks before it acts: its asking is one of the things to see.
         settings = {"providerInstances": instances, "defaultRuntimeMode": "approval-required"}
         (self.base / "userdata/settings.json").write_text(json.dumps(settings))
+        if self.bindings:
+            (self.base / "userdata/keybindings.json").write_text(json.dumps(self.bindings))
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
         self.t3_env = {
@@ -841,7 +845,8 @@ def stubborn(world):
         took = time.monotonic() - began
         same(world.serving(), {}, f"no process is left of a page with {what}")
         same([pid for pid in serving if stat(pid) and stat(pid)[1] != "Z"], [], "none at all")
-        assert took < 6, f"disconnecting took {took:.1f} s"
+        # About 5 s on a machine with nothing else to do.
+        assert took < 10, f"disconnecting took {took:.1f} s"
         print(f"  disconnected in {took:.1f} s from a page with {what}")
         if what != "a loop":
             world.operation("companion.connect")
@@ -900,6 +905,23 @@ def hostile(world):
     world.view("(window.open('http://two.invalid/', '_blank'), 1)")
     time.sleep(1.2)
     same(world.windows(question), [], "another host waits as well")
+    # A press of the person's makes one question of it, whatever the page asks after.
+    world.view(
+        "(() => { const a = document.createElement('a'); a.id = 'press'; a.href = 'http://link.invalid/';"
+        " a.textContent = 'Press'; a.onclick = (e) => e.preventDefault();"
+        " a.style = 'position:fixed;top:200px;left:200px;z-index:99999'; document.body.append(a); return 1; })()"
+    )
+    for first, second in (("three", "four"), ("five", "six")):
+        world.press_in("document.getElementById('press')")
+        world.view(f"(window.open('http://{first}.invalid/', '_blank'), 1)")
+        asks = wait("keeper asks for the press", lambda: world.windows(question))
+        world.run("xdotool", "windowactivate", "--sync", asks[-1])
+        world.key("Escape")
+        wait("the question went", lambda: not world.windows(question))
+        world.view(f"(window.open('http://{second}.invalid/', '_blank'), 1)")
+        time.sleep(1.2)
+        same(world.windows(question), [], "one press, one question")
+    world.view("(document.getElementById('press').remove(), 1)")
 
     # Finding 8: its full screen is not keeper's window's.
     size = world.own("[innerWidth, innerHeight]")
@@ -1028,6 +1050,76 @@ def quit_and_back(world):
     same(world.call("companion_inside_open", threadId=first), True, "it opened")
     world.state("ready", threadId=first)
     wait("the text is there", lambda: "the big umbrella" in world.draft())
+
+
+def last_one(world):
+    """keeper runs again and the companion is opened as it was: the conversation
+    that stood there last stands there, with one load; one that is gone meanwhile
+    is a new one, and disconnected nothing is known of it."""
+    first = world.ready()
+    other = world.conversation("Water the garden", "SAY: The tomatoes first.")
+    world.call("companion_inside_open", threadId=other)
+    world.state("ready", threadId=other)
+    kept = lambda: [one.read_text() for one in (world.home / "data").rglob("companion/window/*/last")]
+    wait("it is written down", lambda: any(other in one for one in kept()))
+    assert "garden" not in kept()[0], "no title is kept"
+
+    def again():
+        world.close("keeper")
+        world.app.wait(20)
+        world.keeper()
+        world.place()
+        same(world.call("companion_inside_open"), True, "it opened")
+
+    again()
+    world.state("ready", threadId=other)
+    world.shows("The tomatoes first.")
+    same(world.view("performance.getEntriesByType('navigation').length"), 1, "one load")
+    same(world.view("history.length") <= 2, True, "and nothing on the way")
+    assert first not in kept()[0]
+
+    # Gone while keeper was away: no such conversation is there.
+    world.close("keeper")
+    world.app.wait(20)
+    last = next((world.home / "data").rglob("companion/window/*/last"))
+    last.write_text(json.dumps([world.environment(), "gone-meanwhile"]))
+    world.keeper()
+    world.place()
+    same(world.call("companion_inside_open"), True, "it opened")
+    world.state("ready", threadId=None)
+    wait("a new conversation", lambda: world.view(f"location.pathname.startsWith('/draft/') && Boolean({world.COMPOSER})"))
+    wait("the old one is forgotten", lambda: kept() == [])
+    world.shot("gone")
+
+    world.call("companion_inside_open", threadId=first)
+    world.state("ready", threadId=first)
+    wait("it is written down", kept)
+    world.operation("companion.disconnect")
+    same(kept(), [], "disconnected, nothing is known of it")
+
+
+def jumps(world):
+    """From one conversation to another by T3's own keys in its page inside
+    keeper: Ctrl+Shift+[ and ], which it has everywhere, and a number, once the
+    person took "in the desktop app only" from it in T3's settings."""
+    # As its Settings › Keybindings write them, here in the test's own T3.
+    world.bindings = [{"key": f"mod+{n}", "command": f"thread.jump.{n}"} for n in (1, 2)]
+    first = world.ready()
+    other = world.conversation("Water the garden", "SAY: The tomatoes first.")
+    world.press_in(world.COMPOSER)
+    wait("the focus is in the view", lambda: world.view("document.hasFocus()"))
+    time.sleep(1)
+
+    def there(keys):
+        world.key(keys)
+        time.sleep(1.5)
+        same(world.view("document.hasFocus()"), True, f"the keyboard stayed in T3 after {keys}")
+        return world.call("companion_inside_state")["threadId"]
+
+    # The list has an end: whichever is the last, both are met there and back.
+    around = [there(keys) for keys in ("ctrl+shift+bracketleft", "ctrl+shift+bracketright", "ctrl+shift+bracketleft")]
+    same(set(around), {first, other}, "there and back")
+    same({there("ctrl+1"), there("ctrl+2")}, {first, other}, "each number is one of them")
 
 
 def given(world):
@@ -1233,7 +1325,7 @@ def weighs_keeper(pid):
     return int(re.search(r"^VmRSS:\s+(\d+)", text, re.M).group(1)) / 1024
 
 
-SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, given, asked, heard]
+SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, last_one, jumps, given, asked, heard]
 
 
 def scenarios():

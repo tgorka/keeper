@@ -84,6 +84,11 @@ pictures you had not sent; a dictation or a download that is going on ends.
 | Shift+F10, Escape | All about a line; one step back in the list |
 | Ctrl+Z | Take the last Settle or Archive back, while it is offered |
 
+**From one conversation to the next** while the keyboard is in T3 Code: **Ctrl+Shift+[** and **Ctrl+Shift+]**, T3 Code's own keys. Ctrl+1 to
+Ctrl+9 it keeps for its desktop app. To have them here too, open T3 Code's Settings › Keybindings, find *Thread: Jump* and take `isDesktop` out
+of the condition of each; that is T3 Code's own setting, on its server, and holds in all its windows. keeper changes none of it and presses no
+key for you. Do not do the same with Ctrl+Tab: here it also takes the keyboard out of T3 Code. In keeper's list the arrows and Enter do it.
+
 What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
 
 ## When an agent needs you

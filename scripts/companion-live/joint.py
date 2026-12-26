@@ -941,7 +941,14 @@ class Desktop:
 
     def __init__(self, world):
         bus = f"unix:path={world.home}/run/bus"
-        world.start(["dbus-daemon", "--session", "--nofork", "--nopidfile", f"--address={bus}"])
+        # Of rules of its own: a system's are not where the program looks on every one.
+        rules = world.home / "bus.conf"
+        rules.write_text(
+            f"<busconfig><type>session</type><listen>{bus}</listen><policy context='default'>"
+            "<allow send_destination='*' eavesdrop='true'/><allow eavesdrop='true'/><allow own='*'/>"
+            "</policy></busconfig>"
+        )
+        world.start(["dbus-daemon", f"--config-file={rules}", "--nofork", "--nopidfile"])
         wait("the bus", lambda: os.path.exists(f"{world.home}/run/bus"))
         world.env["DBUS_SESSION_BUS_ADDRESS"] = bus
         self.log = world.home / "notices.jsonl"
@@ -1150,6 +1157,8 @@ def server_goes(world):
     pages = [pid for pid, name in world.serving().items() if name.startswith("WebKitWeb")]
     same(len(pages), 1, "one process runs T3's page")
     os.kill(pages[0], signal.SIGKILL)
+    # What was asked of it last is answered by nobody.
+    world.pages.clear()
     wait("the slot says it", lambda: "The conversation stopped" in (world.slot_says() or ""))
     world.still("stopped")
     world.tap(world.named("Bring it back"))
@@ -1181,7 +1190,7 @@ def server_goes(world):
     world.tap(world.named("Try again"), within=5)
     world.state("ready", within=40)
     world.shown_now("the server is there")
-    print(f"  it opened {world.state()['threadId']!r} (last {first!r})")
+    same(world.state()["threadId"], first, "the conversation that stood there last")
     world.still("again")
 
 

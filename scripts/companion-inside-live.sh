@@ -52,7 +52,7 @@ needs() {
   done
 }
 
-wayland= arguments=()
+wayland='' arguments=()
 for one in "$@"; do
   if [ "$one" = --wayland ]; then wayland=1; else arguments+=("$one"); fi
 done
