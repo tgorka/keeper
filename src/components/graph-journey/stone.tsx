@@ -20,6 +20,7 @@ import type {
   GraphRiverStoneVm,
   GraphStoneMode,
 } from "@/lib/core/gen/operations";
+import { graphemes } from "@/lib/truncate";
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
@@ -41,14 +42,16 @@ export type StonePlace = "river" | "parent" | "right" | "source";
 const LONG_NAME = 12;
 /** The letters of a long name's end that always stand. */
 const NAME_END = 7;
+/** A name with a letter written from right to left: in two halves side by side it would be out of order. */
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
 
 /**
  * A name on one line, cut in its middle where it is long: neighbours often begin alike and differ at the end. Only
  * the drawing is in two (`river.css`); the name itself is whole, for whoever listens and on hover.
  */
 function LineName({ name }: { name: string }) {
-  const letters = [...name];
-  if (letters.length <= LONG_NAME) {
+  const letters = [...graphemes(name)];
+  if (letters.length <= LONG_NAME || RIGHT_TO_LEFT.test(name)) {
     return (
       <span className="journey-title-text" title={name}>
         {name}

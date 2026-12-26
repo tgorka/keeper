@@ -910,7 +910,13 @@ describe("round 3", () => {
   });
 
   it("keeps the end of a long name on a bank stone in sight, and the whole name in its text", async () => {
-    const NAMES = ["Folder of the harbour walks 2025", "Folder of the harbour walks 2026"];
+    const NAMES = [
+      "Folder of the harbour walks 2025",
+      // One letter of several signs is not cut in two.
+      "Rodzina na wakacjach 👨‍👩‍👧‍👦 latem",
+      // Its halves side by side would be out of order.
+      "תיקיית הטיולים בנמל שנת 2026",
+    ];
     rig({
       answer: (operation, input) => {
         if (operation !== "graph.river") return undefined;
@@ -927,11 +933,12 @@ describe("round 3", () => {
     });
     await opened();
     const long = [...document.querySelectorAll<HTMLElement>(".journey-title-text[data-end]")];
-    expect(long.map((name) => name.textContent)).toEqual(NAMES);
-    expect(long.map((name) => name.title)).toEqual(NAMES);
+    expect(long.map((name) => name.textContent)).toEqual(NAMES.slice(0, 2));
+    expect(long.map((name) => name.title)).toEqual(NAMES.slice(0, 2));
+    expect(screen.getByTitle(NAMES[2])).toHaveTextContent(NAMES[2]);
     expect(long.map(({ dataset }) => `${dataset.start}|${dataset.end}`)).toEqual([
       "Folder of the harbour wal|ks 2025",
-      "Folder of the harbour wal|ks 2026",
+      "Rodzina na wakacjach |👨‍👩‍👧‍👦 latem",
     ]);
   });
 
