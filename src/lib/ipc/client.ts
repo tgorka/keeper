@@ -39,6 +39,7 @@ import type { DomainsVm } from "./gen/DomainsVm";
 import type { DriveOfVm } from "./gen/DriveOfVm";
 import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
+import type { EndingVm } from "./gen/EndingVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
@@ -3870,6 +3871,42 @@ export async function windowFullscreenGet(): Promise<boolean> {
 /** Enter or leave full screen on keeper's main window; resolves with the resulting state. */
 export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean> {
   return await invoke<boolean>("window_fullscreen_set", { fullscreen });
+}
+
+/** Hear, for as long as this page is there, that keeper ends. The answer is the page's number. */
+export async function windowEndFollow(onEnding: (word: EndingVm) => void): Promise<number> {
+  const channel = new Channel<EndingVm>();
+  channel.onmessage = onEnding;
+  return await invoke<number>("window_end_follow", { channel });
+}
+
+/** Hand over the texts of files nobody saved: keeper ends, and asks nobody. */
+export async function windowEndKeep(
+  page: number,
+  token: number,
+  texts: readonly UnsavedText[],
+): Promise<void> {
+  await invoke<void>("window_end_keep", { page, token, texts });
+}
+
+/** The text of a file nobody saved, as its editor has it. */
+export interface UnsavedText {
+  domain: string;
+  entryId: string;
+  nodeId: string;
+  name: string;
+  text: string;
+  baseText: string;
+}
+
+/** This page has written all it had when it heard of the end `token`. */
+export async function windowEndSaid(page: number, token: number): Promise<void> {
+  await invoke<void>("window_end_said", { page, token });
+}
+
+/** Start keeper anew for an update that is installed, as at any end and without a question. */
+export async function windowRelaunch(): Promise<void> {
+  await invoke<void>("window_relaunch");
 }
 
 /** Report open/kept unsaved file names so quitting keeper asks before discarding them (INV-3). */

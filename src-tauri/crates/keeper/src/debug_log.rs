@@ -73,6 +73,20 @@ struct GatedWriter {
     to_file: bool,
 }
 
+/// A debug build's seam (`quitting::stalls`): somebody holds the log for a minute, from
+/// when this answers.
+#[cfg(debug_assertions)]
+pub(crate) fn hold_for_test() {
+    let (holds, held) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _stderr = std::io::stderr().lock();
+        let _file = FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = holds.send(());
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    });
+    let _ = held.recv();
+}
+
 /// Decides per event whether it reaches the file.
 ///
 /// A **problem is always recorded**; routine chatter waits for the toggle. The

@@ -366,15 +366,55 @@ fn run_slot_in(state: RecordingUiState, error: Option<&str>) -> Mutex<Option<Rec
     Mutex::new(Some(RecordingRun {
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
-        driver: None,
+        driver: crate::ipc::state::Driver::over(),
         segment_cap_mb: 500,
         destination_dir: PathBuf::from("/tmp/keeper-ipc-test"),
         // A settled/synthetic session with no destination profile behind it:
         // `local`, and no engine is ever asked (Story 41.6).
         durability: None,
         pause: None,
+        writers: None,
         clock: SessionClock::default(),
     }))
+}
+
+/// A session says how it ended before its manifest and its note are written. Until its
+/// driver has ended the slot is its own: no dismiss and no other start takes from a quit
+/// what it has to wait for.
+#[tokio::test]
+async fn a_session_that_is_being_put_away_keeps_its_slot() {
+    let slot = run_slot_in(RecordingUiState::Finalized, None);
+    let (writes, written) = tokio::sync::oneshot::channel::<()>();
+    let driver = crate::ipc::state::Driver::spawn(async move {
+        let _ = written.await;
+    });
+    slot_lock(&slot).as_mut().expect("a run").driver = driver.clone();
+    assert!(!acknowledge_recording_slot(&slot), "still being saved");
+    let refused = crate::ipc::recording::refuse_a_second_session(slot_lock(&slot).as_ref())
+        .expect_err("not yet");
+    assert!(refused.message.contains("still being saved"), "{refused:?}");
+    assert!(refused.retriable);
+
+    writes.send(()).expect("the manifest is written");
+    driver.ended().await;
+    crate::ipc::recording::refuse_a_second_session(slot_lock(&slot).as_ref())
+        .expect("the next one may start");
+    assert!(acknowledge_recording_slot(&slot));
+    assert!(slot_lock(&slot).is_none());
+    crate::ipc::recording::refuse_a_second_session(None).expect("nothing recorded");
+}
+
+/// A driver that hangs is ended, and that is an end like any other.
+#[tokio::test]
+async fn a_driver_that_is_aborted_has_ended() {
+    let driver = crate::ipc::state::Driver::spawn(std::future::pending());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!driver.has_ended());
+    driver.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(5), driver.ended())
+        .await
+        .expect("ended");
+    assert!(driver.has_ended());
 }
 
 /// The level is of the moment the snapshot is read: the kept one never holds it, and a
@@ -858,7 +898,38 @@ fn recording_sink_indexed(
         mic_lost: Box::new(|_: MicLossCause| {}),
         mic_lost_reported: [false; 3],
         clock: SessionClock::default(),
+        writers: None,
     }
+}
+
+/// A session whose recorder left something that may still write: nothing of its end is
+/// written down, also once that writer is gone, and the next start finds it as a crash
+/// would have left it.
+#[test]
+fn a_session_with_a_writer_left_is_not_finished_here() {
+    let base = std::env::temp_dir().join(format!("keeper-left-{}", ulid::Ulid::new()));
+    let writers = keeper_recorder::writers::Writers::default();
+    for (what, finished) in [("through", true), ("still writes", false), ("left", false)] {
+        let folder = base.join(what);
+        let mut sink = recording_sink_in(&folder, None);
+        let writers = match what {
+            "through" => writers.clone(),
+            _ => Default::default(),
+        };
+        let writer = writers.begins();
+        sink.writers = Some(writers.clone());
+        match what {
+            "still writes" => writer.never_ended(),
+            "left" => {
+                writers.leave();
+                drop(writer);
+            }
+            _ => drop(writer),
+        }
+        drive_synthetic_session(&mut sink, 1);
+        assert_eq!(folder.join("manifest.json").is_file(), finished, "{what}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Close one segment the way a rotation does: the sidecar renames the file
@@ -1279,7 +1350,7 @@ fn durability_slot_indexed(
     Mutex::new(Some(RecordingRun {
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
-        driver: None,
+        driver: crate::ipc::state::Driver::over(),
         segment_cap_mb: 500,
         destination_dir: folder.to_path_buf(),
         durability: Some(Arc::new(RecordingDurabilityReader::new(
@@ -1288,6 +1359,7 @@ fn durability_slot_indexed(
             archive,
         ))),
         pause: None,
+        writers: None,
         clock: SessionClock::default(),
     }))
 }
@@ -1405,11 +1477,12 @@ fn a_plain_folder_session_reads_local_and_never_asks_the_engine() {
     let slot = Mutex::new(Some(RecordingRun {
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
-        driver: None,
+        driver: crate::ipc::state::Driver::over(),
         segment_cap_mb: 500,
         destination_dir: folder.clone(),
         durability: None,
         pause: None,
+        writers: None,
         clock: SessionClock::default(),
     }));
 
@@ -2031,6 +2104,7 @@ fn note_stub_sink(folder: &Path, session_id: &str, title: Option<&str>) -> Recor
         mic_lost: Box::new(|_: MicLossCause| {}),
         mic_lost_reported: [false; 3],
         clock: SessionClock::default(),
+        writers: None,
     }
 }
 

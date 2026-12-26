@@ -32,6 +32,7 @@ import {
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { MayChange } from "@/lib/viewers/may-change";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
@@ -453,6 +454,9 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
+    // it is handed over when keeper ends (`last-words.ts`).
+    const [kept] = leafDraftsStore.getState().listDrafts();
+    expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.
     const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
     act(() => asked?.());

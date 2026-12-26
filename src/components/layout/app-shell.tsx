@@ -154,7 +154,7 @@ export function AppShell() {
   useNotesShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
-  // What was typed a moment ago is written before keeper quits.
+  // A quit asks about the files with unsaved text.
   useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();

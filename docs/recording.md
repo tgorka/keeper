@@ -72,6 +72,13 @@ numbering, so a recording made here opens there.
   finished segment that cannot take its name stays under its `.partial` one, and the
   message names it.
 - **A computer that sleeps** records nothing meanwhile, and the clock leaves it out.
+- **A stop by the system** (a signal, keeper's background service stopping, a session
+  that ends) finishes the recording as *Finish and save* does and asks nobody
+  (`docs/linux.md`). A person who quits keeper while it records is asked first.
+- **A file whose writer does not stop** within that time is left as it is, with the
+  manifest, and the next start of keeper finishes both. It finds every unfinished
+  recording by its own folder, also where another one is recorded into by then
+  (`unfinished-recordings/` in keeper's data directory lists them).
 - **A crash** (or a kill) costs the last two or three seconds: every segment is
   written through under its `.partial` name with its index renewed every two
   seconds, and the next start or launch finishes it or, if it holds no sound yet,

@@ -165,6 +165,7 @@ pub async fn recording_audio_start(
     let profile_id = start.profile_id.clone();
     let destination = ipc::off_async_runtime(move || drive_destination(&profile_id))
         .await?
+        .or_else(test_destination)
         .ok_or_else(|| refused("That drive is not on this device now. Choose another one."))?;
     let session = SessionStart {
         target: Some(RecordingTargetVm::AudioOnly),
@@ -182,6 +183,7 @@ pub async fn recording_audio_start(
         destination: Some(destination),
         audio_extension: "m4a",
         pause: None,
+        writers: None,
     };
     let status = begin(app, &state, telemetry.inner(), session).await?;
     remember_destination(&state, start.profile_id).await;
@@ -295,6 +297,12 @@ async fn begin(
     telemetry: &Arc<Telemetry>,
     mut session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
+    #[cfg(debug_assertions)]
+    if test_destination().is_some() {
+        let tone = Arc::new(keeper_recorder::recorder_linux::Tone);
+        let recorder = linux_recorder(tone, &mut session).await?;
+        return ipc::start_recording_session(app, state, telemetry, session, Arc::new(recorder));
+    }
     let recorder = linux_recorder(
         Arc::new(keeper_recorder::recorder_linux::Pulse),
         &mut session,
@@ -321,6 +329,7 @@ async fn linux_recorder(
     let (pause, requests) = PauseControl::new();
     session.audio_extension = format.extension();
     let recorder = LinuxAudioRecorder::new(server, format, requests, pause.loudness());
+    session.writers = Some(recorder.writers());
     session.pause = Some(pause);
     Ok(recorder)
 }
@@ -410,6 +419,25 @@ fn destinations() -> Vec<RecordingAudioDestinationVm> {
             })
         })
         .collect()
+}
+
+/// A debug build's seam (`keeperd/tests/shell_e2e/stop.rs`): the folder
+/// `KEEPER_TEST_RECORD_FOLDER` names takes the place of a drive, and a tone that of the
+/// microphone, so the end-to-end test records with no sound and no data of a person's. A
+/// release build has no such seam.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn test_destination() -> Option<RecordingDestination> {
+    Some(RecordingDestination {
+        root: std::env::var_os("KEEPER_TEST_RECORD_FOLDER")?.into(),
+        kind: keeper_core::vm::RecordingDestinationKind::Folder,
+        profile_id: None,
+        profile_name: None,
+    })
+}
+
+#[cfg(not(all(debug_assertions, target_os = "linux")))]
+fn test_destination() -> Option<RecordingDestination> {
+    None
 }
 
 /// The chosen drive's recordings folder, or `None` when this device holds it no more.
@@ -651,6 +679,7 @@ mod tests {
             destination: None,
             audio_extension: "m4a",
             pause: None,
+            writers: None,
         }
     }
 

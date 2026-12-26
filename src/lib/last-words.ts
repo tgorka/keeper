@@ -1,0 +1,56 @@
+/**
+ * keeper ends (`keeper/src/last_words.rs`): this page writes what still waits in it, the drafts of its
+ * chats and its notes, and says when it is done. Rust waits for that for a while.
+ *
+ * Where nobody is asked, the texts of files nobody saved are handed over beside it. None of the two waits
+ * for the other: a note that is slow keeps no text from the disk.
+ */
+import { draftsWritten, writeAllNow } from "@/lib/draft-writes";
+import { logFailure } from "@/lib/failure";
+import { windowEndFollow, windowEndKeep, windowEndSaid } from "@/lib/ipc/client";
+import type { EndingVm } from "@/lib/ipc/gen/EndingVm";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+
+const AGAIN_MS = 5_000;
+
+/** What others wrote in a live file is in the file's own document. */
+const unsaved = () =>
+  leafDraftsStore
+    .getState()
+    .listDrafts()
+    .filter(({ others }) => others !== true)
+    .map(({ domain, entryId, nodeId, name, draft, baseText }) => ({
+      domain,
+      entryId,
+      nodeId,
+      name,
+      text: draft,
+      baseText,
+    }));
+
+async function heard({ page, token, keep }: EndingVm) {
+  await Promise.allSettled([
+    writeAllNow().then(draftsWritten),
+    keep ? windowEndKeep(page, token, unsaved()) : null,
+  ]);
+  await windowEndSaid(page, token);
+}
+
+/** Answer keeper's word for as long as the page is there. */
+export function followEnd(): () => void {
+  let left = false;
+  let again: ReturnType<typeof setTimeout> | undefined;
+  const follow = () => {
+    windowEndFollow((word) => {
+      if (!left) heard(word).catch(logFailure("lastWords.heard"));
+    }).catch((error: unknown) => {
+      logFailure("lastWords.follow")(error);
+      if (!left) again = setTimeout(follow, AGAIN_MS);
+    });
+  };
+  follow();
+  return () => {
+    left = true;
+    clearTimeout(again);
+  };
+}
