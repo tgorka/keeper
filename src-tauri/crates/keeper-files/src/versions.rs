@@ -669,30 +669,49 @@ impl Files {
         // Another device may have marked it since it was asked: then the queue
         // keeps this as a put that landed, until the mark is off.
         if !matches!(self.unmark(&entry.id), Ok(Unmarked::Done)) {
-            let landed = Pending {
-                request_id,
+            self.keep_landed(
                 drive,
-                op: PendingOp::Replace {
+                PendingOp::Replace {
                     entry_id: entry.id.clone(),
                     expected_revision: present.to_owned(),
                     parent_id: entry.parent_id.clone(),
                     name: entry.name.clone(),
                 },
-                content_id: content_id.to_owned(),
-                size,
-                mtime_ms: Some(now),
-                body: None,
-                conflict_of: None,
-                recreates: false,
-                refused: None,
-                written: false,
-                landed: true,
-            };
-            let waiting = self.queue.load()?;
-            self.queue
-                .save(waiting.iter().chain(std::iter::once(&landed)))?;
+                request_id,
+                (content_id, size, Some(now)),
+            )?;
         }
         Ok(Restored::Restored)
+    }
+
+    /// Keep in the queue, as a put that landed, that a file got other bytes and
+    /// may have its mark: nothing is sent any more, and every flush asks for the
+    /// mark until it is off. The bytes are their content id, size and time. The
+    /// caller holds the queue's lock.
+    pub(crate) fn keep_landed(
+        &self,
+        drive: String,
+        op: PendingOp,
+        request_id: String,
+        (content_id, size, mtime_ms): (&str, u64, Option<i64>),
+    ) -> Result<(), FilesError> {
+        let landed = Pending {
+            request_id,
+            drive,
+            op,
+            content_id: content_id.to_owned(),
+            size,
+            mtime_ms,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: true,
+        };
+        let waiting = self.queue.load()?;
+        self.queue
+            .save(waiting.iter().chain(std::iter::once(&landed)))
     }
 }
 

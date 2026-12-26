@@ -12,6 +12,7 @@ use keeper_accounts_api::Role;
 use keeper_files::local::Probes;
 use keeper_files::writeback::WriteBack;
 use keeper_files::{Copied, Files, FilesError, Layout, Restored, Target};
+use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::OriginClass;
 use keeper_files_api::versions::{FileVersion, VersionChange};
 use keeper_folder::platform::OpenFileState;
@@ -531,6 +532,110 @@ fn a_mark_set_meanwhile_is_taken_away_later() {
     assert!(dev.files.pending().expect("queue").is_empty());
     assert_eq!(world.server.events().len(), events);
     assert_eq!(world.holds(&id), b"one");
+}
+
+/// The event that gave file `id` its newest version.
+fn newest_event(dev: &Device, id: &str) -> String {
+    versions(dev, id)[0].event_id.clone()
+}
+
+/// D-59: a reversal gives older bytes too, so the mark goes first, and nothing is
+/// written while it stays.
+#[test]
+fn the_mark_of_a_persons_own_text_goes_before_a_reversal() {
+    for (stays, waits) in [
+        (MarkStays::Waiting, true),
+        (MarkStays::Refused("The graph is closed.".to_owned()), false),
+    ] {
+        let world = World::new();
+        let id = world.file("Idea.md", &[b"one", b"two"]);
+        let marks = Arc::new(Marks(stays, AtomicBool::new(false)));
+        let dev = device_with(&world, Some(marks));
+        let event = newest_event(&dev, &id);
+        let events = world.server.events().len();
+        match dev.files.reverse(&event).expect_err("marked") {
+            FilesError::Offline(_) => assert!(waits),
+            FilesError::Marked(why) => {
+                assert!(!waits);
+                assert_eq!(why, "The graph is closed.");
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(world.server.events().len(), events, "nothing was sent");
+        assert_eq!(world.holds(&id), b"two");
+        dev.files.reverse(&event).expect("reversed");
+        assert_eq!(world.holds(&id), b"one");
+    }
+}
+
+/// A mark that comes with the reversal is kept at until it is off, with nothing
+/// more sent.
+#[test]
+fn a_mark_set_during_a_reversal_is_taken_away_later() {
+    /// Off at the first asking, there at the second, off from then on.
+    struct Late(AtomicI64);
+    impl WrittenMarks for Late {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                1 => Err(MarkStays::Waiting),
+                _ => Ok(()),
+            }
+        }
+    }
+    let world = World::new();
+    let id = world.file("Idea.md", &[b"one", b"two"]);
+    let dev = device_with(&world, Some(Arc::new(Late(AtomicI64::new(0)))));
+    dev.files
+        .reverse(&newest_event(&dev, &id))
+        .expect("reversed");
+    assert_eq!(world.holds(&id), b"one");
+    let waiting = dev.files.pending().expect("queue");
+    assert!(waiting.len() == 1 && waiting[0].landed, "{waiting:?}");
+    let events = world.server.events().len();
+    dev.files.flush().expect("flush");
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events);
+    assert_eq!(world.holds(&id), b"one");
+}
+
+/// No mark is asked for where no bytes change, nor where the server refuses the
+/// reversal as it stands.
+#[test]
+fn a_reversal_takes_no_mark_without_need() {
+    /// Every asking is counted.
+    struct Counted(AtomicI64);
+    impl WrittenMarks for Counted {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let world = World::new();
+    let id = world.file("Idea.md", &[b"one", b"two"]);
+    let marks = Arc::new(Counted(AtomicI64::new(0)));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    let old = newest_event(&dev, &id);
+    world.save("ana", &id, b"three");
+    match dev.files.reverse(&old).expect_err("it changed since") {
+        FilesError::Refused { code, .. } => assert_eq!(code, Code::Conflict),
+        other => panic!("{other}"),
+    }
+    assert_eq!(world.holds(&id), b"three");
+    let folder = world.server.mkdir("ana", &world.root, "Docs");
+    world.server.move_entry("ana", &id, &folder, "Idea.md");
+    let moved = world.server.events().last().expect("the move").0.id.clone();
+    dev.files.reverse(&moved).expect("moved back");
+    world.server.delete_entry("ana", &id);
+    let deleted = world
+        .server
+        .events()
+        .last()
+        .expect("the delete")
+        .0
+        .id
+        .clone();
+    dev.files.reverse(&deleted).expect("restored");
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
 }
 
 // ── names, and a copy (graph-modules E09 S3) ───────────────────────────

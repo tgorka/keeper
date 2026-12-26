@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use keeper_files_api::history::{HistoryFilter, HistoryPage, HistoryParams, LIMIT_MAX};
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
 use keeper_files_api::refusal::Code;
-use keeper_files_api::reversal::Preview;
+use keeper_files_api::reversal::{Preview, PreviewStatus};
 use keeper_files_api::review::{
     DecideItem, DecideReceipt, ProposalsPage, ProposedDetail, UnreviewedPage, PAGE_MAX,
 };
@@ -625,13 +625,84 @@ impl Files {
             .map_err(|error| FilesError::Row(format!("files.preview_reversal: {error}")))
     }
 
-    /// Reverse `event_id` through `files.reverse`.
+    /// Reverse `event_id` through `files.reverse`. A file that gets other bytes
+    /// by it loses the mark that its text is its person's own, before they go
+    /// and once more after, as in [`Files::restore`]; nothing is sent while one
+    /// stays.
+    ///
+    /// # Errors
+    /// The server's refusal; [`FilesError::Marked`] when a mark stays,
+    /// [`FilesError::Offline`] when nobody could tell or the server was not
+    /// reached, and [`FilesError::Unanswered`] when it may have been done.
     pub fn reverse(&self, event_id: &str) -> Result<Committed, FilesError> {
-        self.reverse_as(event_id, &ulid::Ulid::new().to_string())
+        let _queue_guard = self.lock_queue();
+        // What the server would write says which files get other bytes.
+        let preview = self.preview_reversal(event_id)?;
+        let given: Vec<&WireOp> = preview
+            .plan
+            .iter()
+            .filter(|op| matches!(op, WireOp::Replace { .. }))
+            .collect();
+        if !given.is_empty() && preview.status != PreviewStatus::Ready {
+            // Refused as it stands, so no mark is taken for it. It is not sent
+            // either: were it accepted by now, the bytes would go under the mark.
+            return Err(FilesError::Refused {
+                code: preview.code.unwrap_or(Code::InvalidChange),
+                detail: preview.detail,
+            });
+        }
+        for op in &given {
+            if !self.take_mark(op.id())? {
+                return Err(FilesError::Offline(
+                    "files.reverse: the note's mark could not be asked about".to_owned(),
+                ));
+            }
+        }
+        let done = self.reverse_as(event_id, &ulid::Ulid::new().to_string())?;
+        for op in given {
+            let WireOp::Replace {
+                id,
+                expected_revision,
+                content_id,
+                size,
+                mtime_ms,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            // Another device may have marked it since it was asked.
+            if matches!(self.take_mark(id), Ok(true)) {
+                continue;
+            }
+            let (drive, parent_id, name) = match self.entry(id).ok().flatten() {
+                Some(entry) => {
+                    let drive = self
+                        .path_of(&entry)
+                        .map(|(drive, _)| drive)
+                        .unwrap_or_default();
+                    (drive, entry.parent_id, entry.name)
+                }
+                None => (String::new(), String::new(), id.clone()),
+            };
+            self.keep_landed(
+                drive,
+                PendingOp::Replace {
+                    entry_id: id.clone(),
+                    expected_revision: expected_revision.clone(),
+                    parent_id,
+                    name,
+                },
+                ulid::Ulid::new().to_string(),
+                (content_id, *size, *mtime_ms),
+            )?;
+        }
+        Ok(done)
     }
 
     /// [`Files::reverse`] under a request id of the caller's (a ULID): sent again
     /// under the same one it is answered from its receipt and done once.
+    /// Marks are the caller's to take ([`Files::take_mark`]).
     ///
     /// # Errors
     /// As [`Files::reverse`].
