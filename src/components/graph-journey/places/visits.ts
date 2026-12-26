@@ -43,6 +43,8 @@ export interface KeptRow {
 /** A file open on the stone, and the question of the answer it stands over. */
 export interface KeptFile extends KeptOpenLeaf {
   over: SearchQuestion | null;
+  /** Its row in the list under it. */
+  row: string | null;
 }
 
 export interface Visit {

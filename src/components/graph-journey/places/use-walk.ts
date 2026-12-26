@@ -95,8 +95,11 @@ export interface Walk {
   backTo: Stand["at"] | null;
   /** The row or the stone the person came back to, until they choose something else. */
   returnedTo: string | null;
-  /** The person goes on from here, through a row or a stone when they left by one. */
-  leave(through?: string | null): void;
+  /**
+   * The person goes on from here, through a row or a stone when they left by one. `row` is the one that is
+   * picked there from now on, as the row of a file that was opened by its arrow.
+   */
+  leave(through?: string | null, row?: KeptRow): void;
   /**
    * An answer came to stand where they were, asked in the bar: what stood under it is what Back
    * returns to.
@@ -335,8 +338,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
   }, [at, client, capture]);
 
   const actions = useMemo(() => {
-    const leave = (through: string | null = null) => {
-      const from = capture(through);
+    const leave = (through: string | null = null, row?: KeptRow) => {
+      const here = capture(through);
+      const from = here !== null && row !== undefined ? { ...here, row } : here;
       landing.current = null;
       turn.current += 1;
       came.current = "going";
