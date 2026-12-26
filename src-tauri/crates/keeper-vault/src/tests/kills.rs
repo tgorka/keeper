@@ -26,6 +26,7 @@ fn at_every_step(base: &Snapshot, platform: Platform, act: Act, check: impl Fn(&
     result.unwrap();
     let steps = world.steps();
     assert!(steps >= 6, "{steps}");
+    assert!(world.is_kept());
     check(&World::of(&world.snapshot()));
 
     let mut left = 0;

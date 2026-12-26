@@ -141,6 +141,12 @@ impl World {
         })
     }
 
+    /// What was reported as done is on the disk: a power cut now takes nothing
+    /// back.
+    pub(super) fn is_kept(&self) -> bool {
+        self.endings() == BTreeSet::from([self.snapshot()])
+    }
+
     /// Everything a new process could find after this one ended here: what was
     /// done (a kill), and whatever a power cut leaves. Each change of a name
     /// since the last sync of its folder may have arrived or not, and a file

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::secret::WayIn;
 use crate::{
-    judge, FormatError, Grant, GrantKey, HardwareRequest, Kind, LatchFound, Limits, Moment,
+    judge, Folder, FormatError, Grant, GrantKey, HardwareRequest, Kind, LatchFound, Limits, Moment,
     Platform, Protection, Standing, Times, Vault, VaultError, Wish,
 };
 
@@ -571,4 +571,82 @@ fn a_new_root_can_stand_beside_the_present_one() {
         .unwrap();
     let refusal = refused(staging.write_new_root(new));
     assert!(matches!(refusal, VaultError::AlreadyProtected));
+}
+
+/// A disk that gives back other bytes than were written.
+struct Lying(super::disk::Sim);
+
+impl Folder for Lying {
+    type New = usize;
+
+    fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        self.0.names()
+    }
+
+    fn read(&self, name: &str, most: usize) -> std::io::Result<Option<Vec<u8>>> {
+        let mut read = self.0.read(name, most)?;
+        if let Some(last) = read.as_mut().and_then(|bytes| bytes.last_mut()) {
+            *last ^= u8::from(name.ends_with(".new"));
+        }
+        Ok(read)
+    }
+
+    fn create(&self, name: &str) -> std::io::Result<usize> {
+        self.0.create(name)
+    }
+
+    fn write(&self, new: &mut usize, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.write(new, bytes)
+    }
+
+    fn sync(&self, new: usize) -> std::io::Result<()> {
+        self.0.sync(new)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn remove(&self, name: &str) -> std::io::Result<bool> {
+        self.0.remove(name)
+    }
+
+    fn sync_folder(&self) -> std::io::Result<()> {
+        self.0.sync_folder()
+    }
+}
+
+/// Paragraph 21: what was written is read again and opened before it takes the
+/// place of what stands.
+#[test]
+fn what_does_not_read_back_and_open_takes_nobodys_place() {
+    let (world, protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let before = world.snapshot();
+    let [envelopes, latches] = world.folders();
+    let mut lying = Protection::with_random(Platform::Linux, Lying(envelopes), latches, Dice(2));
+    let tighter = Limits {
+        idle_s: 60,
+        hard_s: 3_600,
+    };
+    let refusal = refused(lying.set_limits(&mut vault, tighter, None));
+    assert!(matches!(refusal, VaultError::Io(_)));
+    assert_eq!((vault.seq(), world.snapshot()), (1, before.clone()));
+
+    // An envelope whose new way in does not open with the key that came back:
+    // under another key, or in another slot than the one that was added.
+    let next = vault.next(&vault.envelope.slots, vault.policy()).unwrap();
+    let (_, first) = vault.envelope().ways().next().unwrap();
+    let (_, last) = vault.envelope().ways().nth(1).unwrap();
+    let (right, wrong) = (entry(4), entry(6));
+    for fresh in [(first, &wrong), (last, &right)] {
+        let fresh = [(fresh.0, &WayIn::Entry(fresh.1))];
+        let refusal = refused(protection.write_envelope(&next, &vault.root, &fresh, true));
+        assert!(matches!(refusal, VaultError::Io(_)));
+        assert_eq!(world.snapshot(), before);
+    }
+    let fresh = [(first, &WayIn::Entry(&right))];
+    protection
+        .write_envelope(&next, &vault.root, &fresh, true)
+        .unwrap();
 }

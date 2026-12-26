@@ -700,7 +700,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         Ok(unlocked(vault, LatchFound::Fitting))
     }
 
-    fn write_envelope(
+    pub(crate) fn write_envelope(
         &self,
         next: &Envelope,
         root: &Secret,

@@ -63,6 +63,7 @@ fn a_file_is_absent_open_or_closed() {
     assert_ne!(world.snapshot()[0], on_disk);
 
     assert!(files.remove(file, &key, name).unwrap());
+    assert!(world.is_kept());
     assert!(!files.remove(file, &key, name).unwrap());
     assert_eq!(answer(files.read(file, &key, name)), Ok(None));
 }
@@ -239,8 +240,11 @@ fn a_write_ended_anywhere_leaves_the_old_content_or_the_new() {
             let result = files(&world).write(file, &key, name, b"the new one, and longer");
             (world, result)
         };
-        let steps = run(usize::MAX, Trouble::Kill).0.steps();
+        let (world, result) = run(usize::MAX, Trouble::Kill);
+        result.unwrap();
+        let steps = world.steps();
         assert_eq!(steps, 6);
+        assert!(world.is_kept());
         for step in 0..steps {
             for trouble in [Trouble::Kill, Trouble::NoSpace] {
                 let (world, result) = run(step, trouble);
