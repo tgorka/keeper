@@ -15,6 +15,9 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/stores.rs"]
+mod stores;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -893,6 +896,47 @@ fn paired(home: &Home, values: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     )
     .unwrap();
     (replica, secrets)
+}
+
+/// Include a real paired replica, a query and the socket while it is live,
+/// then check again after the stores have closed.
+#[test]
+fn store_manifest_covers_a_paired_daemon() {
+    let home = Home::new();
+    let (_, secrets) = paired(&home, &[]);
+    let mut daemon = Keeperd::ready(Keeperd::spawn_vars(
+        &home,
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+    ));
+    holds_tgdrive(&daemon);
+    let (code, _, raw) = home.cli(&["app", "health"]);
+    assert_eq!(code, Some(0), "{raw}");
+    stores::check(&home.data());
+    assert!(daemon.terminate().success());
+    stores::check(&home.data());
+}
+
+#[test]
+fn store_manifest_rejects_unknown_siblings() {
+    for (path, dir) in [
+        ("extra", true),
+        ("hq/servers/one/drive/new.db", false),
+        ("wire/new.db-wal", false),
+        ("hq/servers/one/drive/person.files/other", true),
+    ] {
+        assert!(!stores::named(path, dir), "{path}");
+    }
+    for path in [
+        "accounts/one/sdk/store",
+        "hq/servers/one/drive/person.files/live-drafts/draft-1.json",
+        "hq/servers/one/drive/person.files/live-drafts/draft.copy",
+        "hq/servers/one/drive/person.files/live-drafts/draft.words",
+        "hq/servers/one/drive/person.sqlite-wal",
+        "hq/servers/one/drive/person.files/files.sqlite-shm",
+        "wire/state.db-journal",
+    ] {
+        assert!(stores::named(path, false), "{path}");
+    }
 }
 
 /// Whether process `pid` holds `path` open (Linux: `/proc/<pid>/fd`).
