@@ -263,7 +263,7 @@ function connection(device: DeviceSourceVm, nowMs: number): Fact | null {
   return {
     ...base,
     title,
-    short: when === null ? title : `${cut ? title : "Disconnected on purpose"}, in reach ${when}`,
+    short: when === null ? title : `${cut ? title : "Let go on purpose"}, in reach ${when}`,
     detail: when === null ? `${why}, to save its battery` : `In reach ${when}. ${why}`,
   };
 }

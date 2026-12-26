@@ -45,7 +45,7 @@
  */
 import { AudioLines, MoreHorizontal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RecordingRow } from "@/components/recordings/recording-row";
+import { RECORDINGS_ROW_LOCAL_LABEL, RecordingRow } from "@/components/recordings/recording-row";
 import {
   type RecordingsEmptyKind,
   RecordingsEmptyState,
@@ -104,7 +104,7 @@ export const RECORDINGS_PANE_TITLE = "Recordings";
 
 /** The one honest sentence under the heading: what this searches, and where. */
 export const RECORDINGS_PANE_SUBTITLE =
-  "Every session you have recorded on this Mac, searchable offline.";
+  "Every session you have recorded on this device, searchable offline.";
 
 /** The accessible name of the result list (distinct from the pane's own name). */
 export const RECORDINGS_LIST_LABEL = "Recording sessions";
@@ -136,7 +136,7 @@ export const RECORDINGS_COUNT_SLOT = "recordings-count";
  * so the filter and the row's glyph cannot describe the same state differently.
  */
 const DURABILITY_CHOICES: { value: string; label: string }[] = [
-  { value: "local", label: "on this Mac" },
+  { value: "local", label: RECORDINGS_ROW_LOCAL_LABEL },
   { value: "committed", label: "committed" },
   { value: "pushed", label: "on the drive" },
   { value: "verified", label: "verified" },

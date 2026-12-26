@@ -63,7 +63,10 @@ export interface Found {
   joined: PageElement | null;
 }
 
-/** What a text box leaves behind when it moves to another band: letters typed there meanwhile land in it. */
+/**
+ * What a text box leaves behind when it goes from its line: letters typed there meanwhile land in it. They are part of the box
+ * wherever that is now; where there is no such box any more, the husk is one itself, with the look and place it still has.
+ */
 export interface Husk {
   readonly t: "husk";
   readonly from: number;
@@ -75,6 +78,10 @@ export interface Husk {
   /** The letters that landed in it: they are part of the box's words, behind its own. */
   readonly html: string;
   readonly words: readonly Range[];
+  /** The box it is while there is no other of its id, and the same as on the page, as {@link Found} has them. */
+  readonly element: TextElement;
+  placed: PageElement | null;
+  joined: PageElement | null;
 }
 
 interface Mark {
@@ -527,7 +534,7 @@ const STROKE_WORDS: ReadonlySet<string> = new Set([
   "shape",
   ...WIDTH_CLASSES.map((width) => `w${width}`),
 ]);
-const TEXT_WORDS: ReadonlySet<string> = new Set(["t", "small", "body", "large"]);
+const TEXT_WORDS: ReadonlySet<string> = new Set(["t", "u", "v", "small", "body", "large"]);
 
 function found(
   element: PageElement,
@@ -628,6 +635,33 @@ function foundImage(tag: Tag, id: string, from: number): Found | null {
   return found(element, { ink: null, data: tag.data() }, from, tag.to);
 }
 
+/** Where a box stands of which nothing says it: at the left margin, as wide as a new one. */
+const NO_PLACE = "left:60px;top:0px;width:480px";
+
+/** The box that attributes tell of, and a foreign ink name among them. */
+function boxOf(
+  look: ReadonlyMap<string, string>,
+  id: string,
+  html: string,
+): { readonly element: TextElement; readonly ink: string | null } {
+  const names = (look.get("class") ?? "").split(" ");
+  const style = look.get("style") ?? NO_PLACE;
+  const { ink, foreign } = inkOf(names, TEXT_WORDS);
+  const element: TextElement = {
+    type: "text",
+    id,
+    rev: revision(look.get("data-r")),
+    band: "",
+    x: units(measure(style, "left"), 4),
+    y: units(measure(style, "top"), 6),
+    w: Math.max(1, units(measure(style, "width"), 4)),
+    ink,
+    size: names.includes("small") ? "small" : names.includes("large") ? "large" : "body",
+    html,
+  };
+  return { element, ink: foreign };
+}
+
 function foundText(
   text: string,
   tag: Tag,
@@ -650,8 +684,14 @@ function foundText(
   // away, it is gone from here; otherwise the higher revision counts, then the first, as in a browser.
   const looks = tag.sets();
   const kinds = looks.map((look) => look.get("class")?.[0]);
-  if (kinds.includes("u"))
-    return { t: "husk", from, to, id, lineId, attributes, foreign, html, words };
+  const husk = kinds.indexOf("u");
+  if (husk >= 0) {
+    const { element, ink } = boxOf(looks[husk], id, html);
+    const data = tag.data();
+    if (ink !== null || data !== "") unmodelled.set(element, { ink, data });
+    const rest = { attributes, foreign, html, words, element, placed: null, joined: null };
+    return { t: "husk", from, to, id, lineId, ...rest };
+  }
   const copy = !kinds.includes("t");
   let best: ReadonlyMap<string, string> | null = null;
   looks.forEach((look, i) => {
@@ -659,23 +699,8 @@ function foundText(
     if (best === null || revision(look.get("data-r")) > revision(best.get("data-r"))) best = look;
   });
   if (best === null) return null;
-  const chosen: ReadonlyMap<string, string> = best;
-  const names = (chosen.get("class") ?? "").split(" ");
-  const style = chosen.get("style") ?? "";
-  const { ink, foreign: unknownInk } = inkOf(names, TEXT_WORDS);
-  const element: TextElement = {
-    type: "text",
-    id,
-    rev: revision(chosen.get("data-r")),
-    band: "",
-    x: units(measure(style, "left"), 4),
-    y: units(measure(style, "top"), 6),
-    w: Math.max(1, units(measure(style, "width"), 4)),
-    ink,
-    size: names.includes("small") ? "small" : names.includes("large") ? "large" : "body",
-    html,
-  };
-  return found(element, { ink: unknownInk, data: tag.data() }, from, to, {
+  const { element, ink } = boxOf(best, id, html);
+  return found(element, { ink, data: tag.data() }, from, to, {
     attributes,
     foreign,
     words,
@@ -747,7 +772,7 @@ export function writeAttributes(element: TextElement): string {
   return ` class="${names.join(" ")}"${revText(element.rev)} style="left:${tenth(element.x)}px;top:${tenth(element.y)}px;width:${tenth(element.w)}px"${extra?.data ?? ""}`;
 }
 
-/** Attributes of a box that has moved to another band: letters typed in the old place still land in it. */
+/** Attributes of a box that has moved to another band: letters typed in the old place still land in it ({@link Husk}). */
 export const HUSK = ' class="u"';
 /** Attributes of an older copy of a box: not shown, but its words count. */
 export const COPY = ' class="v"';
@@ -845,11 +870,35 @@ function inDrawingOrder(all: readonly PageElement[]): Map<string, PageElement> {
   return out;
 }
 
+/** A husk with letters in it, and the band it lies in. */
+interface Fallen {
+  readonly token: Husk;
+  readonly home: string;
+}
+
+/** Husks whose box is gone: each is one now, the first of several lines of one id, and holds the letters of all of them. */
+function loneHusks(
+  husks: ReadonlyMap<string, readonly Fallen[]>,
+  boxes: ReadonlyMap<string, unknown>,
+  top: string,
+  width: number,
+): PageElement[] {
+  return [...husks].flatMap(([id, [first, ...others]]) => {
+    if (boxes.has(id)) return [];
+    // What stands above the first band is counted there, as elements are.
+    const home = first.home === NO_BAND ? top : first.home;
+    const typed = others.map(({ token }) => token.html);
+    const html = typed.length > 0 ? joinWords(first.token.html, [], typed) : null;
+    return [place(first.token, home, html, width)];
+  });
+}
+
 /** Of several lines with one id one counts: the higher revision, then the later. A box keeps the words of all. */
 function settleCopies(
   tokens: readonly Found[],
   homes: readonly string[],
-  husks: ReadonlyMap<string, readonly string[]>,
+  husks: ReadonlyMap<string, readonly Fallen[]>,
+  top: string,
   width: number,
 ): PageElement[] {
   const all = new Map<string, number[]>();
@@ -864,9 +913,9 @@ function settleCopies(
     at: copies.reduce((best, i) => (ahead(tokens[best], tokens[i]) ? best : i)),
   }));
   winners.sort((a, b) => a.at - b.at);
-  return winners.map(({ copies, at }) => {
+  const boxes = winners.map(({ copies, at }) => {
     const token = tokens[at];
-    const typed = husks.get(token.id) ?? [];
+    const typed = (husks.get(token.id) ?? []).map((husk) => husk.token.html);
     let html: string | null = null;
     if (token.element.type === "text" && (copies.length > 1 || typed.length > 0)) {
       const others = copies.flatMap((i) => {
@@ -877,6 +926,7 @@ function settleCopies(
     }
     return place(token, homes[at], html, width);
   });
+  return [...boxes, ...loneHusks(husks, all, top, width)];
 }
 
 /** Puts the lines together to a page. `previous` lends its objects wherever nothing changed. */
@@ -887,7 +937,7 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   const bandIds = new Map<string, number>();
   const tokens: Found[] = [];
   const homes: string[] = [];
-  let husks: Map<string, string[]> | null = null;
+  let husks: Map<string, Fallen[]> | null = null;
   let band = NO_BAND;
   let early = false;
   let unread: Set<string> | null = null;
@@ -908,7 +958,7 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
       } else if (token.t === "husk") {
         if (token.html !== "") {
           husks ??= new Map();
-          husks.set(token.id, [...(husks.get(token.id) ?? []), token.html]);
+          husks.set(token.id, [...(husks.get(token.id) ?? []), { token, home: band }]);
         }
       } else if (token.t === "title") {
         title ??= token.value;
@@ -929,7 +979,9 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   // Nearly every page has each element once; only then is one map enough.
   let elements = inDrawingOrder(tokens.map((token, i) => place(token, homes[i], null, meta.width)));
   if (elements.size < tokens.length || husks !== null) {
-    elements = inDrawingOrder(settleCopies(tokens, homes, husks ?? new Map(), meta.width));
+    elements = inDrawingOrder(
+      settleCopies(tokens, homes, husks ?? new Map(), bands[0].id, meta.width),
+    );
   }
   const sameBands =
     previous !== null &&
@@ -1015,7 +1067,7 @@ export function joinWords(
   return sanitizeHtml(all.map((it) => it.letter).join(""));
 }
 
-function place(token: Found, band: string, html: string | null, width: number): PageElement {
+function place(token: Found | Husk, band: string, html: string | null, width: number): PageElement {
   const { element } = token;
   // Whatever a merge made of the number: the element stays where a person can find it.
   const x = Math.min(element.x, width - 10);

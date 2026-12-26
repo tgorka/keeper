@@ -14,6 +14,7 @@ import {
   Moon,
   Pin,
   SquareArrowOutUpRight,
+  Waves,
   Workflow,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
@@ -32,7 +33,7 @@ import {
   type SavedNodeResolution,
 } from "@/lib/places/companion-saved";
 import { ONE_AT_A_TIME, saveConversation, useCompanion } from "@/lib/stores/companion";
-import { PLACE_WORDS, useOtherPlace } from "@/lib/stores/companion-inside";
+import { type CompanionWhere, PLACE_WORDS, useOtherPlaces } from "@/lib/stores/companion-inside";
 import {
   clearPinnedConversation,
   pinConversation,
@@ -113,6 +114,12 @@ function Act({
   );
 }
 
+const ELSEWHERE: Record<CompanionWhere, LucideIcon> = {
+  stone: Waves,
+  here: Maximize2,
+  window: SquareArrowOutUpRight,
+};
+
 const Label = ({ children }: { children: ReactNode }) => (
   <h4 className="px-2.5 pt-3 pb-1 font-medium text-meta text-muted-foreground uppercase tracking-[0.08em]">
     {children}
@@ -161,7 +168,7 @@ export function ThreadDetails({
   /** The companion answers: only then can anything be changed in it. */
   live: boolean;
 }) {
-  const other = useOtherPlace();
+  const others = useOtherPlaces();
   const pinned = usePinnedCompanion((s) => s.pinned);
   const off = useCompanion((s) => s.acting.includes(row.id));
   const saves = useCompanion((s) => s.status?.history !== "not_chosen");
@@ -212,14 +219,15 @@ export function ThreadDetails({
             label="Open conversation"
             onPress={() => open({ threadId: row.id })}
           />
-          {other !== null && (
+          {others.map((other) => (
             <Act
-              id="elsewhere"
-              icon={other === "here" ? Maximize2 : SquareArrowOutUpRight}
+              key={other}
+              id={`elsewhere-${other}`}
+              icon={ELSEWHERE[other]}
               label={PLACE_WORDS[other]}
               onPress={() => open({ threadId: row.id }, { where: other })}
             />
-          )}
+          ))}
         </>
       )}
       {row.saved !== null && (

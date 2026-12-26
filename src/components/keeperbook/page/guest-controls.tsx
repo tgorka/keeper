@@ -4,7 +4,8 @@ import type { FileControl } from "@/lib/viewers/file-frame";
 import { Icon } from "./icons";
 import type { MoreActs } from "./more-panel";
 import type { PageMenu } from "./page-header";
-import { PEN_ONLY, PEN_ONLY_WORDS } from "./rail";
+import { PEN_ONLY } from "./pen-panel";
+import { PEN_ONLY_WORDS } from "./rail";
 import { canZoom } from "./zoom-strip";
 
 type OpenMenu = (menu: PageMenu, button: HTMLElement) => void;

@@ -4,6 +4,8 @@ import { logFailure } from "@/lib/failure";
 import { type ShelfError, ShelfFailure } from "@/lib/keeperbook/shelf";
 import type { PageSaveState } from "@/lib/keeperbook/types";
 
+export { titleMatches } from "@/lib/notes/one/search";
+
 export const NO_PAGES = "No pages yet. Choose New page to start writing.";
 export const NO_NOTES_FOUND = "No notes found.";
 export const NO_DRIVE = "Choose a drive to start writing.";
@@ -56,18 +58,3 @@ export const PAGE_STATES: Readonly<
 };
 /** The same of a page the drive does not have while its server does not answer. */
 export const PAGE_OFFLINE = { lamp: "idle", words: "Offline · Saved on this device" } as const;
-
-const plain = (text: string) =>
-  text
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .toLowerCase()
-    .replace(/ł/g, "l");
-
-/** Whether every word of `query` stands in `title`; accents and capitals do not matter. */
-export function titleMatches(title: string, query: string): boolean {
-  const within = plain(title);
-  return plain(query)
-    .split(/\s+/)
-    .every((word) => within.includes(word));
-}

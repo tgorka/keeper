@@ -111,9 +111,6 @@ const WITHHELD: &str = r#"(() => {
   };
 })();"#;
 
-/// Stands for every host in [`Refused`]: no address has an empty one.
-const EVERY_HOST: &str = "";
-
 /// Where the page is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stands {
@@ -1226,16 +1223,14 @@ impl Held {
         });
     }
 
-    /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago. After a no to what the page asked by
-    /// itself, it may ask about no host at all for that long, until the person
-    /// `clicked` something in it again. None of a page they do not see.
+    /// Ask the person about `to`: one question at a time, none that waits
+    /// after a no ([`Refused::waits`]), and none of a page they do not see.
     fn ask_person(self: &Rc<Self>, to: &Url, clicked: bool) {
         let host = clicks::host(to);
-        let waits = {
-            let (mut refused, now) = (self.refused.borrow_mut(), Instant::now());
-            refused.holds(&host, now) || (!clicked && refused.holds(EVERY_HOST, now))
-        };
+        let waits = self
+            .refused
+            .borrow_mut()
+            .waits(&host, clicked, Instant::now());
         if self.asking.get() || waits || !self.seen() {
             return;
         }
@@ -1250,11 +1245,9 @@ impl Held {
                 if yes {
                     held.browser(&to);
                 } else {
-                    let (mut refused, now) = (held.refused.borrow_mut(), Instant::now());
-                    refused.add(clicks::host(&to), now);
-                    if !clicked {
-                        refused.add(EVERY_HOST.to_owned(), now);
-                    }
+                    held.refused
+                        .borrow_mut()
+                        .said_no(clicks::host(&to), clicked, Instant::now());
                 }
             },
         );

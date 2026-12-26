@@ -23,6 +23,7 @@ import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP } from "@/lib/bridges";
 import { iconFor } from "@/lib/contributions/icons";
 import type { CapabilitiesVm, ShellRegistryVm } from "@/lib/ipc/client";
 import { phoneRoutesView } from "@/lib/phone-surfaces";
+import { useRoomOnStone } from "@/lib/room/ground";
 import { useShellOffline } from "@/lib/stores/account-status";
 import { useWorstBridgeHealth } from "@/lib/stores/bridge-health";
 import {
@@ -206,6 +207,7 @@ export function SidebarPane({ collapsed, onToggleFold, fills = false }: SidebarP
   // Inbox, "Archive" to the Archive window, "Bridges" to the Bridges surface.
   // Reflected as `aria-current` + accent styling.
   const primaryView = usePrimaryView();
+  const roomOnStone = useRoomOnStone();
   // The sidebar Bridges health roll-up (Story 6.5): the single worst state across
   // every monitored bridge session, rolled up from the Rust-authoritative
   // bridge-health store. `null` when nothing is monitored (no dot).
@@ -269,7 +271,7 @@ export function SidebarPane({ collapsed, onToggleFold, fills = false }: SidebarP
       // the footer and the offline pill below it are outside what the fold
       // hides. {@link SIDEBAR_TITLE} is what the surface calls itself.
       aria-label="Views"
-      data-river-menu={primaryView === RIVER_VIEW ? "" : undefined}
+      data-river-menu={primaryView === RIVER_VIEW || roomOnStone ? "" : undefined}
       data-companion-menu={primaryView === COMPANION_VIEW ? "" : undefined}
       data-fold-strip={collapsed ? FOLD_STRIP_SLOT : undefined}
       className={cn(

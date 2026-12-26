@@ -209,7 +209,7 @@ describe("RecordingRow", () => {
         screen.getByText(`${moment} · 1:00 · ${RECORDINGS_ON_SERVER_LABEL} · Omi · from omi-cloud`),
       ).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: /Play/ })).toBeNull();
-      // Nor does it say "on this Mac" of bytes that are not.
+      // Nor does it say "on this device" of bytes that are not.
       expect(screen.queryByTestId(RECORDINGS_ROW_DURABILITY_TESTID)).toBeNull();
     });
   });

@@ -63,7 +63,7 @@ fn s1194_ac4_archive_db_lists_a_session_on_a_second_device_with_default_pins_onl
         pts_start: None,
         pts_end: None,
     });
-    manifest.set_status(ManifestStatus::Finalized);
+    manifest.status = ManifestStatus::Finalized;
     manifest.set_ended_at("2026-12-01T10:15:00Z".to_owned());
     manifest.write().expect("write finalized manifest");
 

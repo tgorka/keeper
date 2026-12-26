@@ -7,4 +7,9 @@ export type EngineStamp = { asr: string, diarizer: string,
 /**
  * The embedding model id speaker embeddings (and bank matches) belong to.
  */
-embedding: string, };
+embedding: string, 
+/**
+ * The program that wrote it, where that is not keeper itself: a text of a weak
+ * version can then be found and heard again.
+ */
+program?: string, };

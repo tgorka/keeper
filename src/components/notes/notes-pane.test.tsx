@@ -377,6 +377,7 @@ import {
   notesHideServiceFilesSet,
   notesSubscribeChanges,
 } from "@/lib/ipc/client";
+import { PaneWidthContext } from "@/lib/room/pane-width";
 import { COLUMN_FOLD_COOKIE, resetColumnFoldForTest } from "@/lib/stores/column-fold";
 import { notesFiltersStore, resetNotesFiltersStoreForTest } from "@/lib/stores/notes-filters";
 import { notesListStore, resetNotesListStoreForTest } from "@/lib/stores/notes-list";
@@ -580,6 +581,23 @@ describe("NotesPane rail fold", () => {
 describe("NotesPane columns", () => {
   const railFold = `${COLUMN_COLLAPSE_PREFIX} ${SURFACE_COLUMNS["notes-rail"].label}`;
   const listFold = `${COLUMN_COLLAPSE_PREFIX} ${SURFACE_COLUMNS["notes-list"].label}`;
+
+  it("stands in a narrow box of its own with the rail put away", async () => {
+    const at = (width: number) => (
+      <TooltipProvider>
+        <PaneWidthContext value={width}>
+          <NotesPane />
+        </PaneWidthContext>
+      </TooltipProvider>
+    );
+    const { rerender } = render(at(900));
+    await waitForRows("Pricing");
+    expect(screen.queryByRole("button", { name: railFold })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: listFold })).toBeInTheDocument();
+
+    rerender(at(980));
+    expect(screen.getByRole("button", { name: railFold })).toBeInTheDocument();
+  });
 
   it("folds the rail without taking the list with it", async () => {
     renderPane();

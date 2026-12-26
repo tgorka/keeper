@@ -4824,6 +4824,12 @@ function hqFixture(): HqStatusVm {
       return hqPairedStatus("connected");
     case "notopen":
       return hqPairedStatus("notOpen");
+    // ?hq=offline — the server of every drive on the river does not answer.
+    case "offline":
+      return {
+        ...hqPairedStatus("offline"),
+        databases: ["tgdrive", "neuradrive", "makidrive"].map((name) => hqDb(name, "offline")),
+      };
     case "removed":
       return {
         server: HQ_SERVER,
@@ -10167,6 +10173,7 @@ const inside = insideFake((event, payload) => void emit(event, payload), {
  * Settings › Shortcuts can be inspected immediately (`?pinned=none|linked|unpaired|asleep`).
  */
 const pinnedParam = new URLSearchParams(window.location.search).get("pinned") ?? "default";
+let mockTellNeeds = true;
 let mockPinnedConversation: PinnedConversationVm | null =
   pinnedParam === "none"
     ? null
@@ -11362,6 +11369,12 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
   ...inside.handlers,
   companion_pinned_get: () => mockPinnedConversation,
+  companion_tell_get: () => mockTellNeeds,
+  companion_tell_set: (payload) => {
+    mockTellNeeds = payload.on === true;
+    return null;
+  },
+  companion_forward: () => null,
   // Linux dictation: a second of quiet sound; `companion.transcribe` answers its words.
   dictation_start: () => 1,
   dictation_stop: () => new ArrayBuffer(32_000),

@@ -68,8 +68,8 @@ const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 describe("syncVm", () => {
   const vmOf = (read: Partial<SyncRead>) => syncVm({ ...NOT_READ, ...read }, [], () => null);
 
-  it("is not on the map before the first answer, nor where no drive is kept in step", () => {
-    expect(vmOf({})).toBeNull();
+  it("says that it is loading before the first answer, and is not there where no drive is kept in step", () => {
+    expect(vmOf({})?.reading).toMatchObject({ text: "Loading", unknown: "yet" });
     expect(vmOf({ vm: overviewFixture() })).toBeNull();
   });
 
@@ -320,7 +320,7 @@ describe("SyncPlace", () => {
 
   it("publishes while it is on screen, and takes its place away when it leaves", async () => {
     const { unmount } = render(<SyncPlace />);
-    expect(place()).toBeUndefined();
+    expect(place()?.reading.text).toBe("Loading");
     await later(0);
     expect(place()?.reading.text).toBe("Up to date");
     unmount();

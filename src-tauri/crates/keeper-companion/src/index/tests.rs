@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keeper_companion_api::{
-    CompanionReason, NextInput, OrganizeChange, OrganizeInput, Shelf, ThreadGroupVm, ThreadNeeds,
-    ThreadRowVm, ThreadState, ThreadsInput, ThreadsPageVm,
+    CompanionNeedsVm, CompanionReason, NeedsInput, NextInput, OrganizeChange, OrganizeInput, Shelf,
+    ThreadGroupVm, ThreadNeeds, ThreadRowVm, ThreadState, ThreadsInput, ThreadsPageVm,
 };
 use keeper_ports::companion::{
     Change, Clock, CompanionError, Cursor, FinishedRun, GrantState, Organize, Pending,
-    ProjectRecord, Refusal, Snapshot, ThreadGroup, ThreadRecord, WatchEvent,
+    ProjectRecord, Refusal, Snapshot, ThreadGroup, ThreadRecord, ThreadSnapshot, WatchEvent,
 };
 use keeper_testkit::companion::{
     Command, FakeCompanionServer, FakeSwitch, FixedDrives, MemoryHistory, Script, ENVIRONMENT,
@@ -1640,4 +1640,205 @@ async fn a_thousand_rows_answer_in_time() {
     }
     took.sort();
     assert!(took[3] < Duration::from_millis(20), "{took:?}");
+}
+
+fn asking(id: &str, request: &str, pending: Pending) -> ThreadRecord {
+    ThreadRecord {
+        pending: Some(pending),
+        request_id: Some(request.to_owned()),
+        active: true,
+        ..row(id, 1)
+    }
+}
+
+async fn needs_after(companion: &Companion, seen: Option<&str>) -> CompanionNeedsVm {
+    let input = NeedsInput {
+        seen: seen.map(str::to_owned),
+    };
+    soon(index::needs(companion, input)).await.expect("needs")
+}
+
+/// A4-REQ-01: who waits for the person, by request: a second one in the same
+/// conversation is another, one answered is gone, and a restart of keeper gives
+/// the same request the same key. A subagent has its conversation speak for it.
+#[tokio::test]
+async fn each_request_is_told_apart_and_goes_once_it_is_answered() {
+    let subagent = ThreadRecord {
+        subagent_of: Some("t1".to_owned()),
+        ..asking("t9", "r9", Pending::Approval)
+    };
+    let nameless = ThreadRecord {
+        request_id: None,
+        ..asking("t8", "", Pending::Approval)
+    };
+    let bench = Bench::new(script(vec![
+        asking("t1", "r1", Pending::Approval),
+        row("t2", 1),
+        subagent,
+        nameless,
+    ]));
+    let running = following(&bench).await;
+    let first = needs_after(&bench.companion, None).await;
+    assert!(first.live);
+    assert_eq!(first.needs.len(), 1, "{first:?}");
+    let need = &first.needs[0];
+    assert_eq!(need.environment_id, ENVIRONMENT);
+    assert_eq!(need.thread_id, "t1");
+    assert_eq!(need.title, "[title t1]", "through the redactor");
+    assert_eq!(need.needs, ThreadNeeds::Approval);
+    assert!(!need.key.contains("r1") && !need.key.contains("t1"));
+
+    // What changes nothing here is waited past.
+    let companion = Arc::clone(&bench.companion);
+    let seen = first.seen.clone();
+    let waits = tokio::spawn(async move { needs_after(&companion, Some(&seen)).await });
+    settle().await;
+    bench.fake.send(Change::Row(Box::new(row("t2", 2))));
+    until(&bench.companion, |c| {
+        c.listing(|l| l.thread("t2").is_some_and(|row| row.updated_at_ms == 2))
+    })
+    .await;
+    settle().await;
+    assert!(!waits.is_finished());
+
+    // The first is answered: the server's own snapshot names the second alone.
+    let snapshot = ThreadSnapshot {
+        waiting: vec!["r2".to_owned()],
+        ..ThreadSnapshot::default()
+    };
+    bench.fake.script(|script| {
+        script.thread_snapshots.insert("t1".to_owned(), snapshot);
+    });
+    bench
+        .fake
+        .send(Change::Row(Box::new(asking("t1", "r2", Pending::Question))));
+    let second = soon(waits).await.expect("joined");
+    assert_eq!(second.needs.len(), 1);
+    assert_ne!(second.needs[0].key, need.key);
+    assert_eq!(second.needs[0].needs, ThreadNeeds::Question);
+
+    bench.fake.send(Change::Row(Box::new(row("t1", 3))));
+    let third = needs_after(&bench.companion, Some(&second.seen)).await;
+    assert_eq!(third.needs, []);
+    bench.companion.stop(running).await;
+
+    bench
+        .fake
+        .script(|script| script.threads = vec![asking("t1", "r1", Pending::Approval)]);
+    let restarted = bench.restarted();
+    let before = needs_after(&restarted, None).await;
+    assert_eq!(
+        (before.live, before.needs.len()),
+        (false, 0),
+        "not heard yet"
+    );
+    let running = restarted.start();
+    let mut now = before;
+    while !now.live || now.needs.is_empty() {
+        now = needs_after(&restarted, Some(&now.seen)).await;
+    }
+    assert_eq!(now.needs[0].key, need.key);
+    restarted.stop(running).await;
+    assert_eq!(
+        bench.fake.commands(),
+        [],
+        "A4-REQ-02: asking who waits answers no request"
+    );
+}
+
+/// A lost server is said, with who waited last; a credential given back leaves
+/// nobody; and the switch off ends the wait.
+#[tokio::test]
+async fn a_lost_server_is_no_answer_and_a_closed_door_is() {
+    let bench = Bench::new(script(vec![asking("t1", "r1", Pending::Question)]));
+    let running = following(&bench).await;
+    let live = needs_after(&bench.companion, None).await;
+    bench
+        .fake
+        .event(WatchEvent::Lost(CompanionError::Unreachable));
+    let lost = needs_after(&bench.companion, Some(&live.seen)).await;
+    assert!(!lost.live);
+    assert_eq!(lost.needs, live.needs);
+
+    bench
+        .companion
+        .notices()
+        .connection_is(Connection::Disconnected);
+    let given_back = needs_after(&bench.companion, Some(&lost.seen)).await;
+    assert_eq!((given_back.live, given_back.needs.len()), (true, 0));
+
+    let companion = Arc::clone(&bench.companion);
+    let seen = Some(given_back.seen);
+    let waits = tokio::spawn(async move { index::needs(&companion, NeedsInput { seen }).await });
+    settle().await;
+    bench.switch.turn(false);
+    assert_eq!(
+        soon(waits).await.expect("joined"),
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    bench.companion.stop(running).await;
+}
+
+/// The threads that wait, and each request's kind.
+fn asked(needs: &CompanionNeedsVm) -> Vec<ThreadNeeds> {
+    needs.needs.iter().map(|need| need.needs).collect()
+}
+
+/// A4-REQ-01: a row names one request, approvals before questions. The question
+/// a parallel approval hides waits still, and goes when it does; and the server
+/// is asked about one conversation only when its row names another request.
+#[tokio::test]
+async fn an_older_request_stays_while_it_waits() {
+    let bench = Bench::new(script(vec![asking("t1", "q", Pending::Question)]));
+    let waits = |ids: &[&str]| {
+        let snapshot = ThreadSnapshot {
+            thread_id: "t1".to_owned(),
+            waiting: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..ThreadSnapshot::default()
+        };
+        bench.fake.script(|script| {
+            script.thread_snapshots.insert("t1".to_owned(), snapshot);
+        });
+    };
+    let reads = || {
+        let calls = bench.fake.calls();
+        calls.iter().filter(|call| **call == "watch_thread").count()
+    };
+    let running = following(&bench).await;
+    let question = needs_after(&bench.companion, None).await;
+    assert_eq!(asked(&question), [ThreadNeeds::Question]);
+    assert_eq!(reads(), 0);
+
+    waits(&["a", "q"]);
+    let names = |id: &str, pending| Change::Row(Box::new(asking("t1", id, pending)));
+    bench.fake.send(names("a", Pending::Approval));
+    let both = needs_after(&bench.companion, Some(&question.seen)).await;
+    assert_eq!(asked(&both), [ThreadNeeds::Question, ThreadNeeds::Approval]);
+    assert_eq!(both.needs[0].key, question.needs[0].key);
+    assert_eq!(reads(), 1);
+
+    // The approval ends without the person: the question is what it was.
+    waits(&["q"]);
+    bench.fake.send(names("q", Pending::Question));
+    let left = needs_after(&bench.companion, Some(&both.seen)).await;
+    assert_eq!(left.needs, question.needs);
+
+    // Answered, and another asked at once: the first is over.
+    waits(&["q2"]);
+    bench.fake.send(names("q2", Pending::Question));
+    let next = needs_after(&bench.companion, Some(&left.seen)).await;
+    assert_eq!(asked(&next), [ThreadNeeds::Question]);
+    assert_ne!(next.needs[0].key, question.needs[0].key);
+
+    // The server does not say: nothing is taken for answered until the row is.
+    bench
+        .fake
+        .fail_next("watch_thread", CompanionError::Unreachable);
+    bench.fake.send(names("a2", Pending::Approval));
+    let unsaid = needs_after(&bench.companion, Some(&next.seen)).await;
+    assert_eq!(unsaid.needs.len(), 2);
+    bench.fake.send(Change::Row(Box::new(row("t1", 9))));
+    let none = needs_after(&bench.companion, Some(&unsaid.seen)).await;
+    assert_eq!(none.needs, []);
+    bench.companion.stop(running).await;
 }

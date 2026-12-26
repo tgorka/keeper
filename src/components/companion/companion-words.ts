@@ -12,6 +12,10 @@ export const COMPANION_TITLE = "Companion";
 export const COMPANION_NOTE =
   "Companion is T3 Code: a separate program that runs your coding agents, and no part of keeper. Once you connect it, keeper can read its conversations on this computer and organise them: settle, archive, pin or snooze. keeper starts no agent there and sends no message.";
 export const COMPANION_SWITCH = "Use the companion on this computer";
+export const COMPANION_TELL = "Tell me when an agent needs me";
+export const COMPANION_TELL_NOTE =
+  "A notice on this computer says which conversation waits, never what is asked. You answer in the conversation. Do Not Disturb keeps it quiet.";
+export const COMPANION_TELL_FAILED = "That setting was not changed.";
 export const COMPANION_OFF =
   "While this is off, keeper reads nothing of T3 Code and shows nothing of it.";
 export const COMPANION_LOOKING = "Looking for T3 Code on this computer.";

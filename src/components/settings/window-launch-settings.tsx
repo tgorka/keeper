@@ -29,22 +29,15 @@ const START_VIEW_OPTIONS: ReadonlyArray<{ value: StartView; label: string }> = [
   { value: "agents", label: "Agents" },
 ];
 
-export function WindowLaunchSettings({ open }: { open: boolean }) {
+/** Which view keeper starts on: a computer's and a tablet's. A phone always starts on its chats. */
+export function StartViewSetting({ open }: { open: boolean }) {
   const [startView, setStartView] = useState<StartView | undefined>(undefined);
   const startViewWriteId = useRef(0);
-  const [startFullscreen, setStartFullscreen] = useState<boolean | undefined>(undefined);
-  const fullscreenWriteId = useRef(0);
-  const [openInWindow, setOpenInWindow] = useState<boolean | undefined>(undefined);
-  const openInWindowWriteId = useRef(0);
   const startViewLocked = useSettingLocked("ui.start_view");
-  const startFullscreenLocked = useSettingLocked("ui.start_fullscreen");
-  const openInWindowLocked = useSettingLocked("ui.open_files_in_window");
 
   useEffect(() => {
     if (!open) return;
     setStartView(undefined);
-    setStartFullscreen(undefined);
-    setOpenInWindow(undefined);
     let live = true;
     void uiStartViewGet()
       .then((value) => {
@@ -54,6 +47,69 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
         logFailure("settings.startViewGet")(raw);
         if (live) setStartView("journey");
       });
+    return () => {
+      live = false;
+    };
+  }, [open]);
+
+  const onStartViewChange = (next: string) => {
+    const value = next as StartView;
+    startViewWriteId.current += 1;
+    const id = startViewWriteId.current;
+    const prev = startView ?? "journey";
+    setStartView(value);
+    void uiStartViewSet(value).catch((raw: unknown) => {
+      logFailure("settings.startViewSet")(raw);
+      if (id === startViewWriteId.current) setStartView(prev);
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-2">
+        <Label>Start view</Label>
+        <FileControlled settingKey="ui.start_view" />
+      </div>
+      <RadioGroup
+        value={startView ?? ""}
+        onValueChange={onStartViewChange}
+        aria-label="Start view"
+        className="gap-2"
+      >
+        {START_VIEW_OPTIONS.map((option) => (
+          <div key={option.value} className="flex items-center gap-2">
+            <RadioGroupItem
+              id={`start-view-${option.value}`}
+              value={option.value}
+              disabled={startView === undefined || startViewLocked}
+            />
+            <Label htmlFor={`start-view-${option.value}`} className="font-normal">
+              {option.label}
+            </Label>
+          </div>
+        ))}
+      </RadioGroup>
+      <p className="text-muted-foreground">
+        Which view keeper opens at startup on desktops and tablets when you have not moved to
+        another view first.
+      </p>
+    </div>
+  );
+}
+
+export function WindowLaunchSettings({ open }: { open: boolean }) {
+  const [startFullscreen, setStartFullscreen] = useState<boolean | undefined>(undefined);
+  const fullscreenWriteId = useRef(0);
+  const [openInWindow, setOpenInWindow] = useState<boolean | undefined>(undefined);
+  const openInWindowWriteId = useRef(0);
+  const startFullscreenLocked = useSettingLocked("ui.start_fullscreen");
+  const openInWindowLocked = useSettingLocked("ui.open_files_in_window");
+
+  useEffect(() => {
+    if (!open) return;
+    setStartFullscreen(undefined);
+    setOpenInWindow(undefined);
+    let live = true;
     void uiStartFullscreenGet()
       .then((value) => {
         if (live) setStartFullscreen(value);
@@ -77,18 +133,6 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
       live = false;
     };
   }, [open]);
-
-  const onStartViewChange = (next: string) => {
-    const value = next as StartView;
-    startViewWriteId.current += 1;
-    const id = startViewWriteId.current;
-    const prev = startView ?? "journey";
-    setStartView(value);
-    void uiStartViewSet(value).catch((raw: unknown) => {
-      logFailure("settings.startViewSet")(raw);
-      if (id === startViewWriteId.current) setStartView(prev);
-    });
-  };
 
   const onStartFullscreenChange = (next: boolean) => {
     fullscreenWriteId.current += 1;
@@ -118,35 +162,7 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
 
   return (
     <div className="mt-2 flex flex-col gap-3 border-border border-t pt-3">
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center gap-2">
-          <Label>Start view</Label>
-          <FileControlled settingKey="ui.start_view" />
-        </div>
-        <RadioGroup
-          value={startView ?? ""}
-          onValueChange={onStartViewChange}
-          aria-label="Start view"
-          className="gap-2"
-        >
-          {START_VIEW_OPTIONS.map((option) => (
-            <div key={option.value} className="flex items-center gap-2">
-              <RadioGroupItem
-                id={`start-view-${option.value}`}
-                value={option.value}
-                disabled={startView === undefined || startViewLocked}
-              />
-              <Label htmlFor={`start-view-${option.value}`} className="font-normal">
-                {option.label}
-              </Label>
-            </div>
-          ))}
-        </RadioGroup>
-        <p className="text-muted-foreground">
-          Which view keeper opens at startup on desktops and tablets when you have not moved to
-          another view first.
-        </p>
-      </div>
+      <StartViewSetting open={open} />
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor="start-fullscreen">Start full screen</Label>
         <div className="flex shrink-0 items-center gap-2">

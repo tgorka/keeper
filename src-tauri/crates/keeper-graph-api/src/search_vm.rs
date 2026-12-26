@@ -106,6 +106,11 @@ pub struct GraphSearchIndexVm {
     /// Files whose text is read into it, of `total`.
     pub indexed: u32,
     pub total: u32,
+    /// Why the index cannot be read or kept up to date, in one sentence for
+    /// the person who asks. Only when that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub problem: Option<String>,
 }
 
 /// One page of `graph.search`, best first.
@@ -408,4 +413,11 @@ pub trait SearchIndex: Send + Sync {
     /// The ranking of `question` in `domain` of `server`; `None` when this
     /// device keeps no index of it, or [`SearchQuestion::until`] came first.
     fn rank(&self, server: &str, domain: &str, question: &SearchQuestion) -> Option<SearchRanking>;
+
+    /// Why the index of `domain` cannot be read or kept up to date
+    /// ([`GraphSearchIndexVm::problem`]), also where it ranks nothing.
+    fn problem(&self, server: &str, domain: &str) -> Option<String> {
+        let _ = (server, domain);
+        None
+    }
 }

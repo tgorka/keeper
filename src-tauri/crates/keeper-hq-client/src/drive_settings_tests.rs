@@ -224,6 +224,7 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
     .await;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Option<DriveLayers>>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(follow(
         Arc::clone(&hq),
         DeviceClass::Desktop,
@@ -231,6 +232,10 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         Arc::new(open_local_files),
         move |layers| {
             let _ = tx.send(layers.clone());
+            std::future::ready(())
+        },
+        async move {
+            let _ = quit.await;
         },
     ));
 
@@ -315,8 +320,65 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         15
     );
 
-    task.abort();
+    stops.send(()).expect("it follows");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
     hq.shutdown().await;
+}
+
+/// What a changed setting began is waited for, whatever is asked meanwhile: it may hold
+/// a thread that joins the replicas of before. Nothing is begun after the stop, and
+/// nothing opens a service again that was stopped.
+#[tokio::test]
+async fn a_stop_waits_for_what_a_setting_began_and_nothing_begins_again() {
+    let _cleanup = Cleanup;
+    let world = World::new();
+    let server = DriveServer::of(&["alpha"]);
+    server.seed_drive("alpha", "alpha");
+    world.paired(SERVER, &["alpha"]);
+    let listed = Some(vec![entry("alpha", Personal)]);
+    let hq = start_hq(&world, &server, listed, "alpha-box").await;
+    let (begun, mut begins) = mpsc::unbounded_channel::<()>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let holds = Arc::clone(&held);
+    let mut task = tokio::spawn(follow(
+        Arc::clone(&hq),
+        DeviceClass::Desktop,
+        Arc::new(open_local_files),
+        Arc::new(open_local_files),
+        move |_| {
+            let _ = begun.send(());
+            let held = Arc::clone(&holds);
+            // As the join of a replica whose owner does not end.
+            async move {
+                let _ = held.acquire().await;
+            }
+        },
+        async move {
+            let _ = quit.await;
+        },
+    ));
+    begins.recv().await.expect("it begins");
+    stops.send(()).expect("it follows");
+    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 60\n", Some(&hq));
+    let still = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+    assert!(still.is_err(), "it is not lost sight of");
+    held.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
+    assert!(begins.try_recv().is_err(), "nothing was begun after it");
+
+    hq.shutdown().await;
+    let elsewhere = ServerUrl::parse("https://elsewhere.example.org").expect("an address");
+    keeper_core::registry::set_agents_server_url(&world.data_dir(), elsewhere.as_ref())
+        .expect("set");
+    hq.reconcile().await.expect("nothing to do");
+    assert_eq!(hq.status().borrow().server.as_deref(), Some(SERVER));
 }
 
 /// E04-REQ-16: `[device.<id or name>]` applies on that device alone, over the

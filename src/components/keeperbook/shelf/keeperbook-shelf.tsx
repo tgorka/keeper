@@ -13,6 +13,7 @@ import {
   ShelfFailure,
 } from "@/lib/keeperbook/shelf";
 import { type DrawThumbnail, drawThumbnail } from "@/lib/keeperbook/thumbnail";
+import { inNotebook, isPrivate, ofFile, ofPage } from "@/lib/notes/one/note";
 import { NameDialog, type NameRequest } from "./name-dialog";
 import { NoteReader } from "./note-reader";
 import { NOTE_ATTRIBUTE, OtherNotes } from "./other-notes";
@@ -101,17 +102,16 @@ export function KeeperbookShelf({
 
   const pages = useMemo(
     () =>
-      contents?.pages.filter((page) => notebook === null || page.notebook?.id === notebook.id) ??
+      contents?.pages.filter((page) => notebook === null || inNotebook(ofPage(page), notebook)) ??
       null,
     [contents, notebook],
   );
-  const notes = useMemo(
-    () =>
-      contents?.notes.filter(
-        (note) => notebook === null || note.path.startsWith(`${notebook.path}/`),
-      ) ?? [],
-    [contents, notebook],
-  );
+  const [notes, hidden] = useMemo(() => {
+    const here = contents?.notes.map(ofFile) ?? [];
+    const lying = here.filter((one) => notebook === null || inNotebook(one, notebook));
+    const shown = lying.filter((one) => !isPrivate(one));
+    return [shown.map(({ file }) => file), lying.length - shown.length];
+  }, [contents, notebook]);
   const stop = pages?.some((page) => page.id === tabStop) ? tabStop : pages?.[0]?.id;
   const noDrive = drives !== null && drives.length === 0;
 
@@ -383,6 +383,7 @@ export function KeeperbookShelf({
               <OtherNotes
                 key={notebook?.id ?? "recent"}
                 notes={notes}
+                hidden={hidden}
                 onRead={(note) => setReading(note)}
               />
             </>

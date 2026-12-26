@@ -113,4 +113,73 @@ describe("a page told in part", () => {
     expect(asked).toHaveLength(2);
     expect(asked[1].soFar).toBeUndefined();
   });
+
+  it("drops retired transition partials and finals behind a quiet refresh", async () => {
+    const asked: {
+      question: Question;
+      soFar?: (part: Page<Hit>) => void;
+      land: (whole: Page<Hit>) => void;
+    }[] = [];
+    const ask = vi.fn(
+      (question: Question, soFar?: (part: Page<Hit>) => void) =>
+        new Promise<Page<Hit>>((land) => asked.push({ question, soFar, land })),
+    );
+    const hook = renderHook(
+      ({ text, refresh }) =>
+        usePages(ask, text === null ? null : { text }, {
+          ...OPTIONS,
+          transition: true,
+          refresh,
+        }),
+      { initialProps: { text: "a" as string | null, refresh: 0 } },
+    );
+    await act(async () => asked[0].land(page("ab")));
+    expect(hook.result.current.results.hits.map(({ id }) => id).join("")).toBe("ab");
+
+    // Start refresh gen 2, then supersede it with question "b" (gen 3) and verify stale gen 2
+    // partial/final transition commits cannot overwrite gen 3.
+    hook.rerender({ text: "a", refresh: 1 });
+    expect(asked).toHaveLength(2);
+    hook.rerender({ text: "b", refresh: 1 });
+    expect(asked).toHaveLength(3);
+    act(() => asked[1].soFar?.(PART));
+    await act(async () => asked[1].land(page("stale")));
+    await act(async () => asked[2].land(page("fresh")));
+    expect(hook.result.current.results.hits.map(({ id }) => id).join("")).toBe("fresh");
+    expect(hook.result.current.results.slow).toEqual([]);
+  });
+
+  it("does not re-request the same next cursor while a transition page commit is still pending", async () => {
+    const asked: {
+      question: Question;
+      land: (whole: Page<Hit>) => void;
+    }[] = [];
+    const ask = vi.fn(
+      (question: Question) => new Promise<Page<Hit>>((land) => asked.push({ question, land })),
+    );
+    const hook = renderHook(() =>
+      usePages(ask, { text: "a" }, { ...OPTIONS, transition: true, refresh: 0 }),
+    );
+    await act(async () => asked[0].land(page("ab", { next: "2", count: 6 })));
+    expect(asked).toHaveLength(1);
+
+    act(() => hook.result.current.loadMore());
+    expect(asked).toHaveLength(2);
+    expect(asked[1].question.after).toBe("2");
+
+    // Resolve page 2 and flush only the async continuation (before React commits the transition):
+    // `pending` is false, `results.next` is still "2", yet another `loadMore()` must not re-ask "2".
+    asked[1].land(page("cd", { next: "4", count: 6 }));
+    await Promise.resolve();
+    await Promise.resolve();
+    hook.result.current.loadMore();
+    expect(asked).toHaveLength(2);
+
+    // Once the transition commits, the new cursor "4" is requested normally.
+    await act(async () => {});
+    expect(hook.result.current.results.next).toBe("4");
+    act(() => hook.result.current.loadMore());
+    expect(asked).toHaveLength(3);
+    expect(asked[2].question.after).toBe("4");
+  });
 });

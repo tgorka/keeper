@@ -20,6 +20,7 @@ import {
   Info,
   Link2,
   Lock,
+  MessageCirclePlus,
   MessageSquare,
   Pencil,
   ScrollText,
@@ -65,7 +66,13 @@ import { AgentSlot } from "./agent-slot";
 import type { FinderHit } from "./atlas";
 import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
-import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import {
+  ASK_ABOUT,
+  askAbout,
+  canAskAbout,
+  openSavedConversation,
+  resolveNodePromote,
+} from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
 import { factsPart, pageAt } from "./page-at";
 import { CommandRow, type CommandRowProps } from "./places/command-row";
@@ -757,6 +764,21 @@ export function WaterInspector(props: WaterInspectorProps) {
                 {otherMachineConversation
                   ? "Open conversation (another machine)"
                   : "Open conversation"}
+              </button>
+            )}
+            {!inspector.editing && model !== null && canAskAbout(props.conversation) && (
+              <button
+                type="button"
+                className="journey-water-btn"
+                data-testid="inspector-ask-about"
+                title="Begins a new conversation with its name and link in the draft"
+                onClick={() =>
+                  // Of the drive the inspector shows.
+                  askAbout(model.node, props.conversation, (sentence) => props.onRefuse?.(sentence))
+                }
+              >
+                <MessageCirclePlus className="size-3.5" aria-hidden />
+                {ASK_ABOUT}
               </button>
             )}
             {!inspector.editing && model !== null && promoteTarget !== null && (

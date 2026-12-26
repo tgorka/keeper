@@ -191,10 +191,12 @@ function here(parts: Stone): PlaceVm {
 const acts = (place: PlaceVm) => place.face.acts.map(({ id, main }) => (main ? `${id}*` : id));
 
 describe("what Recordings says", () => {
-  it("is not there with nothing to record with and nothing recorded, or before either is known", () => {
+  it("is not there with nothing to record with and nothing recorded", () => {
     expect(vm({ setup: NOTHING })).toBeNull();
-    expect(vm({ setup: null })).toBeNull();
-    expect(vm({ saved: null })).toBeNull();
+    // Until both were read it says that it is loading, and its flag keeps its place.
+    for (const unread of [{ setup: null }, { saved: null }]) {
+      expect(vm(unread)?.reading).toMatchObject({ text: "Loading", unknown: "yet" });
+    }
   });
 
   it("offers its settings where a fill has them, and gives them the stone while they are open", () => {
@@ -647,8 +649,8 @@ describe("what Recordings says", () => {
     ]);
     // One on the server opens by its entry in the drive; where that is not known there is nothing to open.
     expect(place.face.rows.map(({ target }) => target?.to)).toEqual(["open", undefined, "open"]);
-    // The sign to play stands only where something plays.
-    expect(place.face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+    // What a press plays has the sign to play; a row is only selected by it.
+    expect(place.face.rows.map(({ icon }) => icon)).toEqual(["mic", "drive", "drive"]);
     // There is a folder to show only where the index says which.
     expect(place.face.rows.map(({ acts }) => acts?.length)).toEqual([1, 1, 0]);
     expect(place.face.lead).toBeNull();
@@ -679,7 +681,7 @@ describe("what Recordings says", () => {
       ["beta", "On the server · time uncertain · 48 min · Omi · from omi-cloud"],
       ["alpha", "On the server · 48 min · Omi · from omi"],
     ]);
-    expect(face.rows.map(({ icon }) => icon)).toEqual(["play", "drive", "drive"]);
+    expect(face.rows.map(({ icon }) => icon)).toEqual(["mic", "drive", "drive"]);
   });
 
   it("opens by its entry one that is here and that the index does not know (D-77)", () => {
@@ -694,7 +696,7 @@ describe("what Recordings says", () => {
       }),
     ];
     const [row] = here({ saved: { rows, total: 1 } }).face.rows;
-    expect(row).toMatchObject({ icon: "play", target: { to: "open", what: { id: "b" } } });
+    expect(row).toMatchObject({ icon: "mic", target: { to: "open", what: { id: "b" } } });
   });
 
   it("names a drive that could not be read, and lists the others (E03-REQ-10)", () => {
@@ -1149,7 +1151,7 @@ describe("the Recordings feed", () => {
     await act(async () => moved());
     await pass(0);
     expect(place()?.face.rows).toMatchObject([
-      { title: "new-name", detail: "48 min", icon: "play", drive: { domain: "alpha" } },
+      { title: "new-name", detail: "48 min", icon: "mic", drive: { domain: "alpha" } },
     ]);
     expect(place()?.reading.text).toBe("1 saved");
     expect(device.recordingsReconcileNow).toHaveBeenCalledOnce();

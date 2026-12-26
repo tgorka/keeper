@@ -9,6 +9,7 @@ import {
   ShelfFailure,
   type ShelfPlace,
 } from "@/lib/keeperbook/shelf";
+import { latestFirst } from "@/lib/notes/one/latest";
 
 /** What was read of one drive. */
 interface Contents {
@@ -37,11 +38,6 @@ function memoryOf(shelf: Shelf): Remembered {
   }
   return memory;
 }
-
-const latestFirst = <T extends { readonly changedMs: number; readonly id: string }>(
-  items: readonly T[],
-): T[] =>
-  [...items].sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /** `next`, but every entry that did not change stays the object it was, and is not drawn again. */
 function keepSame<T extends { readonly id: string }>(

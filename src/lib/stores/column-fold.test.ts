@@ -101,6 +101,32 @@ describe("column fold store", () => {
     expect(readColumnFold(document.cookie)["files-tree"]).toBe(false);
   });
 
+  it("never writes down a column a narrow box put away, and gives it back", () => {
+    const { putAway, toggleColumn } = columnFoldStore.getState();
+    putAway(["notes-rail"]);
+    expect(columnFoldStore.getState().columns["notes-rail"]).toBe(true);
+    expect(document.cookie).not.toContain(COLUMN_FOLD_COOKIE);
+
+    // The person folds another: their choice is written, the box's is not.
+    toggleColumn("notes-list");
+    expect(readColumnFold(document.cookie)["notes-list"]).toBe(true);
+    expect(readColumnFold(document.cookie)["notes-rail"]).toBe(false);
+
+    putAway([]);
+    expect(columnFoldStore.getState().columns["notes-rail"]).toBe(false);
+    expect(columnFoldStore.getState().columns["notes-list"]).toBe(true);
+  });
+
+  it("knows which column the person opened last, while it is open", () => {
+    const { putAway, toggleColumn } = columnFoldStore.getState();
+    putAway(["notes-rail"]);
+    toggleColumn("notes-rail");
+    expect(columnFoldStore.getState()).toMatchObject({ opened: "notes-rail", away: [] });
+    toggleColumn("notes-rail");
+    expect(columnFoldStore.getState().opened).toBeNull();
+    expect(readColumnFold(document.cookie)["notes-rail"]).toBe(true);
+  });
+
   it("restores once, so a second hydrate cannot overwrite a live fold", () => {
     hydrateColumnFold(columnFoldCookie({ ...columnsUnfolded(), "chat-list": true }));
     expect(columnFoldStore.getState().columns["chat-list"]).toBe(true);

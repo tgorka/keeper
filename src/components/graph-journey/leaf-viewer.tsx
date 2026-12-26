@@ -1386,6 +1386,23 @@ export function LeafViewer({
     [frame],
   );
 
+  // A window of the file's own reads no kept draft, and tells of its text all the same: it is handed over
+  // when keeper ends (`last-words.ts`).
+  const ownText = standalone && shown.kind === "text" ? shown.entryId : null;
+  useEffect(() => {
+    if (ownText === null) return;
+    if (!dirty) return leafDraftsStore.getState().clearDraft(domain.domain, ownText);
+    leafDraftsStore.getState().setDraft({
+      domain: domain.domain,
+      entryId: ownText,
+      nodeId: nodeId(),
+      name: nameRef.current,
+      draft,
+      baseText: baseTextRef.current,
+      others: !wroteRef.current,
+    });
+  }, [ownText, dirty, draft, domain.domain, nodeId]);
+
   // In standalone OS windows, and in a node's own window with its map, intercept the window close
   // button / Cmd+W while edits are unsaved or the viewer has what is kept nowhere, and only then: while the page holds the close it is the
   // page's to finish, so a window with nothing to lose is closed by the system alone, whatever state

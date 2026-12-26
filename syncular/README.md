@@ -806,8 +806,11 @@ server's own list of people, agents and the databases of each, and of who may re
 rule broken refuses the whole commit.
 
 1. **V1 — authorship.** `author_actor` is the commit's actor and `author_client` is the commit's
-   client, on every row written. The server also refuses a commit whose client is not the client
-   the caller's credential was issued to.
+   client, on every row written. The one exception is the server's own: a files command that moves
+   an entry to another drive first moves the stored row, its `drive_key` alone changed and its last
+   author with it, and in the same commit writes the row in the mover's name. No client can send
+   that row. The server also refuses a commit whose client is not the client the caller's credential
+   was issued to.
 2. **V2 — the directory.** `actors` and `clients` are written only by the service client. An
    `agent_profiles` row is written only by the instance it describes: its `id` is the commit's
    client and its `actor_id` the commit's actor. Its `models`, `efforts` and `drives` are each
