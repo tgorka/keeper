@@ -546,6 +546,7 @@ mod tests {
                 asr: String::new(),
                 diarizer: String::new(),
                 embedding: String::new(),
+                program: None,
             },
             language: TranscriptionLanguage::Auto,
             duration,

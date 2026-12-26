@@ -17,7 +17,7 @@ use keeper_recordings::transcription::{
     plan_for_file, plan_for_session, render, wav_samples, Bank, Candidate, EngineError,
     MatchStatus, PlanRefusal, SpeechEngine as _, Transcript, TranscriptionLanguage,
 };
-use keeper_transcribe::{models, OnnxEngine};
+use keeper_transcribe::{honest, models, OnnxEngine};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -38,6 +38,12 @@ struct Args {
     /// A copy of the drive's voices; missing vectors are added to the copy.
     #[arg(long)]
     voices: Option<PathBuf>,
+    /// A file that holds what the recording is called; without it, its folder's or file's name.
+    #[arg(long)]
+    title_file: Option<PathBuf>,
+    /// What the transcript says it was written by: this program's version, for one.
+    #[arg(long)]
+    program: Option<String>,
     /// Where the two files are written.
     #[arg(long, required_unless_present = "check")]
     out: Option<PathBuf>,
@@ -82,6 +88,14 @@ impl Refused {
             Self::Setup(_) => "setup",
         }
     }
+}
+
+/// What the recording is called: the first line of `path`, as short as a file's name.
+fn title(path: &Path) -> Result<Option<String>, Refused> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Refused::Setup(format!("the recording's name could not be read: {e}")))?;
+    let line = text.lines().next().unwrap_or_default().trim();
+    Ok((!line.is_empty()).then(|| line.chars().take(255).collect()))
 }
 
 /// Nobody looks on, and the caller ends the job by ending the process.
@@ -186,6 +200,13 @@ fn run(args: &Args) -> Result<serde_json::Value, Refused> {
         &engine,
         now,
     );
+    let left_out = honest::leave_out_the_unsure(&mut transcript);
+    honest::join_scraps(&mut transcript);
+    transcript.language = honest::language(&transcript);
+    if let Some(told) = args.title_file.as_deref().map(title).transpose()?.flatten() {
+        transcript.source.title = Some(told);
+    }
+    transcript.engine.program.clone_from(&args.program);
     propose_only(&mut transcript);
 
     let name = |path: &Path| path.file_name().map(PathBuf::from).unwrap_or_default();
@@ -204,7 +225,10 @@ fn run(args: &Args) -> Result<serde_json::Value, Refused> {
         "ok": true,
         "files": [json_name, md_name],
         "heard_ms": (transcript.duration * 1_000.0) as u64,
-        "speakers": transcript.speakers.len(),
+        "speakers": honest::people(&transcript),
+        "language": transcript.language.as_wire(),
+        "words": transcript.utterances.iter().map(|u| u.words.len()).sum::<usize>(),
+        "left_out_words": left_out,
         "lines": transcript.utterances.len(),
     }))
 }
