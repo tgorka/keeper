@@ -2904,7 +2904,11 @@
 .journey-bank-pager {
   position: absolute;
   z-index: 5;
-  transform: translateX(-50%);
+  /* In the middle of its place, and as far left and up as it takes to be whole (`pagerPlace`). */
+  transform: translate(
+    min(-50%, calc(var(--pager-beside, 100vw) - 100%)),
+    min(0px, calc(var(--pager-below, 100vh) - 100%))
+  );
   border-radius: 9px;
   padding: 3px 6px;
   background: color-mix(in srgb, var(--river-pill) 92%, transparent);
