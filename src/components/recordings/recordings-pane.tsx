@@ -45,7 +45,7 @@
  */
 import { AudioLines, MoreHorizontal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RecordingRow } from "@/components/recordings/recording-row";
+import { RECORDINGS_ROW_LOCAL_LABEL, RecordingRow } from "@/components/recordings/recording-row";
 import {
   type RecordingsEmptyKind,
   RecordingsEmptyState,
@@ -136,7 +136,7 @@ export const RECORDINGS_COUNT_SLOT = "recordings-count";
  * so the filter and the row's glyph cannot describe the same state differently.
  */
 const DURABILITY_CHOICES: { value: string; label: string }[] = [
-  { value: "local", label: "on this device" },
+  { value: "local", label: RECORDINGS_ROW_LOCAL_LABEL },
   { value: "committed", label: "committed" },
   { value: "pushed", label: "on the drive" },
   { value: "verified", label: "verified" },
