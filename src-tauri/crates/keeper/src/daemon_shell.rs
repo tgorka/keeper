@@ -10,6 +10,16 @@ use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_hq_client::Hq;
 
+pub(crate) fn close_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
+    use tauri::Manager as _;
+    keeper_daemon::shell::WindowFacts {
+        recording: app
+            .try_state::<crate::ipc::AppState>()
+            .map(|state| crate::ipc::is_recording(&state)),
+        unsaved_files: crate::window_launch::unsaved_file_count(),
+    }
+}
+
 /// The shell's ports.
 pub(crate) struct ShellPorts;
 
@@ -53,6 +63,12 @@ impl keeper_daemon::Shell for ShellPorts {
 
     fn vaults(&self) -> Arc<dyn NotesVaults> {
         Arc::new(crate::module_ports::ShellVaults)
+    }
+
+    fn close_facts(&self) -> keeper_daemon::shell::WindowFacts {
+        crate::module_ports::app()
+            .map(close_facts)
+            .unwrap_or_default()
     }
 
     fn window(&self) -> Option<Arc<dyn keeper_daemon::Launcher>> {

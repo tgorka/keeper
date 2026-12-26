@@ -38,6 +38,8 @@ mod accounts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod app_start;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod close;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod compose;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod connections;
@@ -335,6 +337,13 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 /// verb on a named data directory reads it in-process, whatever listens.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
+    // A close check is socket-only, even with --state. Never claim a
+    // directory, start a runtime or retry a dial to answer it.
+    if scan.first.as_deref() == Some(keeper_app_api::MODULE) && !scan.help {
+        if let Some(code) = close::run(args, scan.state.as_deref(), printer).await {
+            return code;
+        }
+    }
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
             return local(state, args, printer).await;

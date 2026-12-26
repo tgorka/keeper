@@ -99,6 +99,10 @@ pub trait RelayHost: Send + Sync + 'static {
         operation: String,
         input: Value,
     ) -> BoxStream<'static, Reply>;
+    /// Read the quit prompt's inputs, without showing or focusing a window.
+    fn close_facts(&self) -> crate::shell::WindowFacts {
+        crate::shell::WindowFacts::default()
+    }
     /// Show and focus keeper's window, opening `link` when one is given.
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>>;
     /// Deliver one verified `window.show` event to keeper's window (CV/AD-7).
@@ -666,6 +670,9 @@ fn received(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, bytes: &[u8]) {
             if let Some(relay) = inner.lock().relays.remove(&call_id) {
                 relay.abort();
             }
+        }
+        Some("close_facts") => {
+            inner.send(&json!({"type": "reply", "call_id": call_id, "output": host.close_facts()}));
         }
         Some("open_window") => {
             let link = frame.get("link").and_then(Value::as_str).map(str::to_owned);

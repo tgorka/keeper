@@ -518,6 +518,13 @@ fn arg_id(name: &str) -> String {
 #[must_use]
 pub fn verb_command(verb: &Verb) -> Command {
     let mut cmd = Command::new(verb.word.clone()).about(verb.summary.clone());
+    if verb.id == keeper_app_api::SAFE_TO_CLOSE {
+        cmd = cmd.after_help(
+            "This check only asks the running listener, even with --state. It requires the wire on. \
+             The default deadline is five seconds. A recording, device fetch or unsaved files block \
+             closing. Saved queues and drafts can wait. Unknown facts are null in JSON.",
+        );
+    }
     let props = properties(verb);
     let payload = verb.positional.iter().any(String::is_empty);
     let owned = owns_input(&props);
@@ -627,7 +634,11 @@ fn module_args(cmd: Command, module: &str) -> Command {
     cmd.arg(
         value(
             STATE,
-            "A keeper-cli state directory: its listener, else in-process on it",
+            if module == keeper_app_api::MODULE {
+                "A keeper-cli state directory (safe-to-close only contacts its listener)"
+            } else {
+                "A keeper-cli state directory: its listener, else in-process on it"
+            },
         )
         // 114.5's `accounts domains --data-dir` (story 123.7: same arguments).
         .alias("data-dir"),

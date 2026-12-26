@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "5a8e38772de61d09ed5aaae6899a07ecb8e9855f7b4f591508176bbd4e75feb8";
+export const MODULE_DIGEST = "ef61cc627826d886b3e725b2072dcb199d9c2ce6c86f4aa8b0d0ac0997c6cfa3";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;
@@ -69,6 +69,17 @@ export type AppHomeVm = {
  */
 export type AppNoInput = Record<string, never>;
 
+/**
+ * Only these three facts can block closing keeper.
+ */
+export type CloseBlockers = {
+  device_fetch?: boolean | null;
+  recording?: boolean | null;
+  unsaved_files?: number | null;
+};
+
+export type CloseStatus = "safe" | "blocked" | "unknown";
+
 export type DomainVm = {
   domain: string;
   server: string;
@@ -108,6 +119,16 @@ export type OperationAvailabilityVm = {
   reason?: string | null;
 };
 
+/**
+ * A snapshot, never a reservation. A missing fact is unknown, including
+ * the entire domain list when the host cannot establish it.
+ */
+export type SafeToCloseVm = {
+  blocks: CloseBlockers;
+  status: CloseStatus;
+  waits?: Array<WaitingChanges> | null;
+};
+
 export type VersionVm = {
   build: string;
   /**
@@ -119,6 +140,17 @@ export type VersionVm = {
    */
   snapshot_digest: string;
   version: string;
+};
+
+/**
+ * Durable work for one anonymous domain. Counts can overlap.
+ */
+export type WaitingChanges = {
+  files?: number | null;
+  graph?: number | null;
+  jobs?: number | null;
+  live_drafts?: number | null;
+  outbox?: number | null;
 };
 
 /** Every `app.*` operation of the catalogue, by id: its kind, effect, input and output. */
@@ -152,6 +184,12 @@ export interface AppOperations {
     effect: "read";
     input: AppNoInput;
     output: ModulesVm;
+  };
+  "app.safe_to_close": {
+    kind: "query";
+    effect: "read";
+    input: AppNoInput;
+    output: SafeToCloseVm;
   };
   "app.version": {
     kind: "query";

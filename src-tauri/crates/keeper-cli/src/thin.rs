@@ -189,7 +189,7 @@ async fn target(client: &Client, database: Option<&String>) -> Option<Value> {
     }
 }
 
-async fn call(
+pub(crate) async fn call(
     client: Box<Client>,
     verb: &Verb,
     mm: &ArgMatches,
@@ -272,7 +272,11 @@ async fn call(
         deadline_ms,
         ..cli()
     };
-    match client.call(&verb.id, Value::Object(input), options).await {
+    let result = client.call(&verb.id, Value::Object(input), options).await;
+    if verb.id == keeper_app_api::SAFE_TO_CLOSE {
+        return crate::close::print(printer, result.ok());
+    }
+    match result {
         Ok(answer) => {
             printer.answer(&answer, |answer| human(verb, answer));
             EXIT_OK

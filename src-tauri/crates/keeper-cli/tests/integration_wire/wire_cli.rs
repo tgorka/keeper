@@ -282,6 +282,16 @@ fn listen(
     stream: bool,
     digest: &str,
 ) -> Listening {
+    listen_with_app(state, operations, stream, digest, app_module())
+}
+
+fn listen_with_app(
+    state: &Path,
+    operations: &'static [OperationSpec],
+    stream: bool,
+    digest: &str,
+    app: Arc<dyn Module>,
+) -> Listening {
     let lock = Arc::new(DataLock::acquire(state, "test composition").expect("lock"));
     let info = AppInfo {
         version: "0.0.0-fixture".into(),
@@ -291,7 +301,7 @@ fn listen(
         domains: Vec::<DomainVm>::new(),
         reserved_actions: Vec::new(),
     };
-    let modules: Vec<Arc<dyn Module>> = vec![app_module(), Arc::new(FixtureModule { operations })];
+    let modules: Vec<Arc<dyn Module>> = vec![app, Arc::new(FixtureModule { operations })];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let inner = runtime.wire_dispatcher(Arc::new(ClosedHost(Listener::App)));
     let dispatch = Arc::new(Composition { inner, stream });
@@ -1275,4 +1285,128 @@ async fn ac8_graph_decide_as_a_thin_client_is_not_found_with_the_class_sentence(
         (Some(2), json!("flag_refused"))
     );
     stop(serve);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_reports_each_exit_and_never_claims_a_stopped_state() {
+    use keeper_app_api::{CloseBlockers, SafeToCloseVm, WaitingChanges};
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let state = state_arg(dir.path());
+    let mut no_service = cli(&["app", "safe-to-close", "--json"]);
+    no_service.env("XDG_DATA_HOME", dir.path());
+    let no_service = run(no_service).await;
+    assert_eq!(no_service.0, Some(3));
+    let check = || run(cli(&["app", "safe-to-close", "--json", "--state", &state]));
+    let (code, out, _) = check().await;
+    assert_eq!(code, Some(3));
+    assert_eq!(out, no_service.1);
+    assert_eq!(
+        doc(&out),
+        json!({"status":"unknown",
+        "blocks":{"recording":null,"device_fetch":null,"unsaved_files":null}, "waits":null})
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    let (code, help, _) = run(cli(&["app", "safe-to-close", "--state", &state, "--help"])).await;
+    assert_eq!(code, Some(0));
+    assert!(help.contains("1 blocked"), "{help}");
+
+    let waiting = WaitingChanges {
+        files: Some(2),
+        graph: Some(3),
+        jobs: Some(4),
+        outbox: Some(5),
+        live_drafts: Some(6),
+    };
+    let quiet = CloseBlockers {
+        recording: Some(false),
+        device_fetch: Some(false),
+        unsaved_files: Some(0),
+    };
+    let answer = Arc::new(std::sync::Mutex::new(SafeToCloseVm::new(
+        quiet.clone(),
+        Some(vec![waiting.clone()]),
+    )));
+    let current = Arc::clone(&answer);
+    let app = keeper_runtime::desktop_app_module(
+        None,
+        Arc::new(|| None),
+        Some(Arc::new(move || {
+            Box::pin(std::future::ready(current.lock().unwrap().clone()))
+        })),
+    );
+    let listening = listen_with_app(dir.path(), FIXTURE_OPS, false, "test", app);
+    let (code, out, _) = check().await;
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(
+        doc(&out),
+        json!({"status":"safe",
+        "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+        "waits":[{"files":2,"graph":3,"jobs":4,"outbox":5,"live_drafts":6}]})
+    );
+    let (code, human, _) = run(cli(&["app", "safe-to-close", "--state", &state])).await;
+    assert_eq!(code, Some(0));
+    assert!(
+        human.contains("Safe to close.") && human.contains("live drafts 6"),
+        "{human}"
+    );
+    for blocks in [
+        CloseBlockers {
+            recording: Some(true),
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            unsaved_files: Some(2),
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            device_fetch: Some(true),
+            ..Default::default()
+        },
+    ] {
+        *answer.lock().unwrap() = SafeToCloseVm::new(blocks, Some(vec![waiting.clone()]));
+        let (code, out, _) = check().await;
+        assert_eq!(code, Some(1), "{out}");
+        assert_eq!(doc(&out)["status"], "blocked");
+    }
+    *answer.lock().unwrap() =
+        SafeToCloseVm::new(quiet, Some(vec![waiting, WaitingChanges::default()]));
+    let (code, out, _) = check().await;
+    assert_eq!(code, Some(3));
+    assert_eq!(
+        doc(&out)["waits"][1],
+        json!({"files":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null})
+    );
+    listening.server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_does_not_echo_an_older_listeners_error() {
+    let dir = state_dir();
+    let listener = scripted(dir.path(), |stream| async move {
+        let (r, mut w) = stream.into_split();
+        let mut r = tokio::io::BufReader::new(r).lines();
+        let mut seen = Vec::new();
+        let call = until(&mut r, &mut w, &mut seen, "call", "query")
+            .await
+            .expect("call");
+        assert_eq!(call["operation"], "app.safe_to_close");
+        assert_eq!(call["input"], json!({}));
+        let reply = json!({"type":"reply","call_id":call["call_id"],"error":{
+            "code":"NOT_FOUND","message":"private detail","retryable":false}});
+        send(&mut w, &reply).await;
+        seen
+    })
+    .await;
+    let (code, out, err) = run(cli(&[
+        "app",
+        "safe-to-close",
+        "--state",
+        &state_arg(dir.path()),
+    ]))
+    .await;
+    assert_eq!(code, Some(3));
+    assert!(out.contains("unsaved files unknown"));
+    assert!(!out.contains("private") && !err.contains("private"));
+    assert_eq!(listener.await.unwrap().len(), 2, "only hello and one call");
 }

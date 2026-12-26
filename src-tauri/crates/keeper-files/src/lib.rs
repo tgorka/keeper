@@ -289,6 +289,24 @@ impl Layout {
         }
     }
 
+    /// Count completed draft files without reading their contents or taking a lock.
+    /// A domain has no draft directory until its first draft.
+    pub fn live_draft_count(&self) -> std::io::Result<usize> {
+        let mut items = match std::fs::read_dir(self.live_drafts_dir()) {
+            Ok(items) => items,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        items.try_fold(0, |count, item| {
+            let item = item?;
+            Ok(count
+                + usize::from(
+                    item.path().extension().is_some_and(|ext| ext == "json")
+                        && item.file_type()?.is_file(),
+                ))
+        })
+    }
+
     /// Where the drafts of live files are kept. Known without the `module` feature too: whoever
     /// leaves a domain removes them.
     pub(crate) fn live_drafts_dir(&self) -> PathBuf {

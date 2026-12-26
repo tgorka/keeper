@@ -153,6 +153,12 @@ pub fn window_unsaved_files_set(names: Vec<String>) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// Only the count leaves the window.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn unsaved_file_count() -> Option<u32> {
+    u32::try_from(UNSAVED_FILES.lock().ok()?.len()).ok()
+}
+
 /// Forget tracked unsaved file names once the main window is destroyed.
 #[cfg(desktop)]
 pub(crate) fn clear_unsaved_files() {

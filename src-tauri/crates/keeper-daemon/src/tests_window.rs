@@ -26,9 +26,13 @@ use crate::tests_replicas::{directory_synced, keeperd_holding_seeded};
 use crate::window::Bounds;
 
 /// keeper's window: it hosts nothing keeperd relays in these tests.
-struct Window;
+struct Window(Arc<std::sync::Mutex<crate::shell::WindowFacts>>);
 
 impl RelayHost for Window {
+    fn close_facts(&self) -> crate::shell::WindowFacts {
+        *self.0.lock().unwrap()
+    }
+
     fn relayed_call(&self, _: Relayed, _: String, _: Value) -> BoxFuture<'static, Reply> {
         Box::pin(async { Err(crate::shell::window_closed()) })
     }
@@ -62,11 +66,15 @@ async fn attached(report: AttachReport) -> (tempfile::TempDir, Headless, String,
 
 /// The window attached to `headless` over a real pair.
 pub(crate) async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
+    attach_window(headless, report, Window(Arc::default())).await
+}
+
+async fn attach_window(headless: &Headless, report: AttachReport, window: Window) -> ShellChannel {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let digest = crate::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
     let (keeperd, channel) = tokio::join!(
         headless.attach_shell(theirs),
-        ShellChannel::connect(ours, &digest, report, Arc::new(Window))
+        ShellChannel::connect(ours, &digest, report, Arc::new(window))
     );
     keeperd.expect("keeperd attached the window");
     channel.expect("the window attached")
@@ -1766,4 +1774,201 @@ async fn jobs_stream_suppresses_duplicate_snapshots_when_unrelated_rows_change()
     drop(channel);
     drop(headless.stop().await);
     drop(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
+    use crate::shell::WindowFacts;
+    use std::fs;
+
+    let mut replica = std::path::PathBuf::new();
+    let (dir, headless, _) = keeperd_holding_seeded(&[("wire.domains", "[]")], |path| {
+        with_an_agent(path);
+        replica = path.to_owned();
+    })
+    .await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    let absent = check().await.unwrap();
+    assert_eq!(absent["status"], "unknown");
+    assert!(absent["blocks"]["recording"].is_null());
+    assert!(absent["blocks"]["unsaved_files"].is_null());
+    assert!(!headless.link().attached());
+
+    // A device run alone is conclusive even with the window detached.
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = dir.path().join("fetch");
+    fs::write(&program, "#!/bin/sh\nsleep 2\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        dir.path().join(crate::device_source::FILE),
+        json!({
+            "version":1, "name":"private", "source":"private", "every_minutes":30,
+            "program":program, "device":dir.path().join("test-device"), "drive":dir.path(),
+            "recordings":"recordings", "page":"private.md"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let source = crate::device_source::here().unwrap();
+    assert_eq!(source.sync_now().await, None);
+    let fetching = check().await.unwrap();
+    assert_eq!(fetching["blocks"]["device_fetch"], true);
+    assert_eq!(fetching["status"], "blocked");
+    assert!(eventually(Duration::from_secs(10), || !source.fetching()).await);
+
+    let facts = Arc::new(std::sync::Mutex::new(WindowFacts {
+        recording: Some(false),
+        unsaved_files: Some(0),
+    }));
+    let channel = attach_window(&headless, report(), Window(Arc::clone(&facts))).await;
+    let idle = check().await.unwrap();
+    assert_eq!(
+        idle,
+        json!({
+            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+            "waits":[{"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
+        })
+    );
+    facts.lock().unwrap().recording = Some(true);
+    let recording = check().await.unwrap();
+    assert_eq!(recording["status"], "blocked");
+    assert_eq!(recording["blocks"]["recording"], true);
+    *facts.lock().unwrap() = WindowFacts {
+        recording: Some(false),
+        unsaved_files: Some(2),
+    };
+    let edits = check().await.unwrap();
+    assert_eq!(edits["status"], "blocked");
+    assert_eq!(edits["blocks"]["unsaved_files"], 2);
+    facts.lock().unwrap().unsaved_files = Some(0);
+
+    // The real owner's outbox, with no server to take the new session.
+    call(
+        &channel,
+        "agent_session_new",
+        json!({"database":"tgdrive","agent_actor":"nixie",
+        "body":"private session","pick":null}),
+    )
+    .await
+    .unwrap();
+    let outbox: u32 = rusqlite::Connection::open(&replica)
+        .unwrap()
+        .query_row("SELECT count(*) FROM _syncular_outbox", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(outbox > 0);
+
+    let files = replica.with_extension("files");
+    let drafts = files.join("live-drafts");
+    fs::create_dir_all(&drafts).unwrap();
+    fs::write(drafts.join("private.json"), "private draft").unwrap();
+    fs::write(drafts.join("private.tmp"), "in progress").unwrap();
+    fs::write(drafts.join("private.lock"), "").unwrap();
+    let puts = keeper_files::Layout::under(&files).queue_file;
+    fs::write(
+        &puts,
+        json!([{"request_id":"put","drive":"private",
+        "op":{"op":"create","entry_id":"entry","parent_id":"root","name":"private"},
+        "content_id":"id","size":1,"mtime_ms":null,"body":null}])
+        .to_string(),
+    )
+    .unwrap();
+    let jobs = replica.with_extension("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let commands: Vec<_> = ["queued", "sent", "accepted", "refused"]
+        .iter()
+        .map(|state| {
+            json!({"request_id":state,"descriptor":"jobs.submit","job_id":"private","params":{},
+            "state":state,"queued_at_ms":0})
+        })
+        .collect();
+    fs::write(
+        jobs.join(keeper_jobs::QUEUE_FILE),
+        json!({"commands":commands}).to_string(),
+    )
+    .unwrap();
+
+    let graph = keeper_graph::queue::beside(&replica, "ana");
+    drop(
+        keeper_graph::queue::GraphQueue::open(
+            &graph,
+            keeper_graph::queue::Binding {
+                server: crate::test_support::TEST_SERVER.into(),
+                domain: "tgdrive".into(),
+                actor: "ana".into(),
+                client: "dev1".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let db = rusqlite::Connection::open(&graph).unwrap();
+    for state in ["suspended", "accepted"] {
+        db.execute("INSERT INTO graph_intents
+            (request_id,server,domain,actor,client,descriptor,version,request_digest,state,enqueued_at,updated_at)
+            VALUES (?1,'private','tgdrive','ana','dev1','private',1,'private',?1,1,1)", [state]).unwrap();
+    }
+    let waiting = check().await.unwrap();
+    assert_eq!(
+        waiting,
+        json!({
+            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+            "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":1}]
+        })
+    );
+    fs::write(&puts, "unreadable").unwrap();
+    let partial = check().await.unwrap();
+    assert_eq!(partial["status"], "unknown");
+    assert!(partial["waits"][0]["files"].is_null());
+    assert_eq!(partial["waits"][0]["jobs"], 2);
+    facts.lock().unwrap().recording = Some(true);
+    assert_eq!(check().await.unwrap()["status"], "blocked");
+    drop(channel);
+    assert!(eventually(Duration::from_secs(2), || !headless.link().attached()).await);
+    assert_eq!(check().await.unwrap()["status"], "unknown");
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
+    let dir = crate::tests_replicas::private_dir();
+    let server = keeper_ports::server::ServerUrl::parse(crate::test_support::TEST_SERVER)
+        .unwrap()
+        .unwrap();
+    keeper_hq_client::databases::Authorization::listed(
+        vec!["tgdrive".into(), "unmounted".into()],
+        &[],
+    )
+    .save(dir.path(), &server)
+    .unwrap();
+    let hq = crate::tests::desktop_tests::holding_tgdrive(dir.path()).await;
+    let headless = crate::test_support::keeperd_over(dir.path(), hq, &[]).await;
+    let facts = crate::shell::WindowFacts {
+        recording: Some(false),
+        unsaved_files: Some(0),
+    };
+    let channel = attach_window(
+        &headless,
+        report(),
+        Window(Arc::new(std::sync::Mutex::new(facts))),
+    )
+    .await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let answer = wire
+        .call("app.safe_to_close", json!({}), door(Door::Cli))
+        .await
+        .unwrap();
+    assert_eq!(answer["status"], "unknown", "{answer}");
+    assert_eq!(
+        answer["waits"],
+        json!([
+            {"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0},
+            {"files":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null}
+        ])
+    );
+    drop(channel);
+    wire.close().await;
+    drop(headless.stop().await);
 }

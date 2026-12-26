@@ -545,7 +545,14 @@ fn modules(
             .collect()
     });
     let mut modules: Vec<Arc<dyn Module>> = vec![
-        keeper_runtime::app_module_with_domains(domains, crate::desktop::home(hq)),
+        keeper_runtime::desktop_app_module(
+            Some(domains),
+            crate::desktop::home(hq.clone()),
+            Some(crate::close::provider(
+                hq,
+                crate::close::Window::Attached(link.clone()),
+            )),
+        ),
         Arc::new(
             WireModule::new(
                 StateSource::Open(Arc::clone(store)),

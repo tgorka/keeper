@@ -695,13 +695,16 @@ async fn without_leave_to_take_it_only_looks() {
 #[tokio::test]
 async fn two_presses_are_one_run() {
     let rig = Rig::new(&format!("sleep 1; {NOTHING}"));
+    assert!(!rig.source.fetching());
     let run = rig.source.start(false).await.unwrap();
     assert!(rig.device().running.is_some());
+    assert!(rig.source.fetching());
     assert_eq!(
         rig.source.sync_now().await.unwrap(),
         "It is syncing already."
     );
     run.await.unwrap();
+    assert!(!rig.source.fetching());
     assert!(rig.device().running.is_none());
     assert_eq!(rig.asked().len(), 1);
 }

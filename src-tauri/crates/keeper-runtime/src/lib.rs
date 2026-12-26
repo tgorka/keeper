@@ -22,7 +22,8 @@ use keeper_runtime_api::{
 use serde_json::Value;
 
 pub use app::{
-    app_module, app_module_with_domains, app_module_with_home, DomainsProvider, HomeProvider,
+    app_module, app_module_with_domains, app_module_with_home, desktop_app_module, CloseProvider,
+    DomainsProvider, HomeProvider,
 };
 pub use error::StartError;
 pub use link::link_module;

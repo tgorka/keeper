@@ -624,6 +624,7 @@ mod tests {
                 "app.health",
                 "app.home",
                 "app.modules",
+                "app.safe_to_close",
                 "app.version"
             ]
         );
@@ -828,7 +829,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 86);
+        assert_eq!(ids.len(), 87);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

@@ -309,6 +309,15 @@ impl std::fmt::Debug for DomainLink {
     }
 }
 
+/// A mounted domain's durable queues, all from one configuration. The
+/// replica's own count is the one its owner publishes, even when offline.
+pub struct DomainQueues {
+    pub files: PathBuf,
+    pub graph: PathBuf,
+    pub jobs: PathBuf,
+    pub outbox: usize,
+}
+
 struct Db {
     name: String,
     replica: Arc<dyn Replica>,
@@ -342,6 +351,9 @@ enum LocalOpen {
 #[derive(Default)]
 struct Inner {
     server: Option<ServerUrl>,
+    /// The server whose replicas this configuration opened, even with
+    /// its address cleared. Never used to contact a server.
+    holding: Option<ServerUrl>,
     /// `agents.server_url` holds text the grammar refuses.
     address_refused: bool,
     /// The pairing whose replicas are held: the configured server's, or —
@@ -669,6 +681,51 @@ impl Hq {
             }
         }
         out
+    }
+
+    /// Anonymous slots for held and expected domains, including offline replicas.
+    /// An unopened domain has no counts. During restart even the list is unknown.
+    pub fn domain_queues(&self) -> Option<Vec<Option<DomainQueues>>> {
+        let data = self.platform.data_dir().ok()?;
+        let inner = lock(&self.inner);
+        if self.stopped.load(Ordering::SeqCst) || !matches!(inner.local_open, LocalOpen::Open) {
+            return None;
+        }
+        let mut slots = BTreeMap::new();
+        for name in inner
+            .authorization
+            .open
+            .iter()
+            .chain(inner.domains.domains.iter().map(|d| &d.name))
+            .chain(
+                inner
+                    .domains
+                    .left
+                    .iter()
+                    .filter(|d| d.kept)
+                    .map(|d| &d.name),
+            )
+        {
+            slots.insert(name, None);
+        }
+        for db in &inner.dbs {
+            let state = db.replica.state();
+            let queues = match (&inner.holding, &inner.pairing) {
+                (Some(server), Some(pair)) if state.link != LinkState::Closed => {
+                    let actor = &pair.actor_id;
+                    Some(DomainQueues {
+                        files: databases::replica(&data, server, &db.name, actor)
+                            .with_extension("files"),
+                        graph: databases::graph_queue(&data, server, &db.name, actor),
+                        jobs: databases::jobs_state(&data, server, &db.name, actor),
+                        outbox: state.outbox,
+                    })
+                }
+                _ => None,
+            };
+            slots.insert(&db.name, queues);
+        }
+        Some(slots.into_values().collect())
     }
 
     /// The replica of `database`, when this device holds one.
@@ -1055,6 +1112,7 @@ impl Hq {
                 inner.stores.clear();
             }
             inner.server = server.clone();
+            inner.holding = holding.clone();
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
             inner.authorization = authorization.clone();

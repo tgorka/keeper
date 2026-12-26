@@ -24,6 +24,7 @@ Only the `app` reads, `companion.status`, `messages.draft` and `describe`:
 - `app.version`
 - `app.modules`
 - `app.health` (no sentence over the socket)
+- `app.safe_to_close` ([Can keeper close now?](#can-keeper-close-now))
 - `app.capabilities`
 - `app.domains` (empty for a caller on the socket)
 - `app.home` (see [This device's home](#this-devices-home-apphome))
@@ -226,6 +227,10 @@ pair carries `keeper.wire.v1` both ways, told apart by `type`:
    *Shell channel*); anything else is `NOT_FOUND`.
 4. `{"type":"domains",…}` replaces the report; `{"type":"server_url","value":<string|null>}` updates keeperd's mirror
    of `agents.server_url` (`null` removes it).
+5. On a close check keeperd sends `{"type":"close_facts","call_id":"…"}` on the attached pair. The
+   window replies with only `recording` and `unsaved_files`, read from the same state as the quit prompt.
+   No window is launched or focused. A detach, a missing reply after one second or an unreadable reply
+   leaves those facts unknown. Keeperd keeps no previous answer.
 
 ## The browser door, `keeper-web-host` (story E04 S1)
 
@@ -506,6 +511,43 @@ lists them.
 
 Exit codes: `0` success (a proposal made too), `1` operational, `2` configuration or usage, `3` a prerequisite is
 missing (the wire off, the lock held, no listener and no state of its own), `4` it did not run.
+
+### Can keeper close now?
+
+Run `keeper-cli app safe-to-close` for text or `keeper-cli app safe-to-close --json` for one JSON
+line. Both ask the read-only operation `app.safe_to_close` with `{}` once on the existing socket.
+This command needs the wire on. Even with `--state <dir>` it only dials the listener, never claims
+the directory or opens a replica. The default timeout is five seconds, including the dial.
+Use `--deadline <seconds>` to change it.
+
+```json
+{"status":"safe","blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},"waits":[{"files":2,"graph":0,"jobs":1,"outbox":3,"live_drafts":1}]}
+```
+
+| Exit | Status | What an installer should do |
+| --- | --- | --- |
+| 0 | `safe` | All facts are known and nothing blocks closing. Proceed promptly. |
+| 1 | `blocked` | Wait for the recording or device fetch to finish, or for unsaved window files to be saved. A known blocker wins even when other facts are unknown. |
+| 3 | `unknown` | Defer replacement. At least one fact is missing and there is no known blocker. |
+
+Each entry in `waits` describes one domain. These changes survive a restart. The counts cover file
+puts still to send, unresolved graph intents, queued or sent jobs commands, commits in the replica's
+outbox and saved live drafts. A draft can also have commits in the outbox, so do not sum the counts.
+This device-wide check includes domains outside the socket's reach list. It reveals the number of
+domains and their counts, with no names, paths, identifiers or content. Array positions identify
+domains only within this answer.
+
+An unknown fact is `null`. An unmounted domain has five null counts. An unknown domain list is
+`null`, and a known empty list is `[]`. With no window attached, the recording and unsaved-file
+facts are unknown. A stopped service, disabled wire, older listener without the operation or timeout
+gives the same shape with every fact unknown.
+
+```json
+{"status":"unknown","blocks":{"recording":null,"device_fetch":null,"unsaved_files":null},"waits":null}
+```
+
+The check takes a snapshot. It does not reserve a quiet period or stop new work from starting.
+Only exit 0 from a completed check permits replacement.
 
 ## What a caller may do
 

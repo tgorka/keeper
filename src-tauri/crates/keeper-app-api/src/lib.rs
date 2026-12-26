@@ -1,4 +1,4 @@
-//! The `app` module's contract (story 123.2): six `read` operations of
+//! The `app` module's contract (story 123.2): seven `read` operations of
 //! scope `App`, answered by `keeper-runtime` itself.
 //!
 //! - `app.version`: version, build, and the digest of the one committed
@@ -14,6 +14,7 @@
 //! - `app.home`: the channel and the features resolved for this device, in
 //!   keeper's own words alone: [`AppHomeVm`] has no field that could name a
 //!   domain or quote a document.
+//! - `app.safe_to_close`: work a quit interrupts and counts that survive it.
 //!
 //! **Contributions (epic 124).** Under the `catalogue` feature, the
 //! `app` module declares today's interface — 13 views, 10 settings
@@ -187,6 +188,70 @@ pub struct AppHomeVm {
     pub unused_documents: u32,
 }
 
+/// Only these three facts can block closing keeper.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBlockers {
+    pub recording: Option<bool>,
+    pub device_fetch: Option<bool>,
+    pub unsaved_files: Option<u32>,
+}
+
+/// Durable work for one anonymous domain. Counts can overlap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WaitingChanges {
+    pub files: Option<u32>,
+    pub graph: Option<u32>,
+    pub jobs: Option<u32>,
+    pub outbox: Option<u32>,
+    pub live_drafts: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseStatus {
+    Safe,
+    Blocked,
+    #[default]
+    Unknown,
+}
+
+/// A snapshot, never a reservation. A missing fact is unknown, including
+/// the entire domain list when the host cannot establish it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct SafeToCloseVm {
+    pub status: CloseStatus,
+    pub blocks: CloseBlockers,
+    pub waits: Option<Vec<WaitingChanges>>,
+}
+
+impl SafeToCloseVm {
+    #[must_use]
+    pub fn new(blocks: CloseBlockers, waits: Option<Vec<WaitingChanges>>) -> Self {
+        let known = waits.as_ref().is_some_and(|domains| {
+            domains.iter().all(|d| {
+                [d.files, d.graph, d.jobs, d.outbox, d.live_drafts]
+                    .iter()
+                    .all(Option::is_some)
+            })
+        });
+        let status = match (blocks.recording, blocks.device_fetch, blocks.unsaved_files) {
+            (Some(true), _, _) | (_, Some(true), _) | (_, _, Some(1..)) => CloseStatus::Blocked,
+            (Some(false), Some(false), Some(0)) if known => CloseStatus::Safe,
+            _ => CloseStatus::Unknown,
+        };
+        Self {
+            status,
+            blocks,
+            waits,
+        }
+    }
+}
+
+pub const SAFE_TO_CLOSE: &str = "app.safe_to_close";
+
 fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)
 }
@@ -240,6 +305,12 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "whether keeper is serving, degraded or stopped",
         &["app", "health"],
         schema::<HealthVm>,
+    ),
+    op(
+        SAFE_TO_CLOSE,
+        "whether keeper can close now and what survives a restart (exit 0 safe, 1 blocked, 3 unknown)",
+        &["app", "safe-to-close"],
+        schema::<SafeToCloseVm>,
     ),
     op(
         "app.capabilities",

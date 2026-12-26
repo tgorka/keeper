@@ -742,6 +742,11 @@ pub async fn seen(kind: DeviceWarningKind, at_ms: i64) -> Option<String> {
 
 impl DeviceSource {
     #[must_use]
+    pub(crate) fn fetching(&self) -> bool {
+        self.one.try_lock().is_err()
+    }
+
+    #[must_use]
     pub fn new(data: PathBuf, quit: watch::Receiver<bool>) -> Arc<Self> {
         let notes = Notes::read(&data);
         Arc::new(Self {
