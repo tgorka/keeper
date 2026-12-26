@@ -155,6 +155,22 @@ describe("useRequestedPlace", () => {
     expect(requestedPlaceStore.getState()).toEqual(asked);
   });
 
+  it("is forgotten when a view of keeper's comes over the map, which stays under it", () => {
+    const go = vi.fn(async () => true);
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const { rerender } = renderHook(
+      ({ places }: { places: ReadonlyMap<string, PlaceVm> }) =>
+        useRequestedPlace(places, go, false),
+      { initialProps: { places: new Map<string, PlaceVm>() } },
+    );
+    act(() => requestRiverPlace("conversation"));
+    act(() => primaryViewStore.setState({ view: "sync" }));
+    const here = { ...companion, id: "conversation" };
+    rerender({ places: new Map([["conversation", here]]) });
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    rerender({ places: new Map([["conversation", here]]) });
+    expect(go).not.toHaveBeenCalled();
+  });
   it("does nothing in a detached river window", () => {
     const goPlace = vi.fn(async () => true);
     requestRiverPlace(COMPANION_PLACE_ID);

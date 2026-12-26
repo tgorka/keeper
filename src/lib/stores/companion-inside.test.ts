@@ -1,5 +1,6 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { homeVm } from "@/test/home-vm";
@@ -25,8 +26,10 @@ import {
   showCompanion,
   shrinkCompanion,
   standOnStone,
+  standsNow,
   stoneAnew,
   toggleCompanion,
+  useShrunk,
 } from "./companion-inside";
 import { homeStore } from "./hidden-views";
 import { openPinnedConversation, resetPinnedCompanionForTest } from "./pinned-companion";
@@ -375,6 +378,24 @@ describe("the map's stone", () => {
     expect(state()).toMatchObject({ onStone: true, full: false, refusal: null });
   });
 
+  it("is on nobody's stone under a view of keeper's, and one key there changes no preference", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" }, { where: "stone" });
+    const off = standOnStone();
+    expect(standsNow()).toBe("stone");
+    primaryViewStore.setState({ view: "sync" });
+    expect(standsNow()).toBe("here");
+    const { result } = renderHook(useShrunk);
+    expect(result.current).toBe(true);
+    toggleCompanion();
+    expect(view()).toBe(COMPANION_VIEW);
+    expect(state().full).toBe(false);
+    // And back to the view it was pressed in.
+    toggleCompanion();
+    expect(view()).toBe("sync");
+    off();
+  });
+
   it("tells a press from a step back, once", async () => {
     await follow();
     // A map that is on screen forgets by itself what it kept of the stone. One nobody came to stand for,
@@ -391,6 +412,13 @@ describe("the map's stone", () => {
     await openCompanion({ threadId: "t-2" }, { where: "stone" });
     requestedPlaceStore.setState(({ seq }) => ({ placeId: null, seq: seq + 1 }));
     expect(stoneAnew()).toBe(false);
+    // Under a view of keeper's the stone stands there still: its flag opens nothing with the map.
+    const off = standOnStone();
+    primaryViewStore.setState({ view: "sync" });
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
+    expect(view()).toBe(RIVER_VIEW);
+    expect(stoneAnew()).toBe(false);
+    off();
   });
 
   it("has the person in the client in all three, by what stands on the screen", async () => {

@@ -171,7 +171,12 @@ export function useRequestedPlace(
   });
   useEffect(() => {
     if (detached) return;
+    const off = primaryViewStore.subscribe(({ view }, before) => {
+      // The map stays under a view of keeper's (D-123): what comes only then calls nobody out of it.
+      if (view !== before.view && view !== RIVER_VIEW) forgetRequest();
+    });
     return () => {
+      off();
       if (primaryViewStore.getState().view !== RIVER_VIEW) forgetRequest();
     };
   }, [detached]);

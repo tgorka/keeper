@@ -1,0 +1,40 @@
+---
+id: D-123
+title: "A view of keeper's stands in a room over the River, on its stone or in full screen"
+date: "2026-12-26"
+status: decided
+story: "all-in-river epic-ground 2"
+amends: []
+---
+
+# D-123: A view of keeper's stands in a room over the River, on its stone or in full screen
+
+A view took the map's place, and the map was built again on the way back. The owner wants everything of keeper's on the River. Now the
+River is the ground, and a view opens on its enlarged stone with the river, the top bar and the flags around it, or in full screen.
+
+- **The view's id stays the primary view.** The shell draws the River and the view beside it. Whatever sets a view, a link, a shortcut, a
+  notice, opens its room, and setting the River closes it. Refused: a layer inside the map with the River as the view. A dozen places ask
+  which view is there and would have been told the wrong one.
+- **The room is a sibling of the map in the page**, for a child's keys and presses would be heard by the map. It is a region, no dialog:
+  that role silences the companion's keys and hides T3 Code's view.
+- **One mount, two sizes,** as an open file has (D-115). The choice is kept for each view on this device, by its id. What a small map
+  forces is never kept, and Escape out of full screen says nothing of what is preferred.
+- **One rock.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
+  away and needs 640 x 320 under the bar, on a map of 700 px at least.
+- **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
+  view. `setView` waits for that answer only while a view has something to ask.
+  A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
+  view's stands before the person.
+- **A closed room is unmounted.** No view lives unseen, marks a chat read or takes a dropped file.
+- **Full screen covers the map:** it stays mounted, hidden, `inert` and quiet. One constant says so (`UNDER_FULL_SCREEN`); to unmount it
+  works too. Measured in WebKitGTK with software drawing, covered against unmounted: at rest 2.5 % of a core against 2.0; a letter 12.6 ms
+  against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
+  not measured yet.
+- **Alt 1 to 5 are the flags in a view too.** On Linux they win there over keeper's view chords, as they do on the map.
+- **Without a River** (hidden, failed, a phone) a view is drawn as it always was. One that fails under a view takes only itself down.
+- **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
+  high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
+  where its stone is, the view waits 0.7 s for it and then has full screen until it does.
+- **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
+  Bridges, Recording and Recordings. Open: the other views, a room as a step of Back and Forward, the room's bar with a view's own search,
+  keeping the conversation bar beside the stone where it fits.

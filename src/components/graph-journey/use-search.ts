@@ -173,6 +173,8 @@ export interface SearchState extends Search {
   waiting: boolean;
   /** What that is. */
   asking: SearchQuestion | null;
+  /** How often somebody asked, by Enter or from outside the bar: the same question twice is two. */
+  presses: number;
   unfolded: boolean;
   unfold(): void;
   fold(): void;
@@ -357,6 +359,7 @@ export function useSearch(
   const revisionRef = useRef(0);
   const [asked, setAsked] = useState<SearchQuestion | null>(null);
   const [again, setAgain] = useState(0);
+  const [presses, setPresses] = useState(0);
   const [unfolded, setUnfolded] = useState(false);
   const [switched, setSwitched] = useState(false);
   const [order, setOrder] = useState<SearchOrder>("best");
@@ -635,6 +638,7 @@ export function useSearch(
       setOrder("best");
       setQuestion(next, true);
       put(next);
+      setPresses((n) => n + 1);
       // The same question asked again is read again.
       setAgain((n) => n + 1);
     },
@@ -740,6 +744,7 @@ export function useSearch(
     answer,
     waiting: standing && landed === null,
     asking: landed === null ? asked : null,
+    presses,
     unfolded,
     unfold: useCallback(() => {
       if (latest.current.unfolded) return;
@@ -787,6 +792,7 @@ export function useSearch(
     stop: useCallback(() => put(NO_QUESTION), [put]),
     run: useCallback(
       (part: Partial<SearchQuestion> = {}, external = false) => {
+        setPresses((n) => n + 1);
         const current = latest.current.question;
         const next = placed({ ...current, ...part });
         const typed = part.text !== undefined && part.text !== current.text;

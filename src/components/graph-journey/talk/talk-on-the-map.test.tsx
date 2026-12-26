@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import { resetCoreClientForTest } from "@/lib/core";
+import type { RoomOnRiver } from "@/lib/room/ground";
 import { platformStore } from "@/lib/stores/platform";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
@@ -66,8 +67,9 @@ async function open(places: PlaceVm[], more: Partial<JourneyShell> = {}) {
     commands: { pinnedCompanion: () => ({ label: "Nixi", threadId: "t", environmentId: null }) },
     ...more,
   };
-  render(<RiverView shell={shell} />);
+  const view = render(<RiverView shell={shell} />);
   await screen.findByRole("list", { name: "All drives entries" });
+  return (room: RoomOnRiver | null) => view.rerender(<RiverView shell={shell} room={room} />);
 }
 
 const others = () => placesFixture(0).filter(({ id }) => id !== "companion");
@@ -110,6 +112,31 @@ describe("the conversation on the map", () => {
     expect(panel()).toHaveTextContent("about nothing");
     key();
     await waitFor(() => expect(panel()).toBeNull());
+  });
+
+  it("is not unfolded by its key under a view, where nobody would see it", async () => {
+    const under = await open([...others(), COMPANION]);
+    await waitFor(() => expect(line()).not.toBeNull());
+    const door = {
+      leave: vi.fn(),
+      back: vi.fn(),
+      focus: vi.fn(),
+      owns: () => false,
+      place: vi.fn(),
+      makeWay: vi.fn(),
+    };
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door });
+    key();
+    await settle();
+    expect(panel()).toBeNull();
+    // Options does not offer it either.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    await screen.findByRole("menuitem", { name: /^Search / });
+    expect(screen.queryByRole("menuitem", { name: /^Ask Nixi/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    under(null);
+    key();
+    await waitFor(() => expect(panel()).toBeInTheDocument());
   });
 
   it("starts the microphone from the line", async () => {
