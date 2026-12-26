@@ -268,4 +268,21 @@ describe("FileWorkspace (stories 1.3 & 1.5, C1-REQ-16, C1-REQ-19, CV/AD-8)", () 
     fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
     expect(screen.getByTestId("file-workspace")).toHaveAttribute("data-aside-folded", "false");
   });
+
+  it("still toggles from outside the workspace when map Ask/Talk sits under an inert or hidden map", () => {
+    render(
+      <>
+        <div inert aria-hidden="true">
+          <div className="journey-ask" />
+        </div>
+        <button type="button">File bar</button>
+        <FileWorkspace label="Harbor walk" aside={<div>Docked chat</div>}>
+          <div>File contents</div>
+        </FileWorkspace>
+      </>,
+    );
+    const bar = screen.getByRole("button", { name: "File bar" });
+    fireEvent.keyDown(bar, { key: "\\", code: "Backslash", metaKey: true });
+    expect(screen.getByTestId("file-workspace")).toHaveAttribute("data-aside-folded", "true");
+  });
 });

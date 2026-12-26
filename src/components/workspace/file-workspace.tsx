@@ -200,8 +200,11 @@ export function FileWorkspace({
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.defaultPrevented || !isWorkspaceFoldShortcut(event) || underDialog()) return;
       if (rootRef.current?.closest("[inert]") != null) return;
+      const hasLiveMapTalk = Array.from(
+        document.querySelectorAll(".journey-ask, .journey-talk"),
+      ).some((el) => el.closest('[inert], [aria-hidden="true"], [hidden]') === null);
       if (
-        document.querySelector(".journey-ask, .journey-talk") !== null &&
+        hasLiveMapTalk &&
         !(event.target instanceof Node && rootRef.current?.contains(event.target))
       ) {
         return;
