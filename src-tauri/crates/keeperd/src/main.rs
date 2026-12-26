@@ -183,7 +183,7 @@ mod desktop {
     /// Whether anything of protection stands in `dir` (D-118), asked before a
     /// database opens. keeperd has no key yet: what is closed stays closed.
     fn tell(untold: keeper_keyed::Untold, dir: &std::path::Path) -> Result<(), u8> {
-        let device = keeper_keyed::Device::new(dir, &["keeper.db", "wire/state.db"]);
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE);
         match untold.without_a_key(&[device]) {
             Ok(keeper_keyed::Standing::Nothing) => {}
             Ok(standing) => tracing::warn!(?standing, "keeper's data on this device is locked"),

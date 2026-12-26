@@ -477,7 +477,7 @@ pub(crate) fn tell_how_the_data_stands(
     data_dir: Option<std::path::PathBuf>,
 ) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    const CORE: &[&str] = &["keeper.db", "wire/state.db"];
+    const CORE: &[&str] = keeper_daemon::state::CORE;
     // A phone has no socket and no store beside it.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     const CORE: &[&str] = &["keeper.db"];

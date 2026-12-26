@@ -25,6 +25,9 @@ use crate::store;
 
 /// The store's path under the data directory.
 pub const STATE_DB: &str = "wire/state.db";
+/// The databases a computer's keeper cannot do without: on a device whose data
+/// is protected a missing one is damage, and a key is proven on them (D-118).
+pub const CORE: &[&str] = &[KEEPER_DB, STATE_DB];
 /// The keys copied once from `keeper.db` (KD/AD-18).
 pub const KEYS: [&str; 9] = [
     "wire.enabled",
