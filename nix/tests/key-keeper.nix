@@ -398,7 +398,7 @@ pkgs.testers.runNixOSTest {
         holder = main("keeper-key.service")
         machine.send_chars("exit\n")
         until("the full lock on vanished session", lambda: main("keeper-key.service") not in (0, holder), 60)
-        until("session vanished", lambda: "alice" not in machine.succeed("loginctl list-sessions --no-legend"))
+        until("session vanished", lambda: "tty1" not in machine.succeed("loginctl list-sessions --no-legend"))
         machine.succeed("systemctl is-active user@1000.service")
         assert "Closing { reason: Logout" in journal()
         until("locked", is_locked)

@@ -1270,6 +1270,45 @@ async fn a_final_locked_word_is_heard_when_the_holder_exits() {
         child.wait().unwrap();
         assert_eq!(ended, Seen::Ended(Lost::Locked), "round {round}");
     }
+
+    // Deterministic check of the drain path: peer shuts down its read half so
+    // `speaks` hits EPIPE before `State::Locked` arrives on the socket, then
+    // writes `State::Locked` within DRAIN and closes.
+    said.lock().unwrap().holder = std::process::id();
+    let socket = dir.path().join("epipe.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    let holder_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = Hello::read(&mut stream).await.unwrap();
+        stream
+            .write_all(&Hello::new(Role::Holder, "test").frame())
+            .await
+            .unwrap();
+        let open = State::Open {
+            deadline: keeper_vault::BootNs(1 << 40),
+        };
+        stream.write_all(&Tell::State(open).frame()).await.unwrap();
+        let std_stream = stream.into_std().unwrap();
+        std_stream.shutdown(std::net::Shutdown::Read).unwrap();
+        let mut stream = UnixStream::from_std(std_stream).unwrap();
+        let _ = shut_tx.send(());
+        sleep(Duration::from_millis(60)).await;
+        stream
+            .write_all(&Tell::State(State::Locked).frame())
+            .await
+            .unwrap();
+        let _ = stream.flush().await;
+    });
+    let line = Line::connect_on(Machine::system_on(&bus), &socket, "test")
+        .await
+        .unwrap();
+    shut_rx.await.unwrap();
+    let _ = line.closed().await;
+    let ended = sees(&line, |seen| matches!(seen, Seen::Ended(_))).await;
+    holder_task.await.unwrap();
+    assert_eq!(ended, Seen::Ended(Lost::Locked));
 }
 
 /// I2 (holder): a peer that sends a request and immediately half-closes
