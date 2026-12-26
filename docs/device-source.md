@@ -51,6 +51,8 @@ A key keeper does not know refuses the file, and the row says so.
   the recordings folder.
 - `--auto` marks a run nobody pressed for. Without `--take` the program takes nothing off the device and frees nothing
   on it.
+- A program holds the device no longer than it must, and asks for its sound in parts where the device forgets what it sent,
+  read or not: a cut then costs one part.
 - keeper starts one run at a time. `SIGTERM` asks it to stop: it lets the device go, stores what it has and ends. After 8
   seconds it is killed, so what it stored must outlive that. One that says nothing for 15 minutes is stopped the same way.
 - When keeper's app itself quits, the program is told to stop and may end after keeper, with nobody left to read it. So
@@ -69,9 +71,21 @@ One JSON object a line on its standard output. keeper passes over an `event` and
 | `phase` | `phase`: `connecting`, `downloading`, `saving`, … | shown while it goes |
 | `progress` | `bytes_done`, `bytes_total` | |
 | `recording` | `source_id`, `folder` | one was handed over |
-| `look` | `device`: `battery_pct`, `stored_minutes` | the last word of a run without `--take` |
-| `done` | `outcome`: `complete`, `nothing_new` or `partial`; `battery_pct`, `lost_overwritten` | the last word |
-| `failed` | `code`, `waiting` | the last word. `waiting`: something was taken off the device that is not in the drive yet, and stands in `--state`. It is never left out where that is so: without it keeper says that nothing was taken |
+| `look` | `device`: `battery_pct`, `stored_minutes`, `stored_seconds`, `free_seconds`, `capacity_seconds`; `still_connected` | the last word of a run without `--take` |
+| `done` | `outcome`: `complete`, `nothing_new` or `partial`; `battery_pct`, `lost_overwritten`, `not_arrived_seconds`, `lost_seconds`, `overwritten_seconds`, `still_connected`; `stored_seconds`, `free_seconds`, `capacity_seconds` | the last word |
+| `failed` | `code`, `waiting`, `not_arrived_seconds`, `lost_seconds`, `overwritten_seconds`, `still_connected`; `stored_seconds`, `free_seconds`, `capacity_seconds` | the last word. `waiting`: something was taken off the device that is not in the drive yet, and stands in `--state`. It is never left out where that is so: without it keeper says that nothing was taken |
+
+**A program compares** what the device announced with what is whole on disk, after every run, and says the difference:
+
+- `not_arrived_seconds`: sound the device announced in this run that is not whole here. The device may have it still. Left
+  out, the run did not get to ask.
+- `lost_seconds`: sound the device has let go of that never arrived here. Another program may have taken it. Each second is
+  said once, and one that nobody heard is said by the next run.
+- `overwritten_seconds`: the same of sound the device wrote over because its memory was full.
+- `stored_seconds`, `free_seconds`, `capacity_seconds`: how much sound the device held as it was asked, how much more fits once
+  the run is over, and how much fits at all. On an empty device the last two are the same.
+- `still_connected`: whether this computer is still connected to the device although the program let it go. A program asks
+  the system for that, and does not take a disconnect that was accepted for one that happened. Left out, nobody asked.
 
 `code` is `not_reachable` (out of reach, or another program holds the device: the two look alike), `bluetooth`,
 `not_supported`, `disk_full`, `storage_unwritable`, `folder_missing`, `cancelled`, or any other for a failed connection.
@@ -83,6 +97,13 @@ keeper has its own words for each and shows none of the program's.
   times, length, source, device and player, and `time_quality: uncertain` where the source does not vouch for the time. It
   holds facts alone and no word of what was said. A page a person deleted is not made again.
 - **The row** has the last run with its result, the battery as the device said it last, and when the next run is.
+- **What did not arrive** is a warning on the row, on the flag of Devices and in Notifications, with how much it is. What is
+  lost or overwritten stands until the person presses *Seen*: a good run after it does not hide it, and more of it is added.
+  What a run did not get stands until a run finds out what became of it, also while the device is out of reach. A connection
+  that stays up is a warning until a run says that it is down, and the next run comes as after a failure.
+- **How much more fits** is a line of its own. A device fills while it is away, when nobody can ask it, so keeper reckons with
+  the sound a day that its runs found (six hours until then, three at least). It warns once six hours would be left if the
+  days were half as loud again.
 - **While runs go by themselves** the clock and the definition are looked at once a minute, so a computer that slept is not
   late by its sleep.
 - **After a failure** the next run by itself comes in 15 minutes, then 30, then an hour, and never later than the

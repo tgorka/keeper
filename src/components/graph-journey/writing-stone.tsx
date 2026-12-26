@@ -12,23 +12,32 @@ export interface WritingStoneSlots {
   bank: ReactNode;
 }
 
+export type StoneDrawing = Pick<WritingStoneSlots, "face" | "side"> & { edges: ReactNode };
+
 interface Props extends WritingStoneSlots {
+  /** Replacing the stones must leave the conversation mounted, including an unsent draft. */
+  replace?(draw: (parts: StoneDrawing) => ReactNode): ReactNode;
   upstream: ReactNode;
   edges: ReactNode;
 }
 
 /** Preserve the order in which a keyboard or screen reader reaches the stones and their links. */
-export function WritingStone({ face, upstream, side, edges, ask, bank }: Props) {
-  return (
+export function WritingStone(props: Props) {
+  const draw = ({ face, side, edges }: StoneDrawing) => (
     <>
       <ul className="journey-stones" aria-label="Stones">
         {face}
-        {upstream}
+        {props.upstream}
         {side}
       </ul>
       {edges}
-      {ask}
-      {bank}
+    </>
+  );
+  return (
+    <>
+      {props.replace ? props.replace(draw) : draw(props)}
+      {props.ask}
+      {props.bank}
     </>
   );
 }

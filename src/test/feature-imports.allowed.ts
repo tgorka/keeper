@@ -100,6 +100,9 @@ export const ALLOWED: readonly string[] = [
   "settings/voice-section.tsx -> voice/voice-wake",
   "transcription/transcript-player.tsx -> notes/editor/media-playback",
   "transcription/transcript-viewer.tsx -> notes/editor/media-playback",
+  // The notes' one reader of a leading `---` block, as in `raw-rendered-view.tsx`: a second reader here
+  // could fold other bytes than the properties form draws (DW-E124-5).
+  "viewers/front-matter.tsx -> notes/properties-panel",
   "viewers/markdown-preview.ts -> notes/editor/format-commands",
   "viewers/markdown-preview.ts -> notes/editor/indent-keymap",
   "viewers/markdown-preview.ts -> notes/editor/live-preview",

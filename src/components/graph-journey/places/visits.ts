@@ -8,6 +8,7 @@
  */
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
+import type { LinkPosition } from "../connections";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
 import type { Filters, SearchScope } from "../use-finder";
@@ -33,6 +34,7 @@ export interface KeptFilter {
 
 /** The row a person had selected, as the map keeps it. */
 export interface KeptRow {
+  connections?: LinkPosition;
   id: string;
   /** The stone it was picked in. */
   holder: string | null;
@@ -43,6 +45,8 @@ export interface KeptRow {
 /** A file open on the stone, and the question of the answer it stands over. */
 export interface KeptFile extends KeptOpenLeaf {
   over: SearchQuestion | null;
+  /** Its row in the list under it. */
+  row: string | null;
 }
 
 export interface Visit {
@@ -120,7 +124,12 @@ export const sameFile = (a: Visit, b: Visit): boolean =>
  * file that is open.
  */
 export function sameVisit(a: Visit, b: Visit): boolean {
-  return sameStone(a, b) && sameFile(a, b) && (a.row?.id ?? null) === (b.row?.id ?? null);
+  return (
+    sameStone(a, b) &&
+    sameFile(a, b) &&
+    !!a.row?.connections === !!b.row?.connections &&
+    (a.row?.id ?? null) === (b.row?.id ?? null)
+  );
 }
 
 const nearest = (stack: readonly Visit[]): Visit | undefined => stack[stack.length - 1];

@@ -5,10 +5,17 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   deviceSource: vi.fn(),
   deviceSourceSync: vi.fn(),
   deviceSourceAutomatic: vi.fn(),
+  deviceSourceSeen: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
-import { deviceSource, deviceSourceAutomatic, deviceSourceSync } from "@/lib/ipc/client";
+import {
+  deviceSource,
+  deviceSourceAutomatic,
+  deviceSourceSeen,
+  deviceSourceSync,
+  frontendErrorReport,
+} from "@/lib/ipc/client";
 import type { DeviceSourceVm } from "@/lib/ipc/gen/DeviceSourceVm";
 import { deviceSourceSignal, everyWords, sourceRows } from "./device-source";
 import { devicesVm } from "./devices";
@@ -27,6 +34,13 @@ const OMI: DeviceSourceVm = {
   nextMs: NOW + 115 * MINUTE,
   batteryPct: 81,
   batteryMs: NOW - 5 * MINUTE,
+  warnings: [],
+  room: { freeSeconds: 28 * 3_600, capacitySeconds: 31 * 3_600 },
+};
+const MISSING: DeviceSourceVm["warnings"][number] = {
+  kind: "missing",
+  atMs: NOW,
+  sentence: "About 40 minutes did not arrive. They are lost, or another app took them.",
 };
 const rows = (over: Partial<DeviceSourceVm> = {}) =>
   sourceRows({ answer: { device: { ...OMI, ...over }, problem: null }, nowMs: NOW });
@@ -47,6 +61,7 @@ describe("the recording device a program serves here", () => {
     expect(words()).toEqual([
       ["Omi", "2 new recordings."],
       ["Automatic", "every 2 hours, next in 2 hours"],
+      ["Room for sound", "About 28 of 31 hours free"],
       ["Battery", "81%, 5 minutes ago"],
     ]);
     expect(rows()[0]).toMatchObject({ tone: "quiet", atMs: NOW - 5 * MINUTE, actsStay: true });
@@ -69,11 +84,89 @@ describe("the recording device a program serves here", () => {
     ]);
   });
 
+  it("warns of what went missing whatever the last run did, until a person has seen it", async () => {
+    vi.mocked(deviceSourceSeen).mockResolvedValue(null);
+    const connected = {
+      kind: "connected" as const,
+      atMs: NOW,
+      sentence: "Omi is still connected. Turn Bluetooth off and on, or it may record nothing.",
+    };
+    const [first, missing, held] = rows({ warnings: [MISSING, connected] });
+    expect(first).toMatchObject({ detail: "2 new recordings.", tone: "warn" });
+    expect(missing).toMatchObject({
+      title: "About 40 minutes did not arrive",
+      detail: "They are lost, or another app took them.",
+      tone: "warn",
+      actsStay: true,
+    });
+    expect(held).toMatchObject({ title: "Omi is still connected", tone: "warn" });
+    expect(held?.acts).toBeUndefined();
+    await missing?.acts?.[0]?.run();
+    expect(deviceSourceSeen).toHaveBeenCalledExactlyOnceWith("missing", NOW);
+    // A background service from before says nothing of warnings and of its memory.
+    const { warnings: _, room: __, ...before } = OMI;
+    const old = sourceRows({
+      answer: { device: before as DeviceSourceVm, problem: null },
+      nowMs: NOW,
+    });
+    expect(old[0]).toMatchObject({ tone: "quiet" });
+    expect(old).toHaveLength(3);
+  });
+
+  it("lets a person put away what is gone, and leaves what a run settles itself", () => {
+    const one = (kind: DeviceSourceVm["warnings"][number]["kind"], sentence: string) => ({
+      kind,
+      atMs: NOW,
+      sentence,
+    });
+    const warnings = [
+      MISSING,
+      one("overwritten", "About 3 hours were overwritten. Omi was full: sync it more often."),
+      one("outstanding", "About 25 minutes are still to come. The next run asks for them."),
+      one("connected", "Omi is still connected. Turn Bluetooth off and on."),
+    ];
+    const acts = rows({ warnings })
+      .slice(1, 5)
+      .map(({ title, acts }) => [title, acts?.[0]?.label]);
+    expect(acts).toEqual([
+      ["About 40 minutes did not arrive", "Seen"],
+      ["About 3 hours were overwritten", "Seen"],
+      ["About 25 minutes are still to come", undefined],
+      ["Omi is still connected", undefined],
+    ]);
+  });
+
+  it("stands on the flag of Devices before any figure", () => {
+    const flag = (warnings: DeviceSourceVm["warnings"]) =>
+      devicesVm({
+        device: { facts: null, failed: false, nowMs: NOW },
+        mine: { value: null, failed: null },
+        source: { answer: { device: { ...OMI, warnings }, problem: null }, nowMs: NOW },
+      })?.reading;
+    expect(flag([MISSING])).toEqual({
+      tone: "warn",
+      text: "About 40 minutes did not arrive",
+      icon: "warning",
+    });
+    expect(flag([])?.tone).toBe("quiet");
+  });
+
+  it("says when hardly anything fits any more", () => {
+    const room = { freeSeconds: 1_200, capacitySeconds: 31 * 3_600 };
+    expect(words({ room })[2]).toEqual(["Room for sound", "Less than an hour of 31 hours free"]);
+  });
+
   it("offers the switch it does not stand on", async () => {
     vi.mocked(deviceSourceAutomatic).mockResolvedValue(null);
     await rows()[1]?.acts?.[0]?.run();
     expect(deviceSourceAutomatic).toHaveBeenLastCalledWith(false);
-    const off = rows({ automatic: false, nextMs: null, batteryPct: null, batteryMs: null });
+    const off = rows({
+      automatic: false,
+      nextMs: null,
+      batteryPct: null,
+      batteryMs: null,
+      room: null,
+    });
     expect(off[1]).toMatchObject({ title: "Automatic", detail: "Off. When on, every 2 hours" });
     expect(off).toHaveLength(2);
     await off[1]?.acts?.[0]?.run();
@@ -109,6 +202,18 @@ describe("the recording device a program serves here", () => {
     stop();
   });
 
+  it("logs a question that fails alike each time once", async () => {
+    vi.useFakeTimers();
+    vi.mocked(deviceSource).mockRejectedValue(new Error("not in this window"));
+    showPlaces(["notifications"]);
+    const stop = deviceSourceSignal.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(vi.mocked(deviceSource).mock.calls.length).toBeGreaterThan(3);
+    expect(frontendErrorReport).toHaveBeenCalledOnce();
+    stop();
+    vi.useRealTimers();
+  });
+
   it("stands on the Devices stone, after this computer", () => {
     const vm = devicesVm({
       device: { facts: null, failed: false, nowMs: NOW },
@@ -117,7 +222,7 @@ describe("the recording device a program serves here", () => {
     });
     const ids = vm?.face?.rows.map(({ id }) => id) ?? [];
     expect(ids[0]).toBe("device:this");
-    expect(ids.slice(-3)).toEqual(["source", "source:automatic", "source:battery"]);
+    expect(ids.slice(-4)).toEqual(["source", "source:automatic", "source:room", "source:battery"]);
   });
 
   it("has its Sync on the folder itself, with how the run goes, in the drive that has the node", () => {
@@ -147,13 +252,18 @@ describe("the recording device a program serves here", () => {
         "Omi holds about 39 minutes. It is set up here to be looked at only.",
         "Holds about 39 minutes.",
       ],
-      ["The connection to Omi was cut. What came is kept.", "The connection to Omi was cut."],
+      ["The copy from Omi ended early. What came is kept.", "The copy from Omi ended early."],
       ["2 new recordings.", "2 new recordings."],
     ]) {
       const last = { endedMs: NOW, end: "done" as const, recordings: 0, sentence: sentence ?? "" };
       expect(parts(strip({ ...OMI, last })?.within?.(["alpha"])?.face)?.[0]?.detail).toBe(short);
       expect(rows({ last })[0]?.detail).toBe(sentence);
     }
+    const lost = parts(strip({ ...OMI, warnings: [MISSING] })?.within?.(["alpha"])?.face)?.[0];
+    expect(lost).toMatchObject({
+      detail: "About 40 minutes did not arrive.",
+      tone: "warn",
+    });
     expect(strip(OMI)?.within?.(["beta"])).toBeNull();
     // Without a device it says what it always did.
     expect(parts(strip(null)?.within?.(["alpha"])?.face)).toEqual([]);

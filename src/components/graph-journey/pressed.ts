@@ -52,6 +52,10 @@ export function pressedPart<T>(name: string, ask: () => Promise<T>): PressedPart
   };
 }
 
+export const CONNECTIONS = pressedPart("the connections", () =>
+  import("./connections").then((module) => module.Connections),
+);
+
 export const WATER_INSPECTOR = pressedPart("the inspector", () =>
   import("./water-inspector").then((module) => module.WaterInspector),
 );
@@ -93,7 +97,7 @@ export const FEATURE_STONE = pressedPart("this feature", () => import("./places/
 
 /** The menu of whatever on the map was pressed for one. */
 export const RIVER_MENU = pressedPart("the menu", () =>
-  import("./river-menu").then((module) => module.RiverContextMenu),
+  import("./map-menu").then((module) => module.MapMenu),
 );
 
 /** What Back and Forward unfold into, and the kept history: it comes by itself, once the map stands. */

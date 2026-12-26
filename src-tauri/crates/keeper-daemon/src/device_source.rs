@@ -166,6 +166,46 @@ pub struct DeviceProgressVm {
     pub percent: Option<u8>,
 }
 
+/// What a warning is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum DeviceWarningKind {
+    /// Sound the device let go of that never arrived here. It stands until the person has seen it.
+    Missing,
+    /// Sound the device wrote over because its memory was full. It stands as long.
+    Overwritten,
+    /// Sound a run asked for that did not arrive. It stands until a run finds out what became of it.
+    Outstanding,
+    /// The last run could not end the connection, and a device that is held may store nothing.
+    Connected,
+    /// Its memory is nearly full, or may be by now. It stands until a run made room.
+    Filling,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DeviceWarningVm {
+    pub kind: DeviceWarningKind,
+    /// When the run ended that told of it.
+    #[ts(type = "number")]
+    pub at_ms: i64,
+    /// For the person, in two short sentences: a row has one line for each.
+    pub sentence: String,
+}
+
+/// How much more sound fits on the device about now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DeviceRoomVm {
+    #[ts(type = "number")]
+    pub free_seconds: u64,
+    #[ts(type = "number")]
+    pub capacity_seconds: u64,
+}
+
 /// The device, for the map.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -184,6 +224,9 @@ pub struct DeviceSourceVm {
     pub battery_pct: Option<u8>,
     #[ts(type = "number | null")]
     pub battery_ms: Option<i64>,
+    pub warnings: Vec<DeviceWarningVm>,
+    /// `null` until a program said it.
+    pub room: Option<DeviceRoomVm>,
 }
 
 /// The device of this computer, if a file defines one, or why it cannot be shown.
@@ -204,12 +247,129 @@ struct Notes {
     /// Failures in a row.
     failures: u32,
     battery: Option<(u8, i64)>,
+    /// Seconds of sound that did not arrive since the person last saw it, and when a run last told so.
+    missing: Option<(u64, i64)>,
+    /// The same of sound the device wrote over.
+    overwritten: Option<(u64, i64)>,
+    /// Seconds the last run that asked for them did not get, and since when some are.
+    outstanding: Option<(u64, i64)>,
+    /// Since when runs end without the connection.
+    connected: Option<i64>,
+    room: Option<Room>,
     /// The recordings that have or had their page.
     paged: BTreeSet<String>,
     /// They stood here and could not be read: whose page a person deleted is not
     /// known any more.
     #[serde(skip)]
     unsure: bool,
+}
+
+const HOUR: u64 = 3_600;
+const DAY: u64 = 24 * HOUR;
+/// How much sound a day brings until runs have shown it, and for how many days that counts.
+const PER_DAY: u64 = 6 * HOUR;
+const LEARNT_OVER: u64 = 3 * DAY;
+/// Days in a drawer show nothing of a day it is worn.
+const LEAST_PER_DAY: u64 = 3 * HOUR;
+/// With less than this left, or a quarter of a small memory, the person is told.
+const LOW_ROOM: u64 = 6 * HOUR;
+
+/// The device's memory as the last run that asked left it, and how fast it fills. Nobody can ask a
+/// device that is away, and that is when it fills: so what is left now is reckoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Room {
+    free: u64,
+    capacity: u64,
+    at_ms: i64,
+    /// Seconds of sound a day.
+    per_day: u64,
+    /// Since when it is low, and full, where the last run found it so: one warning for all of it.
+    #[serde(default)]
+    low_ms: Option<i64>,
+    #[serde(default)]
+    full_ms: Option<i64>,
+}
+
+impl Room {
+    /// After a run that found what `told` says. `gone`: seconds of sound that were on the device since
+    /// the run before and are not any more, lost or written over.
+    fn after(before: Option<Self>, told: &Told, gone: u64, now_ms: i64) -> Option<Self> {
+        let (stored, free) = (told.stored_seconds?, told.free_seconds?);
+        let capacity = told.capacity_seconds.filter(|capacity| *capacity > 0)?;
+        let per_day = before.map_or(PER_DAY, |before| {
+            let left = before.capacity.saturating_sub(before.free);
+            let new = stored.saturating_add(gone).saturating_sub(left);
+            let past = before.past(now_ms);
+            // The days before weigh as much as `LEARNT_OVER`: one loud hour is no loud day.
+            let learnt = u128::from(before.per_day) * u128::from(LEARNT_OVER / DAY);
+            let sum = (learnt + u128::from(new)) * u128::from(DAY);
+            u64::try_from(sum / u128::from(LEARNT_OVER + past)).unwrap_or(u64::MAX)
+        });
+        let mut room = Self {
+            free: free.min(capacity),
+            capacity,
+            at_ms: now_ms,
+            per_day: per_day.clamp(LEAST_PER_DAY, DAY),
+            low_ms: None,
+            full_ms: None,
+        };
+        let since = |of: fn(&Self) -> i64| {
+            let was = before.map(|before| of(&before));
+            Some(was.filter(|was| *was <= now_ms).unwrap_or(now_ms))
+        };
+        // Once it was said, a little room more or less is no other warning.
+        let told = before.is_some_and(|before| before.is_low(now_ms));
+        if room.free < room.low() || (told && room.free < room.low().saturating_mul(2)) {
+            room.low_ms = since(Self::low_at);
+        }
+        if room.free == 0 {
+            room.full_ms = since(Self::full_at);
+        }
+        Some(room)
+    }
+
+    /// Seconds since then; a clock that was set back makes none.
+    fn past(&self, now_ms: i64) -> u64 {
+        u64::try_from(now_ms.saturating_sub(self.at_ms) / 1_000).unwrap_or(0)
+    }
+
+    fn left(&self, now_ms: i64) -> u64 {
+        let new = u128::from(self.past(now_ms)) * u128::from(self.per_day) / u128::from(DAY);
+        self.free
+            .saturating_sub(u64::try_from(new).unwrap_or(u64::MAX))
+    }
+
+    /// When only `left` seconds are free, as it fills by `per_day`.
+    fn reaches(&self, left: u64, per_day: u64) -> i64 {
+        let takes = u128::from(self.free.saturating_sub(left)) * u128::from(DAY) * 1_000
+            / u128::from(per_day.max(1));
+        self.at_ms
+            .saturating_add(i64::try_from(takes).unwrap_or(i64::MAX))
+    }
+
+    fn low(&self) -> u64 {
+        LOW_ROOM.min(self.capacity / 4)
+    }
+
+    /// When the person is told: as if the days were half as loud again as those before.
+    fn low_at(&self) -> i64 {
+        self.low_ms
+            .unwrap_or_else(|| self.reaches(self.low(), self.per_day.saturating_mul(3) / 2))
+    }
+
+    fn full_at(&self) -> i64 {
+        self.full_ms
+            .unwrap_or_else(|| self.reaches(0, self.per_day))
+    }
+
+    /// What a run found stands, also where the clock was set back since.
+    fn is_low(&self, now_ms: i64) -> bool {
+        self.low_ms.is_some() || now_ms >= self.low_at()
+    }
+
+    fn is_full(&self, now_ms: i64) -> bool {
+        self.full_ms.is_some() || now_ms >= self.full_at()
+    }
 }
 
 impl Notes {
@@ -261,6 +421,43 @@ impl Notes {
     }
 }
 
+/// A value of a program's, `None` where it is not of its kind: the rest of its line, whether anything
+/// came, still counts.
+fn lenient<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(value)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// [`lenient`] for a count: some programs write a whole number as `2400.0`.
+fn whole<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(value)?;
+    let float = || value.as_f64().filter(|n| n.fract() == 0.0);
+    Ok(value
+        .as_u64()
+        .or_else(|| format!("{:.0}", float()?).parse().ok()))
+}
+
+/// [`whole`], where nothing said is none.
+fn whole_or_none<'de, D: serde::Deserializer<'de>>(value: D) -> Result<u64, D::Error> {
+    Ok(whole(value)?.unwrap_or(0))
+}
+
+/// What a program says of the device's memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct Told {
+    #[serde(deserialize_with = "whole")]
+    stored_seconds: Option<u64>,
+    #[serde(deserialize_with = "whole")]
+    free_seconds: Option<u64>,
+    #[serde(deserialize_with = "whole")]
+    capacity_seconds: Option<u64>,
+}
+
 /// One line of the program, as far as keeper reads it. Any other is passed over.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -276,18 +473,40 @@ enum Line {
     Recording {},
     Look {
         device: Looked,
+        #[serde(default, deserialize_with = "lenient")]
+        still_connected: Option<bool>,
     },
     Done {
         outcome: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "lenient")]
         battery_pct: Option<u8>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "whole")]
         lost_overwritten: Option<u64>,
+        #[serde(default, deserialize_with = "whole_or_none")]
+        lost_seconds: u64,
+        #[serde(default, deserialize_with = "whole_or_none")]
+        overwritten_seconds: u64,
+        #[serde(default, deserialize_with = "whole")]
+        not_arrived_seconds: Option<u64>,
+        #[serde(default, deserialize_with = "lenient")]
+        still_connected: Option<bool>,
+        #[serde(flatten)]
+        memory: Told,
     },
     Failed {
         code: String,
         #[serde(default)]
         waiting: bool,
+        #[serde(default, deserialize_with = "whole_or_none")]
+        lost_seconds: u64,
+        #[serde(default, deserialize_with = "whole_or_none")]
+        overwritten_seconds: u64,
+        #[serde(default, deserialize_with = "whole")]
+        not_arrived_seconds: Option<u64>,
+        #[serde(default, deserialize_with = "lenient")]
+        still_connected: Option<bool>,
+        #[serde(flatten)]
+        memory: Told,
     },
     #[serde(other)]
     Other,
@@ -295,10 +514,12 @@ enum Line {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Looked {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     battery_pct: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "whole")]
     stored_minutes: Option<u64>,
+    #[serde(flatten)]
+    memory: Told,
 }
 
 /// `1 new recording`, `3 new recordings`.
@@ -306,6 +527,92 @@ fn counted(recordings: u32) -> String {
     match recordings {
         1 => "1 new recording".to_owned(),
         n => format!("{n} new recordings"),
+    }
+}
+
+/// `About 25 minutes`, `About 7 hours`.
+fn about(seconds: u64) -> String {
+    match ((seconds + 30) / 60, (seconds + 1_800) / 3_600) {
+        _ if seconds < 60 => "Less than a minute".to_owned(),
+        (1, _) => "About a minute".to_owned(),
+        (minutes, _) if minutes < 120 => format!("About {minutes} minutes"),
+        (_, hours) => format!("About {hours} hours"),
+    }
+}
+
+impl Notes {
+    /// `take`: whether a run may take what is still to come.
+    fn warnings(&self, name: &str, take: bool, now_ms: i64) -> Vec<DeviceWarningVm> {
+        // `about` speaks of one thing below this.
+        let one = |seconds: u64| seconds < 90;
+        let missing = self.missing.map(|(seconds, at_ms)| {
+            let which = if one(seconds) {
+                "It is lost, or another app took it."
+            } else {
+                "They are lost, or another app took them."
+            };
+            let said = format!("{} did not arrive. {which}", about(seconds));
+            (DeviceWarningKind::Missing, at_ms, said)
+        });
+        let overwritten = self.overwritten.map(|(seconds, at_ms)| {
+            let were = if one(seconds) { "was" } else { "were" };
+            let why = if take {
+                format!("{name} was full: sync it more often.")
+            } else {
+                "Its memory was full.".to_owned()
+            };
+            let said = format!("{} {were} overwritten. {why}", about(seconds));
+            (DeviceWarningKind::Overwritten, at_ms, said)
+        });
+        let outstanding = self.outstanding.map(|(seconds, at_ms)| {
+            let (are, them) = if one(seconds) {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
+            let next = if take {
+                format!("The next run that reaches {name} asks for {them}.")
+            } else {
+                format!("{name} is set up here to be looked at only.")
+            };
+            let said = format!("{} {are} still to come. {next}", about(seconds));
+            (DeviceWarningKind::Outstanding, at_ms, said)
+        });
+        let connected = self.connected.map(|at_ms| {
+            let said = format!(
+                "{name} is still connected. Turn Bluetooth off and on, or it may record nothing."
+            );
+            (DeviceWarningKind::Connected, at_ms, said)
+        });
+        let filling = self.room.and_then(|room| {
+            let (at_ms, so) = if room.is_full(now_ms) {
+                (room.full_at(), format!("{name} may be full by now."))
+            } else if room.is_low(now_ms) {
+                let left = room.left(now_ms);
+                let are = if one(left) { "is" } else { "are" };
+                (
+                    room.low_at(),
+                    format!("{} of room {are} left.", about(left)),
+                )
+            } else {
+                return None;
+            };
+            let then = if take {
+                format!("Sync {name}, or it writes over its oldest sound.")
+            } else {
+                format!("Then {name} writes over its oldest sound.")
+            };
+            Some((DeviceWarningKind::Filling, at_ms, format!("{so} {then}")))
+        });
+        [missing, overwritten, filling, outstanding, connected]
+            .into_iter()
+            .flatten()
+            .map(|(kind, at_ms, sentence)| DeviceWarningVm {
+                kind,
+                at_ms,
+                sentence,
+            })
+            .collect()
     }
 }
 
@@ -396,6 +703,7 @@ pub fn stop_for_quit() {
 }
 
 const NO_DEVICE: &str = "No device is set up on this computer.";
+const NOT_KEPT: &str = "keeper could not keep this on this computer.";
 
 /// [`DeviceSource::read`] of this process' device, off the async workers.
 pub async fn answer() -> DeviceSourceAnswerVm {
@@ -420,6 +728,15 @@ pub async fn set_automatic(on: bool) -> Option<String> {
         return Some(NO_DEVICE.to_owned());
     };
     let kept = tokio::task::spawn_blocking(move || source.set_automatic(on)).await;
+    kept.unwrap_or_else(|error| Some(error.to_string()))
+}
+
+/// [`DeviceSource::seen`] of this process' device, off the async workers.
+pub async fn seen(kind: DeviceWarningKind, at_ms: i64) -> Option<String> {
+    let Some(source) = here() else {
+        return Some(NO_DEVICE.to_owned());
+    };
+    let kept = tokio::task::spawn_blocking(move || source.seen(kind, at_ms)).await;
     kept.unwrap_or_else(|error| Some(error.to_string()))
 }
 
@@ -485,9 +802,11 @@ impl DeviceSource {
             }
         };
         let notes = lock(&self.held).clone();
+        let now_ms = (self.now)();
         DeviceSourceAnswerVm {
             device: Some(DeviceSourceVm {
-                next_ms: notes.next_ms(definition.every_ms(), (self.now)()),
+                next_ms: notes.next_ms(definition.every_ms(), now_ms),
+                warnings: notes.warnings(&definition.name, definition.take, now_ms),
                 name: definition.name,
                 page: definition.page,
                 automatic: notes.automatic,
@@ -496,6 +815,10 @@ impl DeviceSource {
                 last: notes.last,
                 battery_pct: notes.battery.map(|(pct, _)| pct),
                 battery_ms: notes.battery.map(|(_, at)| at),
+                room: notes.room.map(|room| DeviceRoomVm {
+                    free_seconds: room.left(now_ms),
+                    capacity_seconds: room.capacity,
+                }),
             }),
             problem: None,
         }
@@ -515,7 +838,36 @@ impl DeviceSource {
         // What the person sees is what a restart would find.
         lock(&self.held).automatic = before;
         self.tell();
-        Some("keeper could not keep this on this computer.".to_owned())
+        Some(NOT_KEPT.to_owned())
+    }
+
+    /// The person has seen the warning `kind` of `at_ms`: why that was not kept, or `None`. What a
+    /// run added since then stands, and so does one that settles by itself. Blocking.
+    #[must_use]
+    pub fn seen(&self, kind: DeviceWarningKind, at_ms: i64) -> Option<String> {
+        let of = |notes: &mut Notes| match kind {
+            DeviceWarningKind::Missing => Some(std::mem::take(&mut notes.missing)),
+            DeviceWarningKind::Overwritten => Some(std::mem::take(&mut notes.overwritten)),
+            DeviceWarningKind::Outstanding
+            | DeviceWarningKind::Connected
+            | DeviceWarningKind::Filling => None,
+        };
+        let put = |notes: &mut Notes, value| match kind {
+            DeviceWarningKind::Overwritten => notes.overwritten = value,
+            _ => notes.missing = value,
+        };
+        let mut before = None;
+        let kept = self.keep(|notes| {
+            if let Some(told) = of(notes) {
+                before = told;
+                put(notes, told.filter(|(_, told_ms)| *told_ms != at_ms));
+            }
+        });
+        let error = kept.err()?;
+        tracing::warn!(%error, "that the person saw a warning was not kept");
+        put(&mut lock(&self.held), before);
+        self.tell();
+        Some(NOT_KEPT.to_owned())
     }
 
     /// The person asks for a run now: why there is none, or `None` once it goes.
@@ -572,6 +924,11 @@ impl DeviceSource {
         let failed = |code: &str| Line::Failed {
             code: code.to_owned(),
             waiting: false,
+            lost_seconds: 0,
+            overwritten_seconds: 0,
+            not_arrived_seconds: None,
+            still_connected: None,
+            memory: Told::default(),
         };
         let state = self.data.join(FOLDER).join("program");
         if let Err(error) = private_folder(&state) {
@@ -711,16 +1068,46 @@ impl DeviceSource {
         let (written, unwritten) = self.pages(definition);
         let recordings = handed.max(written);
         let name = &definition.name;
+        let (lost, overwritten, outstanding, connected, memory) = match &ended {
+            Line::Done {
+                lost_seconds,
+                overwritten_seconds,
+                not_arrived_seconds,
+                still_connected,
+                memory,
+                ..
+            }
+            | Line::Failed {
+                lost_seconds,
+                overwritten_seconds,
+                not_arrived_seconds,
+                still_connected,
+                memory,
+                ..
+            } => (
+                *lost_seconds,
+                *overwritten_seconds,
+                *not_arrived_seconds,
+                *still_connected,
+                *memory,
+            ),
+            Line::Look {
+                still_connected,
+                device,
+            } => (0, 0, None, *still_connected, device.memory),
+            _ => (0, 0, None, None, Told::default()),
+        };
         let (end, mut sentence, battery) = match ended {
             Line::Done {
                 outcome,
                 battery_pct,
                 lost_overwritten,
+                ..
             } => {
                 let partly = outcome == "partial";
                 let mut said = if partly {
                     format!(
-                        "The connection to {name} was cut. What came is kept, and the rest comes next time."
+                        "The copy from {name} ended early. What came is kept, and the next run asks for the rest."
                     )
                 } else if recordings == 0 {
                     "Nothing new.".to_owned()
@@ -739,7 +1126,7 @@ impl DeviceSource {
                 };
                 (end, said, battery_pct)
             }
-            Line::Look { device } => {
+            Line::Look { device, .. } => {
                 let said = match device.stored_minutes {
                     Some(minutes) => format!(
                         "{name} holds about {minutes} minutes. It is set up here to be looked at only, so nothing was taken off it."
@@ -748,7 +1135,7 @@ impl DeviceSource {
                 };
                 (DeviceRunEnd::Looked, said, device.battery_pct)
             }
-            Line::Failed { code, waiting } => (
+            Line::Failed { code, waiting, .. } => (
                 DeviceRunEnd::Failed,
                 why(name, &code, waiting, recordings),
                 None,
@@ -760,12 +1147,44 @@ impl DeviceSource {
         if unwritten > 0 {
             sentence.push_str(" A page of it could not be written; the next run tries again.");
         }
-        tracing::info!(?end, recordings, unwritten, "a device's run ended");
+        tracing::info!(
+            ?end,
+            recordings,
+            unwritten,
+            lost,
+            overwritten,
+            ?outstanding,
+            ?connected,
+            "a device's run ended"
+        );
         let kept = self.keep(|notes| {
             notes.failures = match end {
+                // A connection that stays up is to be ended soon.
+                _ if connected == Some(true) => notes.failures.saturating_add(1),
                 DeviceRunEnd::Failed | DeviceRunEnd::Partly => notes.failures.saturating_add(1),
                 DeviceRunEnd::Done | DeviceRunEnd::Looked => 0,
             };
+            // A run that did not get to ask changes nothing about it.
+            if let Some(connected) = connected {
+                // The same connection is no other warning.
+                notes.connected = connected.then_some(notes.connected.unwrap_or(now));
+            }
+            for (told, seconds) in [
+                (&mut notes.missing, lost),
+                (&mut notes.overwritten, overwritten),
+            ] {
+                if seconds > 0 {
+                    let before = told.map_or(0, |(seconds, _)| seconds);
+                    *told = Some((before.saturating_add(seconds), now));
+                }
+            }
+            // A run that did not get to ask leaves what was reckoned.
+            notes.room = Room::after(notes.room, &memory, lost.saturating_add(overwritten), now)
+                .or(notes.room);
+            if let Some(seconds) = outstanding {
+                let since = notes.outstanding.map_or(now, |(_, since)| since);
+                notes.outstanding = (seconds > 0).then_some((seconds, since));
+            }
             notes.last = Some(DeviceRunVm {
                 ended_ms: now,
                 end,

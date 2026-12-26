@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
 import type { FileControl, FileRoom } from "@/lib/viewers/file-frame";
 import type { RiverMenuEntry, RiverMenuState } from "../context-menu";
 import { RiverContextMenu } from "../river-menu";
-import { fitControls, isPress, TITLE_ROOM } from "./fit-controls";
+import { fitControls, isPress, shownPress, TITLE_ROOM } from "./fit-controls";
 import type { FrameStore } from "./frame-store";
 
 export interface FileBarProps {
@@ -70,7 +70,7 @@ function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): R
       icon,
       hint,
       disabled,
-      shortcut: keys?.replace(/\+/g, " "),
+      shortcut: keys === undefined ? undefined : shownPress(keys),
       // What opens something is no switch: the menu goes, and that comes from More.
       ...(opens === undefined && pressed !== undefined ? { checked: pressed, stays: true } : {}),
       onSelect: () => run(more()),
