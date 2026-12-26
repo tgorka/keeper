@@ -1211,8 +1211,8 @@ mod tests {
             hq.start().await.expect("starts on a train");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(hq.domain_link("tgdrive").is_none(), "nothing is linked");
-            let ways: [fn(&Hq, &str) -> Result<Files, String>; 3] =
-                [read_here, open_to_fetch, open_served];
+            type Way = fn(&Hq, &str) -> Result<Files, String>;
+            let ways: [Way; 3] = [read_here, open_to_fetch, open_served];
             if last_word == "listed" {
                 let roots = roots_of(&hq);
                 assert_eq!(roots.len(), 1, "its drive is shown");
