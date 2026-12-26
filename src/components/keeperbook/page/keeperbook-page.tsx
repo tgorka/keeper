@@ -984,7 +984,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const zoomStrip = !boardOn && !onStone;
   /** A phone held upright has no room for zoom beside the lying bar. */
   const barAtFoot = hasRail && railPlace === "along";
-  const zoomAbove = barAtFoot && width < railNeeds + ZOOM_WIDTH + NOTCHES;
+  const zoomAbove = zoomStrip && barAtFoot && width < railNeeds + ZOOM_WIDTH + NOTCHES;
   zoomIsAbove.current = zoomAbove;
   const clear: Clear = {
     header,
@@ -992,6 +992,7 @@ function OpenPage(props: KeeperbookPageProps) {
     rail: railPlace === "rock" || !hasRail ? null : railPlace === "along" ? "bottom" : railSide,
   };
   const clearTop = header ? 64 : 12;
+  const clearFoot = barAtFoot && !onStone ? FOOT_BAR : 0;
   /**
    * A bar that finds no place on the rock takes one of the small sheet instead of lying over it, and so it does on a tablet
    * held upright and at a phone's foot. In a wider window the page's own margin is wider than the bar.
@@ -1083,7 +1084,7 @@ function OpenPage(props: KeeperbookPageProps) {
       preferences={preferences}
       side={railSide}
       place={railPlace}
-      aside={barAtFoot && zoomStrip && !zoomAbove}
+      aside={zoomStrip && barAtFoot && !zoomAbove}
       header={header}
       night={onStone}
       hidden={hidden}
@@ -1243,6 +1244,7 @@ function OpenPage(props: KeeperbookPageProps) {
                           view={view}
                           chrome={root}
                           clearTop={clearTop}
+                          clearFoot={clearFoot}
                           commit={commitText}
                           onTouch={touch}
                           onId={(id) =>
@@ -1331,7 +1333,7 @@ function OpenPage(props: KeeperbookPageProps) {
               label="Selection"
               target={selectionBox}
               clearTop={clearTop}
-              clearFoot={barAtFoot && !onStone ? FOOT_BAR : 0}
+              clearFoot={clearFoot}
             >
               {single?.type === "text" && linksIn(single.html).length > 0 && (
                 <ChromeButton
