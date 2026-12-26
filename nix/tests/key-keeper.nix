@@ -174,9 +174,9 @@ pkgs.testers.runNixOSTest {
         return "true" in journal().rsplit("unlocked: ", 1)[-1]
 
     def login():
-        machine.wait_until_tty_matches("1", "login: ")
+        machine.wait_until_tty_matches("1", r"login:\s*$")
         machine.send_chars("alice\n")
-        machine.wait_until_tty_matches("1", "Password: ")
+        machine.wait_until_tty_matches("1", r"Password:\s*$")
         machine.send_chars("made up\n")
         machine.wait_until_succeeds(
             "loginctl list-sessions --no-legend | grep -w tty1", timeout=60
@@ -403,7 +403,7 @@ pkgs.testers.runNixOSTest {
         assert "Closing { reason: Logout" in journal()
         until("locked", is_locked)
         assert not person_unlocks()
-        assert "there is no login session" in journal()
+        until("no login session logged", lambda: "there is no login session" in journal())
         assert shows("keeper-key.service", "StatusText") == "locked"
 
         # Log back in, unlock, then log out leaving a background process so the
@@ -423,7 +423,7 @@ pkgs.testers.runNixOSTest {
         until("locked", is_locked)
         # Nobody sits there, so no key is taken.
         assert not person_unlocks()
-        assert "there is no login session" in journal()
+        until("no login session logged again", lambda: journal().count("there is no login session") >= 2)
         assert shows("keeper-key.service", "StatusText") == "locked"
 
     with subtest("INV-3: no byte of a key on the disk, in a log or in a file in memory"):
