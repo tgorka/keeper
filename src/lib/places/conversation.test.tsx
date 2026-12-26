@@ -202,16 +202,19 @@ describe("the feed", () => {
     expect(place()).toBeUndefined();
   });
 
-  it("says how large the river is, for whoever asks whether the stone has the room", () => {
+  it.each(["before", "after"])("says how large the river is, drawn %s it", async (when) => {
     const river = document.createElement("div");
     river.className = "journey-plane";
     Object.defineProperties(river, {
       clientWidth: { value: 1368 },
       clientHeight: { value: 910 },
     });
-    document.body.append(river);
+    if (when === "before") document.body.append(river);
     render(<ConversationPlace />);
-    expect(companionInsideStore.getState().river).toMatchObject({ width: 1368, height: 910 });
+    if (when === "after") document.body.append(river);
+    await waitFor(() =>
+      expect(companionInsideStore.getState().river).toMatchObject({ width: 1368, height: 910 }),
+    );
     river.remove();
   });
 });

@@ -124,16 +124,28 @@ const RIVER = ".journey-plane";
 /** Says how large the map is, for as long as it is drawn: whether its stone has room for a conversation. */
 function useRiverMeasured(): void {
   useEffect(() => {
-    const river = document.querySelector(RIVER);
-    if (river === null) return;
+    let river: Element | null = null;
     const measure = () => {
-      const { clientWidth: width, clientHeight: height } = river;
+      const { clientWidth: width = 0, clientHeight: height = 0 } = river ?? {};
       if (width > 0 && height > 0) riverMeasured({ width, height });
     };
-    measure();
     const size = new ResizeObserver(measure);
-    size.observe(river);
-    return () => size.disconnect();
+    // The map may be drawn after this, whose code is there already when it is opened again.
+    const look = () => {
+      const now = document.querySelector(RIVER);
+      if (now === river) return;
+      size.disconnect();
+      river = now;
+      if (now !== null) size.observe(now);
+      measure();
+    };
+    look();
+    const page = new MutationObserver(look);
+    page.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      page.disconnect();
+      size.disconnect();
+    };
   }, []);
 }
 
