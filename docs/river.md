@@ -320,6 +320,7 @@ bar with the way back. Under the breadcrumb are the way to the menu and **New Ke
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
 shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu is there.
+Held upright, or on a smaller screen, the same is **New page** at the end of the bar.
 
 ## For whoever adds a feature to it
 

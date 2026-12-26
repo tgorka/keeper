@@ -18,6 +18,7 @@ import { detailStore } from "@/lib/stores/detail-ui";
 import { encryptionStatusStore } from "@/lib/stores/encryption-status";
 import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { mapBarStore } from "@/lib/stores/map-bar";
 import { pinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -1848,6 +1849,8 @@ describe("PhoneShell on an Android tablet", () => {
     act(() => primaryViewStore.getState().setView(RIVER_VIEW));
     const back = within(stackLevel(1)).getByRole("button", { name: "Back to Inbox" });
     const map = back.closest("[data-level]")?.querySelector("header + div");
+    // The map puts its new page at the end of this bar.
+    expect(back.closest("header")).toContainElement(mapBarStore.getState().slot);
     act(() => back.focus());
     const page = { server: "https://hq.example", domain: "alpha", entryId: "e1", title: "One" };
     act(() => keeperbookStore.getState().openOverMap(page));
