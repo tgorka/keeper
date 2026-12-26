@@ -134,6 +134,12 @@ impl Untold {
     /// protection stands in one of `devices`, or where that cannot be told;
     /// never protected on a clear no alone. A directory that is not there holds
     /// nothing.
+    ///
+    /// What it looks at is `Device`'s to say: always for the vault's files, by
+    /// their names, and at the first bytes of the core databases that are named.
+    /// keeper-cli names none, since it opens nothing of the app's. Where envelope
+    /// and latch are both gone it takes closed databases for plain ones: SQLite
+    /// then says "not a database", which is true, and nothing is made anew.
     pub fn without_a_key(&self, devices: &[Device]) -> Result<Standing, Failed> {
         let mut answer = Standing::Nothing;
         let mut roots = Vec::new();

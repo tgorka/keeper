@@ -28,6 +28,10 @@ pub fn app_data_dir() -> Option<PathBuf> {
 /// and each one its arguments name (D-118). keeper-cli has no key, so where
 /// anything of protection stands, or where that cannot be told, the databases
 /// below are locked for it: nothing is opened, made or taken for damaged.
+///
+/// It asks for the vault's files alone, by their names. The first bytes of a
+/// database would tell too, but keeper-cli opens nothing of the app's, not even
+/// to look: a keeper may be at work there.
 pub fn tell(args: &[std::ffi::OsString]) -> Result<(), keeper_keyed::Failed> {
     let untold = keeper_keyed::begin()?;
     untold.without_a_key(&places(args)).map(drop)
@@ -49,7 +53,7 @@ fn places(args: &[std::ffi::OsString]) -> Vec<keeper_keyed::Device> {
     app_data_dir()
         .into_iter()
         .chain(named.filter(|path| path.is_dir()))
-        .map(|dir| keeper_keyed::Device::new(dir, &["keeper.db", "wire/state.db"]))
+        .map(|dir| keeper_keyed::Device::new(dir, &[]))
         .collect()
 }
 
@@ -125,6 +129,24 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every directory an argument names is asked about, however it is given.
+    #[test]
+    fn a_directory_is_found_in_any_argument() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("text");
+        let args = |words: &[&str]| -> Vec<std::ffi::OsString> {
+            words.iter().map(std::ffi::OsString::from).collect()
+        };
+        let app = usize::from(app_data_dir().is_some());
+        let found = |words: &[&str]| places(&args(words)).len() - app;
+        assert_eq!(found(&["keeper-cli", "serve", "--state", path]), 1);
+        assert_eq!(
+            found(&["keeper-cli", "serve", &format!("--state={path}")]),
+            1
+        );
+        assert_eq!(found(&["keeper-cli", "files", "ls", "a=b", "--json"]), 0);
+    }
 
     fn names(dir: &Path) -> Vec<std::ffi::OsString> {
         let mut names: Vec<_> = std::fs::read_dir(dir)
