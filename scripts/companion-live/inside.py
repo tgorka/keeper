@@ -911,14 +911,14 @@ def hostile(world):
         " a.textContent = 'Press'; a.onclick = (e) => e.preventDefault();"
         " a.style = 'position:fixed;top:200px;left:200px;z-index:99999'; document.body.append(a); return 1; })()"
     )
-    for first, second in (("three", "four"), ("five", "six")):
+    for one, more in (("three", "four"), ("five", "six")):
         world.press_in("document.getElementById('press')")
-        world.view(f"(window.open('http://{first}.invalid/', '_blank'), 1)")
+        world.view(f"(window.open('http://{one}.invalid/', '_blank'), 1)")
         asks = wait("keeper asks for the press", lambda: world.windows(question))
         world.run("xdotool", "windowactivate", "--sync", asks[-1])
         world.key("Escape")
         wait("the question went", lambda: not world.windows(question))
-        world.view(f"(window.open('http://{second}.invalid/', '_blank'), 1)")
+        world.view(f"(window.open('http://{more}.invalid/', '_blank'), 1)")
         time.sleep(1.2)
         same(world.windows(question), [], "one press, one question")
     world.view("(document.getElementById('press').remove(), 1)")
@@ -1198,6 +1198,60 @@ def given(world):
     same(world.view("window.kept"), 1, "in the same page")
 
 
+def taken(world):
+    """A picture of an answer copied out, a file copied in a file manager, and a
+    secret an agent asks for, given in T3's own card."""
+    world.display()
+    world.server()
+    boat = picture(world, "boat.png", 64)
+    shutil.copy(boat, world.work / "boat.png")
+    shows = world.conversation("Draw a boat", f"SAY: Here it is: ![a boat]({world.work / 'boat.png'})")
+    world.keeper()
+    world.connect()
+    world.place()
+    world.call("companion_inside_open", threadId=shows)
+    world.state("ready", threadId=shows)
+    image = "[...document.querySelectorAll('img')].find((i) => i.naturalWidth === 64)"
+    wait("the picture is shown", lambda: world.view(f"Boolean({image})"), 20)
+    copied(world, text="oats")
+    world.press_in(image, 3)
+    copy = "[...document.querySelectorAll('[role=menuitem], button')].find((e) => e.textContent.trim() === 'Copy image')"
+    wait("T3's own menu", lambda: world.view(f"Boolean({copy})"), 8)
+    world.shot("menu")
+    world.press_in(copy)
+    offers = ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]
+    wait("the picture is on the clipboard", lambda: "image/png" in world.run(*offers, check=False).split(), 8)
+
+    # A file copied in a file manager is not read: whoever fills the clipboard would
+    # say which file (docs/companion.md, what stays in the desktop app).
+    listed = world.home / "copied.uris"
+    listed.write_text(boat.as_uri() + "\r\n")
+    world.start(["xclip", "-quiet", "-selection", "clipboard", "-t", "text/uri-list", "-i", listed])
+    wait("the clipboard", lambda: "text/uri-list" in world.run(*offers, check=False).split())
+    world.press_in(world.COMPOSER)
+    before = len(pictures(world))
+    world.key("ctrl+v")
+    time.sleep(2)
+    same(len(pictures(world)), before, "no file is taken")
+    print(f"  a copied file pasted writes {world.draft()!r}")
+
+    asks = world.conversation("Open the gate", "SECRET", until_done=False)
+    world.call("companion_inside_open", threadId=asks)
+    world.state("ready", threadId=asks)
+    field = "document.querySelector('input[type=password]')"
+    wait("T3's card", lambda: world.view(f"Boolean({field})"), 30)
+    # T3 draws the card anew once while the turn begins.
+    time.sleep(3)
+    world.press_in(field)
+    world.type("gull-4711")
+    wait("it is typed there", lambda: world.view(f"{field}.value") == "gull-4711")
+    world.shot("secret")
+    world.key("Return")
+    world.shows("The secret: it came.", 20)
+    assert "gull-4711" not in world.view("document.body.innerText"), "it is shown nowhere"
+    assert "gull-4711" not in world.log.read_text(errors="replace"), "nor in keeper's log"
+
+
 def asked(world):
     """What the page may use of the device: keeper asks, once for each kind,
     and only for the microphone and the clipboard."""
@@ -1325,7 +1379,7 @@ def weighs_keeper(pid):
     return int(re.search(r"^VmRSS:\s+(\d+)", text, re.M).group(1)) / 1024
 
 
-SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, last_one, jumps, given, asked, heard]
+SCENARIOS = [signed_in, moved, hidden, failed, ended, stubborn, hostile, quit_and_back, last_one, jumps, given, taken, asked, heard]
 
 
 def scenarios():
