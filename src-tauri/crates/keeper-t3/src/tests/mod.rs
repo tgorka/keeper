@@ -504,6 +504,50 @@ async fn malformed_primary_scopes_are_rejected_and_ended_or_owed() {
     }
 }
 
+/// Core-S7: a primary renewal whose `expiresAt` is already at or before the
+/// current clock is rejected, revoked (or owed with a conservative future
+/// lifetime), and leaves the previous working grant untouched.
+#[tokio::test]
+async fn primary_renewal_with_already_past_expiry_is_rejected_and_cleaned_up() {
+    let past_payload = json!({
+        "token": "fake-token-past",
+        "sessionId": "session-past",
+        "scopes": SCOPES,
+        "expiresAt": fake::NOW,
+    });
+
+    // 1. Revocation succeeds: previous grant survives and `session-past` is revoked.
+    let (scene, provider) = connected().await;
+    let before = scene.record().expect("previous grant");
+    scene.cli_says("issue", &past_payload.to_string(), 0);
+    assert_eq!(provider.issue().await, Err(CompanionError::Protocol));
+    assert!(
+        scene.argv().contains(&revoke_argv(&scene, "session-past")),
+        "past-expiry session must be revoked: {:?}",
+        scene.argv()
+    );
+    assert_eq!(scene.record().expect("still kept"), before);
+
+    // 2. Revocation fails: previous grant survives and `session-past` is owed
+    //    with a conservative future lifetime so it is not discarded on retry.
+    let (scene, provider) = connected().await;
+    scene.cli_says("issue", &past_payload.to_string(), 0);
+    scene.cli_says("revoke", "", 1);
+    scene.cli_says(
+        "list",
+        &json!([{ "sessionId": "session-past" }]).to_string(),
+        0,
+    );
+    assert_eq!(provider.issue().await, Err(CompanionError::Protocol));
+    let stored = scene.record().expect("kept");
+    assert_eq!(stored["sessionId"], SESSION);
+    assert_eq!(stored["owed"][0]["sessionId"], "session-past");
+    assert!(
+        stored["owed"][0]["expiresAtMs"].as_u64().unwrap_or(0) > at(fake::NOW),
+        "owed past-expiry session gets conservative future lifetime bound"
+    );
+}
+
 /// A store that reads and keeps nothing.
 struct ReadOnly;
 

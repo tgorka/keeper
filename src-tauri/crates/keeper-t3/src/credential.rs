@@ -563,9 +563,11 @@ impl T3Server {
             Asked::First => cli.issue().await?,
             Asked::List => self.issue_for_list(found).await?,
         };
-        let conservative_expiry = || self.now_ms().saturating_add(list_credential::HOLDS_MAX_MS);
+        let now = self.now_ms();
+        let conservative_expiry = || now.saturating_add(list_credential::HOLDS_MAX_MS);
+        let usable_expiry = issued.expires_at_ms.filter(|&at| at > now);
         let Some(scopes) = issued.scopes.filter(|scopes| as_asked(scopes, asked)) else {
-            let expiry = issued.expires_at_ms.unwrap_or_else(conservative_expiry);
+            let expiry = usable_expiry.unwrap_or_else(conservative_expiry);
             if cli.ended(&issued.session_id).await {
                 return Err(refused(
                     "T3 granted keeper other permissions than it asked for, so keeper gave them back",
@@ -577,8 +579,8 @@ impl T3Server {
                 "T3 granted keeper other permissions than it asked for, and could not be told to take them back",
             ));
         };
-        let (Some(token), Some(expires_at_ms)) = (issued.token, issued.expires_at_ms) else {
-            let expiry = issued.expires_at_ms.unwrap_or_else(conservative_expiry);
+        let (Some(token), Some(expires_at_ms)) = (issued.token, usable_expiry) else {
+            let expiry = usable_expiry.unwrap_or_else(conservative_expiry);
             if !cli.ended(&issued.session_id).await {
                 self.owe(held, environment_id, previous, issued.session_id, expiry)
                     .await;

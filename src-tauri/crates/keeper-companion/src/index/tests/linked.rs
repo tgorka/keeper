@@ -1046,60 +1046,107 @@ async fn late_reply_after_expiry_keeps_machine_expired_and_old() {
 }
 
 /// Core-S3: removing a machine in one links refresh and reinserting the same id
-/// in the next refresh allocates a fresh generation so an in-flight poll from
-/// before removal cannot overwrite the replacement's rows or last-heard time.
+/// in the next refresh allocates a fresh insertion identity and generation so a
+/// parked live poll from before removal cannot apply stale rows or leave the
+/// replacement stuck in live-only polling without its idle conversations.
 #[tokio::test(start_paused = true)]
 async fn removal_and_reinsertion_reject_in_flight_poll_from_earlier_link() {
-    let mut old_row = row("stale-old", 1);
-    old_row.title = "Stale from earlier link".into();
-    let mut new_row = row("fresh-new", 2);
-    new_row.title = "Fresh from replacement link".into();
+    let old_live = working("old-live", 1);
+    let mut old_idle = row("old-idle", 1);
+    old_idle.active = false;
+    let mut stale_row = working("stale-old", 1);
+    stale_row.title = "Stale from earlier link".into();
+    let mut fresh_idle = row("fresh-idle", 2);
+    fresh_idle.active = false;
+    fresh_idle.title = "Fresh idle from replacement link".into();
+    let fresh_live = working("fresh-live", 3);
 
-    let (bench, running) = shown(vec![], vec![("birch", vec![old_row.clone()])]).await;
-    once(&bench.companion, |page| page.rows.len() == 1).await;
+    let (bench, running) = shown(vec![], vec![("birch", vec![old_live, old_idle])]).await;
+    once(&bench.companion, |page| page.rows.len() == 2).await;
 
-    // Hold the next poll of birch (still returning `stale-old`).
-    let hold = bench.fake.hold("linked_threads:birch");
+    // Queue a captured old reply and hold the next LIVE poll of birch.
+    bench.fake.linked_reply_next(
+        "birch",
+        Ok(keeper_ports::companion::LinkedThreads {
+            threads: vec![stale_row],
+            projects: Vec::new(),
+            complete: true,
+        }),
+    );
+    let hold_old = bench.fake.hold("linked_threads:birch");
     let before = asked_of(&bench, "birch");
-    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(5)).await;
-    assert!(asked_of(&bench, "birch") > before, "poll parked on hold");
+    // Sleep past maximum jittered LIVE_UNSEEN (60s * 1.1 = 66s).
+    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(10)).await;
+    assert!(
+        asked_of(&bench, "birch").0 > before.0,
+        "live poll parked on hold: before={before:?} now={:?}",
+        asked_of(&bench, "birch")
+    );
 
-    // Refresh 1 removes birch completely.
+    // Refresh 1 removes birch completely (past max jittered LINKS_EVERY = 66s).
     bench.fake.script(|script| {
         script.machines.clear();
     });
-    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(10)).await;
     assert!(all(&bench.companion).await.machines.is_empty());
 
-    // Refresh 2 reinserts birch with a new expiry and new threads.
-    let reinserted_at = 500_000;
-    bench.clock.set(reinserted_at);
+    // Refresh 2 reinserts birch with empty state and new threads (including idle).
+    // Install a new hold for the replacement's first poll BEFORE releasing `hold_old`.
+    bench.clock.set(500_000);
+    let hold_replacement = bench.fake.hold("linked_threads:birch");
     bench.fake.script({
-        let new_row = new_row.clone();
+        let fresh_idle = fresh_idle.clone();
+        let fresh_live = fresh_live.clone();
         move |script| {
             script.machines.insert(
                 "birch".to_owned(),
                 FakeMachine {
                     projects: vec![project()],
-                    ..FakeMachine::answering("birch", vec![new_row])
+                    ..FakeMachine::answering("birch", vec![fresh_idle, fresh_live])
                 },
             );
         }
     });
-    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(10)).await;
+    let mid = asked_of(&bench, "birch");
 
-    // Release the stale poll from before removal: it must not apply `stale-old`,
-    // and the replacement link polls fresh rows instead.
-    hold.release();
-    once(&bench.companion, |page| {
-        page.rows.iter().any(|r| r.id == "fresh-new")
-    })
-    .await;
+    // Release ONLY the stale live poll from before removal: it must be rejected
+    // (zero stale rows, no heard timestamp), and the replacement must issue a
+    // FULL poll (not live-only) that parks on `hold_replacement`.
+    hold_old.release();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let while_held = all(&bench.companion).await;
+    assert!(
+        while_held.rows.is_empty(),
+        "stale live reply must not publish rows: {:?}",
+        while_held.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    let after_old = asked_of(&bench, "birch");
+    assert_eq!(
+        after_old.0, mid.0,
+        "replacement must not inherit live-only polling: mid={mid:?} after={after_old:?}"
+    );
+    assert!(
+        after_old.1 > mid.1,
+        "replacement must issue an immediate full poll: mid={mid:?} after={after_old:?}"
+    );
+
+    // Release the replacement's full poll: both idle and live rows arrive well
+    // before the old 5-minute WHOLE_EVERY deadline.
+    hold_replacement.release();
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let page = all(&bench.companion).await;
     assert!(
+        page.rows.iter().any(|r| r.id == "fresh-idle"),
+        "replacement full poll delivered idle row immediately"
+    );
+    assert!(
+        page.rows.iter().any(|r| r.id == "fresh-live"),
+        "replacement full poll delivered live row"
+    );
+    assert!(
         !page.rows.iter().any(|r| r.id == "stale-old"),
-        "stale rows from before removal must be rejected: {:?}",
-        page.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+        "stale row never entered replacement"
     );
     bench.companion.stop(running).await;
 }
@@ -1113,16 +1160,23 @@ async fn discarded_full_list_and_stale_error_do_not_corrupt_schedule() {
     let mut idle = row("idle-1", 1);
     idle.active = false;
     idle.title = "Idle conversation".into();
-    let active = row("live-1", 2);
+    let active = working("live-1", 2);
 
-    // Part A: Hold the very first full list of birch while its expiry rotates.
+    // Part A: Queue a captured stale reply and hold the first full list while expiry rotates.
     let bench = world(vec![], vec![("birch", vec![idle.clone(), active.clone()])]);
+    bench.fake.linked_reply_next(
+        "birch",
+        Ok(keeper_ports::companion::LinkedThreads {
+            threads: vec![working("stale-first", 1)],
+            projects: Vec::new(),
+            complete: true,
+        }),
+    );
     let hold_first = bench.fake.hold("linked_threads:birch");
     let running = following(&bench).await;
     machines::other_machines(&bench.companion, ON)
         .await
         .expect("on");
-    // Wait until the first full poll starts and parks.
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if asked_of(&bench, "birch").1 >= 1 {
@@ -1135,50 +1189,61 @@ async fn discarded_full_list_and_stale_error_do_not_corrupt_schedule() {
     change(&bench, "birch", |m| {
         m.expires_at_ms = Some(m.expires_at_ms.unwrap_or(0) + 1_000_000);
     });
-    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(10)).await;
 
     // Release the stale first full list: it is discarded, and the worker
     // immediately fetches a fresh full list (including `idle-1`) well before WHOLE_EVERY.
+    let full_before = asked_of(&bench, "birch").1;
     hold_first.release();
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        asked_of(&bench, "birch").1 > full_before,
+        "fresh full poll ran immediately after discarded first full list"
+    );
     let page = all(&bench.companion).await;
+    assert!(
+        !page.rows.iter().any(|r| r.id == "stale-first"),
+        "stale first full list was discarded"
+    );
     assert!(
         page.rows.iter().any(|r| r.id == "idle-1"),
         "fresh full list (with idle row) must run immediately after discarded full poll"
     );
 
-    // Part B: Hold a failing poll, rotate expiry while it is in flight, then
-    // release the stale error: birch stays Answers with zero failure backoff.
+    // Part B: Queue an actual `PeerUnreachable` error for a held live poll,
+    // rotate expiry while in flight, then release the stale error: birch stays
+    // Answers with zero failure backoff and polls on its normal cadence.
+    bench.fake.linked_reply_next(
+        "birch",
+        Err(keeper_ports::companion::CompanionError::PeerUnreachable),
+    );
     let hold_err = bench.fake.hold("linked_threads:birch");
-    bench.fake.script(|script| {
-        if let Some(m) = script.machines.get_mut("birch") {
-            m.error = Some(keeper_ports::companion::CompanionError::PeerUnreachable);
-        }
-    });
     let calls_before = asked_of(&bench, "birch");
-    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(5)).await;
+    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(10)).await;
     assert!(
-        asked_of(&bench, "birch") > calls_before,
+        asked_of(&bench, "birch").0 > calls_before.0,
         "error poll parked"
     );
 
-    // Clear the error and rotate expiry so the parked error belongs to the old generation.
-    bench.fake.script(|script| {
-        if let Some(m) = script.machines.get_mut("birch") {
-            m.error = None;
-        }
-    });
     change(&bench, "birch", |m| {
         m.expires_at_ms = Some(m.expires_at_ms.unwrap_or(0) + 2_000_000);
     });
-    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(10)).await;
+    let calls_at_release = asked_of(&bench, "birch");
     hold_err.release();
+    // Since the error is discarded with zero backoff, the replacement polls again
+    // promptly (no 60-second failure backoff added on top of the already-elapsed cadence).
     tokio::time::sleep(Duration::from_secs(5)).await;
     let after = all(&bench.companion).await;
     assert_eq!(
         after.machines[0].state,
         MachineState::Answers,
         "stale error from previous generation must not mark replacement Silent"
+    );
+    let calls_after = asked_of(&bench, "birch");
+    assert!(
+        calls_after.0 + calls_after.1 > calls_at_release.0 + calls_at_release.1,
+        "replacement polled promptly without failure backoff: before={calls_at_release:?} after={calls_after:?}"
     );
     bench.companion.stop(running).await;
 }

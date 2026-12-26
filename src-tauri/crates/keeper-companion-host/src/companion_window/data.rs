@@ -115,7 +115,16 @@ fn read_bounded(at: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
         Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => {
             return Ok(None);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            let io_err = io::Error::from(error);
+            // Special files such as Unix sockets fail open() with ENXIO/EOPNOTSUPP
+            // before handle metadata is available; classify confirmed non-regular
+            // leaves as absent while preserving regular-file errors.
+            if std::fs::symlink_metadata(at).is_ok_and(|meta| !meta.file_type().is_file()) {
+                return Ok(None);
+            }
+            return Err(io_err);
+        }
     };
     let file = std::fs::File::from(fd);
     if !file.metadata()?.file_type().is_file() {
@@ -473,6 +482,31 @@ mod tests {
         );
         let _ = std::fs::remove_file(dir.path().join(CURRENT));
         let _ = std::fs::remove_file(at.join(LAST));
+
+        // Core-M1: a Unix-domain socket marker and a writerless FIFO are treated
+        // as absent (`Ok(None)` / `None`), never blocking or aborting startup.
+        let sock_path = dir.path().join(CURRENT);
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("unix socket");
+        assert_eq!(
+            current(dir.path()).expect("socket current must not fail startup"),
+            None,
+            "unix socket for CURRENT treated as absent"
+        );
+        drop(_listener);
+        let _ = std::fs::remove_file(&sock_path);
+
+        let fifo_path = at.join(LAST);
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(mkfifo.success(), "mkfifo succeeded");
+        assert_eq!(
+            last(&at),
+            None,
+            "writerless FIFO for LAST returns None without blocking"
+        );
+        let _ = std::fs::remove_file(&fifo_path);
 
         // Core-S9: a pre-existing staging path collision is skipped, not deleted.
         let next_seq = TEMP.load(std::sync::atomic::Ordering::Relaxed);

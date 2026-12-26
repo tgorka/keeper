@@ -1,8 +1,19 @@
 /** The shell's ground (D-123): one mount of the map under each view of `ROOMS`, every way to and off a view, and what is left without a map. */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { type ComponentType, useEffect, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenFileState } from "@/components/graph-journey/open-file/use-open-file";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { behindRoom } from "@/components/graph-journey/use-room";
 import { AppShell } from "@/components/layout/app-shell";
 import { useKeptDraft } from "@/lib/kept-drafts";
@@ -12,6 +23,7 @@ import {
   requestedPlaceStore,
   requestRiverPlace,
   resetRequestedPlaceForTest,
+  useRequestedPlace,
 } from "@/lib/places/requested-place";
 import { isQuiet } from "@/lib/quiet";
 import type { RoomOnRiver } from "@/lib/room/ground";
@@ -26,6 +38,7 @@ import {
 import { homeStore } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
+import { insideFake } from "../../../dev/companion-inside-fixture";
 import { Ground, VIEW_THINKS_MS } from "./ground";
 
 const FACE = { left: 260, top: 160, width: 720, height: 540 };
@@ -117,6 +130,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearMocks();
   homeStore.getState().reset();
   primaryViewStore.setState({ view: "inbox" });
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
@@ -385,6 +399,60 @@ describe("leaving", () => {
     fireEvent.keyUp(window, { key: "Escape", code: "Escape" });
     await act(async () => {});
     expect(flag).toHaveFocus();
+
+    // 4. Intervening focus moved outside the room BEFORE a pending leave guard
+    //    approves (both with closing key still held and after it was released)
+    //    is never blurred or stolen by the opener restoration microtask.
+    fireEvent.click(row);
+    await inRoom();
+    let allowLeave = (_: boolean) => {};
+    let offGuard: () => void = () => {};
+    act(() => {
+      offGuard = room.beforeLeave(
+        () =>
+          new Promise((done) => {
+            allowLeave = done;
+          }),
+      );
+    });
+    fireEvent.keyDown(screen.getByRole("heading", { name: "Sync" }), {
+      key: "Escape",
+      code: "Escape",
+    });
+    flag.focus();
+    expect(flag).toHaveFocus();
+    // Guard approves while Escape is still held: flag must NOT be blurred.
+    await act(async () => allowLeave(true));
+    await act(async () => {});
+    expect(view()).toBe("journey");
+    expect(flag).toHaveFocus();
+    fireEvent.keyUp(window, { key: "Escape", code: "Escape" });
+    await act(async () => {});
+    expect(flag).toHaveFocus();
+    offGuard();
+
+    // Same when Escape was already released before the guard approved.
+    fireEvent.click(row);
+    await inRoom();
+    act(() => {
+      offGuard = room.beforeLeave(
+        () =>
+          new Promise((done) => {
+            allowLeave = done;
+          }),
+      );
+    });
+    fireEvent.keyDown(screen.getByRole("heading", { name: "Sync" }), {
+      key: "Escape",
+      code: "Escape",
+    });
+    fireEvent.keyUp(window, { key: "Escape", code: "Escape" });
+    flag.focus();
+    await act(async () => allowLeave(true));
+    await act(async () => {});
+    expect(view()).toBe("journey");
+    expect(flag).toHaveFocus();
+    offGuard();
   });
 
   it("forwards stays through composed room and file doors on veto and supersession", async () => {
@@ -409,7 +477,7 @@ describe("leaving", () => {
         owns: () => false,
       }) as unknown as OpenFileState;
 
-    // 1. Room vetoes leaving: stays fires once and clears a pending conversation request.
+    // 1. Room vetoes leaving: stays fires once and leaves the room in place.
     requestRiverPlace(CONVERSATION_PLACE_ID);
     const composed1 = behindRoom(baseFile(true), map.room);
     const go1 = vi.fn();
@@ -437,27 +505,73 @@ describe("leaving", () => {
     expect(chosenStays).not.toHaveBeenCalled();
     offLeave();
 
-    // 3. Room allows leaving, then open file vetoes: stays fires once and clears `stoneAnew`.
+    // 3. End-to-end with inside companion enabled and real `useRequestedPlace`
+    //    consumer: opening a conversation from a room above an open file arms
+    //    `stoneAnew()`, and when the file vetoes leaving, `stays` fires once,
+    //    advances `requestedPlaceStore.seq`, and clears `stoneAnew()` so a later
+    //    Back restores the kept conversation.
+    resetRequestedPlaceForTest();
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, companionInside: true },
+      hydrated: true,
+    });
+    const fake = insideFake(() => {});
+    mockIPC((command, payload) => {
+      if (command in fake.handlers) return fake.handlers[command]((payload ?? {}) as never);
+      return null;
+    });
     fireEvent.click(screen.getByRole("button", { name: "Open Sync" }));
     await inRoom();
-    const vetoed = new Promise<boolean>((resolve) => {
-      void openCompanion({ threadId: "t-veto" }, { where: "stone" }).catch(() => {});
-      // Simulate the river consuming the requested conversation and asking composed doors.
-      const { seq } = requestedPlaceStore.getState();
-      requestedPlaceStore.setState({ placeId: null, seq });
-      const composed2 = behindRoom(baseFile(false), map.room);
-      composed2.leave(
-        () => resolve(true),
-        () => {
-          if (requestedPlaceStore.getState().seq === seq) {
-            requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
-          }
-          resolve(false);
-        },
-      );
+    expect(view()).toBe("sync");
+    const places = new Map<string, PlaceVm>([
+      [CONVERSATION_PLACE_ID, { id: CONVERSATION_PLACE_ID } as PlaceVm],
+    ]);
+    let resolveFile = (_: boolean) => {};
+    const controlledFile: OpenFileState = {
+      leave: (goNow: () => void, stays?: () => void) => {
+        resolveFile = (allow) => {
+          if (allow) goNow();
+          else stays?.();
+        };
+      },
+      first: (fn: () => void) => fn,
+      owns: () => false,
+    } as unknown as OpenFileState;
+    const goPlace = vi.fn(
+      () =>
+        new Promise<boolean>((went) => {
+          const composed = behindRoom(controlledFile, map.room);
+          composed.leave(
+            () => went(true),
+            () => went(false),
+          );
+        }),
+    );
+    const consumer = renderHook(() => useRequestedPlace(places, goPlace, false));
+    // Verify the allowed path first: opening from a room arms `stoneAnew() === true`.
+    await act(async () => {
+      await openCompanion({ threadId: "t-allow" }, { where: "stone" });
     });
-    expect(await vetoed).toBe(false);
+    expect(goPlace).toHaveBeenCalledTimes(1);
+    expect(goPlace).toHaveBeenLastCalledWith(CONVERSATION_PLACE_ID);
+    await act(async () => resolveFile(true));
+    expect(stoneAnew()).toBe(true);
+
+    // Now reopen the room and veto leaving the file: `stays` resolves `goPlace(false)`,
+    // advances `seq`, and clears `stoneAnew()` so a later Back restores the kept conversation.
+    fireEvent.click(screen.getByRole("button", { name: "Open Sync" }));
+    await inRoom();
+    expect(view()).toBe("sync");
+    const seqBefore = requestedPlaceStore.getState().seq;
+    await act(async () => {
+      await openCompanion({ threadId: "t-veto" }, { where: "stone" });
+    });
+    expect(goPlace).toHaveBeenCalledTimes(2);
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seqBefore + 1 });
+    await act(async () => resolveFile(false));
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seqBefore + 2 });
     expect(stoneAnew()).toBe(false);
+    consumer.unmount();
   });
 });
 

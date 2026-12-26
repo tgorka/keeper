@@ -1348,6 +1348,159 @@ async fn expired_list_after_unobserved_revocation_requires_fresh_consent() {
         kept(&scene).expect("kept")["sessionId"],
         "list-session-fresh"
     );
+
+    // Expired list with pre-existing owed debt: no new grant is issued, while
+    // `settle_again` still retires the pre-existing owed session.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued");
+    let list_key = format!("companion/{ENVIRONMENT}/list");
+    let mut rec = kept(&scene).expect("kept");
+    rec["owed"] =
+        json!([{ "sessionId": "owed-old-list", "expiresAtMs": at(fake::NOW) + 20 * day }]);
+    scene
+        .secrets
+        .set(&list_key, &rec.to_string())
+        .expect("store owed");
+    let reopened = scene.provider();
+    scene.clock.advance(6 * day);
+    let argv_before = scene.argv().len();
+    assert!(matches!(
+        reopened.list_access().await,
+        Err(CompanionError::Refused(_))
+    ));
+    let ran = &scene.argv()[argv_before..];
+    assert!(
+        !ran.contains(&pairing_argv(&scene)),
+        "no new list grant may be issued for expired list: {ran:?}"
+    );
+    assert!(
+        ran.contains(&revoke_argv(&scene, "owed-old-list")),
+        "pre-existing owed session is still retired: {ran:?}"
+    );
+}
+
+/// Secrets wrapper that advances the fake clock on the first read of a target key.
+struct AdvancingSecrets {
+    inner: Arc<keeper_testkit::companion::MemorySecrets>,
+    clock: keeper_testkit::companion::FakeClock,
+    key: String,
+    advance_ms: u64,
+    fired: AtomicUsize,
+}
+
+impl Secrets for AdvancingSecrets {
+    fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+        let value = self.inner.get(key)?;
+        if key == self.key && self.fired.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.clock.advance(self.advance_ms);
+        }
+        Ok(value)
+    }
+    fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+        self.inner.set(key, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), SecretError> {
+        self.inner.delete(key)
+    }
+}
+
+/// Core-S2: crossing primary expiry during a slow primary read or during the
+/// MCP standing probe blocks renewal, and crossing list expiry during an
+/// inconclusive probe never returns a stale `ListAccess::Holds`.
+#[tokio::test]
+async fn expiry_during_primary_read_or_probe_blocks_renewal_and_stale_fallback() {
+    let day = 24 * 60 * 60 * 1000;
+
+    // 1. Primary expires during a cold primary secret read while list is in renewal window.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 32 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued 32d list");
+    // Primary has 1 second left; list has 2 days left.
+    scene.clock.advance(30 * day - 1_000);
+    let advancing = Arc::new(AdvancingSecrets {
+        inner: Arc::clone(&scene.secrets),
+        clock: scene.clock.clone(),
+        key: format!("companion/{ENVIRONMENT}"),
+        advance_ms: 5_000,
+        fired: AtomicUsize::new(0),
+    });
+    let slow_provider = T3Server::with(
+        crate::Config {
+            secrets: advancing,
+            ..provider.inner().config.clone()
+        },
+        provider.inner().timing,
+        provider.inner().uid,
+        Arc::clone(&provider.inner().sockets),
+    );
+    let mcp_before = asked(&scene, "/mcp").len();
+    let oauth_before = asked(&scene, "/oauth/mcp/register").len();
+    let argv_before = scene.argv().len();
+    assert!(slow_provider.list_access().await.is_err());
+    assert_eq!(asked(&scene, "/mcp").len(), mcp_before, "zero MCP probes");
+    assert_eq!(
+        asked(&scene, "/oauth/mcp/register").len(),
+        oauth_before,
+        "zero OAuth calls"
+    );
+    assert_eq!(scene.argv().len(), argv_before, "zero CLI calls");
+
+    // 2. Primary expires during a succeeding MCP standing probe: renewal must not start.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 32 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued 32d list");
+    scene.clock.advance(30 * day - 1_000);
+    let clock = scene.clock.clone();
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        if req.path() == "/mcp" && sent(req)["method"] == "initialize" {
+            clock.advance(5_000);
+            return in_session(echo_id(
+                Resp::json(200, &body("mcp-initialize")),
+                &sent(req)["id"],
+            ));
+        }
+        others(req)
+    });
+    let oauth_before = asked(&scene, "/oauth/mcp/register").len();
+    let argv_before = scene.argv().len();
+    assert_eq!(
+        provider.list_access().await,
+        Err(CompanionError::NotConnected)
+    );
+    assert_eq!(
+        asked(&scene, "/oauth/mcp/register").len(),
+        oauth_before,
+        "zero OAuth calls after primary expired during probe"
+    );
+    assert_eq!(
+        scene.argv().len(),
+        argv_before,
+        "zero CLI calls after primary expired during probe"
+    );
+
+    // 3. List expires during a failing (inconclusive) MCP standing probe: never returns Holds.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued 5d list");
+    scene.clock.advance(5 * day - 1_000);
+    let clock = scene.clock.clone();
+    let others = fake::replay_http_of(None);
+    scene.server.on_http(move |req| {
+        if req.path() == "/mcp" && sent(req)["method"] == "initialize" {
+            clock.advance(5_000);
+            return Resp::empty(500);
+        }
+        others(req)
+    });
+    assert!(
+        matches!(
+            provider.list_access().await,
+            Err(CompanionError::Refused(_))
+        ),
+        "expired list during inconclusive probe must never return ListAccess::Holds"
+    );
 }
 
 /// Core-S7: malformed scopes arrays, missing pairing credentials, and zero or

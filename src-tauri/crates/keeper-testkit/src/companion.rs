@@ -250,6 +250,7 @@ struct Inner {
     linked: Mutex<Vec<LinkedCall>>,
     commands: Mutex<Vec<Command>>,
     failures: Mutex<HashMap<&'static str, VecDeque<CompanionError>>>,
+    linked_replies: Mutex<HashMap<String, VecDeque<Result<LinkedThreads, CompanionError>>>>,
     held: Mutex<HashMap<&'static str, watch::Sender<bool>>>,
     feed: Mutex<Feed>,
     /// Moves with every event sent, so an open stream wakes.
@@ -287,6 +288,7 @@ impl FakeCompanionServer {
                 linked: Mutex::default(),
                 commands: Mutex::default(),
                 failures: Mutex::default(),
+                linked_replies: Mutex::default(),
                 held: Mutex::default(),
                 feed: Mutex::default(),
                 moved: watch::Sender::new(0),
@@ -347,6 +349,19 @@ impl FakeCompanionServer {
             .entry(method)
             .or_default()
             .push_back(error);
+    }
+
+    /// The next `linked_threads` call for `environment_id` returns `reply`
+    /// verbatim (even if the script changes while that call is held).
+    pub fn linked_reply_next(
+        &self,
+        environment_id: &str,
+        reply: Result<LinkedThreads, CompanionError>,
+    ) {
+        lock(&self.0.linked_replies)
+            .entry(environment_id.to_owned())
+            .or_default()
+            .push_back(reply);
     }
 
     /// Calls of `method` wait until the [`Hold`] is released or dropped: how
@@ -1313,6 +1328,8 @@ impl CompanionServer for FakeCompanionServer {
             let mine = name.strip_prefix("linked_threads:") == Some(environment_id);
             mine.then(|| held.subscribe())
         });
+        let id_for_reply = id.clone();
+        let inner = Arc::clone(&self.0);
         let answer = self.quietly("linked_threads", move |script| {
             reads(script)?;
             let machine = script
@@ -1343,6 +1360,12 @@ impl CompanionServer for FakeCompanionServer {
         Box::pin(async move {
             if let Some(mut held) = held {
                 let _ = held.wait_for(|held| !held).await;
+            }
+            if let Some(reply) = lock(&inner.linked_replies)
+                .get_mut(&id_for_reply)
+                .and_then(VecDeque::pop_front)
+            {
+                return reply;
             }
             answer.await
         })

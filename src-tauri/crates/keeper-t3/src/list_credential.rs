@@ -241,6 +241,9 @@ impl T3Server {
 
     /// `list_access`: what keeper holds for the list. In its last days it is
     /// taken anew; one T3 took back is told as that, and nothing is taken again.
+    /// Early returns (including missing primary or expired list) never issue a
+    /// new grant, while `settle_again` may still retire pre-existing owed
+    /// sessions that could not be revoked earlier.
     pub(crate) async fn list_held(&self) -> Result<ListAccess, CompanionError> {
         let held = self.locked().await;
         let found = self.speaking().await?;
@@ -263,23 +266,34 @@ impl T3Server {
         found: &Found,
         record: Record,
     ) -> (bool, Result<ListAccess, CompanionError>) {
+        let expired_list = || {
+            refused(
+                "keeper's access to your other machines has ended; switch it off and on again to renew it",
+            )
+        };
         if record.revoked {
             return (false, Ok(ListAccess::Revoked));
         }
         if record.token.is_none() {
             return (false, Ok(ListAccess::None));
         }
-        let (now, timing) = (self.now_ms(), &self.inner().timing);
         // D-124: the list credential stands on keeper's first and is never used
         // or renewed without a valid primary grant for the same environment.
-        let primary = match self.load(&found.facts.environment_id).await {
-            Ok(Some(primary)) => primary.credential(now),
-            Ok(None) => Err(CompanionError::NotConnected),
-            Err(error) => Err(error),
+        // Load the primary before sampling the clock so a slow cold read cannot
+        // authorize an already-expired grant.
+        let primary_record = self.load(&found.facts.environment_id).await;
+        let (now, timing) = (self.now_ms(), &self.inner().timing);
+        let primary_expires_at_ms = match primary_record {
+            Ok(Some(primary)) => {
+                let primary_exp = primary.expires_at_ms;
+                if let Err(error) = primary.credential(now) {
+                    return (false, Err(error));
+                }
+                primary_exp
+            }
+            Ok(None) => return (false, Err(CompanionError::NotConnected)),
+            Err(error) => return (false, Err(error)),
         };
-        if let Err(error) = primary {
-            return (false, Err(error));
-        }
         let expires_at_ms = record.expires_at_ms;
         if expires_at_ms > now.saturating_add(timing.renew_within_ms) {
             return (false, Ok(ListAccess::Holds { expires_at_ms }));
@@ -288,12 +302,7 @@ impl T3Server {
         // cannot be distinguished from a session the person ended in T3 while
         // keeper was closed: never silently replace it; require fresh consent.
         if expires_at_ms <= now {
-            return (
-                false,
-                Err(refused(
-                    "keeper's access to your other machines has ended; switch it off and on again to renew it",
-                )),
-            );
+            return (false, Err(expired_list()));
         }
         // While it holds it is held, whatever becomes of the next.
         if now < self.inner().renews_list_at() {
@@ -310,14 +319,30 @@ impl T3Server {
                     return (false, Ok(ListAccess::Revoked));
                 }
                 Err(_) => {
+                    let after = self.now_ms();
+                    if primary_expires_at_ms <= after {
+                        return (false, Err(CompanionError::NotConnected));
+                    }
+                    if expires_at_ms <= after {
+                        return (false, Err(expired_list()));
+                    }
                     self.inner()
-                        .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
+                        .renew_list_at(after.saturating_add(RENEW_AGAIN_MS));
                     tracing::warn!(
                         "companion: keeper's access to the list could not be checked before renewal"
                     );
                     return (false, Ok(ListAccess::Holds { expires_at_ms }));
                 }
             }
+        }
+        // Recheck both expiries after awaiting the standing probe so a primary
+        // or list that expired while probing never starts issuance.
+        let before_renew = self.now_ms();
+        if primary_expires_at_ms <= before_renew {
+            return (false, Err(CompanionError::NotConnected));
+        }
+        if expires_at_ms <= before_renew {
+            return (false, Err(expired_list()));
         }
         let renewed = self.take_whole(held, found, Asked::List, Some(record), None);
         // Within what the whole check may take; begun, it finishes all the same.
@@ -326,10 +351,17 @@ impl T3Server {
                 expires_at_ms: grant.expires_at_ms,
             }),
             Err(_) => {
-                self.inner()
-                    .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
-                tracing::warn!("companion: keeper's access to the list could not be renewed");
-                Ok(ListAccess::Holds { expires_at_ms })
+                let after = self.now_ms();
+                if primary_expires_at_ms <= after {
+                    Err(CompanionError::NotConnected)
+                } else if expires_at_ms <= after {
+                    Err(expired_list())
+                } else {
+                    self.inner()
+                        .renew_list_at(after.saturating_add(RENEW_AGAIN_MS));
+                    tracing::warn!("companion: keeper's access to the list could not be renewed");
+                    Ok(ListAccess::Holds { expires_at_ms })
+                }
             }
         };
         (true, access)

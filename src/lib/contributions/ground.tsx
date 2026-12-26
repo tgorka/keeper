@@ -136,19 +136,20 @@ function Standing({
 
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
-  const focusOpener = useCallback(() => {
+  const focusOpener = useCallback((menuTrigger?: HTMLElement | null) => {
     const target = findOpener(opener.current, ground.current);
     if (target === null) return;
     const { activeElement: now } = document;
     const nowhere = now === null || now === document.body;
     // Wait for key release before returning focus to the opener so a held Enter or
-    // Escape cannot repeat into the restored row or stone. Preserve mouse menu return
-    // and never steal focus if the person already moved inside the river.
+    // Escape cannot repeat into the restored row or stone. For ordinary room exits
+    // restore only from nowhere; for a menu return override only if focus is still
+    // on that exact menu trigger.
     if (nowhere) {
       refocusOnceReleased(target);
-    } else if (now.closest('[data-place="river"]') === null) {
+    } else if (menuTrigger != null && now === menuTrigger) {
       if (hasHeldKeys()) {
-        if (now instanceof HTMLElement) now.blur();
+        menuTrigger.blur();
         refocusOnceReleased(target);
       } else {
         target.focus({ preventScroll: true });
@@ -229,9 +230,11 @@ function Standing({
     return holdViewDoor((go, view) => {
       // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
       const toMap = view === RIVER_VIEW;
+      const trigger =
+        toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const out = () => {
         go();
-        if (toMap) queueMicrotask(focusOpener);
+        if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
       pass(out, { toMap, plain: toMap });
     });

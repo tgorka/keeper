@@ -108,6 +108,9 @@ struct Machine {
     link: LinkState,
     /// When its link runs out: another time is another link, or a renewed one.
     expires_at_ms: Option<u64>,
+    /// Stable serial assigned when this machine entry was inserted; changes
+    /// only on removal and reinsertion, not on ordinary expiry refreshes.
+    inserted: u64,
     /// Rises whenever its link state or expiry changes so a late reply from
     /// before an expiry cannot overwrite the expired state (Core-S3).
     generation: u64,
@@ -122,13 +125,14 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(link: ServerLink, generation: u64) -> Self {
+    fn new(link: ServerLink, serial: u64) -> Self {
         Self {
             label: link.label,
             state: link.state,
             link: link.state,
             expires_at_ms: link.expires_at_ms,
-            generation,
+            inserted: serial,
+            generation: serial,
             projects: BTreeMap::new(),
             threads: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -265,6 +269,16 @@ impl Machines {
     }
 }
 
+/// Snapshot of a linked machine's current standing for its polling worker.
+#[derive(Clone, Copy)]
+struct Standing {
+    state: LinkState,
+    link: LinkState,
+    expires_at_ms: Option<u64>,
+    generation: u64,
+    inserted: u64,
+}
+
 /// What the index knows of the linked machines.
 pub struct Linked {
     machines: Mutex<Machines>,
@@ -384,17 +398,18 @@ impl Linked {
         news
     }
 
-    /// How a machine stands: as shown, by its link, which link that is, and its
-    /// link generation.
-    fn standing(&self, id: &str) -> Option<(LinkState, LinkState, Option<u64>, u64)> {
+    /// How a machine stands: as shown, by its link, which link that is, its
+    /// link generation, and its insertion identity.
+    fn standing(&self, id: &str) -> Option<Standing> {
         let machines = self.machines();
         let machine = machines.of.get(id)?;
-        Some((
-            machine.state,
-            machine.link,
-            machine.expires_at_ms,
-            machine.generation,
-        ))
+        Some(Standing {
+            state: machine.state,
+            link: machine.link,
+            expires_at_ms: machine.expires_at_ms,
+            generation: machine.generation,
+            inserted: machine.inserted,
+        })
     }
 
     fn ids(&self) -> Vec<String> {
@@ -723,13 +738,30 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
     // How many lists in a row did not come.
     let mut failures = 0_usize;
     let mut was: Option<(LinkState, Option<u64>)> = None;
+    let mut seen_inserted: Option<u64> = None;
     loop {
         links.mark_unchanged();
         let window = *seen.borrow_and_update();
-        let Some((state, link, expires_at_ms, generation)) = linked.standing(&id) else {
+        let Some(Standing {
+            state,
+            link,
+            expires_at_ms,
+            generation,
+            inserted,
+        }) = linked.standing(&id)
+        else {
             return id;
         };
         let now = Instant::now();
+        // A reinserted machine starts with empty threads and projects: reset the
+        // local schedule so it never inherits live-only polling from before removal.
+        if seen_inserted.is_some_and(|prev| prev != inserted) {
+            tried = None;
+            failures = 0;
+            (whole_at, not_before) = (now, now);
+            was = None;
+        }
+        seen_inserted = Some(inserted);
         // It answers again, or was linked anew: the list says whether it is well.
         let again = link == LinkState::Answers
             && was.is_some_and(|(was, link_was)| {
@@ -771,10 +803,13 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         };
         // Recheck standing after waiting for a permit: the link may have expired
         // or rotated while queued (Core-S3).
-        let Some((_, link_now, _, gen_now)) = linked.standing(&id) else {
+        let Some(after_permit) = linked.standing(&id) else {
             return id;
         };
-        if link_now == LinkState::Expired || gen_now != generation {
+        if after_permit.link == LinkState::Expired
+            || after_permit.generation != generation
+            || after_permit.inserted != inserted
+        {
             continue;
         }
         let live = well && tried.is_some() && Instant::now() < whole_at;
@@ -808,14 +843,14 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
             }
             Some(Err(error)) => error,
         };
+        if !linked.still_current(epoch, generation, &id) {
+            continue;
+        }
         if matches!(
             error,
             CompanionError::Revoked | CompanionError::NotConnected
         ) {
             linked.look.notify_one();
-        }
-        if !linked.still_current(epoch, generation, &id) {
-            continue;
         }
         // While this device's companion is followed a list that does not end is the
         // machine's; else it says nothing of it.
