@@ -44,6 +44,8 @@ class Stone(Whole):
         self.twice(self.map_row(title))
         self.state("ready", threadId=thread, within=40)
         self.on_the_stone(f"from its row {title}")
+        # F6 before that would be a way in, not out.
+        wait("the keyboard is in T3", self.in_view, 15)
 
     def on_the_stone(self, how):
         wait(f"it stands on the stone, {how}", lambda: self.own(STANDS), 15)
@@ -88,7 +90,6 @@ def stone(world):
     world.from_the_list("Plan the picnic", first)
     world.shows("Line 89")
     world.exactly("wide", 685, 503)
-    wait("the keyboard is in T3", world.in_view, 15)
     world.still("stone")
     world.keep()
     world.write("Bring the blanket")
@@ -108,8 +109,8 @@ def stone(world):
         if stone:
             world.on_the_stone(how)
         else:
+            wait(f"the whole window, {how}", lambda: world.views() == "Companion")
             world.shown_now(how)
-            same(world.views(), "Companion", f"the whole window, {how}")
         same(world.state()["threadId"], first, f"the same conversation, {how}")
         world.kept(f"loaded once, {how}")
         same(world.view("performance.getEntriesByType('navigation').length"), 1, f"one load, {how}")
@@ -199,7 +200,7 @@ def stone_covered(world):
         back(name)
 
     over("search", lambda: world.tap(world.named("Search Atlas") + " ?? document.querySelector('.journey-search button, .journey-search input')"),
-         "document.querySelector('.journey-plane[data-sunk]')", lambda: world.key("Escape", "Escape"))
+         "document.querySelector('.journey-plane[data-sunk]')", lambda: world.key("Escape"))
     over("options", lambda: world.tap(world.named("Options")), "document.querySelector('[role=menu]')", lambda: world.key("Escape"))
     over("palette", lambda: world.key("alt+n"), "document.querySelector('[role=dialog]')", lambda: world.key("Escape"))
 
@@ -212,9 +213,12 @@ def stone_covered(world):
     wait("the answer", lambda: world.own(f"Boolean({answer})"), 20)
     world.hidden_now("the answer")
     world.still("answer")
-    world.key("Escape", "Escape")
-    if not world.own(STANDS):
+    # One step at a time, and none too many: the next one would lead off the stone.
+    for _ in range(4):
+        if world.own(f"{STANDS} && !document.querySelector('.journey-plane[data-sunk]')"):
+            break
         world.key("Escape")
+        time.sleep(0.6)
     back("the answer")
 
 
@@ -238,8 +242,8 @@ def stone_small(world):
     world.resize(1100, 910)
     wait("the stone says so", lambda: "no room for the conversation" in (world.slot_says() or ""), 8)
     world.tap("[...document.querySelectorAll('[data-slot=companion-inside] button')].find((e) => e.textContent.trim() === 'Full screen')")
+    wait("the whole window", lambda: world.views() == "Companion")
     world.shown_now("the whole window")
-    same(world.views(), "Companion", "the whole window")
     world.kept()
 
 
