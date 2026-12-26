@@ -37,6 +37,36 @@ use crate::{Files, FilesError, Target};
 /// a fresh name; a second conflict on one means another device raced it).
 const COPY_ATTEMPTS: u32 = 8;
 
+/// RAII guard for [`crate::LayoutLocks::bg_flush`]: resets the flag on drop
+/// even if the background flush errors or is cancelled before running, and
+/// wakes [`Files::wait_background_flush`] when `notifies` is set.
+#[cfg(feature = "module")]
+pub(crate) struct BackgroundFlushGuard {
+    locks: std::sync::Arc<crate::LayoutLocks>,
+    notifies: bool,
+}
+
+#[cfg(feature = "module")]
+impl Drop for BackgroundFlushGuard {
+    fn drop(&mut self) {
+        if self.notifies {
+            let (lock, cvar) = &self.locks.bg_flush_wait;
+            let mut active = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = false;
+            self.locks
+                .bg_flush
+                .store(false, std::sync::atomic::Ordering::Release);
+            cvar.notify_all();
+        } else {
+            self.locks
+                .bg_flush
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// What became of a put.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -561,6 +591,10 @@ impl Files {
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
         let _queue_guard = self.lock_queue();
+        self.flush_locked()
+    }
+
+    fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
             let report = self.commit(pending, false, Relies::Nothing)?;
@@ -572,6 +606,97 @@ impl Files {
             }
         }
         Ok(reports)
+    }
+
+    /// Claim the single background flush slot for this domain without blocking.
+    /// Returns `None` when no transfer is attached, the replica is not
+    /// connected, another background flush is already scheduled, an upload or
+    /// flush already holds the queue lock, or no non-refused put waits.
+    #[cfg(feature = "module")]
+    pub(crate) fn claim_background_flush(&self) -> Option<BackgroundFlushGuard> {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, PoisonError, TryLockError};
+
+        if self.transfer.is_none()
+            || self.source.replica.state().link != keeper_ports::LinkState::Connected
+        {
+            return None;
+        }
+        // Claim `bg_flush` before probing `locks.queue` so concurrent reads
+        // cannot transiently acquire `locks.queue` and cause a scheduled
+        // background task's `flush_if_idle()` to drop out as `WouldBlock`.
+        if self.locks.bg_flush.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let mut bg_guard = BackgroundFlushGuard {
+            locks: Arc::clone(&self.locks),
+            notifies: false,
+        };
+        let queue_guard = match self.locks.queue.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let has_pending = self
+            .pending()
+            .ok()
+            .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
+        if !has_pending {
+            // Reset `bg_flush` before releasing `queue_guard` so any put queued
+            // right after sees `bg_flush == false` on the next read.
+            drop(bg_guard);
+            drop(queue_guard);
+            return None;
+        }
+        {
+            let (lock, _) = &self.locks.bg_flush_wait;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            bg_guard.notifies = true;
+        }
+        drop(queue_guard);
+        Some(bg_guard)
+    }
+
+    /// Wait up to `timeout` for any in-flight read-triggered background flush
+    /// on this domain's layout to finish (including `record_accepted` and flag
+    /// reset). Returns `true` once idle.
+    #[cfg(feature = "module")]
+    #[must_use]
+    pub fn wait_background_flush(&self, timeout: std::time::Duration) -> bool {
+        use std::sync::PoisonError;
+        use std::time::Instant;
+
+        let (lock, cvar) = &self.locks.bg_flush_wait;
+        let deadline = Instant::now() + timeout;
+        let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, result) = cvar
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            active = guard;
+            if result.timed_out() && *active {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Flush waiting puts only if the queue lock is currently uncontended so a
+    /// read-triggered background worker never queues behind an active upload.
+    #[cfg(feature = "module")]
+    pub(crate) fn flush_if_idle(&self) -> Result<Vec<PutReport>, FilesError> {
+        use std::sync::TryLockError;
+
+        self.guard_left()?;
+        let _queue_guard = match self.locks.queue.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(Vec::new()),
+        };
+        self.flush_locked()
     }
 
     /// Without the `module` feature nothing is edited live here, so a conflict keeps its copy.

@@ -48,8 +48,9 @@ chrono = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["thread", "param"] }
 landlock = "=0.4.7"
 
-# `graph.export` writes through the folder's own descriptor (D-96).
-[target.'cfg(target_os = "macos")'.dependencies]
+# `graph.export` writes through the folder's own descriptor (D-96). A phone binds no export (D-116), and has rustix
+# in its tree already.
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))'.dependencies]
 rustix = { workspace = true }
 
 [features]

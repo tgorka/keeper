@@ -365,35 +365,47 @@ fn pinned_subtree_arriving_uses_bounded_queries_before_and_after_materializing()
 #[cfg(feature = "module")]
 mod module_tests {
     use std::collections::HashSet;
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
 
     use keeper_files::module::{FilesBinding, FilesModule, DEFAULT_WIRE_LS_PAGE_LIMIT};
-    use keeper_files::{Files, Layout};
+    use keeper_files::{Files, Layout, PutOutcome, Target};
     use keeper_files_api::catalogue::{DrivesAnswer, LsAnswer};
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+    use keeper_ports::ReplicaError;
     use keeper_runtime::{AppInfo, LocalDispatcher, Runtime};
     use keeper_runtime_api::ErrorCode;
     use serde_json::json;
 
     use super::{device, probes, transfer, Device, World, DOMAIN, DRIVE, SERVER_URL, T0};
 
-    fn dispatcher(world: &Arc<World>, dev: &Arc<Device>) -> LocalDispatcher {
-        let held_world = Arc::clone(world);
+    fn dispatcher_with_module(
+        dev: &Arc<Device>,
+        shared_transfer: Arc<dyn ScopedFileTransfer>,
+        configure: impl FnOnce(FilesModule) -> FilesModule,
+    ) -> LocalDispatcher {
         let held_dev = Arc::clone(dev);
-        let module = FilesModule::new(vec![FilesBinding {
+        let module = configure(FilesModule::new(vec![FilesBinding {
             server: SERVER_URL.to_owned(),
             domain: DOMAIN.to_owned(),
             open: Arc::new(move || {
                 let files = Files::new(
                     SERVER_URL,
                     held_dev.replica.source(DOMAIN),
-                    Some(transfer(&held_world, held_dev.state.path())),
+                    Some(Arc::clone(&shared_transfer)),
                     &Layout::under(held_dev.state.path()),
                 )
                 .map_err(|e| e.to_string())?
+                .with_receipt_wait(Duration::from_millis(500))
                 .with_probes(probes());
                 Ok(files)
             }),
-        }]);
+        }]));
         let info = AppInfo {
             version: "0".into(),
             build: "test".into(),
@@ -405,6 +417,155 @@ mod module_tests {
         Runtime::build(info, vec![Arc::new(module)])
             .expect("runtime starts")
             .1
+    }
+
+    fn dispatcher(world: &Arc<World>, dev: &Arc<Device>) -> LocalDispatcher {
+        let shared_transfer = transfer(world, dev.state.path());
+        dispatcher_with_module(dev, shared_transfer, |m| m)
+    }
+
+    /// Transfer wrapper that counts `stage_put` calls and optionally blocks the
+    /// next `stage_put` on a replaceable [`UploadGate`], simulating an active
+    /// multi-second upload holding the queue lock.
+    struct GateTransfer {
+        inner: Arc<dyn ScopedFileTransfer>,
+        stage_calls: Arc<AtomicUsize>,
+        gate: Mutex<Option<Arc<UploadGate>>>,
+    }
+
+    struct UploadGate {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        tripped: AtomicBool,
+    }
+
+    impl GateTransfer {
+        fn new(
+            inner: Arc<dyn ScopedFileTransfer>,
+            stage_calls: Arc<AtomicUsize>,
+            gate: Option<Arc<UploadGate>>,
+        ) -> Self {
+            Self {
+                inner,
+                stage_calls,
+                gate: Mutex::new(gate),
+            }
+        }
+
+        fn set_gate(&self, gate: Option<Arc<UploadGate>>) {
+            *self.gate.lock().expect("gate lock") = gate;
+        }
+    }
+
+    impl ScopedFileTransfer for GateTransfer {
+        fn stage_put(
+            &self,
+            file: &Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            self.stage_calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().expect("gate lock").clone();
+            if let Some(gate) = gate {
+                if !gate.tripped.swap(true, Ordering::SeqCst) {
+                    if let Some(tx) = gate.entered.lock().expect("entered lock").take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = gate.release.lock().expect("release lock").take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+            self.inner
+                .stage_put(file, media_type, target, handoff, progress)
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.inner.recover_put(handoff, content_id, size)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
     }
 
     /// `files.drives` and `files.ls` skip `on_round()` and auto-page folders with >1000 entries.
@@ -531,5 +692,559 @@ mod module_tests {
                 .expect_err("out-of-range limit");
             assert_eq!(err.code, ErrorCode::InvalidArgument);
         }
+    }
+
+    /// Read verbs (`files.ls`, `files.drives`, `files.get`) must never block
+    /// behind an active upload holding the queue lock, must preserve immediate
+    /// read-after-write visibility for `put`/`mkdir`/`move`/`delete`, and must
+    /// kick off a non-blocking background flush when an offline-queued put
+    /// reconnects (even without a `Drives` daemon loop).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_module_read_verbs_do_not_wait_on_active_upload_or_flush_queue() {
+        let world = Arc::new(World::new());
+        let other = world.server.mkdir("owner", &world.root, "Other");
+        let cid = world.store.seed(b"existing-body");
+        let _ = world
+            .server
+            .create_file("owner", &world.docs, "existing.txt", &cid, 13);
+        let _ = world
+            .server
+            .create_file("owner", &other, "other.txt", &cid, 13);
+        let dev = Arc::new(device(&world));
+
+        let read_stage_calls = Arc::new(AtomicUsize::new(0));
+        let read_transfer = Arc::new(GateTransfer::new(
+            transfer(&world, dev.state.path()),
+            Arc::clone(&read_stage_calls),
+            None,
+        ));
+        let dispatch = dispatcher_with_module(
+            &dev,
+            Arc::clone(&read_transfer) as Arc<dyn ScopedFileTransfer>,
+            |m| m,
+        );
+        let target = json!({ "server": SERVER_URL, "domain": DOMAIN });
+
+        // 1. Active upload blocked mid-transfer holding `lock_queue()`, with a
+        //    second put waiting behind it: `files.ls` of another folder and the
+        //    same folder, `files.drives`, and `files.get` must all answer
+        //    promptly (< 200 ms) without waiting or touching the transfer.
+        let src_dir = tempfile::TempDir::new().expect("src dir");
+        let first_src = src_dir.path().join("first.bin");
+        let second_src = src_dir.path().join("second.bin");
+        std::fs::write(&first_src, b"first upload payload").expect("write first");
+        std::fs::write(&second_src, b"second upload payload").expect("write second");
+
+        let offline = Files::new(
+            SERVER_URL,
+            dev.replica.source(DOMAIN),
+            None,
+            &Layout::under(dev.state.path()),
+        )
+        .expect("offline files")
+        .with_probes(probes());
+        let r1 = offline
+            .put(
+                &first_src,
+                &Target::Path {
+                    drive: DRIVE.to_owned(),
+                    path: "Docs/first.bin".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("queue first");
+        let r2 = offline
+            .put(
+                &second_src,
+                &Target::Path {
+                    drive: DRIVE.to_owned(),
+                    path: "Docs/second.bin".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("queue second");
+        assert_eq!(r1.outcome, PutOutcome::Queued);
+        assert_eq!(r2.outcome, PutOutcome::Queued);
+        assert_eq!(dev.files.pending().expect("pending").len(), 2);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(UploadGate {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            tripped: AtomicBool::new(false),
+        });
+        let upload_stage_calls = Arc::new(AtomicUsize::new(0));
+        let uploader_transfer: Arc<dyn ScopedFileTransfer> = Arc::new(GateTransfer::new(
+            transfer(&world, dev.state.path()),
+            Arc::clone(&upload_stage_calls),
+            Some(Arc::clone(&gate)),
+        ));
+        let uploader = Files::new(
+            SERVER_URL,
+            dev.replica.source(DOMAIN),
+            Some(uploader_transfer),
+            &Layout::under(dev.state.path()),
+        )
+        .expect("uploader files")
+        .with_receipt_wait(Duration::from_millis(500))
+        .with_probes(probes());
+
+        let flush_thread = std::thread::spawn(move || uploader.flush());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("uploader entered blocking stage_put under lock_queue");
+
+        let t_other = std::time::Instant::now();
+        let listed_other = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch.call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Other" }),
+            ),
+        )
+        .await
+        .expect("files.ls Other must not block behind an active upload")
+        .expect("files.ls Other ok");
+        let other_elapsed = t_other.elapsed();
+        assert!(
+            other_elapsed < Duration::from_millis(200),
+            "files.ls of another folder took {other_elapsed:?} while upload was blocked (limit 200ms)"
+        );
+        assert_eq!(listed_other.get("flushed"), Some(&json!([])));
+        assert!(listed_other.get("flush_error").is_none());
+        let other_names: Vec<&str> = listed_other["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(other_names, vec!["other.txt"]);
+
+        let listed_docs = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch.call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Docs" }),
+            ),
+        )
+        .await
+        .expect("files.ls Docs must not block behind an active upload")
+        .expect("files.ls Docs ok");
+        assert_eq!(listed_docs.get("flushed"), Some(&json!([])));
+        let docs_names: Vec<&str> = listed_docs["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(docs_names, vec!["existing.txt"]);
+
+        let drives = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch.call("files.drives", json!({ "target": target })),
+        )
+        .await
+        .expect("files.drives must not block behind an active upload")
+        .expect("files.drives ok");
+        assert_eq!(drives.get("flushed"), Some(&json!([])));
+
+        let got = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch.call(
+                "files.get",
+                json!({ "target": target, "drive": DRIVE, "path": "Docs/existing.txt" }),
+            ),
+        )
+        .await
+        .expect("files.get must not block behind an active upload")
+        .expect("files.get ok");
+        assert_eq!(got.get("flushed"), Some(&json!([])));
+        assert_eq!(
+            read_stage_calls.load(Ordering::SeqCst),
+            0,
+            "reads during active upload must not stage queued puts"
+        );
+
+        // Release the blocked upload and confirm both queued puts finish cleanly.
+        let _ = release_tx.send(());
+        let reports = flush_thread
+            .join()
+            .expect("flush thread joins")
+            .expect("flush succeeds");
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| r.outcome == PutOutcome::Accepted));
+        assert!(dev.files.pending().expect("pending drained").is_empty());
+        assert_eq!(upload_stage_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Online read-your-own-writes: `mkdir`, `put`, `move`, and `delete`
+        //    are all visible immediately in the very next `files.ls`.
+        let _ = dispatch
+            .call(
+                "files.mkdir",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.mkdir");
+        let root_ls = dispatch
+            .call("files.ls", json!({ "target": target, "drive": DRIVE }))
+            .await
+            .expect("files.ls root");
+        assert!(
+            root_ls["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|e| e["name"] == "Fresh"),
+            "mkdir must be immediately visible in files.ls"
+        );
+
+        let fresh_src = src_dir.path().join("created.txt");
+        std::fs::write(&fresh_src, b"online write").expect("write created");
+        let put_ans = dispatch
+            .call(
+                "files.put",
+                json!({
+                    "target": target,
+                    "drive": DRIVE,
+                    "path": "Fresh/created.txt",
+                    "file": fresh_src,
+                }),
+            )
+            .await
+            .expect("files.put online");
+        assert_eq!(put_ans["outcome"], json!("accepted"));
+        let fresh_ls = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls Fresh after put");
+        assert_eq!(
+            fresh_ls["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["created.txt"]
+        );
+
+        let _ = dispatch
+            .call(
+                "files.move",
+                json!({
+                    "target": target,
+                    "drive": DRIVE,
+                    "path": "Fresh/created.txt",
+                    "to_drive": DRIVE,
+                    "to": "Fresh/renamed.txt",
+                }),
+            )
+            .await
+            .expect("files.move");
+        let after_move = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls Fresh after move");
+        assert_eq!(
+            after_move["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .filter_map(|e| e["name"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["renamed.txt"]
+        );
+
+        let _ = dispatch
+            .call(
+                "files.delete",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh/renamed.txt" }),
+            )
+            .await
+            .expect("files.delete");
+        let after_delete = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls Fresh after delete");
+        assert!(
+            after_delete["entries"]
+                .as_array()
+                .expect("entries")
+                .is_empty(),
+            "delete must be immediately visible in files.ls"
+        );
+
+        // 3. Offline write -> immediate `files.ls` while offline (surfaces as
+        //    queued in read-only view, spawns zero transfers) -> reconnect ->
+        //    immediate `files.ls` returns promptly AND triggers background
+        //    flush without needing a `Drives` loop.
+        dev.replica.set_online(false);
+        let offline_src = src_dir.path().join("offline.txt");
+        std::fs::write(&offline_src, b"written offline").expect("write offline");
+        let queued = offline
+            .put(
+                &offline_src,
+                &Target::Path {
+                    drive: DRIVE.to_owned(),
+                    path: "Fresh/offline.txt".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("put offline");
+        assert_eq!(queued.outcome, PutOutcome::Queued);
+        assert_eq!(dev.files.pending().expect("pending offline").len(), 1);
+
+        let stage_before_offline_ls = read_stage_calls.load(Ordering::SeqCst);
+        let offline_ls = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls offline");
+        assert_eq!(offline_ls.get("flushed"), Some(&json!([])));
+        assert_eq!(
+            read_stage_calls.load(Ordering::SeqCst),
+            stage_before_offline_ls,
+            "offline files.ls must not attempt transfers"
+        );
+        let ro = dev
+            .files
+            .read_only_listing(Some(super::Writes::Open), DRIVE, "Fresh")
+            .expect("read_only_listing offline");
+        assert!(
+            ro.queued.is_some(),
+            "offline queued put must still surface as waiting in read_only_list"
+        );
+
+        // Reconnect: arm a gate on the read dispatcher's transfer so we
+        // deterministically prove `files.ls` returns BEFORE the background
+        // flush finishes, and that a concurrent second `files.ls` does not
+        // duplicate the background flush.
+        let (bg_entered_tx, bg_entered_rx) = mpsc::channel();
+        let (bg_release_tx, bg_release_rx) = mpsc::channel();
+        read_transfer.set_gate(Some(Arc::new(UploadGate {
+            entered: Mutex::new(Some(bg_entered_tx)),
+            release: Mutex::new(Some(bg_release_rx)),
+            tripped: AtomicBool::new(false),
+        })));
+        let stage_before_reconnect = read_stage_calls.load(Ordering::SeqCst);
+
+        dev.replica.set_online(true);
+        let t_reconnect = std::time::Instant::now();
+        let reconnect_ls = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls after reconnect");
+        assert!(
+            t_reconnect.elapsed() < Duration::from_millis(200),
+            "files.ls after reconnect must return immediately without blocking on flush"
+        );
+        assert_eq!(reconnect_ls.get("flushed"), Some(&json!([])));
+
+        // Background flush entered `stage_put` and is blocked on our gate
+        // AFTER `reconnect_ls` already returned.
+        bg_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background flush started after reconnect files.ls");
+
+        // A second concurrent `files.ls` while the background flush is in
+        // flight returns immediately and spawns no duplicate transfer.
+        let concurrent_ls = tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatch.call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            ),
+        )
+        .await
+        .expect("concurrent files.ls during background flush must not block")
+        .expect("concurrent files.ls ok");
+        assert_eq!(concurrent_ls.get("flushed"), Some(&json!([])));
+        assert_eq!(
+            read_stage_calls.load(Ordering::SeqCst),
+            stage_before_reconnect + 1,
+            "concurrent files.ls must not spawn a duplicate background flush"
+        );
+
+        // Release the gate and wait deterministically for the background flush
+        // task to finish `record_accepted` and reset `bg_flush`.
+        let _ = bg_release_tx.send(());
+        read_transfer.set_gate(None);
+        assert!(
+            dev.files.wait_background_flush(Duration::from_secs(5)),
+            "background flush finishes cleanly"
+        );
+        assert!(dev.files.pending().expect("pending drained").is_empty());
+        let after_bg = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls after background flush");
+        assert!(
+            after_bg["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|e| e["name"] == "offline.txt"),
+            "background flush kicked by files.ls must deliver offline-queued put"
+        );
+
+        // 4. `BackgroundFlushGuard` reset: a second offline put + reconnect +
+        //    `files.ls` triggers another background flush and lands cleanly.
+        dev.replica.set_online(false);
+        let offline2_src = src_dir.path().join("offline2.txt");
+        std::fs::write(&offline2_src, b"second offline write").expect("write offline2");
+        let queued2 = offline
+            .put(
+                &offline2_src,
+                &Target::Path {
+                    drive: DRIVE.to_owned(),
+                    path: "Fresh/offline2.txt".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("put offline2");
+        assert_eq!(queued2.outcome, PutOutcome::Queued);
+        dev.replica.set_online(true);
+        let _ = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls triggers second background flush");
+        assert!(
+            dev.files.wait_background_flush(Duration::from_secs(5)),
+            "second background flush finishes cleanly"
+        );
+        assert!(dev
+            .files
+            .pending()
+            .expect("second pending drained")
+            .is_empty());
+        let after_bg2 = dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Fresh" }),
+            )
+            .await
+            .expect("files.ls after second background flush");
+        assert!(
+            after_bg2["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|e| e["name"] == "offline2.txt"),
+            "reset bg_flush guard must allow subsequent background flushes"
+        );
+    }
+
+    /// Node mode (`!run_round`, `Evidence::Node`) must never flush queued puts
+    /// on read verbs, while opt-in `flush_on_read()` (standalone one-shot CLI)
+    /// flushes synchronously before returning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_module_node_mode_never_flushes_and_flush_on_read_flushes_synchronously() {
+        let world = Arc::new(World::new());
+        let dev = Arc::new(device(&world));
+        let src_dir = tempfile::TempDir::new().expect("src dir");
+        let queued_src = src_dir.path().join("queued.txt");
+        std::fs::write(&queued_src, b"queued payload").expect("write queued");
+
+        let offline = Files::new(
+            SERVER_URL,
+            dev.replica.source(DOMAIN),
+            None,
+            &Layout::under(dev.state.path()),
+        )
+        .expect("offline files")
+        .with_probes(probes());
+        let queued = offline
+            .put(
+                &queued_src,
+                &Target::Path {
+                    drive: DRIVE.to_owned(),
+                    path: "Docs/queued.txt".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("queue put");
+        assert_eq!(queued.outcome, PutOutcome::Queued);
+        assert_eq!(dev.files.pending().expect("pending").len(), 1);
+
+        let stage_calls = Arc::new(AtomicUsize::new(0));
+        let shared_transfer: Arc<dyn ScopedFileTransfer> = Arc::new(GateTransfer::new(
+            transfer(&world, dev.state.path()),
+            Arc::clone(&stage_calls),
+            None,
+        ));
+        let target = json!({ "server": SERVER_URL, "domain": DOMAIN });
+
+        // Node mode (`with_node_context`): neither synchronous nor background flush.
+        let node_dispatch = dispatcher_with_module(&dev, Arc::clone(&shared_transfer), |m| {
+            m.with_node_context(|_, _, _, _| None)
+        });
+        let drives = node_dispatch
+            .call("files.drives", json!({ "target": target }))
+            .await
+            .expect("node files.drives");
+        assert_eq!(drives.get("flushed"), Some(&json!([])));
+        let listed = node_dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Docs" }),
+            )
+            .await
+            .expect("node files.ls");
+        assert_eq!(listed.get("flushed"), Some(&json!([])));
+        assert!(dev.files.wait_background_flush(Duration::from_secs(2)));
+        assert_eq!(
+            stage_calls.load(Ordering::SeqCst),
+            0,
+            "node mode reads must not start any upload"
+        );
+        assert_eq!(
+            dev.files.pending().expect("node leaves queue intact").len(),
+            1
+        );
+
+        // Standalone CLI opt-in (`flush_on_read()`): synchronously flushes and
+        // reports `flushed` before returning.
+        let cli_dispatch = dispatcher_with_module(&dev, shared_transfer, |m| m.flush_on_read());
+        let cli_listed = cli_dispatch
+            .call(
+                "files.ls",
+                json!({ "target": target, "drive": DRIVE, "path": "Docs" }),
+            )
+            .await
+            .expect("cli files.ls with flush_on_read");
+        assert_eq!(
+            cli_listed["flushed"].as_array().map(Vec::len),
+            Some(1),
+            "flush_on_read must flush queued put synchronously: {cli_listed}"
+        );
+        assert!(dev.files.pending().expect("cli drained queue").is_empty());
+        assert!(
+            cli_listed["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|e| e["name"] == "queued.txt"),
+            "flush_on_read listing must include the flushed put"
+        );
     }
 }
