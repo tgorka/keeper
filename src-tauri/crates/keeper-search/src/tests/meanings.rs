@@ -566,7 +566,7 @@ fn a_drive_that_comes_back_is_not_embedded_again() {
     let forget = || {
         // As the writer does after ten minutes.
         let drive = &asked.0.drives[0];
-        let mut db = crate::store::open(&drive.file).expect("the file");
+        let mut db = drive.file.open().expect("the file");
         crate::write::forget(drive, &mut db).expect("a look at the vectors")
     };
     assert!(!forget(), "the drive is away");

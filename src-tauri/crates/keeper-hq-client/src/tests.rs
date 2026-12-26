@@ -4698,7 +4698,7 @@ async fn the_search_index_of_a_left_domain_goes_though_its_copy_is_kept() {
     }
     let other = databases::search_index(&world.data_dir(), &server, "makidrive", "ana");
     std::fs::write(&other, "of the domain that stays").expect("an index");
-    let cache = replica.with_extension("files").join("cache");
+    let cache = databases::files_state(&world.data_dir(), &server, "crew", "ana").join("cache");
     std::fs::create_dir_all(&cache).expect("a cache");
     std::fs::write(cache.join("x"), "a body").expect("a body");
 
