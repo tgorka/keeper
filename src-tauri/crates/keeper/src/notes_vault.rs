@@ -770,19 +770,8 @@ async fn reconcile(
                 embedding.retry_at = None;
                 let writer = Arc::clone(&search);
                 let (dir, id) = (vault.keeper_dir(), vault.id.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-                    *writer = None;
-                    let _ = std::fs::remove_file(dir.join("index.json"));
-                    match SearchIndex::make_anew(&dir.join(SEARCH_DB_FILE), &id) {
-                        Ok(index) => *writer = Some(index),
-                        // The old one is back: whether it opens is said below.
-                        Err(_) => {
-                            tracing::warn!(vault = %id, "notes: search index could not be made anew");
-                        }
-                    }
-                })
-                .await;
+                let _ =
+                    tokio::task::spawn_blocking(move || discard_indexes(&dir, &id, &writer)).await;
                 embedding.generation = embedding.generation.wrapping_add(1);
                 embedding.complete = false;
                 search_progress.send_modify(|vm| {
@@ -1141,6 +1130,20 @@ struct EmbeddingBackfill {
     lexical_refused: bool,
     retry_at: Option<Instant>,
     provider_revision: Option<keeper_core::providers::store::ProviderRow>,
+}
+
+/// Lets both caches of a vault go, and makes its search index anew at once: a
+/// person said so.
+fn discard_indexes(dir: &Path, id: &str, writer: &SearchWriter) {
+    let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+    // The old file is closed before it goes.
+    *writer = None;
+    let _ = std::fs::remove_file(dir.join("index.json"));
+    match SearchIndex::make_anew(&dir.join(SEARCH_DB_FILE), id) {
+        Ok(index) => *writer = Some(index),
+        // It is tried again as the notes are read, and said if it fails then.
+        Err(_) => tracing::warn!(vault = %id, "notes: search index could not be made anew"),
+    }
 }
 
 fn publish_search_stats(index: &SearchIndex, progress: &watch::Sender<NoteSearchStateVm>) {
@@ -4153,6 +4156,191 @@ mod tests {
         drop(receivers);
         std::fs::remove_dir_all(a.root).expect("a cleanup");
         std::fs::remove_dir_all(b.root).expect("b cleanup");
+    }
+
+    /// A list whose words the index could not look up says so: for what is asked,
+    /// for what two spaces ask between them, and beside another drive's. Once
+    /// the index is made anew it says nothing.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn a_list_says_that_its_index_could_not_be_read() {
+        use keeper_notes::vm::{NoteQueryReq, NoteSpaceRefReq};
+        let vaults = ["unread-a", "unread-b"].map(|tag| {
+            let mut vault = test_vault(tag);
+            vault.id = crate::ids::new_ulid();
+            vault
+        });
+        let [a, b] = &vaults;
+        let mut receivers = Vec::new();
+        for vault in &vaults {
+            let space = |id: &str| {
+                format!("---\nid: {id}\nkeeper:\n  space: tag:sea\n  text: tide\n---\n# {id}\n")
+            };
+            let files = [
+                ("spaces/one.md", space("one")),
+                ("spaces/two.md", space("two")),
+                (
+                    "a.md",
+                    "---\nid: a\ntags: [sea]\n---\n# Harbour\n\nThe tide is low.\n".to_owned(),
+                ),
+            ];
+            let entries = files.map(|(rel, text)| {
+                write_note(vault, rel, &text).expect("fixture note");
+                index_written(rel, &text, &vault.spaces_prefix())
+            });
+            let index = IndexBuilder::from_entries(entries.into()).snapshot();
+            let (work, receiver) = mpsc::unbounded_channel();
+            receivers.push(receiver);
+            let slot = Slot {
+                vault: vault.clone(),
+                index: watch::channel(index).1,
+                progress: watch::channel(NoteIndexProgressVm {
+                    vault_id: vault.id.clone(),
+                    scanned: 0,
+                    total_estimate: 0,
+                    phase: "ready".into(),
+                })
+                .1,
+                search: watch::channel(NoteSearchStateVm {
+                    vault_id: vault.id.clone(),
+                    phase: "words".into(),
+                    indexed: 0,
+                    total: 0,
+                    embedded: 0,
+                    embeddable: 0,
+                    model: String::new(),
+                    sentence: String::new(),
+                })
+                .1,
+                heads: Arc::new(HashMap::new()),
+                work,
+            };
+            registry().insert(vault.id.clone(), slot);
+        }
+        let file = |vault: &Vault| vault.keeper_dir().join(SEARCH_DB_FILE);
+        for vault in &vaults {
+            std::fs::create_dir_all(vault.keeper_dir()).expect("directory");
+            std::fs::write(file(vault), [7; 9_000]).expect("no index");
+        }
+        // Each space's id as the index assigns it.
+        let id_of = |space: &str| {
+            let (at, held) = (format!("spaces/{space}.md"), snapshot(&a.id));
+            let held = held.expect("a snapshot");
+            let entry = held.entries().iter().find(|entry| entry.path == at);
+            entry.expect("a space").id.clone()
+        };
+        let notice = |drives: &[&Vault], text: Option<&str>, spaces: &[&str]| {
+            let req = NoteQueryReq {
+                space_terms: true,
+                sort: None,
+                vault_ids: drives.iter().map(|vault| vault.id.clone()).collect(),
+                include_private: false,
+                text: text.map(str::to_owned),
+                hide_service_files: false,
+                tags: BTreeMap::new(),
+                spaces: spaces
+                    .iter()
+                    .map(|space| NoteSpaceRefReq {
+                        vault_id: a.id.clone(),
+                        space_id: id_of(space),
+                    })
+                    .collect(),
+                origin: None,
+                flags: Vec::new(),
+                offset: 0,
+                limit: 100,
+            };
+            async move {
+                crate::notes_ipc::project_vaults(&crate::ipc::DesktopPlatform, a, &req)
+                    .await
+                    .expect("list")
+                    .notice
+                    .unwrap_or_default()
+            }
+        };
+        let said = "The search index could not be read, so what the notes say was not searched \
+                    — rebuild the index.";
+        assert_eq!(notice(&[a], Some("tide"), &[]).await, said);
+        assert_eq!(notice(&[a], None, &["one", "two"]).await, said);
+        assert_eq!(notice(&[a, b], Some("tide"), &[]).await, said, "once");
+        assert_eq!(notice(&[a], None, &[]).await, "", "nothing was asked of it");
+
+        let anew = || {
+            for vault in &vaults {
+                let writer: SearchWriter = Arc::new(Mutex::new(None));
+                discard_indexes(&vault.keeper_dir(), &vault.id, &writer);
+            }
+        };
+        anew();
+        // Damaged further in: it opens, and does not answer.
+        let whole = std::fs::read(file(a)).expect("the index");
+        let answers = |pages: usize| {
+            let mut bytes = whole.clone();
+            let from = bytes.len() - pages * 4096;
+            bytes[from..].fill(0xA5);
+            std::fs::write(file(a), bytes).expect("the damage");
+            let reader = SearchIndex::open_read_only(&file(a)).ok()?;
+            Some(reader.query("tide", 10).is_ok())
+        };
+        let damaged = (1..whole.len() / 4096).find(|pages| answers(*pages) == Some(false));
+        assert!(damaged.is_some(), "one that opens and does not answer");
+        assert_eq!(notice(&[a], Some("tide"), &[]).await, said);
+        assert_eq!(notice(&[a], None, &["one", "two"]).await, said);
+
+        anew();
+        for spaces in [&[][..], &["one", "two"]] {
+            assert!(!notice(&[a, b], Some("tide"), spaces).await.contains(said));
+        }
+        for vault in vaults {
+            registry().remove(&vault.id);
+            std::fs::remove_dir_all(vault.root).expect("cleanup");
+        }
+        drop(receivers);
+    }
+
+    /// A rebuild by hand closes the index, lets both caches go and leaves an
+    /// empty index held, whatever was there.
+    #[test]
+    fn a_rebuild_makes_the_search_index_anew() {
+        let vault = test_vault("rebuild");
+        let (dir, id) = (vault.keeper_dir(), vault.id.clone());
+        std::fs::create_dir_all(&dir).expect("directory");
+        let file = dir.join(SEARCH_DB_FILE);
+        let mut index = SearchIndex::open(&file, &id).expect("index");
+        index
+            .replace_note(&NoteDoc {
+                id: "a",
+                path: "a.md",
+                title: "a",
+                tags: &[],
+                fields: &BTreeMap::new(),
+                body: "tide",
+                stat: None,
+            })
+            .expect("a note");
+        let writer: SearchWriter = Arc::new(Mutex::new(Some(index)));
+        for left in [None, Some([7_u8; 9_000])] {
+            std::fs::write(dir.join("index.json"), "{}").expect("the other cache");
+            if let Some(bytes) = left {
+                *writer.lock().expect("lock") = None;
+                std::fs::write(&file, bytes).expect("no index");
+            }
+            discard_indexes(&dir, &id, &writer);
+            assert!(!dir.join("index.json").exists());
+            let held = writer.lock().expect("lock");
+            let stats = held.as_ref().expect("held").stats().expect("stats");
+            assert_eq!(stats.notes, 0);
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("directory")
+                .map(|file| file.expect("file").file_name())
+                .collect();
+            names.sort();
+            let sides = ["", "-shm", "-wal"]
+                .map(|side| std::ffi::OsString::from(format!("{SEARCH_DB_FILE}{side}")));
+            assert_eq!(names, sides, "and no other file");
+        }
+        *writer.lock().expect("lock") = None;
+        std::fs::remove_dir_all(vault.root).expect("cleanup");
     }
 
     fn stat(size: u64, mtime_ns: i128, ino: u64) -> FileStat {

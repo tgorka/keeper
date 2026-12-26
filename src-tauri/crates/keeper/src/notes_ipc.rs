@@ -839,16 +839,9 @@ async fn project_list(
         }
     };
     let mut unread = false;
-    let search = if text.is_empty()
-        || notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing")
-    {
-        None
-    } else {
-        let file = vault.keeper_dir().join(SEARCH_DB_FILE);
-        let opened = SearchIndex::open_read_only(&file).ok();
-        // One that is not there yet is no failure.
-        unread = opened.is_none() && file.exists();
-        opened
+    let search = match text.is_empty() {
+        true => None,
+        false => search_reader(vault, &mut unread),
     };
     let scores = search.as_ref().and_then(|index| {
         let Ok(lexical) = index.query(&text, search_index::LEXICAL_POOL) else {
@@ -869,12 +862,6 @@ async fn project_list(
             None => search_index::lexical_only(&lexical),
         })
     });
-    if unread {
-        notice = Some(
-            "The search index could not be read, so what the notes say was not searched — rebuild the index."
-                .to_owned(),
-        );
-    }
 
     // A space is the query DSL; everything else is the chip filter. A space also
     // brings its own ordering (Story 44.4) — the value that has sat in
@@ -883,7 +870,10 @@ async fn project_list(
     // left where it was. A union of spaces (AD-306) admits what any of them
     // admits, is ordered by the first, and caps per space below.
     let union = req.spaces.len() > 1;
-    let tests = lens_tests(vault, &snapshot, lenses, union);
+    let tests = lens_tests(vault, &snapshot, lenses, union, &mut unread);
+    if unread {
+        notice = Some(UNREAD.to_owned());
+    }
     let now_ms = notes_vault::local_now_ms();
     // A union with a capped space caps each space on its own below, so the one
     // pass that tests the lenses records which of them admitted each entry —
@@ -1599,10 +1589,14 @@ enum PromptWords {
 }
 
 impl PromptWords {
-    fn read(text: &str, index: Option<&SearchIndex>) -> Self {
-        match index.and_then(|index| index.query(text, search_index::LEXICAL_POOL).ok()) {
-            Some(hits) => Self::Ids(hits.into_iter().map(|hit| hit.note_id).collect()),
-            None => Self::Text(text.trim().to_owned()),
+    /// `unread` is set where the index is there and could not answer.
+    fn read(text: &str, index: Option<&SearchIndex>, unread: &mut bool) -> Self {
+        match index.map(|index| index.query(text, search_index::LEXICAL_POOL)) {
+            Some(Ok(hits)) => Self::Ids(hits.into_iter().map(|hit| hit.note_id).collect()),
+            answer => {
+                *unread |= answer.is_some();
+                Self::Text(text.trim().to_owned())
+            }
         }
     }
 
@@ -1631,21 +1625,35 @@ impl LensTest {
     }
 }
 
+/// What a list says whose words were looked for in the titles alone, because the
+/// index that has the rest could not be read.
+const UNREAD: &str = "The search index could not be read, so what the notes say was not searched — rebuild the index.";
+
+/// The vault's search index to ask, once it is filled; `unread` is set where it
+/// is there and does not open.
+fn search_reader(vault: &Vault, unread: &mut bool) -> Option<SearchIndex> {
+    if notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing") {
+        return None;
+    }
+    let file = vault.keeper_dir().join(SEARCH_DB_FILE);
+    let opened = SearchIndex::open_read_only(&file).ok();
+    *unread |= opened.is_none() && file.exists();
+    opened
+}
+
 fn lens_tests(
     vault: &Vault,
     snapshot: &IndexSnapshot,
     lenses: &[&SpaceLens],
     union: bool,
+    unread: &mut bool,
 ) -> Vec<LensTest> {
     let prompted = lenses
         .iter()
         .any(|lens| union_prompt(lens, union).is_some());
-    let index = if prompted
-        && notes_vault::search_state(&vault.id).is_some_and(|state| state.phase != "indexing")
-    {
-        SearchIndex::open_read_only(&vault.keeper_dir().join(SEARCH_DB_FILE)).ok()
-    } else {
-        None
+    let index = match prompted {
+        true => search_reader(vault, unread),
+        false => None,
     };
     lenses
         .iter()
@@ -1656,7 +1664,8 @@ fn lens_tests(
                 query::bind_index(&mut query, snapshot);
                 query
             }),
-            words: union_prompt(lens, union).map(|text| PromptWords::read(text, index.as_ref())),
+            words: union_prompt(lens, union)
+                .map(|text| PromptWords::read(text, index.as_ref(), unread)),
         })
         .collect()
 }
@@ -1948,7 +1957,13 @@ pub(crate) async fn project_vaults(
         matched = matched.saturating_add(answer.matched);
         hidden = hidden.saturating_add(answer.hidden);
         private = private.saturating_add(answer.private);
-        notice = notice.or(answer.notice);
+        notice = match (notice, answer.notice) {
+            // Whatever another drive had to say, this is said too, once.
+            (Some(said), Some(also)) if also == UNREAD && !said.contains(UNREAD) => {
+                Some(format!("{said} {also}"))
+            }
+            (said, also) => said.or(also),
+        };
         if let Some(snapshot) = notes_vault::snapshot(id) {
             snapshots.insert(id.to_owned(), snapshot);
         }
