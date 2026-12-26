@@ -299,10 +299,6 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
-    /// How often this process has left the domain ([`local::leave`]), held for the moment of a
-    /// write into its state ([`Membership::write`]) and while that state is taken away. Never while
-    /// anybody is asked over the network.
-    pub(crate) departures: Mutex<u64>,
     /// True while a non-blocking read-triggered background flush is scheduled or
     /// running for this layout so concurrent reads never spawn duplicate tasks.
     #[cfg(feature = "module")]
@@ -321,40 +317,33 @@ pub(crate) struct LayoutLocks {
 }
 
 /// The time a domain was held from one joining to the next leaving, as whoever began in it knows it.
-/// The mark in the store alone does not tell: it goes with the next opening.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct Membership {
-    locks: Arc<LayoutLocks>,
-    departures: u64,
-}
-
-impl std::fmt::Debug for Membership {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Membership({})", self.departures)
-    }
+    local: Arc<LocalStore>,
+    departures: i64,
 }
 
 impl Membership {
-    pub(crate) fn now(locks: &Arc<LayoutLocks>) -> Self {
-        let departures = *locks
-            .departures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Self {
-            locks: Arc::clone(locks),
-            departures,
-        }
+    pub(crate) fn now(local: &Arc<LocalStore>) -> Result<Self, FilesError> {
+        Ok(Self {
+            local: Arc::clone(local),
+            departures: local.departures()?,
+        })
     }
 
-    /// `write` into the domain's state, unless the domain was left since: not between its look and
-    /// its end either. `None`: it was left, and nothing was written.
-    pub(crate) fn write<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
-        let departures = self
-            .locks
-            .departures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        (*departures == self.departures).then(write)
+    /// `write` into the domain's state, unless the domain was left since, by this process or
+    /// another: not between its look and its end either. `None`: it was left, and nothing was
+    /// written. Not for anything that asks over the network, for leaving waits for its end.
+    pub(crate) fn write<T>(&self, write: impl FnOnce() -> T) -> Result<Option<T>, FilesError> {
+        self.local.while_held(self.departures, write)
+    }
+
+    /// Nothing more is sent of a domain that was left.
+    pub(crate) fn still(&self) -> Result<(), FilesError> {
+        match self.write(|| ())? {
+            Some(()) => Ok(()),
+            None => Err(FilesError::Storage("the domain was left".into())),
+        }
     }
 }
 
@@ -369,7 +358,6 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
-                departures: Mutex::new(0),
                 #[cfg(feature = "module")]
                 bg_flush: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "module")]
@@ -399,6 +387,7 @@ pub struct Files {
     receipt_wait: Duration,
     layout: Layout,
     local: Arc<LocalStore>,
+    membership: Membership,
     probes: Probes,
     locks: Arc<LayoutLocks>,
     /// The most bytes of fetched files that are not pinned this device keeps
@@ -435,15 +424,17 @@ impl Files {
         if local.left()?.is_some() {
             let _ = local.clear_left()?;
         }
-        let locks = layout_locks(&layout.local_db);
+        let local = Arc::new(local);
+        let membership = Membership::now(&local)?;
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
                 domain: source.database.clone(),
             },
             cache: Cache::open(&layout.cache_dir)?,
-            queue: Queue::new(layout.queue_file.clone()).of(Membership::now(&locks)),
-            local: Arc::new(local),
+            queue: Queue::new(layout.queue_file.clone()).of(membership.clone()),
+            membership,
+            local,
             layout: layout.clone(),
             source,
             transfer,
@@ -452,7 +443,7 @@ impl Files {
             fetch_budget: None,
             cache_ceiling: None,
             marks: None,
-            locks,
+            locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             logs_hidden: false,
             #[cfg(test)]

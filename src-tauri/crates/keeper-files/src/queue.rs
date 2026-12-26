@@ -191,7 +191,7 @@ impl Queue {
     ) -> Result<(), FilesError> {
         match &self.membership {
             Some(membership) => membership
-                .write(|| self.write(pending))
+                .write(|| self.write(pending))?
                 .unwrap_or_else(|| Err(FilesError::Storage("queue: the domain was left".into()))),
             None => self.write(pending),
         }

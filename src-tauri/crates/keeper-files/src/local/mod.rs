@@ -452,14 +452,8 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
         return Ok(());
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
-    let locks = crate::layout_locks(&layout.local_db);
-    // Until all of it is gone nobody writes into it, and nobody who began before does later.
-    let mut departures = locks
-        .departures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // From here on nobody who began before writes into what is taken away now.
     store.mark_left()?;
-    *departures += 1;
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
     remove_tree(&layout.live_drafts_dir())?;

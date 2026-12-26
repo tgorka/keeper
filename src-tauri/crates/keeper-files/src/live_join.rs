@@ -272,7 +272,11 @@ impl Files {
             };
             if self.entry(&found.entry_id)?.is_some_and(gone) {
                 for (place, draft) in &left {
-                    drafts.set_aside(place, draft)?;
+                    if draft.changes_nothing() {
+                        LiveDrafts::remove(place);
+                    } else {
+                        drafts.set_aside(place, draft)?;
+                    }
                 }
                 continue;
             }

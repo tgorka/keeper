@@ -4849,3 +4849,337 @@ fn hundreds_of_copies_are_put_in_the_queue_at_once() {
     let after = std::fs::read(drive.state.path().join("files-queue.json")).expect("queue");
     assert_eq!(before, after);
 }
+
+/// The server took the copy, and the look at its receipt fails once: it is asked again as it was.
+#[test]
+fn a_failed_look_at_a_receipt_is_no_refusal() {
+    let drive = Drive::new();
+    an_old_draft_becomes_a_copy(&drive, "FIRST");
+    let fail = AtomicBool::new(true);
+    drive.replica.listen(move |sql, _| {
+        if sql.contains("files_receipts") && fail.swap(false, Ordering::SeqCst) {
+            return Err(ReplicaError::Client("one receipt read failed".to_owned()));
+        }
+        Ok(())
+    });
+    let first = drive.files.flush();
+    assert_eq!(drive.copies().len(), 1, "first {first:?}");
+    drive.replica.pull();
+    let second = drive.files.flush();
+    drive.files.settle_live_drafts().expect("settle");
+    let third = drive.files.flush();
+    let waiting = drive.files.pending().expect("queue");
+    assert!(
+        waiting.is_empty() && drive.copies().len() == 1 && drive.drafts("copy").is_empty(),
+        "first {first:?}, second {second:?}, third {third:?}, waiting {waiting:?}, copies {:?}",
+        drive.copies()
+    );
+}
+
+/// One letter of a draft's document is another than in its text, and it can be read all the same.
+#[test]
+fn a_document_that_says_another_text_proves_nothing() {
+    let drive = Drive::new();
+    drive.left_in_a_draft("UNIQUE_TEXT");
+    let path = drive.drafts("json").pop().expect("draft");
+    let mut old: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("draft");
+    let crdt = old["crdt"].as_str().expect("hex");
+    let damaged = crdt.replace(&hex::encode("UNIQUE_TEXT"), &hex::encode("UNIQUE_TEXU"));
+    assert_ne!(crdt, damaged);
+    old["crdt"] = json!(damaged);
+    std::fs::write(&path, serde_json::to_vec(&old).expect("encode")).expect("change");
+    let page = drive.brought_home();
+    assert!(
+        text(&page).contains("UNIQUE_TEXT")
+            || drive
+                .copies()
+                .contains(&sha256_content_id(&format!("{TEXT}UNIQUE_TEXT\n"))),
+        "text {:?}, copies {:?}",
+        text(&page),
+        drive.copies()
+    );
+}
+
+/// The file is deleted, and somebody made another of its name.
+#[test]
+fn words_of_a_deleted_file_take_nobodys_name() {
+    let drive = Drive::new();
+    drive.left_in_a_draft("LOSTTEXT");
+    let parent = drive
+        .world
+        .server
+        .entry(&drive.page)
+        .expect("entry")
+        .parent_id;
+    drive.world.server.delete_entry("owner", &drive.page);
+    let replacement = drive.world.file(&parent, "day.page.html", b"someone else");
+    drive.replica.pull();
+    drive.files.settle_live_drafts().expect("settle");
+    let first = drive.files.flush();
+    drive.replica.pull();
+    drive.files.settle_live_drafts().expect("settle");
+    assert_eq!(
+        drive
+            .world
+            .server
+            .entry(&replacement)
+            .expect("replacement")
+            .content_id,
+        Some(sha256_content_id("someone else"))
+    );
+    assert_eq!(
+        drive.copies(),
+        vec![sha256_content_id(&format!("{TEXT}LOSTTEXT\n"))],
+        "first {first:?}"
+    );
+    assert!(drive.drafts("copy").is_empty() && drive.drafts("words").is_empty());
+}
+
+/// The words came back, and the person deleted them.
+#[test]
+fn a_copy_that_was_deleted_stays_deleted() {
+    let drive = Drive::new();
+    drive.left_in_a_draft("LOSTTEXT");
+    drive.world.server.delete_entry("owner", &drive.page);
+    drive.replica.pull();
+    drive.files.settle_live_drafts().expect("settle");
+    let id = drive.files.pending().expect("pending")[0]
+        .entry_id()
+        .to_owned();
+    let first = drive.files.flush();
+    assert_eq!(
+        drive.world.server.entry(&id).expect("recreated").content_id,
+        Some(sha256_content_id(&format!("{TEXT}LOSTTEXT\n"))),
+        "first {first:?}"
+    );
+    drive.world.server.delete_entry("owner", &id);
+    drive.replica.pull();
+    drive.files.settle_live_drafts().expect("settle");
+    assert!(
+        drive.files.pending().expect("queue").is_empty()
+            && drive.drafts("copy").is_empty()
+            && drive.drafts("words").is_empty()
+    );
+}
+
+/// No test: what the next one starts as another process.
+#[test]
+fn leaves_in_a_process_of_its_own() {
+    if let Some(dir) = std::env::var_os("KEEPER_TEST_LEAVES") {
+        keeper_files::local::leave(&Layout::under(&PathBuf::from(dir)), SERVER, "alpha")
+            .expect("child leaves");
+    }
+}
+
+/// Another keeper on the same folder leaves the domain between the first copy and the second.
+#[test]
+fn another_process_may_leave_while_copies_are_put_in_the_queue() {
+    let mut drive = Drive::new();
+    drive.left_in_a_draft("FIRST");
+    let path = drive.drafts("json").pop().expect("draft");
+    let mut old: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("draft");
+    std::fs::rename(&path, path.with_extension("0.copy")).expect("aside");
+    old["text"] = json!("SECOND");
+    std::fs::write(
+        path.with_extension("1.copy"),
+        serde_json::to_vec(&old).expect("json"),
+    )
+    .expect("second");
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.folder.path().join("review.txt");
+    std::fs::write(&local, "must not go").expect("write");
+    offline
+        .put(
+            &local,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "review.txt".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    let dir = drive.state.path().to_owned();
+    let count = AtomicUsize::new(0);
+    let mut probes = drive.knobs.probes();
+    probes.clock = Arc::new(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            let status = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .arg("leaves_in_a_process_of_its_own")
+                .env("KEEPER_TEST_LEAVES", &dir)
+                .status()
+                .expect("run helper");
+            assert!(status.success());
+            assert!(keeper_files::local::has_left(
+                &Layout::under(&dir),
+                SERVER,
+                "alpha"
+            ));
+            assert!(!Layout::under(&dir).queue_file.exists());
+        }
+        1_800_000_000_000
+    });
+    drive.files = drive.files.with_probes(probes);
+    let settled = drive.files.settle_live_drafts();
+    assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
+    let queue = drive.files.pending().expect("pending");
+    let fresh = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin");
+    let reports = fresh.flush();
+    assert!(
+        !drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "review.txt"),
+        "settled {settled:?}, queue {queue:?}, reports {reports:?}"
+    );
+}
+
+/// The bytes of a file that comes back are in the store, and the queue cannot be written: what the
+/// store has is known the next time as well.
+#[test]
+fn a_queue_that_cannot_be_written_is_no_refusal() {
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("ordinary.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&local, &bytes).expect("write");
+    offline
+        .put(&local, &Target::Entry(drive.page.clone()), &mut |_| {})
+        .expect("queue replace");
+    drive.world.server.delete_entry("owner", &drive.page);
+    drive.replica.pull();
+    offline.flush().expect("convert to recreate");
+    let waiting = drive.files.pending().expect("pending");
+    assert!(waiting[0].recreates);
+    let blocked = layout.queue_file.with_added_extension("tmp");
+    std::fs::create_dir(&blocked).expect("block atomic save");
+    let before = drive.world.store.store_bytes_received();
+    let first = drive.files.flush();
+    assert!(first.is_err());
+    assert_eq!(
+        drive.world.store.store_bytes_received() - before,
+        bytes.len() as u64
+    );
+    std::fs::remove_dir(&blocked).expect("restore queue");
+    std::fs::remove_file(&local).expect("source gone");
+    let second = drive.files.flush().expect("replay");
+    assert!(
+        matches!(second[0].outcome, PutOutcome::Recreated { .. }),
+        "first {first:?}, second {second:?}"
+    );
+}
+
+/// The domain is left between two puts of one flush.
+#[test]
+fn nothing_more_is_sent_once_the_domain_was_left() {
+    let mut drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("ordinary.txt");
+    std::fs::write(&local, "one").expect("write");
+    offline
+        .put(
+            &local,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "one.txt".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    an_old_draft_becomes_a_copy(&drive, "PRIVATE");
+    let mut waiting = drive.files.pending().expect("pending");
+    assert_eq!(waiting.len(), 2);
+    let cid = drive
+        .world
+        .store
+        .seed(format!("{TEXT}PRIVATE\n").as_bytes());
+    assert_eq!(cid, waiting[1].content_id);
+    waiting[1].body = None; // The store already took the bytes, ready to send files.put.
+    keeper_files::queue::Queue::new(layout.queue_file.clone())
+        .save(&waiting)
+        .expect("ready");
+    let here = layout.clone();
+    let mut probes = drive.knobs.probes();
+    probes.clock = Arc::new(move || {
+        keeper_files::local::leave(&here, SERVER, "alpha").expect("leave");
+        assert!(!here.queue_file.exists());
+        1_800_000_000_000
+    });
+    drive.files = drive.files.with_probes(probes);
+    let result = drive.files.flush();
+    assert!(keeper_files::local::has_left(&layout, SERVER, "alpha"));
+    assert!(
+        drive.copies().is_empty(),
+        "sent after leaving {result:?}, copies {:?}",
+        drive.copies()
+    );
+}
+
+/// Written, taken back, and the file deleted elsewhere: there is nothing to rescue.
+#[test]
+fn a_draft_that_changes_nothing_brings_no_deleted_file_back() {
+    let drive = Drive::new();
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    let page = joined(&drive);
+    append(&page, "CANCELLED");
+    assert!(page.lock().expect("lock").undo().0);
+    assert_eq!(text(&page), TEXT);
+    page.lock().expect("session").suspend();
+    drop(page);
+    let path = drive.drafts("json").pop().expect("draft");
+    let draft: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("draft");
+    assert_eq!(draft["text"], draft["synced_text"]);
+    assert_eq!(draft["ground_is_sure"], true);
+    drive.faults.no_writes.store(false, Ordering::SeqCst);
+    drive.world.server.delete_entry("owner", &drive.page);
+    drive.replica.pull();
+    drive.files.settle_live_drafts().expect("settle");
+    let first = drive.files.flush();
+    assert!(
+        drive
+            .world
+            .server
+            .entries()
+            .iter()
+            .all(|entry| entry.name != "day.page.html"
+                || entry.lifecycle != keeper_files_api::rows::Lifecycle::Live),
+        "resurrected with no changes {first:?}"
+    );
+}
+
+/// The document of a draft is empty, its text is not.
+#[test]
+fn a_draft_without_a_document_has_its_text() {
+    let drive = Drive::new();
+    drive.left_in_a_draft("NEVER_SENT");
+    let path = drive.drafts("json").pop().expect("draft");
+    let mut draft: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("draft");
+    draft["crdt"] = json!("");
+    std::fs::write(&path, serde_json::to_vec(&draft).expect("json")).expect("change");
+    let page = joined(&drive);
+    assert!(
+        text(&page).contains("NEVER_SENT")
+            || !drive.drafts("json").is_empty()
+            || !drive.drafts("copy").is_empty(),
+        "text {:?}, no saved words",
+        text(&page)
+    );
+}

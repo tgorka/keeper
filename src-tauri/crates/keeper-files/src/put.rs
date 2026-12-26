@@ -25,6 +25,7 @@ use keeper_files_api::drive_file::is_an_inbox;
 use keeper_files_api::rows::{Kind, Lifecycle, Outcome};
 use keeper_folder::conflict::{resolve, ChangeKind, Resolution};
 use keeper_ports::transfer::Progress;
+use keeper_ports::ReplicaError;
 use serde_json::json;
 
 use crate::command::{refusal, unreachable, Delivered, ReceiptRow};
@@ -199,6 +200,37 @@ impl PendingOp {
                 name,
             },
             (op, _) => op,
+        }
+    }
+}
+
+/// What an error on the way of bytes to the store says of the put they are for.
+enum StoreSays {
+    /// The store was not reached: the put waits.
+    Nothing,
+    /// It does not take these bytes for this place, and never will.
+    Refused(ReplicaError),
+    /// Anything else, on this side or that: what became of them is not known, and the put is asked
+    /// again as it is, under the same request.
+    Uncertain(ReplicaError),
+}
+
+/// The one word of the upload grant that is about the put's own place. A refused credential is
+/// about the person, and passes.
+const PLACE_REFUSED: &str = "files.invalid_request";
+
+impl StoreSays {
+    fn of(error: ReplicaError) -> Self {
+        let refused = matches!(
+            &error,
+            ReplicaError::Remote { code, retryable: false, .. } if code == PLACE_REFUSED
+        );
+        if unreachable(&error) {
+            Self::Nothing
+        } else if refused {
+            Self::Refused(error)
+        } else {
+            Self::Uncertain(error)
         }
     }
 }
@@ -597,7 +629,7 @@ impl Files {
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
-            let report = self.commit_waiting(pending)?;
+            let report = self.commit(pending, false, Relies::Nothing)?;
             self.record_accepted(&report)?;
             let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
@@ -606,37 +638,6 @@ impl Files {
             }
         }
         Ok(reports)
-    }
-
-    /// [`Files::commit`] of a put that waited. A conflict copy that is refused, by the store as by
-    /// the server, waits on by itself, and stops none behind it.
-    fn commit_waiting(&self, pending: Pending) -> Result<PutReport, FilesError> {
-        let (request_id, entry_id) = (pending.request_id.clone(), pending.entry_id().to_owned());
-        let copy = pending.conflict_of.is_some();
-        let error = match self.commit(pending, false, Relies::Nothing) {
-            Err(error) if copy => error,
-            answer => return answer,
-        };
-        // As far as it came: what of it is in the store already is known there.
-        let Some(waiting) = self.queue.load()?.into_iter().find(|put| {
-            put.request_id == request_id
-                || (put.conflict_of.is_some() && put.entry_id() == entry_id)
-        }) else {
-            return Err(error);
-        };
-        let report = PutReport {
-            request_id,
-            entry_id,
-            content_id: waiting.content_id.clone(),
-            size: waiting.size,
-            outcome: PutOutcome::Queued,
-            bytes_sent: 0,
-            parts_sent: 0,
-            parts_skipped: 0,
-            held: false,
-            revision: None,
-        };
-        self.keep_refused(waiting, report, error.to_string())
     }
 
     /// Claim the single background flush slot for this domain without blocking.
@@ -745,7 +746,7 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let waiting = self.queue.load()?;
         for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
-            let report = self.commit_waiting(pending)?;
+            let report = self.commit(pending, false, Relies::Nothing)?;
             self.record_accepted(&report)?;
             if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
                 break;
@@ -885,6 +886,7 @@ impl Files {
             held: false,
             revision: None,
         };
+        self.membership.still()?;
         if pending.landed {
             return self.settle_landed(&pending, report);
         }
@@ -991,8 +993,15 @@ impl Files {
                         pending.body = PendingBody::after_stage(stage).2;
                         self.queue.settle(&pending.request_id, Some(&pending))?;
                     }
-                    Err(error) if unreachable(&error) => return Ok(report),
-                    Err(error) => return Err(error.into()),
+                    Err(error) => match StoreSays::of(error) {
+                        StoreSays::Nothing => return Ok(report),
+                        StoreSays::Refused(why) if pending.conflict_of.is_some() => {
+                            return self.keep_refused(pending, report, why.to_string());
+                        }
+                        StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
+                            return Err(error.into());
+                        }
+                    },
                 }
             }
             // Source is no longer authoritative on disk. A crash before this unlink
@@ -1021,13 +1030,20 @@ impl Files {
                         if probe_changed {
                             self.queue.settle(&pending.request_id, Some(&pending))?;
                         }
-                        if unreachable(&error) {
-                            return Ok(report);
-                        }
-                        return Err(error.into());
+                        return match StoreSays::of(error) {
+                            StoreSays::Nothing => Ok(report),
+                            StoreSays::Refused(why) if pending.conflict_of.is_some() => {
+                                self.keep_refused(pending, report, why.to_string())
+                            }
+                            StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
+                                Err(error.into())
+                            }
+                        };
                     }
                 }
             }
+            // The upload took its time.
+            self.membership.still()?;
             match self.send(&pending)? {
                 Sent::Unreached => return Ok(report),
                 Sent::Unseen => {

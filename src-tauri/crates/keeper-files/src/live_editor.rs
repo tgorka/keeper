@@ -1485,11 +1485,17 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
 }
 
 impl LiveDraft {
+    /// Its document, if that says the same as its text. One that does not is damaged, however well
+    /// it reads, and proves nothing: then the text is all there is.
+    fn document(&self) -> Option<LiveCrdtDoc> {
+        LiveCrdtDoc::from_crdt_bytes(&hex::decode(&self.crdt).ok()?)
+            .ok()
+            .filter(|document| document.text() == self.text)
+    }
+
     /// The letters of its document.
     fn letters(&self) -> Option<Letters> {
-        LiveCrdtDoc::from_crdt_bytes(&hex::decode(&self.crdt).ok()?)
-            .ok()?
-            .letters()
+        self.document()?.letters()
     }
 }
 
@@ -2692,7 +2698,9 @@ impl LiveSession {
         // The document itself, in the opening it was written in: merged once, however often it
         // already was.
         let before = self.doc.state_vector();
+        let old = draft.document();
         let merged = same_opening
+            && old.is_some()
             && hex::decode(&draft.crdt).is_ok_and(|bytes| {
                 match self.doc.apply_remote_update(&bytes) {
                     Ok(changed) => {
@@ -2712,9 +2720,6 @@ impl LiveSession {
         } else {
             // Another opening is another document. That the server took the commits says nothing
             // there: it takes them whenever the file has a row, and they find no place in it.
-            let old = hex::decode(&draft.crdt)
-                .ok()
-                .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok());
             let current = self.doc.text();
             let splices = if draft.ground_is_sure && old.is_some() {
                 self.carried(&self.doc, &draft.synced_text, &draft.sent(), &draft.text)

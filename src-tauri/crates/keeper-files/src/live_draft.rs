@@ -32,7 +32,7 @@ use keeper_files_api::live_file::LiveTextSplice;
 use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops, Sent};
 use crate::local::LocalStore;
 use crate::queue::{Pending, PendingBody, PendingOp};
-use crate::{Files, FilesError, Layout, LayoutLocks, Membership};
+use crate::{Files, FilesError, Layout, Membership};
 
 /// One live file's unsent work.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +87,11 @@ impl LiveDraft {
             .collect()
     }
 
+    /// The text is the one both sides had: whatever was written was taken back.
+    pub(crate) fn changes_nothing(&self) -> bool {
+        self.ground_is_sure && self.text == self.synced_text
+    }
+
     /// The edits that were on their way, each with the text after it.
     pub(crate) fn sent(&self) -> Vec<Sent> {
         let mut sent: Vec<Sent> = Vec::new();
@@ -126,37 +131,33 @@ const WORDS: &str = "words";
 pub(crate) struct LiveDrafts {
     dir: PathBuf,
     store: Arc<LocalStore>,
-    locks: Arc<LayoutLocks>,
     membership: Membership,
 }
 
 impl LiveDrafts {
     pub(crate) fn of(files: &Files) -> Self {
-        Self::new(&files.layout, &files.local, &files.locks)
+        Self::new(&files.layout, &files.local, files.membership.clone())
     }
 
-    fn new(layout: &Layout, store: &Arc<LocalStore>, locks: &Arc<LayoutLocks>) -> Self {
+    fn new(layout: &Layout, store: &Arc<LocalStore>, membership: Membership) -> Self {
         Self {
             dir: dir_of(layout),
             store: Arc::clone(store),
-            locks: Arc::clone(locks),
-            membership: Membership::now(locks),
+            membership,
         }
     }
 
     /// The person left the domain since this began, here or in another process: nothing of it is
     /// written any more. A store that cannot be read says nothing of the kind.
     pub(crate) fn left(&self) -> bool {
-        self.membership.write(|| ()).is_none() || self.marked_left()
-    }
-
-    fn marked_left(&self) -> bool {
-        self.store.left().is_ok_and(|left| left.is_some())
+        matches!(self.membership.write(|| ()), Ok(None))
     }
 
     /// The domain is held again, and what is open in it goes on.
     pub(crate) fn held_again(&mut self) {
-        self.membership = Membership::now(&self.locks);
+        if let Ok(membership) = Membership::now(&self.store) {
+            self.membership = membership;
+        }
     }
 
     /// An entry id comes from the server, so it is no part of a path.
@@ -268,19 +269,17 @@ impl LiveDrafts {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
-        self.membership
-            .write(|| {
-                if self.marked_left() {
-                    return None;
-                }
-                Some(write_whole(&self.dir, path, bytes))
-            })
-            .flatten()
-            .unwrap_or_else(|| {
-                Err(FilesError::Storage(
-                    "live draft: the domain was left".into(),
-                ))
-            })
+        match self
+            .membership
+            .write(|| write_whole(&self.dir, path, bytes))
+        {
+            Ok(Some(written)) => written,
+            Ok(None) => Err(FilesError::Storage(
+                "live draft: the domain was left".into(),
+            )),
+            // Nobody can say that it was left: the words are not given up for that.
+            Err(_) => write_whole(&self.dir, path, bytes),
+        }
     }
 
     pub(crate) fn remove(path: &Path) {
@@ -405,8 +404,9 @@ impl Files {
                 continue;
             }
             if self.entry(id)?.is_some() {
-                LiveDrafts::remove(&path);
+                // The draft last: killed between the two, it is found here once more.
                 LiveDrafts::remove(&path.with_extension(WORDS));
+                LiveDrafts::remove(&path);
                 continue;
             }
             match self.copy_of(&drafts, &path, id, &queue) {
@@ -498,8 +498,9 @@ mod tests {
 
     fn drafts_of(layout: &Layout) -> LiveDrafts {
         let store = LocalStore::open(&layout.local_db, "https://hq.example/", "alpha");
-        let locks = crate::layout_locks(&layout.local_db);
-        LiveDrafts::new(layout, &Arc::new(store.expect("a store")), &locks)
+        let store = Arc::new(store.expect("a store"));
+        let membership = Membership::now(&store).expect("held");
+        LiveDrafts::new(layout, &store, membership)
     }
 
     /// The domain is left: nothing of it is written any more, not even once its mark is off, and

@@ -285,6 +285,41 @@ impl LocalStore {
         .map_err(db_err)
     }
 
+    /// How often the domain was left on this device, by whichever process.
+    pub(crate) fn departures(&self) -> Result<i64, FilesError> {
+        departures(&self.conn(), &self.departures_key()).map_err(db_err)
+    }
+
+    /// Run `write` unless the domain was left, or was since there were `departures`. Leaving, of
+    /// this process or of another, waits for its end, and so does every other writer of this
+    /// store: it is for a file or two. `None`: it did not run.
+    pub(crate) fn while_held<T>(
+        &self,
+        departures_then: i64,
+        write: impl FnOnce() -> T,
+    ) -> Result<Option<T>, FilesError> {
+        let mut conn = self.conn();
+        // At once the only writer, before anything is read.
+        let held = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let marked: bool = held
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.left_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        let now = departures(&held, &self.departures_key()).map_err(db_err)?;
+        Ok((!marked && now == departures_then).then(write))
+    }
+
+    /// The `meta` key that counts the departures: unlike the mark it stays when the domain is
+    /// joined again.
+    fn departures_key(&self) -> String {
+        format!("departures:{}:{}", self.server, self.domain)
+    }
+
     /// In one transaction: delete this server and domain's rows of `materialized`,
     /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, and set `meta` key `left` to `domain`.
     ///
@@ -332,6 +367,12 @@ impl LocalStore {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)
@@ -2080,6 +2121,17 @@ impl LocalStore {
     fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn departures(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<i64> {
+    let count: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(count.and_then(|count| count.parse().ok()).unwrap_or(0))
 }
 
 /// What stands for "the bound folder's device" in a stored [`FolderId`].
