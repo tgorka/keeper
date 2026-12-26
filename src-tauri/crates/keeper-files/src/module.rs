@@ -229,6 +229,11 @@ pub struct FilesModule {
     editing: bool,
     /// Which files of each domain `files.text` may read; `None`: refused everywhere.
     text_access: Option<TextPolicy>,
+    /// Whether read verbs flush waiting puts synchronously before answering.
+    /// Off by default so long-lived hosts (`keeperd`, embedded app, MCP) never
+    /// block reads behind active uploads; enabled only for standalone one-shot
+    /// `keeper-cli` invocations that close the replica immediately on return.
+    flush_on_read: bool,
 }
 
 impl FilesModule {
@@ -241,7 +246,17 @@ impl FilesModule {
             evidence: Evidence::Off,
             editing: false,
             text_access: None,
+            flush_on_read: false,
         }
+    }
+
+    /// Flush queued puts synchronously on read verbs (still skipping
+    /// `on_round()`). Intended strictly for one-shot standalone CLI processes
+    /// that hold an exclusive state lock and close the replica upon returning.
+    #[must_use]
+    pub fn flush_on_read(mut self) -> Self {
+        self.flush_on_read = true;
+        self
     }
 
     /// The module over the live files `open` holds, which outlive this binding.
@@ -964,13 +979,30 @@ pub fn call(
     Ok(answer)
 }
 
-/// Fast read wrapper for read-only verbs: skips `files.flush()` when the queue
-/// is empty, flushes pending puts when non-empty, and never runs
-/// `files.on_round()` (owned by the background round loop and write verbs).
+/// Fast read wrapper for read-only verbs: never flushes pending puts and never
+/// runs `files.on_round()` (both are owned by the background round/write-back
+/// loops, write verbs, and `blocking_read`'s non-blocking background flush),
+/// so a read never blocks behind an active upload or takes over uploading
+/// queued files.
 ///
 /// # Errors
-/// `verb`'s own error; any flush failure is carried in `flush_error`.
+/// `verb`'s own error.
 pub fn call_read(
+    files: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    let at = json!(files.at());
+    let mut answer = verb(files)?;
+    answer["at"] = at;
+    answer["flushed"] = json!([]);
+    Ok(answer)
+}
+
+/// Synchronous-flush variant of [`call_read`] for one-shot standalone CLI
+/// processes ([`FilesModule::flush_on_read`]): flushes pending puts when the
+/// queue is non-empty (filtering log puts per D-94) and still skips
+/// `files.on_round()`.
+fn call_read_flushing(
     files: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
@@ -1062,27 +1094,49 @@ where
     .await
 }
 
-/// [`opened`], `verb` run through [`call_read`] (no `on_round`).
+/// [`opened`], `verb` run through [`call_read`] (no synchronous flush, no
+/// `on_round`). When `run_round && flush_on_read` (standalone one-shot CLI),
+/// flushes synchronously via `call_read_flushing`. Otherwise, when `run_round`
+/// is true and puts wait in an uncontended queue on a connected replica, starts
+/// at most one non-blocking background flush so queued puts still drain in
+/// processes without a `Drives` loop.
 async fn blocking_read<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
     run_round: bool,
+    flush_on_read: bool,
     verb: F,
 ) -> Result<Value, OpError>
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
-    opened(bindings, target, move |files| {
-        if !run_round {
-            // A read on a node must not flush puts left by a previous writer.
-            let mut answer = verb(files)?;
-            answer["at"] = json!(files.at());
-            answer["flushed"] = json!([]);
-            return Ok(answer);
+    let bindings = Arc::clone(bindings);
+    let (answer, bg_flush) = tokio::task::spawn_blocking(move || {
+        let binding = chosen(&bindings, &target)?;
+        let files = (binding.open)()
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
+            .without_logs();
+        if run_round && flush_on_read {
+            return Ok::<_, OpError>((call_read_flushing(&files, verb)?, None));
         }
-        call_read(files, verb)
+        let answer = call_read(&files, verb)?;
+        let bg = run_round
+            .then(|| files.claim_background_flush())
+            .flatten()
+            .map(|guard| (files, guard));
+        Ok::<_, OpError>((answer, bg))
     })
     .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))??;
+    if let Some((files, guard)) = bg_flush {
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if let Err(error) = files.flush_if_idle() {
+                tracing::debug!(%error, "files: background queue flush after read did not finish");
+            }
+        });
+    }
+    Ok(answer)
 }
 
 fn context_unavailable() -> OpError {
@@ -1182,6 +1236,7 @@ impl Module for FilesModule {
 
     fn bind(&self, bindings: &mut Bindings) {
         let run_round = !matches!(self.evidence, Evidence::Node(_));
+        let flush_on_read = self.flush_on_read;
         /// Bind `$id` as `$method` (its class's facade): open the asked
         /// domain and run `$verb` on the decoded input through [`call`].
         macro_rules! bind {
@@ -1205,8 +1260,10 @@ impl Module for FilesModule {
                     let held = Arc::clone(&held);
                     async move {
                         let target = input.target.clone();
-                        blocking_read(&held, target, run_round, move |files| $verb(files, &input))
-                            .await
+                        blocking_read(&held, target, run_round, flush_on_read, move |files| {
+                            $verb(files, &input)
+                        })
+                        .await
                     }
                 });
             }};
@@ -1298,7 +1355,9 @@ impl Module for FilesModule {
             "files.drives",
             move |_: CallContext<Read>, input: DrivesInput| {
                 let held = Arc::clone(&held);
-                async move { blocking_read(&held, input.target, run_round, drives).await }
+                async move {
+                    blocking_read(&held, input.target, run_round, flush_on_read, drives).await
+                }
             },
         );
         bind_read!("files.ls", LsInput, ls);
