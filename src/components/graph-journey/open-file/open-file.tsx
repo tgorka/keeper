@@ -330,6 +330,27 @@ function Frame(props: OpenFileProps) {
     }
   }, [room]);
 
+  // Under an answer it is out of reach, and what the map gives the focus to as the answer goes lies under
+  // the file again: whoever comes back goes on where they were in it.
+  const lastIn = useRef<HTMLElement | null>(null);
+  const { shown } = props;
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (wasShown.current === shown) return;
+    wasShown.current = shown;
+    if (!shown) return;
+    // Once the map has given it, and the browser has taken it from what is inert.
+    const frame = requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active !== null && active !== document.body && active.closest("[inert]") === null) return;
+      const back = box.current?.contains(lastIn.current)
+        ? lastIn.current
+        : box.current?.querySelector<HTMLElement>(".journey-viewer");
+      back?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [shown]);
+
   // ── What the viewer does through its host ──
 
   /** Deleted: its step goes from the walk once the file is closed. */
@@ -400,6 +421,9 @@ function Frame(props: OpenFileProps) {
             }
           : undefined
       }
+      onFocusCapture={(event) => {
+        lastIn.current = event.target;
+      }}
       onKeyDownCapture={passThrough}
       onPasteCapture={passThrough}
       onPointerDownCapture={(event) => {
