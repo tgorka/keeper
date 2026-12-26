@@ -151,6 +151,7 @@ pub fn prepare(main: &WebView) -> bool {
         inside: Cell::new(true),
         born: Cell::new(true),
         renewing: Cell::new(false),
+        loads: Cell::new(false),
         leaving: Cell::new(false),
         signs: Cell::new(None),
         looks_again: Cell::new(false),
@@ -329,6 +330,8 @@ struct Ground {
     born: Cell<bool>,
     /// Another takes its place, and is not there to be seen yet.
     renewing: Cell<bool>,
+    /// The first page of a view is on its way.
+    loads: Cell<bool>,
     /// The one before still writes down what it holds.
     leaving: Cell<bool>,
     /// Since when another waits for it to sign in, and whether that is looked at.
@@ -517,6 +520,7 @@ impl Ground {
             return false;
         };
         self.born.set(inside);
+        self.loads.set(true);
         self.attend(view.widget());
         if let Some(laid) = &mut *self.laid.borrow_mut() {
             laid.view = Some(view);
@@ -526,7 +530,8 @@ impl Ground {
         true
     }
 
-    /// Hear the presses in the view before its page does.
+    /// Hear the presses in the view before its page does, and when that page is
+    /// there.
     fn attend(self: &Rc<Self>, view: &WebView) {
         view.connect_button_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
@@ -539,6 +544,14 @@ impl Ground {
                 ground.enters();
                 Propagation::Proceed
             }),
+        );
+        view.connect_load_changed(
+            clone!(@weak self as ground => move |page, event| if event == LoadEvent::Finished {
+                ground.is_there(page);
+            }),
+        );
+        view.connect_web_process_terminated(
+            clone!(@weak self as ground => move |page, _| ground.is_there(page)),
         );
     }
 
@@ -602,8 +615,14 @@ impl Ground {
 
     /// Whether the page on `side`, which has the focus, is to hear the press.
     fn hears(&self, event: &gdk::EventKey, side: Side) -> bool {
-        let code = event.hardware_keycode();
-        self.keys.borrow_mut().pressed(code, side, Instant::now())
+        let (code, now) = (event.hardware_keycode(), Instant::now());
+        let mut keys = self.keys.borrow_mut();
+        // Its own window is up before its page is.
+        let comes = self.renewing.get() || (self.loads.get() && !self.inside.get());
+        if side == Side::View && comes {
+            keys.page_comes(now);
+        }
+        keys.pressed(code, side, now)
     }
 
     fn released(&self, event: &gdk::EventKey, side: Side) -> Propagation {
@@ -923,14 +942,6 @@ impl Ground {
         self.born.set(inside);
         self.signs.set(None);
         self.attend(view.widget());
-        view.widget().connect_load_changed(
-            clone!(@weak self as ground => move |page, event| if event == LoadEvent::Finished {
-                ground.is_there(page);
-            }),
-        );
-        view.widget().connect_web_process_terminated(
-            clone!(@weak self as ground => move |page, _| ground.is_there(page)),
-        );
         let before = self
             .laid
             .borrow_mut()
@@ -949,15 +960,20 @@ impl Ground {
         self.settle();
     }
 
-    /// The `page` that took the place of another loaded, or did not and says so.
+    /// The first `page` of a view, or the one that took the place of another,
+    /// loaded, or did not and says so.
     fn is_there(self: &Rc<Self>, page: &WebView) {
-        let comes = !self.leaving.get() && self.view().as_ref() == Some(page);
-        if comes && self.renewing.replace(false) {
-            if !self.inside.get() {
-                // Its window came up before it did: what is typed or held since
-                // then was not meant for it.
-                self.keys.borrow_mut().brought_up(Instant::now());
-            }
+        if self.view().as_ref() != Some(page) {
+            return;
+        }
+        let first = self.loads.replace(false);
+        let renewed = !self.leaving.get() && self.renewing.replace(false);
+        if (first || renewed) && !self.inside.get() {
+            // Its window came up before it did: what is typed or held since
+            // then was not meant for it.
+            self.keys.borrow_mut().page_comes(Instant::now());
+        }
+        if renewed {
             // It may stand elsewhere again by now.
             self.settle();
         }
@@ -1093,6 +1109,7 @@ impl Ground {
         self.ready.set(false);
         self.wanted.set(false);
         self.renewing.set(false);
+        self.loads.set(false);
         self.leaving.set(false);
         self.signs.set(None);
         self.inside.set(true);

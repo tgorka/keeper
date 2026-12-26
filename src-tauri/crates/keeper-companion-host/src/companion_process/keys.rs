@@ -76,6 +76,15 @@ impl Keys {
         self.quiet = Some(now + QUIET);
     }
 
+    /// The view's page is on its way, or came just now: it hears no key that
+    /// went down before it was there, one the page before it heard among them.
+    pub(crate) fn page_comes(&mut self, now: Instant) {
+        self.brought_up(now);
+        for key in self.down.values_mut() {
+            key.side = key.side.filter(|side| *side != Side::View);
+        }
+    }
+
     /// keeper's own window comes up now, over whatever program the person was
     /// in: what is held or typed there is for neither page.
     pub(crate) fn raised(&mut self, now: Instant) {
@@ -153,6 +162,33 @@ mod tests {
             keys.pressed(F6, Keeper, at(100)),
             "keeper's page is not quiet"
         );
+    }
+
+    /// The view's own window is up long before its page: a key that goes down in
+    /// it meanwhile, or that the page before heard, is not the page's however
+    /// long it is held, and one pressed anew is.
+    #[test]
+    fn a_key_held_as_the_page_comes_is_not_heard_by_it() {
+        const ONE: u16 = 10;
+        let (at, mut keys) = (clock(), Keys::default());
+        assert!(keys.pressed(ONE, View, at(0)));
+        // Each press while the page is on its way says so first.
+        for ms in [900, 1_400] {
+            keys.page_comes(at(ms));
+            assert!(!keys.pressed(ENTER, View, at(ms)), "{ms}");
+            assert!(!keys.pressed(ONE, View, at(ms)), "{ms}");
+        }
+        keys.page_comes(at(1_500));
+        for ms in [1_540, 2_190, 2_600] {
+            assert!(!keys.pressed(ENTER, View, at(ms)), "{ms}");
+            assert!(!keys.pressed(ONE, View, at(ms)), "{ms}");
+        }
+        assert!(!keys.released(ENTER, View));
+        assert!(keys.pressed(ENTER, View, at(2_700)));
+        // What is held in keeper's page stays keeper's.
+        assert!(keys.pressed(F6, Keeper, at(2_700)));
+        keys.page_comes(at(2_710));
+        assert!(keys.pressed(F6, Keeper, at(2_720)));
     }
 
     /// A notice's press brings keeper's window up while Enter is held in
