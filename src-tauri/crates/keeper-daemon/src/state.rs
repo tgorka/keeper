@@ -158,31 +158,57 @@ fn may_be_made(path: &Path) -> rusqlite::Result<()> {
     }
 }
 
-/// Makes the file at `path`, or narrows the one that is there, to 0600, never
-/// through a link. Whether it was made.
-fn private(path: &Path) -> std::io::Result<bool> {
+/// Makes a new file at `path` with mode 0600, never through a link. Returns
+/// `Ok(true)` if created, or `Ok(false)` if `path` already existed (leaving
+/// its metadata untouched until SQLite authorizes opening it).
+fn create_private(path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let mut options = std::fs::OpenOptions::new();
     options
         .read(true)
         .write(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    let (file, made) = match options.clone().create_new(true).open(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            (options.open(path)?, false)
+    match options.open(path) {
+        Ok(file) => {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(true)
         }
-        file => (file?, true),
-    };
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(made)
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Narrows an existing file at `path` to 0600, never through a link, only if
+/// its mode is not already 0600. Called only after SQLite and `keeper-keyed`
+/// have authorized opening the store.
+fn narrow_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state store is a symbolic link",
+        ));
+    }
+    if (meta.permissions().mode() & 0o777) == 0o600 {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let file = options.open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 impl StateStore {
     /// Holding `lock`: make `wire/` (0700), create `wire/state.db` (0600)
-    /// when absent and narrow an existing one to 0600 — never through a
-    /// symbolic link — bring its tables up, and run the one-time migration
-    /// from `keeper.db` when its marker is absent.
+    /// when absent and narrow an existing one to 0600 (only once opened and
+    /// authorized) — never through a symbolic link — bring its tables up, and
+    /// run the one-time migration from `keeper.db` when its marker is absent.
     pub fn open(lock: &DataLock) -> Result<Self, StateError> {
         let data_dir = lock.data_dir();
         keeper_wire_api::place::prepare_wire_dir(data_dir).map_err(StateError::Place)?;
@@ -208,7 +234,7 @@ impl StateStore {
             error,
         };
         may_be_made(&path).map_err(sqlite)?;
-        let made = private(&path).map_err(|error| StateError::Io {
+        let made = create_private(&path).map_err(|error| StateError::Io {
             path: path.clone(),
             error,
         })?;
@@ -235,6 +261,12 @@ impl StateStore {
         .and_then(|()| conn.execute_batch(crate::messages::TABLES))
         .and_then(|()| conn.execute_batch(crate::drive_readers::TABLES))
         .map_err(sqlite)?;
+        if !made {
+            narrow_private(&path).map_err(|error| StateError::Io {
+                path: path.clone(),
+                error,
+            })?;
+        }
         let this = Self {
             conn: Mutex::new(conn),
             path,

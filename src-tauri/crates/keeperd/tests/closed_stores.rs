@@ -366,6 +366,30 @@ fn locked_or_with_another_key_every_store_is_refused_and_no_byte_changes() {
     world.run("check", Told::Open);
 }
 
+/// Refused `StateStore::open` (locked or wrong key) must leave an existing
+/// `wire/state.db`'s permissions untouched; once authorized, it narrows them
+/// to 0600.
+#[test]
+fn refused_state_store_leaves_metadata_untouched() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let world = World::new();
+    world.run("fill", Told::First);
+    let state_db = world.data().join("wire/state.db");
+    std::fs::set_permissions(&state_db, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    for told in [Told::Locked, Told::WrongKey] {
+        refused(&world, told, &["state"], DENIED);
+        let after = std::fs::metadata(&state_db).expect("metadata");
+        assert_eq!(
+            after.permissions().mode() & 0o777,
+            0o644,
+            "refused StateStore::open mutated permissions"
+        );
+    }
+    world.run("check", Told::Open);
+    let narrowed = std::fs::metadata(&state_db).expect("metadata");
+    assert_eq!(narrowed.permissions().mode() & 0o777, 0o600);
+}
+
 #[test]
 fn locked_with_nothing_there_makes_no_file() {
     let world = World::new();
