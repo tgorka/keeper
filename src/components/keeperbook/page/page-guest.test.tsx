@@ -195,7 +195,7 @@ describe("the writing bar", () => {
     expect(rail()).toHaveAttribute("aria-orientation", "horizontal");
     expect(screen.getByTestId("surface").parentElement).toHaveClass("bottom-[60px]");
     // Its buttons keep their size there and the bar scrolls; only a phone's give way.
-    expect(rail()).not.toHaveClass("[&>button]:min-w-10");
+    expect(rail()).not.toHaveClass("[&>button]:min-w-8");
   });
 
   it("stands at the sheet's side where that is high enough, and the paper begins beside it", () => {

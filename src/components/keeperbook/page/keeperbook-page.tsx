@@ -148,8 +148,14 @@ export interface KeeperbookPageProps {
   readonly ref?: Ref<PageHandle>;
 }
 
-/** From this width on zoom stands beside a bar that lies at the foot. */
-const ZOOM_BESIDE_BAR = 840;
+/** What zoom takes beside a bar that lies at the foot: itself, and what is left free around both. */
+const ZOOM_WIDTH = 184;
+/** The most a phone's screen loses at both sides to its notch and its corners. */
+const NOTCHES = 124;
+/** What a lying bar takes of the foot, with the home indicator under it. */
+const FOOT_BAR = 98;
+/** How much higher a notice stands where zoom is above the bar. */
+const ZOOM_ROW = 56;
 const TOAST_MS = 2100;
 /** Nearer to an edge than this, writing would go under a notice there. */
 const NOTICE_REACH = 180;
@@ -248,6 +254,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const isMine = useWhose(root, rock, framed);
 
   const [phone] = useState(isPhone);
+  const zoomIsAbove = useRef(false);
   const [width, setWidth] = useState(1280);
   /** `null` until the page was measured. */
   const [height, setHeight] = useState<number | null>(null);
@@ -594,7 +601,10 @@ function OpenPage(props: KeeperbookPageProps) {
     (clientY: number) => {
       if (root === null) return;
       const y = clientY - root.getBoundingClientRect().y;
-      const least = NOTICE_REACH + Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
+      const least =
+        NOTICE_REACH +
+        (zoomIsAbove.current ? ZOOM_ROW : 0) +
+        Math.max(0, (strip.current?.offsetHeight ?? 0) - 52);
       const low = y > root.clientHeight - least;
       const high = y < least;
       if (low && high) setNoticeAtTop(y > root.clientHeight / 2);
@@ -974,7 +984,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const zoomStrip = !boardOn && !onStone;
   /** A phone held upright has no room for zoom beside the lying bar. */
   const barAtFoot = hasRail && railPlace === "along";
-  const zoomAbove = barAtFoot && width < ZOOM_BESIDE_BAR;
+  const zoomAbove = barAtFoot && width < railNeeds + ZOOM_WIDTH + NOTCHES;
+  zoomIsAbove.current = zoomAbove;
   const clear: Clear = {
     header,
     zoom: zoomStrip && (zoomAbove ? "above" : "foot"),
@@ -1072,6 +1083,7 @@ function OpenPage(props: KeeperbookPageProps) {
       preferences={preferences}
       side={railSide}
       place={railPlace}
+      aside={barAtFoot && zoomStrip && !zoomAbove}
       header={header}
       night={onStone}
       hidden={hidden}
@@ -1123,8 +1135,11 @@ function OpenPage(props: KeeperbookPageProps) {
             if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
               return;
             const area = root.getBoundingClientRect();
-            const fromRail =
-              railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
+            const fromRail = barAtFoot
+              ? area.bottom - event.clientY
+              : railSide === "left"
+                ? event.clientX - area.x
+                : area.right - event.clientX;
             if ((header && event.clientY - area.y < 52) || fromRail < 68) fold.reveal();
           }}
           onDragOver={(event) => {
@@ -1312,7 +1327,12 @@ function OpenPage(props: KeeperbookPageProps) {
           )}
 
           {selectionBox !== null && selection.length > 0 && !editing && writable && (
-            <FloatingBar label="Selection" target={selectionBox} clearTop={clearTop}>
+            <FloatingBar
+              label="Selection"
+              target={selectionBox}
+              clearTop={clearTop}
+              clearFoot={barAtFoot && !onStone ? FOOT_BAR : 0}
+            >
               {single?.type === "text" && linksIn(single.html).length > 0 && (
                 <ChromeButton
                   label="Links"
@@ -1361,9 +1381,11 @@ function OpenPage(props: KeeperbookPageProps) {
               // The small sheet has its notices and the selection's buttons at its foot.
               onStone
                 ? "top-3"
-                : barAtFoot
-                  ? "bottom-[calc(76px+var(--safe-bottom))]"
-                  : "bottom-[calc(20px+var(--safe-bottom))]",
+                : zoomAbove
+                  ? "bottom-[calc(132px+var(--safe-bottom))]"
+                  : barAtFoot
+                    ? "bottom-[calc(76px+var(--safe-bottom))]"
+                    : "bottom-[calc(20px+var(--safe-bottom))]",
             )}
           >
             {toast !== null && (

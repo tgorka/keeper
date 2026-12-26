@@ -71,6 +71,8 @@ export interface RailProps {
   readonly preferences: PagePreferences;
   readonly side: "left" | "right";
   readonly place: RailPlace;
+  /** Lying at the foot it keeps to its side, for zoom stands at the other one. */
+  readonly aside?: boolean;
   /** The page's own header is above it. */
   readonly header: boolean;
   /** It stands on the River's stone. */
@@ -93,7 +95,7 @@ export interface RailProps {
 }
 
 export function Rail(props: RailProps) {
-  const { tool, preferences, side, place, header, night, hidden } = props;
+  const { tool, preferences, side, place, aside = false, header, night, hidden } = props;
   const { writable, board, hands, canUndo, canRedo } = props;
   const along = place === "along";
   const ref = useRef<HTMLDivElement>(null);
@@ -106,8 +108,10 @@ export function Rail(props: RailProps) {
     const active = rail?.querySelector<HTMLElement>("[data-active]");
     if (!rail || !active) return;
     const before = along ? active.offsetLeft - rail.scrollLeft : active.offsetTop - rail.scrollTop;
+    // "Pen only" is pinned over the end of a lying bar.
+    const pinned = along && hands ? BUTTON : 0;
     const after = along
-      ? before + active.offsetWidth - rail.clientWidth
+      ? before + active.offsetWidth + pinned - rail.clientWidth
       : before + active.offsetHeight - rail.clientHeight;
     const by = before < 0 ? before : Math.max(0, after);
     if (along) rail.scrollLeft += by;
@@ -119,11 +123,12 @@ export function Rail(props: RailProps) {
     night && "dark",
     along
       ? [
-          "absolute mx-auto h-[52px] w-fit overflow-x-auto",
+          "absolute h-[52px] w-fit overflow-x-auto",
+          aside ? (side === "left" ? "mr-auto" : "ml-auto") : "mx-auto",
           night
             ? "inset-x-1 bottom-1 max-w-[calc(100%-8px)]"
             : // At the foot of a phone. The buttons give up a little width there, so that all are seen.
-              "[&>button]:min-w-10 [&>button]:shrink right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
+              "[&>button]:min-w-8 [&>button]:shrink right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
         ]
       : "w-[52px] flex-col overflow-y-auto",
     place === "rock" && "relative max-h-full",
