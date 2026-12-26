@@ -1,7 +1,7 @@
 /**
  * When a node was made and last changed, and whose it was (map-ways E01-REQ-14, D-110): `Created`
  * and `Modified` among the Inspector's facts and among all its properties. Each says the day and
- * the time, how long ago that was, and who did it where the history says so. What is not known on
+ * how long ago that was. All properties adds the hour and any known writer. What is not known on
  * this device reads `Not known here`.
  */
 import { useEffect, useState } from "react";
@@ -65,7 +65,17 @@ function useNow(): number {
 const localDay = (at: Date) =>
   `${two(at.getFullYear(), 4)}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
 
-function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number }) {
+function Moment({
+  ms,
+  by,
+  now,
+  full,
+}: {
+  ms?: number;
+  by?: GraphWriter;
+  now: number;
+  full?: boolean;
+}) {
   const at = momentOf(ms);
   if (at === null) return <span className="journey-water-quiet">Not known here</span>;
   const day = localDay(at);
@@ -75,8 +85,16 @@ function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number })
     <>
       {/* The time goes under the day before either is cut off. */}
       <time className="journey-water-fact-val flex-wrap tabular-nums" dateTime={at.toISOString()}>
-        <span className="whitespace-nowrap">{longDate(day)},</span>{" "}
-        <span className="whitespace-nowrap">{`${two(at.getHours())}:${two(at.getMinutes())}`}</span>
+        <span className="whitespace-nowrap">
+          {longDate(day)}
+          {full && ","}
+        </span>
+        {full && (
+          <>
+            {" "}
+            <span className="whitespace-nowrap">{`${two(at.getHours())}:${two(at.getMinutes())}`}</span>
+          </>
+        )}
       </time>
       <span className="journey-water-quiet">
         {ageInWords(at, now)}
@@ -121,13 +139,13 @@ function TimeFacts({ times, properties }: NodeTimesProps) {
       <div key={label} className="journey-water-prop" data-field={label.toLowerCase()}>
         <dt>{label}</dt>
         <dd>
-          <Moment ms={ms} by={by} now={now} />
+          <Moment full ms={ms} by={by} now={now} />
         </dd>
       </div>
     ) : (
       <div key={label} className="journey-water-fact" data-fact={label.toLowerCase()}>
         <span className="journey-water-label">{label}</span>
-        <Moment ms={ms} by={by} now={now} />
+        <Moment ms={ms} now={now} />
       </div>
     ),
   );

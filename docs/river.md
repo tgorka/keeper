@@ -10,7 +10,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 On a wide map the current folder fills the **writing stone**. Point at a row or use the Up and Down keys to see
 its preview on the right without leaving the folder. A folder shows a count and its sentence or a few of its names.
-A file shows its kind and sentence when known. The mark beside the kind says what the node refers to.
+A file shows its kind and sentence when known. The preview’s icon says what the node refers to.
 The date is the last change, or the creation day if only that is known. When neither is known, the file’s own
 date stands alone. Use **Open** to go there, or **Inspect** for the address and full dates.
 The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
@@ -72,13 +72,13 @@ together on the right bank.
   by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
   shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
-- **The Inspector says when a thing was made and changed.** `Created` and `Modified` stand in its summary and among all
-  properties: the day and the time, how long ago that was, and, where this device knows it, whether it was you, another
-  person, an agent or a program. Whose a change of a file itself was is not known on this device yet. A date the document
-  says itself (`keeper:created_at`) is its `Created`; every other one is when the server took the change, so an edit that
-  waits on this device moves none, and a file brought from elsewhere is as old as the day its drive took it in.
-  `Not known here` means that this device does not have the file or folder itself; it is never a guess
-  ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is another thing: what the page is about.
+- **The Inspector says when a thing was made and changed.** The summary shows the local day and age of both `Created`
+  and `Modified`. **All properties** adds the time and, where this device knows it, whether it was you, another
+  person, an agent or a program. This device cannot yet name who changed a file itself. A date the document gives
+  (`keeper:created_at`) is its `Created`. Other dates come from the moment the server accepted the change. An edit
+  waiting on this device moves neither date. An imported file is as old as the day its drive took it in.
+  `Not known here` means that this device lacks the information for that date. A known path stays available to copy
+  ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is what the page is about.
 - **A press on a file shows what it is.** It selects the file and opens the Inspector, folded, in the river, on a small stone
   and in a search's answer; the row keeps the focus and stays in sight. A second quick press opens that file, wherever the
   Inspector moved its row. Closed, the Inspector stays closed until you press a file again; the arrow keys and Enter open
@@ -142,12 +142,13 @@ together on the right bank.
   addresses alone. A space, a quotation mark, an apostrophe, `\` and `@` in such an address are written encoded, and the
   dialog shows what keeper will keep. The program gets it like that. Addresses that run something, as `javascript:`, and
   keeper's own are refused.
-- **A small mark says what a thing stands for.** It is on every row, stone, result and flag of a node, beside its icon or its
-  path: a file, a folder or a setting in the drive, only in the graph, what is so now, or what it is outside keeper, as a web
-  page or a database. Point at it for the words; a screen reader says them after the name. The Inspector says the same with
-  where it leads: the drive and the whole path in it, or the address. `Copy` takes that along, and nothing is opened. A
-  setting says what it configures. Where this device does not have the whole way to a file, the line says that its place is
-  not known here.
+- **A drive file or folder has one kind icon.** On a row, stone, result or flag a second mark tells you about a
+  setting, a node only in the graph, a live reading or something outside keeper, such as a web page or a database.
+  Point at the mark for its meaning. A screen reader says what every known node stands for after its name, including
+  ordinary files and folders. The Inspector gives the same words and the destination below the name. On a wide map
+  a long path or address shortens in the middle. Point at it or open **All properties** to see it whole.
+  `Copy` takes the whole destination without opening anything. A setting says what it configures. Where this device
+  lacks part of the path, the Inspector says the place is unknown and offers no copy of it.
 - **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
   browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
   path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address and that of a place in a program go to the program
@@ -522,8 +523,9 @@ is itself `""`; a folder's `locator` has that and the kind `internal` alone. It 
 
 The words and icons are in `REFERENCES` of `src/components/graph-journey/reference.tsx`, and nowhere else.
 `reference.test.tsx` fails while a kind of `KINDS` or a value of `GraphStandsFor` has no entry there. A module that keeper
-reads as it is now is in `LIVE` beside it. `ReferenceMark` there is the mark: it comes with the map, so a new icon is one keeper
-has loaded by then. `ReferenceLine` in `reference-line.tsx` is the Inspector's line with the destinations and `Copy`: it comes
+reads as it is now is in `LIVE` beside it. `ReferenceMark` decides when the words alone suffice. Its `sole` option keeps
+the icon where no kind icon precedes it. It comes with the map, so a new icon is one keeper has loaded by then.
+`ReferenceLine` in `reference-line.tsx` gives the Inspector its destination and `Copy`. It comes
 with the Inspector and needs only the model of `graph.view_node`. `?river=sources` has a node of each.
 
 ### A module that says what is so now

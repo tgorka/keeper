@@ -275,7 +275,11 @@ export function Connections({
           )}
         </div>
         <div className="connections-title">
-          {referenceOf(file) ? <ReferenceMark node={file} /> : <FileText size={21} aria-hidden />}
+          {referenceOf(file) ? (
+            <ReferenceMark sole node={file} />
+          ) : (
+            <FileText size={21} aria-hidden />
+          )}
           <h3 title={file.title}>{file.title}</h3>
           <NodeDrives id={file.id} />
           {answer && (

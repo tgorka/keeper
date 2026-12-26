@@ -24,6 +24,18 @@ function destinationOf(model: GraphViewNodeOutput, is: string): string | null {
   return path === "" ? domain : `${domain}/${path}`;
 }
 
+/** Let the summary trim the middle with CSS. Selection, speech and Copy keep the entire address. */
+function Destination({ value }: { value: string }) {
+  const chars = Array.from(value);
+  const middle = Math.ceil(chars.length / 2);
+  return (
+    <span className="journey-reference-place" title={value}>
+      <span>{chars.slice(0, middle).join("")}</span>
+      <span>{chars.slice(middle).join("")}</span>
+    </span>
+  );
+}
+
 /**
  * What the inspected node stands for, where that leads, and a way to copy it. It opens nothing, and
  * needs only the model of `graph.view_node`.
@@ -44,7 +56,7 @@ export function ReferenceLine({
   if (preview !== undefined) {
     return (
       <>
-        <ReferenceMark node={model.node} />
+        <ReferenceMark sole node={model.node} />
         <span title={destination ?? words}>{preview}</span>
       </>
     );
@@ -77,9 +89,7 @@ export function ReferenceLine({
         </span>
       ) : (
         <>
-          <span className="journey-reference-place" title={destination}>
-            {destination}
-          </span>
+          <Destination value={destination} />
           <button
             type="button"
             className="journey-water-btn"

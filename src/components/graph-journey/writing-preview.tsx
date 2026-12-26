@@ -88,7 +88,7 @@ export function WritingPreview({
             <ReferenceLine model={file} preview={kind} />
           ) : (
             <>
-              {reference ? <ReferenceMark node={node} /> : <Icon size={15} aria-hidden />}
+              {reference ? <ReferenceMark sole node={node} /> : <Icon size={15} aria-hidden />}
               <span>{kind}</span>
             </>
           )}

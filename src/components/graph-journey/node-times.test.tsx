@@ -80,14 +80,18 @@ describe("NodeTimes", () => {
     return said;
   };
 
-  it.each([false, true])("says the day, the time, the age and the writer (%s)", (properties) => {
+  it("keeps both local days and ages folded, adding hours and writers in All properties", () => {
     const times: GraphNodeTimesVm = {
       created_ms: at("2026-12-18T09:03:00").getTime(),
       created_by: "agent",
       changed_ms: at("2026-12-21T12:00:00").getTime(),
       changed_by: "me",
     };
-    expect(drawn(times, properties)).toEqual([
+    expect(drawn(times, false)).toEqual([
+      "Created18 Dec 20263 days ago",
+      "Modified21 Dec 20262 hours ago",
+    ]);
+    expect(drawn(times, true)).toEqual([
       "Created18 Dec 2026, 09:033 days ago · by an agent",
       "Modified21 Dec 2026, 12:002 hours ago · by you",
     ]);
@@ -95,7 +99,7 @@ describe("NodeTimes", () => {
 
   it("names every writer, and nobody where the history or this keeper has no word", () => {
     const by = (changed_by: GraphWriter | undefined) =>
-      drawn({ changed_ms: at("2026-12-20T09:00:00").getTime(), changed_by }, false)[1];
+      drawn({ changed_ms: at("2026-12-20T09:00:00").getTime(), changed_by }, true)[1];
     const day = "Modified20 Dec 2026, 09:00yesterday";
     expect(by("me")).toBe(`${day} · by you`);
     expect(by("person")).toBe(`${day} · by another person`);
@@ -114,7 +118,7 @@ describe("NodeTimes", () => {
     const changed_ms = at("2026-12-20T09:00:00").getTime();
     expect(drawn({ created_by: "me", changed_ms }, properties)).toEqual([
       unknown[0],
-      "Modified20 Dec 2026, 09:00yesterday",
+      properties ? "Modified20 Dec 2026, 09:00yesterday" : "Modified20 Dec 2026yesterday",
     ]);
   });
 
