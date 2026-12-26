@@ -85,7 +85,11 @@ dispatchEvent(new PageTransitionEvent("pagehide"));"#;
 /// microphone when it is asked for with sound. The clipboard and the
 /// microphone, in none but the page's own document: a frame of anybody's in it
 /// could read what was copied after one press (measured), and the question
-/// names no frame, so the person would answer it for T3 Code.
+/// names no frame, so the person would answer it for T3 Code. There are two
+/// ways to the clipboard, the functions made for it and `execCommand` with any
+/// of the names that begin with "paste"; its other commands stay. What decides
+/// that is taken before the frame can put something of its own in its place.
+/// The person's own paste into a frame is not a script's and goes on working.
 const WITHHELD: &str = r#"(() => {
   const { MediaDevices, Clipboard } = globalThis;
   if (MediaDevices) delete MediaDevices.prototype.getDisplayMedia;
@@ -95,6 +99,16 @@ const WITHHELD: &str = r#"(() => {
     delete Clipboard.prototype.read;
     delete Clipboard.prototype.readText;
   }
+  const own = Document.prototype.execCommand;
+  const { apply } = Reflect;
+  const text = String;
+  const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
+  const starts = Function.prototype.call.bind(String.prototype.startsWith);
+  Document.prototype.execCommand = function execCommand(command, ui, value) {
+    // Read once: an object could answer with another name the second time.
+    const name = text(command);
+    return !starts(lower(name), "paste") && apply(own, this, [name, ui, value]);
+  };
 })();"#;
 
 /// Stands for every host in [`Refused`]: no address has an empty one.
@@ -1329,6 +1343,10 @@ fn listens(
         MediaCaptureState::Active if !seen => (Some(MediaCaptureState::Muted), true),
         MediaCaptureState::Muted if seen && by_keeper => (Some(MediaCaptureState::Active), false),
         MediaCaptureState::Muted => (None, by_keeper),
+        // Just silenced and seen again at once, as when the page moves between
+        // two windows: the engine says "muted" only after this, and then it is
+        // still keeper that did it.
+        MediaCaptureState::Active => (None, by_keeper),
         _ => (None, false),
     }
 }

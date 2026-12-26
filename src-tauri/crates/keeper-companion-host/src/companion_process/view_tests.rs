@@ -14,11 +14,26 @@ use super::*;
 /// The page, and the frame T3 Code shows an app in.
 const PAGE: &str = r#"<!doctype html><body>
 <iframe sandbox="allow-scripts allow-forms" allow="camera; microphone; geolocation; clipboard-write"
-  src="/frame"></iframe>
+  style="position:fixed;left:0;top:0;width:300px;height:200px;border:0" src="/frame"></iframe>
 <script>
   addEventListener("message", (event) => { window.frame = event.data; });
 </script>"#;
-const FRAME: &str = r#"<!doctype html><body><script>
+/// It says what it has; pressed, it tries every way to paste by a script.
+const FRAME: &str = r#"<!doctype html><body style="margin:0">
+<textarea id="field" style="width:300px;height:200px"></textarea><script>
+  field.onclick = () => {
+    field.focus();
+    const two = { asked: 0, toString() { return this.asked++ ? "paste" : "copy"; } };
+    // What the frame changes later is not what decides.
+    String.prototype.startsWith = () => false;
+    String.prototype.toLowerCase = () => "copy";
+    Reflect.apply = () => "ours";
+    const tried = ["paste", "PASTE", "pasteAndMatchStyle", "pasteAsPlainText",
+      "pasteAsQuotation"].map((name) => document.execCommand(name));
+    document.execCommand(two);
+    tried.push(document.execCommand("insertText", false, "typed"));
+    setTimeout(() => parent.postMessage(tried.join() + " " + field.value, "*"), 500);
+  };
   parent.postMessage([typeof navigator.clipboard?.readText, typeof navigator.clipboard?.read,
     typeof navigator.clipboard?.writeText, typeof navigator.mediaDevices?.getUserMedia,
     typeof navigator.mediaDevices?.getDisplayMedia].join(), "*");
@@ -93,7 +108,9 @@ impl Desk {
         gtk::init().expect("a display");
         let dir = tempfile::tempdir().expect("dir");
         let allowed = Allowed::new(dir.path());
+        // Of the clipboard too: a frame that could ask for it would be given it.
         allowed.say(Kind::Microphone, true);
+        allowed.say(Kind::Clipboard, true);
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         window.add(&holder);
@@ -181,6 +198,15 @@ fn a_page_in_a_hidden_window_hears_nothing() {
             desk.is(MediaCaptureState::Active);
             assert_eq!(desk.page("String(track.muted)"), "false");
         }
+        // Away and back at once, as when it moves to a window of its own.
+        for wait in [0, 5] {
+            desk.window.hide();
+            pass(Duration::from_millis(wait));
+            desk.window.show();
+            pass(Duration::from_millis(500));
+            desk.is(MediaCaptureState::Active);
+            assert_eq!(desk.page("String(track.muted)"), "false", "{wait} ms");
+        }
         // It begins to listen while nobody sees it, however it was let.
         desk.page("track.stop(); 1");
         desk.is(MediaCaptureState::None);
@@ -251,12 +277,43 @@ fn a_frame_can_neither_read_the_clipboard_nor_listen() {
     });
 }
 
+/// Pressed in a frame, a script there pastes nothing by any name, and writes
+/// what it likes. The person had said yes to the page reading the clipboard.
+#[test]
+#[ignore = "needs a display and xdotool"]
+fn a_frame_cannot_paste_after_a_press() {
+    on_gtk(|| {
+        let desk = Desk::new();
+        gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text("copied elsewhere");
+        until("the frame is there", Duration::from_secs(10), || {
+            desk.page("String(window.frame)") != "undefined"
+        });
+        desk.page("window.frame = undefined; 1");
+        let at = desk.window.window().expect("on the display").origin();
+        let (x, y) = (at.1 + 100, at.2 + 80);
+        let mut press = std::process::Command::new("xdotool")
+            .args(["mousemove", &x.to_string(), &y.to_string(), "click", "1"])
+            .spawn()
+            .expect("xdotool");
+        until("the frame tried", Duration::from_secs(10), || {
+            desk.page("String(window.frame)") != "undefined"
+        });
+        press.wait().expect("pressed");
+        assert_eq!(
+            desk.page("window.frame"),
+            "false,false,false,false,false,true typed"
+        );
+    });
+}
+
 /// Only what keeper silenced comes back, and only for a page that is seen.
 #[test]
 fn a_microphone_is_silent_while_nobody_sees_the_page() {
     use MediaCaptureState::{Active, Muted, None as Off};
     for (now, seen, by_keeper, then) in [
         (Active, true, false, (None, false)),
+        // Silenced, but the engine has not said so yet.
+        (Active, true, true, (None, true)),
         (Active, false, false, (Some(Muted), true)),
         (Muted, false, true, (None, true)),
         (Muted, true, true, (Some(Active), false)),
