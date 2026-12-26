@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.Window
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import kotlin.math.abs
@@ -187,7 +188,29 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
         cover.addEventListener(type, (e) => seen.push([type, e.pointerType, e.buttons].join()));
       """
     )
+    // Should the page hear nothing, this says how far the events came.
+    val came = StringBuilder()
+    val window = front!!.window
+    val before = window.callback
+    window.callback =
+      object : Window.Callback by before {
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+          val taken = before.dispatchTouchEvent(event)
+          if (event.actionMasked != MotionEvent.ACTION_MOVE) {
+            came.append("window: ${MotionEvent.actionToString(event.action)}, tool ${event.getToolType(0)}, taken $taken\n")
+          }
+          return taken
+        }
+      }
     stroke(PEN, 0, 500f to 500f, 700f to 600f)
+    SystemClock.sleep(500)
+    File(app.getExternalFilesDir(null), "device-test").mkdirs()
+    File(app.getExternalFilesDir(null), "device-test/pen-events.txt")
+      .appendText(
+        "focus ${window.decorView.hasWindowFocus()}, front ${front != null}, under the pen " +
+          js("document.elementFromPoint(500 / devicePixelRatio, 500 / devicePixelRatio)?.outerHTML.slice(0, 80)") +
+          "\n${came}page: ${js("JSON.stringify(seen)")}\n\n"
+      )
     until("the pen") { js("seen.some((e) => e.startsWith('pointerup'))") == "true" }
     val pen = js("JSON.stringify([...new Set(seen)])")
     assertTrue(pen, pen.contains("pointerdown,pen,1") && !pen.contains(",32"))

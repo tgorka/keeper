@@ -12,6 +12,8 @@
 #   WALK_LINK       a pairing link (keeper://agents/pair?…) of a throwaway agents server
 #                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
 #                   emulator only, because it begins with keeper's data cleared
+#   UPDATE_FROM     with WALK_LINK: an earlier keeper APK. It is paired and written with
+#                   first, then <keeper apk> goes over it, and all of it must be there
 #
 # It installs over a debug build signed with the same key and keeps its data; on an
 # emulator two cases clear keeper's data first, and on any other device they are skipped.
@@ -34,6 +36,22 @@ if [ -n "${WALK_LINK:-}" ]; then
   "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
   # The shell on the device reads the line again: the link goes in its quotes.
   RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
+fi
+
+if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
+  "$ADB" uninstall dev.tgorka.keeper </dev/null
+  "$ADB" install -t "$UPDATE_FROM"
+  for name in a2_aPairingLinkDuringTheSetupPairs b_theIconLeadsToTheShelfAndAPageIsWritten; do
+    codes="$("$ADB" shell timeout 200 am instrument -w -r -e older yes -e class "$CLASS#$name" "$RUNNER" </dev/null |
+      tr -d '\r' | tee /dev/stderr | sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' | tr '\n' ' ')"
+    [ "$codes" = "1 0 " ] || { echo "FAIL  the earlier keeper: $name"; exit 1; }
+    echo "ok    the earlier keeper: $name"
+  done
+  # An earlier keeper left it to the WebView to write its cookies, up to half a minute later.
+  sleep 40
+  "$ADB" install -r -t "$APP"
+  set -- c_everythingIsThereAfterwards d_aFingerWithTheTextToolOpensABoxOnATapOnly \
+    e_theKeyboardComesAndGoesAndTheInkLiesUnderThePen
 fi
 
 CASES=("$@")
