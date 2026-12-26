@@ -83,7 +83,8 @@ describe("the stone under a view", () => {
     expect(Math.round(height ?? 0)).toBe(543);
     expect(river()).toHaveAttribute("inert");
     expect(roomed()).not.toBeNull();
-    expect(roomed()).toHaveAttribute("data-room-ask");
+    // No companion talk port in this harness: data-room-ask stays off.
+    expect(roomed()).not.toHaveAttribute("data-room-ask");
     const stone = river();
     tell(null);
     expect(river()).toBe(stone);

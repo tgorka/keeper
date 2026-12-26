@@ -570,7 +570,15 @@ function JourneyMap(
   const writing =
     over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
   const roomOnStone = over !== null && writing !== null && writing !== own;
-  const askBeside = roomOnStone && writing.askBeside === true;
+  const askBeside =
+    roomOnStone && !over.covered && props.talk !== null && writing.askBeside === true;
+  const talkHidden = over !== null && !askBeside;
+  const wasTalkHidden = useRef(talkHidden);
+  const rescueTalkFocus = useRef(false);
+  rescueTalkFocus.current =
+    !wasTalkHidden.current &&
+    talkHidden &&
+    document.activeElement?.closest(".journey-ask, .journey-talk") != null;
   useLayoutEffect(() => {
     if (measured)
       feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
@@ -579,6 +587,12 @@ function JourneyMap(
     onAskBeside(askBeside);
   }, [onAskBeside, askBeside]);
   useLayoutEffect(() => () => onAskBeside(false), [onAskBeside]);
+  useLayoutEffect(() => {
+    const rescue = rescueTalkFocus.current;
+    rescueTalkFocus.current = false;
+    wasTalkHidden.current = talkHidden;
+    if (rescue && over !== null) over.door.focus();
+  }, [talkHidden, over]);
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -1401,8 +1415,8 @@ function JourneyMap(
             props.talk !== null && (
               <LaterTalk
                 {...props.talk}
-                covered={props.talk.covered || (over !== null && !askBeside)}
-                hidden={over !== null && (!askBeside || over.covered)}
+                covered={props.talk.covered || talkHidden}
+                hidden={talkHidden}
                 writing={writing}
                 size={size}
                 inspector={bottomReserve}
@@ -3614,6 +3628,7 @@ export default function RiverView({
     if (frame === null || event.defaultPrevented || file.owns(event.nativeEvent)) return;
     if (
       event.key === "Escape" &&
+      room === null &&
       current &&
       !standing &&
       placeHere === null &&
@@ -4126,6 +4141,7 @@ export default function RiverView({
           : {
               ...talk,
               label: `Ask ${talk.name}`,
+              shortcut: undefined,
               turn: () => room.door.leave(() => talk.ask()),
             },
     goPlace,

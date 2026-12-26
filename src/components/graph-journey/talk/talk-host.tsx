@@ -25,7 +25,7 @@ export interface TalkState {
   name: string;
   /** For the map's menu: what a press does, its key, and the press. */
   label: string;
-  shortcut: string;
+  shortcut?: string;
   turn(): void;
   /** Opens and focuses the conversation without toggling it closed. */
   ask(): void;
@@ -69,9 +69,11 @@ export function TalkHost(props: TalkHostProps) {
   const Panel = usePressed(part, open && !hidden, { close: talk.fold, refuse });
   const linux = usePlatformStore((state) => state.desktop?.chord === "linux");
 
-  useEffect(() => {
+  const [wasHidden, setWasHidden] = useState(hidden);
+  if (wasHidden !== hidden) {
+    setWasHidden(hidden);
     if (hidden) quiet();
-  }, [hidden, quiet]);
+  }
 
   const fold = useCallback(() => {
     const map = document.activeElement?.closest(".journey-talk")?.closest(".journey-map");

@@ -245,4 +245,27 @@ describe("FileWorkspace (stories 1.3 & 1.5, C1-REQ-16, C1-REQ-19, CV/AD-8)", () 
     );
     expect(screen.getByTestId("file-workspace")).not.toHaveAttribute("data-has-aside");
   });
+
+  it("ignores the fold shortcut under a dialog or inside an inert ancestor", () => {
+    const view = render(
+      <>
+        <FileWorkspace label="Harbor walk" aside={<div>Docked chat</div>}>
+          <div>File contents</div>
+        </FileWorkspace>
+        <div role="dialog" aria-label="Confirm" />
+      </>,
+    );
+    fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
+    expect(screen.getByTestId("file-workspace")).toHaveAttribute("data-aside-folded", "false");
+
+    view.rerender(
+      <div inert>
+        <FileWorkspace label="Harbor walk" aside={<div>Docked chat</div>}>
+          <div>File contents</div>
+        </FileWorkspace>
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
+    expect(screen.getByTestId("file-workspace")).toHaveAttribute("data-aside-folded", "false");
+  });
 });

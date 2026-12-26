@@ -251,9 +251,11 @@ describe("the conversation on the map", () => {
     await settle();
     expect(panel()).toBeNull();
 
-    // Options offers Ask Nixi and runs through door.leave; a cancelled leave keeps Conversation closed.
+    // Options offers Ask Nixi (with no shortcut while Alt+\ is silenced) and runs through door.leave.
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^Ask Nixi/ }));
+    const firstItem = await screen.findByRole("menuitem", { name: "Ask Nixi" });
+    expect(firstItem.querySelector(".journey-context-shortcut")).toBeNull();
+    fireEvent.click(firstItem);
     expect(door.leave).toHaveBeenCalledOnce();
     await settle();
     expect(panel()).toBeNull();
@@ -264,7 +266,7 @@ describe("the conversation on the map", () => {
     expect(panel()).toBeNull();
 
     // Even when Conversation was ALREADY open before entering the room, Options still shows Ask Nixi
-    // and leaving through it lands on the open, focused conversation.
+    // (with no shortcut) and leaving through it lands on the open, focused conversation.
     fireEvent.click(line() as HTMLElement);
     await waitFor(() => expect(panel()).toBeInTheDocument());
     const door2 = makeDoor();
@@ -273,7 +275,8 @@ describe("the conversation on the map", () => {
     expect(line()).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    const item = await screen.findByRole("menuitem", { name: /^Ask Nixi/ });
+    const item = await screen.findByRole("menuitem", { name: "Ask Nixi" });
+    expect(item.querySelector(".journey-context-shortcut")).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /^Fold the conversation/ })).toBeNull();
     fireEvent.click(item);
     expect(door2.leave).toHaveBeenCalledOnce();
@@ -294,6 +297,7 @@ describe("the conversation on the map", () => {
 
     under({ view: "sync", title: "Sync", width: 640, covered: true, door });
     await waitFor(() => expect(line()).toBeNull());
+    expect(document.querySelector("[data-room-ask]")).toBeNull();
     expect(panel()).toBeNull();
 
     key();
@@ -376,7 +380,7 @@ describe("the conversation on the map", () => {
     await waitFor(() => expect(panel()).toBeNull());
     expect(wsEl).toHaveAttribute("data-aside-folded", "true");
 
-    // While a dialog is open, Alt+\ does not trigger TalkHost.
+    // While a dialog is open, Alt+\ triggers neither TalkHost nor FileWorkspace.
     under(
       { view: "files", title: "Files", width: 648, covered: false, door },
       <>
@@ -387,6 +391,164 @@ describe("the conversation on the map", () => {
     key(document.body);
     await settle();
     expect(panel()).toBeNull();
+    expect(wsEl).toHaveAttribute("data-aside-folded", "true");
+  });
+
+  it("handles Alt+\\ cleanly even when FileWorkspace mounts before TalkHost", async () => {
+    planeSize = { width: 1416, height: 910 };
+    rig();
+    const port = placesPort([...others(), COMPANION], docFixture(0));
+    const shell: JourneyShell = {
+      ...shellWith(port),
+      talk: { panel: async () => Panel, dictates: () => true },
+      commands: { pinnedCompanion: () => ({ label: "Nixi", threadId: "t", environmentId: null }) },
+    };
+    const door = makeDoor();
+    const filesRoom: RoomOnRiver = {
+      view: "files",
+      title: "Files",
+      width: 648,
+      covered: false,
+      door,
+    };
+    const workspace = (
+      <FileWorkspace label="Notes file" aside={<div>Docked file chat</div>}>
+        <button type="button">Editor focus</button>
+      </FileWorkspace>
+    );
+    // Mount FileWorkspace FIRST (so its capture listener registers before TalkHost mounts).
+    const view = render(workspace);
+    const wsEl = screen.getByTestId("file-workspace");
+    expect(wsEl).toHaveAttribute("data-aside-folded", "false");
+
+    // Now mount RiverView with the Files room beside it.
+    view.rerender(
+      <>
+        {workspace}
+        <RiverView shell={shell} room={filesRoom} />
+      </>,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    await waitFor(() => expect(line()).toHaveAccessibleName("Ask Nixi"));
+
+    // Focus inside FileWorkspace: folds FileWorkspace, leaves TalkHost alone.
+    const editorBtn = screen.getByRole("button", { name: "Editor focus" });
+    act(() => editorBtn.focus());
+    key(editorBtn);
+    await settle();
+    expect(wsEl).toHaveAttribute("data-aside-folded", "true");
+    expect(panel()).toBeNull();
+
+    // Focus on Ask bar: unfolds TalkHost, leaves FileWorkspace folded.
+    const askBtn = line() as HTMLElement;
+    act(() => askBtn.focus());
+    key(askBtn);
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    expect(wsEl).toHaveAttribute("data-aside-folded", "true");
+
+    // Focus inside .journey-talk: folds TalkHost, still leaves FileWorkspace folded.
+    const foldBtn = screen.getByRole("button", { name: "Fold" });
+    act(() => foldBtn.focus());
+    key(foldBtn);
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(wsEl).toHaveAttribute("data-aside-folded", "true");
+  });
+
+  it("hands focus to the room door when Ask or Conversation hides under a wide or full-screen room", async () => {
+    planeSize = { width: 1416, height: 910 };
+    const under = await open([...others(), COMPANION]);
+    await waitFor(() => expect(line()).toHaveAccessibleName("Ask Nixi"));
+
+    // (a) Sync -> Chats while focused on .journey-ask calls Chats's door.focus().
+    const syncDoor = makeDoor();
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door: syncDoor });
+    await waitFor(() => expect(line()).toBeInTheDocument());
+    act(() => (line() as HTMLElement).focus());
+    expect(line()).toHaveFocus();
+
+    const chatsDoor = makeDoor();
+    under({
+      view: "inbox",
+      title: "Chats",
+      width: 768,
+      height: 420,
+      prefer: 900,
+      covered: false,
+      door: chatsDoor,
+    });
+    await waitFor(() => expect(line()).toBeNull());
+    expect(chatsDoor.focus).toHaveBeenCalledOnce();
+
+    // (a2) Sync -> Chats while focused inside unfolded .journey-talk also calls door.focus().
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door: syncDoor });
+    await waitFor(() => expect(line()).toBeInTheDocument());
+    fireEvent.click(line() as HTMLElement);
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    const foldBtn = screen.getByRole("button", { name: "Fold" });
+    act(() => foldBtn.focus());
+    expect(foldBtn).toHaveFocus();
+
+    const chatsDoor2 = makeDoor();
+    under({
+      view: "inbox",
+      title: "Chats",
+      width: 768,
+      height: 420,
+      prefer: 900,
+      covered: false,
+      door: chatsDoor2,
+    });
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(chatsDoor2.focus).toHaveBeenCalledOnce();
+
+    // (b) Sync covered: false -> true while focused inside .journey-talk calls door.focus().
+    const fullDoor = makeDoor();
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door: fullDoor });
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    const foldBtn2 = screen.getByRole("button", { name: "Fold" });
+    act(() => foldBtn2.focus());
+    under({ view: "sync", title: "Sync", width: 640, covered: true, door: fullDoor });
+    await waitFor(() => expect(panel()).toBeNull());
+    expect(fullDoor.focus).toHaveBeenCalledOnce();
+
+    // (b2) Sync covered: false -> true while focused on folded .journey-ask also calls door.focus().
+    const fullAskDoor = makeDoor();
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door: fullAskDoor });
+    await waitFor(() => expect(panel()).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Fold" }));
+    await waitFor(() => expect(line()).toBeInTheDocument());
+    act(() => (line() as HTMLElement).focus());
+    under({ view: "sync", title: "Sync", width: 640, covered: true, door: fullAskDoor });
+    await waitFor(() => expect(line()).toBeNull());
+    expect(fullAskDoor.focus).toHaveBeenCalledOnce();
+
+    // Not called spuriously when focus was outside .journey-ask / .journey-talk.
+    const quietDoor = makeDoor();
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door: quietDoor });
+    await waitFor(() => expect(line()).toBeInTheDocument());
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    under({ view: "sync", title: "Sync", width: 640, covered: true, door: quietDoor });
+    await waitFor(() => expect(line()).toBeNull());
+    expect(quietDoor.focus).not.toHaveBeenCalled();
+  });
+
+  it("calls room.door.back on Escape from folded Ask even when a stone filter was left open underneath", async () => {
+    planeSize = { width: 1416, height: 910 };
+    const under = await open([...others(), COMPANION]);
+    await waitFor(() => expect(line()).toHaveAccessibleName("Ask Nixi"));
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Filter in All drives" }));
+    await waitFor(() => expect(document.querySelector("[data-filter-field]")).not.toBeNull());
+
+    const door = makeDoor();
+    under({ view: "sync", title: "Sync", width: 640, covered: false, door });
+    await waitFor(() => expect(document.querySelector("[data-room-ask]")).not.toBeNull());
+
+    const askBtn = line() as HTMLElement;
+    act(() => askBtn.focus());
+    fireEvent.keyDown(askBtn, { key: "Escape" });
+    expect(door.back).toHaveBeenCalledOnce();
+    expect(document.querySelector("[data-filter-field]")).not.toBeNull();
   });
 
   it("starts the microphone from the line", async () => {

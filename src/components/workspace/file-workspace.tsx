@@ -23,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { underDialog } from "@/lib/chord";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 import {
@@ -197,7 +198,14 @@ export function FileWorkspace({
   useEffect(() => {
     if (!hasAside) return;
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || !isWorkspaceFoldShortcut(event)) return;
+      if (event.defaultPrevented || !isWorkspaceFoldShortcut(event) || underDialog()) return;
+      if (rootRef.current?.closest("[inert]") != null) return;
+      if (
+        document.querySelector(".journey-ask, .journey-talk") !== null &&
+        !(event.target instanceof Node && rootRef.current?.contains(event.target))
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       if (measureIsNarrow(containerWidthRef.current)) {
