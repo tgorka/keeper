@@ -69,7 +69,7 @@ export function DraftedSection() {
     return failed === null ? null : <Failed sentence={failed} />;
   }
   return (
-    <section aria-labelledby={headingId} className="flex flex-col gap-3 px-4 pt-6 sm:px-6">
+    <section aria-labelledby={headingId} className="flex flex-col gap-3 px-4 pt-6 pane-sm:px-6">
       <div>
         <h2
           id={headingId}
@@ -95,7 +95,7 @@ export function DraftedSection() {
 
 function Failed({ sentence }: { sentence: string }) {
   return (
-    <p role="status" className="px-4 pt-4 text-muted-foreground text-xs sm:px-6">
+    <p role="status" className="px-4 pt-4 text-muted-foreground text-xs pane-sm:px-6">
       Drafts from programs on this computer could not be read now: {sentence}
     </p>
   );

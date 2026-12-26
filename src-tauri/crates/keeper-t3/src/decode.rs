@@ -120,13 +120,16 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
     let active = text(value, "activeRunId").is_some()
         || text(value, "activityRunStatus").is_some()
         || ACTIVE.contains(&status.as_str());
-    let pending = value
+    let request = value
         .get("pendingRuntimeRequest")
-        .filter(|request| request.is_object())
-        .map(|request| match text(request, "kind") {
-            Some("user_input") => Pending::Question,
-            _ => Pending::Approval,
-        });
+        .filter(|request| request.is_object());
+    let pending = request.map(|request| match text(request, "kind") {
+        Some("user_input") => Pending::Question,
+        _ => Pending::Approval,
+    });
+    let request_id = request
+        .and_then(|request| owned(request, "id"))
+        .filter(|id| !id.is_empty());
     let finished = match (
         owned(value, "latestRunId"),
         time(value, "latestRunCompletedAt"),
@@ -152,6 +155,7 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
         status,
         active,
         pending,
+        request_id,
         last_error: owned(value, "lastError"),
         archived_at_ms: time(value, "archivedAt"),
         settled: text(value, "settledOverride") == Some("settled"),
@@ -441,6 +445,27 @@ fn pending_approval_from_request(request: &Value) -> Option<PendingApproval> {
     })
 }
 
+/// The ids of what waits for the person in a thread's projection, as its row
+/// names one of them: the requests that are pending, and the cards that ask for
+/// a secret or a link, which are turn items.
+fn waiting(projection: &Value) -> Vec<String> {
+    let requests = rows(projection, "runtimeRequests")
+        .filter(|request| text(request, "status") == Some("pending"));
+    let shown = rows(projection, "visibleTurnItems").filter_map(|entry| entry.get("item"));
+    let cards = shown.chain(rows(projection, "turnItems")).filter(|item| {
+        text(item, "status") == Some("waiting")
+            && matches!(text(item, "type"), Some("secret_request" | "link_request"))
+    });
+    let mut ids: Vec<String> = requests
+        .chain(cards)
+        .filter_map(|one| owned(one, "id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// Decode a single turn item into a [`ThreadItem`], ignoring unknown kinds (CO/AD-6).
 fn thread_item(item: &Value, inherited: bool) -> Option<ThreadItem> {
     let kind = text(item, "type")?;
@@ -601,6 +626,7 @@ pub(crate) fn thread_snapshot(
         run_phase: run_phase(raw_status, pending.is_some()),
         last_error,
         pending,
+        waiting: waiting(projection),
         items,
     })
 }

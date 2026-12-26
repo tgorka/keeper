@@ -17,6 +17,7 @@ import type { River } from "../use-river";
 import type { KeptPlace } from "./place-stone";
 import { type UseVisits, useVisits } from "./use-visits";
 import {
+  drawnAt,
   type KeptFile,
   type KeptRow,
   leave as leaveFrom,
@@ -240,7 +241,8 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     view.setFilterOpen(visit.filter?.open ?? false);
     leavingPlace.current = false;
     const { stand } = visit;
-    if (stand.at === "place") {
+    // Another place comes a moment after the map. What a drawn face showed is there now, or has gone.
+    if (stand.at === "place" && (drawnAt(visit) === undefined || view.placeIsHere(stand.id))) {
       const { id, onlyFresh, kept = null } = stand;
       view.placeKept.current = kept;
       setStanding({ id, onlyFresh });

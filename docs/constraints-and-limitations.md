@@ -748,6 +748,13 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
   it; `keeperd` starts a window with one on both.
+- A notice's press brings keeper's window up under Wayland (agents-in-atlas S5, A4-REQ-01): one
+  function-level `#[allow(unsafe_code)]`, `activation::hand_over` in
+  `crates/keeper/src/activation.rs`, with a `// SAFETY:` comment, for
+  `gdk_wayland_display_set_startup_notification_id`, which the safe `gdk` crate does not bind. It
+  runs on GTK's thread, on GDK's own default display and only where that is a Wayland one; GDK
+  copies the string. The token is the desktop's, of printable ASCII and at most 512 bytes. Linux
+  compiles it; what a compositor does with it is seen on a real desktop alone.
 - The companion window's page on macOS (companion E01 S5, CO/AD-8): four function-level
   `#[allow(unsafe_code)]` in `crates/keeper-companion-host/src/companion_process/view_macos.rs`, each with a
   `// SAFETY:` comment, in the process that holds nothing of keeper's. `wry` gives a page's scripts
