@@ -55,6 +55,8 @@ import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
 import type { IpcError } from "./gen/IpcError";
 import type { JobsPlacementVm } from "./gen/JobsPlacementVm";
 import type { JobsVm } from "./gen/JobsVm";
+import type { JourneyHistoryChangeVm } from "./gen/JourneyHistoryChangeVm";
+import type { JourneyHistoryVm } from "./gen/JourneyHistoryVm";
 import type { JourneyPlacesChangeVm } from "./gen/JourneyPlacesChangeVm";
 import type { JourneyPlacesVm } from "./gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "./gen/KeeperWindowVm";
@@ -7464,6 +7466,23 @@ export async function journeyPlacesGet(): Promise<JourneyPlacesVm> {
 /** Apply one change to them and answer what is kept now. Rejects when keeper refuses it. */
 export async function journeyPlacesChange(change: JourneyPlacesChangeVm): Promise<JourneyPlacesVm> {
   return await invoke<JourneyPlacesVm>("journey_places_change", { change });
+}
+
+/** Where the person was on the river map of this device (MW/AD-5). */
+export async function journeyHistoryGet(): Promise<JourneyHistoryVm> {
+  return await invoke<JourneyHistoryVm>("journey_history_get");
+}
+
+/** Apply one change to it and answer what is kept now. Rejects when keeper refuses it. */
+export async function journeyHistoryChange(
+  change: JourneyHistoryChangeVm,
+): Promise<JourneyHistoryVm> {
+  return await invoke<JourneyHistoryVm>("journey_history_change", { change });
+}
+
+/** Hear that it changed, in whichever window, as {@link journeyPlacesWatch} does of the pins. */
+export async function journeyHistoryWatch(onChanged: () => void): Promise<void> {
+  await subscribe<null>("journey_history_watch", onChanged);
 }
 
 /**

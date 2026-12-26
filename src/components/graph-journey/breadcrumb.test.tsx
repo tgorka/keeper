@@ -78,6 +78,8 @@ describe("a path longer than its room", () => {
   it("is whole again once it has the room", () => {
     room = 420;
     render(show());
+    // A browser's observer says how wide all is as it begins (`breadcrumb-rest.test.tsx`).
+    act(() => resized());
     expect(crumbs()).toHaveLength(4);
     room = 1000;
     act(() => resized());

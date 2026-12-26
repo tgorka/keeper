@@ -131,6 +131,8 @@ export interface VirtualListProps<T> {
   onLeaveTop?(): void;
   /** A row to bring to the middle of the view and focus, by its index; `-1` for none. */
   reveal?: number;
+  /** Back and Forward keep the saved position when the row is already in sight. */
+  restore?: boolean;
   onRevealed?(): void;
   hasMore?: boolean;
   /** The rock face supplies a measured pitch, a padded viewport and an external thumb. */
@@ -189,6 +191,18 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
         : keyOf(laid.current.items[before]);
   const kept = focused === null ? -1 : items.findIndex((item) => keyOf(item) === focused);
 
+  // The list grew or shrank (the inspector rose under it), and its rows with it where they are of one
+  // height: the row under the cursor stays in view, unless the person had scrolled away from it. That
+  // is told by how the list stood before, with the rows it had then, and before the row can go.
+  const pitch = typeof rowHeight === "number" ? rowHeight : 0;
+  const stood = useRef({ rows, viewport, pitch, top: initial.current });
+  const follow = (() => {
+    const was = stood.current;
+    if (height === 0 || (was.viewport === viewport && was.pitch === pitch)) return -1;
+    const index = rowWithFocus(scroller.current);
+    return index !== null && inSight(was.rows, index, was.top, was.viewport) ? index : -1;
+  })();
+
   // Asked while this is drawn too: a row in view stays the very element it was, under a press.
   const shown = moved ? heldTop(laid.current, { items, rows }, scrollTop, keyOf) : scrollTop;
   useLayoutEffect(() => {
@@ -221,8 +235,9 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
   const first = Math.min(Math.max(0, rows.at(shown) - OVERSCAN), Math.max(0, items.length - span));
   const last = Math.min(items.length, first + span);
   const drawn = Array.from({ length: last - first }, (_, offset) => first + offset);
-  if (kept >= 0 && kept < first) drawn.unshift(kept);
-  else if (kept >= last) drawn.push(kept);
+  const also = kept >= 0 ? kept : follow;
+  if (also >= 0 && also < first) drawn.unshift(also);
+  else if (also >= last && also < items.length) drawn.push(also);
 
   // Measure only after the rows at the new offset have mounted.
   // biome-ignore lint/correctness/useExhaustiveDependencies: position and contents both change the visible anchors.
@@ -247,18 +262,10 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     if (top !== el.scrollTop) el.scrollTop = top;
     setScrollTop(el.scrollTop);
   };
-  // The list grew or shrank (the inspector rose under it): the row under the cursor stays in view,
-  // unless the person had scrolled away from it.
-  const seen = useRef(viewport);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only another height can have hidden it.
   useEffect(() => {
-    const before = seen.current;
-    seen.current = viewport;
-    const el = scroller.current;
-    const index = rowWithFocus(el);
-    if (height === 0 || el === null || index === null) return;
-    if (inSight(rows, index, el.scrollTop, before)) bring(index);
-  }, [height]);
+    if (follow >= 0) bring(rowWithFocus(scroller.current) ?? follow);
+    stood.current = { rows, viewport, pitch, top: scroller.current?.scrollTop ?? 0 };
+  });
 
   const reveal = props.reveal ?? -1;
   // biome-ignore lint/correctness/useExhaustiveDependencies: again once the list has its height.
@@ -266,10 +273,12 @@ export function VirtualList<T>(props: VirtualListProps<T>) {
     const el = scroller.current;
     if (reveal < 0 || el === null) return;
     const middle = (rows.top(reveal) + rows.top(reveal + 1)) / 2;
-    el.scrollTop = Math.max(0, middle - viewport / 2);
+    el.scrollTop = props.restore
+      ? nearest(rows, reveal, initial.current, viewport)
+      : Math.max(0, middle - viewport / 2);
     setScrollTop(el.scrollTop);
     setFocusAt(reveal);
-  }, [reveal, height]);
+  }, [reveal, height, props.restore]);
 
   // A row moved to by key, or wanted by another, is focused once it is mounted.
   useEffect(() => {

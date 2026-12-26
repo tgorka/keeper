@@ -110,7 +110,6 @@ describe("a node that stands for something outside keeper", () => {
     const transport = await outside();
     for (const { title } of OUTSIDE) {
       fireEvent.click(row(title));
-      if (inspector() === null) fireEvent.keyDown(row(title), { key: "i" });
       await waitFor(() => expect(inspector()).toHaveTextContent(title));
     }
     await waitFor(() => expect(inspector()).toHaveTextContent("Outside keeper"));

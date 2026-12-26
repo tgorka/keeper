@@ -104,6 +104,50 @@ describe("a flag on the bank (E06-REQ-01, 02)", () => {
   });
 });
 
+describe("Pins on the near bank", () => {
+  function wide() {
+    for (const [name, size] of [
+      ["clientWidth", 1416],
+      ["clientHeight", 910],
+    ] as const) {
+      vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-plane") ? size : 0;
+      });
+    }
+    rig();
+  }
+
+  it("comes after the five, counts the rest too and opens Pins without a menu or shortcut", async () => {
+    wide();
+    await opened({ doc: { ...docFixture(0), more: [{ kind: "place", id: "searches" }] } });
+    const pins = await screen.findByRole("button", { name: "Pins 6 pins" });
+    const buttons = within(flags()).getAllByRole("button");
+    expect(buttons.filter((button) => button.hasAttribute("aria-keyshortcuts"))).toHaveLength(5);
+    expect(buttons[buttons.length - 1]).toBe(pins);
+    expect(pins).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.contextMenu(pins);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(pins);
+    expect(await screen.findByRole("heading", { name: "Pins" })).toHaveFocus();
+    expect(pins).toHaveAttribute("aria-current", "location");
+  });
+
+  it("stands alone when empty and gives way to a numbered Pins flag", async () => {
+    wide();
+    const { view } = await opened({ doc: NO_PINS });
+    expect(within(flags()).getByRole("button", { name: "Pins No pins" })).toBeInTheDocument();
+    view.unmount();
+    await opened({
+      doc: { ...NO_PINS, pins: [{ kind: "place", id: "pins" }, null, null, null, null] },
+    });
+    expect(within(flags()).getByRole("button", { name: "Go to Pins" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Alt+1",
+    );
+    expect(within(flags()).queryByRole("button", { name: "Pins 1 pin" })).toBeNull();
+  });
+});
+
 describe("a feature on its folder's stone (E06-REQ-10)", () => {
   const inNotes = (): PlaceVm[] =>
     placesFixture(0).map((place) =>
@@ -299,14 +343,16 @@ describe("pinning (E06-REQ-03, 04)", () => {
     await waitFor(() => expect(port.changes.slice(-1)[0]).toEqual({ kind: "unpin", slot: 0 }));
   });
 
-  it("asks which flag gives its place when all five are up", async () => {
+  it("asks which flag gives its place once one is wanted while all five are up", async () => {
     rig();
     const { port } = await opened();
     await enter("Notes");
     fireEvent.click(within(river()).getByRole("button", { name: /^Pin Notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
     fireEvent.click(within(river()).getByRole("button", { name: /Settings/ }));
     await waitFor(() =>
       expect(port.changes).toEqual([
+        { kind: "pinMore", pin: expect.objectContaining({ kind: "node", title: "Notes" }) },
         { kind: "pin", slot: 2, pin: expect.objectContaining({ kind: "node", title: "Notes" }) },
       ]),
     );
@@ -330,13 +376,14 @@ describe("pinning (E06-REQ-03, 04)", () => {
       target: { value: "harbor" },
     });
     fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
     expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
     fireEvent.click(back());
     await screen.findByRole("list", { name: "All drives entries" });
     expect(screen.queryByRole("button", { name: /^Replace/ })).toBeNull();
   });
 
-  it("asks it also of who presses Pin the moment it is drawn", async () => {
+  it("says where the pin went also to who presses Pin the moment it is drawn", async () => {
     rig();
     await opened({
       doc: {
@@ -359,7 +406,7 @@ describe("pinning (E06-REQ-03, 04)", () => {
       target: { value: "harbor" },
     });
     await waitFor(() => pressed);
-    expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
+    expect(await screen.findByText("harbor stands in Pins without a flag.")).toBeInTheDocument();
   });
 
   it("says a pinned folder is not here when it is gone, and keeps its flag", async () => {
@@ -467,17 +514,16 @@ describe("what is new in a kept search (E06-REQ-31)", () => {
 });
 
 describe("every place can be found (E06-REQ-10, 40)", () => {
-  it("is in Options, flag or none, and can have its flag put up from Pinned places", async () => {
+  it("is in Options, pinned or not, and can be pinned on its stone", async () => {
     rig();
     const { port } = await opened({ doc: NO_PINS });
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
     for (const name of ["Recordings", "Messages", "Notifications", "Sync", "Activity"]) {
       expect(screen.getByRole("menuitem", { name })).toBeInTheDocument();
     }
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pinned places" }));
-    await screen.findByRole("heading", { name: "Pinned places" });
-    const row = within(river()).getByText("Sync").closest(".place-row") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: /Pin/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sync" }));
+    await screen.findByRole("heading", { name: "Sync" });
+    fireEvent.click(within(river()).getByRole("button", { name: "Pin Sync" }));
     await waitFor(() =>
       expect(port.changes).toEqual([{ kind: "pin", slot: 0, pin: { kind: "place", id: "sync" } }]),
     );
@@ -505,7 +551,7 @@ it("says on the left bank what Back leads to, and leads there (E06-REQ-06)", asy
   await screen.findByRole("heading", { name: "Recordings" });
   const left = () =>
     document.querySelector<HTMLElement>('[data-place="parent"] [data-stone-button]') as HTMLElement;
-  expect(left()).toHaveAccessibleName("Back to Notes");
+  expect(left()).toHaveAccessibleName("Back to Notes, Folder in the drive");
   goTo("Messages");
   await screen.findByRole("heading", { name: "Messages" });
   expect(left()).toHaveAccessibleName("Back to Recordings");

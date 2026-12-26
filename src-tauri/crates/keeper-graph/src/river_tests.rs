@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use keeper_graph_api::{
     GraphLock, GraphRiverFrameVm, GraphRiverLayout, GraphRiverPriority, GraphRiverRole,
-    GraphStoneMode, GraphViewNodeVm,
+    GraphStandsFor, GraphStoneMode, GraphViewNodeVm,
 };
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
@@ -2465,4 +2465,290 @@ async fn the_inspector_leads_to_the_variants_and_back() {
         assert_eq!(deck["can_vary"], known);
         assert_eq!(w.view(&id(OFFERS)).await.expect("it")["can_vary"], false);
     }
+}
+
+// ── D-109: what a node stands for ──────────────────────────────────────
+
+const HELD: u32 = 800;
+const DRIVE: u32 = 801;
+const DOCS: u32 = 802;
+const YEAR: u32 = 803;
+const PLAN: u32 = 804;
+const RULES: u32 = 805;
+const RULE: u32 = 806;
+const OLD_RULES: u32 = 807;
+const OLD_RULE: u32 = 808;
+const SWITCH: u32 = 809;
+const IDEA: u32 = 810;
+const PAGE: u32 = 811;
+const FOREIGN: u32 = 812;
+const NAMELESS: u32 = 813;
+const OUTSIDE_SWITCH: u32 = 814;
+const LIST: u32 = 815;
+const FOREIGN_LIST: u32 = 816;
+const PAST_SWITCH: u32 = 817;
+/// A node's entry is numbered so much higher.
+const ENTRY: u32 = 8_000;
+
+/// What the tests below read, and what each stands for.
+const STANDS: [(u32, Option<GraphStandsFor>); 17] = [
+    (DRIVE, Some(GraphStandsFor::Folder)),
+    (DOCS, Some(GraphStandsFor::Folder)),
+    (YEAR, Some(GraphStandsFor::Folder)),
+    (PLAN, Some(GraphStandsFor::File)),
+    (RULES, Some(GraphStandsFor::Setting)),
+    (RULE, Some(GraphStandsFor::Setting)),
+    (OLD_RULES, Some(GraphStandsFor::Setting)),
+    // Two folders down: no longer directly in the settings.
+    (OLD_RULE, Some(GraphStandsFor::File)),
+    (SWITCH, Some(GraphStandsFor::Setting)),
+    (IDEA, Some(GraphStandsFor::Graph)),
+    (LIST, Some(GraphStandsFor::Graph)),
+    // Its `source` says it, whatever else it is.
+    (PAGE, None),
+    (OUTSIDE_SWITCH, None),
+    // It names something, and nothing of this drive.
+    (FOREIGN, None),
+    (NAMELESS, None),
+    (FOREIGN_LIST, None),
+    // What it configured, it configures no more.
+    (PAST_SWITCH, Some(GraphStandsFor::Graph)),
+];
+
+fn located(kind: &str, locator: &str) -> Value {
+    json!({"$locator": {"kind": kind, "management": "managed", "locator": locator,
+        "selector": null, "version": null, "format": null}})
+}
+
+/// The brief's world and a folder `Held` with a node of each of [`STANDS`]; the
+/// drive's files but for the entries `without`, or none at all.
+fn world_of_references(files: bool, without: &[u32]) -> World {
+    use crate::ui::entry_edits::tests::entry;
+    let names = |n: u32| format!("files:{DB}/{}", id(ENTRY + n));
+    let folder = |n: u32| json!({"okf:directory": names(n)});
+    let file = |n: u32| located("internal", &names(n));
+    world_with(|s| {
+        let mut rules = folder(RULES);
+        rules["keeper:module"] = json!("settings");
+        let abroad = format!("files:elsewhere/{}", id(ENTRY));
+        s.member(ROOT, HELD, "Collection", "Held", json!({}), Some("c"));
+        for (owner, n, kind, title, properties) in [
+            (HELD, DRIVE, "Collection", "main", folder(DRIVE)),
+            (DRIVE, DOCS, "Collection", "docs", folder(DOCS)),
+            (DOCS, YEAR, "Collection", "2026", folder(YEAR)),
+            (YEAR, PLAN, "Resource", "The plan", file(PLAN)),
+            (DRIVE, RULES, "Collection", "settings", rules),
+            (RULES, RULE, "Resource", "A rule", file(RULE)),
+            (RULES, OLD_RULES, "Collection", "old", folder(OLD_RULES)),
+            (OLD_RULES, OLD_RULE, "Resource", "Old", file(OLD_RULE)),
+            (HELD, SWITCH, "Resource", "A switch", json!({})),
+            (HELD, IDEA, "Concept", "An idea", json!({})),
+            (HELD, LIST, "Collection", "A list", json!({})),
+            (
+                HELD,
+                PAGE,
+                "Resource",
+                "A page",
+                located("https", "https://example.org/a"),
+            ),
+            (
+                HELD,
+                OUTSIDE_SWITCH,
+                "Resource",
+                "A page that configures",
+                located("https", "https://example.org/b"),
+            ),
+            (
+                HELD,
+                FOREIGN,
+                "Resource",
+                "Another drive's",
+                located("internal", &abroad),
+            ),
+            (
+                HELD,
+                NAMELESS,
+                "Resource",
+                "No entry",
+                located("internal", "keeper:drive/notes"),
+            ),
+            (
+                HELD,
+                FOREIGN_LIST,
+                "Collection",
+                "Another drive's folder",
+                json!({"okf:directory": abroad.clone()}),
+            ),
+            (HELD, PAST_SWITCH, "Resource", "A past switch", json!({})),
+        ] {
+            s.member(owner, n, kind, title, properties, None);
+        }
+        for (from, to) in [(SWITCH, YEAR), (SWITCH, DOCS), (OUTSIDE_SWITCH, DOCS)] {
+            s.edge("keeper:configures", from, to, json!({}));
+        }
+        let RowOp::Upsert { mut values, .. } =
+            edge(399_998, "keeper:configures", PAST_SWITCH, DOCS, json!({}))
+        else {
+            panic!("an edge is written");
+        };
+        values.insert("lifecycle".into(), json!("archived"));
+        s.ops.push(row("kg_edges", values));
+        let at = |n: u32, parent: u32, name: &str, kind: &str| {
+            let row = entry(ENTRY + n, ENTRY + parent, name, kind, "live");
+            (files && !without.contains(&n)).then_some(row)
+        };
+        s.ops.extend(
+            [
+                at(DRIVE, DRIVE, "", "dir"),
+                at(DOCS, DRIVE, "docs", "dir"),
+                at(YEAR, DOCS, "2026", "dir"),
+                at(PLAN, YEAR, "plan.md", "file"),
+                at(RULES, DRIVE, "settings", "dir"),
+                at(RULE, RULES, "rule.toml", "file"),
+                at(OLD_RULES, RULES, "old", "dir"),
+                at(OLD_RULE, OLD_RULES, "old.toml", "file"),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+    })
+}
+
+async fn seen(w: &World, n: u32) -> GraphViewNodeVm {
+    serde_json::from_value(w.view(&id(n)).await.expect("a node")).expect("shape")
+}
+
+/// E01-REQ-01: what a node stands for, the same in the frame, in `graph.find`, as
+/// a node beside another and in the inspector; absent where it cannot be told.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_says_what_it_stands_for_wherever_it_is_named() {
+    // The drive's files are not asked: the node alone says it.
+    for files in [true, false] {
+        let w = world_of_references(files, &[]);
+        for (n, stands) in STANDS {
+            let vm = seen(&w, n).await;
+            assert_eq!(vm.node.stands_for, stands, "the inspector on {n}");
+            let frame = w
+                .frame(json!({"focus": id(n), "mode": "records", "rows_per_stone": 1}))
+                .await;
+            let drawn = frame.stones.iter().find_map(|stone| {
+                let row = stone.rows.iter().find(|row| row.node.id == id(n));
+                (row.map(|row| &row.node)).or((stone.node.id == id(n)).then_some(&stone.node))
+            });
+            assert_eq!(drawn.expect("drawn").stands_for, stands, "the frame on {n}");
+            let title = &vm.node.title;
+            let found =
+                w.d.call("graph.find", json!({"target": target(), "text": title}))
+                    .await
+                    .expect("found");
+            let found: keeper_graph_api::GraphFindVm =
+                serde_json::from_value(found).expect("shape");
+            let hit = found
+                .groups
+                .iter()
+                .flat_map(|group| &group.hits)
+                .find(|hit| hit.node.id == id(n));
+            assert_eq!(
+                hit.expect("a hit").node.stands_for,
+                stands,
+                "`graph.find` on {n}"
+            );
+        }
+    }
+    // So does a query's answer.
+    let w = world_of_references(true, &[]);
+    let query = "MATCH (n:File) WHERE n.title = 'The plan' RETURN n";
+    let answer =
+        w.d.call("graph.cypher", json!({"target": target(), "query": query}))
+            .await
+            .expect("an answer");
+    let cell = &answer["rows"][0][0]["nodes"][0];
+    assert_eq!(cell["node"]["stands_for"], "file", "{answer}");
+    assert_eq!(cell["collection"]["stands_for"], "folder");
+    // Absent, not null: an answer has it only where it says something.
+    let page = world_of_references(true, &[]);
+    let page = page.view(&id(PAGE)).await.expect("a node");
+    assert_eq!(page["node"].get("stands_for"), None);
+    assert_eq!(page["node"]["source"], "https");
+    assert_eq!(page.get("configures"), None);
+}
+
+/// A setting says what it configures, by title, and what is gone is not named.
+#[tokio::test(flavor = "current_thread")]
+async fn a_setting_names_what_it_configures() {
+    let w = world_of_references(true, &[]);
+    let vm = seen(&w, SWITCH).await;
+    let titles: Vec<&str> = vm.configures.iter().map(|n| n.title.as_str()).collect();
+    assert_eq!(titles, ["2026", "docs"]);
+    assert!(vm.locator.is_none(), "it names no entry");
+    assert!(seen(&w, PAST_SWITCH).await.configures.is_empty());
+}
+
+/// E01-REQ-06: a file's, a folder's and a setting's whole path in the drive,
+/// without the drive's root, whose own is empty; a folder says nothing else that
+/// a file's locator says.
+#[tokio::test(flavor = "current_thread")]
+async fn the_inspector_says_the_whole_path_in_the_drive() {
+    let w = world_of_references(true, &[]);
+    for (n, path) in [
+        (DRIVE, Some("")),
+        (DOCS, Some("docs")),
+        (YEAR, Some("docs/2026")),
+        (PLAN, Some("docs/2026/plan.md")),
+        (RULES, Some("settings")),
+        (RULE, Some("settings/rule.toml")),
+        (OLD_RULE, Some("settings/old/old.toml")),
+        (PAGE, None),
+        (FOREIGN, None),
+        (NAMELESS, None),
+    ] {
+        let named = seen(&w, n).await.locator.expect("a locator");
+        assert_eq!(named.path.as_deref(), path, "{n}");
+    }
+    for n in [IDEA, LIST, FOREIGN_LIST] {
+        assert!(seen(&w, n).await.locator.is_none(), "{n}");
+    }
+    let folder = w.view(&id(YEAR)).await.expect("a node");
+    assert_eq!(
+        folder["locator"],
+        json!({"kind": "internal", "management": null, "locator": null, "entry_id": null,
+               "path": "docs/2026", "format": null})
+    );
+}
+
+/// E01-REQ-07: with a row of the way missing, the entry itself gone, or none of
+/// the drive's files here, no path is said, and the node still says what it is.
+#[tokio::test(flavor = "current_thread")]
+async fn a_path_that_is_not_all_here_is_not_said() {
+    for (files, without, unknown, known) in [
+        (true, vec![DOCS], vec![DOCS, YEAR, PLAN], vec![DRIVE, RULE]),
+        (true, vec![PLAN], vec![PLAN], vec![YEAR]),
+        (true, vec![DRIVE], vec![DOCS, PLAN, RULE], vec![]),
+        (false, vec![], vec![DRIVE, DOCS, PLAN, RULE], vec![]),
+    ] {
+        let w = world_of_references(files, &without);
+        for n in unknown {
+            let vm = seen(&w, n).await;
+            let named = vm.locator.expect("a locator");
+            assert_eq!(named.path, None, "{n} without {without:?}");
+            assert_eq!(named.kind.as_deref(), Some("internal"));
+            assert!(vm.node.stands_for.is_some());
+        }
+        for n in known {
+            let named = seen(&w, n).await.locator.expect("a locator");
+            assert!(named.path.is_some(), "{n} without {without:?}");
+        }
+    }
+    // A file in the bin has no place in the drive.
+    let w = world_of_references(true, &[PLAN]);
+    let binned = crate::ui::entry_edits::tests::entry(
+        ENTRY + PLAN,
+        ENTRY + YEAR,
+        "plan.md",
+        "file",
+        "deleted",
+    );
+    w._replica.mutate(vec![binned]).expect("binned");
+    let named = seen(&w, PLAN).await.locator.expect("a locator");
+    assert_eq!(named.path, None);
 }

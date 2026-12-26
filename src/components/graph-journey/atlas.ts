@@ -1028,6 +1028,11 @@ export class Atlas {
       priority_number: lead.priority_number,
       module: members.find(({ module }) => module != null)?.module ?? null,
       tag: members.find(({ tag }) => tag != null)?.tag ?? null,
+      // The first drive's word, but a folder in any of them is more than the graph alone (D-109).
+      stands_for:
+        first.stands_for === "graph" && members.some((node) => node.stands_for === "folder")
+          ? "folder"
+          : first.stands_for,
     };
   }
 
@@ -1501,7 +1506,7 @@ export class Atlas {
         node: at.id,
         target: { domain: drive.domain, server: drive.server },
       });
-      return { sentence: file.sentence, names: [], count: null };
+      return { file, sentence: file.sentence, names: [], count: null };
     }
     const group = this.stones.get(id);
     const stone =

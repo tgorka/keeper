@@ -63,6 +63,10 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { NodeTimes } from "./node-times";
+import { CommandRow, type CommandRowProps } from "./places/command-row";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
+import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -348,7 +352,7 @@ function SummaryHighlight({
         </div>
         {model.description != null && model.description.trim() !== "" ? (
           <Description model={model} compact />
-        ) : model.locator?.locator != null ? (
+        ) : model.locator?.locator != null && !isOutside(model) ? (
           <p className="journey-water-source-line">
             <FileText className="size-3.5" aria-hidden />
             <span>{model.locator.locator}</span>
@@ -456,7 +460,7 @@ function SummaryHighlight({
 
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
-export interface WaterInspectorProps {
+export interface WaterInspectorProps extends PressedRowProps {
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -506,12 +510,15 @@ export interface WaterInspectorProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** The command of the inspected node, while it is saved (MW/AD-3). */
+  command?: CommandRowProps;
 }
 
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
   const inspector = useInspector(props.drive, props.node, props.tick);
+  usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
   const heading = useId();
@@ -596,6 +603,7 @@ export function WaterInspector(props: WaterInspectorProps) {
         key={`${model.node.id} ${model.locator.kind} ${model.locator.locator}`}
         kind={model.locator.kind ?? null}
         address={model.locator.locator}
+        addressShown={!isExpanded}
         needsSignIn={model.locator.needs_sign_in}
         open={openAddress}
         at={{ server: drive.server, domain: drive.domain, node: model.node.id }}
@@ -875,6 +883,8 @@ export function WaterInspector(props: WaterInspectorProps) {
           </div>
         )}
 
+        {props.command !== undefined && <CommandRow {...props.command} />}
+
         {model !== null &&
           shown !== null &&
           (!isExpanded ? (
@@ -884,7 +894,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   {inspector.proposed.length > 0 ? PROPOSED_SENTENCE : SAVED_SENTENCE}
                 </p>
               )}
-              <div className="journey-water-summary">
+              <div className="journey-water-summary journey-node-summary">
                 <div className="journey-water-identity">
                   <div className="journey-water-subject">
                     <span className="journey-water-icon" aria-hidden>
@@ -902,15 +912,20 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <h3 className="journey-water-title" title={model.node.title}>
                         {model.node.title}
                       </h3>
-                      <p className="journey-water-sub">{subtitle}</p>
+                      <div className="journey-water-context">
+                        <p className="journey-water-sub" title={subtitle}>
+                          {subtitle}
+                        </p>
+                        {model.parent != null && (
+                          <p className="journey-water-parent">
+                            <CornerDownRight className="size-3.5" aria-hidden />
+                            <span title={model.parent.title}>{model.parent.title}</span>
+                          </p>
+                        )}
+                      </div>
                     </div>
                   </div>
-                  {model.parent != null && (
-                    <p className="journey-water-parent">
-                      <CornerDownRight className="size-3.5" aria-hidden />
-                      <span>{model.parent.title}</span>
-                    </p>
-                  )}
+                  <ReferenceLine model={model} />
                 </div>
 
                 <div className="journey-water-facts">
@@ -1006,6 +1021,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </div>
                     </>
                   )}
+                  <NodeTimes times={model.times} />
                 </div>
 
                 <div className="journey-water-end">
@@ -1049,6 +1065,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   <p className="journey-water-sub">{subtitle}</p>
                 </div>
               </div>
+              <ReferenceLine model={model} />
               {model.read_only_reason != null && (
                 <p className="journey-water-quiet">{model.read_only_reason}</p>
               )}
@@ -1071,6 +1088,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <span className="journey-value">{longDate(model.node.date)}</span>
                     </WaterField>
                   )}
+                  <NodeTimes times={model.times} properties />
                   <WaterField label="Priority" field="priority" inspector={inspector}>
                     {inspector.editing ? (
                       <select

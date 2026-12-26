@@ -5,4 +5,4 @@ import type { JourneySavedSearchVm } from "./JourneySavedSearchVm";
 /**
  * One change of [`JourneyPlacesVm`], applied in one step.
  */
-export type JourneyPlacesChangeVm = { "kind": "pin", slot: number, pin: JourneyPinVm, } | { "kind": "unpin", slot: number, } | { "kind": "keepSearch", search: JourneySavedSearchVm, } | { "kind": "forgetSearch", id: string, } | { "kind": "see", notices: Array<string>, atMs: number, };
+export type JourneyPlacesChangeVm = { "kind": "pin", slot: number, pin: JourneyPinVm, } | { "kind": "unpin", slot: number, } | { "kind": "lower", slot: number, } | { "kind": "pinMore", pin: JourneyPinVm, } | { "kind": "unpinMore", pin: JourneyPinVm, } | { "kind": "command", of: string, name: string, } | { "kind": "keepSearch", search: JourneySavedSearchVm, } | { "kind": "forgetSearch", id: string, } | { "kind": "see", notices: Array<string>, atMs: number, };

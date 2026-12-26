@@ -81,8 +81,8 @@ const question = () => screen.queryByRole("alertdialog", { name: "Unsaved change
 const WALK = RIVER_IDS.harborWalk;
 const LIGHT = RIVER_IDS.winterLight;
 
-async function atYear(more: Partial<JourneyShell> = {}) {
-  rig();
+async function atYear(more: Partial<JourneyShell> = {}, linkedFiles = false) {
+  rig({ linkedFiles });
   const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
   render(<RiverView shell={{ ...shellWith(port), LeafViewer, ...more }} />);
   await screen.findByRole("list", { name: "All drives entries" });
@@ -213,6 +213,35 @@ describe("a file on the writing stone", () => {
     expect(river()).toBe(RIVER_IDS.y2026);
   });
 
+  it("opens a file from Connections and returns to that group and member, with no lines over the file", async () => {
+    await atYear({}, true);
+    const count = await within(list() as HTMLElement).findByRole("button", {
+      name: /links for Harbor walk. Show connections/i,
+    });
+    fireEvent.click(count);
+    const sources = await screen.findByRole("button", { name: "Outgoing Sources. 2" });
+    fireEvent.click(sources);
+    fireEvent.keyDown(sources, { key: "ArrowDown" });
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: "ArrowDown" });
+    expect(document.activeElement).toHaveTextContent("Jetty repairs");
+    fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+    await waitFor(() => expect(room()).toBe("stone"));
+    await waitFor(() =>
+      expect(box()?.querySelector(".cm-content")).toHaveTextContent("Harbor walk"),
+    );
+    expect(document.querySelector(".connections-line, .connections-stone")).toBeNull();
+    expect(inBar("Back to connections")).toBeInTheDocument();
+    fireEvent.click(back());
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Jetty repairs"));
+    expect(document.querySelectorAll(".connections-line")).toHaveLength(2);
+    fireEvent.click(forward());
+    await waitFor(() => expect(room()).toBe("stone"));
+    fireEvent.click(inBar("Back to connections"));
+    await waitFor(() => expect(document.activeElement).toHaveTextContent("Jetty repairs"));
+    fireEvent.click(back());
+    await waitFor(() => expect(row(WALK)).toHaveFocus());
+  });
+
   it("comes back with Back from where the person went", async () => {
     await atYear();
     await open();
@@ -317,7 +346,8 @@ describe("whose the keys are", () => {
     await settle();
     expect(light()).toBe(was);
     expect(room()).toBe("stone");
-    expect(document.querySelector(".journey-water-inspector")).toBeNull();
+    // The press on the file opened it (D-111), and `i` was the file's.
+    expect(document.querySelector(".journey-water-inspector")).not.toBeNull();
     const parent = document.querySelector('[data-place="parent"] [data-stone-button]');
     act(() => (parent as HTMLElement).focus());
     fireEvent.keyDown(parent as Element, { key: "l" });

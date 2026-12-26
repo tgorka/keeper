@@ -3,8 +3,9 @@
 keeper's current macOS release path builds an Apple-Silicon (`aarch64-apple-darwin`)
 app and dmg on hesperia with an identity-based Apple Development signature. It is
 **not Developer-ID-signed or notarized**: this project does not have the paid Apple
-Developer Program credentials (D-1). `scripts/release-macos.sh` signs the updater
-payload separately and uploads the app artifacts. The tag-triggered
+Developer Program credentials (D-1). `scripts/release-macos.sh` puts the app and
+the updater payload into the release's draft, and the owner signs and publishes it
+with `scripts/sign-release.py`. The tag-triggered
 `.github/workflows/release.yml` still attempts the Developer ID/notarized path,
 but its credential gate fails here. keeper-agentd is no longer built here: it
 lives in keeper-hq (Story 104.1), so the release carries no Linux agent host.
@@ -49,50 +50,75 @@ and **verifies it against a committed minisign public key before installing**. T
 lives in `src-tauri/crates/keeper/tauri.conf.json` under `plugins.updater.pubkey`, so it is baked
 into every build; the matching private key signs the updater artifacts at release time.
 
-**The private key lives in 1Password** — `op://tg/keeper-updater-signing-key` — with the password
-in the item's `password` field and the public half beside it. Read it with:
+**Whoever holds that private key decides what installed apps become**, usually by the next morning and
+with nobody clicking anything. So it is the owner's alone: an SSH key (Ed25519) named `keeper-updater` in
+the owner's own 1Password vault. It never leaves 1Password, not even to sign: 1Password's SSH agent signs,
+on Linux and on macOS. No CI job and no build script can reach it, and nothing in this repository reads it.
+
+**Set 1Password to ask every time** (*Settings → Developer → SSH agent → Ask for approval*). Its default
+asks once for each app and then lets every program in that app sign for hours; an agent in the next tab of
+the same terminal is such a program. The script stops when 1Password signs faster than a person can answer.
+A release is **exactly two** questions, and 1Password never says what it signs: refuse a third one, and any
+about this key that comes while the script is not running. The setting holds for every SSH key on that
+machine, so git and ssh ask too; it can go back afterwards.
+
+`scripts/sign-release.py` is what the owner runs, **from a checkout of their own that nobody else writes to**:
 
 ```sh
-op read --no-newline "op://tg/keeper-updater-signing-key/credential"
+scripts/sign-release.py try       # signs a line of text: does signing work on this machine?
+scripts/sign-release.py key       # the public half, for plugins.updater.pubkey
+scripts/sign-release.py v0.15.0   # shows the release, asks, signs, publishes
 ```
 
-> **This used to say the key must exist only in GitHub secrets, and that rule broke the updater.**
-> A key nobody can read is a key nobody can use: when CI stopped being able to run (see the Apple
-> gate below), the only copy of the signing key sat in a write-only secret, so no release could
-> carry `latest.json` and every install's Update button failed with *"Could not fetch a valid
-> release JSON from the remote"*. The key was rotated on 2026-08-05 (new fingerprint
-> `F73E48FF43358CDF`) precisely because the old one was unrecoverable. A secret you cannot read is
-> also a secret you cannot rotate, audit, or hand to a second maintainer.
->
-> Rotating the keypair invalidates every **already installed** build, because the old public key is
-> compiled into it: those copies must be replaced by hand once, from the dmg. After that the channel
-> works again.
+It shows the version, the tag's commit, the changes since the last release and the checksums, and signs
+only after the owner has typed the version. It believes no release that a key of the owner's has not
+signed; while the last one is signed with the key before this one, it counts the changes from
+v0.14.3, so whoever may publish cannot shorten the list. It stops when the tag's commit is not on
+`main`, when the app in the draft is another version, names another commit or a changed tree, or
+carries another key than its tree says, when the release would teach apps a key that is not the owner's, when
+the draft is already public or not newer, and when anything in the draft changed while the owner looked.
 
-| Secret | What it is |
-| --- | --- |
-| `TAURI_SIGNING_PRIVATE_KEY` | The minisign **private key** string. Mirrored into GitHub secrets so CI can sign if it is ever able to build; the readable copy is the 1Password item above. |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | The password protecting that private key. |
+It signs no archive that somebody else has packed: it reads the app out of the draft's archive, looks at it,
+packs the same files anew and signs that. Python and the updater can be made to read two different apps
+from one odd archive, and there is no end to the ways. So the archive in the published release is not byte
+for byte the one `release-macos.sh` made; the script shows both checksums.
 
-**To rotate the keypair (only when it has leaked, or when the current one is unrecoverable):**
+**What the owner's yes does not cover:**
 
-```sh
-bunx tauri signer generate --ci -p "<password>" -w /tmp/keeper-updater.key
-```
+- that the app was really built from the commit it names, or checks updates with the shown key alone. Both
+  are looked for in the program as text, which catches a wrong build and not a dishonest one. Only a second
+  build from the commit would;
+- taking a signature back: once made, it is good for that app for as long as apps know the key;
+- the dmg, `keeper-cli` and the Linux archive: only the app that updates itself is signed;
+- going back: whoever may change releases can offer apps an older signed version under a newer number;
+- a program that runs as the same user and changes `gh`, `op` or 1Password's agent settings. Sign from an
+  account in which no agent has a shell, when there is one.
 
-1. Put the printed **public key** into `plugins.updater.pubkey` in
-   `src-tauri/crates/keeper/tauri.conf.json` and commit it.
-2. Store the **private key** and its password in the 1Password item, and mirror both into the
-   GitHub secrets (`gh secret set`).
-3. Delete the local key file. Then cut a release and **install it by hand once on every machine** —
-   older builds cannot verify the new key.
+**To change the key.** Installed apps check with the key that was baked into them, so the change needs one
+release in between:
+
+1. In 1Password make a new SSH key, Ed25519, named `keeper-updater`, in the owner's own vault; turn on
+   *Settings → Developer → Use the SSH agent* and *Ask for approval: every time*.
+   `scripts/sign-release.py try` must show the fingerprint that 1Password shows at the item, and ask twice.
+   `scripts/sign-release.py key` prints the line for `plugins.updater.pubkey` in
+   `src-tauri/crates/keeper/tauri.conf.json`. Merge it.
+2. Cut the next release as always. `sign-release.py` sees that installed apps still know the old key, says
+   `NEW KEY` and signs this one with the old key. For the first change it reads the item
+   `keeper-updater-signing-key` in the owner's vault, in memory only. Use Linux for this one: Apple's Python
+   may lack what opens it.
+3. Every later release is signed with the new key. An app that missed the release in between cannot update
+   itself any more and needs the dmg once. Then delete the old key.
+
+If the old key is lost, step 2 is impossible, and every installed copy needs the dmg once. That happened on
+2026-08-05, when the only copy was a write-only GitHub secret.
 
 **Producing a release, today.** `bun run release:macos v<version>` on the Mac, in a **GUI session**
 — Terminal.app, not a bare ssh shell. Two steps read the login keychain and a non-GUI session
 cannot: `codesign` fails with `errSecInternalComponent`, and `gh`, whose token lives in the keyring,
-fails with `401 Unauthorized`. The script builds signed via `build-macos-signed.sh`, packs the
-`.app` as the updater payload, signs it with the key from 1Password, composes `latest.json` and
-uploads all four assets. Its final fetch checks that `/releases/latest/` still answers; while the
-new release is a draft this is the **previous** version, not proof the new update is live.
+fails with `401 Unauthorized`. The script builds via `build-macos-signed.sh` (Apple's
+signature), packs the `.app` as the updater payload and uploads it with the dmg into the release's
+**draft**, without the updater's signature. The owner's `scripts/sign-release.py v<version>` adds the
+`.sig` and `latest.json` and publishes.
 
 **Driving it from the Linux box.** First merge the four-file version bump and tag
 that exact main commit. The Mac build reads the login keychain, so dispatch it into
@@ -113,13 +139,12 @@ with keeper-agentd (104.1) — so create it by hand right after pushing the tag
 (`gh release create v0.10.4 --draft --verify-tag`; `--verify-tag` needs the
 tag on the remote, so the push comes first). The tag build's Linux-side job
 waits for that draft and attaches `keeper-cli` to it; the Mac
-script uploads the app into it later and fails when there is none. A release
-published before its `latest.json` is attached can temporarily break the
-updater endpoint. The script names the repository explicitly because the
+script uploads the app into it later and fails when there is none. **Never publish
+a draft by hand:** without its signature and `latest.json` every installed app gets
+an error, and `sign-release.py` publishes it once it is signed. The script names the repository explicitly because the
 synced copy has no `.git`.
 For the historical key rotation and manually reinstalled copies, see the
-v0.6.5 release history. CI could produce updater artifacts itself if it had
-the Apple signing and notarization material.
+v0.6.5 release history.
 
 ## How the workflow maps secrets to Tauri env
 
@@ -258,14 +283,14 @@ build; a value that is not a sha is ignored with a warning rather than believed.
    [companion.md](companion.md)).
 4. Sync the same tree to hesperia (as above), build and upload the app through
    `release-macos.sh v0.10.4` in its GUI session, and check the actual app,
-   updater archive, signature and dmg. Record the manual
+   updater archive and dmg. Record the manual
    macOS gate evidence; the failed CI job is not evidence of a notarized app.
 5. Review the egress diff, release notes, artifact inventory and the
-   [credential gates](#observability-and-credential-release-gates) before
-   publishing the draft. Publish only once `latest.json` exists, then fetch
-   the unauthenticated `/releases/latest/download/latest.json` endpoint and
-   verify that its version, URL and signing key ID match the built artifact.
-   A missing app asset blocks publication.
+   [credential gates](#observability-and-credential-release-gates). Then **ask the
+   owner**, who signs and publishes it with `scripts/sign-release.py v0.10.4`. No agent
+   does this step or publishes a draft in another way.
+6. Fetch the unauthenticated `/releases/latest/download/latest.json` endpoint and
+   verify that its version and URL match the release.
 
    > **Auto-updates require the release to be published, not left as a draft.** The
    > updater endpoint is `.../releases/latest/download/latest.json`, and GitHub's
@@ -365,7 +390,7 @@ the compile-only iOS job is not a shipped-bundle credential check.
 
 Before publishing:
 
-- [ ] App dmg, updater archive, signature, and `latest.json` are uploaded and
+- [ ] App dmg and updater archive are uploaded (`sign-release.py` adds the signature and `latest.json`) and
   verified from their **downloaded, unpacked** contents. The local build is
   identity-signed but not notarized; record that distinction explicitly.
 - [ ] The `keeper-cli` job of the tag's run attached its asset and `.sha256`

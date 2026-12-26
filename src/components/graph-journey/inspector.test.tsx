@@ -80,7 +80,6 @@ async function allProperties() {
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
   await allProperties();
 }
@@ -161,7 +160,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
       growRiver.say(RIVER_IDS.harborWalk, { model });
       await at2026();
       fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
       await waitFor(() => expect(panel()).toHaveTextContent("Fog over the pier"));
       expect(panel().dataset.expanded).not.toBe("true");
       expect(marks()).toBe(count);
@@ -196,6 +194,86 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     await waitFor(() => expect(within(panel()).getByText("2026")).toBeInTheDocument());
   });
 
+  it("says when a file and a folder were made and changed, folded and whole (map-ways E01-REQ-14)", async () => {
+    rig();
+    const told = (name: string, whole: boolean) => {
+      const row = panel().querySelector(whole ? `[data-field="${name}"]` : `[data-fact="${name}"]`);
+      return row?.textContent;
+    };
+    const day = String.raw`\d{1,2} [A-Z][a-z]{2} \d{4}`;
+    const moment = day + String.raw`, \d{2}:\d{2}`;
+    await at2026();
+    // Harbor walk, changed today by the person, and the folder it lies in.
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(told("created", false)).toBeDefined());
+    const walk = [
+      // Whose a change of the file itself was is not known on a device.
+      new RegExp(`^Created${moment}1 week ago$`),
+      new RegExp(`^Modified${moment}(just now|\\d+ (minute|hour)s? ago) · by you$`),
+    ];
+    expect(told("created", false)).toMatch(new RegExp(`^Created${day}1 week ago$`));
+    expect(told("modified", false)).toMatch(
+      new RegExp(`^Modified${day}(just now|[0-9]+ (minute|hour)s? ago)$`),
+    );
+    // The date the document says of itself stays what it is.
+    expect(within(panel()).getByText("Date")).toBeInTheDocument();
+    expect(within(panel()).getByText("18 Dec 2026")).toBeInTheDocument();
+    await allProperties();
+    expect(told("created", true)).toMatch(walk[0]);
+    expect(told("modified", true)).toMatch(walk[1]);
+    expect(within(field("date")).getByText("18 Dec 2026")).toBeInTheDocument();
+
+    fireEvent.click(button(RIVER_IDS.y2026));
+    await waitFor(() => expect(within(field("type")).getByText("Collection")).toBeInTheDocument());
+    const folder = [
+      new RegExp(`^Created${moment}1 year ago · by you$`),
+      new RegExp(`^Modified${moment}.+ · by another person$`),
+    ];
+    expect(told("created", true)).toMatch(folder[0]);
+    expect(told("modified", true)).toMatch(folder[1]);
+    fireEvent.click(screen.getByTestId("journey-inspector-toggle"));
+    expect(told("created", false)).toMatch(new RegExp(`^Created${day}1 year ago$`));
+    expect(told("modified", false)).toMatch(new RegExp(`^Modified${day}(yesterday|.+ ago)$`));
+  });
+
+  it("says that the dates of a file whose row is not here are not known here (E01-REQ-13)", async () => {
+    rig();
+    await at2026();
+    fireEvent.click(rowOf("f-2026-3"));
+    await within(panel()).findByText("Jetty repairs");
+    expect(within(panel()).getAllByText("Not known here")).toHaveLength(2);
+    expect(within(panel()).getByRole("button", { name: "Copy where it leads" })).toBeEnabled();
+    await allProperties();
+    await waitFor(() => expect(within(panel()).getByText("Jetty repairs")).toBeInTheDocument());
+    expect(field("created")).toHaveTextContent(/^CreatedNot known here$/);
+    expect(field("modified")).toHaveTextContent(/^ModifiedNot known here$/);
+  });
+
+  it("has a fixture whose document says its own date, as keeper answers it (E01-REQ-10)", () => {
+    const said = (value: string) =>
+      growRiver.file(RIVER_IDS.y2026, `f-${value}`, "Tide tables", undefined, {
+        properties: { "keeper:created_at": value },
+      });
+    const times = (id: string) => viewNode({ node: id, target: TARGET }).times;
+    const own = times(said("2019-05-04T08:00:00Z"));
+    expect(own?.created_ms).toBe(Date.UTC(2019, 4, 4, 8));
+    expect(own?.created_by).toBeUndefined();
+    expect(times(said("no date"))?.created_ms).toBeGreaterThan(Date.UTC(2019, 4, 4, 8));
+  });
+
+  it("says that the dates of an older keeper's node are not known here", async () => {
+    rig({
+      answer: (operation, input) => {
+        if (operation !== "graph.view_node") return undefined;
+        const { times: _, ...older } = viewNode(input as ViewNode);
+        return older satisfies GraphViewNodeOutput;
+      },
+    });
+    await inspectHarborWalk();
+    expect(field("created")).toHaveTextContent(/^CreatedNot known here$/);
+    expect(field("modified")).toHaveTextContent(/^ModifiedNot known here$/);
+  });
+
   it("says why a read failed with Retry, and that a node is gone, keeping the breadcrumb (INV-14)", async () => {
     let failing = true;
     let gone = false;
@@ -222,7 +300,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("The drive's replica could not be read.");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
@@ -263,7 +340,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
     await allProperties();
     expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
@@ -287,6 +363,7 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
   it("saves one graph.edit per field, shows the values at once and syncing until accepted", async () => {
     const t = rig();
     await inspectHarborWalk();
+    const changed = field("modified").textContent;
     await editStatusAndTag();
     // Parent, Type, Date and Source stay locked while editing.
     expect(within(field("parent")).getByRole("img", { name: "Locked" })).toBeInTheDocument();
@@ -317,6 +394,8 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
       ).toHaveLength(2),
     );
     expect(within(panel()).getByText("Saved on this device · syncing")).toBeInTheDocument();
+    // What waits on this device moves no date (D-110).
+    expect(field("modified")).toHaveTextContent(changed ?? "");
 
     act(() => {
       t.accept();
@@ -326,6 +405,7 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     );
     expect(within(field("status")).getByText("Reviewed")).toBeInTheDocument();
     expect(within(field("tags")).getByText("#field")).toBeInTheDocument();
+    expect(field("modified")).toHaveTextContent(/just now · by you$/);
     expect(rowOf(RIVER_IDS.harborWalk)).toHaveAttribute("aria-current", "true");
   });
 
@@ -718,7 +798,6 @@ describe("review fixes", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("no such operation, domain or entity");
     expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();

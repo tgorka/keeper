@@ -1880,6 +1880,12 @@
   :is(.journey-row-icon, time) {
   display: none;
 }
+/* One line still: the mark before the name, both in the middle. */
+.journey-plane :is([data-place="right"], [data-place="source"])
+  .journey-row:has(> .journey-reference) {
+  grid-template-columns: auto minmax(0, auto);
+  justify-content: center;
+}
 
 @container (max-width: 1020px) {
   .journey-plane .journey-pill {
@@ -2640,6 +2646,83 @@
   }
 }
 
+/* ── What a node stands for (reference.tsx) ──────────────────────────────────────────────── */
+
+/* A small quiet mark. It is written after the name, to be said after it, and drawn beside the icon. */
+.journey-reference {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  order: -1;
+  width: 0.85em;
+  height: 0.85em;
+  color: color-mix(in srgb, currentColor 74%, transparent);
+}
+
+.journey-reference > svg {
+  width: 100%;
+  height: 100%;
+}
+
+.journey-face-row-icon:has(~ .journey-reference),
+.journey-row-icon:first-child:has(~ .journey-reference),
+.journey-kind:has(~ .journey-reference) {
+  order: -2;
+}
+
+/* The room of a row is its name's. */
+:is(.journey-face-pick, .journey-answer-thing) > .journey-reference {
+  margin-left: -0.3em;
+}
+
+.journey-row:has(> .journey-reference) {
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+}
+
+.journey-face-title-row > .journey-reference {
+  align-self: center;
+  width: clamp(13px, 2.9cqw, 18px);
+  height: clamp(13px, 2.9cqw, 18px);
+}
+
+.journey-reference-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  min-width: 0;
+  color: var(--water-mist);
+  font-size: 12px;
+}
+
+.journey-reference-words {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--journey-ink);
+}
+
+.journey-reference-line svg {
+  width: 14px;
+  height: 14px;
+}
+
+.journey-reference-place {
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.journey-reference-configures {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ── Riverlight right-click context menu (0.14.2 E04-REQ-08) ─────────────────────────────── */
 
 .journey-context-menu {
@@ -2711,6 +2794,11 @@
   margin-top: 2px;
   font-size: 11.5px;
   line-height: 1.4;
+}
+
+.journey-context-end {
+  display: inline-flex;
+  flex-shrink: 0;
 }
 
 .journey-context-shortcut {
@@ -3017,6 +3105,7 @@
 
 .journey-water-head-actions {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
@@ -3090,7 +3179,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin: 0 0 0 30px;
+  margin: 0;
   color: var(--water-mist);
   font-size: 12px;
   min-width: 0;
@@ -3394,6 +3483,88 @@
   gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--water-rule);
+}
+
+/* A file opens the summary on every click. Keep both dates beside the other facts so
+   the list on the writing stone still has room for ten rows at the owner's window size. */
+@container (min-width: 961px) {
+  .journey-node-summary {
+    grid-template-columns: minmax(0, 1.35fr) minmax(428px, 1.85fr) minmax(0, 1fr);
+  }
+
+  .journey-node-summary .journey-water-identity {
+    gap: 2px;
+  }
+
+  .journey-water-context {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .journey-node-summary .journey-water-facts {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .journey-node-summary [data-fact] {
+    grid-row: 1 / 3;
+  }
+
+  .journey-node-summary [data-fact="created"] {
+    grid-column: 3;
+  }
+
+  .journey-node-summary [data-fact="modified"] {
+    grid-column: 4;
+  }
+
+  .journey-node-summary .journey-reference-line {
+    gap: 0 8px;
+  }
+
+  .journey-node-summary .journey-reference-place {
+    order: 1;
+    display: flex;
+    flex-basis: 100%;
+    white-space: nowrap;
+  }
+
+  .journey-node-summary .journey-reference-place > :first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .journey-node-summary .journey-reference-place > :last-child {
+    display: flex;
+    flex: none;
+    justify-content: flex-end;
+    max-width: 50%;
+    overflow: hidden;
+  }
+
+  .journey-node-summary .journey-reference-configures {
+    flex: 1 1 0;
+  }
+
+  /* Two rows of tags fit beside the dates. Keep further tags in reach. */
+  .journey-node-summary .journey-water-tags {
+    max-height: 49px;
+    overflow: auto;
+  }
+
+  .journey-node-summary .journey-water-detail:has(.journey-water-related) .journey-water-prose {
+    -webkit-line-clamp: 2;
+  }
+
+  .journey-node-summary .journey-water-related {
+    max-width: 100%;
+    white-space: nowrap;
+  }
+
+  .journey-node-summary .journey-water-related strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 
 @container (max-width: 960px) {

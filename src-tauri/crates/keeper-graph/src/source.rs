@@ -112,6 +112,7 @@ fn ledger_of<'r>(domain: &str, rows: &'r [Map<String, Value>]) -> Option<&'r Map
 
 /// Whether `domain`'s history is still on its way to this device, so that some
 /// of its events may not be here yet.
+#[cfg(any(test, feature = "module"))]
 pub(crate) fn ledger_coming(domain: &str, rows: &[Map<String, Value>]) -> bool {
     ledger_of(domain, rows).is_some() && checkpoint_of(domain, rows).scope == ScopeState::Pending
 }

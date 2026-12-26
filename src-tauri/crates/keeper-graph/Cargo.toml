@@ -37,6 +37,8 @@ keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 keeper-cypher = { path = "../keeper-cypher", optional = true }
 # `graph.watch`'s stream (journey story 1.2), behind `module` only.
 futures-core = { workspace = true, optional = true }
+# The date a document says it was made (`times.rs`), behind `module` only.
+chrono = { workspace = true, optional = true }
 
 # Graph worker launch checks (110.5, OD-A delta §4.4): P6c's soft stack
 # limit, the spawning thread's `no_new_privs`, the page and signal-frame
@@ -58,7 +60,7 @@ human-reads = []
 # The graph as a module of keeper's runtime (story 123.2): handlers bound to
 # `keeper-graph-api`'s operations, each given only the facade its class
 # allows. Off by default; it never implies `human-reads`.
-module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "dep:keeper-settings-api", "dep:keeper-link-api", "dep:keeper-runtime-api", "dep:futures-core"]
+module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "dep:keeper-settings-api", "dep:keeper-link-api", "dep:keeper-runtime-api", "dep:futures-core", "dep:chrono"]
 
 [dev-dependencies]
 # `graph.export` over the format it is really composed with (`okf_files.rs` of

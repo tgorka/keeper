@@ -2,6 +2,7 @@
 import type { GraphInspectorPropertyVm } from "./GraphInspectorPropertyVm";
 import type { GraphLocatorVm } from "./GraphLocatorVm";
 import type { GraphNodeTextVm } from "./GraphNodeTextVm";
+import type { GraphNodeTimesVm } from "./GraphNodeTimesVm";
 import type { GraphRiverLinkVm } from "./GraphRiverLinkVm";
 import type { GraphRiverNodeVm } from "./GraphRiverNodeVm";
 import type { GraphStoneViewVm } from "./GraphStoneViewVm";
@@ -30,6 +31,11 @@ lifecycle: string,
  */
 node_revision: string | null, 
 /**
+ * When it was made and last changed. Absent from an older keeper, and on
+ * a node only an edit waiting to sync creates.
+ */
+times?: GraphNodeTimesVm, 
+/**
  * The collection holding it, when one does.
  */
 parent: GraphRiverNodeVm | null, properties: Array<GraphInspectorPropertyVm>, tags: Array<string>, 
@@ -51,6 +57,10 @@ variants?: Array<GraphRiverNodeVm>,
  * The main file it is a variant of, while there is one.
  */
 variant_of?: GraphRiverNodeVm, 
+/**
+ * What it configures (`keeper:configures`), by title, at most a hundred.
+ */
+configures?: Array<GraphRiverNodeVm>, 
 /**
  * Whether a variant of it can be made: it stands for a file, in a drive
  * that knows variants.

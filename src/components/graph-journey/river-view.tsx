@@ -8,7 +8,7 @@
  *
  * The map has the whole view: no bar above or below it. The breadcrumb, the search bar and Options
  * float over its top edge, everything else is in Options or on the stones, and the Inspector rises
- * from the water only when asked for (`I`, Options, Inspect).
+ * from the water when a file is pressed (`file-press.ts`) or when asked for (`I`, Options, Inspect).
  *
  * The bar searches every drive on the map (epic-journey-search; `use-search.ts`). While an answer
  * stands, the search stone is in the river, the current stone waits on the left bank and nobody has
@@ -34,31 +34,7 @@ import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
 import "./places/keep-search.css";
-import {
-  AppWindow,
-  BookOpen,
-  Copy,
-  FilePlus,
-  Files,
-  FolderOpen,
-  FolderPlus,
-  Globe,
-  Info,
-  Link2,
-  ListFilter,
-  MapPin,
-  MessageCircle,
-  MoreHorizontal,
-  Package,
-  Pencil,
-  Pin as PinIcon,
-  PinOff,
-  ScrollText,
-  Search,
-  Sparkles,
-  Sun,
-  Trash2,
-} from "lucide-react";
+import { MoreHorizontal, Sun } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -116,14 +92,11 @@ import {
   type SearchHit,
 } from "./atlas";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
-import {
-  menuPoint,
-  type RiverMenuEntry,
-  type RiverMenuState,
-  wantsNativeContextMenu,
-} from "./context-menu";
+import type { LinkPosition } from "./connections";
+import { menuPoint, type RiverMenuEntry, wantsNativeContextMenu } from "./context-menu";
 import { useDriveIcons } from "./drive-icons";
-import { type DriveLook, DriveLookContext, DriveMark } from "./drive-marks";
+import { type DriveLook, DriveLookContext } from "./drive-marks";
+import { useFilePress } from "./file-press";
 import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
@@ -147,11 +120,20 @@ import {
   stoneOfRow,
   useSearchChordLabel,
 } from "./layout";
+import type { MapMenuState } from "./map-menu";
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
-import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
+import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
 import { Pager } from "./pager";
-import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
+import type {
+  Opened,
+  Pin,
+  PlaceFace,
+  PlacesDoc,
+  PlaceTarget,
+  PlaceVm,
+  SavedSearch,
+} from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
 import { FreshSwitch, useFreshHits } from "./places/fresh-hits";
 import { PlaceGlyph } from "./places/icons";
@@ -169,8 +151,10 @@ import {
 } from "./places/kept-search";
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
-import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
-import type { Here } from "./places/pins";
+import { askingFirst, PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
+import { PinnedLine } from "./places/pinned-line";
+import { flagOf, type Here, pinKey } from "./places/pins";
+import type { PinActs } from "./places/pins-stone";
 import type { KeptPlace } from "./places/place-stone";
 import {
   nodesOn,
@@ -181,12 +165,13 @@ import {
 } from "./places/relation-of";
 import { placesLayout } from "./places/slots";
 import { type FlagTie, flagEnd, tieEdges } from "./places/ties";
-import { flagTies, type Pinning, SLOT_NAMES, usePinning, usePlaces } from "./places/use-places";
+import { flagTies, type Pinning, usePinning, usePlaces } from "./places/use-places";
 import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
   BUNDLE_DIALOG,
+  CONNECTIONS,
   CONVERSATION_CHAT_DIALOG,
   came,
   FEATURE_STONE,
@@ -198,6 +183,7 @@ import {
   RELATION_NOTE,
   RIVER_MENU,
   RULES_DIALOG,
+  SAVED_INSPECTOR,
   SEARCH_ANSWER,
   SOURCE_OPENER,
   TOPIC_DIALOG,
@@ -205,6 +191,7 @@ import {
   usePressed,
   VARIANT_ENTRIES,
   WATER_INSPECTOR,
+  WAYS_BACK,
 } from "./pressed";
 import {
   containsEdge,
@@ -235,7 +222,7 @@ import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from ".
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 import { writingBounds, writingLayout } from "./writing-layout";
-import { LaterWritingPreview } from "./writing-preview-later";
+import { LaterWritingPreview, useRowLinks } from "./writing-preview-later";
 import { WritingStone } from "./writing-stone";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -316,7 +303,7 @@ interface MapProps {
   selectedRow: string | null;
   onActivate(id: string, place: StonePlace): void;
   onSelectRow(id: string, stone: string, node?: GraphRiverNodeVm): void;
-  onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): void;
+  onOpenRow(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[], mode?: FileOpenMode): void;
   onAllEntries(stone: GraphRiverStoneVm): void;
   onStoneContextMenu(
     event: MouseEvent<HTMLElement>,
@@ -396,6 +383,7 @@ const neighbourId = (at: number): string => `${PLACE_STONE}:${at}`;
 
 /** What the map needs of the places (epic-journey-places): the flags, and a feature's own stone. */
 interface PlacesProps {
+  pins?: PlaceVm;
   flags: readonly (Flag | null)[];
   ties: readonly FlagTie[];
   onFlag(slot: number): void;
@@ -448,6 +436,11 @@ function JourneyMap(
     FoundProps &
     PlacesProps & {
       atlas: Atlas | null;
+      connections: ReturnType<typeof CONNECTIONS.get>;
+      subject: Selection | null;
+      onLinks(hit: FinderHit): void;
+      onVisit(hit: FinderHit): void;
+      onPosition(position: LinkPosition): void;
       onSelectionRows?: (rows: SelectionRow[]) => void;
       ambience: Ambience;
       finder: Finder;
@@ -542,6 +535,7 @@ function JourneyMap(
     found === null && place === null && frame.stones.some(({ role }) => role === "source");
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
+  const showPins = props.pins !== undefined;
   const writing = useMemo(
     () =>
       measured &&
@@ -550,8 +544,9 @@ function JourneyMap(
         id,
         bottomReserve,
         filled.split(",").map((up) => up === "true"),
+        showPins,
       ),
-    [measured, id, bottomReserve, filled],
+    [measured, id, bottomReserve, filled, showPins],
   );
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
@@ -560,6 +555,11 @@ function JourneyMap(
     onFace({ face: faceRect(writing.river, true, bottomReserve > 0), rock: writing.river });
     return () => onFace(null);
   }, [filed, writing, bottomReserve, onFace]);
+  const { connections: Connections, subject } = props;
+  const subjectNode = subject?.node;
+  const connected = browsing && !filed && subject?.connections;
+  const counts = useRowLinks(browsing && !filed && !connected ? atlas : null, finder.results);
+  const links = counts?.button;
   /** The open conversation stands where the preview and the neighbours do. */
   const talking = writing !== null && props.talkOpen;
   const { flags: flagBoxes, room } = useMemo(
@@ -1161,6 +1161,8 @@ function JourneyMap(
         measure={measure}
         cutout={landscape.recordsCutout}
         root={depth === 1}
+        linksUnavailable={counts?.unavailable}
+        links={links && ((hit) => links(hit, props.onLinks))}
         reading={browsing}
         previewRow={previewNode?.id}
         hasChildren={hasChildren}
@@ -1273,6 +1275,35 @@ function JourneyMap(
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
         <WritingStone
+          replace={
+            connected && writing && atlas && subjectNode && Connections
+              ? (draw) => (
+                  <Connections
+                    key={subject.id}
+                    atlas={atlas}
+                    file={subjectNode}
+                    revision={frame.revision}
+                    cutout={landscape.recordsCutout}
+                    layout={writing}
+                    talking={talking}
+                    position={connected}
+                    onPosition={props.onPosition}
+                    onBack={props.onCameFrom}
+                    onVisit={props.onVisit}
+                    onMenu={(event) =>
+                      onRowContextMenu(event, subjectNode, subject.holder ?? frame.focus)
+                    }
+                    onOpen={
+                      subjectNode.source !== undefined || windowsOpen !== false
+                        ? () => onOpenRow(subjectNode, subject.path, "inside")
+                        : undefined
+                    }
+                  >
+                    {draw}
+                  </Connections>
+                )
+              : undefined
+          }
           face={placed.filter((p) => p.place === "river").map(renderStone)}
           upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
           side={
@@ -1284,6 +1315,7 @@ function JourneyMap(
                     key={previewNode.id}
                     node={previewNode}
                     hit={previewHit}
+                    links={previewHit && links?.(previewHit, props.onLinks, true)}
                     stone={previewStone}
                     bounds={writing.side}
                     canOpen={
@@ -1362,6 +1394,16 @@ function JourneyMap(
               <PlaceFlags
                 flags={flags}
                 boxes={flagBoxes}
+                pins={
+                  writing?.pins && props.pins
+                    ? {
+                        place: props.pins,
+                        box: writing.pins,
+                        here: place?.id === PINS_PLACE,
+                        go: () => props.onNeighbour({ to: "place", id: PINS_PLACE }),
+                      }
+                    : undefined
+                }
                 motion={ambience.motion}
                 onGo={props.onFlag}
                 onReading={props.onFlagReading}
@@ -1413,7 +1455,8 @@ function JourneyMap(
             />
           </div>
         )}
-        {!talking &&
+        {!connected &&
+          !talking &&
           (!sources || !writing) &&
           effectiveBank !== undefined &&
           effectiveBank.total > 0 &&
@@ -1545,6 +1588,7 @@ function siblings(map: HTMLElement, target: HTMLElement, frame: GraphRiverOutput
 
 /** The row the person selected: its node when known, and the stone (collection) it was picked in. */
 interface Selection {
+  connections?: LinkPosition;
   id: string;
   holder: string | null;
   node: GraphRiverNodeVm | null;
@@ -1567,6 +1611,15 @@ const rowAt = (el: Element | null): HTMLElement | null =>
   el?.closest<HTMLElement>("[data-row]") ??
   el?.closest(".journey-face-row, td")?.querySelector<HTMLElement>("[data-row]") ??
   null;
+
+/** Why a link leads nowhere now. */
+const ASTRAY = {
+  gone: "This is gone from the drive.",
+  away: "The drive it is in is not on this device.",
+  failed: "keeper could not find this just now.",
+};
+/** A row of a feature's stone, by its id. */
+const placeRowOf = (id: string | null) => `[data-place-row="${CSS.escape(id ?? "")}"]`;
 
 /** The name of the Options menu. */
 const OPTIONS = "Map options";
@@ -1737,7 +1790,7 @@ export default function RiverView({
     (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
-  const [contextMenu, setContextMenu] = useState<RiverMenuState | null>(null);
+  const [contextMenu, setContextMenu] = useState<MapMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
     refuse: (sentence) => setRefusal(sentence),
@@ -1951,7 +2004,8 @@ export default function RiverView({
           const cell = at === undefined ? null : `${row}[data-at="${at}"]`;
           // Read again since, it may stand in another cell: then the first that has it.
           const there = cell !== null && mapRef.current?.querySelector(cell) != null;
-          focusAfter.current = (there ? cell : row) ?? stoneButton(frame.focus);
+          const home = standing ? FOUND_STONE : onPlace === null ? null : RIVER_HOME;
+          focusAfter.current = (there ? cell : row) ?? home ?? stoneButton(frame.focus);
         }
       }
     } else if (!inspectorOpen && !mapRef.current?.contains(document.activeElement)) {
@@ -2200,19 +2254,17 @@ export default function RiverView({
     [atlas, focusedId, onPlace, keptHere?.id, selectedLink, selectedId, standing],
   );
 
-  const pinningNow = useRef<{
-    takeDown(slot: number): void;
-    flag(slot: number): void;
-    put(what: Pinning): void;
-  } | null>(null);
+  const pinningNow = useRef<PinActs | null>(null);
   const { light, setLight, motion, toggleMotion } = ambience;
   const { recent } = search;
   const askNow = useRef<(question: SearchQuestion) => void>(() => {});
   const forgetSearch = useMemo(
     () =>
       askingFirst(
-        (id) =>
-          port?.doc.get()?.pins.some((pin) => pin?.kind === "search" && pin.id === id) ?? false,
+        (id) => {
+          const { pins = [], more = [] } = port?.doc.get() ?? {};
+          return [...pins, ...more].some((pin) => pin?.kind === "search" && pin.id === id);
+        },
         async (id) => {
           await port?.change({ kind: "forgetSearch", id });
           return null;
@@ -2220,55 +2272,37 @@ export default function RiverView({
       ),
     [port],
   );
+  // Nobody asked for it, so its failure is the log's.
+  const waysBack = usePressed(WAYS_BACK, frame !== null, { refuse: NEVER });
+  /** The stone of the kept history, once it is here and where one is kept. */
+  const [history, setHistory] = useState<readonly PlaceVm[]>([]);
+  /** Writes down a file that is opened. */
+  const fileOpened = useRef<((node: GraphRiverNodeVm) => void) | null>(null);
   const own = useCallback(
-    (
-      feeds: readonly PlaceVm[],
-      doc: { pins: readonly (Pin | null)[]; searches: readonly SavedSearch[] },
-      flags: readonly (Flag | null)[],
-    ): readonly PlaceVm[] => {
+    (feeds: readonly PlaceVm[], doc: PlacesDoc, pinned: PlaceFace | null): readonly PlaceVm[] => {
+      // The pins stand on their stone once it came; what stands on the other two came with it.
+      const stone = pinned === null ? null : FEATURE_STONE.get();
+      const asked = {
+        searches: doc.searches,
+        answers,
+        commands: doc.commands,
+        recent,
+        keep: async (question: SearchQuestion) => {
+          await port?.change({ kind: "keepSearch", search: newSearch(question) });
+          return null;
+        },
+        forget: forgetSearch,
+        open: (question: SearchQuestion) => askNow.current(question),
+      };
       const searches =
         port === undefined
           ? []
-          : [
-              searchesPlace({
-                searches: doc.searches,
-                answers,
-                recent,
-                keep: async (question) => {
-                  await port.change({ kind: "keepSearch", search: newSearch(question) });
-                  return null;
-                },
-                forget: forgetSearch,
-                open: (question) => askNow.current(question),
-              }),
-            ];
-      const pins =
-        port === undefined
-          ? null
-          : pinsPlace({
-              flags,
-              pins: [...doc.pins],
-              places: [...feeds, ...searches],
-              pin: ({ id, title }) =>
-                pinningNow.current?.put({ pin: { kind: "place", id }, title }),
-              takeDown: (slot) => {
-                pinningNow.current?.takeDown(slot);
-                return null;
-              },
-              go: (slot) => pinningNow.current?.flag(slot),
-            });
+          : [searchesPlace(asked, stone?.searchesFace(asked) ?? null), ...history];
+      const pins = port === undefined ? null : pinsPlace(doc, pinned);
       // A window of one node has no feature's flag (JP/AD-3): the light and Motion are in Options.
       const feed = feeds.find(({ id }) => id === "settings");
-      const settings =
-        feed &&
-        withMapSettings(feed, {
-          light,
-          lights: LIGHTS,
-          setLight,
-          motion,
-          toggleMotion,
-          pins,
-        });
+      const map = { light, lights: LIGHTS, setLight, motion, toggleMotion, pins };
+      const settings = feed && withMapSettings(feed, map, stone?.settingsFace(feed, map) ?? null);
       return [
         ...feeds.filter(({ id }) => id !== "settings"),
         ...(settings === undefined ? [] : [settings]),
@@ -2276,7 +2310,7 @@ export default function RiverView({
         ...searches,
       ];
     },
-    [port, light, setLight, motion, toggleMotion, answers, recent, forgetSearch],
+    [port, light, setLight, motion, toggleMotion, answers, recent, forgetSearch, history],
   );
   const searchReading = useCallback(
     ({ id }: SavedSearch) => keptReading(answers[id] ?? UNREAD),
@@ -2291,6 +2325,7 @@ export default function RiverView({
     here,
     own,
     searchReading,
+    pinActs: pinningNow,
   });
   placesNow.current = places.byId;
   const pinning = usePinning(places, setRefusal);
@@ -2321,7 +2356,7 @@ export default function RiverView({
   const flagIds = places.flags
     .map((_, slot) => places.doc?.pins[slot] ?? null)
     .flatMap((pin) => (pin?.kind === "place" ? [pin.id] : []));
-  // A stone also says how the features it lists or is joined to are: Pinned places lists them all.
+  // A stone also says how the features it lists or is joined to are: Pins lists those that are pinned.
   const saidThere = [...(placeHere?.face.rows ?? []), ...(placeHere?.face.links ?? [])].flatMap(
     ({ target }) => (target?.to === "place" ? [target.id] : []),
   );
@@ -2419,7 +2454,12 @@ export default function RiverView({
     const to = folder ? hit.node.id : (hit.collection?.id ?? frame.focus);
     const there = frame.focus.split("+").includes(to) || to === frame.focus;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
-    const onIt = there && onPlace === null && !standing && (folder || selectedRow === hit.node.id);
+    const onIt =
+      !selection?.connections &&
+      there &&
+      onPlace === null &&
+      !standing &&
+      (folder || selectedRow === hit.node.id);
     if (!onIt) walk.leave(through);
     leaveFilter();
     keepIncomingOf(null);
@@ -2440,15 +2480,21 @@ export default function RiverView({
     // They have gone on meanwhile: nobody is moved from where they are now.
     if (asked !== walk.ticket()) return;
     if (typeof state !== "string") goNode(state.hit, through);
-    else {
-      setRefusal(
-        {
-          gone: "This is gone from the drive.",
-          away: "The drive it is in is not on this device.",
-          failed: "keeper could not find this just now.",
-        }[state],
-      );
+    else setRefusal(ASTRAY[state]);
+  };
+  /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
+  const goFile = async (link: string, through: string | null) => {
+    const asked = walk.press();
+    const state = await places.links.read(link);
+    if (asked !== walk.ticket()) return;
+    if (typeof state === "string") {
+      setRefusal(ASTRAY[state]);
+      return;
     }
+    setRefusal(null);
+    // Closed, it gives the focus back to what had it: a press gives a row none in a Mac's webview.
+    mapRef.current?.querySelector<HTMLElement>(placeRowOf(through))?.focus({ preventScroll: true });
+    openViewer(state.hit.node, state.hit.path, undefined, through);
   };
   /** To a feature: the folder it lives in when that is one stone here, else its own stone. */
   const goPlace = async (
@@ -2488,6 +2534,9 @@ export default function RiverView({
       case "node":
         void goLink(target.link, through);
         return;
+      case "file":
+        void goFile(target.link, through);
+        return;
       case "place":
         target.first?.();
         void goPlace(target.id, { through, own: target.own });
@@ -2508,28 +2557,63 @@ export default function RiverView({
   /** Back on the row it was opened from: the list and its filter stood under it all the while. */
   const closeOpened = () => {
     setOpened(null);
-    const row =
-      opened?.module === SOURCE
-        ? `[data-row="${CSS.escape(opened.id)}"]`
-        : `[data-place-row="${CSS.escape(placeRow.current ?? "")}"]`;
-    focusAfter.current = viewRef.current?.querySelector(row) == null ? RIVER_HOME : row;
+    const rows = [placeRowOf(placeRow.current)];
+    if (opened?.module === SOURCE) rows.push(`[data-row="${CSS.escape(opened.id)}"]`);
+    focusAfter.current =
+      rows.find((row) => viewRef.current?.querySelector(row) != null) ?? RIVER_HOME;
   };
 
-  const goFlag = (slot: number, onlyFresh = false) => {
-    const pin = places.doc?.pins[slot] ?? null;
-    const flag = places.flags[slot] ?? null;
-    if (pin === null || flag === null) return;
-    // Its stone is under the open file: then the flag leads off the file.
+  /** What the flag of `pin` says, whether it has one or not; `null` where this window cannot show it. */
+  const flagFor = (pin: Pin) =>
+    flagOf(pin, 0, {
+      places: places.byId,
+      link: places.links.get,
+      searches: kept,
+      searchReading,
+      here,
+    });
+  const goPin = (pin: Pin, onlyFresh = false) => {
+    const flag = flagFor(pin);
+    if (flag === null) return;
+    // Its stone is under the open file: then it leads off the file.
     if (flag.here && !onlyFresh && !filed) {
       focusAfter.current = RIVER_HOME;
-      setInspectorOpen((open) => open && onPlace === null);
+      setInspectorOpen((open) => open && (onPlace === null || saved !== null));
       return;
     }
     if (pin.kind === "node") void goLink(pin.link);
     else if (pin.kind === "search") goSearch(pin.id, null, onlyFresh);
     else void goPlace(pin.id, { onlyFresh });
   };
-  pinningNow.current = { takeDown: pinning.takeDown, flag: goFlag, put: pinning.toggle };
+  const goFlag = (slot: number, onlyFresh = false) => {
+    const pin = places.doc?.pins[slot] ?? null;
+    if (pin !== null) goPin(pin, onlyFresh);
+  };
+  /** The command of a saved thing: the bar gives its words back, then it is a press on its flag. */
+  const goCommand = (pin: Pin): boolean => {
+    const flag = flagFor(pin);
+    if (flag === null) return false;
+    // An answer stands until they have gone: Back returns to it.
+    if (answered !== null) search.ask(askedFor(answered));
+    else {
+      search.end();
+      search.fold();
+    }
+    if (!focusFound()) focusHome();
+    if (flag.away === null) goPin(pin);
+    else setRefusal(flag.away);
+    return true;
+  };
+  /** Give a pin its flag. Which one gives its place is asked on the stone: `from` has the focus after it. */
+  const giveFlag = (what: Pinning, from: string) => {
+    mapRef.current?.querySelector<HTMLElement>(from)?.focus({ preventScroll: true });
+    return pinning.giveFlag(what);
+  };
+  pinningNow.current = {
+    giveFlag: (what) => giveFlag(what, placeRowOf(`pin:${pinKey(what.pin)}`)),
+    lower: pinning.lower,
+    unpin: pinning.unpin,
+  };
   const openFlagMenu = (event: MouseEvent<HTMLElement>, slot: number) => {
     const flag = places.flags[slot] ?? null;
     if (flag === null) return;
@@ -2540,36 +2624,7 @@ export default function RiverView({
       x,
       y,
       label: `${flag.title} flag`,
-      entries: [
-        {
-          kind: "item",
-          id: "flag-go",
-          label: `Go to ${flag.title}`,
-          icon: <MapPin className="size-3.5" />,
-          disabled: flag.away !== null || flag.here,
-          onSelect: () => goFlag(slot),
-        },
-        {
-          kind: "item",
-          id: "flag-down",
-          label: "Take the flag down",
-          icon: <PinOff className="size-3.5" />,
-          onSelect: () => pinning.takeDown(slot),
-        },
-        { kind: "separator", id: "sep-flag" },
-        ...SLOT_NAMES.flatMap((name, to): RiverMenuEntry[] =>
-          to === slot
-            ? []
-            : [
-                {
-                  kind: "item",
-                  id: `flag-to-${to}`,
-                  label: `Move to: ${name}`,
-                  onSelect: () => void pinning.move(slot, to),
-                },
-              ],
-        ),
-      ],
+      entries: (build) => build(menuTools()).ofFlag(flag),
     });
   };
 
@@ -2599,25 +2654,12 @@ export default function RiverView({
     title: node.title,
     links: atlas === null ? [] : linksOf(atlas, node.id),
   });
-  const pinEntry = (what: Pinning | null): RiverMenuEntry[] => {
-    if (what === null || places.doc === null) return [];
-    const up = places.slotOf(what.pin, what.links) >= 0;
-    return [
-      {
-        kind: "item",
-        id: `pin-${what.title}`,
-        label: up ? "Take its flag down" : `Pin ${what.title}`,
-        icon: up ? <PinOff className="size-3.5" /> : <PinIcon className="size-3.5" />,
-        onSelect: () => pinning.toggle(what),
-      },
-    ];
-  };
   const pinHere = pinnable(false);
   const pinControl = pinHere !== null && !standing && (
     <PinButton
       title={pinHere.title}
-      pinned={places.slotOf(pinHere.pin, pinHere.links) >= 0}
-      onToggle={() => pinning.toggle(pinHere)}
+      pinned={places.held(pinHere.pin, pinHere.links) !== null}
+      onToggle={() => void pinning.toggle(pinHere)}
     />
   );
   const replaceFlag = pinning.replacing !== null && (
@@ -2633,7 +2675,7 @@ export default function RiverView({
     <answerStone.KeepSearch
       question={found.question}
       kept={keptHere}
-      pinned={keptHere !== null && places.slotOf({ kind: "search", id: keptHere.id }) >= 0}
+      pinned={keptHere !== null && places.held({ kind: "search", id: keptHere.id }) !== null}
       onKeep={(name) =>
         places.change({ kind: "keepSearch", search: newSearch(found.question, name) })
       }
@@ -2642,7 +2684,7 @@ export default function RiverView({
       }
       onPin={() => {
         if (keptHere !== null) {
-          pinning.toggle({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
+          void pinning.toggle({ pin: { kind: "search", id: keptHere.id }, title: keptHere.name });
         }
         return null;
       }}
@@ -2652,8 +2694,21 @@ export default function RiverView({
   const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
     refuse: setRefusal,
   });
+  const Connections = usePressed(CONNECTIONS, !!selection?.connections, {
+    close: walk.goBack,
+    refuse: setRefusal,
+  });
+  /** What stands in the river, is no node and is saved: it has an inspector of its own. */
+  const noNode = standing ? (picked === null ? keptHere : null) : placeHere;
+  const itsKey = noNode && pinKey({ kind: standing ? "search" : "place", id: noNode.id });
+  const saved = itsKey !== null && places.doc?.commands?.[itsKey] !== undefined ? noNode : null;
+  const SavedInspector = usePressed(SAVED_INSPECTOR, inspectorOpen && saved !== null, {
+    close: () => setInspector(false),
+    refuse: setRefusal,
+  });
   // A found file that is not on the map has an inspector of its own.
-  const inspecting = inspectorOpen && placeHere === null && picked?.placed !== null;
+  const ofNode = (placeHere === null || standing) && saved === null;
+  const inspecting = inspectorOpen && ofNode && picked?.placed !== null;
   const WaterInspector = usePressed(WATER_INSPECTOR, frame !== null && inspecting, {
     close: () => setInspector(false),
     refuse: setRefusal,
@@ -2751,12 +2806,13 @@ export default function RiverView({
     setRelated(null);
     placeRow.current = null;
   }, [focusedId, onPlace, standing]);
-  // Which flag gives its place was asked of the stone they were on. It goes with that stone, before
-  // the next one can be pressed: later it would take the answer to a quick press on the new one.
+  // Which flag gives its place was asked of the stone they were on, and what was pinned there was said on
+  // it. Both go with that stone, before the next one can be pressed: later it would take the answer to a
+  // quick press on the new one.
   // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river, another question.
   useLayoutEffect(() => {
     cancelPinning();
-  }, [focusedId, onPlace, standing]);
+  }, [focusedId, onPlace, standing, keptId]);
 
   /** A key or a mouse button of the places; whether it was one. */
   const onPlacesKey = (key: PlaceKey) => {
@@ -2774,7 +2830,7 @@ export default function RiverView({
       }
       case "pin": {
         const what = pinnable(true);
-        if (what !== null) pinning.toggle(what);
+        if (what !== null) void pinning.toggle(what);
         else if (current !== null && atlas?.isRoot(current.node.id) && !standing) {
           setRefusal("All drives needs no flag: Home leads there from anywhere.");
         }
@@ -2837,6 +2893,7 @@ export default function RiverView({
       walk.toUnder();
       return;
     }
+    if (frame?.focus === node.id && selection?.connections) return walk.goBack();
     if (frame !== null && node.id !== frame.focus) {
       walk.leave();
       walk.toMap(node.id);
@@ -3074,11 +3131,12 @@ export default function RiverView({
       gone,
     });
     if (gone()) return;
+    if (!became || became === "show") fileOpened.current?.(node);
     if (became !== "show") setRefusal(became?.refusal ?? null);
     else if (shell?.nodeOpen !== undefined) {
       const at = [{ server: drive.server, domain: drive.domain, node: id }];
       setOpened({ module: SOURCE, id: node.id, title: node.title, at });
-    } else {
+    } else if (!files.holds(node.id)) {
       selectFile(node.id, path?.[path.length - 1]?.id ?? frame?.focus ?? "", node, path);
       setInspector(true);
       setInspectorFull(true);
@@ -3094,6 +3152,8 @@ export default function RiverView({
     target?: GraphRiverNodeVm,
     leafPath?: readonly GraphRiverNodeVm[],
     mode?: FileOpenMode,
+    /** The row of a feature's stone it is opened from. */
+    through: string | null = null,
   ) => {
     if (frame === null || atlas === null) return;
     const node =
@@ -3108,6 +3168,7 @@ export default function RiverView({
     }
     if (shell === undefined) return;
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
+      fileOpened.current?.(node);
       void openFileWindow(node, shell.openWindow);
       return;
     }
@@ -3144,11 +3205,12 @@ export default function RiverView({
     const put = () => {
       if (next.step) {
         const at = found?.hits.find(({ placed }) => placed?.node.id === node.id);
-        walk.leave(standing ? (at?.id ?? null) : node.id);
-        if (!standing && selectedRow !== node.id)
+        walk.leave(standing ? (at?.id ?? null) : (through ?? node.id));
+        if (!standing && through === null && (selectedRow !== node.id || selection?.connections))
           setSelection({ id: node.id, holder: holder ?? frame.focus, node, path: fromHit });
       }
       file.open(next);
+      fileOpened.current?.(node);
     };
     // The same file, which an answer hid: it is not left, it stands before the answer now.
     if (openLeaf?.node.id !== place.id) file.leave(put);
@@ -3183,7 +3245,7 @@ export default function RiverView({
     if (river.asked.selected !== null && river.asked.selected !== id) river.showIncoming(null);
   };
 
-  /** A click selects in place; only an explicit Inspect opens the inspector. */
+  /** Selects in place, and no more: a press on a file opens the inspector too (`files`). */
   const selectFile = (
     id: string,
     holder: string,
@@ -3240,6 +3302,24 @@ export default function RiverView({
     }
   };
 
+  // ── A press on a file (`file-press.ts`, D-111) ──
+
+  const files = useFilePress({
+    inspector,
+    inspecting: inspectorOpen,
+    picked: standing ? pickedId : selectedRow,
+    open: () => {
+      if (!inspectorOpen) setInspectorFull(false);
+      setInspector(true);
+    },
+    setRefusal,
+  });
+  const pressFile: typeof selectFile = (id, ...of) => files.press(id, () => selectFile(id, ...of));
+  /** An edit under way keeps the Inspector, and with it what is picked. */
+  const pickFound = (id: string) => {
+    if (!files.holds(id)) setPickedId(id);
+  };
+
   const openFound = (hit: SearchHit) => {
     if (frame === null) return;
     if (hit.placed?.node.kind === "Collection") {
@@ -3249,10 +3329,10 @@ export default function RiverView({
       if (hit.placed.node.id === frame.focus) offAnswer(hit.id);
       else pick(hit.placed);
     } else if (hit.placed !== null) {
-      setPickedId(hit.id);
+      pickFound(hit.id);
       openViewer(hit.placed.node, hit.placed.path);
     } else if (hit.file !== null) {
-      setPickedId(hit.id);
+      pickFound(hit.id);
       const title = hitTitle(hit);
       const refused = `keeper could not open ${title} here.`;
       void shell?.openLink?.(hit.file.link).then(
@@ -3281,6 +3361,7 @@ export default function RiverView({
   });
 
   const inspectFound = (hit: SearchHit) => {
+    if (files.holds(hit.id)) return;
     setPickedId(hit.id);
     setInspector(true);
   };
@@ -3289,121 +3370,12 @@ export default function RiverView({
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
     const { x, y } = menuPoint(event);
-    const { placed, file } = hit;
-    const folder = placed?.node.kind === "Collection" ? placed.node : null;
-    /** What "this folder" is: the folder itself, or the one that holds the file. */
-    const under = folder ?? placed?.collection ?? null;
-    const link = placed?.node.link ?? file?.link ?? "";
-    const openEntries: RiverMenuEntry[] =
-      folder !== null
-        ? [
-            {
-              kind: "item",
-              id: "found-open",
-              label: "Open",
-              icon: <FolderOpen className="size-3.5" />,
-              shortcut: "↵",
-              onSelect: () => openFound(hit),
-            },
-            ...(windowsOpen
-              ? [
-                  {
-                    kind: "item" as const,
-                    id: "found-window",
-                    label: "Open in a window",
-                    icon: <AppWindow className="size-3.5" />,
-                    shortcut: "Ctrl ↵",
-                    onSelect: () => void openNodeWindow(folder, shell?.openWindow ?? null),
-                  },
-                ]
-              : []),
-          ]
-        : canOpenFound(hit)
-          ? placed !== null && placed.node.source === undefined
-            ? fileOpenMenuItems({
-                idPrefix: "found-",
-                canOpenWindow: fileWindowsOpen,
-                openInWindowDefault,
-                insideIcon: <BookOpen className="size-3.5" />,
-                windowIcon: <AppWindow className="size-3.5" />,
-                onOpenInside: () => {
-                  setPickedId(hit.id);
-                  openViewer(placed.node, placed.path, "inside");
-                },
-                onOpenWindow: () => {
-                  setPickedId(hit.id);
-                  openViewer(placed.node, placed.path, "window");
-                },
-              })
-            : [
-                {
-                  kind: "item",
-                  id: "found-open",
-                  label: "Open",
-                  icon: <BookOpen className="size-3.5" />,
-                  shortcut: "↵",
-                  onSelect: () => openFound(hit),
-                },
-              ]
-          : [];
-    const entries: RiverMenuEntry[] = [
-      ...openEntries,
-      ...(placed !== null && placed.collection !== null
-        ? [
-            {
-              kind: "item" as const,
-              id: "found-show",
-              label: "Show on the map",
-              icon: <MapPin className="size-3.5" />,
-              onSelect: () => showOnMap(placed, hit.drive),
-            },
-          ]
-        : []),
-      {
-        kind: "item",
-        id: "found-inspect",
-        label: "Inspect",
-        icon: <Info className="size-3.5" />,
-        shortcut: "I",
-        onSelect: () => inspectFound(hit),
-      },
-      ...(under !== null && atlas?.isRoot(under.id) !== true
-        ? [
-            {
-              kind: "item" as const,
-              id: "found-under",
-              label: "Only under this folder",
-              icon: <Search className="size-3.5" />,
-              onSelect: () => askAgain({ under: { id: under.id, title: under.title } }),
-            },
-          ]
-        : []),
-      { kind: "separator", id: "sep-copy" },
-      {
-        kind: "item",
-        id: "found-copy-link",
-        label: "Copy link",
-        icon: <Copy className="size-3.5" />,
-        onSelect: () => copyText(link),
-      },
-      {
-        kind: "item",
-        id: "found-copy-title",
-        label: "Copy title",
-        icon: <Copy className="size-3.5" />,
-        onSelect: () => copyText(hitTitle(hit)),
-      },
-      ...(placed === null || folder !== null || placed.node.source !== undefined
-        ? []
-        : [
-            {
-              kind: "later" as const,
-              id: "variants",
-              load: () => variantsOf(placed.node, placed.path),
-            },
-          ]),
-    ];
-    setContextMenu({ x, y, label: `${hitTitle(hit)} actions`, entries });
+    setContextMenu({
+      x,
+      y,
+      label: `${hitTitle(hit)} actions`,
+      entries: (build) => build(menuTools()).found(hit),
+    });
   };
 
   /** The answer that stands, asked again with some of its question changed. */
@@ -3504,6 +3476,7 @@ export default function RiverView({
       !standing &&
       placeHere === null &&
       filtering &&
+      !selection?.connections &&
       !filed
     ) {
       event.preventDefault();
@@ -3622,6 +3595,7 @@ export default function RiverView({
           file.door.current?.back();
           return;
         }
+        if (selection?.connections) return walk.goBack();
         setSelection(null);
         river.showIncoming(null);
         focusStone(frame.focus);
@@ -3709,7 +3683,10 @@ export default function RiverView({
       case "parent":
       case "deselect":
         event.preventDefault();
-        walk.toUnder();
+        // An open inspector closes first, as on the map.
+        if (key === "deselect" && inspectorOpen && saved !== null) setInspector(false);
+        else if (filed) file.door.current?.back();
+        else walk.toUnder();
         return true;
       case "first-child":
         event.preventDefault();
@@ -3719,8 +3696,12 @@ export default function RiverView({
         event.preventDefault();
         mapRef.current?.querySelector<HTMLElement>("[data-place-row]")?.focus();
         return true;
-      case "new-window":
       case "inspector":
+        if (saved === null) return true;
+        event.preventDefault();
+        setInspector(!inspectorOpen);
+        return true;
+      case "new-window":
         return true;
       default:
         return false;
@@ -3900,78 +3881,6 @@ export default function RiverView({
   };
 
   // 0.14.2 E04-REQ-08: right-click context menus on every surface of River Journey.
-  const copyText = (value: string) => {
-    void navigator.clipboard?.writeText(value).catch(logRiverFailure);
-  };
-  const copyEntries = (node: GraphRiverNodeVm): RiverMenuEntry[] => [
-    { kind: "separator", id: "sep-copy" },
-    {
-      kind: "item",
-      id: "copy-title",
-      label: "Copy name",
-      icon: <Copy className="size-3.5" />,
-      onSelect: () => copyText(node.title),
-    },
-    {
-      kind: "item",
-      id: "copy-link",
-      label: "Copy keeper link",
-      icon: <Copy className="size-3.5" />,
-      onSelect: () => copyText(node.link),
-    },
-  ];
-  const createEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] => [
-    {
-      kind: "item",
-      id: `${id}new-file`,
-      label: `New file in ${node.title}…`,
-      icon: <FilePlus className="size-3.5" />,
-      onSelect: () => createIn("create-file", node),
-    },
-    {
-      kind: "item",
-      id: `${id}add-files`,
-      label: `Add files to ${node.title}…`,
-      icon: <Files className="size-3.5" />,
-      onSelect: () => createIn("add-files", node),
-    },
-    {
-      kind: "item",
-      id: `${id}new-folder`,
-      label: `New folder in ${node.title}…`,
-      icon: <FolderPlus className="size-3.5" />,
-      onSelect: () => createIn("create-folder", node),
-    },
-    {
-      kind: "item",
-      id: `${id}add-page`,
-      label: `Add a web page to ${node.title}…`,
-      icon: <Globe className="size-3.5" />,
-      renamed: async () => {
-        const drives = atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
-        const { oneTakesPrograms } = await import("@/lib/sources/takes");
-        return (await oneTakesPrograms(client, drives)) ? `Add an address to ${node.title}…` : null;
-      },
-      onSelect: () => createIn("add-page", node),
-    },
-  ];
-  /** To the window that shows `node` already, in whichever of its drives. */
-  const windowEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] => {
-    const links = new Set(
-      atlas?.placesOf(node.id).map((place) => nodeLink(place.drive.domain, place.id)),
-    );
-    const { run } = windows?.find(({ link, run }) => run !== undefined && links.has(link)) ?? {};
-    if (run === undefined) return [];
-    return [
-      {
-        kind: "item",
-        id: "go-window",
-        label: "Go to its window",
-        icon: <AppWindow className="size-3.5" />,
-        onSelect: run,
-      },
-    ];
-  };
   /** What can be done there with topics, which its drives are asked: last, so that nothing moves. */
   const topicsOf = async (
     node: GraphRiverNodeVm,
@@ -4019,58 +3928,63 @@ export default function RiverView({
     const here = only === undefined ? at : at.filter(({ drive }) => drive === only.drive);
     change("rules", node, here);
   };
-  /** What the person tells whoever works in a place, the root too (D-92). */
-  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
-    kind: "item",
-    id: "rules",
-    label: "Rules for agents…",
-    icon: <ScrollText className="size-3.5" />,
-    onSelect: () => writeRules(node),
+  const menuTools = () => ({
+    atlas,
+    frame,
+    current,
+    client,
+    shell,
+    onMap,
+    places,
+    river,
+    windowsOpen,
+    fileWindowsOpen,
+    openInWindowDefault,
+    canOpen,
+    openViewer,
+    newWindow,
+    jump,
+    activate,
+    selectFile,
+    pick,
+    startFilter,
+    createIn,
+    change,
+    writeRules,
+    pinOf,
+    pinning,
+    goFlag,
+    topicEntry,
+    laterEntry,
+    setInspector,
+    inspectorOpen,
+    ambience,
+    talk,
+    goPlace,
+    within,
+    searchChord,
+    canOpenFound,
+    openFound,
+    inspectFound,
+    showOnMap,
+    pickFound,
+    askAgain,
+    variantsOf,
+    openSearch: () => searchRef.current?.open(),
+    inspectStone: () => {
+      setSelection(null);
+      setPickedId(null);
+      setInspector(true);
+    },
+    filterStone: (id: string, place: StonePlace, here: boolean) => {
+      finder.setScope("collection");
+      if (here) return startFilter();
+      activate(id, place);
+      setMapFilterOpen(true);
+      travelFocus.current = id;
+      filterThere.current = true;
+    },
   });
-  /** A copy of the place and all below it, for others (D-96): keeper's app window alone has it. */
-  const exportEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] =>
-    shell?.pickFolder === undefined || node.kind !== "Collection"
-      ? []
-      : [
-          {
-            kind: "item",
-            id: "export",
-            label: "Export as a bundle…",
-            icon: <Package className="size-3.5" />,
-            onSelect: () => change("export", node),
-          },
-        ];
-  const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
-    frame?.path[0]?.id === node.id
-      ? []
-      : [
-          ...(shell?.leftOut && node.kind === "Collection"
-            ? [
-                {
-                  kind: "item" as const,
-                  id: `leave-out-${id}`,
-                  label: "Leave out of the search…",
-                  icon: <Search className="size-3.5" />,
-                  onSelect: () => change("leave-out", node),
-                },
-              ]
-            : []),
-          {
-            kind: "item",
-            id: `rename-${id}`,
-            label: "Rename…",
-            icon: <Pencil className="size-3.5" />,
-            onSelect: () => change("rename", node),
-          },
-          {
-            kind: "item",
-            id: `delete-${id}`,
-            label: "Delete…",
-            icon: <Trash2 className="size-3.5" />,
-            onSelect: () => change("delete", node),
-          },
-        ];
-
   const openStoneContextMenu = (
     event: MouseEvent<HTMLElement>,
     stone: GraphRiverStoneVm,
@@ -4079,65 +3993,14 @@ export default function RiverView({
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
     const { x, y } = menuPoint(event);
-    const isCurrent = frame !== null && stone.node.id === frame.focus;
-    const entries: RiverMenuEntry[] = [
-      {
-        kind: "item",
-        id: "open-or-inspect",
-        label: isCurrent ? `Inspect ${stone.node.title}` : `Open ${stone.node.title}`,
-        icon: isCurrent ? <Info className="size-3.5" /> : <FolderOpen className="size-3.5" />,
-        onSelect: () => {
-          if (!isCurrent) activate(stone.node.id, place);
-          else {
-            setSelection(null);
-            setPickedId(null);
-            setInspector(true);
-          }
-        },
-      },
-    ];
-    if (windowsOpen) {
-      entries.push({
-        kind: "item",
-        id: "new-window",
-        label: "Open in new window",
-        icon: <AppWindow className="size-3.5" />,
-        shortcut: "Ctrl ↵",
-        onSelect: () => newWindow(stone.node.id),
-      });
-    }
-    entries.push(
-      ...windowEntry(stone.node),
-      {
-        kind: "item",
-        id: "filter-here",
-        label: `Filter inside ${stone.node.title}`,
-        icon: <Search className="size-3.5" />,
-        onSelect: () => {
-          finder.setScope("collection");
-          if (isCurrent) {
-            startFilter();
-            return;
-          }
-          activate(stone.node.id, place);
-          setMapFilterOpen(true);
-          travelFocus.current = stone.node.id;
-          filterThere.current = true;
-        },
-      },
-      ...pinEntry(atlas?.isRoot(stone.node.id) === true ? null : pinOf(stone.node)),
-      { kind: "separator", id: "sep-manage" },
-      ...createEntries("", stone.node),
-      rulesEntry(stone.node),
-      ...exportEntry(stone.node),
-      ...changeEntries("stone", stone.node),
-      ...copyEntries(stone.node),
-      topicEntry(stone.node),
-    );
-    setContextMenu({ x, y, label: `${stone.node.title} actions`, entries });
+    setContextMenu({
+      x,
+      y,
+      label: `${stone.node.title} actions`,
+      entries: (build) => build(menuTools()).stone(stone, place),
+    });
   };
 
-  const pathOfRow = (stoneId: string) => (frame === null ? undefined : pathTo(frame, stoneId));
   /** The variants of a file and what can be done with them (D-90), which its drives are asked. */
   const variantsOf = async (
     node: GraphRiverNodeVm,
@@ -4195,63 +4058,12 @@ export default function RiverView({
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
     const { x, y } = menuPoint(event);
-    const isCollection = node.kind === "Collection";
-    const entries: RiverMenuEntry[] = [];
-    if (!isCollection && canOpen(node)) {
-      const leafPath = hit?.path ?? (frame !== null ? pathTo(frame, stoneId) : undefined);
-      entries.push(
-        ...fileOpenMenuItems({
-          idPrefix: "open-file-",
-          canOpenWindow: fileWindowsOpen && node.source === undefined,
-          openInWindowDefault,
-          insideIcon: <BookOpen className="size-3.5" />,
-          windowIcon: <AppWindow className="size-3.5" />,
-          onOpenInside: () => openViewer(node, leafPath, "inside"),
-          onOpenWindow: () => openViewer(node, leafPath, "window"),
-        }),
-      );
-    } else if (isCollection) {
-      entries.push({
-        kind: "item",
-        id: "go-collection",
-        label: `Open ${node.title}`,
-        icon: <FolderOpen className="size-3.5" />,
-        onSelect: () => {
-          if (hit) pick(hit);
-          else activate(node.id, "right");
-        },
-      });
-    }
-    entries.push(
-      ...windowEntry(node),
-      {
-        kind: "item",
-        id: "inspect-row",
-        label: "Inspect",
-        icon: <Info className="size-3.5" />,
-        onSelect: () => {
-          selectFile(node.id, stoneId, node, hit?.path);
-          setInspector(true);
-        },
-      },
-      {
-        kind: "item",
-        id: "incoming-links",
-        label: river.asked.selected === node.id ? "Hide incoming links" : "Show incoming links",
-        icon: <Link2 className="size-3.5" />,
-        onSelect: () => {
-          selectFile(node.id, stoneId, node, hit?.path);
-          river.showIncoming(river.asked.selected === node.id ? null : node.id);
-        },
-      },
-      ...pinEntry(pinOf(node)),
-      { kind: "separator", id: "sep-manage" },
-      ...(isCollection ? [...createEntries("row-", node), rulesEntry(node)] : []),
-      ...changeEntries("row", node),
-      ...copyEntries(node),
-      laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
-    );
-    setContextMenu({ x, y, label: `${node.title} actions`, entries });
+    setContextMenu({
+      x,
+      y,
+      label: `${node.title} actions`,
+      entries: (build) => build(menuTools()).row(node, stoneId, hit),
+    });
   };
 
   const openCrumbContextMenu = (
@@ -4262,26 +4074,12 @@ export default function RiverView({
     if (wantsNativeContextMenu(event.target)) return;
     event.preventDefault();
     const { x, y } = menuPoint(event);
-    const entries: RiverMenuEntry[] = [
-      {
-        kind: "item",
-        id: "jump-crumb",
-        label: `Go to ${node.title}`,
-        icon: <FolderOpen className="size-3.5" />,
-        onSelect: () => jump(node, crumbDepth),
-      },
-    ];
-    if (windowsOpen) {
-      entries.push({
-        kind: "item",
-        id: "crumb-window",
-        label: "Open in new window",
-        icon: <AppWindow className="size-3.5" />,
-        onSelect: () => void openNodeWindow(node, shell?.openWindow ?? null),
-      });
-    }
-    entries.push(...copyEntries(node).filter((entry) => entry.id !== "copy-title"));
-    setContextMenu({ x, y, label: `${node.title} actions`, entries });
+    setContextMenu({
+      x,
+      y,
+      label: `${node.title} actions`,
+      entries: (build) => build(menuTools()).crumb(node, crumbDepth),
+    });
   };
 
   /** The menu of a button on a stone, under it; pressed again, it closes. */
@@ -4319,136 +4117,9 @@ export default function RiverView({
         x,
         y,
         label: `${placeHere.title} actions`,
-        entries: pinEntry(pinnable(false)),
+        entries: (build) => build(menuTools()).pinEntry(pinnable(false)),
       });
       return;
-    }
-    const file = standing ? null : (selection?.node ?? null);
-    const drives = atlas?.several ? atlas.drives : [];
-    const kept = atlas === null || frame === null ? [] : onMap(atlas.placesOf(frame.focus));
-    const entries: RiverMenuEntry[] = [
-      ...(file !== null && file.kind !== "Collection" && canOpen(file)
-        ? [
-            ...fileOpenMenuItems({
-              idPrefix: "map-",
-              title: file.title,
-              canOpenWindow: fileWindowsOpen && file.source === undefined,
-              openInWindowDefault,
-              insideIcon: <BookOpen className="size-3.5" />,
-              windowIcon: <AppWindow className="size-3.5" />,
-              onOpenInside: () => openViewer(undefined, undefined, "inside"),
-              onOpenWindow: () => openViewer(undefined, undefined, "window"),
-            }),
-            { kind: "separator" as const, id: "sep-map-open" },
-          ]
-        : []),
-      ...(current !== null
-        ? [
-            ...createEntries("map-", current.node),
-            { kind: "separator" as const, id: "sep-map-create" },
-          ]
-        : []),
-      {
-        kind: "item",
-        id: "map-search",
-        label: `Search ${within}`,
-        icon: <Search className="size-3.5" />,
-        shortcut: searchChord,
-        onSelect: () => searchRef.current?.open(),
-      },
-      ...(talk === null
-        ? []
-        : [
-            {
-              kind: "item" as const,
-              id: "map-talk",
-              label: talk.label,
-              icon: <MessageCircle className="size-3.5" />,
-              shortcut: talk.shortcut,
-              onSelect: talk.turn,
-            },
-          ]),
-      ...(current !== null
-        ? [
-            {
-              kind: "item" as const,
-              id: "map-filter",
-              label: `Filter in ${current.node.title}`,
-              icon: <ListFilter className="size-3.5" />,
-              onSelect: startFilter,
-            },
-          ]
-        : []),
-      ...drives.map((drive): RiverMenuEntry => {
-        const off = shown.hidden.includes(driveKey(drive));
-        const missing = atlas?.missing.includes(drive) ?? false;
-        return {
-          kind: "item",
-          id: `map-drive-${driveKey(drive)}`,
-          label: drive.domain,
-          icon: <DriveMark drive={drive} />,
-          checked: !off && !missing,
-          // The last drive of the current stone stays on the map.
-          disabled: missing || (!off && kept.length === 1 && kept[0].drive === drive),
-          onSelect: () => river.toggleDrive(drive),
-        };
-      }),
-      ...(places.doc === null
-        ? []
-        : [
-            { kind: "separator" as const, id: "sep-map-places" },
-            // Every place there is, flag or none: this is the way to one that has never had a flag.
-            ...[...places.byId.values()].map(
-              (place): RiverMenuEntry => ({
-                kind: "item",
-                id: `map-place-${place.id}`,
-                label: place.title,
-                icon: <PlaceGlyph icon={place.icon} className="size-3.5" />,
-                onSelect: () => void goPlace(place.id),
-              }),
-            ),
-          ]),
-      { kind: "separator", id: "sep-map-look" },
-      {
-        kind: "item",
-        id: "map-light",
-        label: `Light: ${LIGHT_LABEL[ambience.light]}`,
-        icon: <Sun className="size-3.5" />,
-        shortcut: "L",
-        onSelect: ambience.cycleLight,
-      },
-      {
-        kind: "item",
-        id: "map-motion",
-        label: "Motion",
-        icon: <Sparkles className="size-3.5" />,
-        shortcut: "M",
-        checked: ambience.motion,
-        onSelect: ambience.toggleMotion,
-      },
-      {
-        kind: "item",
-        id: "map-inspector",
-        label: "Inspector",
-        icon: <Info className="size-3.5" />,
-        shortcut: "I",
-        checked: inspectorOpen,
-        disabled: frame === null,
-        onSelect: () => setInspector(!inspectorOpen),
-      },
-    ];
-    if (windowsOpen && frame !== null) {
-      entries.push(
-        { kind: "separator", id: "sep-window" },
-        {
-          kind: "item",
-          id: "map-new-window",
-          label: "Open current stone in new window",
-          icon: <AppWindow className="size-3.5" />,
-          shortcut: "Ctrl ↵",
-          onSelect: () => newWindow(),
-        },
-      );
     }
     const anchor = button?.getBoundingClientRect();
     button?.focus();
@@ -4457,7 +4128,7 @@ export default function RiverView({
       x: anchor?.left ?? x,
       y: anchor ? anchor.bottom + 6 : y,
       label: OPTIONS,
-      entries,
+      entries: (build) => build(menuTools()).options(standing ? null : (selection?.node ?? null)),
     });
   };
   // A focus whose domain this device does not list names that domain, never "Reading drives…".
@@ -4543,6 +4214,20 @@ export default function RiverView({
             </button>
           </div>
         )}
+        {places.doc !== null && (
+          <PinnedLine
+            title={pinning.pinnedNow?.title ?? null}
+            inert={modalOpen}
+            onGiveFlag={() => {
+              if (pinning.pinnedNow === null) return;
+              void giveFlag(pinning.pinnedNow, standing ? FOUND_STONE : RIVER_HOME);
+            }}
+            onDismiss={() => {
+              pinning.cancel();
+              focusAfter.current = standing ? FOUND_STONE : RIVER_HOME;
+            }}
+          />
+        )}
         {/* While the file workspace or a modal stands over the map, the map behind it is inert. */}
         {error !== null && (
           <div
@@ -4567,7 +4252,7 @@ export default function RiverView({
           />
         )}
         <div className="journey-body" inert={modalOpen} aria-hidden={file.covers || undefined}>
-          <div className="journey-map-shell">
+          <div className="journey-map-shell" {...files.handlers}>
             <nav
               ref={mapRef}
               className="journey-map"
@@ -4605,6 +4290,7 @@ export default function RiverView({
                 }
                 if (
                   selectedRow !== null &&
+                  !selection?.connections &&
                   !filed &&
                   event.target instanceof Element &&
                   event.target.closest(
@@ -4624,6 +4310,20 @@ export default function RiverView({
                   forward={walk.forward}
                   onBack={walk.goBack}
                   onForward={walk.goForward}
+                  unfold={waysBack?.waysBack({
+                    port,
+                    atlas,
+                    walk,
+                    places,
+                    search,
+                    menu: contextMenu,
+                    openButtonMenu,
+                    goTarget,
+                    askFrom,
+                    setRefusal,
+                    setHistory,
+                    fileOpened,
+                  })}
                 />
                 <Breadcrumb
                   path={crumbs}
@@ -4646,6 +4346,7 @@ export default function RiverView({
                   motion={ambience.motion}
                   help={help}
                   commands={shell?.commands}
+                  saved={{ places, go: goCommand }}
                   onOpenPlace={(id) => void goPlace(id)}
                   onLeave={leaveBar}
                 />
@@ -4688,6 +4389,23 @@ export default function RiverView({
               )}
               {frame !== null && (
                 <JourneyMap
+                  connections={Connections}
+                  subject={selection}
+                  onLinks={(hit) => {
+                    walk.leave(hit.node.id);
+                    keepIncomingOf(null);
+                    setSelection({
+                      id: hit.node.id,
+                      holder: hit.collection?.id ?? frame.focus,
+                      node: hit.node,
+                      path: hit.path,
+                      connections: { offset: 0 },
+                    });
+                  }}
+                  onVisit={goNode}
+                  onPosition={(connections) =>
+                    selection && setSelection({ ...selection, connections })
+                  }
                   onSelectionRows={pairing ? updateJourneyRows : undefined}
                   frame={frame}
                   atlas={atlas}
@@ -4699,7 +4417,7 @@ export default function RiverView({
                   canOpenFound={canOpenFound}
                   onPickFound={(hit) => {
                     if (hit.placed?.node.kind === "Collection") openFound(hit);
-                    else setPickedId(hit.id);
+                    else files.press(hit.id, () => setPickedId(hit.id));
                   }}
                   onOpenFound={openFound}
                   onFoundMenu={openFoundMenu}
@@ -4707,12 +4425,14 @@ export default function RiverView({
                   menuOpen={contextMenu?.label ?? null}
                   onAsk={askAgain}
                   onLeaveFound={() => searchRef.current?.focus()}
-                  reveal={reveal}
+                  // The previous folder must not finish the destination's reveal while it loads.
+                  reveal={shown.focus === river.asked.focus ? reveal : null}
                   onRevealed={onRevealed}
                   revealFound={barOpen ? null : revealFound}
                   onRevealedFound={onRevealedFound}
                   selectedRow={selectedRow}
                   flags={places.flags}
+                  pins={flagIds.includes(PINS_PLACE) ? undefined : places.byId.get(PINS_PLACE)}
                   ties={ties}
                   onFlag={goFlag}
                   onFlagReading={(slot) =>
@@ -4806,7 +4526,10 @@ export default function RiverView({
                   onFace={file.setFace}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
-                  onSelectRow={selectFile}
+                  onSelectRow={(id, stone) =>
+                    // A link to this place may come from a folder: that row is no file.
+                    (rowOf(frame, id)?.kind === "Collection" ? selectFile : pressFile)(id, stone)
+                  }
                   onOpenRow={openViewer}
                   onStoneContextMenu={openStoneContextMenu}
                   onRowContextMenu={openRowContextMenu}
@@ -4839,7 +4562,7 @@ export default function RiverView({
                   onPickHit={(hit) =>
                     hit.node.kind === "Collection"
                       ? pick(hit)
-                      : selectFile(
+                      : pressFile(
                           hit.node.id,
                           hit.collection?.id ?? frame.focus,
                           hit.node,
@@ -4860,18 +4583,31 @@ export default function RiverView({
             </nav>
             {answerStone !== null && inspectorOpen && picked !== null && picked.placed === null && (
               <answerStone.FileInspector
+                pressed={files.pressed}
+                bank={river}
                 hit={picked}
                 canOpen={canOpenFound(picked)}
                 onOpen={() => openFound(picked)}
                 onClose={() => setInspector(false)}
               />
             )}
+            {SavedInspector !== null && inspectorOpen && saved !== null && (
+              <SavedInspector
+                key={itsKey}
+                saved={saved}
+                drives={mapDrives}
+                command={{ places, keys: [itsKey ?? ""] }}
+                onClose={() => setInspector(false)}
+              />
+            )}
             {WaterInspector !== null &&
               frame !== null &&
               inspectorOpen &&
-              placeHere === null &&
+              ofNode &&
               (picked === null || picked.placed !== null) && (
                 <WaterInspector
+                  pressed={files.pressed}
+                  bank={river}
                   node={inspectedAt?.id ?? null}
                   tick={river.tick}
                   held={inspector}
@@ -4888,7 +4624,14 @@ export default function RiverView({
                   onToggleIncoming={() => {
                     // Its links are drawn on the map: the file is shown there first.
                     if (picked?.placed != null) showOnMap(picked.placed, picked.drive);
-                    else river.showIncoming(incomingShown ? null : inspected);
+                    else {
+                      if (selection?.connections) {
+                        walk.leave();
+                        setSelection({ ...selection, connections: undefined });
+                        setReveal(selection.id);
+                      }
+                      river.showIncoming(incomingShown ? null : inspected);
+                    }
                   }}
                   onOpenLink={openLink}
                   openAddress={shell?.openAddress}
@@ -4927,6 +4670,10 @@ export default function RiverView({
                   onOpenPromote={(req) => setActionDialog({ kind: "promote", ...req })}
                   onRefuse={setRefusal}
                   agentResolver={agentResolver}
+                  command={{
+                    places,
+                    keys: inspectedAll.map((at) => `node:${nodeLink(at.drive.domain, at.id)}`),
+                  }}
                 />
               )}
           </div>
@@ -5004,6 +4751,7 @@ export default function RiverView({
             detached={detached}
             windows={fileWindowsOpen}
             offFile={walk.offFile}
+            backToConnections={walk.backToConnections}
             onJump={jump}
             onGo={goTo}
             onLink={(link) => places.links.read(link)}
