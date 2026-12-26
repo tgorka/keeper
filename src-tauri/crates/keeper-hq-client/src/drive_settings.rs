@@ -548,8 +548,10 @@ pub type FilesOpener = Arc<dyn Fn(&Hq, &str) -> Result<Files, String> + Send + S
 /// Follow `hq` for changes to the person's `settings/keeper.toml`, installing
 /// the resolved [`DriveLayers`] into `keeper_core::config` whenever it changes
 /// and calling `on_update` with the new snapshot; what that begins is part of this task,
-/// and nothing of it goes on without it. Ends once `quit` settles, and never in
-/// the middle of a reading: it holds no replica open after its end.
+/// and nothing of it goes on without it. Ends once `quit` settles: it begins nothing
+/// after that, and what it has begun by then it waits for, a reading and a change of the
+/// service alike. Both run on threads that nobody can stop, so dropping them would only
+/// lose sight of them.
 pub async fn follow<Done: std::future::Future<Output = ()> + Send>(
     hq: Arc<Hq>,
     class: DeviceClass,
@@ -581,12 +583,13 @@ pub async fn follow<Done: std::future::Future<Output = ()> + Send>(
             Evaluation::KeepCurrent { retry } => retry,
             Evaluation::Install { layers, retry } => {
                 if installed.as_ref() != Some(&layers) {
-                    config::install_drive_layers(layers.clone());
-                    let done = on_update(&layers);
                     tokio::select! {
-                        () = done => {}
+                        biased;
                         () = &mut quit => return,
+                        () = std::future::ready(()) => {}
                     }
+                    config::install_drive_layers(layers.clone());
+                    on_update(&layers).await;
                     installed = Some(layers);
                 }
                 retry
