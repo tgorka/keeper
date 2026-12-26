@@ -1229,9 +1229,9 @@ pub fn verify_protocol_version(reported: u32) -> Result<(), CoreError> {
 // keeper's own 17.3 recovery) can always parse consistently. Everything here is
 // `std::fs` + serde only — firewall-clean (no shell, no Apple framework, no
 // process API). The shell's event sink owns the flow: `create` at start,
-// `record_segment` per enriched `segmentClosed` (a *live* view), `set_status`
-// per state change, and `reconcile_from_dir` at every terminal (disk is the
-// authoritative segment list). Core is time-agnostic — the local-timestamp
+// `record_segment` per enriched `segmentClosed` (a *live* view), and at its end
+// one [`HeldSession`] closes or finishes it, whose ledger is read from the disk
+// (the authoritative segment list). Core is time-agnostic — the local-timestamp
 // string is supplied by the shell, never generated here.
 
 /// The `manifest.json` schema version (Story 17.2).
@@ -2085,8 +2085,38 @@ impl SessionManifest {
         // Deterministic order even across equal indices (two tracks of one moment) — sort
         // by (index, file), both compared.
         segments.sort_by(|a, b| (a.index, a.file.as_str()).cmp(&(b.index, b.file.as_str())));
+        whole &= self.settle_kinds(&mut segments);
         self.segments = segments;
         Ok(whole)
+    }
+
+    /// One segment has one entry. No recorder writes it in two kinds of file; where
+    /// somebody put a second one there, the entry is of the one that plays, and `false` is
+    /// answered where both do: nobody can say then which of them it is.
+    fn settle_kinds(&self, segments: &mut Vec<SegmentEntry>) -> bool {
+        let mut settled = true;
+        let mut kept = Vec::<SegmentEntry>::with_capacity(segments.len());
+        for entry in segments.drain(..) {
+            let same =
+                |one: &&mut SegmentEntry| (&one.track, one.index) == (&entry.track, entry.index);
+            let Some(other) = kept.iter_mut().find(same) else {
+                kept.push(entry);
+                continue;
+            };
+            let both = [&*other, &entry].map(|one| plays(&self.folder.join(&one.file)));
+            if both == [true, true] {
+                tracing::warn!(
+                    index = entry.index,
+                    track = entry.track,
+                    "two files of different kinds are the same segment; both are kept, and the session stays unfinished"
+                );
+                settled = false;
+            } else if both[1] {
+                *other = entry;
+            }
+        }
+        *segments = kept;
+        settled
     }
 
     /// Load a session's `manifest.json` from `folder` (Story 17.3). Read
@@ -2547,15 +2577,16 @@ fn resolve_partial_segments(folder: &Path) -> std::io::Result<Vec<PartialSegment
     Ok(open.into_iter().flat_map(OpenSegment::resolve).collect())
 }
 
-/// One segment of a session that has a file under an in-progress name, and none under a
-/// finished one that plays.
+/// One segment of a session that has a file under an in-progress name, and none that plays
+/// under the very name this one takes.
 struct OpenSegment {
     track: &'static str,
     index: u32,
     /// Each of its files in progress, with the name it takes once it is finished. More
     /// than one only where they are of different kinds.
     partials: Vec<(PathBuf, PathBuf)>,
-    /// Whether a file has its finished name already, one that does not play.
+    /// Whether a file has its finished name already: one that does not play, or one of
+    /// another kind.
     has_finished: bool,
 }
 
@@ -2694,8 +2725,8 @@ fn names_in(folder: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
         .collect()
 }
 
-/// Every segment of the session in `folder` that is still open. Where a finished file of it
-/// plays, that is the segment, and what else has its name in progress is left as it is.
+/// Every segment of the session in `folder` that is still open. Where a finished file plays,
+/// one in progress that would take the same name is left as it is.
 fn open_segments(folder: &Path) -> std::io::Result<Vec<OpenSegment>> {
     let names = names_in(folder)?;
     let mut files = std::collections::BTreeMap::<_, (Vec<PathBuf>, Vec<PathBuf>)>::new();
@@ -2717,10 +2748,15 @@ fn open_segments(folder: &Path) -> std::io::Result<Vec<OpenSegment>> {
         if partials.is_empty() {
             continue;
         }
-        let plays = |done: &PathBuf| {
-            probe_partial_segment(done, done).is_ok_and(|probed| probed == Probed::Plays)
-        };
-        if done.iter().any(plays) {
+        let mut named: Vec<_> = partials
+            .into_iter()
+            .map(|partial| {
+                let finished = partial.with_extension("");
+                (partial, finished)
+            })
+            .filter(|(_, finished)| !(done.contains(finished) && plays(finished)))
+            .collect();
+        if named.is_empty() {
             tracing::warn!(
                 index,
                 track,
@@ -2728,13 +2764,6 @@ fn open_segments(folder: &Path) -> std::io::Result<Vec<OpenSegment>> {
             );
             continue;
         }
-        let mut named: Vec<_> = partials
-            .into_iter()
-            .map(|partial| {
-                let finished = partial.with_extension("");
-                (partial, finished)
-            })
-            .collect();
         named.sort();
         open.push(OpenSegment {
             track,
@@ -2744,6 +2773,11 @@ fn open_segments(folder: &Path) -> std::io::Result<Vec<OpenSegment>> {
         });
     }
     Ok(open)
+}
+
+/// Whether the finished segment at `path` plays. One that does not read does not.
+fn plays(path: &Path) -> bool {
+    probe_partial_segment(path, path).is_ok_and(|probed| probed == Probed::Plays)
 }
 
 /// Whether the file is zeros to its end: a power cut kept its length and none of its
@@ -7255,7 +7289,6 @@ mod tests {
             "screen-copy-0000.mov.partial",
             "screen-0.mov.partial",
             "screen-0000.mov.partial",
-            "audio-0000.ogg.partial",
         ];
         for name in copies {
             std::fs::write(folder.join(name), flushed_segment_bytes()).expect("a copy");
@@ -7305,9 +7338,10 @@ mod tests {
         }
     }
 
-    /// The folder of an unfinished session that holds `files`, looked at once.
-    fn looked_at(files: &[(&str, Holds)]) -> (PathBuf, PathBuf, Recovery) {
-        let base = fresh_temp_dir("recover-table");
+    /// The folder of an unfinished session that holds `files`, looked at once. `label` is the
+    /// test's own: two that share one meet in one folder ([`fresh_temp_dir`]).
+    fn looked_at(label: &str, files: &[(&str, Holds)]) -> (PathBuf, PathBuf, Recovery) {
+        let base = fresh_temp_dir(label);
         let folder = stale_session(&base, "2026/one", ManifestStatus::Recording, 0);
         let mut manifest = SessionManifest::load(&folder).expect("manifest");
         manifest.meta = Some(SessionMeta {
@@ -7396,7 +7430,8 @@ mod tests {
                     // What becomes of the partial: it stays, takes its name, or goes.
                     let (stays, published, is_open) = match (is_one, finished, partial) {
                         (_, _, None) => (false, false, false),
-                        (true, Good, _) => (true, false, false),
+                        // It would take the very name of the one that plays.
+                        (true, Good, _) if name == TAKEN => (true, false, false),
                         (true, _, Good) => (true, false, true),
                         (_, _, Good) => (false, true, false),
                         (_, _, CutOff) => (false, false, false),
@@ -7419,7 +7454,8 @@ mod tests {
                         files.push((TAKEN, partial));
                         ledger.push(TAKEN);
                     }
-                    let looked = looked_at(&[(name, finished), (PARTIAL, partial)]);
+                    let looked =
+                        looked_at("table-finished", &[(name, finished), (PARTIAL, partial)]);
                     assert_came_to(looked, &files, &ledger, is_open, &what);
                 }
             }
@@ -7450,9 +7486,35 @@ mod tests {
                         holds => files.push((partials[at], holds)),
                     }
                 }
-                let looked = looked_at(&[(partials[0], first), (partials[1], second)]);
+                let looked = looked_at(
+                    "table-partials",
+                    &[(partials[0], first), (partials[1], second)],
+                );
                 let what = format!("{both:?}");
                 assert_came_to(looked, &files, &ledger, conflict || unknown, &what);
+            }
+        }
+    }
+
+    /// Two finished files of one segment, of different kinds, as no recorder leaves them: one
+    /// entry, of the one that plays; and where both do the session is not closed.
+    #[test]
+    fn two_finished_files_of_one_segment_are_one_entry_or_a_question() {
+        use Holds::{Empty, Good, Unreadable};
+        let names = ["audio-0000.m4a", "audio-0000.ogg"];
+        for first in [Good, Empty, Unreadable] {
+            for second in [Good, Empty, Unreadable] {
+                let files = [(names[0], first), (names[1], second)];
+                let entry = names[usize::from(first != Good && second == Good)];
+                let is_open = first == Good && second == Good;
+                let what = format!("{first:?} and {second:?}");
+                assert_came_to(
+                    looked_at("table-kinds", &files),
+                    &files,
+                    &[entry],
+                    is_open,
+                    &what,
+                );
             }
         }
     }
@@ -7493,8 +7555,8 @@ mod tests {
                 ("audio-0000.ogg.partial", Good),
             ],
         ] {
-            let (ours, folder, _) = looked_at(&files);
-            let (theirs, mains, _) = looked_at(&[]);
+            let (ours, folder, _) = looked_at("table-main", &files);
+            let (theirs, mains, _) = looked_at("table-main", &[]);
             for (name, holds) in &files {
                 std::fs::write(mains.join(name), holds.bytes(name)).expect("a file");
             }
