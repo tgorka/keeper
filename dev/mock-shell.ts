@@ -12324,6 +12324,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   wet_ink: () => ({ on: false, seq: 0 }),
   // A browser keeps its cookies by itself.
   choices_keep: () => null,
+  system_bars: () => null,
   // --- Voice (Epic 62, Story 62.5) ----------------------------------------
   voice_availability: () => voiceUnavailable(),
   voice_watch: (payload) => {

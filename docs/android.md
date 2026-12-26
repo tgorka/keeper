@@ -166,6 +166,13 @@ keeper's data, so it runs on an emulator only. A server on this computer is with
 at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
 the same way.
 
+## The system's bars
+
+Android draws its clock and the line at the foot over keeper, in dark or in light signs, and takes the
+device's day for both at keeper's start. keeper's own day, a page's paper and a dark menu change while
+it is open, so the page looks at the colour under them (`src/lib/system-bars.ts`) and says it at every
+change (`system_bars`, `PagePlugin.kt`).
+
 ## The keyboard
 
 keeper draws to the screen's edges, so Android tells it where the on-screen keyboard is and

@@ -9,3 +9,13 @@ pub async fn choices_keep() {
     #[cfg(target_os = "android")]
     crate::page_android::ask("keep", serde_json::json!({})).await;
 }
+
+/// Whether the ground is dark under the clock (`top`) and under the bar at the foot
+/// (`bottom`): Android draws light signs there then, and dark ones otherwise.
+#[tauri::command]
+pub async fn system_bars(top: bool, bottom: bool) {
+    #[cfg(target_os = "android")]
+    crate::page_android::ask("bars", serde_json::json!({ "top": top, "bottom": bottom })).await;
+    #[cfg(not(target_os = "android"))]
+    let _ = (top, bottom);
+}
