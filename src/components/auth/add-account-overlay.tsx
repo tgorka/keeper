@@ -5,7 +5,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { useAddAccountStore } from "@/lib/stores/add-account";
-import { refocusOnceReleased } from "@/lib/stores/companion-inside";
+import { focusedNow, refocusOnceReleased } from "@/lib/stores/companion-inside";
 
 export function AddAccountOverlay() {
   const open = useAddAccountStore((s) => s.open);
@@ -20,7 +20,7 @@ function Overlay({ onDone }: { onDone: () => void }) {
   // focus to its button first: what had it last outside the form is where the person was.
   useLayoutEffect(() => {
     const own = form.current;
-    let from = document.activeElement;
+    let from = focusedNow();
     const note = ({ target }: FocusEvent) => {
       if (target instanceof HTMLElement && !own?.contains(target)) from = target;
     };
@@ -30,7 +30,7 @@ function Overlay({ onDone }: { onDone: () => void }) {
       const { activeElement: now } = document;
       // The form is on its way out: what has the focus in it lets go first.
       if (now instanceof HTMLElement && own?.contains(now)) now.blur();
-      if (from instanceof HTMLElement) refocusOnceReleased(from);
+      if (from !== null) refocusOnceReleased(from);
     };
   }, []);
   return (

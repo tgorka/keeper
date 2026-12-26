@@ -1,6 +1,6 @@
 /** The keyboard goes back to where it was once a dialog that a key opened is gone (E04 S6). */
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const paletteQuery = vi.fn(() =>
@@ -37,10 +37,11 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { commandPaletteStore } from "@/lib/stores/command-palette";
-import { followCompanionInside, onceReleased } from "@/lib/stores/companion-inside";
+import { onceReleased, opensHere } from "@/lib/stores/companion-inside";
 import { newChatStore } from "@/lib/stores/new-chat";
 
 const shut = () =>
@@ -54,8 +55,9 @@ let stop = () => {};
 beforeEach(() => {
   shut();
   mockIPC(() => null, { shouldMockEvents: true });
-  // keeper's main window, which knows the keys that are down.
-  stop = followCompanionInside();
+  // keeper's main window as on a Mac: it knows the keys that are down, though the companion cannot stand in it.
+  stop = renderHook(useCompanionInsideHere).unmount;
+  expect(opensHere()).toBe(false);
 });
 afterEach(() => {
   stop();
@@ -143,6 +145,31 @@ it("drops nothing that waits for the same key, and takes no focus somebody has",
     expect(there ? screen.getByRole("button", { name: "There" }) : here()).toHaveFocus();
   }
   expect(enters).toHaveBeenCalledTimes(2);
+});
+
+it("leads back to the same from a second dialog, opened before the first one's key is up", async () => {
+  render(
+    <>
+      <button type="button">Here</button>
+      <CheatSheetOverlay />
+      <CommandPalette />
+    </>,
+  );
+  here().focus();
+  act(() => cheatSheetStore.getState().open());
+  fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape", code: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await act(() => new Promise((done) => setTimeout(done, 20)));
+  expect(document.body).toHaveFocus();
+  act(() => commandPaletteStore.getState().open());
+  const second = await screen.findByRole("dialog");
+  await waitFor(() => expect(second.contains(document.activeElement)).toBe(true));
+  fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+  expect(second.contains(document.activeElement)).toBe(true);
+  fireEvent.keyDown(document.activeElement ?? second, { key: "Escape", code: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+  await waitFor(() => expect(here()).toHaveFocus());
 });
 
 it("leaves it to the chat that was made", async () => {

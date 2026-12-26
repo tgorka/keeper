@@ -16,6 +16,7 @@ import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
+import { linuxChords } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { type CapabilitiesVm, companionOpen } from "@/lib/ipc/client";
 import {
@@ -470,28 +471,49 @@ export const useShrunk = (): boolean =>
 const held = new Set<string>();
 let released: (() => void) | null = null;
 /** The focus on its way back to a control of keeper's: apart, for it takes no place from the client's. */
-let refocused: (() => void) | null = null;
+let refocused: HTMLElement | null = null;
 
-/** A key that is still down goes on in whatever has the focus next: none is handed to an agent so. */
-function followKeys(): () => void {
-  // A repeat of a key that went down in the client has no release here.
-  const down = ({ code, repeat }: KeyboardEvent) => {
-    if (!repeat) held.add(code);
+const refocus = (to: HTMLElement): void => {
+  const { activeElement: now } = document;
+  const nowhere = now === null || now === document.body;
+  if (nowhere && to.isConnected) to.focus({ preventScroll: true });
+};
+
+/**
+ * A key that is still down goes on in whatever has the focus next: none is handed to an agent so. keeper's
+ * main window knows the keys that are down from now on, until the answer is called, on every system.
+ */
+export function followKeys(): () => void {
+  /** Those that went down while Command was: a Mac says nothing of their release. */
+  const withCommand = new Set<string>();
+  // A repeat of a key that went down in the client has no release here, and Caps Lock has one on a Mac
+  // only when it is switched off.
+  const down = ({ code, repeat, metaKey }: KeyboardEvent) => {
+    if (repeat || code === "CapsLock") return;
+    held.add(code);
+    if (metaKey) withCommand.add(code);
   };
   const done = () => {
     if (held.size > 0) return;
-    const now = [refocused, released];
+    const [to, run] = [refocused, released];
     refocused = null;
     released = null;
-    for (const run of now) run?.();
+    if (to !== null) refocus(to);
+    run?.();
   };
   const up = ({ code }: KeyboardEvent) => {
     held.delete(code);
+    withCommand.delete(code);
+    if (code.startsWith("Meta") && !linuxChords()) {
+      for (const one of withCommand) held.delete(one);
+      withCommand.clear();
+    }
     done();
   };
   // The keys of a window that is left are let go elsewhere.
   const gone = () => {
     held.clear();
+    withCommand.clear();
     done();
   };
   window.addEventListener("keydown", down, true);
@@ -520,14 +542,15 @@ export function onceReleased(run: () => void): void {
  * somewhere else meanwhile.
  */
 export function refocusOnceReleased(to: HTMLElement): void {
-  const run = () => {
-    const { activeElement: now } = document;
-    const nowhere = now === null || now === document.body;
-    if (nowhere && to.isConnected) to.focus({ preventScroll: true });
-  };
   refocused = null;
-  if (held.size === 0) run();
-  else refocused = run;
+  if (held.size === 0) refocus(to);
+  else refocused = to;
+}
+
+/** What has the focus, or gets it back once no key is down: where the next dialog leads back to. */
+export function focusedNow(): HTMLElement | null {
+  const { activeElement: now } = document;
+  return now instanceof HTMLElement && now !== document.body ? now : refocused;
 }
 
 /**
@@ -586,7 +609,6 @@ export function followCompanionInside(): () => void {
     }
   };
   follow().catch(logFailure("companion.inside.follow"));
-  const offKeys = followKeys();
   const offView = primaryViewStore.subscribe(({ view }, before) => {
     if (view === COMPANION_VIEW && before.view !== view) {
       const fromStone = before.view === RIVER_VIEW && getState().onStone;
@@ -596,7 +618,6 @@ export function followCompanionInside(): () => void {
   });
   return () => {
     live = false;
-    offKeys();
     offView();
     off();
     setState({ main: false });
