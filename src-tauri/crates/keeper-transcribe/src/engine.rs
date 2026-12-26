@@ -1,0 +1,150 @@
+//! The [`SpeechEngine`] of these models.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use keeper_recordings::transcription::{
+    AsrOutput, AudioTrackInfo, DiarOutput, EngineError, EngineUnavailable, ModelSet, SpeechEngine,
+    TrackSelect, TranscriptionLanguage,
+};
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+
+use crate::decode;
+use crate::models::Checked;
+use crate::speakers::Speakers;
+use crate::speech::Speech;
+
+pub(crate) fn failed(what: &str, error: impl std::fmt::Display) -> EngineError {
+    EngineError(format!("{what}: {error}"))
+}
+
+pub(crate) fn session(path: &Path, threads: usize) -> Result<Session, EngineError> {
+    let build = || -> ort::Result<Session> {
+        Session::builder()?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_intra_threads(threads)?
+            .with_inter_threads(1)?
+            // Waiting threads sleep: others on this computer go first.
+            .with_intra_op_spinning(false)?
+            .commit_from_file(path)
+    };
+    build().map_err(|e| failed("a model could not be opened", e))
+}
+
+struct Loaded {
+    speech: Speech,
+    speakers: Speakers,
+}
+
+/// Loaded once, and used by one call at a time.
+pub struct OnnxEngine {
+    loaded: Mutex<Loaded>,
+    /// A model failed, which is never the recording's fault.
+    broken: AtomicBool,
+}
+
+impl OnnxEngine {
+    /// # Errors
+    /// A checked file ONNX Runtime does not open.
+    pub fn open(models: &Checked, threads: usize) -> Result<Self, EngineError> {
+        Ok(Self {
+            loaded: Mutex::new(Loaded {
+                speech: Speech::load(&models.speech, threads)?,
+                speakers: Speakers::load(&models.speakers, &models.voice, threads)?,
+            }),
+            broken: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether an error came from a model and not from the recording.
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    fn with<T>(
+        &self,
+        work: impl FnOnce(&mut Loaded) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let done = work(&mut self.loaded.lock().unwrap_or_else(PoisonError::into_inner));
+        if done.is_err() {
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        done
+    }
+}
+
+impl SpeechEngine for OnnxEngine {
+    fn availability(&self) -> Result<(), EngineUnavailable> {
+        Ok(())
+    }
+
+    /// Nothing is left to do: [`OnnxEngine::open`] loaded a checked set.
+    fn load(&self, _models_root: &Path, _set: &ModelSet) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn audio_tracks(&self, media: &Path) -> Result<Vec<AudioTrackInfo>, EngineError> {
+        decode::tracks(media)
+    }
+
+    fn decode(
+        &self,
+        media: &Path,
+        track: TrackSelect,
+        range: Option<(f64, f64)>,
+    ) -> Result<Vec<f32>, EngineError> {
+        let samples = decode::samples(media, track)?;
+        Ok(match range {
+            None => samples,
+            Some((from, to)) => {
+                let at = |second: f64| {
+                    ((second.max(0.0) * crate::RATE as f64) as usize).min(samples.len())
+                };
+                samples[at(from)..at(to.max(from))].to_vec()
+            }
+        })
+    }
+
+    /// Parakeet hears by itself which of its languages is spoken.
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        _language: TranscriptionLanguage,
+    ) -> Result<AsrOutput, EngineError> {
+        self.with(|loaded| loaded.speech.hear(samples))
+    }
+
+    fn diarize(&self, samples: &[f32]) -> Result<DiarOutput, EngineError> {
+        self.with(|loaded| loaded.speakers.hear(samples))
+    }
+
+    fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>, EngineError> {
+        // One of the bank's clips, which says nothing of the recording or the models.
+        self.loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .speakers
+            .vector(samples)
+    }
+
+    /// Never: the voices were grouped by the likeness of all their pairs. Their
+    /// middles are always more alike than that, and would join two people.
+    fn same_voice(&self) -> f32 {
+        f32::INFINITY
+    }
+
+    /// Between two files only the middles are left to compare. Those of one person
+    /// were 0.81 alike and more, those of two at most 0.54 (meetings of AMI, and
+    /// seventeen readers of MLS).
+    fn same_across_files(&self) -> f32 {
+        0.70
+    }
+
+    /// As long as what was decoded: a header may say anything.
+    fn length(&self, _said_s: f64, samples: usize) -> f64 {
+        samples as f64 / crate::RATE as f64
+    }
+}
