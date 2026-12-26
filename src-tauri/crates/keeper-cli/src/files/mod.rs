@@ -47,6 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{ArgMatches, FromArgMatches as _};
+use keeper_files::after_stop::HeldChoice;
 use keeper_files::module::{failure_answer as files_failure, put_answer, FilesBinding, Opener};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_files_api::catalogue::MODULE;
@@ -234,6 +235,18 @@ pub(crate) enum Command {
     /// A release pass now, as *Release now* runs it (every drive with a
     /// folder, under its mode).
     Release,
+    /// What a drive's folder has to check since the computer stopped without warning:
+    /// nothing of it is sent before you choose, for one file (`--path`) or for all.
+    Check {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        path: Option<String>,
+        /// `theirs`: use the drive's version; yours is kept beside it as a copy, unless the
+        /// drive has it already. `mine`: send mine. `read`: what was fetched again is read.
+        #[arg(long, value_enum)]
+        choose: Option<CheckArg>,
+    },
     /// Set a drive's release mode (`--drive ""` for every drive of the
     /// domain) and its window.
     ReleaseMode {
@@ -269,6 +282,14 @@ pub(crate) enum Command {
     /// identity wrote last are replaced or removed. The same list again
     /// continues a run that was cut.
     Mirror(mirror::MirrorArgs),
+}
+
+/// What to do with what is to check, as typed.
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(crate) enum CheckArg {
+    Theirs,
+    Mine,
+    Read,
 }
 
 /// A release mode as typed.
@@ -743,6 +764,7 @@ pub(crate) fn files_over(
     let files = Files::new(url, source.clone(), transfer.cloned(), layout)
         .map_err(|e| files_failure(&e))?
         .with_marks(Arc::new(marks))
+        .without_passes()
         .without_logs();
     let files = match cache_bytes {
         Some(bytes) => files.with_cache_ceiling(bytes),
@@ -1021,6 +1043,26 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                 json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
             )
         }
+        Command::Check {
+            drive,
+            path,
+            choose,
+        } => {
+            let choice = choose.map(|choose| match choose {
+                CheckArg::Theirs => HeldChoice::Theirs,
+                CheckArg::Mine => HeldChoice::Mine,
+                CheckArg::Read => HeldChoice::Read,
+            });
+            let mut chosen = 0;
+            if let Some(choice) = choice {
+                chosen = files
+                    .choose_held(drive, path.as_deref(), choice)
+                    .map_err(|e| files_failure(&e))?;
+                files.on_round().map_err(|e| files_failure(&e))?;
+            }
+            let held = files.held_files(drive).map_err(|e| files_failure(&e))?;
+            Ok(json!({ "drive": drive, "chosen": chosen, "held": held }))
+        }
         Command::Releases { after, limit } => {
             let page = files
                 .releases(after, *limit)
@@ -1277,9 +1319,37 @@ fn sentence_with_actors(
             answer["seq"].as_str().unwrap_or("-")
         );
     }
+    if answer.get("chosen").is_some() {
+        return held_lines(answer);
+    }
     // `get`: the cached file's path alone, so a shell reads it as `lfs-object`
     // printed the store's (119.6); `fetched` says whether it travelled.
     answer["file"].as_str().unwrap_or_default().to_owned()
+}
+
+/// What a drive's folder has to check, for a person: how many, then each with its sentence.
+fn held_lines(answer: &Value) -> String {
+    let (held, count) = (&answer["held"], |key: &str| answer["held"][key].as_u64());
+    let mut lines = vec![match held.is_null() {
+        true => "Nothing to check.".to_owned(),
+        false => format!(
+            "{} to check, {} missing, {} fetched again, {} that cannot be read",
+            count("toCheck").unwrap_or_default(),
+            count("missing").unwrap_or_default(),
+            count("back").unwrap_or_default(),
+            count("unread").unwrap_or_default()
+        ),
+    }];
+    lines.extend(held["looking"].as_str().map(str::to_owned));
+    for line in held["lines"].as_array().into_iter().flatten() {
+        // A name may hold what a terminal takes for a command.
+        let path = line["path"].as_str().unwrap_or_default();
+        lines.push(format!(
+            "{path:?}: {}",
+            line["sentence"].as_str().unwrap_or_default()
+        ));
+    }
+    lines.join("\n")
 }
 
 /// A page of `files.text` for a person: how to take it, then the text or why there

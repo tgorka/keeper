@@ -31,6 +31,8 @@
 //! later call refuses with one sentence; materialized files stay in their
 //! folders as plain files.
 
+pub(crate) mod boot;
+pub(crate) mod held;
 pub mod store;
 
 use std::collections::{HashMap, HashSet};
@@ -292,6 +294,9 @@ pub struct DriveCardVm {
     /// What write-back is doing in the drive's folder (119.2): filled in by
     /// the shell from the domain's [`crate::writeback::WriteBack`] cards.
     pub write_back: Option<crate::writeback::WriteBackVm>,
+    /// What the drive's folder has to check since the system stopped, and what came back.
+    #[ts(optional = nullable)]
+    pub held: Option<crate::after_stop::HeldVm>,
 }
 
 fn local(refusal: LocalRefusal) -> FilesError {
@@ -1123,7 +1128,7 @@ impl Files {
         self.materialize_listed(&entry, listed, progress)
     }
 
-    fn materialize_listed(
+    pub(crate) fn materialize_listed(
         &self,
         entry: &Entry,
         listed: Listed,
@@ -1871,8 +1876,9 @@ impl Files {
         let mut cursor = drive.cursor.clone();
         let mut folders = Folders::default();
         let pins = self.drive_pins(&name)?;
+        let held = self.local.held_rows(&name)?;
         for row in rows[start..].iter().chain(rows[..start].iter()) {
-            if row.fetch_tmp.is_some() {
+            if row.fetch_tmp.is_some() || held.contains(&row.entry_id) {
                 continue;
             }
             // Its clock is asked first, as if nothing pinned it: a pinned file
@@ -1946,6 +1952,7 @@ impl Files {
     /// ran [`Files::flush`] so the queue is not flushed twice.
     pub(crate) fn on_round_after_flush(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
+        self.mend_after_a_stop()?;
         self.follow_remote()?;
         let pins = self.sync_pins(&mut |_| {})?;
         let edge = self.release(Trigger::Edge)?;
@@ -2060,6 +2067,7 @@ impl Files {
             warning: None,
             error,
             write_back: None,
+            held: self.held_files(drive)?,
         })
     }
 

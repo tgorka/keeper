@@ -57,6 +57,7 @@
 //! ports and the two leaves (`keeper-paths`, `keeper-folder`) only.
 
 mod across;
+pub mod after_stop;
 pub mod cache;
 mod command;
 mod copy;
@@ -299,6 +300,8 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// Held while what a stop of the system left is looked at ([`after_stop`]).
+    pub(crate) look: Mutex<()>,
     /// True while a non-blocking read-triggered background flush is scheduled or
     /// running for this layout so concurrent reads never spawn duplicate tasks.
     #[cfg(feature = "module")]
@@ -327,6 +330,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                look: Mutex::new(()),
                 #[cfg(feature = "module")]
                 bg_flush: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "module")]
@@ -373,6 +377,8 @@ pub struct Files {
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
     /// Whether the devices' logs are not there ([`Files::without_logs`]).
     logs_hidden: bool,
+    /// Whether no pass runs over this store ([`Files::without_passes`]).
+    passless: bool,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -411,6 +417,7 @@ impl Files {
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             logs_hidden: false,
+            passless: false,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -474,6 +481,15 @@ impl Files {
     #[must_use]
     pub fn without_logs(mut self) -> Self {
         self.logs_hidden = true;
+        self
+    }
+
+    /// For a program that runs no write-back passes of its own: what a pass does first after
+    /// a stop of the system, looking at each file in the drives' folders, it does before it
+    /// sends something.
+    #[must_use]
+    pub fn without_passes(mut self) -> Self {
+        self.passless = true;
         self
     }
 

@@ -599,6 +599,7 @@ impl Files {
         let payload = json!({ "operation": operation });
         match self.deliver("files.put", &request_id, payload)? {
             // The server may have heard it and not been heard.
+            Delivered::Looking(why) => return Err(why),
             Delivered::Unreached | Delivered::Unseen => {
                 return Err(FilesError::Unanswered(request_id))
             }

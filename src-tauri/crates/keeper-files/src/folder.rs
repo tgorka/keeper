@@ -50,6 +50,8 @@ pub(crate) mod seam {
         pub(crate) static NO_CLOBBER: Cell<bool> = const { Cell::new(false) };
         /// No hard link can be made here.
         pub(crate) static NO_LINK: Cell<bool> = const { Cell::new(false) };
+        /// A program serves the volumes, and nothing proves what they hold.
+        pub(crate) static SERVED: Cell<bool> = const { Cell::new(false) };
         /// Runs once a copy's bytes are written and flushed, before they
         /// take their name; given the name's path.
         pub(crate) static MID_COPY: RefCell<Option<Look>> = const { RefCell::new(None) };
@@ -578,6 +580,32 @@ impl DirHandle {
         Ok(false)
     }
 
+    /// Put all that was written on this folder's volume on its disk; `false` where that
+    /// is not known to do so: behind a program that serves the volume.
+    pub(crate) fn flush_volume(&self) -> io::Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            const FUSE: u64 = 0x6573_5546;
+            let kind = rustix::fs::fstatfs(&self.fd)?.f_type;
+            #[allow(clippy::unnecessary_fallible_conversions)]
+            if u64::try_from(kind).is_ok_and(|kind| kind & 0xFFFF_FFFF == FUSE) {
+                return Ok(false);
+            }
+            rustix::fs::syncfs(&self.fd)?;
+            Ok(true)
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            // Every volume is told to write; the drive of this one then empties its cache.
+            // A volume that cannot answers with an error.
+            rustix::fs::sync();
+            rustix::fs::fcntl_fullfsync(&self.fd)?;
+            Ok(true)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        Ok(false)
+    }
+
     /// Flush this directory's entries to the disk: a name made or removed
     /// in it survives a crash.
     pub(crate) fn sync(&self) -> io::Result<()> {
@@ -934,6 +962,12 @@ impl DirHandle {
             let _ = std::fs::remove_file(to.path.join(&temp));
             return Err(error);
         }
+        Ok(false)
+    }
+
+    /// Not known here.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    pub(crate) fn flush_volume(&self) -> io::Result<bool> {
         Ok(false)
     }
 

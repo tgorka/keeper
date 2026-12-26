@@ -93,6 +93,10 @@ pub enum LocalRefusal {
     /// The bytes at the path are not the bytes keeper last fetched or
     /// published there (checked by hash), or keeper never put a file there.
     Modified { path: String },
+    /// After the system stopped, a person has not said yet which version counts there.
+    ToCheck { path: String },
+    /// After the system stopped, the files of the drive are still looked at.
+    Looking { drive: String },
     /// A pin holds it (checked first and again just before the delete).
     Pinned { path: String, by: PinSource },
     /// The server did not confirm that its manifest names this content.
@@ -143,6 +147,14 @@ impl LocalRefusal {
             Self::AlreadyVirtual { path } => {
                 format!("\"{path}\" is not on this device; there is nothing to release.")
             }
+            Self::ToCheck { path } => format!(
+                "\"{path}\" is to check since the computer stopped: choose on the drive's card, or \
+                 with \"keeper-cli files check\", to use the drive's version or to send this one."
+            ),
+            Self::Looking { drive } => format!(
+                "The computer stopped without warning, and keeper still looks at what is here of \
+                 \"{drive}\". Try again when that is done: the drive's card says how far it is."
+            ),
             Self::Modified { path } => format!(
                 "\"{path}\" on this device is not the file keeper put there, so keeper will not \
                  replace or delete it."

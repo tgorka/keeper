@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
+use keeper_files::after_stop::HeldChoice;
 use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
 use keeper_files::recordings::{self, RecordingsInDriveVm};
@@ -115,6 +116,7 @@ pub const COMMANDS: &[&str] = &[
     "files_unpin",
     "files_materialize",
     "files_dehydrate",
+    "files_held_choose",
     "files_release_now",
     "files_set_release_mode",
     "files_sync_overview",
@@ -427,6 +429,12 @@ args!(Folder {
     domain: String,
     drive: String,
     folder: PathBuf,
+});
+args!(HeldChoiceArgs {
+    domain: String,
+    drive: String,
+    path: Option<String>,
+    choice: HeldChoice,
 });
 args!(ReleaseModeArgs {
     domain: String,
@@ -1112,6 +1120,18 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 path,
             } = read_args(args)?;
             with_files(host, domain, move |files| files.dehydrate(&at(drive, path))).await
+        }
+        "files_held_choose" => {
+            let HeldChoiceArgs {
+                domain,
+                drive,
+                path,
+                choice,
+            } = read_args(args)?;
+            with_files(host, domain, move |files| {
+                files.choose_held(&drive, path.as_deref(), choice)
+            })
+            .await
         }
         "files_release_now" => {
             let Domain { domain } = read_args(args)?;

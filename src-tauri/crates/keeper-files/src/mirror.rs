@@ -589,6 +589,7 @@ impl Files {
         let receipt = loop {
             match self.deliver("files.change", &request_id, payload.clone())? {
                 Delivered::Receipt(receipt) => break receipt,
+                Delivered::Looking(why) => return Err(why),
                 Delivered::Unseen if unseen == LOOKS => {
                     return Err(FilesError::Unanswered(request_id));
                 }

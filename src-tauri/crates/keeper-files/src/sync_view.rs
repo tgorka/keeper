@@ -573,6 +573,7 @@ mod tests {
             warning: None,
             error: None,
             write_back: None,
+            held: None,
         }
     }
 

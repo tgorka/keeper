@@ -1,0 +1,465 @@
+//! What this device is not sure of after the system stopped with keeper at work.
+//!
+//! A system that stops takes with it what it had not put on the disk yet: of the
+//! files, and of what the store says about them, each its own part. Whether that may
+//! have happened is decided once, by whoever opens the store first: it was last opened
+//! in another run of the system ([`super::boot`]), and there is no mark that keeper
+//! ended with all of it on the disk. The mark goes with the next write of anybody, so
+//! none stands that says too much, also where an older keeper wrote.
+//!
+//! Then each row that was there is **unsure** until its file was looked at, and what is
+//! not as its row says is **held** ([`crate::after_stop`]).
+
+use std::collections::HashSet;
+
+use rusqlite::{params, OptionalExtension as _, TransactionBehavior};
+
+use super::boot::Start;
+use super::store::{db_err, map_seen, u64_to_i64, LocalStore, Seen};
+use crate::after_stop::HeldWhy;
+use crate::FilesError;
+
+/// Made with the rest of the store's tables.
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS unsure (
+    server TEXT NOT NULL, domain TEXT NOT NULL, entry_id TEXT NOT NULL, drive TEXT NOT NULL,
+    path TEXT NOT NULL, content_id TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    mtime_ns TEXT NOT NULL, inode TEXT NOT NULL,
+    PRIMARY KEY (server, domain, entry_id)
+);
+CREATE TABLE IF NOT EXISTS unwalked (
+    server TEXT NOT NULL, domain TEXT NOT NULL, drive TEXT NOT NULL,
+    PRIMARY KEY (server, domain, drive)
+);
+CREATE TABLE IF NOT EXISTS held (
+    server TEXT NOT NULL, domain TEXT NOT NULL, drive TEXT NOT NULL, path TEXT NOT NULL,
+    entry_id TEXT, why TEXT NOT NULL, content_id TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    mtime_ns TEXT NOT NULL, inode TEXT NOT NULL, failed TEXT,
+    PRIMARY KEY (server, domain, drive, path)
+);
+";
+
+/// The tables whose writes take the mark away.
+const WRITTEN: [&str; 4] = ["seen", "materialized", "pending", "held"];
+
+const RUN: &str = "run";
+const ENDED: &str = "ended_whole";
+/// Set while keeper ends, before the disks are flushed; what is written then takes it away.
+const ENDING: &str = "ending";
+/// The last time known from before the stop, in nanoseconds.
+const KNOWN: &str = "known_before";
+
+/// `why` as the store has it.
+fn word(why: HeldWhy) -> String {
+    serde_json::to_string(&why).unwrap_or_default()
+}
+
+/// One held place of a drive: `file.entry_id` is empty where no entry is named, and the
+/// rest of `file` is what lay there when it was looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hold {
+    pub(crate) file: Seen,
+    pub(crate) why: HeldWhy,
+    /// What went wrong last with fetching it, for a person.
+    pub(crate) failed: Option<String>,
+}
+
+impl LocalStore {
+    /// Decide whether what the store says is sure in this run of the system. `written` is
+    /// when the store was written last.
+    pub(super) fn note_run(
+        conn: &rusqlite::Connection,
+        written: Option<i128>,
+    ) -> rusqlite::Result<()> {
+        let (run, is) = (super::boot::run(), super::boot::is);
+        let value = |key: &str| {
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        };
+        if value(RUN)?.as_deref().is_some_and(is) && value(ENDED)?.is_none() {
+            return Ok(());
+        }
+        // For good, before anything else is done.
+        conn.execute_batch("PRAGMA fullfsync = ON; PRAGMA synchronous = FULL;")?;
+        let noted = (|| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if !value(RUN)?.as_deref().is_some_and(is) && value(ENDED)?.is_none() {
+                // The two rows of a file are written one after the other: where the stop came
+                // in between, the ledger is a version ahead, and nobody would fetch that one.
+                tx.execute_batch(
+                    "INSERT OR REPLACE INTO unsure SELECT server, domain, entry_id, drive, path, \
+                      content_id, size_bytes, mtime_ns, inode FROM seen; \
+                     INSERT OR IGNORE INTO unwalked SELECT server, domain, drive FROM drives \
+                      WHERE folder IS NOT NULL; \
+                     UPDATE materialized SET revision = '', content_id = (SELECT content_id \
+                       FROM seen AS s WHERE s.server = materialized.server \
+                       AND s.domain = materialized.domain AND s.entry_id = materialized.entry_id) \
+                      WHERE fetch_tmp IS NULL AND EXISTS (SELECT 1 FROM seen AS s \
+                       WHERE s.server = materialized.server AND s.domain = materialized.domain \
+                       AND s.entry_id = materialized.entry_id \
+                       AND s.content_id <> materialized.content_id);",
+                )?;
+                let known = tx
+                    .prepare("SELECT mtime_ns FROM seen")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(|ns| ns.ok()?.parse::<i128>().ok())
+                    .chain(written)
+                    .max();
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![KNOWN, known.map(|ns| ns.to_string()).unwrap_or_default()],
+                )?;
+            }
+            tx.execute("DELETE FROM meta WHERE key = ?1", [ENDED])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                [RUN, run.as_str()],
+            )?;
+            tx.commit()
+        })();
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF;")?;
+        noted
+    }
+
+    /// When this run of the system started.
+    pub(crate) fn start(&self) -> Result<Start, FilesError> {
+        let known: Option<String> = self
+            .conn()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [KNOWN], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_err)?;
+        Ok(Start::after(known.and_then(|ns| ns.parse().ok())))
+    }
+
+    /// The triggers that take the mark away with any write.
+    pub(super) fn unmark_on_write() -> String {
+        let one = |table: &str, when: &str| {
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_{when}_unmarks AFTER {when} ON {table} \
+                 BEGIN DELETE FROM meta WHERE key IN ('{ENDED}', '{ENDING}'); END;"
+            )
+        };
+        WRITTEN
+            .iter()
+            .flat_map(|table| ["INSERT", "UPDATE", "DELETE"].map(|when| one(table, when)))
+            .collect()
+    }
+
+    /// Keeper ends: the disks are flushed next.
+    pub(crate) fn begin_end(&self) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                [ENDING],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// Mark, for good, that all this store speaks of is on the disk: its files were flushed
+    /// since [`Self::begin_end`], and nothing was written meanwhile.
+    pub(crate) fn mark_whole(&self) -> Result<(), FilesError> {
+        self.conn()
+            .execute_batch(&format!(
+                "PRAGMA fullfsync = ON; PRAGMA synchronous = FULL; \
+                 UPDATE OR REPLACE meta SET key = '{ENDED}' WHERE key = '{ENDING}'; \
+                 PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF;"
+            ))
+            .map_err(db_err)
+    }
+
+    /// The rows of `drive` whose files were not looked at since the stop, as they were.
+    pub(crate) fn unsure(&self, drive: &str) -> Result<Vec<Seen>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM unsure \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 ORDER BY path",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![self.server(), self.domain(), drive], map_seen)
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// Nothing is known any more of the files of `entries`.
+    pub(crate) fn forget_rows(&self, entries: &[&str]) -> Result<(), FilesError> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        for table in ["seen", "materialized"] {
+            let gone =
+                format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND entry_id = ?3");
+            let mut gone = tx.prepare_cached(&gone).map_err(db_err)?;
+            for id in entries {
+                gone.execute(params![self.server(), self.domain(), id])
+                    .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// The files of `looked` were looked at, and `holds` came of it.
+    pub(crate) fn looked_at(&self, looked: &[&str], holds: &[Hold]) -> Result<(), FilesError> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        for id in looked {
+            tx.prepare_cached(
+                "DELETE FROM unsure WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            )
+            .and_then(|mut row| row.execute(params![self.server(), self.domain(), id]))
+            .map_err(db_err)?;
+        }
+        for hold in holds {
+            let file = &hold.file;
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO held VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL)",
+            )
+            .and_then(|mut row| {
+                row.execute(params![
+                    self.server(),
+                    self.domain(),
+                    &file.drive,
+                    &file.path,
+                    Some(&file.entry_id).filter(|id| !id.is_empty()),
+                    word(hold.why),
+                    &file.content_id,
+                    u64_to_i64(file.size).unwrap_or(i64::MAX),
+                    file.mtime_ns.to_string(),
+                    file.inode.to_string(),
+                ])
+            })
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// What is held of `drive`.
+    pub(crate) fn holds(&self, drive: &str) -> Result<Vec<Hold>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT coalesce(entry_id, ''), drive, path, content_id, size_bytes, mtime_ns, \
+                 inode, why, failed FROM held WHERE server = ?1 AND domain = ?2 AND drive = ?3 \
+                 ORDER BY path",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![self.server(), self.domain(), drive], |r| {
+                Ok(Hold {
+                    file: map_seen(r)?,
+                    why: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(HeldWhy::Differs),
+                    failed: r.get(8)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// The rows whose file is the very one `file` names, wherever it was.
+    pub(crate) fn rows_of(&self, file: &Seen) -> Result<Vec<Seen>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND inode = ?4 AND mtime_ns = ?5",
+            )
+            .map_err(db_err)?;
+        let (inode, mtime) = (file.inode.to_string(), file.mtime_ns.to_string());
+        let rows = found
+            .query_map(
+                params![self.server(), self.domain(), &file.drive, inode, mtime],
+                map_seen,
+            )
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    /// The entries of `drive` that are held or not looked at yet.
+    pub(crate) fn held_rows(&self, drive: &str) -> Result<HashSet<String>, FilesError> {
+        let unsure = self.unsure(drive)?.into_iter();
+        let holds = self.holds(drive)?.into_iter();
+        let held = holds
+            .filter(|hold| hold.why != HeldWhy::Back)
+            .map(|hold| hold.file);
+        Ok(unsure.chain(held).map(|file| file.entry_id).collect())
+    }
+
+    /// `hold` is held for another reason from now on, or, with none, no more; not one
+    /// that was written anew since it was read.
+    pub(crate) fn rehold(&self, hold: &Hold, why: Option<HeldWhy>) -> Result<bool, FilesError> {
+        let file = &hold.file;
+        let conn = self.conn();
+        let what = match why {
+            Some(_) => "UPDATE held SET why = ?6, failed = NULL",
+            None => "DELETE FROM held",
+        };
+        conn.execute(
+            &format!(
+                "{what} WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4 \
+                 AND why = ?5 AND ?6 = ?6 AND mtime_ns = ?7 AND inode = ?8"
+            ),
+            params![
+                self.server(),
+                self.domain(),
+                &file.drive,
+                &file.path,
+                word(hold.why),
+                word(why.unwrap_or(hold.why)),
+                file.mtime_ns.to_string(),
+                file.inode.to_string(),
+            ],
+        )
+        .map(|changed| changed > 0)
+        .map_err(db_err)
+    }
+
+    /// Note what went wrong last with `hold`.
+    pub(crate) fn note_failure(&self, hold: &Hold, failed: Option<&str>) -> Result<(), FilesError> {
+        let (file, why) = (&hold.file, word(hold.why));
+        self.conn()
+            .execute(
+                "UPDATE held SET failed = coalesce(?6, failed) WHERE server = ?1 AND domain = ?2 \
+                 AND drive = ?3 AND path = ?4 AND why = ?5",
+                params![
+                    self.server(),
+                    self.domain(),
+                    &file.drive,
+                    &file.path,
+                    why,
+                    failed
+                ],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// What the row of `entry_id` says of its file is taken for no proof that it is the one
+    /// keeper knows: the next pass reads it.
+    pub(crate) fn doubt_seen(&self, entry_id: &str) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "UPDATE seen SET mtime_ns = '0' \
+                 WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                params![self.server(), self.domain(), entry_id],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// In `tx`, the rows of `drive` go, and with them what is known of its files here. Those
+    /// that are not sure or held are looked at once more, by the next walk of its folder.
+    pub(super) fn drop_rows(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+    ) -> rusqlite::Result<()> {
+        let of = params![self.server(), self.domain(), drive];
+        for table in ["unsure", "held"] {
+            tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO unwalked SELECT server, domain, drive FROM {table} \
+                     WHERE server = ?1 AND domain = ?2 AND drive = ?3 LIMIT 1"
+                ),
+                of,
+            )?;
+        }
+        for table in ["seen", "materialized", "unsure", "held"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
+                of,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A fetch of `entry_id` that was begun is given up; its row is what it was before.
+    pub(crate) fn end_flight(&self, entry_id: &str) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "UPDATE materialized SET fetch_tmp = NULL, fetch_done = NULL \
+                 WHERE server = ?1 AND domain = ?2 AND entry_id = ?3 AND fetch_tmp IS NOT NULL",
+                params![self.server(), self.domain(), entry_id],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// The drives with a folder here whose files were not all looked at since the stop.
+    pub(crate) fn unwalked(&self) -> Result<Vec<String>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT drive FROM unwalked AS u WHERE server = ?1 AND domain = ?2 \
+                 AND EXISTS (SELECT 1 FROM drives AS d WHERE d.server = u.server \
+                  AND d.domain = u.domain AND d.drive = u.drive AND d.folder IS NOT NULL)",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![self.server(), self.domain()], |r| r.get(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    pub(crate) fn is_unwalked(&self, drive: &str) -> Result<bool, FilesError> {
+        Ok(self.unwalked()?.iter().any(|one| one == drive))
+    }
+
+    /// `hold` is held no more, and its drive's files are looked at once more: this one, and
+    /// those no row speaks of.
+    pub(crate) fn look_again(&self, hold: &Hold) -> Result<(), FilesError> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let file = &hold.file;
+        let of = params![self.server(), self.domain(), &file.drive];
+        tx.execute("INSERT OR IGNORE INTO unwalked VALUES (?1, ?2, ?3)", of)
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO unsure SELECT server, domain, entry_id, drive, path, \
+              content_id, size_bytes, mtime_ns, inode FROM seen \
+             WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+            params![self.server(), self.domain(), &file.entry_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM held WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4",
+            params![self.server(), self.domain(), &file.drive, &file.path],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// One has, and each file no row speaks of was looked at.
+    pub(crate) fn walked(&self, drive: &str) -> Result<(), FilesError> {
+        self.conn()
+            .execute(
+                "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+                params![self.server(), self.domain(), drive],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// The entries of `drive` a fetch of which was begun, and whether a row speaks of a file
+    /// of theirs that was here before.
+    pub(crate) fn flights(&self, drive: &str) -> Result<Vec<(String, bool)>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT entry_id, EXISTS (SELECT 1 FROM seen AS s WHERE s.server = m.server \
+                  AND s.domain = m.domain AND s.entry_id = m.entry_id) FROM materialized AS m \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND fetch_tmp IS NOT NULL",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![self.server(), self.domain(), drive], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+}

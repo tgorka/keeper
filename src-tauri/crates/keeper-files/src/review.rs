@@ -114,6 +114,7 @@ impl Files {
     pub fn operation(&self, change: &Change) -> Result<WireOp, FilesError> {
         match change {
             Change::Put { file, .. } | Change::New { file, .. } => {
+                self.refuse_held_file(file)?;
                 let op = match change {
                     Change::New {
                         parent_id, name, ..
@@ -215,6 +216,7 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 if entry.kind == Kind::Dir
                     && !entry.is_root()
                     && entry.drive_key != parent.drive_key
@@ -234,7 +236,10 @@ impl Files {
                     },
                 )
             }
-            Change::Delete { .. } => ("files.delete", self.operation(change)?),
+            Change::Delete { target } => {
+                self.refuse_held(&self.resolve(target)?)?;
+                ("files.delete", self.operation(change)?)
+            }
         };
         let mut payload = json!({ "operation": op });
         if let (Some(change_set_id), Some(map)) = (change_set_id, payload.as_object_mut()) {
@@ -260,6 +265,7 @@ impl Files {
         let _queue_guard = self.lock_queue();
         let entry = self.resolve(target)?;
         self.still_at(&entry.id, expected)?;
+        self.refuse_held(&entry)?;
         // The revision the caller read, and not the one the row has by now:
         // the replica is not held by the queue's lock.
         let mut payload = json!({ "operation": WireOp::Delete {
@@ -329,6 +335,7 @@ impl Files {
         }
         let request_id = ulid::Ulid::new().to_string();
         match self.deliver("files.propose", &request_id, payload)? {
+            Delivered::Looking(why) => Err(why),
             Delivered::Unreached => Err(FilesError::Offline(
                 "files.propose could not reach server".to_owned(),
             )),
@@ -494,6 +501,7 @@ impl Files {
             &request_id,
             json!({ "decisions": decisions }),
         )? {
+            Delivered::Looking(why) => Err(why),
             Delivered::Unreached => Err(FilesError::Offline(
                 "files.decide could not reach server".to_owned(),
             )),
@@ -726,6 +734,7 @@ impl Files {
         payload: Value,
     ) -> Result<Committed, FilesError> {
         match self.deliver(descriptor, &request_id, payload)? {
+            Delivered::Looking(why) => Err(why),
             Delivered::Unreached => Err(FilesError::Offline(format!(
                 "{descriptor} could not reach server"
             ))),

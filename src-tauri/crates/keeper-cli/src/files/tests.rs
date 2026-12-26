@@ -1113,6 +1113,18 @@ fn release_verbs_follow_each_mode_and_ls_carries_the_local_state() {
         manual["release"][0]
     );
 
+    // What a drive has to check since the computer stopped: here nothing, whatever is chosen.
+    let nothing = json!({ "ok": true, "drive": DRIVE, "chosen": 0, "held": null });
+    assert_eq!(run_ok(&files, &["check", "--drive", DRIVE]), nothing);
+    for choose in ["theirs", "mine", "read"] {
+        let args = ["check", "--drive", DRIVE, "--choose", choose];
+        assert_eq!(run_ok(&files, &args), nothing);
+    }
+    let args = [
+        "check", "--drive", DRIVE, "--path", "A/a.md", "--choose", "mine",
+    ];
+    assert_eq!(run_ok(&files, &args), nothing);
+
     // `scheduled`: a request releases too; a bad slot is refused.
     fetch(&files);
     let bad = run_err(

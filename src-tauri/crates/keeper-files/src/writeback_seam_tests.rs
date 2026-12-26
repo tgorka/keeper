@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -23,7 +24,9 @@ use tempfile::TempDir;
 
 use crate::local::Probes;
 use crate::writeback::{Hook, WriteBack};
-use crate::{Files, Layout, Target};
+use crate::{Change, Files, FilesError, Layout, Target};
+
+mod held;
 
 const DOMAIN: &str = "alpha";
 const DRIVE: &str = "notes";

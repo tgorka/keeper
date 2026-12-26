@@ -176,6 +176,8 @@ import type {
 import { PUSH_OPEN_EVENT, UNIFIEDPUSH_STATUS_EVENT, VOICE_WAKE_EVENT } from "@/lib/ipc/client";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
+import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
@@ -8801,6 +8803,38 @@ function mockDriveCard(domain: string, drive: string, folder: string | null) {
     writeBack: null,
   };
 }
+/** What a drive has to check after the computer stopped, until somebody chooses. */
+const MOCK_TO_CHECK: { lines: HeldLineVm[] } = {
+  lines: [
+    { path: "Notes/2026-12-24.md", why: "differs", sentence: "Not as keeper left it." },
+    { path: "Notes/ideas.md", why: "differs", sentence: "Not as keeper left it." },
+    {
+      path: "Archive/2025/trip to the mountains.md",
+      why: "stray",
+      sentence: "The drive has moved or deleted this file.",
+    },
+    {
+      path: "Notes/shopping.md",
+      why: "back",
+      sentence: "Fetched again. If you had deleted it, delete it again.",
+    },
+  ],
+};
+function mockFilesToCheck(): HeldVm | null {
+  const { lines } = MOCK_TO_CHECK;
+  const back = lines.filter(({ why }) => why === "back").length;
+  return lines.length === 0
+    ? null
+    : {
+        toCheck: lines.length - back,
+        coming: 0,
+        missing: 0,
+        back,
+        unread: 0,
+        lines,
+        looking: null,
+      };
+}
 function mockDrivesSync(): DrivesSyncVm {
   if (drivesSyncParam === "empty") {
     return {
@@ -8849,6 +8883,7 @@ function mockDrivesSync(): DrivesSyncVm {
             },
             card: {
               ...mockDriveCard("tgdrive", MOCK_OWN_NAME, "/Users/ana/Drives/tgdrive"),
+              held: mockFilesToCheck(),
               writeBack: {
                 domain: "tgdrive",
                 drive: MOCK_OWN_NAME,
@@ -13176,6 +13211,14 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     MOCK_FILES_LOCAL.here.add(String(payload.path ?? ""));
     return null;
+  },
+  files_held_choose: ({ path, choice }): number => {
+    const before = MOCK_TO_CHECK.lines.length;
+    MOCK_TO_CHECK.lines = MOCK_TO_CHECK.lines.filter(
+      (line) =>
+        (path !== null && path !== line.path) || (choice === "read") !== (line.why === "back"),
+    );
+    return before - MOCK_TO_CHECK.lines.length;
   },
   files_dehydrate: (payload): null => {
     MOCK_FILES_LOCAL.here.delete(String(payload.path ?? ""));

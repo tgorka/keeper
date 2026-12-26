@@ -291,7 +291,11 @@ impl Drives {
             (wb, None)
         });
         let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
-        let due = self.take_wake(domain)
+        let link = hq.domain_link(domain);
+        let there =
+            link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
+        let due = wb.note_the_server(there)
+            || self.take_wake(domain)
             || wb.wait(Duration::ZERO)
             || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
             || last.is_none_or(|at| at.elapsed() >= sweep);
@@ -359,6 +363,21 @@ impl Drives {
     }
 }
 
+/// Put what keeper wrote in the drives' folders on their disks and note that it is all
+/// there, once both drivers have stopped; without the note the next run of the system
+/// looks at the files once.
+pub fn end_whole(hq: &Hq, within: Duration) {
+    let until = Instant::now() + within;
+    for domain in held(hq) {
+        match crate::ports::open_files_here(hq, &domain) {
+            Ok(files) => files.end_whole(until.saturating_duration_since(Instant::now())),
+            Err(error) => {
+                tracing::debug!(target: "keeper::daemon", %error, "files: the end is not noted");
+            }
+        }
+    }
+}
+
 /// Every domain the agents server holds open here, by name (its replicas:
 /// a domain listed but not open has no drive to drive).
 fn held(hq: &Hq) -> Vec<String> {
@@ -400,6 +419,9 @@ fn next_write_back_wait(
         }
         let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
         wait = wait.min(sweep_due);
+        if wb.awaits_the_server() {
+            wait = wait.min(WRITE_BACK_TICK);
+        }
     }
     Some(wait)
 }

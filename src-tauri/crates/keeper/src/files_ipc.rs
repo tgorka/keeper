@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files::after_stop::HeldChoice;
 use keeper_files::local::{DriveRelease, Materialized, Pinned};
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
 use keeper_files::{Files, Listed, Target};
@@ -60,7 +61,7 @@ impl WriteBackSignal {
         self.ready.notify_all();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, desktop))]
     fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.stopping = true;
@@ -117,6 +118,24 @@ pub(crate) fn wake_write_back(domain: Option<&str>) {
     match domain {
         Some(domain) => WRITE_BACK_SIGNAL.wake(domain),
         None => WRITE_BACK_SIGNAL.nudge(),
+    }
+}
+
+/// keeper ends, and runs the drives itself: what it wrote goes to the disks, and that is
+/// noted, bounded ([`Files::end_whole`]).
+#[cfg(desktop)]
+pub(crate) fn end_whole_for_quit() {
+    const WITHIN: Duration = Duration::from_secs(3);
+    let Some(hq) = crate::hq_ipc::service().filter(|_| !crate::hq_ipc::in_daemon_mode()) else {
+        return;
+    };
+    WRITE_BACK_SIGNAL.stop();
+    let until = Instant::now() + WITHIN;
+    let domains = hq.domains().borrow().domains.clone();
+    for domain in domains {
+        if let Ok(files) = crate::files_readonly_ipc::open(&hq, &domain.name, false) {
+            files.end_whole(until.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -359,6 +378,31 @@ pub async fn files_dehydrate(
         .map(Relayed::Here)
 }
 
+/// Do as a person chose with what is to check of `drive` since the system stopped: with the
+/// file at `path`, or with all of them. How many it was.
+#[tauri::command]
+pub async fn files_held_choose(
+    domain: String,
+    drive: String,
+    path: Option<String>,
+    choice: HeldChoice,
+) -> Result<Relayed<u32>, IpcError> {
+    relayed!(
+        "files_held_choose",
+        serde_json::json!({"domain": domain, "drive": drive, "path": path, "choice": choice})
+    );
+    let of = domain.clone();
+    let done = with_files(domain, move |files| {
+        files.choose_held(&drive, path.as_deref(), choice)
+    })
+    .await?;
+    wake_write_back(Some(&of));
+    // A phone has no driver of its own: a round now, and one when a file has settled.
+    #[cfg(not(desktop))]
+    crate::files_phone::arm_after_save();
+    Ok(Relayed::Here(done))
+}
+
 /// *Release now*: one pass over every drive of `domain` with a folder.
 #[tauri::command]
 pub async fn files_release_now(domain: String) -> Result<Relayed<Vec<DriveRelease>>, IpcError> {
@@ -555,6 +599,9 @@ fn next_write_back_wait(
         }
         let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
         wait = wait.min(sweep_due);
+        if wb.awaits_the_server() {
+            wait = wait.min(Duration::from_secs(1));
+        }
     }
     Some(wait)
 }
@@ -577,8 +624,11 @@ fn write_back_domain(
         (wb, None)
     });
     let now_ms = now_epoch_ms();
+    let link = hq.domain_link(domain);
+    let there = link.is_some_and(|link| link.source.replica.state().link == LinkState::Connected);
     // *Sync now* asked for a pass (`files_sync_ipc` or `wake_write_back`); the ask is spent here.
-    let due = signal.take_wake(domain)
+    let due = wb.note_the_server(there)
+        || signal.take_wake(domain)
         || crate::files_sync_ipc::take_wake(domain)
         || wb.wait(Duration::ZERO)
         || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)

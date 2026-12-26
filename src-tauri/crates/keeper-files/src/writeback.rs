@@ -67,6 +67,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use crate::after_stop::{HeldHere, Looked};
 use crate::command::Delivered;
 use crate::folder::{Descent, DirHandle, FolderStamp, Item, ItemKind};
 use crate::live_tree::{LiveTree, Named};
@@ -185,7 +186,7 @@ pub struct WriteBackProblemVm {
 }
 
 impl WriteBackProblemVm {
-    fn new(path: impl Into<String>, problem: WriteBackProblem) -> Self {
+    pub(crate) fn new(path: impl Into<String>, problem: WriteBackProblem) -> Self {
         Self {
             path: path.into(),
             escaped: None,
@@ -281,6 +282,8 @@ impl WriteBackReport {
 struct DriveState {
     folder: PathBuf,
     gate: StabilityGate,
+    /// The files no row speaks of that may be sent, as they were judged after a stop.
+    judged: HashMap<String, FileSample>,
     excludes: Excludes,
     _watcher: Option<FolderWatcher>,
 }
@@ -297,6 +300,12 @@ pub struct WriteBack {
     tx: UnboundedSender<WatchEvent>,
     rx: UnboundedReceiver<WatchEvent>,
     stirred: bool,
+    /// A drive's files are still looked at after a stop, for which the server is needed.
+    looking: bool,
+    /// Whether the server was there when it was asked last.
+    there: bool,
+    /// A pass only looks at the files after a stop, and carries nothing either way.
+    only_looks: bool,
     cards: Cards,
     holding: Holding,
 }
@@ -331,8 +340,19 @@ impl WriteBack {
             tx,
             rx,
             stirred: true,
+            looking: false,
+            there: false,
+            only_looks: false,
             cards: Arc::new(Mutex::new(BTreeMap::new())),
             holding: Holding::default(),
+        }
+    }
+
+    /// For [`Files::without_passes`].
+    pub(crate) fn only_looking() -> Self {
+        Self {
+            only_looks: true,
+            ..Self::new().without_watcher()
         }
     }
 
@@ -393,6 +413,20 @@ impl WriteBack {
         }
     }
 
+    /// Whether the last pass left files to be looked at after a stop, and none goes on
+    /// before the server is there.
+    #[must_use]
+    pub fn awaits_the_server(&self) -> bool {
+        self.looking && !self.there
+    }
+
+    /// Note whether the server is there; whether a pass is due because it has just come.
+    pub fn note_the_server(&mut self, there: bool) -> bool {
+        let came = there && self.awaits_the_server();
+        self.there = there;
+        came
+    }
+
     /// The earliest time (epoch ms) a path the gates hold may settle.
     #[must_use]
     pub fn next_settle_ms(&self, now_ms: i64) -> Option<i64> {
@@ -442,6 +476,7 @@ impl WriteBack {
                 DriveState {
                     folder: folder.to_path_buf(),
                     gate: StabilityGate::new(folder, excludes()?, self.settle_ms),
+                    judged: HashMap::new(),
                     excludes: Excludes::new(excludes()?),
                     _watcher: watcher,
                 },
@@ -515,10 +550,10 @@ pub(crate) enum TakeOut {
     Unknown,
 }
 
-struct DiskFile {
-    rel: String,
-    abs: PathBuf,
-    sample: FileSample,
+pub(crate) struct DiskFile {
+    pub(crate) rel: String,
+    pub(crate) abs: PathBuf,
+    pub(crate) sample: FileSample,
 }
 
 /// A file's identity across the bound folders: the device it is on, its
@@ -558,14 +593,16 @@ type Below = Vec<(std::ffi::OsString, u64, u64, String)>;
 
 /// What a walk of a drive's folder found.
 #[derive(Default)]
-struct Disk {
-    files: Vec<DiskFile>,
+pub(crate) struct Disk {
+    pub(crate) files: Vec<DiskFile>,
     dirs: Vec<String>,
     file_index: HashMap<String, usize>,
     dir_index: HashSet<String>,
     problems: Vec<WriteBackProblemVm>,
     /// A directory could not be read: no delete may follow from absence.
-    incomplete: bool,
+    pub(crate) incomplete: bool,
+    /// The folders the walk takes and could not list.
+    pub(crate) unlisted: Vec<String>,
     /// Folded paths of items on disk the walk did not take: a case
     /// collision, a refused name, an excluded name, keeper's own folder, a
     /// symlink or a special file. Absence there is never a delete.
@@ -596,14 +633,14 @@ struct Disk {
 }
 
 impl Disk {
-    fn file_at(&self, rel: &str) -> Option<&DiskFile> {
+    pub(crate) fn file_at(&self, rel: &str) -> Option<&DiskFile> {
         self.file_index
             .get(&fold_path(rel))
             .and_then(|i| self.files.get(*i))
     }
 
     /// The device and inode of the walked directory at `rel`.
-    fn dir_id(&self, rel: &str) -> Option<(u64, u64)> {
+    pub(crate) fn dir_id(&self, rel: &str) -> Option<(u64, u64)> {
         self.dir_ids.get(&fold_path(rel)).copied()
     }
 
@@ -613,7 +650,7 @@ impl Disk {
 
     /// Whether `rel` may still be on disk where the walk did not look: it,
     /// or a folder or link above it, was skipped.
-    fn is_skipped(&self, rel: &str) -> bool {
+    pub(crate) fn is_skipped(&self, rel: &str) -> bool {
         let key = fold_path(rel);
         self.skipped_folds.contains(&key) || self.skipped_dirs.iter().any(|dir| under(&key, dir))
     }
@@ -752,9 +789,13 @@ impl Disk {
         tree.read(prefix)?;
         let Ok((items, partial)) = dir.items() else {
             self.incomplete = true;
+            self.unlisted.push(prefix.to_owned());
             return Ok(below);
         };
-        self.incomplete |= partial;
+        if partial {
+            self.incomplete = true;
+            self.unlisted.push(prefix.to_owned());
+        }
         let mut folds: HashMap<String, usize> = HashMap::new();
         for item in &items {
             if let Some(name) = item.name.to_str() {
@@ -1186,7 +1227,10 @@ fn walk(folder: DirHandle, excludes: &Excludes, tree: &LiveTree<'_>) -> Result<D
             match descent.next() {
                 None => break None,
                 Some((_, entered, Ok(()))) => break Some(entered),
-                Some((_, _, Err(_))) => disk.incomplete = true,
+                Some((_, (rel, _, _), Err(_))) => {
+                    disk.incomplete = true;
+                    disk.unlisted.push(rel);
+                }
             }
         };
         let Some((rel, dev, ino)) = entered else {
@@ -1282,41 +1326,64 @@ fn held_where_skipped(
 
 /// The tier-4 read: the content id of exactly the bytes read, or `None`
 /// when the file moved during the read or could not be read.
-fn content_of(abs: &Path, sample: &FileSample) -> Option<String> {
+pub(crate) fn content_of(abs: &Path, sample: &FileSample) -> Option<String> {
     let (hex, _) = verify_while_reading(abs).ok()?;
     let after = FileSample::of(abs).ok()??;
     (after == *sample).then(|| format!("sha256:{hex}"))
 }
 
 /// A file this device had (its `seen` row) and the disk no longer holds.
-struct Vanished {
+pub(crate) struct Vanished {
     entry: Entry,
-    seen: Seen,
+    pub(crate) seen: Seen,
 }
 
 /// One drive's comparison of disk and manifest, before anything is sent.
-struct Scan<'f> {
-    drive: String,
+pub(crate) struct Scan<'f> {
+    pub(crate) drive: String,
     folder: PathBuf,
-    tree: LiveTree<'f>,
+    pub(crate) tree: LiveTree<'f>,
     /// The conflict copies live in the drive before the walk.
     copies: Vec<String>,
-    disk: Disk,
-    vanished: Vec<Vanished>,
+    pub(crate) disk: Disk,
+    pub(crate) vanished: Vec<Vanished>,
     /// New files (no live entry at the path), by index into `disk.files`.
-    new_files: Vec<usize>,
+    pub(crate) new_files: Vec<usize>,
     /// Changed files of live entries.
-    changed: Vec<(usize, Entry)>,
+    pub(crate) changed: Vec<(usize, Entry)>,
     /// New directories (no live entry at the path).
-    new_dirs: Vec<String>,
+    pub(crate) new_dirs: Vec<String>,
+    /// What a stop of the system left open here ([`crate::after_stop`]).
+    pub(crate) held: HeldHere,
     /// The generation the folder was bound at when it was walked: what this
     /// scan records, and what must still hold before anything it found
     /// missing is removed or moved.
     generation: String,
-    report: DriveWriteBack,
+    pub(crate) report: DriveWriteBack,
 }
 
 impl Scan<'_> {
+    /// A folder the drive does not have is not made for what is held in it alone, nor for a
+    /// file of `rows` that only waits there for its place.
+    fn make_no_bare_folders(&mut self, rows: &[Seen]) {
+        let files = &self.disk.files;
+        let waits = |file: &DiskFile| {
+            let of = |row: &Seen| row.path == file.rel && identity_of(row, &file.sample);
+            rows.iter().any(of)
+        };
+        let new = self.new_files.iter().map(|index| &files[*index]);
+        let (waiting, goes): (Vec<_>, Vec<_>) = new.partition(|file| waits(file));
+        let place = |file: &DiskFile| fold_path(&file.rel);
+        let goes: Vec<String> = goes.into_iter().map(place).collect();
+        let mut stays: HashSet<String> = waiting.into_iter().map(place).collect();
+        stays.extend(self.held.closed.iter().cloned());
+        self.new_dirs.retain(|rel| {
+            let place = fold_path(rel);
+            let below = |found: &String| under(found, &place);
+            goes.iter().any(below) || !stays.iter().any(below)
+        });
+    }
+
     /// The conflict copies live in the drive as the pass found it, less
     /// those it deleted.
     fn conflict_copies(&self) -> Vec<String> {
@@ -1354,20 +1421,24 @@ fn conflict_copies_in(tree: &LiveTree<'_>) -> Result<Vec<String>, FilesError> {
 }
 
 /// A put the pass will make.
-struct PutItem {
-    drive: String,
+pub(crate) struct PutItem {
+    pub(crate) drive: String,
     /// The generation of the folder the file was read from.
-    generation: String,
-    rel: String,
-    abs: PathBuf,
-    sample: FileSample,
+    pub(crate) generation: String,
+    pub(crate) rel: String,
+    pub(crate) abs: PathBuf,
+    pub(crate) sample: FileSample,
     /// The live entry of a changed file; `None` for a new one.
-    entry: Option<Entry>,
+    pub(crate) entry: Option<Entry>,
+    /// Beside the file of `entry`, not over it: a person chose the drive's version.
+    pub(crate) as_copy: bool,
 }
 
 /// What a sent change came to.
 pub(crate) enum ChangeSent {
     Accepted,
+    /// Not sent: the drive's files here are looked at first.
+    Looking(FilesError),
     Waiting,
     Failed(String),
 }
@@ -1391,6 +1462,12 @@ enum Volume {
 pub(crate) struct Seam {
     /// The mount root `volume::detect_mount_root` would answer for a folder.
     pub(crate) mount_root: Option<PathBuf>,
+    /// Runs while keeper ends, before the disks are flushed.
+    pub(crate) ending: Option<Hook>,
+    /// Runs in the look after a stop, once each file is found and before one is read.
+    pub(crate) found: Option<Hook>,
+    /// Runs while a file that is taken away has no name of its own.
+    pub(crate) aside: Option<Hook>,
     /// Runs after a folder's binding is proven, before it is walked.
     pub(crate) after_check: Option<Hook>,
     /// Runs after a folder was walked, before what was found is compared.
@@ -1840,14 +1917,20 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        if self.transfer.is_some() {
+        if self.transfer.is_some() && !wb.only_looks {
             self.flush()?;
         }
-        let held = self.follow(None)?;
+        wb.stirred = self.look_after_a_stop()?;
+        let held = match wb.only_looks {
+            true => Vec::new(),
+            false => self.follow(None)?,
+        };
         let now = self.now();
         let waiting = self.waiting_places()?;
         let mut scans: Vec<Scan<'_>> = Vec::new();
         let mut paused: Vec<(String, Unbound)> = Vec::new();
+        // Drives whose files are still looked at after a stop: nothing is planned for them.
+        let mut looked_at: Vec<String> = Vec::new();
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
         let mut whole = true;
@@ -1870,6 +1953,12 @@ impl Files {
                 }
             };
             let volume = self.volume_of(&row.drive, &folder)?;
+            if volume == Volume::Unproven && self.local.is_unwalked(&row.drive)?
+                || !self.may_walk(&row.drive)?
+            {
+                looked_at.push(row.drive);
+                continue;
+            }
             let tree = match self.live_tree(&row.drive) {
                 Ok(tree) => tree,
                 Err(FilesError::NotFound(_)) => {
@@ -1911,6 +2000,17 @@ impl Files {
                 &waiting,
                 &state.excludes,
             )?;
+            match self.hold_strays(&scan, &mut state.judged)? {
+                Looked::Whole => {}
+                looked => {
+                    wb.stirred |= looked == Looked::Again;
+                    looked_at.push(scan.drive);
+                    continue;
+                }
+            }
+            if !scan.held.is_empty() {
+                scan.make_no_bare_folders(&self.local.seen_in(&scan.drive)?);
+            }
             if volume == Volume::Unproven {
                 // Absence proves nothing here: no delete, and no move
                 // inferred from it.
@@ -1919,6 +2019,12 @@ impl Files {
             }
             whole &= !scan.disk.incomplete;
             scans.push(scan);
+        }
+        // What is missing elsewhere may have been moved into one that is still looked at.
+        whole &= looked_at.is_empty();
+        wb.looking = !looked_at.is_empty();
+        if wb.only_looks {
+            return Ok(WriteBackReport::default());
         }
         #[cfg(test)]
         if let Some(hook) = &self.seam.before_send {
@@ -1979,6 +2085,13 @@ impl Files {
         wb.stirred |= stirred;
         let mut report = WriteBackReport::default();
         let mut cards = cards.lock().unwrap_or_else(PoisonError::into_inner);
+        for drive in looked_at {
+            cards.insert(drive.clone(), WriteBackVm::empty(&self.at.domain, &drive));
+            report.drives.push(DriveWriteBack {
+                drive,
+                ..DriveWriteBack::default()
+            });
+        }
         for (drive, why) in paused {
             let mut card = WriteBackVm::empty(&self.at.domain, &drive);
             card.warning = Some(
@@ -2898,6 +3011,10 @@ impl Files {
     /// (AD-48). A folder on another volume than keeper's own state is
     /// bound to that volume (marked) on first sight. A volume keeper cannot
     /// mark, or whose marker it finds and cannot read, is unproven.
+    pub(crate) fn is_unproven(&self, drive: &str, folder: &Path) -> Result<bool, FilesError> {
+        Ok(self.volume_of(drive, folder)? == Volume::Unproven)
+    }
+
     fn volume_of(&self, drive: &str, folder: &Path) -> Result<Volume, FilesError> {
         if self.local.volume(drive)?.is_some() {
             // `bound_folder` found the bound volume's marker this pass.
@@ -3071,6 +3188,8 @@ impl Files {
             problems: std::mem::take(&mut disk.problems),
             ..DriveWriteBack::default()
         };
+        // What a stop of the system left open is no change of anybody's.
+        let stop = self.held_here(&drive, &disk, &tree)?;
         // What this device had: still here, gone, or deleted elsewhere.
         let mut vanished = Vec::new();
         let mut gone_elsewhere: HashMap<String, Seen> = HashMap::new();
@@ -3082,7 +3201,9 @@ impl Files {
                 self.local.forget_seen(&seen.entry_id)?;
                 continue;
             }
-            if ledger.is_some_and(|row| row.fetch_tmp.is_some()) {
+            if ledger.is_some_and(|row| row.fetch_tmp.is_some())
+                || stop.rows.contains(&seen.entry_id)
+            {
                 continue;
             }
             let Some(entry) = self.entry(&seen.entry_id)? else {
@@ -3114,7 +3235,13 @@ impl Files {
         let mut new_files = Vec::new();
         let mut changed = Vec::new();
         for (index, file) in disk.files.iter().enumerate() {
+            if stop.closed.contains(&fold_path(&file.rel)) {
+                continue;
+            }
             if let Some(entry) = tree.at(&file.rel)? {
+                if stop.rows.contains(&entry.id) {
+                    continue;
+                }
                 if entry.kind != Kind::File {
                     report.problems.push(WriteBackProblemVm::new(
                         &file.rel,
@@ -3227,6 +3354,7 @@ impl Files {
             new_files,
             changed,
             new_dirs,
+            held: stop,
             generation,
             report,
         })
@@ -3295,7 +3423,9 @@ impl Files {
                 outcome => {
                     *sent_ok = false;
                     let problem = match &outcome {
-                        ChangeSent::Waiting => WriteBackProblem::WaitingForNetwork,
+                        ChangeSent::Looking(_) | ChangeSent::Waiting => {
+                            WriteBackProblem::WaitingForNetwork
+                        }
                         _ => WriteBackProblem::Failed,
                     };
                     if let ChangeSent::Failed(error) = &outcome {
@@ -3789,13 +3919,14 @@ impl Files {
                 abs: file.abs.clone(),
                 sample,
                 entry,
+                as_copy: false,
             });
         }
         Ok(puts)
     }
 
     /// Upload and name one file; whether its put was accepted.
-    fn put_one(
+    pub(crate) fn put_one(
         &self,
         item: PutItem,
         report: &mut DriveWriteBack,
@@ -3808,9 +3939,12 @@ impl Files {
             abs,
             sample,
             entry,
+            as_copy,
         } = item;
         let planned = match &entry {
-            Some(entry) => self.base_of(entry).map(|(op, of)| (drive.clone(), op, of)),
+            Some(entry) => self
+                .base_of(entry, as_copy)
+                .map(|(op, of)| (drive.clone(), op, of)),
             None => self
                 .plan(&Target::Path {
                     drive: drive.clone(),
@@ -3966,14 +4100,21 @@ impl Files {
     /// revision its bytes came from: a waiting replace's base, the
     /// manifest's revision while it still holds the bytes this device had,
     /// or the fetched revision (a stale one comes back as a conflict copy);
-    /// with none known, a conflict copy beside it.
-    fn base_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
+    /// with none known, or for `a_copy`, a conflict copy beside it.
+    fn base_of(
+        &self,
+        entry: &Entry,
+        a_copy: bool,
+    ) -> Result<(PendingOp, Option<String>), FilesError> {
         let replace = |expected_revision: String| PendingOp::Replace {
             entry_id: entry.id.clone(),
             expected_revision,
             parent_id: entry.parent_id.clone(),
             name: entry.name.clone(),
         };
+        if a_copy {
+            return self.copy_of(entry);
+        }
         if let Some(base) = self.waiting_places()?.replaces.remove(&entry.id) {
             return Ok((replace(base), None));
         }
@@ -3989,6 +4130,11 @@ impl Files {
                 return Ok((replace(row.revision), None));
             }
         }
+        self.copy_of(entry)
+    }
+
+    /// The operation that makes a conflict copy beside the file of `entry`.
+    fn copy_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
         let taken: Vec<String> = self
             .children(&entry.parent_id)?
             .into_iter()
@@ -4177,7 +4323,7 @@ impl Files {
                             gone.extend(*id);
                         }
                     }
-                    ChangeSent::Waiting => return Ok(()),
+                    ChangeSent::Looking(_) | ChangeSent::Waiting => return Ok(()),
                     ChangeSent::Failed(error) => {
                         tracing::warn!(%error, "files: a delete was refused");
                         return Ok(());
@@ -4218,6 +4364,7 @@ impl Files {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
         Ok(match self.deliver("files.change", &request_id, payload)? {
+            Delivered::Looking(why) => ChangeSent::Looking(why),
             Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
             Delivered::Receipt(row) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,

@@ -228,6 +228,7 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PutReport, FilesError> {
         self.guard_left()?;
+        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         self.put_planned(file, drive, op, None, written, progress, &|| true)
     }
@@ -250,6 +251,7 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
+        self.refuse_held_file(file)?;
         let (drive, op) = {
             let _queue_guard = self.lock_queue();
             let (drive, op) = match self.plan(target) {
@@ -374,6 +376,7 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
+        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         if matches!(op, PendingOp::Replace { .. }) {
             return Ok(None);
@@ -396,6 +399,7 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
+        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         if self.writes_over_the_inbox(&op)? {
             return Ok(None);
@@ -857,6 +861,10 @@ impl Files {
         if pending.landed {
             return self.settle_landed(&pending, report);
         }
+        // Its bytes wait with it.
+        if self.is_looked_at(&pending.drive)? {
+            return Ok(report);
+        }
         let mut unmarked = unmarked;
         for _ in 0..COPY_ATTEMPTS {
             // A replace whose entry was deleted elsewhere before its bytes
@@ -1255,7 +1263,7 @@ impl Files {
             }
             match self.send_change(creates)? {
                 ChangeSent::Accepted => {}
-                ChangeSent::Waiting => return Ok(Parent::Waiting),
+                ChangeSent::Looking(_) | ChangeSent::Waiting => return Ok(Parent::Waiting),
                 ChangeSent::Failed(reason) => return Ok(Parent::Refused(reason)),
             }
         }
@@ -1517,7 +1525,7 @@ impl Files {
             &pending.request_id,
             json!({"operation": operation}),
         )? {
-            Delivered::Unreached => Ok(Sent::Unreached),
+            Delivered::Looking(_) | Delivered::Unreached => Ok(Sent::Unreached),
             Delivered::Unseen => Ok(Sent::Unseen),
             Delivered::Receipt(row) => Ok(Sent::Answer(row)),
         }

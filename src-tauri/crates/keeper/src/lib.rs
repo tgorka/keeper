@@ -1436,6 +1436,8 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            #[cfg(desktop)]
+            files_ipc::end_whole_for_quit();
             // Android's own libraries do not survive an ordinary exit beside
             // the UI thread that still runs in them.
             #[cfg(target_os = "android")]

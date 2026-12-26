@@ -23,6 +23,8 @@ pub(crate) struct ReceiptRow {
 
 /// How a `files.*` command delivery ended.
 pub(crate) enum Delivered {
+    /// Not sent: the files here of the drive it names are looked at first.
+    Looking(FilesError),
     Unreached,
     Unseen,
     Receipt(ReceiptRow),
@@ -61,13 +63,18 @@ pub(crate) fn refusal(reason: Option<&str>, detail: Option<Value>) -> FilesError
 
 impl Files {
     /// Send a `files.*` command and poll `files_receipts` up to
-    /// `receipt_wait` for this device's receipt.
+    /// `receipt_wait` for this device's receipt. Nothing that changes a drive leaves
+    /// this device another way, so what must not leave yet stays here
+    /// ([`Files::still_looked_at`]).
     pub(crate) fn deliver(
         &self,
         descriptor: &str,
         request_id: &str,
         payload: Value,
     ) -> Result<Delivered, FilesError> {
+        if let Some(looking) = self.still_looked_at(&payload)? {
+            return Ok(Delivered::Looking(looking));
+        }
         let params = json!({
             "version": 1,
             "request_id": request_id,

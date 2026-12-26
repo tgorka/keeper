@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::moved::NamedPlaces;
 use crate::FilesError;
 
-const LOCAL_STORE_SCHEMA_VERSION: i64 = 2;
+const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
@@ -238,6 +238,7 @@ impl LocalStore {
                     .map_err(|e| FilesError::Storage(format!("local: {e}")))?;
             }
         }
+        let written = Self::last_written(path);
         let conn = rusqlite::Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
@@ -246,7 +247,7 @@ impl LocalStore {
         // looks at it: SQLite does not wait there, whatever its timeout. Two
         // parts of keeper open a domain's files as it starts, so wait here.
         let until = std::time::Instant::now() + BUSY_TIMEOUT;
-        while let Err(error) = Self::prepare(&conn) {
+        while let Err(error) = Self::prepare(&conn, written) {
             if !is_busy(&error) || std::time::Instant::now() >= until {
                 return Err(db_err(error));
             }
@@ -259,14 +260,27 @@ impl LocalStore {
         })
     }
 
+    /// When the store at `path`, or its log, was written last.
+    fn last_written(path: &Path) -> Option<i128> {
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let written = |file: &Path| {
+            let sample = keeper_folder::stability::FileSample::of(file).ok()??;
+            Some(sample.mtime_ns)
+        };
+        written(path).max(written(Path::new(&log)))
+    }
+
     /// Bring the store to this schema; nothing where it has it.
-    fn prepare(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    fn prepare(conn: &rusqlite::Connection, written: Option<i128>) -> rusqlite::Result<()> {
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version < LOCAL_STORE_SCHEMA_VERSION {
             conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(super::held::SCHEMA)?;
+            conn.execute_batch(&Self::unmark_on_write())?;
             conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)?;
         }
-        Ok(())
+        Self::note_run(conn, written)
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -309,7 +323,7 @@ impl LocalStore {
             params![&self.server, &self.domain],
         )
         .map_err(db_err)?;
-        for table in ["pending", "seen", "brought"] {
+        for table in ["pending", "seen", "brought", "unsure", "unwalked", "held"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2"),
                 params![&self.server, &self.domain],
@@ -800,6 +814,17 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        for table in ["unsure", "held"] {
+            tx.execute(
+                &format!(
+                    "UPDATE OR REPLACE {table} SET path = ?1 || substr(path, length(?2) + 1) \
+                     WHERE server = ?3 AND domain = ?4 AND drive = ?5 \
+                     AND substr(path, 1, length(?2) + 1) = ?2 || '/'"
+                ),
+                params![to, from, &self.server, &self.domain, drive],
+            )
+            .map_err(db_err)?;
+        }
         for (place, entry) in &places {
             tx.execute(
                 "UPDATE meta SET value = ?1 WHERE key = ?2",
@@ -1034,13 +1059,7 @@ impl LocalStore {
         })?;
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        for table in ["seen", "materialized"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
-                params![&self.server, &self.domain, drive],
-            )
-            .map_err(db_err)?;
-        }
+        self.drop_rows(&tx, drive).map_err(db_err)?;
         tx.execute(
             "DELETE FROM meta WHERE key = ?1",
             params![self.volume_key(drive)],
@@ -1076,13 +1095,7 @@ impl LocalStore {
     pub fn unbind_folder(&self, drive: &str) -> Result<(), FilesError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        for table in ["seen", "materialized"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
-                params![&self.server, &self.domain, drive],
-            )
-            .map_err(db_err)?;
-        }
+        self.drop_rows(&tx, drive).map_err(db_err)?;
         for key in [
             self.volume_key(drive),
             self.generation_key(drive),
@@ -1180,11 +1193,13 @@ impl LocalStore {
             params![self.marker_key(drive)],
         )
         .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
-        )
-        .map_err(db_err)?;
+        for table in ["seen", "unsure", "unwalked", "held"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
+                params![&self.server, &self.domain, drive],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
@@ -2077,7 +2092,15 @@ impl LocalStore {
         Ok(gone)
     }
 
-    fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
+    pub(super) fn server(&self) -> &str {
+        &self.server
+    }
+
+    pub(super) fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub(super) fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -2115,11 +2138,11 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn db_err(e: rusqlite::Error) -> FilesError {
+pub(super) fn db_err(e: rusqlite::Error) -> FilesError {
     FilesError::Storage(format!("local: {e}"))
 }
 
-fn u64_to_i64(value: u64) -> Result<i64, FilesError> {
+pub(super) fn u64_to_i64(value: u64) -> Result<i64, FilesError> {
     i64::try_from(value).map_err(|e| FilesError::Storage(format!("local: {e}")))
 }
 
@@ -2183,7 +2206,7 @@ fn map_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRow> {
     })
 }
 
-fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
+pub(super) fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
     let size: i64 = r.get(4)?;
     let mtime: String = r.get(5)?;
     let inode: String = r.get(6)?;

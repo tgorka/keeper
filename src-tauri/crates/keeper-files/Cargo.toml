@@ -77,7 +77,7 @@ module = [
 # directory handle (`openat`/`fstatat`), so a folder replaced at its path
 # between the check and the walk is not the one walked.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 keeper-testkit = { path = "../keeper-testkit" }
