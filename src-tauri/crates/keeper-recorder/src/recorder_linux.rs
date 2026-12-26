@@ -34,12 +34,13 @@ use keeper_core::vm::{
     RecordingCapabilitiesVm, RecordingDeviceVm, RecordingSourcesVm, TccPermission,
 };
 use keeper_recordings::recording::{
-    resolve_partial_segments, PartialSegmentOutcome, Recorder, RecordingEvent, SessionParams,
-    PARTIAL_SEGMENT_SUFFIX,
+    resolve_partial_segments, sync_folder, PartialSegmentOutcome, Recorder, RecordingEvent,
+    SessionParams, PARTIAL_SEGMENT_SUFFIX,
 };
 use tokio::sync::mpsc;
 
 use crate::pause::{Loudness, PauseCommand, PauseRequests};
+use crate::writers::{Writer, Writers};
 
 /// Re-exported GStreamer element type so callers implementing [`SoundServer`] in tests
 /// do not need a direct `gstreamer` dependency.
@@ -284,6 +285,44 @@ impl SoundServer for Pulse {
     }
 }
 
+/// A tone where a microphone would be, for the end-to-end tests of a debug build
+/// (`keeperd/tests/shell_e2e/stop.rs`): the pipeline, the encoder and the files are the
+/// real ones, and no microphone of the machine is opened.
+#[cfg(debug_assertions)]
+pub struct Tone;
+
+#[cfg(debug_assertions)]
+impl SoundServer for Tone {
+    fn here(&self) -> Result<Sound, String> {
+        Ok(Sound {
+            microphones: vec![Microphone {
+                id: "tone".to_owned(),
+                name: "A tone".to_owned(),
+                is_default: true,
+            }],
+            computer: false,
+        })
+    }
+
+    fn microphone(&self, _id: &str) -> Result<gst::Element, String> {
+        let described = format!(
+            "audiotestsrc is-live=true samplesperbuffer=480 volume=0.4 \
+             ! capsfilter caps=audio/x-raw,rate={RATE},channels=1"
+        );
+        gst::parse_bin_from_description(&described, true)
+            .map(|bin| bin.upcast())
+            .map_err(|error| error.to_string())
+    }
+
+    fn computer(&self) -> Result<gst::Element, String> {
+        Err("a tone is a microphone alone".to_owned())
+    }
+
+    fn listens_to(&self, _microphone: &gst::Element) -> Option<String> {
+        None
+    }
+}
+
 fn pulse_source(device: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make("pulsesrc")
         .property("device", device)
@@ -362,6 +401,8 @@ impl Drop for Wanted {
 /// microphone open.
 struct Run {
     pipeline: gst::Pipeline,
+    /// What writes the files, at the pipeline's end.
+    sink: gst::Element,
     signals: mpsc::UnboundedReceiver<Signal>,
     /// Where what each input hears enters the rest of the pipeline.
     entries: Vec<gst::Pad>,
@@ -372,25 +413,46 @@ struct Run {
     epoch: Instant,
     /// Whether the pipeline said [`Signal::Ended`].
     ended: bool,
-    /// Whether it was stopped already ([`discard`]).
-    stopped: bool,
+    /// Until it is taken down, which is once.
+    writes: Option<Writer>,
+}
+
+/// Take a run down, off the runtime: this joins its threads and tells the sound server,
+/// and either may hang. What writes the files goes first and by itself, so that a
+/// microphone that hangs says nothing of them. `writes` ends only where GStreamer says
+/// that this part has stopped; where it does not say so, or never answers, it does not.
+fn take_down(pipeline: &gst::Pipeline, sink: &gst::Element, writes: Writer) {
+    // Else the pipeline would start it again with itself.
+    sink.set_locked_state(true);
+    match sink.set_state(gst::State::Null) {
+        Ok(gst::StateChangeSuccess::Success) => drop(writes),
+        other => {
+            tracing::error!(target: "keeper::recording", ?other, "what writes the recording did not stop");
+            writes.never_ended();
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if self.stopped {
+        let Some(writes) = self.writes.take() else {
             return;
-        }
-        // Stopping joins its threads and tells the sound server, which may hang: not on
-        // the thread that lets go of it, which may be one of the runtime's.
-        let pipeline = self.pipeline.clone();
-        std::thread::spawn(move || pipeline.set_state(gst::State::Null));
+        };
+        // Not on the thread that lets go of it, which may be one of the runtime's.
+        let (pipeline, sink) = (self.pipeline.clone(), self.sink.clone());
+        std::thread::spawn(move || take_down(&pipeline, &sink, writes));
     }
 }
 
 impl Run {
     /// Build a run and start it. Blocks while the sound server opens the devices.
-    fn open(server: &dyn SoundServer, plan: &Plan, loudness: Loudness) -> Result<Self, String> {
+    fn open(
+        server: &dyn SoundServer,
+        plan: &Plan,
+        loudness: Loudness,
+        writes: Writer,
+    ) -> Result<Self, String> {
         let pipeline = gst::Pipeline::new();
         let (tx, signals) = mpsc::unbounded_channel();
         let epoch = Instant::now();
@@ -409,6 +471,8 @@ impl Run {
             .and_then(|last| last.static_pad("src"))
             .ok_or("the encoder gives no sound")?;
         from.link(&into).map_err(readable)?;
+        #[cfg(debug_assertions)]
+        a_writer_that_hangs(&into);
         let entry = encode.first().ok_or("there is no encoder")?;
 
         // The first sound to reach the encoder is when capture began.
@@ -469,13 +533,14 @@ impl Run {
 
         let mut run = Self {
             pipeline,
+            sink,
             signals,
             entries,
             microphone,
             last_heard,
             epoch,
             ended: false,
-            stopped: false,
+            writes: Some(writes),
         };
         if run.pipeline.set_state(gst::State::Playing).is_err() {
             // The state change only says that it failed; the element said why.
@@ -699,6 +764,7 @@ pub struct LinuxAudioRecorder {
     format: Format,
     requests: Mutex<Option<PauseRequests>>,
     loudness: Loudness,
+    writers: Writers,
 }
 
 impl LinuxAudioRecorder {
@@ -713,7 +779,13 @@ impl LinuxAudioRecorder {
             format,
             requests: Mutex::new(Some(requests)),
             loudness,
+            writers: Writers::default(),
         }
+    }
+
+    /// Whoever finishes this recorder's session, or cuts it off, asks these first.
+    pub fn writers(&self) -> Writers {
+        self.writers.clone()
     }
 
     fn refused(what: &str) -> CoreError {
@@ -752,6 +824,7 @@ impl Recorder for LinuxAudioRecorder {
             picked: params.microphone.and_then(|one| one.device_id),
             computer: params.system_audio,
             loudness: self.loudness.clone(),
+            writers: self.writers.clone(),
             wants_computer: params.system_audio,
             tell: on_event,
             began: Instant::now(),
@@ -833,6 +906,7 @@ struct Session {
     computer: bool,
     wants_computer: bool,
     loudness: Loudness,
+    writers: Writers,
     tell: Box<dyn FnMut(RecordingEvent) + Send>,
     /// The session's own timeline: every segment's bounds are seconds after this.
     began: Instant,
@@ -876,7 +950,7 @@ impl Session {
         };
         let mut run = match opened {
             Ok(run) => Some(run),
-            Err(message) => return self.tell(RecordingEvent::Failed { message }),
+            Err(message) => return self.over(RecordingEvent::Failed { message }),
         };
         let mut watch = tokio::time::interval(WATCH);
         watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -935,7 +1009,7 @@ impl Session {
             };
             match next {
                 Ok(next) => run = next,
-                Err(message) => return self.tell(RecordingEvent::Failed { message }),
+                Err(message) => return self.over(RecordingEvent::Failed { message }),
             }
         }
         // A stop is a pause nobody comes back from: what was heard is closed first, so
@@ -945,8 +1019,9 @@ impl Session {
             self.tell(RecordingEvent::Paused);
         }
         self.tell(RecordingEvent::Stopping);
+        self.look_into_the_left();
         if self.closed > 0 {
-            self.tell(RecordingEvent::Finalized);
+            self.over(RecordingEvent::Finalized);
         } else {
             let message = match self.unsaved.take() {
                 Some(name) => format!(
@@ -955,8 +1030,25 @@ impl Session {
                 ),
                 None => "Nothing was recorded: no sound came in".to_owned(),
             };
-            self.tell(RecordingEvent::Failed { message });
+            self.over(RecordingEvent::Failed { message });
         }
+    }
+
+    /// The last word of the session. Whoever hears it finishes the manifest, and must not
+    /// where files were left: the next start of keeper looks into them, and only into a
+    /// session that is not finished.
+    fn over(&mut self, last: RecordingEvent) {
+        if self.writers.any() || !self.unresolved.is_empty() {
+            tracing::warn!(target: "keeper::recording", "a file of this recording may still be written; the next start of keeper finishes it");
+            self.writers.leave();
+            if let (RecordingEvent::Finalized, Some(name)) = (&last, self.unsaved.take()) {
+                self.warn(
+                    "segmentLost",
+                    format!("{name} is not finished yet, keeper does that when it starts next"),
+                );
+            }
+        }
+        self.tell(last);
     }
 
     /// Open the next run and wait until it hears something, falling back to the default
@@ -1024,8 +1116,10 @@ impl Session {
         };
         let loudness = self.loudness.clone();
         let deadline = tokio::time::Instant::now() + START_WAIT;
+        // From here, and not from the thread that opens it: that may begin later.
+        let writes = self.writers.begins();
         let mut run = within(START_WAIT, move || {
-            Run::open(server.as_ref(), &plan, loudness)
+            Run::open(server.as_ref(), &plan, loudness, writes)
         })
         .await
         .ok_or("The sound server does not answer")??;
@@ -1245,26 +1339,46 @@ impl Session {
         if let Some((partial, began)) = self.open.take() {
             self.leave(&partial, began, over);
         }
+        if let Some((partial, began, at)) = last {
+            if self.unresolved.is_empty() && !self.writers.any() {
+                return self.keep(partial, began, at).await;
+            }
+            // One of those that are looked into together, and told in their order.
+            self.unresolved
+                .extend(index_of(&partial).map(|index| (index, began, at)));
+        }
+        self.look_into_the_left();
+    }
+
+    /// What is left half written is what a crash would have left: the crash's own rule
+    /// looks into every such file and keeps it or drops it. Not while anything may still
+    /// write into one of them: then they stay as they are, and are looked into when this
+    /// session ends the next time, or by the next start of keeper.
+    fn look_into_the_left(&mut self) {
         if self.unresolved.is_empty() {
-            if let Some((partial, began, at)) = last {
-                self.keep(partial, began, at).await;
+            return;
+        }
+        if self.writers.any() {
+            if let Some((index, ..)) = self.unresolved.last() {
+                self.unsaved = Some(format!("audio-{index:04}.{}", self.format.extension()));
             }
             return;
         }
-        // What is left half written is what a crash would have left: the crash's own rule
-        // looks into every such file and keeps it or drops it. The last segment is one of
-        // them for it, and they are told in their order.
-        let mut ends = std::mem::take(&mut self.unresolved);
-        ends.extend(last.and_then(|(partial, began, at)| Some((index_of(&partial)?, began, at))));
+        let ends = std::mem::take(&mut self.unresolved);
         let mut resolved = resolve_partial_segments(&self.folder);
         resolved.sort_by_key(|one| one.index);
         for one in resolved {
             let bounds = ends.iter().find(|(index, ..)| *index == one.index);
-            if let (PartialSegmentOutcome::Finalized, Some((index, began, at))) =
-                (one.outcome, bounds)
-            {
-                let name = format!("audio-{index:04}.{}", self.format.extension());
-                self.closed_segment(*index, &self.folder.join(name), *began, *at);
+            let Some((index, began, at)) = bounds else {
+                continue;
+            };
+            let name = format!("audio-{index:04}.{}", self.format.extension());
+            match one.outcome {
+                PartialSegmentOutcome::Finalized => {
+                    self.closed_segment(*index, &self.folder.join(name), *began, *at);
+                }
+                PartialSegmentOutcome::Kept => self.unsaved = Some(name),
+                PartialSegmentOutcome::Discarded => {}
             }
         }
     }
@@ -1302,10 +1416,15 @@ impl Session {
         let name = partial.to_string_lossy();
         let finished = PathBuf::from(name.strip_suffix(PARTIAL_SEGMENT_SUFFIX).unwrap_or(&name));
         let target = finished.clone();
+        let writes = self.writers.begins();
         let landed = tokio::task::spawn_blocking(move || {
+            let _writes = writes;
+            #[cfg(test)]
+            tests::a_slow_disk();
             // On the disk, not on its way there: a pause promises that.
             std::fs::File::open(&partial)?.sync_all()?;
-            std::fs::rename(&partial, &target)
+            std::fs::rename(&partial, &target)?;
+            target.parent().map_or(Ok(()), sync_folder)
         })
         .await
         .unwrap_or_else(|error| Err(std::io::Error::other(error)));
@@ -1352,15 +1471,46 @@ async fn next_signal(run: &mut Option<Run>) -> Signal {
 
 /// Stop a run off the runtime and wait for it, as long as a sound server that answers
 /// takes: one that hangs is let go of, and the thread that waits for it with it.
+///
+/// Whether what wrote the files has ended is not this function's to say: it may do so
+/// later, and [`Writers`] knows it then.
 async fn discard(mut run: Run) {
-    let stopped = within(SERVER_WAIT, move || {
-        run.stopped = true;
-        run.pipeline.set_state(gst::State::Null)
-    })
-    .await;
+    let Some(writes) = run.writes.take() else {
+        return;
+    };
+    let (pipeline, sink) = (run.pipeline.clone(), run.sink.clone());
+    let stopped = within(SERVER_WAIT, move || take_down(&pipeline, &sink, writes)).await;
     if stopped.is_none() {
         tracing::warn!(target: "keeper::recording", "the sound server does not let go of a run");
     }
+}
+
+/// A debug build's seam: what writes the files hangs once this many buffers of sound
+/// reached it, until this is set back to never. `KEEPER_TEST_STALL=writes` asks for it
+/// too, after about four seconds of sound and for good.
+#[cfg(debug_assertions)]
+static WRITER_HANGS_AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NEVER);
+#[cfg(debug_assertions)]
+const NEVER: u32 = u32::MAX;
+
+/// The thread that hangs holds the writer's own lock, as one does that waits for a disk:
+/// neither the end of the stream nor a stop gets past it.
+#[cfg(debug_assertions)]
+fn a_writer_that_hangs(into: &gst::Pad) {
+    if std::env::var("KEEPER_TEST_STALL").is_ok_and(|stalls| stalls == "writes") {
+        WRITER_HANGS_AFTER.store(210, Ordering::SeqCst);
+    }
+    if WRITER_HANGS_AFTER.load(Ordering::SeqCst) == NEVER {
+        return;
+    }
+    let came = std::sync::atomic::AtomicU32::new(0);
+    into.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let came = came.fetch_add(1, Ordering::SeqCst);
+        while came >= WRITER_HANGS_AFTER.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// `7` for `audio-0007.m4a.partial`.

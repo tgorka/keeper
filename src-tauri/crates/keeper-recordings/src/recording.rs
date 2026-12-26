@@ -1705,22 +1705,35 @@ fn manifest_io(operation: &str, error: &std::io::Error) -> RecordingError {
 }
 
 /// Write `folder/name` through the sibling `.<name>.tmp` and a rename, so a reader
-/// never sees half of it, and leave no temp file behind when either step fails.
+/// never sees half of it, and leave no temp file behind when a step fails. It is on the
+/// disk, name and all, once this answers: a power cut right after a recording was
+/// finished finds it finished.
 fn write_beside(folder: &Path, name: &str, bytes: &[u8]) -> Result<(), RecordingError> {
+    use std::io::Write as _;
     let tmp = folder.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| {
-        // The write aborted mid-file: a partial temp may exist. Remove it,
-        // so the "self-describing" session folder keeps no dotfile — and
-        // stays empty enough for a failed start's `remove_dir` unwind.
-        let _ = std::fs::remove_file(&tmp);
-        manifest_io("write manifest temp file", &e)
-    })?;
-    std::fs::rename(&tmp, folder.join(name)).map_err(|e| {
-        // The rename never landed — the whole temp is still there. Same
-        // reasoning, same cleanup.
-        let _ = std::fs::remove_file(&tmp);
-        manifest_io("rename manifest into place", &e)
-    })?;
+    let step = |operation: &'static str, done: std::io::Result<()>| {
+        done.map_err(|error| {
+            // The temp may be there in part, or whole and never renamed.
+            let _ = std::fs::remove_file(&tmp);
+            manifest_io(operation, &error)
+        })
+    };
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    step("write manifest temp file", written)?;
+    let renamed = std::fs::rename(&tmp, folder.join(name));
+    step("rename manifest into place", renamed)?;
+    step("sync the session folder", sync_folder(folder))
+}
+
+/// The names in `folder` are on the disk. Windows commits a name with its file and opens
+/// no folder.
+pub fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -2453,6 +2466,20 @@ fn folder_holds_pointer_segments(folder: &Path) -> bool {
     })
 }
 
+/// Whether a segment of the session in `folder` still has its in-progress name.
+fn folder_holds_partial_segments(folder: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some((finished, true)) = name.to_str().map(split_partial_suffix) else {
+            return false;
+        };
+        session_segment_identity(Path::new(finished)).is_some()
+    })
+}
+
 /// Salvage one already-loaded session for [`recover_orphaned_sessions`],
 /// returning its folder when (and only when) the manifest was rewritten to
 /// [`ManifestStatus::Recovered`]. Every refusal is a silent-or-logged `None` —
@@ -2466,10 +2493,12 @@ fn salvage_session_folder(
     mut manifest: SessionManifest,
     is_active: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // Only a still-`recording` manifest can be orphaned; a terminal
-    // (`finalized`/`recovered`/`failed`) session is read once and left
-    // untouched — this is what makes recovery idempotent.
-    if manifest.status != ManifestStatus::Recording {
+    // A still-`recording` manifest is an orphan. A terminal session is read
+    // once and left untouched — this is what makes recovery idempotent — but
+    // for one that has a segment beside it that nobody finished: its mark was
+    // written while its recorder could still write.
+    let over = manifest.status != ManifestStatus::Recording;
+    if over && !folder_holds_partial_segments(&manifest.folder) {
         return None;
     }
     // Never rewrite an unknown future schema.
@@ -2513,7 +2542,12 @@ fn salvage_session_folder(
     // must not carry. Each outcome is logged, because "your last segment was
     // saved" and "your last segment was empty and is gone" are different
     // answers and a recovery that does not say which is not a recovery.
-    for resolved in resolve_partial_segments(&manifest.folder) {
+    let resolved = resolve_partial_segments(&manifest.folder);
+    let changed = |one: &PartialSegmentRecovery| one.outcome != PartialSegmentOutcome::Kept;
+    if over && !resolved.iter().any(changed) {
+        return None;
+    }
+    for resolved in resolved {
         match resolved.outcome {
             PartialSegmentOutcome::Finalized => tracing::info!(
                 index = resolved.index,
@@ -2525,6 +2559,8 @@ fn salvage_session_folder(
                 track = resolved.track,
                 "recovery: discarded a partial segment with no usable media"
             ),
+            // Said where it was decided.
+            PartialSegmentOutcome::Kept => {}
         }
     }
     // Rebuild the ledger from disk (remux-free — only `manifest.json` is
@@ -2543,6 +2579,63 @@ fn salvage_session_folder(
     Some(manifest.folder)
 }
 
+/// Close what the recorder of the session in `folder` left open, once that recorder is
+/// known to be gone: by the rule for a crash, now and not at the next start. Whether
+/// there was anything to close.
+pub fn close_abandoned_session(folder: &Path) -> bool {
+    match SessionManifest::load(folder) {
+        Ok(manifest) => salvage_session_folder(manifest, &|_| false).is_some(),
+        Err(error) => {
+            tracing::warn!(%error, "an abandoned session has no manifest to close it by");
+            false
+        }
+    }
+}
+
+/// What became of a session that was not known to be finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfinished {
+    /// It is finished now, by the rule for a crash.
+    Finished,
+    /// There was nothing to do: it had been finished, or its folder is gone.
+    Over,
+    /// It cannot be finished now: it records, it is not this machine's to finish, its
+    /// drive is away, or a file of it does not read.
+    Stays,
+}
+
+fn is_over(manifest: &SessionManifest) -> bool {
+    let marked = manifest.status != ManifestStatus::Recording;
+    marked && !folder_holds_partial_segments(&manifest.folder)
+}
+
+/// Whether the session in `folder` is as it stays: marked so, and with nothing beside it
+/// that nobody finished.
+pub fn session_is_over(folder: &Path) -> bool {
+    SessionManifest::load(folder).is_ok_and(|manifest| is_over(&manifest))
+}
+
+/// Finish the one session in `folder`, if that is due, as [`recover_orphaned_sessions`]
+/// does for all below a root.
+pub fn finish_unfinished_session(folder: &Path, is_active: &dyn Fn(&Path) -> bool) -> Unfinished {
+    let Ok(manifest) = SessionManifest::load(folder) else {
+        // A folder that is not there while its parent is was removed; else its drive is away.
+        let removed = folder.parent().is_some_and(Path::is_dir) && !folder.exists();
+        return if removed {
+            Unfinished::Over
+        } else {
+            Unfinished::Stays
+        };
+    };
+    if is_over(&manifest) {
+        return Unfinished::Over;
+    }
+    match salvage_session_folder(manifest, is_active) {
+        Some(_) => Unfinished::Finished,
+        None => Unfinished::Stays,
+    }
+}
+
 /// What [`resolve_partial_segments`] did with one crash-orphaned `.partial`
 /// (Story 41.3, FR-133).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2555,6 +2648,9 @@ pub enum PartialSegmentOutcome {
     /// decodable media at all and was removed. Nothing was lost that any
     /// player could have opened.
     Discarded,
+    /// What it holds could not be made out: it did not read, or it is no file of
+    /// the recorder's making. It stays under its `.partial` name.
+    Kept,
 }
 
 /// One resolved `.partial` and which of the two things happened to it — the
@@ -2649,19 +2745,35 @@ pub fn resolve_partial_segments(folder: &Path) -> Vec<PartialSegmentRecovery> {
             );
             continue;
         }
-        let outcome = if partial_segment_is_usable(finished, &path) {
-            // Same directory, same filesystem: a rename, never a copy.
-            if let Err(error) = std::fs::rename(&path, &target) {
-                tracing::warn!(%error, index, track, "recovery: could not finalise a partial segment");
-                continue;
+        let outcome = match probe_partial_segment(finished, &path) {
+            Ok(Probed::Plays) => {
+                // Same directory, same filesystem: a rename, never a copy.
+                if let Err(error) = std::fs::rename(&path, &target) {
+                    tracing::warn!(%error, index, track, "recovery: could not finalise a partial segment");
+                    continue;
+                }
+                PartialSegmentOutcome::Finalized
             }
-            PartialSegmentOutcome::Finalized
-        } else {
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::warn!(%error, index, track, "recovery: could not discard an unusable partial segment");
-                continue;
+            // The one removal, and only of what was read to its end and holds nothing.
+            Ok(Probed::Nothing) => {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    tracing::warn!(%error, index, track, "recovery: could not discard an unusable partial segment");
+                    continue;
+                }
+                PartialSegmentOutcome::Discarded
             }
-            PartialSegmentOutcome::Discarded
+            Ok(Probed::Foreign) => {
+                tracing::warn!(
+                    index,
+                    track,
+                    "recovery: keeping a partial segment that is not in the recorder's form"
+                );
+                PartialSegmentOutcome::Kept
+            }
+            Err(error) => {
+                tracing::warn!(%error, index, track, "recovery: keeping a partial segment that does not read");
+                PartialSegmentOutcome::Kept
+            }
         };
         resolved.push(PartialSegmentRecovery {
             track,
@@ -2672,25 +2784,46 @@ pub fn resolve_partial_segments(folder: &Path) -> Vec<PartialSegmentRecovery> {
     resolved
 }
 
-/// How many top-level boxes [`partial_movie_is_usable`] will walk before it
+/// How many top-level boxes [`probe_partial_movie`] will walk before it
 /// gives up. A real segment reaches its `moov` within the first handful; the
 /// cap only bounds a file whose box chain is adversarial or absurd.
 const MAX_SCANNED_BOXES: usize = 4096;
 
+/// What a segment that nobody finished holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probed {
+    /// Media a player can open.
+    Plays,
+    /// The beginning of a segment, without a moment any player could find.
+    Nothing,
+    /// Not what the recorder writes, as far as it was looked at.
+    Foreign,
+}
+
+/// A read at `path`'s present place: `false` where the file ends before `bytes` are full.
+fn fills(file: &mut std::fs::File, bytes: &mut [u8]) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    match file.read_exact(bytes) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a crash-orphaned segment file holds media a player can open: what that
-/// takes is its container's to say.
-fn partial_segment_is_usable(finished: &str, path: &Path) -> bool {
+/// takes is its container's to say. An error says nothing of what it holds.
+fn probe_partial_segment(finished: &str, path: &Path) -> std::io::Result<Probed> {
     let is_ogg = Path::new(finished)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("ogg"));
     if is_ogg {
-        partial_ogg_is_usable(path)
+        probe_partial_ogg(path)
     } else {
-        partial_movie_is_usable(path)
+        probe_partial_movie(path)
     }
 }
 
-/// How many pages [`partial_ogg_is_usable`] reads before it gives up. The first
+/// How many pages [`probe_partial_ogg`] reads before it gives up. The first
 /// page with sound is the third; the cap only bounds a hostile file.
 const MAX_SCANNED_PAGES: usize = 64;
 
@@ -2699,45 +2832,42 @@ const MAX_SCANNED_PAGES: usize = 64;
 /// rule, and a page that finishes no packet carries -1, so the first positive one is
 /// the first sound any player can find. Every page before the tail the crash cut off
 /// plays as it is.
-fn partial_ogg_is_usable(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+fn probe_partial_ogg(path: &Path) -> std::io::Result<Probed> {
+    use std::io::{Seek, SeekFrom};
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
     let mut offset: u64 = 0;
     for _ in 0..MAX_SCANNED_PAGES {
         // Capture pattern, version, flags, granule position (8 bytes, little
         // endian), serial, sequence, checksum, segment count.
         let mut header = [0u8; 27];
-        if file.seek(SeekFrom::Start(offset)).is_err()
-            || file.read_exact(&mut header).is_err()
-            || &header[..4] != b"OggS"
-        {
-            return false;
+        file.seek(SeekFrom::Start(offset))?;
+        if !fills(&mut file, &mut header)? {
+            return Ok(Probed::Nothing);
+        }
+        if &header[..4] != b"OggS" {
+            return Ok(Probed::Foreign);
         }
         let mut lacing = vec![0u8; usize::from(header[26])];
-        if file.read_exact(&mut lacing).is_err() {
-            return false;
+        if !fills(&mut file, &mut lacing)? {
+            return Ok(Probed::Nothing);
         }
         let body: u64 = lacing.iter().map(|size| u64::from(*size)).sum();
         let end = offset + 27 + lacing.len() as u64 + body;
         if end > length {
-            return false;
+            return Ok(Probed::Nothing);
         }
         let granule = i64::from_le_bytes([
             header[6], header[7], header[8], header[9], header[10], header[11], header[12],
             header[13],
         ]);
         if granule > 0 {
-            return true;
+            return Ok(Probed::Plays);
         }
         offset = end;
     }
-    false
+    Ok(Probed::Foreign)
 }
 
 /// Whether a crash-orphaned movie file holds media a player can open: a
@@ -2768,20 +2898,17 @@ fn partial_ogg_is_usable(path: &Path) -> bool {
 ///
 /// Reads only box headers and seeks over the payloads, so the cost is a
 /// handful of `read`s on a multi-gigabyte file.
-fn partial_movie_is_usable(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+fn probe_partial_movie(path: &Path) -> std::io::Result<Probed> {
+    use std::io::{Seek, SeekFrom};
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
     let mut offset: u64 = 0;
     for _ in 0..MAX_SCANNED_BOXES {
         let mut header = [0u8; 8];
-        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut header).is_err() {
-            return false;
+        file.seek(SeekFrom::Start(offset))?;
+        if !fills(&mut file, &mut header)? {
+            return Ok(Probed::Nothing);
         }
         let mut size = u64::from(u32::from_be_bytes([
             header[0], header[1], header[2], header[3],
@@ -2790,35 +2917,40 @@ fn partial_movie_is_usable(path: &Path) -> bool {
         let mut header_len: u64 = 8;
         if size == 1 {
             let mut largesize = [0u8; 8];
-            if file.read_exact(&mut largesize).is_err() {
-                return false;
+            if !fills(&mut file, &mut largesize)? {
+                return Ok(Probed::Nothing);
             }
             size = u64::from_be_bytes(largesize);
             header_len = 16;
         } else if size == 0 {
             // Unterminated: the box claims the rest of the file, which is the
-            // one thing a crash cannot promise. Nothing after it to read.
-            return false;
+            // one thing a crash cannot promise. Nothing after it to read. The
+            // recorder leaves only its media so: a file of zeros is none of its.
+            return Ok(if kind == b"mdat" {
+                Probed::Nothing
+            } else {
+                Probed::Foreign
+            });
         }
         if size < header_len {
-            return false;
+            return Ok(Probed::Foreign);
         }
         let Some(end) = offset.checked_add(size) else {
-            return false;
+            return Ok(Probed::Foreign);
         };
         if end > length {
             // Truncated mid-box — the tail a crash drops.
-            return false;
+            return Ok(Probed::Nothing);
         }
         if kind == b"moov" {
-            return true;
+            return Ok(Probed::Plays);
         }
         offset = end;
         if offset == length {
-            return false;
+            return Ok(Probed::Nothing);
         }
     }
-    false
+    Ok(Probed::Foreign)
 }
 
 /// The `(track, index)` a file name denotes when it is one of THIS session's
@@ -6797,11 +6929,7 @@ mod tests {
                 [headers.clone(), cut.to_vec()].concat(),
                 PartialSegmentOutcome::Discarded,
             ),
-            (
-                "no Ogg at all",
-                vec![0; 400],
-                PartialSegmentOutcome::Discarded,
-            ),
+            ("no Ogg at all", vec![0; 400], PartialSegmentOutcome::Kept),
         ] {
             let folder = fresh_temp_dir("resolve-ogg");
             std::fs::create_dir_all(&folder).expect("folder");
@@ -6822,6 +6950,60 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&folder);
         }
+    }
+
+    /// Removed is only what was read and holds nothing. One that does not read, or is no
+    /// movie at all, keeps its name and its bytes.
+    #[test]
+    #[cfg(unix)]
+    fn a_partial_that_cannot_be_made_out_is_never_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = fresh_temp_dir("resolve-unread");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let [zeros, closed] = ["audio-0001.m4a.partial", "audio-0002.m4a.partial"];
+        std::fs::write(folder.join(zeros), vec![0u8; 4096]).expect("zeros");
+        std::fs::write(folder.join(closed), flushed_segment_bytes()).expect("closed");
+        let locked = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(folder.join(closed), locked).expect("closed");
+        // Root reads everything, and there is nothing to prove then.
+        let root = std::fs::read(folder.join(closed)).is_ok();
+        let mut outcomes = resolve_partial_segments(&folder);
+        outcomes.sort_by_key(|one| one.index);
+        assert_eq!(outcomes[0].outcome, PartialSegmentOutcome::Kept);
+        assert_eq!(outcomes.len(), 2);
+        assert!(folder.join(zeros).is_file());
+        if !root {
+            assert_eq!(outcomes[1].outcome, PartialSegmentOutcome::Kept);
+            assert!(folder.join(closed).is_file());
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A session that is marked as over, and has a segment beside it that nobody
+    /// finished, is finished now; once, and not again where nothing can be done.
+    #[test]
+    fn a_finished_mark_does_not_hide_a_partial() {
+        let base = fresh_temp_dir("recover-marked");
+        for status in [ManifestStatus::Finalized, ManifestStatus::Failed] {
+            let folder = stale_session(&base, &format!("marked {status:?}"), status, 1);
+            let partial = folder.join("screen-0001.mov.partial");
+            std::fs::write(&partial, flushed_segment_bytes()).expect("partial");
+            assert_eq!(
+                recover_orphaned_sessions(&base, &no_folder_is_active),
+                vec![folder.clone()],
+                "{status:?}"
+            );
+            assert!(folder.join("screen-0001.mov").is_file());
+            let manifest = SessionManifest::load(&folder).expect("reload");
+            assert_eq!(manifest.status, ManifestStatus::Recovered);
+            assert_eq!(manifest.segments.len(), 2);
+            assert!(recover_orphaned_sessions(&base, &no_folder_is_active).is_empty());
+            // One that cannot be made out changes nothing, however often it is seen.
+            std::fs::write(folder.join("screen-0002.mov.partial"), [0u8; 64]).expect("zeros");
+            assert!(recover_orphaned_sessions(&base, &no_folder_is_active).is_empty());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Only files the ledger would have claimed are the recovery pass's to
@@ -7496,6 +7678,37 @@ mod tests {
     }
 
     // --- dependency firewall (AD-33) ---------------------------------------
+
+    /// A recorder that was ended leaves what a crash leaves, and it is closed at once by
+    /// the same rule; a session that is over is not touched.
+    #[test]
+    fn an_abandoned_session_is_closed_and_a_finished_one_left_alone() {
+        let place = tempfile::tempdir().expect("place");
+        let folder = place.path().join("call");
+        let mut manifest = SessionManifest::create(
+            folder.clone(),
+            CaptureTarget::audio_only(),
+            SessionDevices {
+                system_audio: false,
+                microphone: true,
+                camera: false,
+            },
+        )
+        .expect("session");
+        std::fs::write(folder.join("audio-0000.m4a.partial"), b"no sound yet").expect("partial");
+        assert!(close_abandoned_session(&folder));
+        let closed = SessionManifest::load(&folder).expect("manifest");
+        assert_eq!(closed.status, ManifestStatus::Recovered);
+        assert!(!folder.join("audio-0000.m4a.partial").exists());
+
+        manifest.set_status(ManifestStatus::Finalized);
+        manifest.write().expect("written");
+        assert!(!close_abandoned_session(&folder));
+        let left = SessionManifest::load(&folder).expect("manifest");
+        assert_eq!(left.status, ManifestStatus::Finalized);
+        assert!(!close_abandoned_session(place.path()), "no session at all");
+        assert!(!folder.join(".manifest.json.tmp").exists());
+    }
 
     /// The recording core must carry NO Tauri-shell, Apple-framework, or
     /// Objective-C-runtime token — the platform seam lives only in

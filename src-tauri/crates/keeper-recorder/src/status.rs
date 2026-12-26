@@ -300,11 +300,6 @@ pub fn resolve_capture_target(
 /// default — product sign-off at phase release, not an architecture constant.
 pub const QUIT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often [`finalize_within`] re-reads the shared status snapshot while the
-/// quit waits (Story 18.2): short enough that a normal finalize adds well under
-/// a poll interval of latency to the quit.
-pub const QUIT_FINALIZE_POLL: Duration = Duration::from_millis(100);
-
 /// Bounded wait for the aborted driver task to actually unwind after a
 /// kill-timeout (Story 18.2, review patch). `JoinHandle::abort` only *schedules*
 /// cancellation; the sidecar's SIGKILL isn't delivered until a worker polls and
@@ -313,38 +308,6 @@ pub const QUIT_FINALIZE_POLL: Duration = Duration::from_millis(100);
 /// where the process exits and orphans `keeper-rec`. Bounded so a wedged unwind
 /// can't itself hang quit; in practice the handle resolves in milliseconds.
 pub const QUIT_KILL_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The outcome of awaiting a recording finalize under a bound (Story 18.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FinalizeOutcome {
-    /// The session reached a terminal state (`finalized`/`recovered`/`failed`
-    /// — or was already terminal) within the bound.
-    Finalized,
-    /// The session was still live when the bound elapsed (hung sidecar).
-    TimedOut,
-}
-
-/// Poll the shared status snapshot until the session reaches a terminal state
-/// or `timeout` elapses (Story 18.2). An already-terminal snapshot resolves
-/// immediately without sleeping. The driver task keeps the snapshot current on
-/// the runtime worker threads, so this can be `block_on`'d from the main
-/// thread during `ExitRequested` (the established quit pattern).
-pub async fn finalize_within(
-    status: &Arc<Mutex<RecordingStatusVm>>,
-    timeout: Duration,
-    poll: Duration,
-) -> FinalizeOutcome {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if status_lock(status).state.is_terminal() {
-            return FinalizeOutcome::Finalized;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return FinalizeOutcome::TimedOut;
-        }
-        tokio::time::sleep(poll).await;
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -395,12 +358,6 @@ pub(crate) mod tests {
         assert_eq!(target, CaptureTarget::display(None));
         assert_eq!(display_id, None);
         assert_eq!(application, None);
-    }
-
-    fn stopping_status() -> Arc<Mutex<RecordingStatusVm>> {
-        let mut snapshot = RecordingStatusVm::idle();
-        snapshot.state = RecordingUiState::Stopping;
-        Arc::new(Mutex::new(snapshot))
     }
 
     // --- Story 18.4: loud-failure triad (fold / fallback / acknowledge) -----
@@ -888,43 +845,6 @@ pub(crate) mod tests {
             error.message
         );
         assert!(error.retriable, "the user can free space and retry");
-    }
-
-    /// Story 18.2 (paused clock): a sidecar that finalizes inside the bound
-    /// resolves `Finalized` — no force-kill leg is reached.
-    #[tokio::test(start_paused = true)]
-    async fn finalize_within_resolves_when_status_turns_terminal_before_timeout() {
-        let status = stopping_status();
-        let writer = status.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            status_lock(&writer).state = RecordingUiState::Finalized;
-        });
-        let outcome =
-            finalize_within(&status, Duration::from_secs(10), Duration::from_millis(100)).await;
-        assert_eq!(outcome, FinalizeOutcome::Finalized);
-    }
-
-    /// Story 18.2 (paused clock): a snapshot that is already terminal at entry
-    /// resolves `Finalized` immediately — quit adds no wait at all.
-    #[tokio::test(start_paused = true)]
-    async fn finalize_within_resolves_immediately_when_already_terminal() {
-        let status = Arc::new(Mutex::new(RecordingStatusVm::idle()));
-        let before = tokio::time::Instant::now();
-        let outcome =
-            finalize_within(&status, Duration::from_secs(10), Duration::from_millis(100)).await;
-        assert_eq!(outcome, FinalizeOutcome::Finalized);
-        assert_eq!(tokio::time::Instant::now(), before, "no sleep on entry");
-    }
-
-    /// Story 18.2 (paused clock): a sidecar hung past the bound resolves
-    /// `TimedOut` — the caller then aborts the driver (force-kill leg).
-    #[tokio::test(start_paused = true)]
-    async fn finalize_within_times_out_on_a_hung_sidecar() {
-        let status = stopping_status();
-        let outcome =
-            finalize_within(&status, Duration::from_secs(10), Duration::from_millis(100)).await;
-        assert_eq!(outcome, FinalizeOutcome::TimedOut);
     }
 
     /// Story 40.4: a claim that stays on the vacated source would un-reserve a
