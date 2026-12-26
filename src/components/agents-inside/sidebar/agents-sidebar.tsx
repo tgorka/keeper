@@ -37,6 +37,8 @@ import {
 import { Kbd } from "@/components/ui/kbd";
 import { useMedia } from "@/hooks/use-media";
 import { linuxChords } from "@/lib/chord";
+import { machineSays, othersSay } from "@/lib/companion-rows";
+import { conversationKey, targetOf } from "@/lib/conversation-key";
 import { formatDraftAge } from "@/lib/format-time";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { showMoreActive, useCompanion } from "@/lib/stores/companion";
@@ -49,6 +51,7 @@ import { attempt, open, useNotice } from "./acts";
 import {
   clearSearch,
   closePanel,
+  counted,
   firstMet,
   listStore,
   matching,
@@ -179,6 +182,7 @@ function Quick({
   icon: Icon,
   label,
   count,
+  older = 0,
   hint,
   className,
   current,
@@ -189,6 +193,8 @@ function Quick({
   icon: LucideIcon;
   label: string;
   count?: number | null;
+  /** More of them by an older list, of a machine that does not answer: never counted as live. */
+  older?: number;
   hint?: string;
   className?: string;
   current?: boolean;
@@ -201,7 +207,13 @@ function Quick({
       type="button"
       data-item={id}
       aria-current={current ? "true" : undefined}
-      aria-label={count == null ? label : `${label}, ${count.toLocaleString()}`}
+      aria-label={[
+        label,
+        count == null ? null : count.toLocaleString(),
+        older === 0 ? null : `${older.toLocaleString()} more by an older list`,
+      ]
+        .filter(Boolean)
+        .join(", ")}
       aria-disabled={off || undefined}
       className={cn(
         ROW,
@@ -219,6 +231,15 @@ function Quick({
         <Kbd aria-hidden="true" className="bg-transparent px-0 font-mono text-meta">
           {hint}
         </Kbd>
+      )}
+      {older > 0 && (
+        <span
+          aria-hidden="true"
+          title="By an older list"
+          className="font-mono text-muted-foreground text-xs tabular-nums opacity-60"
+        >
+          +{older.toLocaleString()}
+        </span>
       )}
       {count != null && (
         <span aria-hidden="true" className="font-mono text-xs tabular-nums">
@@ -247,6 +268,7 @@ const LABEL_BUTTON =
 interface ListProps {
   rows: readonly ThreadRowVm[];
   now: number;
+  /** The key of the one in the view. */
   current: string | null;
   cursor: string | null;
   onOpen(row: ThreadRowVm, byKey: boolean): void;
@@ -256,16 +278,16 @@ interface ListProps {
 /** Conversations with their state in words, one under another. */
 function FlatList({ rows, label, ...rest }: ListProps & { label: string }) {
   const { cursor, current, ...props } = rest;
-  const known = rows.some(({ id }) => threadItemId(id) === cursor);
+  const known = rows.some((row) => threadItemId(row) === cursor);
   return (
     <div role="tree" aria-label={label} data-lines="" className="flex flex-col">
       {rows.map((row, at) => (
         <ThreadRow
-          key={row.id}
+          key={conversationKey(row)}
           row={row}
           told
-          current={row.id === current}
-          cursor={known ? threadItemId(row.id) === cursor : at === 0}
+          current={conversationKey(row) === current}
+          cursor={known ? threadItemId(row) === cursor : at === 0}
           {...props}
         />
       ))}
@@ -420,7 +442,7 @@ function PanelBody({
       );
     }
     case "machines":
-      return <Machines count={count} />;
+      return <Machines now={list.now} />;
     case "workflows":
       return <Workflows {...workflows} now={list.now} age={shortAge} />;
     case "saved":
@@ -432,19 +454,22 @@ function PanelBody({
     case "filter":
       return <Filters rows={once(active, settled.rows)} />;
     case "thread": {
-      const row = once(active, settled.rows, others.rows).find(({ id }) => id === panel.id);
+      const key = conversationKey(panel.row);
+      const { here } = panel.row.machine;
+      // Of another machine only the active ones are listed.
+      const all = here ? once(active, settled.rows, others.rows) : active;
+      const row = all.find((one) => conversationKey(one) === key);
       const gone =
         row === undefined &&
         live &&
         count !== null &&
         active.length >= count &&
-        readWhole(settled) &&
-        readWhole(others);
+        (!here || (readWhole(settled) && readWhole(others)));
       if (!gone) return <ThreadDetails row={row ?? panel.row} now={list.now} live={live} />;
       return (
         <section aria-label="Conversation">
           <PanelHead title={threadTitle(panel.row)} />
-          <Say>It is not in T3 Code any more.</Say>
+          <Say>{here ? "It is not in T3 Code any more." : "It is not in the list any more."}</Say>
         </section>
       );
     }
@@ -455,7 +480,7 @@ function PanelBody({
 
 const NONE: readonly ThreadRowVm[] = [];
 const keyOf = (panel: Panel | undefined) =>
-  panel === undefined ? "tree" : panel.kind === "thread" ? `thread:${panel.id}` : panel.kind;
+  panel === undefined ? "tree" : panel.kind === "thread" ? threadItemId(panel.row) : panel.kind;
 
 export function AgentsSidebar({
   ref,
@@ -472,7 +497,8 @@ export function AgentsSidebar({
 
   const status = useCompanion((s) => s.status);
   const page = useCompanion((s) => s.active);
-  const current = useCompanionInside((s) => s.vm.threadId);
+  const threadId = useCompanionInside((s) => s.vm.threadId);
+  const environmentId = useCompanionInside((s) => s.vm.environmentId);
   const pinnedFolded = useCompanionInside((s) => s.pinnedFolded);
   const inClient = useCompanionInside((s) => s.vm.state === "ready" && s.vm.place === "inside");
   const connected = status?.connected === true;
@@ -480,6 +506,16 @@ export function AgentsSidebar({
   const private_ = status?.reason === "not_connected" || status?.reason === "revoked";
   const rows = private_ ? NONE : (page?.rows ?? NONE);
   const live = connected && page?.live === true;
+  // The view names this device's own machine, or none, for a conversation of this device's.
+  const current = useMemo(() => {
+    const here = page?.environmentId;
+    const at = environmentId ?? here;
+    if (threadId === null) return null;
+    const one = rows.find(
+      ({ id, machine }) => id === threadId && (at ? machine.environmentId === at : machine.here),
+    );
+    return one === undefined ? `${at ?? ""}/${threadId}` : conversationKey(one);
+  }, [rows, threadId, environmentId, page?.environmentId]);
   const now = useNow();
   const workflows = useWorkflows();
   const notice = useNotice();
@@ -504,7 +540,7 @@ export function AgentsSidebar({
   }, [rows, opened]);
   const shownFor = useRef<string | null>(null);
   useEffect(() => {
-    const row = rows.find(({ id }) => id === current);
+    const row = rows.find((one) => conversationKey(one) === current);
     if (row === undefined || shownFor.current === current) return;
     shownFor.current = current;
     for (const id of pathTo(row)) setOpen(id, true);
@@ -512,18 +548,16 @@ export function AgentsSidebar({
 
   const tree = useMemo(() => treeOf(rows, opened), [rows, opened]);
   const pinned = useMemo(() => rows.filter((row) => row.pinned), [rows]);
-  const needs = useMemo(() => needingRows(rows).length, [rows]);
-  const working = useMemo(() => workingRows(rows).length, [rows]);
+  const needs = useMemo(() => counted(needingRows(rows)), [rows]);
+  const working = useMemo(() => counted(workingRows(rows)), [rows]);
+  const left = page === null || private_ ? null : othersSay(page);
   const running = workflows.vm?.runs.filter(({ endedAtMs }) => endedAtMs === null).length ?? null;
 
-  const onMore = useCallback(
-    (row: ThreadRowVm) => openPanel({ kind: "thread", id: row.id, row }),
-    [],
-  );
+  const onMore = useCallback((row: ThreadRowVm) => openPanel({ kind: "thread", row }), []);
   // While T3 Code does not answer a line leads to what keeper has of it, and to no refusal.
   const onOpen = useCallback(
     (row: ThreadRowVm, byKey: boolean) => {
-      if (connected) open({ threadId: row.id }, { enters: !byKey });
+      if (connected) open(targetOf(row), { enters: !byKey });
       else onMore(row);
     },
     [connected, onMore],
@@ -719,18 +753,20 @@ export function AgentsSidebar({
           id="needs"
           icon={TriangleAlert}
           label="Needs you"
-          count={needs}
+          count={needs.now}
+          older={needs.older}
           current={panel?.kind === "needs"}
-          className={needs > 0 && live ? "text-held" : "text-muted-foreground"}
+          className={needs.now > 0 && live ? "text-held" : "text-muted-foreground"}
           onPress={() => showList({ kind: "needs" })}
         />
         <Quick
           id="working"
           icon={Loader}
           label="Working"
-          count={working}
+          count={working.now}
+          older={working.older}
           current={panel?.kind === "working"}
-          className={working > 0 && live ? "text-bridge-healthy" : "text-muted-foreground"}
+          className={working.now > 0 && live ? "text-bridge-healthy" : "text-muted-foreground"}
           onPress={() => showList({ kind: "working" })}
         />
       </div>
@@ -745,6 +781,14 @@ export function AgentsSidebar({
         {page !== null && !live && !private_ && (
           <Say>Last updated {formatDraftAge(page.asOfMs, now)}.</Say>
         )}
+        {/* Over every list its rows stand in, but the one of the machines, which says it itself. */}
+        {page !== null &&
+          !private_ &&
+          panel?.kind !== "machines" &&
+          page.machines.map((machine) => {
+            const says = machineSays(machine, now);
+            return says === null ? null : <Say key={machine.environmentId}>{says}</Say>;
+          })}
         {panel !== undefined ? (
           <PanelBody
             panel={panel}
@@ -785,12 +829,12 @@ export function AgentsSidebar({
                   <div role="tree" aria-label="Pinned" data-lines="" className="flex flex-col">
                     {pinned.map((row, at) => (
                       <ThreadRow
-                        key={row.id}
+                        key={conversationKey(row)}
                         row={row}
                         now={now}
                         pinned
                         // The tree says which one is open; its shortcut is marked where the tree hides it.
-                        current={row.id === current}
+                        current={conversationKey(row) === current}
                         cursor={at === 0}
                         onOpen={onOpen}
                         onMore={onMore}
@@ -826,7 +870,7 @@ export function AgentsSidebar({
                       row={item.row}
                       level={item.level}
                       now={now}
-                      current={item.row.id === current}
+                      current={conversationKey(item.row) === current}
                       cursor={stands}
                       onOpen={onOpen}
                       onMore={onMore}
@@ -862,6 +906,7 @@ export function AgentsSidebar({
                   />
                 </>
               )}
+              {left !== null && <Say>{left}</Say>}
             </section>
           </>
         )}

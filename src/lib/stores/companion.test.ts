@@ -13,11 +13,18 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { wireSettingsGet } from "@/lib/ipc/client";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
-import { companionPage, companionStatus, companionThread } from "../../../dev/companion-fixture";
+import {
+  companionMachine,
+  companionPage,
+  companionStatus,
+  companionThread,
+  linkedThread,
+} from "../../../dev/companion-fixture";
 import {
   AGAIN_MS,
   BETWEEN_MS,
   chooseShelf,
+  companionLocalEnvironment,
   companionStore,
   companionSwitched,
   lookAtCompanion,
@@ -48,6 +55,7 @@ const switched = (companion: boolean, lockHolder: string | null = null) =>
   ({ companion, lockHolder }) as Awaited<ReturnType<typeof wireSettingsGet>>;
 const rows = (count: number, name = "t") =>
   Array.from({ length: count }, (_, at) => companionThread(`${name}${at}`));
+const one = (id: string) => companionThread(id);
 const state = () => companionStore.getState();
 const ids = () => state().active?.rows.map(({ id }) => id);
 const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -192,7 +200,7 @@ describe("following", () => {
     const stop = watchCompanion();
     await later(20_000);
     expect(named("companion.next")).toEqual([
-      ["companion.next", { revision: 1, shelf: "active", limit: 200 }],
+      ["companion.next", { revision: 1, shelf: "active", limit: 200, machines: true }],
     ]);
     waits[0].answer(companionPage(rows(3), { revision: 7 }));
     await later();
@@ -287,7 +295,7 @@ describe("following", () => {
       new Promise((resolve) => {
         answer = resolve;
       });
-    const act = organizeConversation("t1", "settle");
+    const act = organizeConversation(one("t1"), "settle");
     // The next wait begins before that answer comes, and stays open.
     await later(BETWEEN_MS);
     expect(waits).toHaveLength(2);
@@ -296,7 +304,7 @@ describe("following", () => {
     expect(ids()).toEqual(["t0"]);
     // Nor does the wait take it back, where it answers with what was before.
     answers["companion.threads"] = () => companionPage(rows(4), { revision: 5 });
-    await saveConversation("t0");
+    await saveConversation(one("t0"));
     waits[1].answer(companionPage(rows(1), { revision: 4 }));
     await later();
     expect(ids()).toHaveLength(4);
@@ -312,6 +320,61 @@ describe("following", () => {
     await later();
     expect(named("companion.status")).toHaveLength(2);
     stop();
+  });
+});
+
+describe("the other machines", () => {
+  it("asks for their conversations on the active shelf alone", async () => {
+    await lookAtCompanion();
+    expect(named("companion.threads")).toEqual([
+      ["companion.threads", { shelf: "active", limit: 200, machines: true }],
+    ]);
+    calls.length = 0;
+    chooseShelf("settled");
+    await later();
+    expect(named("companion.threads")).toEqual([
+      ["companion.threads", { shelf: "settled", limit: SHELF_STEP }],
+    ]);
+  });
+
+  it("keeps two of the same id on two machines, in every page, and each only once", async () => {
+    const birch = companionMachine("env-birch");
+    const page = (input: Input) =>
+      input.cursor === undefined
+        ? companionPage([one("t0"), linkedThread(birch, "t0")], {
+            nextCursor: "2",
+            counts: { active: 260, settled: 0, archived: 0 },
+          })
+        : companionPage([linkedThread(birch, "t0"), linkedThread(birch, "t1"), one("t1")]);
+    answers["companion.threads"] = page;
+    await lookAtCompanion();
+    await showMoreConversations();
+    const keys = state().active?.rows.map(({ machine, id }) => `${machine.environmentId}/${id}`);
+    expect(keys).toEqual(["env-fixture/t0", "env-birch/t0", "env-birch/t1", "env-fixture/t1"]);
+    expect(named("companion.threads").every(([, input]) => input.machines === true)).toBe(true);
+  });
+
+  it("does one thing with each of them at a time, not with the other machine's too", async () => {
+    await lookAtCompanion();
+    let done: (answer: unknown) => void = () => {};
+    answers["companion.organize"] = () =>
+      new Promise((resolve) => {
+        done = resolve;
+      });
+    const settle = organizeConversation(one("t0"), "settle");
+    const other = linkedThread(companionMachine("env-birch"), "t0");
+    answers["companion.save"] = () => Promise.reject(UNAVAILABLE);
+    await expect(saveConversation(other)).rejects.toBe(UNAVAILABLE);
+    expect(named("companion.save")[0][1]).toEqual({ threadId: "t0", environmentId: "env-birch" });
+    done({ revision: 2 });
+    await settle;
+  });
+
+  it("takes this device's own environment from its own rows", async () => {
+    const birch = companionMachine("env-birch");
+    answers["companion.threads"] = () => companionPage([linkedThread(birch, "t0"), one("t1")]);
+    await lookAtCompanion();
+    expect(companionLocalEnvironment()).toBe("env-fixture");
   });
 });
 
@@ -361,7 +424,7 @@ describe("shelves", () => {
     expect(state().other?.failed).toBe(UNAVAILABLE.message);
     expect(await showMoreConversations()).toBe(UNAVAILABLE.message);
     answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
-    await organizeConversation("s1", "unsettle");
+    await organizeConversation(one("s1"), "unsettle");
     expect(state().other).toMatchObject({ failed: UNAVAILABLE.message });
     expect(state().other?.page?.rows).toHaveLength(20);
   });
@@ -428,18 +491,20 @@ describe("what the person does", () => {
     calls.length = 0;
     answers["companion.threads"] = ({ shelf }) =>
       companionPage(shelf === "active" ? rows(1) : rows(3, "s"), { revision: 2 });
-    await organizeConversation("t1", "settle");
-    expect(calls[0]).toEqual(["companion.organize", { threadId: "t1", change: "settle" }]);
+    await organizeConversation(one("t1"), "settle");
+    // Named with its machine: keeper refuses one that is on another.
+    const here = { environmentId: "env-fixture" };
+    expect(calls[0]).toEqual(["companion.organize", { ...here, threadId: "t1", change: "settle" }]);
     expect(ids()).toEqual(["t0"]);
     expect(state().other?.page?.rows).toHaveLength(3);
-    await saveConversation("t0");
-    expect(named("companion.save")).toEqual([["companion.save", { threadId: "t0" }]]);
+    await saveConversation(one("t0"));
+    expect(named("companion.save")).toEqual([["companion.save", { ...here, threadId: "t0" }]]);
   });
 
   it("does not show the old rows as they are now when they cannot be read after an act", async () => {
     await lookAtCompanion();
     answers["companion.threads"] = () => Promise.reject(UNAVAILABLE);
-    await organizeConversation("t1", "settle");
+    await organizeConversation(one("t1"), "settle");
     expect(ids()).toEqual(["t0", "t1"]);
     expect(state().active?.live).toBe(false);
   });
@@ -451,18 +516,18 @@ describe("what the person does", () => {
       new Promise((resolve) => {
         done = resolve;
       });
-    const settle = organizeConversation("t0", "settle");
-    expect(state().acting).toEqual(["t0"]);
-    expect(await organizeConversation("t0", "archive")).toMatch(/is being changed/);
-    expect(await saveConversation("t0")).toMatch(/is being changed/);
+    const settle = organizeConversation(one("t0"), "settle");
+    expect(state().acting).toEqual(["env-fixture/t0"]);
+    expect(await organizeConversation(one("t0"), "archive")).toMatch(/is being changed/);
+    expect(await saveConversation(one("t0"))).toMatch(/is being changed/);
     // Another conversation waits for nobody.
-    expect(await saveConversation("t1")).toBeNull();
+    expect(await saveConversation(one("t1"))).toBeNull();
     expect(named("companion.organize")).toHaveLength(1);
     done({ revision: 2 });
     expect(await settle).toBeNull();
     expect(state().acting).toEqual([]);
     answers["companion.organize"] = () => Promise.reject(UNAVAILABLE);
-    await expect(organizeConversation("t0", "archive")).rejects.toBe(UNAVAILABLE);
+    await expect(organizeConversation(one("t0"), "archive")).rejects.toBe(UNAVAILABLE);
     // One that was refused leaves it free.
     expect(state().acting).toEqual([]);
   });
@@ -471,7 +536,7 @@ describe("what the person does", () => {
     await lookAtCompanion();
     const refusal = { code: "REFUSED", reason: "companion_refused", message: "It is running." };
     answers["companion.organize"] = () => Promise.reject(refusal);
-    await expect(organizeConversation("t1", "settle")).rejects.toBe(refusal);
+    await expect(organizeConversation(one("t1"), "settle")).rejects.toBe(refusal);
     expect(ids()).toEqual(["t0", "t1"]);
   });
 });

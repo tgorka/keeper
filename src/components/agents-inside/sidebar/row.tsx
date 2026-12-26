@@ -19,7 +19,8 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { memo, type ReactNode } from "react";
-import { says } from "@/lib/companion-rows";
+import { asOf, machineOf, says } from "@/lib/companion-rows";
+import { isFresh } from "@/lib/conversation-key";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadState } from "@/lib/ipc/gen/ThreadState";
 import { plain } from "@/lib/people/people";
@@ -56,9 +57,12 @@ export function StateSign({
   );
 }
 
-/** A row's state in words: the companion's, with what the error or the snooze says. */
+/**
+ * A row's state in words: the companion's, with what the error or the snooze says, and from when it is
+ * where its machine does not answer for it.
+ */
 export const stateWords = (row: ThreadRowVm, now: number): string =>
-  plain(says(row, now) ?? STATE_WORD(row.state));
+  [plain(says(row, now) ?? STATE_WORD(row.state)), asOf(row, now)].filter(Boolean).join(", ");
 
 export const ROW =
   "flex w-full min-w-0 shrink-0 items-center gap-2.5 rounded-sm px-2.5 text-left text-sm outline-none hover:bg-secondary focus-visible:inset-ring-2 focus-visible:inset-ring-ring disabled:opacity-50 [&_svg]:shrink-0";
@@ -119,12 +123,20 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
   const { row, now, level = 1, cursor, current, told, pinned, onOpen, onMore } = props;
   const title = threadTitle(row);
   const words = stateWords(row, now);
-  const where = [projectTitle(row.project), row.group === null ? null : plain(row.group.name)]
+  const machine = machineOf(row);
+  const where = [
+    machine,
+    projectTitle(row.project),
+    row.group === null ? null : plain(row.group.name),
+  ]
     .filter(Boolean)
     .join(" · ");
   const age = shortAge(row.updatedAtMs, now);
-  const quiet = row.state === "idle" || row.state === "settled" || row.state === "archived";
-  const sign = <StateSign row={row} />;
+  const fresh = isFresh(row);
+  // What was so is not shown as going on.
+  const quiet =
+    !fresh || row.state === "idle" || row.state === "settled" || row.state === "archived";
+  const sign = <StateSign row={row} className={fresh ? undefined : "text-muted-foreground"} />;
   let lead: ReactNode = sign;
   if (pinned) lead = <Pin aria-hidden="true" className="size-4" />;
   else if (current && row.state === "idle") {
@@ -137,17 +149,18 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
         role="treeitem"
         aria-level={level}
         aria-current={current ? "true" : undefined}
-        aria-label={[title, words, told ? where : null, row.tags.map(plain).join(", "), age]
+        aria-label={[title, words, told ? where : machine, row.tags.map(plain).join(", "), age]
           .filter(Boolean)
           .join(", ")}
         aria-keyshortcuts="Shift+F10"
-        title={`${title}\n${words}`}
-        data-item={threadItemId(row.id)}
+        title={[title, words, machine].filter(Boolean).join("\n")}
+        data-item={threadItemId(row)}
         data-thread={row.id}
         tabIndex={cursor ? 0 : -1}
         className={cn(
           ROW,
           told ? "min-h-11 py-1.5" : "h-8",
+          !fresh && "opacity-60",
           INDENT[level],
           current &&
             "bg-secondary font-semibold shadow-[inset_2px_0_var(--primary)] focus-visible:shadow-none",
@@ -172,10 +185,15 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
         </span>
         <span
           className={cn(
-            "flex items-center group-focus-within/row:invisible group-hover/row:invisible",
+            "flex items-center gap-1.5 group-focus-within/row:invisible group-hover/row:invisible",
             current && "invisible",
           )}
         >
+          {!told && machine !== null && (
+            <bdi className="max-w-16 truncate font-normal text-meta text-muted-foreground">
+              {machine}
+            </bdi>
+          )}
           {pinned ? (
             !quiet && sign
           ) : (

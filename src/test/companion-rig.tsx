@@ -22,7 +22,7 @@ import { resetCompanionForTest } from "@/lib/stores/companion";
 import { COMPANION_VIEW, resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
-import { companionFake } from "../../dev/companion-fixture";
+import { companionFake, type companionLinked } from "../../dev/companion-fixture";
 import { type InsideFake, insideFake, manyThreads } from "../../dev/companion-inside-fixture";
 import { MOCK_LINUX_FACTS } from "../../dev/mock-desktop";
 
@@ -97,12 +97,16 @@ export async function draw({
   scene = "on",
   children,
   threads = manyThreads(Date.now()),
+  linked,
 }: {
   scene?: string;
   children?: ReactNode;
   threads?: ThreadRowVm[];
+  /** The other machines, their list switched on. */
+  linked?: ReturnType<typeof companionLinked>;
 } = {}) {
-  const companion = companionFake(scene, Date.now(), threads);
+  const companion = companionFake(scene, Date.now(), threads, linked);
+  if (linked !== undefined) await companion.call("companion.other_machines", { on: true });
   resetCoreClientForTest({
     call: async (operation: string, input: unknown) => {
       if (operation === "app.domains") return { domains: [] };

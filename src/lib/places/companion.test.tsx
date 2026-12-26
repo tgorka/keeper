@@ -70,6 +70,7 @@ import { homeVm } from "@/test/home-vm";
 import {
   COMPANION_SENTENCE,
   companionFake,
+  companionLinked,
   companionPage,
   companionProject,
   companionStatus,
@@ -187,6 +188,46 @@ describe("what Companion says", () => {
     const place = here({ active, go: { ...deeds(), elsewhere } });
     void place.face.rows[0].acts?.find(({ id }) => id === "elsewhere")?.run();
     expect(elsewhere.open).toHaveBeenCalledWith("a");
+  });
+
+  it("shows other machines' conversations by name, opens them there, and offers nothing else", () => {
+    const { machines, rows } = companionLinked(NOW);
+    const active = companionPage([companionThread("t-berths"), ...rows], { machines });
+    const go = { ...deeds(), pinQuick: vi.fn(async () => null) };
+    const place = here({ active, go, openingThreadId: "env-birch/t-berths" });
+    const shown = place.face.rows.filter(({ icon }) => icon === "agent");
+    expect(shown.map(({ id }) => id)).toEqual([
+      "thread:t-berths",
+      "thread:env-birch/t-graft",
+      "thread:env-birch/t-berths",
+      "thread:env-cedar/t-roof",
+    ]);
+    const [mine, graft, seedlings, roof] = shown;
+    expect(mine.acts).not.toEqual([]);
+    expect([graft.acts, seedlings.acts, roof.acts]).toEqual([[], [], []]);
+    expect(graft.detail).toBe("birch · Needs you");
+    expect(seedlings.detail).toMatch(/^Opening… · birch · Working/);
+    expect(mine.detail ?? "").not.toMatch(/Opening/);
+    // The one whose machine is silent says from when it is, and glows for nobody.
+    expect([graft.tone, roof.tone]).toEqual(["warn", undefined]);
+    expect(roof.detail).toMatch(/^cedar · Needs you · as of /);
+    expect(place.reading.text).toBe("1 needs you");
+    expect(place.face.note).toMatch(/cedar does not answer\. Its list is from .*\./);
+    const heads = place.face.rows.filter(({ icon }) => icon === "folder");
+    expect(heads.map(({ title }) => title)).toEqual([
+      "Harbor plan",
+      "Orchard · birch",
+      "Orchard · cedar",
+    ]);
+    if (graft.target?.to === "elsewhere") graft.target.run();
+    expect(go.open).toHaveBeenCalledWith(rows[0]);
+  });
+
+  it("says in one line that other machines are left out", () => {
+    const sentence = "The conversations of 2 other machines are left out.";
+    const others = { access: "off" as const, sentence };
+    const place = here({ active: companionPage([companionThread("a")], { others }) });
+    expect(place.face.note).toBe(`${sentence} You can show them in Settings › Companion.`);
   });
 
   it("says in words what each conversation does, never by its colour alone", () => {
@@ -332,7 +373,7 @@ describe("what Companion says", () => {
 
   it("offers nothing else on a conversation while something is done with it", () => {
     const rows = [companionThread("a", { saved: SAVED }), companionThread("b")];
-    const place = here({ active: companionPage(rows), acting: ["a"] });
+    const place = here({ active: companionPage(rows), acting: ["env-fixture/a"] });
     const offs = place.face.rows.map(({ acts }) => acts?.map(({ id, off }) => [id, off ?? null]));
     const wait = "This conversation is being changed. Wait for that first.";
     expect(offs[0]).toEqual([
@@ -621,7 +662,7 @@ describe("Companion's stone", () => {
     await act(async () => {});
     expect(go.organize).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }), "settle");
     fireEvent.keyDown(within(face).getByRole("link", { name: /Berths/ }), { key: "Enter" });
-    expect(go.open).toHaveBeenCalledWith("a");
+    expect(go.open).toHaveBeenCalledWith(expect.objectContaining({ id: "a" }));
     const shelf = within(face).getByRole("radio", { name: "Active 2" });
     fireEvent.keyDown(shelf, { key: "ArrowRight" });
     expect(go.shelf).toHaveBeenCalledWith("settled");
@@ -660,7 +701,7 @@ describe("Companion's stone", () => {
     expect(within(face).getByText("#urgent · Pinned")).toBeVisible();
     expect(within(face).getByText("#ops")).toBeVisible();
     fireEvent.keyDown(within(face).getByRole("link", { name: /Ship Alpha/ }), { key: "Enter" });
-    expect(go.open).toHaveBeenCalledWith("a-1");
+    expect(go.open).toHaveBeenCalledWith(expect.objectContaining({ id: "a-1" }));
   });
 
   it("says the companion's own sentence where it refuses", async () => {
