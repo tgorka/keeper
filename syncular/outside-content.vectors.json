@@ -1,5 +1,5 @@
 {
-  "about": "Whose text a file in `inbox` is (syncular/README.md, Whose text in `inbox` an agent may read; D-59). `base` holds the facts of a file that is its person's own text. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; `answer` is `own` or `outside`. `outside_content[]`: cases of the same form, for a file anywhere in a drive, and what a download grant that names an agent's context answers. `grants[]`: what a download grant answered an agent's context, and whether its reader takes a file in a zone for outside content. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `outside`).",
+  "about": "Whose text a file in `inbox` is (syncular/README.md, Whose text in `inbox` an agent may read; D-59). `base` holds the facts of a file that is its person's own text. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; `answer` is `own` or `outside`. `outside_content[]`: cases of the same form, for a file anywhere in a drive, and what a download grant that names an agent's context answers. In both lists a saved panel (`*.panel.json`, `*.panel.md`) is outside content by its name alone. `grants[]`: what a download grant answered an agent's context, and whether its reader takes a file in a zone for outside content. Hand-written, never generated; every implementation reproduces each entry (keeper's in keeper-files-api, `outside`).",
   "zones": ["00-inbox/**", "inbox/**"],
   "base": {
     "path": "inbox/new/a.md",
@@ -444,7 +444,47 @@
     },
     { "why": "the inbox folder itself", "with": { "path": "inbox" }, "answer": "outside" },
     { "why": "a path that is null", "with": { "path": null }, "answer": "outside" },
-    { "why": "no path", "without": ["path"], "answer": "outside" }
+    { "why": "no path", "without": ["path"], "answer": "outside" },
+    {
+      "why": "a saved state of a panel, though all four conditions hold",
+      "with": { "path": "inbox/new/2026-12-26-0415-before-the-trip.panel.json" },
+      "answer": "outside"
+    },
+    {
+      "why": "the page of a panel, though all four conditions hold",
+      "with": { "path": "inbox/new/Harbour trip.panel.md" },
+      "answer": "outside"
+    },
+    {
+      "why": "a saved state in the inbox under today's name",
+      "with": { "path": "00-inbox/before-the-trip.panel.json" },
+      "answer": "outside"
+    },
+    {
+      "why": "a saved state whose name is in another case",
+      "with": { "path": "inbox/new/Before.PANEL.Json" },
+      "answer": "outside"
+    },
+    {
+      "why": "a page of a panel whose name is in another case",
+      "with": { "path": "inbox/new/Harbour.Panel.MD" },
+      "answer": "outside"
+    },
+    {
+      "why": "a note whose name only holds the words of a saved state",
+      "with": { "path": "inbox/new/my.panel.json.md" },
+      "answer": "own"
+    },
+    {
+      "why": "a note called panel",
+      "with": { "path": "inbox/new/panel.md" },
+      "answer": "own"
+    },
+    {
+      "why": "a note beside a saved panel",
+      "with": { "path": "inbox/new/panels/Harbour trip/packing.md" },
+      "answer": "own"
+    }
   ],
   "outside_content": [
     { "why": "the person's own text in the inbox", "outside": false },
@@ -502,7 +542,67 @@
       "outside": true
     },
     { "why": "a path not read up to the drive's root", "with": { "path": null }, "outside": true },
-    { "why": "no path", "without": ["path"], "outside": true }
+    { "why": "no path", "without": ["path"], "outside": true },
+    {
+      "why": "a saved state of a panel in the person's own folder",
+      "with": {
+        "path": "files/panels/Harbour trip/2026-12-26-0415-before-the-trip.panel.json",
+        "media_type": "application/json"
+      },
+      "outside": true
+    },
+    {
+      "why": "the page of a panel in the person's own folder",
+      "with": { "path": "files/panels/Harbour trip/Harbour trip.panel.md" },
+      "outside": true
+    },
+    {
+      "why": "a saved state in a group's drive",
+      "with": {
+        "path": "files/panels/Harbour trip/before-the-trip.panel.json",
+        "domain": { "kind": "group", "person": null },
+        "media_type": "application/json"
+      },
+      "outside": true
+    },
+    {
+      "why": "a saved state at the top of the drive, its name in another case",
+      "with": { "path": "BEFORE.Panel.JSON", "media_type": "application/json" },
+      "outside": true
+    },
+    {
+      "why": "a page of a panel in another folder, its name in another case",
+      "with": { "path": "wiki/Harbour.PANEL.md" },
+      "outside": true
+    },
+    {
+      "why": "a saved state in the inbox, though all four conditions hold",
+      "with": { "path": "inbox/new/before-the-trip.panel.json" },
+      "outside": true
+    },
+    {
+      "why": "a filed note whose name only holds the words of a saved state",
+      "with": { "path": "files/panels/Harbour trip/my.panel.json.md" },
+      "outside": false
+    },
+    {
+      "why": "a filed note called panel",
+      "with": { "path": "files/panels/Harbour trip/panel.md" },
+      "outside": false
+    },
+    {
+      "why": "a filed file called panel",
+      "with": {
+        "path": "files/panels/Harbour trip/panel.json",
+        "media_type": "application/json"
+      },
+      "outside": false
+    },
+    {
+      "why": "an ordinary note beside a saved panel",
+      "with": { "path": "files/panels/Harbour trip/packing.md" },
+      "outside": false
+    }
   ],
   "grants": [
     {

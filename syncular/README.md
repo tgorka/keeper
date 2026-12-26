@@ -34,7 +34,7 @@ keeper ships no server URL).
 | `files.media-types.json` | the closed extension-to-media-type table (*The drive*, decision 9) both sides read, with `default` (`application/octet-stream`) and `extensions`; hand-written, never generated |
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
-| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), a saved panel (`*.panel.json`, `*.panel.md`) `outside` by its name, what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-retention.vectors.json` | which old versions of a file may go (*Which old versions may go*): the facts of a content that is due (`base`), what each case changes of them, the setting or the time, and its answer, `kept`, `due` or `removed`, with the line of the keep list that keeps it (`cases[]`); what a file's operations tell of its versions (`histories[]`); what is left of an owner's start as the setting changes (`starts[]`); `files.start_removal` taken or refused (`start_removal[]`), the params and answers of `files.old_versions`, and what a refusal says of a removed content (`refusals[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, the setting for old versions that a domain's documents make (`versionsLayers[]`), adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
@@ -2559,6 +2559,16 @@ wrote it. Seven globs are zones in every drive (`DEFAULT_UNTRUSTED` in `keeper-f
 adds globs of its own under `[integrity]` and never takes a zone away. Vectors: `untrusted[]` in
 `files-facts.vectors.json`.
 
+**A saved panel is outside content by its name.** An agent's panel a person saved is the person's file and the
+agent's text, so its author says nothing of it. A file whose own name ends in `.panel.json` (one saved state)
+or `.panel.md` (the page keeper writes about the panel), compared by its fold as the drive compares names, is
+outside content for every agent: in every folder, in every domain, whoever wrote it and whatever its node says.
+This is asked before every other rule of this section, those of `inbox` included, and by every place that
+judges a file. The name alone decides: `panel.md` and `my.panel.json.md` are ordinary files, and so is what
+lies beside a saved panel. The folder takes no mark, so the titles and links of its nodes stay as those of
+other files. It is `keeper-files-api::outside::is_a_saved_panel`, and both `cases[]` and `outside_content[]` in
+`outside-content.vectors.json` pin it.
+
 **In `inbox` trust follows the author (D-59).** `00-inbox/**` and `inbox/**` are one zone until every drive is
 reshaped. A file in it is **the person's own text** when all four hold. In every other case, and whenever
 one cannot be read, it is outside content.
@@ -2602,10 +2612,11 @@ condition that fails, so a reader that cannot read one leaves it out and never g
 - It speaks of the file's text. A node's title, description and tags are taken as those of a note elsewhere.
 
 **A file anywhere in a drive.** For an agent's download grant one question covers every folder:
-`outside::outside_for_an_agent` asks `judge` for a file in a zone or under a glob of the drive, and calls no
-other file outside content. The names of every zone's folders are compared by their fold, and a path or a
-list that could not be read is outside content. `outside_content[]` pins it. What a connection says of its
-folder the function does not know: the server adds it (`keeper-settings-api::connections::untrusted`).
+`outside::outside_for_an_agent` calls a saved panel outside content, asks `judge` for a file in a zone or
+under a glob of the drive, and calls no other file outside content. The names of every zone's folders are
+compared by their fold, and a path or a list that could not be read is outside content. `outside_content[]`
+pins it. What a connection says of its folder the function does not know: the server adds it
+(`keeper-settings-api::connections::untrusted`).
 
 *Known limits.* A program that writes into the person's own folder on their computer acts as that person, as
 in every other folder. What a person pastes into a note of their own is theirs, as if they had typed it.

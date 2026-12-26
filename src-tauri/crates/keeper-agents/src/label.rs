@@ -22,6 +22,7 @@ use ts_rs::TS;
 
 use crate::drive::DriveDecl;
 use crate::tier::Tier;
+use keeper_files_api::outside::is_a_saved_panel;
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::okf;
 
@@ -639,12 +640,13 @@ fn in_untrusted_zone(drive: &DriveDecl, path: &str) -> bool {
 /// The label of a file read from `drive`: the drive's readers and
 /// `local_only`, and an integrity from who wrote it — `owner` for a reader,
 /// `agent` for an agent or anyone keeper cannot name (fail low), `untrusted`
-/// for a writer outside the readers, a file in an untrusted zone, one that
-/// cites the web or a card made from outside content. An OKF
+/// for a writer outside the readers, a saved panel, a file in an untrusted zone,
+/// one that cites the web or a card made from outside content. An OKF
 /// `human_reviewed: false` lowers it to `agent`.
 pub fn label_drive_read(drive: &DriveDecl, facts: &ReadFacts) -> Label {
     let integrity = if facts.okf_external_source
         || facts.card_untrusted
+        || is_a_saved_panel(&facts.path)
         || in_untrusted_zone(drive, &facts.path)
     {
         Integrity::Untrusted
@@ -1065,6 +1067,17 @@ mod tests {
             ("messages/agents/thread.md", Integrity::Owner),
         ] {
             let label = read_text(&tg, rel, "A letter.\n", tgorka());
+            assert_eq!(label.integrity, integrity, "{rel}");
+        }
+        // A saved panel by its name alone, and a note beside it as before.
+        let harbour = drive("harbour", &["@ana:h"], false);
+        let ana = || Author::Reader(user("@ana:h"));
+        for (rel, integrity) in [
+            ("panels/Trip/Trip.panel.md", Integrity::Untrusted),
+            ("panels/Trip/before.Panel.JSON", Integrity::Untrusted),
+            ("panels/Trip/notes.md", Integrity::Owner),
+        ] {
+            let label = read_text(&harbour, rel, "A trip.\n", ana());
             assert_eq!(label.integrity, integrity, "{rel}");
         }
         assert!(okf_label_facts(&fixture("notes/clipping.md")).external_source);

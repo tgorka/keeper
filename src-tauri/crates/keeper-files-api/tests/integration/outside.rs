@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use keeper_files_api::drive_file::{DEFAULT_UNTRUSTED, INBOX_ZONES};
-use keeper_files_api::outside::{granted_outside, judge, outside_for_an_agent, Facts, Verdict};
+use keeper_files_api::outside::{
+    granted_outside, is_a_saved_panel, judge, outside_for_an_agent, Facts, Verdict,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -144,6 +146,61 @@ fn a_file_anywhere_is_answered_as_the_vectors_say() {
         }
     }
     assert!(outside_for_an_agent(&Facts::default()));
+}
+
+/// A saved panel is told by its own name, in any case, and by nothing else of
+/// its path.
+#[test]
+fn a_saved_panel_is_told_by_its_name_alone() {
+    for path in [
+        "files/panels/Trip/2026-12-26-0415-before.panel.json",
+        "files/panels/Trip/Trip.panel.md",
+        "Trip.PANEL.MD",
+        "inbox/new/before.Panel.Json",
+        "a.b.panel.json",
+        ".panel.json",
+    ] {
+        assert!(is_a_saved_panel(path), "{path}");
+    }
+    for path in [
+        "",
+        "files/panels/Trip/panel.md",
+        "files/panels/Trip/panel.json",
+        "files/panels/Trip/my.panel.json.md",
+        "files/panels/Trip/trip-panel.json",
+        "files/panels/Trip/a.panel.jsonl",
+        "files/panels/Trip/a.panel.txt",
+        "files/Trip.panel.json/notes.md",
+    ] {
+        assert!(!is_a_saved_panel(path), "{path}");
+    }
+}
+
+/// From any file that is not outside content, a saved panel's name alone makes
+/// it so, whatever else is known of it.
+#[test]
+fn a_saved_panels_name_comes_before_every_other_rule() {
+    let mut cleared = 0;
+    for (list_of, member, clear) in [
+        ("cases", "answer", json!("own")),
+        ("outside_content", "outside", json!(false)),
+    ] {
+        for case in list(&CORPUS[list_of]) {
+            if case[member] != clear {
+                continue;
+            }
+            cleared += 1;
+            let mut facts = facts_of(case);
+            let path = facts["path"].as_str().expect("a path").to_owned();
+            for ending in [".panel.json", ".panel.md", ".PANEL.MD"] {
+                facts["path"] = json!(format!("{path}{ending}"));
+                let facts = Facts::deserialize(&facts).expect("facts");
+                assert_eq!(judge(&facts), Verdict::Outside, "{path}{ending}");
+                assert!(outside_for_an_agent(&facts), "{path}{ending}");
+            }
+        }
+    }
+    assert!(cleared > 10, "{cleared}");
 }
 
 /// E04-REQ-11: only a plain `false` clears a granted file.
