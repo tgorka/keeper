@@ -11,6 +11,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,8 @@ use futures_core::Stream as _;
 use nix::sys::socket::{getsockopt, sockopt};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::task::AbortHandle;
 use tokio::time::{sleep, Instant};
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -402,11 +404,14 @@ impl System {
         }
     }
 
-    /// Subscribes to logind signals that tell of a session closing or vanishing.
+    /// Subscribes to logind signals and drains both streams in a background
+    /// task, coalescing wakes into one [`Notify`] so a signal burst can never
+    /// fill the broadcast buffer and stall zbus's shared socket reader.
     async fn watch_signals(
+        generation: u64,
         bus: &Connection,
         session: &Session,
-    ) -> Option<(MessageStream, MessageStream)> {
+    ) -> Option<SignalWatch> {
         let props = MatchRule::builder()
             .msg_type(MessageType::Signal)
             .interface("org.freedesktop.DBus.Properties")
@@ -425,13 +430,37 @@ impl System {
             .path(LOGIND_AT)
             .ok()?
             .build();
-        let props = in_time(MessageStream::for_match_rule(props, bus, Some(8)))
+        let mut props = in_time(MessageStream::for_match_rule(props, bus, Some(64)))
             .await
             .ok()?;
-        let removed = in_time(MessageStream::for_match_rule(removed, bus, Some(8)))
+        let mut removed = in_time(MessageStream::for_match_rule(removed, bus, Some(64)))
             .await
             .ok()?;
-        Some((props, removed))
+        let wake = Arc::new(Notify::new());
+        let broken = Arc::new(AtomicBool::new(false));
+        let (wake_task, broken_task) = (wake.clone(), broken.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    item = next_message(&mut props) => item,
+                    item = next_message(&mut removed) => item,
+                };
+                match item {
+                    Some(Ok(_)) => wake_task.notify_one(),
+                    None | Some(Err(_)) => {
+                        broken_task.store(true, Ordering::Release);
+                        wake_task.notify_one();
+                        break;
+                    }
+                }
+            }
+        });
+        Some(SignalWatch {
+            generation,
+            wake,
+            broken,
+            task: task.abort_handle(),
+        })
     }
 
     /// Waits until the session is gone or closing, or logind has been silent for
@@ -440,7 +469,7 @@ impl System {
     /// the fallback poll.
     pub async fn session_ends(&self, session: &Session) {
         let mut heard = Instant::now();
-        let mut signals: Option<(u64, MessageStream, MessageStream)> = None;
+        let mut signals: Option<SignalWatch> = None;
         loop {
             let checked = match self.system().await {
                 Ok((generation, bus)) => match in_time(Self::ask_session(&bus, session)).await {
@@ -460,10 +489,11 @@ impl System {
                 Some((_, _, Standing::Gone)) => return,
                 Some((generation, bus, Standing::There)) => {
                     heard = Instant::now();
-                    if !signals.as_ref().is_some_and(|(g, _, _)| *g == generation) {
-                        signals = Self::watch_signals(&bus, session)
-                            .await
-                            .map(|(props, removed)| (generation, props, removed));
+                    if !signals
+                        .as_ref()
+                        .is_some_and(|watch| watch.generation == generation)
+                    {
+                        signals = Self::watch_signals(generation, &bus, session).await;
                         if signals.is_some() {
                             // Re-check once after AddMatch is installed so a
                             // signal emitted before it cannot be missed.
@@ -479,15 +509,16 @@ impl System {
                     }
                 }
             }
-            match &mut signals {
-                Some((generation, props, removed)) => {
-                    let generation = *generation;
-                    let broken = tokio::select! {
-                        () = sleep(self.pace.look) => false,
-                        item = next_message(props) => matches!(item, None | Some(Err(_))),
-                        item = next_message(removed) => matches!(item, None | Some(Err(_))),
-                    };
-                    if broken {
+            match &signals {
+                Some(watch) => {
+                    if !watch.broken.load(Ordering::Acquire) {
+                        tokio::select! {
+                            () = sleep(self.pace.look) => {}
+                            () = watch.wake.notified() => {}
+                        }
+                    }
+                    if watch.broken.load(Ordering::Acquire) {
+                        let generation = watch.generation;
                         signals = None;
                         self.system_conn.forget(generation).await;
                     }
@@ -507,6 +538,19 @@ impl System {
             Err(error) if is_unknown(&error) => Ok(Standing::Gone),
             Err(error) => Err(error),
         }
+    }
+}
+
+struct SignalWatch {
+    generation: u64,
+    wake: Arc<Notify>,
+    broken: Arc<AtomicBool>,
+    task: AbortHandle,
+}
+
+impl Drop for SignalWatch {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

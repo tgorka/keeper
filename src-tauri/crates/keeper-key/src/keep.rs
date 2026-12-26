@@ -110,6 +110,7 @@ enum Event {
         say: mpsc::Sender<Frame>,
     },
     Asks {
+        id: Id,
         ask: Ask,
         answer: oneshot::Sender<Tell>,
     },
@@ -287,11 +288,17 @@ impl Keeping {
         let now = self.clock.now();
         match event {
             Event::Speaks { id, role, say } => self.speaks(id, role, say, now),
-            Event::Asks { ask, answer } => {
-                let said = self.asked(ask, now);
-                // What it changed is told before it is answered.
-                self.tell(now, report);
-                let _ = answer.send(said);
+            Event::Asks { id, ask, answer } => {
+                if self
+                    .keeperd
+                    .as_ref()
+                    .is_some_and(|keeperd| keeperd.id == id)
+                {
+                    let said = self.asked(ask, now);
+                    // What it changed is told before it is answered.
+                    self.tell(now, report);
+                    let _ = answer.send(said);
+                }
             }
             Event::Opens {
                 root,
@@ -336,9 +343,29 @@ impl Keeping {
     }
 
     fn speaks(&mut self, id: Id, role: Role, say: mpsc::Sender<Frame>, now: BootNs) {
-        let state = Tell::State(self.holder.state(now)).frame();
+        if role != Role::Keeperd {
+            return;
+        }
+        let state = self.holder.state(now);
+        // Never admit a replacement keeperd line once logout closing or
+        // shutting has begun: keep any existing line alive to finish saving
+        // and closing, and refuse the newcomer.
+        match state {
+            State::Closing {
+                reason: Reason::Logout,
+                ..
+            } => {
+                tracing::info!(?state, "refusing replacement keeperd line after logout");
+                return;
+            }
+            State::Shutting { .. } => {
+                tracing::info!(?state, "refusing replacement keeperd line while shutting");
+                return;
+            }
+            _ => {}
+        }
         // It may have gone while its word was on the way.
-        if role != Role::Keeperd || say.try_send(state).is_err() {
+        if say.try_send(Tell::State(state).frame()).is_err() {
             return;
         }
         // The one before makes room. That is not keeperd's going, which would end
@@ -457,18 +484,21 @@ impl Keeping {
 }
 
 /// Checks whether the currently bound login session still stands before
-/// serving `State::Open`, keys or presence updates.
+/// serving `State::Open`, keys or presence updates. Returns `true` if the
+/// bound session was found gone (and [`Event::SessionOver`] was queued).
 async fn check_session(
     system: &System,
     active: &watch::Receiver<Option<(u64, Session)>>,
     events: &mpsc::Sender<Event>,
-) {
+) -> bool {
     let bound = active.borrow().clone();
     if let Some((number, session)) = bound {
         if system.session_stands(&session).await == Standing::Gone {
             let _ = events.send(Event::SessionOver(number)).await;
+            return true;
         }
     }
+    false
 }
 
 /// One connection, from the question who it is to its end.
@@ -499,10 +529,11 @@ async fn attend(
         tracing::warn!(lines = ?theirs.lines, build = %theirs.build, "no line in common");
         return Ok(());
     }
-    if theirs.role == Role::Keeperd {
-        // Do not serve State::Open or keys in the window between logout and the
-        // next periodic logind poll.
-        check_session(&system, &active_session, &events).await;
+    if theirs.role == Role::Keeperd && check_session(&system, &active_session, &events).await {
+        // The bound login session is already gone: refuse the replacement line
+        // while letting any existing line finish saving.
+        tracing::info!("refusing replacement keeperd line after logout");
+        return Ok(());
     }
     tracing::info!(role = ?theirs.role, build = %theirs.build, "on the key's line");
     let (say, mut said) = mpsc::channel(MOST_WAITING);
@@ -568,10 +599,16 @@ async fn reads(
             (Role::Handing, Some(Ask::Open(root))) => opens(root, system, events).await,
             (Role::Keeperd, Some(ask)) => {
                 if matches!(ask, Ask::Key(_) | Ask::Answered) {
-                    check_session(system, active_session, events).await;
+                    let _ = check_session(system, active_session, events).await;
                 }
                 let (answer, said) = oneshot::channel();
-                let _ = events.send(Event::Asks { ask, answer }).await;
+                let _ = events
+                    .send(Event::Asks {
+                        id: tokio::task::id(),
+                        ask,
+                        answer,
+                    })
+                    .await;
                 said.await.ok()
             }
             _ => Some(Tell::Refused(Refusal::NotUnderstood)),

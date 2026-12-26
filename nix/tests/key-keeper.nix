@@ -154,9 +154,18 @@ pkgs.testers.runNixOSTest {
         print(journal(), journal("keeper-key.service"))
         raise Exception(f"not within {within} s: {what}")
 
+    def invocation(unit="keeperd.service"):
+        return shows(unit, "InvocationID")
+
     def since_start():
-        """What the present keeperd said."""
-        return journal().rsplit("started\n", 1)[-1]
+        """What the present keeperd invocation said."""
+        inv = invocation("keeperd.service")
+        if not inv or main("keeperd.service") == 0:
+            return ""
+        said = machine.succeed(
+            f"journalctl _SYSTEMD_USER_UNIT=keeperd.service _SYSTEMD_INVOCATION_ID={inv} --no-pager -o cat"
+        )
+        return said.rsplit("started\n", 1)[-1] if "started\n" in said else ""
 
     def is_open():
         said = since_start()
@@ -235,8 +244,13 @@ pkgs.testers.runNixOSTest {
         open_state = until("open", is_open)
         for _ in range(3):
             before = main("keeperd.service")
+            before_inv = invocation("keeperd.service")
             machine.succeed(f"kill -9 {before}")
-            until("another keeperd", lambda: main("keeperd.service") not in (0, before))
+            until(
+                "another keeperd",
+                lambda: main("keeperd.service") not in (0, before)
+                and invocation("keeperd.service") not in ("", before_inv),
+            )
             assert until("open again", is_open) == open_state
         install("stand_in")
         user("systemctl --user restart keeperd.service")
@@ -262,7 +276,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl restart systemd-logind.service")
         time.sleep(8)
         user("systemctl --user restart dbus.service || systemctl --user restart dbus-broker.service")
+        before_inv = invocation("keeperd.service")
         user("systemctl --user kill -s KILL keeperd.service")
+        until("restarted keeperd", lambda: invocation("keeperd.service") not in ("", before_inv))
         assert until("open again", is_open) == open_state
         time.sleep(8)
         assert main("keeper-key.service") == holder

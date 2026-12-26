@@ -71,6 +71,8 @@ struct Says {
     shown: Option<u32>,
     /// When true, `GetUser` answers `org.freedesktop.login1.NoSuchUser`.
     no_user: bool,
+    /// Optional delay on `Session::state` reads, to test bursts while a query is in flight.
+    state_delay: Duration,
 }
 
 type Said = Arc<Mutex<Says>>;
@@ -82,7 +84,7 @@ struct Unit {
 }
 struct Logind(Said);
 struct User(Said);
-struct Session(Said, u32);
+struct Session(Said, u32, tokio::runtime::Handle);
 
 fn path(text: &str) -> OwnedObjectPath {
     ObjectPath::try_from(text).unwrap().into()
@@ -161,7 +163,11 @@ impl User {
 #[zbus::interface(name = "org.freedesktop.login1.Session")]
 impl Session {
     #[zbus(property)]
-    fn state(&self) -> fdo::Result<String> {
+    async fn state(&self) -> fdo::Result<String> {
+        let delay = self.0.lock().unwrap().state_delay;
+        if !delay.is_zero() {
+            let _ = self.2.spawn(sleep(delay)).await;
+        }
         let said = self.0.lock().unwrap();
         let found = said.sessions.iter().find(|(number, _)| *number == self.1);
         match found {
@@ -177,7 +183,8 @@ async fn serve(bus: &Bus, said: &Said) -> zbus::Connection {
         said: said.clone(),
         holder,
     };
-    let session = |number| Session(said.clone(), number);
+    let rt = tokio::runtime::Handle::current();
+    let session = |number| Session(said.clone(), number, rt.clone());
     zbus::connection::Builder::address(bus.1.as_str())
         .and_then(|on| on.name("org.freedesktop.systemd1"))
         .and_then(|on| on.name("org.freedesktop.login1"))
@@ -244,6 +251,7 @@ impl Machine {
             sessions: vec![(1, "active"), (2, "online")],
             shown: Some(1),
             no_user: false,
+            state_delay: Duration::ZERO,
         }));
         let services = serve(&bus, &said).await;
         let clock = Clock::default();
@@ -1242,6 +1250,7 @@ async fn a_final_locked_word_is_heard_when_the_holder_exits() {
         sessions: vec![(1, "active")],
         shown: Some(1),
         no_user: false,
+        state_delay: Duration::ZERO,
     }));
     let _services = serve(&bus, &said).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1381,4 +1390,212 @@ async fn no_such_user_is_refused_at_once_and_starts_next_retries_bus_restart() {
     machine.services = Some(serve(&machine.bus, &machine.said).await);
     let next = timeout(SOON, asked).await.unwrap().unwrap();
     assert!(next.is_some(), "starts_next survived the bus restart");
+}
+
+/// Astra #1: an overlapping replacement `keeperd` line connecting during
+/// `Closing(Logout)` or `Shutting` (while the existing line stays connected to
+/// finish saving) is refused and never gets keys, while the existing line
+/// finishes cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlapping_replacement_line_is_refused_during_logout_closing_and_shutting() {
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    let existing = machine.line().await.unwrap();
+    assert!(matches!(
+        *existing.seen().borrow(),
+        Seen::State(State::Open { .. })
+    ));
+
+    // Logout without dropping `existing`: a replacement line connecting right
+    // away must be refused (neither State::Closing nor keys), while `existing`
+    // transitions to Closing(Logout) and stays alive to finish saving.
+    machine.said.lock().unwrap().sessions[0].1 = "closing";
+    let replacement = refused(machine.line().await);
+    assert!(
+        matches!(replacement, LineError::Ended | LineError::Io(_)),
+        "{replacement}"
+    );
+    let seen = sees(&existing, is_closing).await;
+    assert!(matches!(
+        seen,
+        Seen::State(State::Closing {
+            reason: Reason::Logout,
+            ..
+        })
+    ));
+
+    // Second replacement while holder is ALREADY in Closing(Logout) (even if
+    // logind briefly looks active or unknown): still refused by `speaks`, and
+    // a pipelined Ask::Key / Ask::Closed on a raw line gets EOF without
+    // disturbing `existing`.
+    machine.said.lock().unwrap().sessions[0].1 = "active";
+    let replacement = refused(machine.line().await);
+    assert!(
+        matches!(replacement, LineError::Ended | LineError::Io(_)),
+        "{replacement}"
+    );
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let mut raw = greets_as(&machine, Role::Keeperd, 1..=1, "test").await;
+        let _ = raw.write_all(&Ask::Key(KeyName::Database).frame()).await;
+        let _ = raw.write_all(&Ask::Closed.frame()).await;
+        let _ = raw.shutdown().await;
+        let frame = timeout(SOON, read(&mut raw)).await.expect("in time");
+        assert!(
+            matches!(frame, Ok(None) | Err(_)),
+            "pipelined replacement must get no state or key: {frame:?}"
+        );
+    }
+    // Existing line can still finish saving and shut cleanly.
+    database(&existing).await.unwrap();
+    existing.settled().await.unwrap();
+    sees(&existing, is_shutting).await;
+
+    // Replacement during Shutting is also refused without disturbing `existing`,
+    // even if a raw newcomer pipelines `Ask::Closed` before observing EOF.
+    let replacement = refused(machine.line().await);
+    assert!(
+        matches!(replacement, LineError::Ended | LineError::Io(_)),
+        "{replacement}"
+    );
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let mut raw = greets_as(&machine, Role::Keeperd, 1..=1, "test").await;
+        let _ = raw.write_all(&Ask::Closed.frame()).await;
+        let _ = raw.shutdown().await;
+        let frame = timeout(SOON, read(&mut raw)).await.expect("in time");
+        assert!(
+            matches!(frame, Ok(None) | Err(_)),
+            "pipelined replacement during Shutting must be refused: {frame:?}"
+        );
+    }
+    // Give the event loop a moment: `existing` must still be alive in Shutting,
+    // not prematurely closed by the rejected newcomer's `Ask::Closed`.
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        matches!(
+            *existing.seen().borrow(),
+            Seen::State(State::Shutting { .. })
+        ),
+        "existing line disturbed during Shutting: {:?}",
+        *existing.seen().borrow()
+    );
+    existing.closed().await.unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+}
+
+/// Astra #2: once `Handing::give` times out or is cancelled, the connection is
+/// invalidated immediately so a second call never consumes a late reply meant
+/// for the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_or_cancelled_handing_give_cannot_consume_a_stale_reply() {
+    use tokio::io::AsyncWriteExt as _;
+    let machine = Machine::new().await;
+    for cancel_externally in [false, true] {
+        let socket = machine
+            .device
+            .data
+            .join(format!("late-give-{cancel_externally}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (replied_tx, replied_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            Hello::read(&mut stream).await.unwrap();
+            stream
+                .write_all(&Hello::new(Role::Holder, "test").frame())
+                .await
+                .unwrap();
+            let _ = read(&mut stream).await.unwrap();
+            // Delay long enough for the first `give` to time out / cancel,
+            // then send a late `Done` reply (which may hit EPIPE if the
+            // client dropped the socket, as desired).
+            sleep(Duration::from_millis(250)).await;
+            let _ = stream.write_all(&Tell::Done.frame()).await;
+            let _ = replied_tx.send(());
+        });
+        let pace = if cancel_externally {
+            Machine::default_pace()
+        } else {
+            Pace {
+                patience: Duration::from_millis(50),
+                hello: Duration::from_millis(50),
+                ..Machine::default_pace()
+            }
+        };
+        let system = Machine::system_with(&machine.bus, pace);
+        let lent = lend(&socket).unwrap();
+        let mut handing = Handing::over_on(system, lent, "test").await.unwrap();
+        let first_root = machine.device.unlock().hand_over();
+        if cancel_externally {
+            let timed_out = timeout(Duration::from_millis(80), handing.give(first_root)).await;
+            assert!(timed_out.is_err(), "outer timeout must cancel give");
+        } else {
+            let err = refused(handing.give(first_root).await);
+            let LineError::Io(io_err) = err else {
+                panic!("expected timeout, got {err}");
+            };
+            assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+        }
+        replied_rx.await.unwrap();
+        server.await.unwrap();
+
+        // Second attempt on the same Handing must fail immediately with Ended,
+        // never returning Ok(()) by reading the stale `Done`.
+        let second_root = machine.device.unlock().hand_over();
+        let err = refused(handing.give(second_root).await);
+        assert!(matches!(err, LineError::Ended), "{err}");
+    }
+}
+
+/// Astra #3: a burst of logind signals while a property query is in flight on
+/// the same D-Bus connection does not fill the stream buffer or stall the
+/// shared zbus socket reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_burst_does_not_stall_the_shared_dbus_connection() {
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    // Wait for `SignalWatch` to install its AddMatch rules.
+    sleep(Duration::from_millis(200)).await;
+
+    // Slow down `Session::state` slightly so signals arrive while a property
+    // query is in flight on the shared system bus connection.
+    machine.said.lock().unwrap().state_delay = Duration::from_millis(60);
+    let services = machine.services.as_ref().unwrap();
+    let iface = services
+        .object_server()
+        .interface::<_, Logind>("/org/freedesktop/login1")
+        .await
+        .unwrap();
+    let emitter = iface.signal_emitter();
+    let dummy = ObjectPath::try_from("/session/99").unwrap();
+
+    let began = Instant::now();
+    // Fire 80 signals (> MessageStream buffer capacity 64) while session 1 is
+    // active, then clear session 1 and fire a final signal.
+    for n in 0..80 {
+        Logind::session_removed(emitter, &format!("other-{n}"), dummy.clone())
+            .await
+            .unwrap();
+    }
+    machine.said.lock().unwrap().state_delay = Duration::ZERO;
+    machine.said.lock().unwrap().sessions.clear();
+    Logind::session_removed(emitter, "1", ObjectPath::try_from("/session/1").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+    // Must finish well under the 5 s D-Bus ANSWER timeout (proving the shared
+    // socket reader never stalled on a full MessageStream).
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "signal burst stalled D-Bus reader: {:?}",
+        began.elapsed()
+    );
 }

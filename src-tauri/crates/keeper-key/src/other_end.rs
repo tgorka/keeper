@@ -338,7 +338,7 @@ pub fn lend(socket: &Path) -> io::Result<StdStream> {
 /// The end of the program that asks a person for the key. The root goes from
 /// here to the holder, and keeperd, which lent the connection, never has it.
 pub struct Handing {
-    stream: UnixStream,
+    stream: Option<UnixStream>,
     holder: Peer,
     wait: Duration,
 }
@@ -361,7 +361,7 @@ impl Handing {
         begins(&holder, &system, greet(&mut stream, Role::Handing, build)).await?;
         let wait = system.pace.hello.saturating_add(system.pace.patience);
         Ok(Self {
-            stream,
+            stream: Some(stream),
             holder,
             wait,
         })
@@ -369,20 +369,31 @@ impl Handing {
 
     /// Gives the root of the vault that the person opened
     /// ([`keeper_vault::Vault::hand_over`]). Everything is open when it is `Ok`.
+    ///
+    /// On timeout, cancellation, or framing error the connection is closed at
+    /// once so a later call can never read a late reply meant for the first.
     pub async fn give(&mut self, root: RootInHand) -> Result<(), LineError> {
+        let mut stream = self.stream.take().ok_or(LineError::Ended)?;
         let give = async {
-            self.stream.write_all(&Ask::Open(root).frame()).await?;
-            let told = line::read(&mut self.stream).await?;
+            stream.write_all(&Ask::Open(root).frame()).await?;
+            let told = line::read(&mut stream).await?;
             let (kind, body) = told.ok_or(LineError::Ended)?;
             match Told::read(kind, body)? {
-                Told::Answer(Answer::Done) => Ok(()),
-                Told::Answer(Answer::Refused(refusal)) => Err(refusal.into()),
+                Told::Answer(Answer::Done) => Ok((stream, Ok(()))),
+                Told::Answer(Answer::Refused(refusal)) => Ok((stream, Err(refusal.into()))),
                 _ => Err(garbled().into()),
             }
         };
-        tokio::select! {
+        let outcome = tokio::select! {
             answered = timeout(self.wait, give) => answered.map_err(io::Error::from)?,
             () = self.holder.ends() => Err(LineError::Ended),
+        };
+        match outcome {
+            Ok((stream, result)) => {
+                self.stream = Some(stream);
+                result
+            }
+            Err(error) => Err(error),
         }
     }
 }
