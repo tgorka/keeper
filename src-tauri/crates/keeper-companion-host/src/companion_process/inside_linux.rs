@@ -129,6 +129,7 @@ pub fn prepare(main: &WebView) -> bool {
         inside: Cell::new(true),
         born: Cell::new(true),
         renewing: Cell::new(false),
+        leaving: Cell::new(false),
         signs: Cell::new(None),
         looks_again: Cell::new(false),
         seen: Cell::new(false),
@@ -288,6 +289,8 @@ struct Ground {
     born: Cell<bool>,
     /// Another takes its place, and is not there to be seen yet.
     renewing: Cell<bool>,
+    /// The one before still writes down what it holds.
+    leaving: Cell<bool>,
     /// Since when another waits for it to sign in, and whether that is looked at.
     signs: Cell<Option<Instant>>,
     looks_again: Cell<bool>,
@@ -723,7 +726,9 @@ impl Ground {
 
     /// The view stands in keeper's window from now on, or in its own.
     fn stand(self: &Rc<Self>, inside: bool) {
-        if self.inside.replace(inside) != inside && inside {
+        if self.inside.replace(inside) != inside && (inside || self.has_focus()) {
+            // Not left with a view that is hidden: a window without a focus hears
+            // no key.
             self.main.grab_focus();
         }
         if !inside {
@@ -765,6 +770,7 @@ impl Ground {
             return;
         };
         if self.at_home() {
+            self.signs.set(None);
             // It stays after all, and goes where it was sent meanwhile.
             if let Some(url) = asked.take() {
                 view.go(&url);
@@ -777,8 +783,11 @@ impl Ground {
             return;
         }
         let name = *name;
+        // Known now: a page that ended forgets it.
+        let at = view.whither();
         self.renewing.set(true);
-        view.leave(clone!(@weak self as ground => move || ground.takes_its_place(name)));
+        self.leaving.set(true);
+        view.leave(clone!(@weak self as ground => move || ground.takes_its_place(name, at)));
     }
 
     /// Whether the view is about to sign in: its one-time code is good for one
@@ -806,10 +815,22 @@ impl Ground {
         true
     }
 
-    /// The view of that name wrote down what it holds.
-    fn takes_its_place(self: &Rc<Self>, name: Name) {
+    /// The view of that name, which was `at` that address, wrote down what it
+    /// holds.
+    fn takes_its_place(self: &Rc<Self>, name: Name, at: Option<Url>) {
         if !name.is(self.laid.borrow().as_ref().map(|laid| laid.name)) {
             // It ended meanwhile, and what is there now has its own way.
+            return;
+        }
+        self.leaving.set(false);
+        let waits = self.laid.borrow().as_ref().is_some_and(|laid| {
+            let signs = |view: &View| laid.asked.borrow().is_none() && self.signs_in(view);
+            self.at_home() || laid.view.as_ref().is_some_and(signs)
+        });
+        if waits {
+            // It is back where it was made, or signs in.
+            self.renewing.set(false);
+            self.settle();
             return;
         }
         let inside = self.inside.get();
@@ -818,18 +839,14 @@ impl Ground {
             let laid = self.laid.borrow();
             laid.as_ref().and_then(|laid| {
                 let before = laid.view.as_ref()?;
-                if self.at_home() || (laid.asked.borrow().is_none() && self.signs_in(before)) {
-                    return None;
-                }
-                let to = laid.asked.take().or_else(|| before.whither())?;
+                let asked = laid.asked.take().or_else(|| before.whither()).or(at);
+                let to = asked.unwrap_or_else(|| before.origin().clone());
                 let page = laid.page(before.origin());
                 Some((View::new(&into, page, Some(before))?, to))
             })
         };
         let Some((view, to)) = next else {
-            // It is back where it was made, or has to wait.
-            self.renewing.set(false);
-            self.settle();
+            self.end();
             return;
         };
         self.born.set(inside);
@@ -855,13 +872,16 @@ impl Ground {
         }) = &*self.laid.borrow()
         {
             view.go(&to);
+            // What the one before had still to ask or to say.
+            view.looks();
         }
         self.settle();
     }
 
     /// The `page` that took the place of another loaded, or did not and says so.
     fn is_there(self: &Rc<Self>, page: &WebView) {
-        if self.view().as_ref() == Some(page) && self.renewing.replace(false) {
+        let comes = !self.leaving.get() && self.view().as_ref() == Some(page);
+        if comes && self.renewing.replace(false) {
             // It may stand elsewhere again by now.
             self.settle();
         }
@@ -989,6 +1009,7 @@ impl Ground {
         self.ready.set(false);
         self.wanted.set(false);
         self.renewing.set(false);
+        self.leaving.set(false);
         self.signs.set(None);
         self.inside.set(true);
         let Some(laid) = self.laid.take() else { return };

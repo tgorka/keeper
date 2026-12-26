@@ -462,6 +462,11 @@ impl Drop for View {
         let held = &self.held;
         for download in held.arriving.take() {
             if let Some(download) = download.upgrade() {
+                if let Some(at) = download.destination() {
+                    // Nobody hears its end any more, and another page may go on
+                    // with the same places.
+                    held.saves.end(Path::new(at.as_str()));
+                }
                 download.cancel();
             }
         }
@@ -710,7 +715,9 @@ impl Held {
             clone!(@weak self as held => move || {
                 if held.loads.get() == (this, false) {
                     held.fails();
-                    held.page.stop_loading();
+                    // Not only its load: a process that hangs would say nothing
+                    // more, nor load the next address.
+                    held.page.terminate_web_process();
                 }
             }),
         );

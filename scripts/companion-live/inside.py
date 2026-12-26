@@ -717,6 +717,18 @@ def failed(world):
     wait("the text came back", lambda: "Bring the blanket" in world.draft())
     paints(world)
 
+    # Ended, and opened in its own window instead: it is there again.
+    page = [pid for pid, name in world.serving().items() if name.startswith("WebKitWeb")]
+    os.kill(page[0], signal.SIGKILL)
+    world.state("failed", threadId=first)
+    same(world.call("companion_inside_detach"), True, "it has a window of its own")
+    world.state("ready", place="window")
+    wait("the text is there too", lambda: "Bring the blanket" in (world.draft() or ""), 15)
+    world.call("companion_inside_open")
+    world.state("ready", place="inside")
+    wait("and back", lambda: "Bring the blanket" in (world.draft() or ""), 15)
+    paints(world)
+
     # It hangs: said within the time it has, and brought back the same way.
     world.own("(window.heard.length = 0, 1)")
     hangs = world.start(
