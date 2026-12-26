@@ -373,7 +373,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     val after = given.getString("freezeAfter")
     assumeNotNull(after)
     openThePage()
-    drawAt(paper(), given.getString("line")!!.toFloat())
+    drawAt(paper(), given.getString("line")!!.toFloat(), left = true)
     SystemClock.sleep(after!!.toLong())
     Handler(Looper.getMainLooper()).postAtFrontOfQueue { while (true) SystemClock.sleep(1_000) }
     // A person waits a moment before they close it.
@@ -390,7 +390,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     SystemClock.sleep(3_000)
     picture("after-the-freezes")
     val paper = paper()
-    val gone = lines!!.split(',').filter { lineAt(paper, it.toFloat()) == null }
+    val gone = lines!!.split(',').filterNot { isAtTheLeft(paper, it.toFloat()) }
     assertEquals("lines that are gone", emptyList<String>(), gone)
   }
 
@@ -405,17 +405,23 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     SystemClock.sleep(300)
   }
 
-  /** A short line on the right, where the walk wrote nothing. */
-  private fun drawAt(paper: RectF, line: Float) {
+  /** A short line beside what the walk wrote: at the right edge, or for the freezes at the left. */
+  private fun drawAt(paper: RectF, line: Float, left: Boolean = false) {
     val y = paper.top + paper.height() * line
+    val from = if (left) paper.left + 20 else paper.left + paper.width() * 0.9f
     val pen = Pen(PEN)
-    pen.down(paper.left + paper.width() * 0.9f, y)
-    pen.to(paper.right - 20, y)
+    pen.down(from, y)
+    pen.to(from + paper.width() * 0.08f, y)
     pen.up()
   }
 
-  private fun lineAt(paper: RectF, line: Float): Rect? =
-    inkBox(paper.top + paper.height() * line, 25, paper.left + paper.width() * 0.88f)
+  /** Whether a line of [drawAt] lies at the left edge there. */
+  private fun isAtTheLeft(paper: RectF, line: Float): Boolean {
+    val y = (paper.top + paper.height() * line).toInt()
+    val x = (paper.left + paper.width() * 0.05f).toInt()
+    val shot = screen()
+    return (y - 25..y + 25).any { row -> reddish(shot.getPixel(x, row)) }
+  }
 
   private fun zoom(): Int {
     var zoom = 0
@@ -442,7 +448,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   /** Android's `uinput` keeps a made-up device plugged in for as long as it runs. */
   private fun plugged(kind: String, bits: String) {
     val register =
-      "{\"id\":1,\"command\":\"register\",\"name\":\"walk $kind\",\"vid\":4660,\"pid\":22136,\"bus\":\"usb\",$bits}"
+      "{\"id\":1,\"command\":\"register\",\"name\":\"walk $kind\"," +
+        "\"vid\":4660,\"pid\":22136,\"bus\":\"usb\",$bits}"
     val pipes = instrumentation.uiAutomation.executeShellCommandRw("uinput -")
     android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipes[1]).use {
       it.write((register + "\n{\"id\":1,\"command\":\"delay\",\"duration\":2500}\n").toByteArray())
@@ -498,13 +505,13 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assertTrue("what the page believes: $inside of $room", abs(inside - room) < 3)
   }
 
-  /** Around what is red within [reach] pixels above and below [y], right of [from]. */
-  private fun inkBox(y: Float, reach: Int = 60, from: Float = 0f): Rect? {
+  /** Around what is red within 60 pixels above and below [y]. */
+  private fun inkBox(y: Float): Rect? {
     val shot = screen()
     val found = Rect(Int.MAX_VALUE, Int.MAX_VALUE, -1, -1)
     val paper = paper()
-    for (row in (y - reach).toInt()..(y + reach).toInt()) {
-      for (x in maxOf(paper.left, from).toInt() until paper.right.toInt()) {
+    for (row in (y - 60).toInt()..(y + 60).toInt()) {
+      for (x in paper.left.toInt() until paper.right.toInt()) {
         if (reddish(shot.getPixel(x, row))) {
           found.set(minOf(found.left, x), minOf(found.top, row), maxOf(found.right, x), maxOf(found.bottom, row))
         }
