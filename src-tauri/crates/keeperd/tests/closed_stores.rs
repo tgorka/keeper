@@ -342,15 +342,17 @@ fn refused(world: &World, told: Told, stores: &[&str], sentence: &str) {
     assert_eq!(changed, Vec::<&PathBuf>::new());
 }
 
-const LOCKED: &str = "keeper's data on this device is locked";
+/// SQLite's words for every refusal; the reason is in its code
+/// (`keeper_keyed::refusal`), which a store's own error does not carry.
+const DENIED: &str = "authorization denied";
 
 #[test]
 fn locked_or_with_another_key_every_store_is_refused_and_no_byte_changes() {
     let world = World::new();
     world.run("fill", Told::First);
     world.work_and_kill(60);
-    refused(&world, Told::Locked, &TRIED, LOCKED);
-    refused(&world, Told::WrongKey, &TRIED, LOCKED);
+    refused(&world, Told::Locked, &TRIED, DENIED);
+    refused(&world, Told::WrongKey, &TRIED, DENIED);
     let before = files(&world.data());
     let said = world.run("anew", Told::Locked);
     assert!(
@@ -367,7 +369,7 @@ fn locked_or_with_another_key_every_store_is_refused_and_no_byte_changes() {
 #[test]
 fn locked_with_nothing_there_makes_no_file() {
     let world = World::new();
-    refused(&world, Told::Locked, &TRIED, LOCKED);
+    refused(&world, Told::Locked, &TRIED, DENIED);
     world.run("fill", Told::First);
 }
 
@@ -385,8 +387,7 @@ fn plain_stores_among_closed_ones_are_refused_and_left_alone() {
         }
     }
     let others: Vec<_> = TRIED[2..].to_vec();
-    let sentence = "a database is not protected, while keeper's data on this device is";
-    refused(&closed, Told::Open, &others, sentence);
+    refused(&closed, Told::Open, &others, DENIED);
 }
 
 /// Never protected: plain files that any SQLite opens.

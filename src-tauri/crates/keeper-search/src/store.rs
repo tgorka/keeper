@@ -393,7 +393,12 @@ fn address(path: &Path, flag: &str) -> PathBuf {
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     #[cfg(not(unix))]
     let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
-    let mut uri = "file:".to_owned();
+    // With an empty authority: two slashes at the front would begin one.
+    let mut uri = match bytes.first() {
+        Some(b'/') => "file://",
+        _ => "file:",
+    }
+    .to_owned();
     for byte in bytes {
         match byte {
             b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
