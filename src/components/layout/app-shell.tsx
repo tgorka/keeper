@@ -162,7 +162,7 @@ export function AppShell() {
   useFullscreenControl(!phone);
   // Hydrate the device's pinned companion conversation and surface shortcut/deep-link refusals (Story 2.3).
   usePinnedCompanionSync(!phone);
-  // This window is the one the companion's own client can stand in, where the shell can lay it (D-119).
+  // This window is the one the companion's own client can stand in, where the shell can lay it (D-120).
   useCompanionInsideHere();
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
@@ -278,7 +278,7 @@ export function AppShell() {
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
   // still always use PhoneShell (AD-189).
-  // The companion's own view takes the menu's place too, so no module contributes it (D-119).
+  // The companion's own view takes the menu's place too, so no module contributes it (D-120).
   const companionHere = useOpensHere() && primaryView === COMPANION_VIEW;
   const phoneLayout =
     phone &&

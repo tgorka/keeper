@@ -44,7 +44,7 @@ const CLIENT = source("lib/ipc/client.ts");
 const MESSENGER = readdirSync(resolve(import.meta.dirname, "../lib/ipc/messenger"))
   .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
   .map((name) => source(`lib/ipc/messenger/${name}`));
-/** The view inside keeper's window (D-119): its wrappers invoke through `client.ts`, too. */
+/** The view inside keeper's window (D-120): its wrappers invoke through `client.ts`, too. */
 const INSIDE = source("lib/ipc/companion-inside.ts");
 const COMMANDS_DIR = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/commands");
 const COMMAND_MODULES = readdirSync(COMMANDS_DIR)

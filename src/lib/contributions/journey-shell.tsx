@@ -143,7 +143,7 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
 }
 
 /**
- * What a row and the main act of the Conversations place do (CO/AD-10, D-119): the companion here, in
+ * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
  * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
  * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
  * of its own.

@@ -1,5 +1,5 @@
 /**
- * T3 Code's client inside keeper's window (AA/AD-7, D-119): the shell lays a native view of its own over
+ * T3 Code's client inside keeper's window (AA/AD-7, D-120): the shell lays a native view of its own over
  * a rectangle of this page. The page says where that is and what it goes to; it never learns an address,
  * a code, an origin, a query or a title. For keeper's main window alone, on Linux.
  */

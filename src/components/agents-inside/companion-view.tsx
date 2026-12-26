@@ -1,5 +1,5 @@
 /**
- * The companion in the whole of keeper's window (AA/AD-1, D-119): beside keeper's own rail the list of
+ * The companion in the whole of keeper's window (AA/AD-1, D-120): beside keeper's own rail the list of
  * conversations, then keeper's bar, and under it the one slot the shell lays T3's own client over. In a
  * window too narrow for both, the list stands over the slot while it is picked from, and the client gives
  * way to it as to anything of keeper's.
