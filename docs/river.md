@@ -32,7 +32,7 @@ around it: the stone above it, the flags, the search, the Inspector, the light a
 you wrote is kept and who else is in the file, and has `Save`, `Versions` and `Full screen`; the three dots hold the rest:
 comments, `Reload file`, a window of its own, `Rename…` and `Delete…`. `Full screen` gives the file the whole view, and
 `Back to the stone` or `Escape` brings it back: it is the same file all the while, with its cursor and its place. On a
-map too small for the writing stone a file has the whole view from the start, and so has a page of Keeperbook for now.
+map too small for the writing stone a file has the whole view from the start.
 
 A Markdown page begins with its own words. The properties at its head stand in one line over them in Preview and Note,
 `Meeting · 12 properties`, which opens and shows each by its name; `Source` has the file as it is, and that is where they are
@@ -43,6 +43,11 @@ closes it, Forward opens it again, and Back leads to it from wherever you went. 
 way off it, a stone, a flag, the path, a link, Back, or another file: save it, let it go, or keep editing. Nobody is asked
 who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
+
+**A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
+`New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
+A page opens on the writing stone with its pens on the rock beside it, and its paper keeps the light of keeper, not the map's.
+A page you make without a connection opens in Keeperbook itself, to be written on at once, and comes to the map later.
 
 The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
 On wide maps a smaller **Pins** flag follows them and counts all pins, including those without flags.
@@ -420,6 +425,16 @@ To let a viewer of the registry say more than its picture, take `fileFrame` from
 2. Answer `canLeave` when you know that what you hold is kept, or ask the person yourself. It is asked at every way off the
    file, not when keeper shows another view and unmounts you: keep what you have then, as ever.
 3. Draw your tools into `stand.tools` with `createPortal`, and inside the page while that is `null`.
+
+A viewer that keeps its file by itself says what it holds with `onHolds` (`src/lib/viewers/types.ts`), in a frame or without
+one: its host asks before it reloads the file or takes it to another window, and holds the closing of a window while
+something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
+a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
+(`src/components/keeperbook/page/use-whose.ts`).
+
+Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
+shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a
+shell that does not bring them shows its folders as any other.
 
 **Something new that leads somewhere on the map** has to ask the open file first: wrap its handler in `file.first`, as
 `activate` and `jump` are, unless it goes through one that is. Back and Forward ask by themselves (`use-walk.ts`). What only

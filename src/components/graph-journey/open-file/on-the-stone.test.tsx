@@ -725,8 +725,8 @@ describe("what a viewer may ask of its frame", () => {
   });
 });
 
-describe("a file with the full room alone", () => {
-  it("opens a page of Keeperbook in its own viewer there, never as text", async () => {
+describe("a page of Keeperbook", () => {
+  it("opens on the stone in its own viewer, never as text", async () => {
     vi.mocked(filesReadonlyGet).mockResolvedValue({
       name: "north-ridge.page.html",
       media_type: "text/html",
@@ -738,12 +738,11 @@ describe("a file with the full room alone", () => {
     await waitFor(() => expect(row(LIGHT)).not.toBeNull());
     fireEvent.click(row(LIGHT));
     fireEvent.doubleClick(row(LIGHT));
-    await waitFor(() => expect(room()).toBe("full"));
+    await waitFor(() => expect(room()).toBe("stone"));
     await settle();
-    expect(room()).toBe("full");
+    expect(room()).toBe("stone");
     expect(filesReadonlyText).not.toHaveBeenCalled();
     expect(box()?.querySelector(".cm-content")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Back to the stone" })).toBeNull();
     pressEscape();
     await waitFor(() => expect(box()).toBeNull());
   });

@@ -76,6 +76,8 @@ export interface StageInput extends SurfaceEvents {
   readonly native: NativeWetInk | null;
   readonly holes: readonly WetInkRect[];
   readonly clipboard: PageClipboard | null;
+  /** Whether a key that came from there is the page's; without it one from nowhere is. */
+  readonly isMine?: (target: EventTarget | null) => boolean;
   /** The paper drawn: at least down to the end of the window. */
   readonly onSheet: (height: number) => void;
 }

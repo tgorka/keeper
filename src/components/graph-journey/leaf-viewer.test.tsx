@@ -1136,9 +1136,7 @@ describe("what the viewer offers when it cannot show a file", () => {
     open("f-2026-0", { fixed: true });
     expect(await screen.findByText(/Words of the page/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Rename page/ })).toBeDisabled();
-    for (const tool of ["Eraser", "Text"]) {
-      expect(screen.getByRole("button", { name: tool })).toBeDisabled();
-    }
+    expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
     // A new page would lie beside this one, and be written in.
     fireEvent.click(screen.getAllByRole("button", { name: /^More/ })[0]);
     expect(await screen.findByRole("button", { name: "Page contents" })).toBeInTheDocument();

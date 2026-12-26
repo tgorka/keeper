@@ -11,11 +11,12 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import { RIVER_DOMAIN, RIVER_IDS } from "../../../dev/river-fixture";
 import { type RiverTransportOptions, riverTransport } from "../../../dev/river-transport";
+import { FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
 import { SPIKE } from "./spike-later";
 
 // He comes after the map (`spike-later.test.tsx`): here he is there with it.
-beforeAll(() => SPIKE.load());
+beforeAll(() => Promise.all([FACE_FILTER.load(), SPIKE.load()]));
 
 function rig(options?: RiverTransportOptions) {
   const transport = riverTransport(options);

@@ -50,7 +50,7 @@ import {
 } from "../../../dev/river-transport";
 import { withRangeRects } from "../../test/layout";
 import { Atlas, type AtlasFound, driveKey, type SoFar, TOGETHER_MS } from "./atlas";
-import { RIVER_MENU, SEARCH_ANSWER } from "./pressed";
+import { FACE_FILTER, RIVER_MENU, SEARCH_ANSWER } from "./pressed";
 import { RECENT_KEY } from "./recent-searches";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -89,7 +89,7 @@ const shell: JourneyShell = {
 };
 
 // Both come with a press (`pressed.test.tsx`): here they are there at once.
-beforeAll(() => Promise.all([RIVER_MENU.load(), SEARCH_ANSWER.load()]));
+beforeAll(() => Promise.all([FACE_FILTER.load(), RIVER_MENU.load(), SEARCH_ANSWER.load()]));
 
 function rig(options: RiverTransportOptions = {}): RiverTransport {
   const transport = riverTransport({ domains: [...RIVER_DRIVES], ...options });

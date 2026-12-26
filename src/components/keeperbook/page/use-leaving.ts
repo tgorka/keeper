@@ -11,8 +11,10 @@ const HERE: ReadonlySet<PageSaveState> = new Set(["saved", "offline", "read_only
 
 export interface Leaving {
   /** Set while the person is asked. */
-  readonly asked: { readonly why: Unkept; go(): void | Promise<void> } | null;
+  readonly asked: Asked | null;
   stay(): void;
+  /** The person leaves all the same: the question goes, and what was to happen is the answer. */
+  goAnyway(): (() => void | Promise<void>) | null;
   /** Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. */
   busyWith<T>(work: Promise<T>): Promise<T>;
   /**
@@ -20,10 +22,27 @@ export interface Leaving {
    * read after it has looked, and never the one on the screen. A second call while the first waits does nothing.
    */
   leave(go: () => void | Promise<void>): Promise<void>;
+  /** The same for a frame that does the going: whether the page may go. Asked again meanwhile it is the same answer. */
+  canLeave(): Promise<boolean>;
+}
+
+interface Asked {
+  readonly why: Unkept;
+  go(): void | Promise<void>;
+  /** Somebody waits for the answer that it stays. */
+  stay?(): void;
 }
 
 export function useLeaving(session: PageSession, endText: () => void): Leaving {
-  const [asked, setAsked] = useState<Leaving["asked"]>(null);
+  const [asked, setAsked] = useState<Asked | null>(null);
+  const question = useRef<Asked | null>(null);
+  /** One question at a time: a newer one is the answer "stay" to the one before. */
+  const ask = useCallback((next: Asked | null) => {
+    const before = question.current;
+    question.current = next;
+    setAsked(next);
+    return before;
+  }, []);
   const waiting = useRef(false);
   const work = useRef(new Set<Promise<unknown>>());
   const here = useRef(false);
@@ -31,6 +50,8 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     here.current = true;
     return () => {
       here.current = false;
+      question.current?.stay?.();
+      question.current = null;
     };
   }, []);
   const latest = useRef(endText);
@@ -83,9 +104,26 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
       // Left another way meanwhile: what would go now is no longer this page.
       if (!here.current) return;
       if (why === null) await go();
-      else setAsked({ why, go });
+      else ask({ why, go })?.stay?.();
     },
-    [unkept],
+    [unkept, ask],
   );
-  return { asked, stay: useCallback(() => setAsked(null), []), busyWith, leave };
+  const answer = useRef<Promise<boolean> | null>(null);
+  const canLeave = useCallback((): Promise<boolean> => {
+    answer.current ??= (async () => {
+      try {
+        const why = await unkept();
+        if (why === null || !here.current) return true;
+        return await new Promise<boolean>((resolve) => {
+          ask({ why, go: () => resolve(true), stay: () => resolve(false) })?.stay?.();
+        });
+      } finally {
+        answer.current = null;
+      }
+    })();
+    return answer.current;
+  }, [unkept, ask]);
+  const stay = useCallback(() => ask(null)?.stay?.(), [ask]);
+  const goAnyway = useCallback(() => ask(null)?.go ?? null, [ask]);
+  return { asked, stay, goAnyway, busyWith, leave, canLeave };
 }

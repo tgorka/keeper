@@ -81,12 +81,12 @@ it("an older version is shown and joins nothing", async () => {
   show(fileOf({ drive: { domain: "alpha", entryId: "p1", contentId: "sha256:old" } }));
   expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Rename page, One" })).toBeDisabled();
-  // Nothing is made beside what is no page of a drive.
+  // The viewer around it has the way out.
+  expect(screen.queryByRole("button", { name: "Shelf" })).toBeNull();
+  // Nothing is made of it, or beside it.
   fireEvent.click(screen.getByRole("button", { name: "More" }));
   expect(await screen.findByRole("button", { name: "Page contents" })).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
-  // The viewer around it has the way out.
-  expect(screen.queryByRole("button", { name: "Shelf" })).toBeNull();
   expect(drive.count("files.live_join")).toBe(0);
 });
 

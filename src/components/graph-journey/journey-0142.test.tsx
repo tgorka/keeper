@@ -9,7 +9,7 @@
  *   standalone viewer), while preserving native menus on inputs.
  */
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   GraphFindInput,
@@ -26,8 +26,11 @@ import {
   riverTransport,
 } from "../../../dev/river-transport";
 import { LeafViewer } from "./leaf-viewer";
+import { FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
+
+beforeAll(() => FACE_FILTER.load());
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),

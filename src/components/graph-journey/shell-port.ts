@@ -230,6 +230,8 @@ export interface JourneyShell {
   sources?: SourcesPort;
   /** The node of a drive's entry on this device's map, or `null` while it has none (`FileFrame.openFile`). */
   nodeOfEntry?(domain: string, entryId: string): Promise<string | null>;
+  /** What Keeperbook draws on the map, each part loaded when it is wanted (`page-parts.ts`). */
+  keeperbook?: typeof import("@/components/keeperbook/river/river-parts");
   /** Close the window this map stands in; only a node's own window can. */
   closeWindow?(): Promise<void>;
   /**

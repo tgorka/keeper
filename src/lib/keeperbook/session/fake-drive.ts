@@ -109,7 +109,7 @@ function both(base: string, mine: string, theirs: string): string {
   );
 }
 
-class FakeServer {
+export class FakeServer {
   readonly files = new Map<string, FakeFile>();
   readonly folders = new Set([""]);
   /** What was put, byte for byte, by its content: a picture is no text. */
@@ -117,6 +117,14 @@ class FakeServer {
   readonly live = new Map<string, LiveRow>();
   readonly devices = new Set<FakeDrive>();
   made = 0;
+  /** The nodes of files, by entry: one active node each, whoever asks (`file-refs.ts` of the server). */
+  readonly nodes = new Map<string, FakeNode>();
+}
+
+export interface FakeNode {
+  readonly id: string;
+  title: string;
+  lifecycle: "active" | "archived";
 }
 
 export class FakeDrive {
@@ -141,6 +149,10 @@ export class FakeDrive {
   held = true;
   mayWrite = true;
   noWriter = false;
+  /** Whether this device has the graph: a computer has, a tablet has not. */
+  graph = false;
+  /** What this device's copy of the graph has; behind the server while it lags. */
+  private readonly mapped = new Map<string, FakeNode>();
   /** This device's copy hears of nothing until {@link replicate}. */
   lagging = false;
   /** What a put is answered instead of being done at once: it waits in the queue. */
@@ -466,6 +478,7 @@ export class FakeDrive {
       content_id: contentOf(known.text),
       mtime_ms: file.writtenMs ?? known.revision,
       size: known.text.length,
+      ...(this.graph ? { node: this.nodeHere(file.id) } : {}),
     };
   }
 
@@ -505,6 +518,8 @@ export class FakeDrive {
           ],
         };
       }
+      case "graph.edit":
+        return this.editGraph(input.edit as Bag);
       case "files.mkdir": {
         this.connected();
         const path = String(input.path);
@@ -668,6 +683,67 @@ export class FakeDrive {
         ? { applied: Object.fromEntries(this.forgetsWriters ? [] : local.applied) }
         : {}),
     };
+  }
+
+  get nodes(): Map<string, FakeNode> {
+    return this.server.nodes;
+  }
+
+  private nodeHere(entry: string): FakeNode | undefined {
+    const node = this.nodes.get(entry);
+    if (!this.lagging && node !== undefined) this.mapped.set(entry, { ...node });
+    return this.mapped.get(entry);
+  }
+
+  /** `graph.edit` as `keeper-graph` answers it in keeper's own window: what is refused is a sentence, no error. */
+  private editGraph(edit: Bag): unknown {
+    if (!this.graph) throw refusal("NOT_FOUND", "not_held");
+    const refused = (sentence: string) => ({ ok: false, kept: false, sentence });
+    const saved = (node: string | null) => ({
+      ok: true,
+      kept: true,
+      sentence: "Saved.",
+      created_node: node,
+    });
+    if (edit.kind === "add_entry") {
+      const entry = String(edit.entry_id);
+      const file = this.files.get(entry);
+      if (file === undefined) {
+        return refused(
+          "This item is not in this device's copy of the drive yet: try again in a moment.",
+        );
+      }
+      const said = (edit.said as Bag | undefined)?.title;
+      const here = this.nodeHere(entry);
+      if (here !== undefined) {
+        const node = this.nodes.get(entry);
+        if (here.lifecycle === "archived" && node !== undefined) {
+          node.lifecycle = "active";
+          return saved(null);
+        }
+        // Over the plain name of the file alone does it go; a title somebody gave stays.
+        if (node === undefined || here.title !== nameOf(file.path) || typeof said !== "string") {
+          return refused("The map already says what this file says.");
+        }
+        node.title = said;
+        return saved(null);
+      }
+      if (this.nodes.has(entry)) {
+        return refused("Changed elsewhere before this edit arrived: reload and make it again.");
+      }
+      const id = `node-${this.nodes.size + 1}`;
+      const title = typeof said === "string" ? said : nameOf(file.path);
+      this.nodes.set(entry, { id, title, lifecycle: "active" });
+      return saved(id);
+    }
+    if (edit.kind === "set_title") {
+      const node = [...this.nodes.values()].find(({ id }) => id === edit.node_id);
+      if (node === undefined) return refused("This node is not in the graph on this device.");
+      if (node.title === edit.title) return refused("That is already its title.");
+      node.title = String(edit.title);
+      return saved(null);
+    }
+    throw new Error(`the fake graph knows no ${String(edit.kind)}`);
   }
 
   private liveCall(operation: string, id: string, input: Bag): unknown {

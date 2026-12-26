@@ -56,6 +56,7 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
+import type { PagePress } from "@/components/keeperbook/river/river-parts";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -124,6 +125,7 @@ import type { MapMenuState } from "./map-menu";
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
+import { maybeNotebook } from "./page-parts";
 import { Pager } from "./pager";
 import type {
   Opened,
@@ -178,6 +180,7 @@ import {
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
   OPEN_FILE,
+  OPEN_MADE,
   openerOf,
   PROMOTE_DIALOG,
   RELATION_NOTE,
@@ -451,6 +454,8 @@ function JourneyMap(
       windowsOpen: "desktop" | "mobile" | false;
       onInspectHit(hit: FinderHit): void;
       onPickHit(hit: FinderHit): void;
+      /** Opens a page of Keeperbook the map may have no node of yet. Absent where no notebook is shown. */
+      onPagePress?(): PagePress;
       /** Its rows are pressed with a finger. */
       touch: boolean;
       onNewFile?(stone: GraphRiverStoneVm): void;
@@ -1176,6 +1181,7 @@ function JourneyMap(
         tops={tops}
         pin={props.pin}
         strip={props.strip}
+        notebook={maybeNotebook(frame.path, atlas, stone.node.id, props.onPagePress)}
         returnedTo={props.returnedTo}
         reveal={props.reveal}
         onRevealed={props.onRevealed}
@@ -2345,8 +2351,9 @@ export default function RiverView({
       hidden: shown.hidden,
       icons,
       elsewhere: new Set(windows?.map(({ link }) => link)),
+      pages: shell?.keeperbook,
     }),
-    [atlas, shown.hidden, icons, windows],
+    [atlas, shown.hidden, icons, windows, shell?.keeperbook],
   );
   /** The feature whose own stone stands in the river. */
   const placeHere = onPlace === null ? null : (places.byId.get(onPlace) ?? null);
@@ -3229,6 +3236,29 @@ export default function RiverView({
     if (openLeaf?.node.id !== place.id) file.leave(put);
     else if (!filed) put();
   };
+
+  /** A press that opens a page by its entry, as one made this moment, once the map has it. */
+  const pagePress = (): PagePress => {
+    const asked = walk.press();
+    const gone = () => asked !== walk.ticket();
+    return {
+      gone,
+      open: async ({ domain, entryId, title }) => {
+        if (!(await came(OPEN_MADE, setRefusal)) || gone()) return;
+        await OPEN_MADE.get()?.({
+          at: { domain, entryId, name: title },
+          nodeOfEntry: shell?.nodeOfEntry,
+          onLink: places.links.read,
+          onOpen: (node, path) => openedNow.current(node, path, "inside"),
+          refuse: setRefusal,
+          gone,
+        });
+      },
+    };
+  };
+  /** The map goes on while it waits: what opens the page is the newest. */
+  const openedNow = useRef(openViewer);
+  openedNow.current = openViewer;
 
   /**
    * New window (E02-REQ-32) on stone `id`: the stone a key or button is on (a row's own stone — a
@@ -4594,6 +4624,7 @@ export default function RiverView({
                           hit.path,
                         )
                   }
+                  onPagePress={shell?.keeperbook && pagePress}
                   touch={shell?.touch === true}
                   {...(mayChange && {
                     onNewFile: (stone: GraphRiverStoneVm) => createIn("create-file", stone.node),
@@ -4645,6 +4676,11 @@ export default function RiverView({
                   root={depth === 1}
                   drives={inspectedPlaces.map(({ drive }) => drive)}
                   drive={inspectedAt?.drive ?? null}
+                  file={
+                    standing
+                      ? picked?.placed
+                      : finder.results.hits.find((hit) => hit.node.id === inspected)
+                  }
                   onPickDrive={(drive) => setInspectIn(driveKey(drive))}
                   expanded={inspectorFull}
                   onSetExpanded={setInspectorFull}
