@@ -5,7 +5,7 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, type ReactNode, Suspense, useEffect } from "react";
+import { Component, lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type {
   JourneyConversationShell,
@@ -86,6 +86,23 @@ const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
 const PhonePlaceFeeds = lazy(async () => ({
   default: (await import("@/lib/places/feeds")).PhonePlaceFeeds,
 }));
+
+/** What features say on the map is less than the map: when it does not come the map stands without it, and so does a view over it. */
+class FeedsBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  override componentDidCatch(error: Error): void {
+    logFailure("journey.feeds")(error);
+  }
+
+  override render(): ReactNode {
+    return this.state.failed ? null : this.props.children;
+  }
+}
 
 const logListing = logFailure("journey.driveIcons");
 
@@ -332,7 +349,9 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
     <>
       <JourneyView {...props} shell={shell} />
       {!props.detached && (
-        <Suspense fallback={null}>{phone ? <PhonePlaceFeeds /> : <PlaceFeeds />}</Suspense>
+        <FeedsBoundary>
+          <Suspense fallback={null}>{phone ? <PhonePlaceFeeds /> : <PlaceFeeds />}</Suspense>
+        </FeedsBoundary>
       )}
     </>
   );
