@@ -46,6 +46,8 @@ def compositor(self):
         "default_floating_border none\n"
         "focus_follows_mouse no\n"
         "xwayland disable\n"
+        # As a desktop that lets a program come forward; sway's own is only to mark it.
+        "focus_on_window_activation focus\n"
         "bindsym Mod4+q kill\n"
         "bindsym Mod4+u nop\n"
         f'for_window [title="^keeper$"] floating enable, resize set {wide // self.scale} {high // self.scale},'

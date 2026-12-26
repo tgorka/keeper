@@ -694,10 +694,9 @@ def covered(world):
     world.key("F6")
     wait("the focus is keeper's", lambda: world.own("document.hasFocus()"))
     was = world.own("document.activeElement?.dataset.slot")
-    over("palette", lambda: world.key("alt+k"), dialog)
-    same(world.own("document.activeElement?.dataset.slot"), was, "the keyboard went back")
-    over("sheet", lambda: world.key("alt+shift+slash"), dialog)
-    over("new-chat", lambda: world.key("alt+n"), dialog)
+    for name, keys in (("palette", "alt+k"), ("sheet", "alt+shift+slash"), ("new-chat", "alt+n")):
+        over(name, lambda: world.key(keys), dialog)
+        same(world.own("document.activeElement?.dataset.slot"), was, f"the keyboard went back after {name}")
 
     # A menu that stays in the list leaves T3 where it is; without the list it does not.
     menu = "document.querySelector('[role=menu]')"
@@ -718,6 +717,7 @@ def covered(world):
     form = "document.querySelector('[data-over-view]')"
     close = world.named("Cancel")
     over("account", account, form, lambda: world.tap(close) if world.own(f"Boolean({close})") else world.key("Escape"))
+    same(world.own("document.activeElement?.getAttribute('aria-label')"), "Add account", "the keyboard is where it was opened")
 
     # A hint of the menu's, over the slot's edge while the list is away.
     x, y, width, height = world.box(world.named("Files", "nav[aria-label=Views] button"))
