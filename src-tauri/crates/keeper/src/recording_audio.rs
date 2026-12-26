@@ -357,16 +357,17 @@ async fn begin(
     sidecar_begin(app, state, telemetry, session).await
 }
 
+/// Said where the system lets keeper hear no microphone.
+pub(crate) const NO_MICROPHONE: &str = "keeper may not use the microphone. Allow it in System \
+     Settings, Privacy & Security, Microphone.";
+
 /// Why a Mac would record nothing of what was asked for, by what the OS answered: the
 /// sidecar hears what the computer plays through ScreenCaptureKit, which is Screen
 /// Recording's to allow (`screen` is `None` where that was not asked for).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn sidecar_refusal(microphone: TccPermission, screen: Option<bool>) -> Option<&'static str> {
     if microphone != TccPermission::Granted {
-        return Some(
-            "keeper may not use the microphone. Allow it in System Settings, Privacy & Security, \
-             Microphone.",
-        );
+        return Some(NO_MICROPHONE);
     }
     (screen == Some(false)).then_some(
         "keeper may not hear what the computer plays. Allow it in System Settings, Privacy & \

@@ -1194,7 +1194,13 @@ impl RecordingSink {
         // `manifest.json`) — the raw stream a bug report needs. Gated and
         // best-effort inside the helper; zero cost while off.
         if crate::debug_log::enabled() {
-            crate::debug_log::session_event(self.manifest.folder(), &format!("{event:?}"));
+            // Linux's recorder pauses before it stops, so that the clock stands while the
+            // last file is closed: whoever reads this is told, or takes it for a person's.
+            let line = match &event {
+                RecordingEvent::Paused => "Paused (by a person, or as the first step of a stop)",
+                event => &format!("{event:?}"),
+            };
+            crate::debug_log::session_event(self.manifest.folder(), line);
         }
         let segment = segment_ledger_entry(&event);
         let mic_loss = match &event {
@@ -1525,9 +1531,47 @@ pub async fn recording_start(
         pause: None,
         writers: None,
     };
+    // Only a Mac asks. Linux's recorder asks nobody, and would answer that at once.
+    if cfg!(target_os = "macos") {
+        ask_for_the_microphone(&state, &start).await?;
+    }
     let recorder = Arc::clone(&state.recorder);
     let recorder = move |lock| Arc::new(recorder.for_session(lock));
     start_recording_session(app, &state, telemetry.inner(), start, recorder).await
+}
+
+/// The system's question about the microphone, before there is a session: capture itself
+/// would bring it up where nobody has answered it yet, and a start waits only so long for
+/// its first sound, while a person may think longer. Whichever way the start came, from a
+/// view, a note, the tray or a hotkey. A session of the microphone alone is refused with a
+/// no; one that has a picture goes on without it, as ever.
+async fn ask_for_the_microphone(state: &AppState, start: &SessionStart) -> Result<(), IpcError> {
+    let is_wanted = match start.microphone_enabled {
+        Some(explicit) => explicit,
+        None => {
+            let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+            keeper_core::registry::get_recording_microphone(&data_dir).map_err(to_ipc_error)?
+        }
+    };
+    if !is_wanted {
+        return Ok(());
+    }
+    let answer = state
+        .recorder
+        .request_microphone()
+        .await
+        .map_err(to_ipc_error)?;
+    let alone = matches!(start.target, Some(RecordingTargetVm::AudioOnly))
+        && start.system_audio == Some(false);
+    if alone && answer != TccPermission::Granted {
+        return Err(IpcError {
+            code: IpcErrorCode::Internal,
+            message: crate::recording_audio::NO_MICROPHONE.to_owned(),
+            account_id: None,
+            retriable: true,
+        });
+    }
+    Ok(())
 }
 
 /// A recording that has begun.
