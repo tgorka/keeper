@@ -781,7 +781,7 @@ async fn the_window_is_placed_signed_in_and_ended() {
             .expect("empty new conversation");
         assert_eq!(
             place.url,
-            format!("{origin}/"),
+            format!("{origin}/?new=1"),
             "T3 v0.1.17 rejects /new without a prompt ({blank:?})"
         );
     }
@@ -791,7 +791,7 @@ async fn the_window_is_placed_signed_in_and_ended() {
 /// C2-REQ-01 / C2-REQ-02: every URL `window_place` produces satisfies T3 v0.1.17's
 /// own link parser rules (`packages/shared/src/promptLinks.ts`):
 /// - `/new` is only emitted when `prompt` is non-empty after trim and <= 8,000 UTF-16 units;
-/// - an empty or blank new-conversation target opens `/` (`_chat.index.tsx` draft landing);
+/// - an empty or blank new-conversation target opens `/?new=1` (`_chat.index.tsx` draft landing);
 /// - a thread target uses `/<env>/<encoded-thread-id>` with `?prompt=<draft>` only when non-blank.
 #[tokio::test]
 async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
@@ -827,10 +827,12 @@ async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
             prompt: Some(" \r\n\t ".to_owned()),
         },
     ] {
+        // What is new is told from what is only shown again.
+        let query = matches!(target, WindowTarget::New { .. }).then_some("new=1");
         let place = provider.window_place(target).await.expect("place");
         let parsed = url::Url::parse(&place.url).expect("url");
         assert_eq!(parsed.path(), "/", "must open index draft landing");
-        assert_eq!(parsed.query(), None);
+        assert_eq!(parsed.query(), query);
         assert_eq!(parsed.fragment(), None);
     }
 
