@@ -47,7 +47,7 @@ Keeper is an open-source, Beeper-style Matrix messenger client (Apache-2.0). It 
 
 | Layer          | Tech                                                                                       |
 | -------------- | ------------------------------------------------------------------------------------------ |
-| Shell          | Tauri 2 (tauri 2.x, Rust stable — see `rust-toolchain.toml`), backend in `src-tauri/`       |
+| Shell          | Tauri 2 (tauri 2.x, one Rust version, see `rust-toolchain.toml`), backend in `src-tauri/`       |
 | Matrix core    | `matrix-sdk` 0.18 (features: `e2e-encryption`, `sqlite`, `sso-login`) + `matrix-sdk-ui` 0.18 |
 | Rust runtime   | tokio 1 (`macros`, `rt-multi-thread`, `sync`, `time`), tracing, thiserror 2, serde/serde_json |
 | Frontend       | React 19 + TypeScript ~5.8 + Vite 7, in `src/`                                             |
