@@ -83,6 +83,7 @@ describe("the stone under a view", () => {
     expect(Math.round(height ?? 0)).toBe(543);
     expect(river()).toHaveAttribute("inert");
     expect(roomed()).not.toBeNull();
+    expect(roomed()).toHaveAttribute("data-room-ask");
     const stone = river();
     tell(null);
     expect(river()).toBe(stone);
@@ -107,6 +108,7 @@ describe("the stone under a view", () => {
     const face = door.place.mock.lastCall?.[0];
     expect(Math.round(face?.width ?? 0)).toBe(900);
     expect(roomed()).not.toBeNull();
+    expect(roomed()).not.toHaveAttribute("data-room-ask");
   });
 
   it("says that there is none when the map is too short for a two-column height floor", async () => {

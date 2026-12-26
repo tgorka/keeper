@@ -298,6 +298,7 @@ export function FileWorkspace({
       data-testid="file-workspace"
       data-slot="file-workspace"
       data-layout={isNarrow ? "narrow" : "wide"}
+      data-has-aside={hasAside ? "" : undefined}
       data-aside-folded={hasAside && !isNarrow && !mainClosed && folded ? "true" : "false"}
     >
       {mainClosed && mainClosedNotice != null && mainClosedNotice}

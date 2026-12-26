@@ -472,13 +472,15 @@ function JourneyMap(
       onSetBankOffset(offset: number): void;
       onReveal(): void;
       /** The conversation, where somebody can be talked to; the map gives it its room. */
-      talk: Omit<TalkHostProps, "writing" | "size" | "inspector"> | null;
+      talk: Omit<TalkHostProps, "writing" | "size" | "inspector" | "hidden"> | null;
       talkOpen: boolean;
       /** A file is open on the stone: the map says where its face is. */
       filed: boolean;
       onFace(face: FileFace | null): void;
       /** A view of keeper's stands on the stone. */
       room: RoomOnRiver | null;
+      /** Reports whether free water beside the room's stone holds the map's Ask bar and conversation. */
+      onAskBeside(beside: boolean): void;
     },
 ) {
   const {
@@ -564,13 +566,19 @@ function JourneyMap(
   );
   // The same one for as long as that is.
   const own = place && feature ? feature.wide(layout, size, place) : layout;
-  const { room: over } = props;
+  const { room: over, onAskBeside } = props;
   const writing =
     over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
+  const roomOnStone = over !== null && writing !== null && writing !== own;
+  const askBeside = roomOnStone && writing.askBeside === true;
   useLayoutEffect(() => {
     if (measured)
-      feature?.standRoom(stage.current, over, writing === own ? null : (writing?.river ?? null));
+      feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
   });
+  useLayoutEffect(() => {
+    onAskBeside(askBeside);
+  }, [onAskBeside, askBeside]);
+  useLayoutEffect(() => () => onAskBeside(false), [onAskBeside]);
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -1391,7 +1399,14 @@ function JourneyMap(
           }
           ask={
             props.talk !== null && (
-              <LaterTalk {...props.talk} writing={writing} size={size} inspector={bottomReserve} />
+              <LaterTalk
+                {...props.talk}
+                covered={props.talk.covered || (over !== null && !askBeside)}
+                hidden={over !== null && (!askBeside || over.covered)}
+                writing={writing}
+                size={size}
+                inspector={bottomReserve}
+              />
             )
           }
           edges={
@@ -2846,12 +2861,16 @@ export default function RiverView({
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
-  const about = filed
-    ? (openLeaf?.node ?? null)
-    : placeHere !== null || standing
-      ? (picked?.placed?.node ?? null)
-      : before;
+  const about =
+    room !== null
+      ? null
+      : filed
+        ? (openLeaf?.node ?? null)
+        : placeHere !== null || standing
+          ? (picked?.placed?.node ?? null)
+          : before;
   const [talk, setTalk] = useState<TalkState | null>(null);
+  const [askBeside, setAskBeside] = useState(false);
   if (talkPort === undefined && talk !== null) setTalk(null);
   /** Everything an edge may join, by its id on the map. */
   const ends = useMemo(() => {
@@ -4098,8 +4117,17 @@ export default function RiverView({
     setInspector,
     inspectorOpen,
     ambience,
-    // It would unfold under a view, where nobody sees it.
-    talk: room === null ? talk : null,
+    // Beside a room with free water it toggles in place; otherwise leaving the room opens it on the map.
+    talk:
+      talk === null
+        ? null
+        : room === null || askBeside
+          ? talk
+          : {
+              ...talk,
+              label: `Ask ${talk.name}`,
+              turn: () => room.door.leave(() => talk.ask()),
+            },
     goPlace,
     within,
     searchChord,
@@ -4674,8 +4702,8 @@ export default function RiverView({
                           port: talkPort,
                           about,
                           pinned: shell?.commands?.pinnedCompanion,
-                          // Its key would unfold it under a view, where nobody sees it.
-                          covered: modalOpen || room !== null,
+                          // Includes room?.covered === true via modalOpen.
+                          covered: modalOpen,
                           onState: setTalk,
                           refuse: setRefusal,
                         }
@@ -4684,6 +4712,7 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={room}
+                  onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={(id, stone) =>

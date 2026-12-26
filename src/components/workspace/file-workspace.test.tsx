@@ -43,6 +43,7 @@ describe("FileWorkspace (stories 1.3 & 1.5, C1-REQ-16, C1-REQ-19, CV/AD-8)", () 
     );
     const workspace = screen.getByRole("region", { name: "Harbor walk" });
     expect(workspace).toHaveAttribute("data-slot", "file-workspace");
+    expect(workspace).not.toHaveAttribute("data-has-aside");
     expect(workspace.querySelector('[data-slot="file-workspace-main"]')).toHaveTextContent(
       "File contents",
     );
@@ -73,6 +74,7 @@ describe("FileWorkspace (stories 1.3 & 1.5, C1-REQ-16, C1-REQ-19, CV/AD-8)", () 
     );
     const workspace = screen.getByTestId("file-workspace");
     expect(workspace).toHaveAttribute("data-layout", "wide");
+    expect(workspace).toHaveAttribute("data-has-aside", "");
     expect(workspace.querySelector('[data-slot="file-workspace-main"]')).toHaveTextContent(
       "File contents",
     );
@@ -233,5 +235,14 @@ describe("FileWorkspace (stories 1.3 & 1.5, C1-REQ-16, C1-REQ-19, CV/AD-8)", () 
     // Switch back to Chat via keyboard shortcut: chat state is still intact.
     fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
     expect(screen.getByLabelText("Chat draft")).toHaveValue("Updated chat draft");
+  });
+
+  it("clears data-has-aside while the docked aside is held away", () => {
+    render(
+      <FileWorkspace label="Harbor walk" aside={<div>Docked chat</div>} asideAway>
+        <div>File contents</div>
+      </FileWorkspace>,
+    );
+    expect(screen.getByTestId("file-workspace")).not.toHaveAttribute("data-has-aside");
   });
 });
