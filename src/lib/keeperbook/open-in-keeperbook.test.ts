@@ -104,7 +104,9 @@ describe("a new page from the map", () => {
       entryId: "p-new",
       title: "Untitled 1",
     });
-    expect(primaryViewStore.getState().view).toBe("keeperbook");
+    // Over the map, which stays the view: the way back leads to it as it was left.
+    expect(keeperbookStore.getState().overMap).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
   it("leaves the notebook to the shelf elsewhere on the drive, and beside one that begins alike", async () => {

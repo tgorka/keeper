@@ -188,6 +188,25 @@ it("Android's Back closes what the page has open, then the page, then Keeperbook
   expect(view.getState().view).toBe("inbox");
 });
 
+it("over a tablet's map Android's Back leads to the map, and a new page stays over it", async () => {
+  shell.phone = true;
+  const { book, view } = await show();
+  act(() => view.getState().setView("journey" as never));
+  act(() => book.getState().openOverMap({ ...TARGET, entryId: "p1", title: "One" }));
+  expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+  await waitFor(() => expect(book.getState().page?.title).toBe("Untitled 1"));
+  expect(book.getState().overMap).toBe(true);
+  const popped = new Promise((resolve) =>
+    window.addEventListener("popstate", resolve, { once: true }),
+  );
+  window.history.back();
+  await act(async () => void (await popped));
+  await waitFor(() => expect(book.getState().page).toBeNull());
+  expect(view.getState().view).toBe("journey");
+});
+
 it("goes on to a new page beside this one, ready to be written on", async () => {
   const { book } = await show();
   await openOne();

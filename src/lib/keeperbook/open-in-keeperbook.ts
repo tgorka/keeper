@@ -90,8 +90,8 @@ async function placeFor(
 }
 
 /**
- * Makes a page for whoever stands on `at` and opens it in Keeperbook, ready to be written in, also without a
- * connection. Once `still` says no they have gone elsewhere: the page is made, and nobody is carried away.
+ * Makes a page for whoever stands on `at` and opens it in Keeperbook over the map, ready to be written in, also
+ * without a connection. Once `still` says no they have gone elsewhere: the page is made, and nobody is carried away.
  *
  * @throws {ShelfFailure} with a sentence for the person.
  */
@@ -103,6 +103,5 @@ export async function newInKeeperbook(
   const { place, notebook } = await placeFor(at, shelf);
   const { server, domain, id, title } = await shelf.createPage(place, notebook);
   if (!still()) return;
-  keeperbookStore.getState().openPage({ server, domain, entryId: id, title });
-  goToView("keeperbook");
+  keeperbookStore.getState().openOverMap({ server, domain, entryId: id, title });
 }

@@ -3,6 +3,7 @@
  * computer comes here with its pins and its command, so each way to it says why there is no answer.
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { phoneJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
@@ -248,6 +249,32 @@ describe("the keys on the shell's corner", () => {
     // Not taken by the map: `false` is what a prevented event answers.
     expect(fireEvent.keyDown(corner, { key: "Escape" })).toBe(true);
     expect(corner).toHaveFocus();
+  });
+});
+
+describe("a map that something of the shell's covers", () => {
+  it("stands still and asks nothing by itself, and goes on after", async () => {
+    let cover = (_: boolean) => {};
+    const useCovered = () => {
+      const [covered, set] = useState(false);
+      cover = set;
+      return covered;
+    };
+    const transport = rig();
+    await opened({ doc: DOC, shell: { ...PHONE, useCovered } });
+    await waitFor(() => expect(flag(3)).toHaveTextContent(/result|new/));
+    const ambient = () => document.querySelector(".journey-view")?.getAttribute("data-ambient");
+    const before = ambient();
+    act(() => cover(true));
+    expect(ambient()).not.toBe("running");
+    const searched = () =>
+      transport.calls.filter(({ operation }) => operation === "graph.search").length;
+    const asked = searched();
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    await settle(200);
+    expect(searched()).toBe(asked);
+    act(() => cover(false));
+    expect(ambient()).toBe(before);
   });
 });
 

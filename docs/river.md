@@ -308,7 +308,9 @@ disk every variant is the file it is. A drive whose graph has a profile older th
 
 **On a phone and a tablet** the map is in the menu too, under River, and is only read there: it shows the folders and files this
 device already holds, also without a connection. Nothing on it creates, renames, moves or deletes, and a file opened from it is
-shown, not written in; a Keeperbook page is written in Keeperbook. Pins, saved searches and the way back are the device’s
+shown, not written in. A Keeperbook page is written in Keeperbook: on a tablet one press on it opens it there over the map, and
+the way back leads to the same place on the map; on a phone it is shown. A tablet starts on the River, unless
+**Settings** names another start. Pins, saved searches and the way back are the device’s
 own and work as on a computer. The search finds names, descriptions and properties, and no words in a file’s text. Cypher does
 not work there: a query kept on this device says so when it is opened. Link counts, conversations and
 separate windows are a computer’s alone (D-116).

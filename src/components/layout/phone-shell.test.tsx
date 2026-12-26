@@ -1841,6 +1841,81 @@ describe("PhoneShell on an Android tablet", () => {
     vi.restoreAllMocks();
   });
 
+  it("lays a page over the map, which is drawn no more but stays as it was, and leads back to it", () => {
+    mockViewportWidth(800, { height: 1280 });
+    onDevice(true);
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    const back = within(stackLevel(1)).getByRole("button", { name: "Back to Inbox" });
+    const map = back.closest("[data-level]")?.querySelector("header + div");
+    act(() => back.focus());
+    const page = { server: "https://hq.example", domain: "alpha", entryId: "e1", title: "One" };
+    act(() => keeperbookStore.getState().openOverMap(page));
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    // At its place at once: no slide, and no swipe zone at the pen's edge.
+    expect(stackLevel(2).style.transform).toBe("translateX(0)");
+    expect(stackLevel(2)).toHaveClass("duration-0");
+    expect(within(stackLevel(2)).queryByTestId("edge-swipe-back")).toBeNull();
+    expect(stackLevel(1)).toHaveAttribute("inert");
+    expect(stackLevel(1).style.transform).toBe("translateX(0)");
+    expect(stackLevel(1).querySelector("header + div")).toBe(map);
+    expect(stackLevel(1).querySelector(".invisible")).not.toBeNull();
+
+    // What is open in the page goes first, then the page.
+    const within1 = vi.fn(() => true);
+    act(() => keeperbookStore.getState().setWithin(within1));
+    fireEvent.keyDown(stackLevel(2), { key: "Escape" });
+    expect(within1).toHaveBeenCalledTimes(1);
+    expect(keeperbookStore.getState().page).toEqual(page);
+    act(() => keeperbookStore.getState().setWithin(null));
+    fireEvent.keyDown(stackLevel(2), { key: "Escape" });
+    expect(document.querySelector('[data-level="2"]')).toBeNull();
+    expect(stackLevel(1).querySelector(".invisible")).toBeNull();
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(back).toHaveFocus();
+  });
+
+  it("leads back to the nearest row when the page's own is gone from the map meanwhile", () => {
+    mockViewportWidth(1280, { height: 800 });
+    onDevice(true);
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    const map = document.createElement("div");
+    map.className = "journey-view";
+    const rows = ["a", "b", "c"].map((name) => {
+      const row = document.createElement("button");
+      row.textContent = name;
+      map.append(row);
+      return row;
+    });
+    stackLevel(1).firstElementChild?.append(map);
+    act(() => rows[1]?.focus());
+    act(() =>
+      keeperbookStore
+        .getState()
+        .openOverMap({ server: "s", domain: "alpha", entryId: "e1", title: "One" }),
+    );
+    rows[1]?.remove();
+    act(() => keeperbookStore.getState().closePage());
+    expect(rows[2]).toHaveFocus();
+  });
+
+  it("does not keep a page over the map for whoever left the map another way", () => {
+    mockViewportWidth(1280, { height: 800 });
+    onDevice(true);
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    act(() =>
+      keeperbookStore
+        .getState()
+        .openOverMap({ server: "s", domain: "alpha", entryId: "e1", title: "One" }),
+    );
+    // As the second icon on the home screen does.
+    act(() => primaryViewStore.getState().setView("keeperbook"));
+    expect(keeperbookStore.getState().page).toBeNull();
+    expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
+  });
+
   it("on its side, keeps the rooms list live beside the open room and offers the dock", async () => {
     mockViewportWidth(1280, { height: 800 });
     onDevice(true);

@@ -1869,10 +1869,11 @@ export default function RiverView({
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
+  const covered = shell?.useCovered?.() === true;
   const ambience = useAmbience(
     frame === null ? null : landscapeFor(depth),
     frame?.focus ?? null,
-    search.unfolded || contextMenu !== null || modalOpen,
+    search.unfolded || contextMenu !== null || modalOpen || covered,
   );
   // A mistake in a query is said in the panel while that is open, and stands on no stone.
   const answered =
@@ -1889,7 +1890,7 @@ export default function RiverView({
     hidden: shown.hidden,
     searches: kept,
     tick: river.tick,
-    active: frame !== null,
+    active: frame !== null && !covered,
   });
   /** The kept search whose answer stands. */
   const keptHere = answered === null ? null : keptOf(kept, askedFor(answered));
