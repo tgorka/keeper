@@ -7,4 +7,8 @@ export type DeviceProgressVm = { words: string,
 /**
  * 0 to 100, once it is known how much there is.
  */
-percent: number | null, };
+percent: number | null, 
+/**
+ * Whether the device is connected now; `null` where the program does not say so.
+ */
+connected: boolean | null, };
