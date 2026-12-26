@@ -129,6 +129,16 @@ describe("a press on the notice that an agent needs the person", () => {
     });
   }
 
+  it("leaves no button or line of keeper's with the focus, for whoever types on", async () => {
+    const line = document.body.appendChild(document.createElement("button"));
+    line.focus();
+    await keeper();
+    await press({ threadId: "t1", environmentId: "env-1" });
+    await waitFor(() => expect(commands()).toContain("companion_inside_open"));
+    expect(document.activeElement).toBe(document.body);
+    line.remove();
+  });
+
   it("says in keeper's window that nothing opened", async () => {
     await keeper({ made: false });
     opened = () => false;

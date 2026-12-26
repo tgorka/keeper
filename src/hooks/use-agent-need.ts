@@ -44,6 +44,8 @@ async function viewIsThere(): Promise<void> {
 }
 
 export async function openNeed(target: CompanionTarget): Promise<void> {
+  // Nor does an Enter of theirs press what had the focus in keeper last, a line of the list among it.
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   const several = target.threadId === undefined;
   if (opensHere() && (several || companionWhere() !== "window")) {
     // First: a view that is not on the screen is drawn late.
