@@ -33,6 +33,8 @@ export const useQuiet = (): boolean => useSyncExternalStore(onQuiet, isQuiet);
 /**
  * `value` as it was when quiet began, and as it is by now once that is over: for what would appear, change its words or move something
  * beside it. Whatever came in between is passed over; only the last of it shows.
+ * Not for what somebody has to be told at once: a recording that failed, a full disk, a save that did not go through, or a change of
+ * somebody else's to what they write on.
  */
 export function useHeld<T>(value: T): T {
   const quiet = useQuiet();
