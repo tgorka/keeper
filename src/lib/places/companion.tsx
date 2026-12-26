@@ -35,7 +35,13 @@ import {
   UNDO_MS,
 } from "@/lib/companion-rows";
 import { companionShell } from "@/lib/contributions/journey-shell";
-import { type Conversation, conversationKey, isFresh, targetOf } from "@/lib/conversation-key";
+import {
+  type Conversation,
+  conversationKey,
+  isFresh,
+  isNamed,
+  targetOf,
+} from "@/lib/conversation-key";
 import { sayFailure } from "@/lib/failure";
 import { formatDraftAge } from "@/lib/format-time";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
@@ -472,12 +478,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   const showProjectHeaders =
     projects.length > 1 || projects.some(({ project }) => project.pinnedAtMs !== null);
   const quickPinned = state.pinned ?? null;
-  const isQuickPinnedRow = (row: ThreadRowVm): boolean => {
-    if (quickPinned === null || quickPinned.threadId !== row.id) return false;
-    if (quickPinned.environmentId === null) return true;
-    const rowEnv = row.project.key.split("/")[0];
-    return rowEnv === "" || rowEnv === quickPinned.environmentId;
-  };
+  const isQuickPinnedRow = (row: ThreadRowVm) => quickPinned !== null && isNamed(row, quickPinned);
   const renderThread = (row: ThreadRowVm, inset: boolean): PlaceRow[] => {
     const { key } = row.project;
     const links = met.has(key) ? undefined : sessions?.of[key];

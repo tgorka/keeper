@@ -14,5 +14,13 @@ export const conversationKey = ({ id, machine }: Conversation): string =>
 export const targetOf = ({ id, machine }: Conversation): CompanionTarget =>
   machine.here ? { threadId: id } : { threadId: id, environmentId: machine.environmentId };
 
+/** Whether a row is the conversation that was named by id and environment; none named is this device's. */
+export const isNamed = (
+  { id, machine }: Conversation,
+  { threadId, environmentId }: { threadId: string; environmentId: string | null },
+): boolean =>
+  id === threadId &&
+  (environmentId === null ? machine.here : machine.environmentId === environmentId);
+
 /** Whether the row says how things are now, and not how they were when its machine last answered. */
 export const isFresh = ({ machine }: Conversation): boolean => machine.oldMs === null;

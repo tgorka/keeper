@@ -20,7 +20,7 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { machineOf, machineSays, othersSay } from "@/lib/companion-rows";
-import { conversationKey, targetOf } from "@/lib/conversation-key";
+import { conversationKey, isNamed, targetOf } from "@/lib/conversation-key";
 import { logFailure } from "@/lib/failure";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
@@ -179,7 +179,7 @@ export function ThreadDetails({
   const off = useCompanion((s) => s.acting.includes(conversationKey(row)));
   const saves = useCompanion((s) => s.status?.history !== "not_chosen");
   const node = useSavedNode(row);
-  const quick = here && pinned?.threadId === row.id;
+  const quick = here && pinned !== null && isNamed(row, pinned);
   const title = threadTitle(row);
   const change = (id: OrganizeChange, until?: number) => {
     void organize(row, id, until).then((done) => {
