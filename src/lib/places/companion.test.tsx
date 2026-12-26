@@ -91,7 +91,6 @@ import {
   LOOK_AGAIN_MS,
 } from "./companion";
 import { publishedStore, publishPlace, showPlaces } from "./published";
-import { pressFlag } from "./requested-place";
 
 const NOW = new Date(2026, 11, 22, 14, 0).getTime();
 const SAVED = "keeper://d/harbor/path/60-sessions/active/harbor/conversations/a.md";
@@ -161,18 +160,19 @@ describe("what Companion says", () => {
     const go = { ...deeds(), companion: vi.fn(async () => null) };
     const place = here({ active, go, shrunk: true });
     // One target: nothing in it leads to the list alone.
-    expect(place.reading).toEqual({ tone: "warn", text: "2 working · 1 needs you", icon: "agent" });
+    expect(place.reading).toEqual({
+      tone: "warn",
+      text: "2 working · 1 needs you",
+      icon: "agent",
+      press: expect.any(Function),
+    });
     primaryViewStore.setState({ view: "files" });
-    const flags = new Map([["companion", place]]);
-    expect(pressFlag({ kind: "place", id: "companion" }, flags)).toBe(true);
+    place.reading.press?.();
     expect(primaryViewStore.getState().view).toBe("companion");
-    expect(here({ active, go, shrunk: true }).face.acts.map(({ label }) => label)).toContain(
-      "Open Companion",
-    );
-    // Not put away, or in a window of its own, the flag leads to its stone as before.
-    expect(pressFlag({ kind: "place", id: "companion" }, new Map([["companion", here()]]))).toBe(
-      false,
-    );
+    expect(place.face.acts.map(({ label }) => label)).toContain("Open Companion");
+    // Quiet, too, it is one press off; not put away, the flag leads to its stone as before.
+    expect(here({ go, shrunk: true }).reading.press).toBeDefined();
+    expect(here({ active }).reading.press).toBeUndefined();
     primaryViewStore.setState({ view: "inbox" });
   });
 

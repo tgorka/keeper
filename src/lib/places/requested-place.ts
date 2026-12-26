@@ -7,7 +7,7 @@
  */
 import { useEffect, useRef } from "react";
 import { createStore } from "zustand/vanilla";
-import type { Pin, PlaceVm } from "@/components/graph-journey/places/contract";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -120,16 +120,6 @@ registerLegacySessionsRedirect(() => {
     }
   }
 });
-
-/** Do what a press on the flag of `pin` does by its feature's own word; `false` leads to its stone. */
-export function pressFlag(
-  pin: Pin | null | undefined,
-  placesById: ReadonlyMap<string, PlaceVm>,
-): boolean {
-  const press = pin?.kind === "place" ? placesById.get(pin.id)?.press : undefined;
-  press?.();
-  return press !== undefined;
-}
 
 /** Follow requested places in the main river window once each requested place is published. */
 export function useRequestedPlace(

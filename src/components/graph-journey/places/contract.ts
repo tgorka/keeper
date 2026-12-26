@@ -205,6 +205,8 @@ export interface PlaceReading {
   act?: PlaceAct;
   /** Opens the stone on its fresh rows alone. */
   onlyFresh?: boolean;
+  /** What a press anywhere on the flag does instead of leading to its stone; its menu still leads there. */
+  press?(): void;
   /** What is so now is not known: `yet` while nobody answered, `now` where nobody can. A sum of it is not quiet. */
   unknown?: "yet" | "now";
 }
@@ -351,8 +353,6 @@ export interface PlaceVm {
   /** The folders it lives in, by link: its flag leads there. Empty: a stone of its own. */
   folders: string[];
   reading: PlaceReading;
-  /** What a press on its flag does instead of leading to its stone; the flag's menu still leads there. */
-  press?(): void;
   face: PlaceFace;
   ties: PlaceTie[];
   /**

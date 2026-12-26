@@ -591,8 +591,8 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
   return {
     ...COMPANION_SIGN,
     folders: state.folders.flatMap(({ link }) => (link === null ? [] : [link])),
-    reading,
-    ...(state.shrunk && go.companion !== undefined ? { press: returnToCompanion } : {}),
+    // Put away it is one press off, wherever on its flag, and wherever the person stands on the map.
+    reading: state.shrunk ? { ...reading, press: returnToCompanion } : reading,
     face: {
       lead:
         !connected || stopped
