@@ -70,7 +70,7 @@ pictures you had not sent; a dictation or a download that is going on ends.
   stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
 - **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
-- The list is this device's. Conversations of machines you linked in T3 Code are in T3 Code's own list.
+- The list is this device's, and that of the machines you linked in T3 Code once you switch those on: see below.
 
 | Key | |
 | --- | --- |
@@ -85,6 +85,28 @@ pictures you had not sent; a dictation or a download that is going on ends.
 | Ctrl+Z | Take the last Settle or Archive back, while it is offered |
 
 What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
+
+## Your other machines
+
+When you linked other machines in T3 Code (its Settings › Connections, on this computer), keeper can show their active conversations among
+this computer's. **It is off** until you switch it on: Settings › Companion › *Show conversations of my other machines*. Until then the list
+says in one line how many machines are left out.
+
+- **What keeper reads:** titles, projects and groups, the model, and whether a conversation works or waits for you. Never what is written
+  in it. A machine does not say whether it asks a question or for approval, so the row says "Needs you".
+- **Of whom:** T3 Code on this computer, and nobody else. It asks the other machines itself, over the links you made. This computer must be
+  linked **to** the machine; a link in the other direction does not show it here. A link for reading is enough.
+- **What keeper may do there:** open a conversation, on the stone or in full screen. T3 Code's page then connects to that machine itself. Pin,
+  snooze, settle, archive and save are for this computer's conversations; do those in T3 Code there.
+- **How fresh it is:** within 20 seconds while keeper shows the list, else within a minute.
+- **A machine that does not answer** keeps its rows, dimmed, with the time they are from: "birch does not answer. Its list is from 14:05."
+  keeper cannot tell whether it is asleep, off or elsewhere. A link that has expired, or that the machine does not accept any more, is said as
+  that: link it again in T3 Code. Rows of an older list are not counted with who needs you now.
+- **Settled, archived and saved** conversations, and notices, stay this computer's. At most 16 machines and 400 conversations of each.
+
+**The access it takes:** a second one, for reading alone, listed in T3 Code as **keeper list** beside *keeper*. Switching the list off,
+or disconnecting, gives it back; so does ending it in T3 Code. A link that keeper reads over does not run out after 30 days, as one in use never
+does in T3 Code.
 
 ## When an agent needs you
 
@@ -323,6 +345,15 @@ It runs the real T3 Code server and its web client, the agent program as it is, 
 `keeper-cli mcp` and keeper with its window, in a sandbox without a network; only the
 model and keeper's server are stand-ins. Run it when T3 Code's pin moves. A real model, a
 Wayland desktop and a Mac are outside it.
+
+## For maintainers: two machines linked to each other
+
+```sh
+src-tauri/crates/keeper-t3/probe/linked.sh --server /path/to/t3   # keeper's own code, some three minutes
+bun src-tauri/crates/keeper-t3/probe/linked.ts --server /path/to/t3   # what T3 answers, as fixtures
+```
+
+Both run two throwaway servers in keeper-t3's sandbox. Run them when T3 Code's pin moves: `/mcp` may change in any release.
 
 ## For maintainers: moving the pin
 
