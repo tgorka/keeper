@@ -1840,9 +1840,7 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        if self.transfer.is_some() {
-            self.flush()?;
-        }
+        let _ = self.flush_for_sync(self.transfer.is_some())?;
         let held = self.follow(None)?;
         let now = self.now();
         let waiting = self.waiting_places()?;
@@ -4218,7 +4216,7 @@ impl Files {
         let request_id = ulid::Ulid::new().to_string();
         let payload = json!({ "operations": operations });
         Ok(match self.deliver("files.change", &request_id, payload)? {
-            Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
+            Delivered::NotSent | Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
             Delivered::Receipt(row) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,
                 outcome => {

@@ -164,16 +164,18 @@ pub(crate) fn clear_unsaved_files() {
 
 /// Confirmation message shown before quitting when a recording is live and/or
 /// in-app file drafts have unsaved changes; `None` when quitting may proceed
-/// without asking.
+/// without asking. With it the files it names, which the person gives up by a yes; the
+/// ones it only counts are not among them.
 #[cfg(desktop)]
-pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<String> {
-    let unsaved = {
+pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<(String, Vec<String>)> {
+    let (unsaved, named) = {
         let guard = UNSAVED_FILES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        format_unsaved_quit(&guard)
+        let named = guard.iter().take(NAMED_IN_QUIT).cloned().collect();
+        (format_unsaved_quit(&guard), named)
     };
-    match (recording_live, unsaved) {
+    let message = match (recording_live, unsaved) {
         (true, Some(files)) => Some(format!(
             "Recording in progress — quit will stop and finalize the current segment. {files}"
         )),
@@ -182,8 +184,13 @@ pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<String> {
         ),
         (false, Some(files)) => Some(files),
         (false, None) => None,
-    }
+    };
+    message.map(|message| (message, named))
 }
+
+/// How many unsaved files the question before a quit names.
+#[cfg(desktop)]
+const NAMED_IN_QUIT: usize = 3;
 
 #[cfg(desktop)]
 fn format_unsaved_quit(names: &[String]) -> Option<String> {
@@ -193,8 +200,16 @@ fn format_unsaved_quit(names: &[String]) -> Option<String> {
             "You have unsaved changes in “{one}”. Quit without saving?"
         )),
         many => {
-            let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
-            let suffix = if many.len() > 3 { ", …" } else { "" };
+            let preview: Vec<&str> = many
+                .iter()
+                .take(NAMED_IN_QUIT)
+                .map(String::as_str)
+                .collect();
+            let suffix = if many.len() > NAMED_IN_QUIT {
+                ", …"
+            } else {
+                ""
+            };
             Some(format!(
                 "You have unsaved changes in {} files ({}{suffix}). Quit without saving?",
                 many.len(),

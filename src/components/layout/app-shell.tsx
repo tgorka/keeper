@@ -38,7 +38,9 @@ import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
+import { Ground } from "@/lib/contributions/ground";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
+import { isRoomView } from "@/lib/room/rooms";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
@@ -51,7 +53,7 @@ import { useHiddenViews } from "@/lib/stores/home";
 import { useKeyBackupModalOpen } from "@/lib/stores/key-backup";
 import { useNewChatStore } from "@/lib/stores/new-chat";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
-import { usePrimaryView } from "@/lib/stores/primary-view";
+import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { useSearchStore } from "@/lib/stores/search";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -155,7 +157,7 @@ export function AppShell() {
   useNotesShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
-  // What was typed a moment ago is written before keeper quits.
+  // A quit asks about the files with unsaved text.
   useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
@@ -274,9 +276,11 @@ export function AppShell() {
   const capabilityState = useCapabilitiesStore((s) => s);
   const shellRegistry = useShellRegistry((s) => s.registry);
   const hidden = useHiddenViews();
-  const view = presentViews(shellRegistry, capabilityState, hidden).find(
-    (entry) => entry.id === primaryView && entry.component !== null,
-  );
+  const present = presentViews(shellRegistry, capabilityState, hidden);
+  const view = present.find((entry) => entry.id === primaryView && entry.component !== null);
+  // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
+  // page, so that it is one mount through all of them.
+  const riverHere = present.some((entry) => entry.id === RIVER_VIEW);
   // The River view and its file workspace have no PhoneShell surface, so narrowing a desktop
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
@@ -488,6 +492,11 @@ export function AppShell() {
                   />
                   {detailOpen && !detailFloating && <DetailPanel />}
                 </>
+              ) : view.id === RIVER_VIEW || (riverHere && isRoomView(view.id)) ? (
+                <Ground
+                  view={isRoomView(view.id) ? { id: view.id, title: view.title } : null}
+                  pane={view.id === RIVER_VIEW ? null : viewPane(view.component)}
+                />
               ) : (
                 // Always `[view, strip?]`, siblings in one fragment: React
                 // keeps the one `PanelStrip` at the same position, so a note

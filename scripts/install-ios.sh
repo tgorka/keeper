@@ -140,8 +140,8 @@ remote "$REMOTE_ENV && command -v pod >/dev/null" \
   || fail "no cocoapods on $HOST. \`brew install cocoapods\` there and re-run."
 remote "$REMOTE_ENV && command -v bun >/dev/null" \
   || fail "no bun on $HOST (looked in ~/.bun/bin). Install bun there and re-run."
-remote "$REMOTE_ENV && rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-ios" \
-  || fail "the Rust toolchain on $HOST has no aarch64-apple-ios target. Run \`rustup target add aarch64-apple-ios aarch64-apple-ios-sim\` there and re-run."
+remote "$REMOTE_ENV && command -v rustup >/dev/null" \
+  || fail "no rustup on $HOST (https://rustup.rs). Install it there and re-run."
 
 # Listing the identity works over ssh; USING it does not (docs/ios.md), which
 # is why the build later runs in the GUI session. The count is enough here.
@@ -292,6 +292,9 @@ keeper_unstamp_posthog_client "$REPO_ROOT"
 # `--ignore-scripts` skips our own `prepare` (`lefthook install`), which wants a
 # git repository this checkout deliberately does not have.
 say "bun install"
+# The version and the targets rust-toolchain.toml names, before Xcode's build phase would fetch them out of sight.
+remote "cd \$HOME/$REMOTE_DIR && $REMOTE_ENV && bash scripts/ci-rust.sh" \
+  || fail "rustup could not install the Rust that rust-toolchain.toml names on $HOST (output above)."
 remote "cd \$HOME/$REMOTE_DIR && $REMOTE_ENV && bun install --frozen-lockfile --ignore-scripts" \
   || fail "bun install on $HOST failed (output above)."
 

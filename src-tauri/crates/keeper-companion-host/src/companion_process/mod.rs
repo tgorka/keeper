@@ -712,37 +712,52 @@ fn follow(window: &Window, look: Look, was: Look) {
 /// Addresses the person said no to, or was not asked about: a page that asks
 /// again and again is not asked for again at once.
 #[derive(Default)]
-struct Refused(Vec<(String, Instant)>);
+struct Refused {
+    hosts: Vec<(String, Instant)>,
+    /// The clicks the person was asked something for.
+    asked: clicks::Spent,
+}
 
 impl Refused {
     const FOR: Duration = Duration::from_secs(60);
     /// Stands for every host: no address has an empty one.
     const EVERY: &str = "";
 
-    /// Whether the person is not to be asked about `host` now: they said no to
-    /// it a moment ago, or to what the page asked by itself. After that it may
-    /// ask about no host at all, until the person `clicked` something in it
-    /// again.
-    fn waits(&mut self, host: &str, clicked: bool, now: Instant) -> bool {
-        self.holds(host, now) || (!clicked && self.holds(Self::EVERY, now))
+    /// Whether the person is not to be asked about `host` now. A click that
+    /// already brought a question never brings another (even after Yes); a
+    /// host they said no to waits; and after any no, no other host is asked
+    /// until a fresh click arrives.
+    fn waits(&mut self, host: &str, click: Option<&str>, now: Instant) -> bool {
+        if click.is_some_and(|click| self.asked.holds(click)) {
+            return true;
+        }
+        let anew = click.is_some();
+        self.holds(host, now) || (!anew && self.holds(Self::EVERY, now))
     }
 
-    /// The person said no to `host`, asked after they `clicked` something or
-    /// by the page itself.
-    fn said_no(&mut self, host: String, clicked: bool, now: Instant) {
-        self.add(host, now);
-        if !clicked {
-            self.add(Self::EVERY.to_owned(), now);
+    /// The person is asked now, after `click`: that one brings no other
+    /// question past a no.
+    fn asks(&mut self, click: Option<&str>, now: Instant) {
+        if let Some(click) = click {
+            self.asked.add(click.to_owned(), now);
         }
     }
 
+    /// The person said no to `host`: no other is asked about either, until they
+    /// click something in the page again.
+    fn said_no(&mut self, host: String, now: Instant) {
+        self.add(host, now);
+        self.add(Self::EVERY.to_owned(), now);
+    }
+
     fn add(&mut self, host: String, now: Instant) {
-        self.0.push((host, now));
+        self.hosts.push((host, now));
     }
 
     fn holds(&mut self, host: &str, now: Instant) -> bool {
-        self.0.retain(|(_, at)| now.duration_since(*at) < Self::FOR);
-        self.0.iter().any(|(refused, _)| refused == host)
+        self.hosts
+            .retain(|(_, at)| now.duration_since(*at) < Self::FOR);
+        self.hosts.iter().any(|(refused, _)| refused == host)
     }
 }
 

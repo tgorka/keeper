@@ -8,4 +8,9 @@ export type GraphSearchIndexVm = { words: GraphSearchState, meaning: GraphSearch
 /**
  * Files whose text is read into it, of `total`.
  */
-indexed: number, total: number, };
+indexed: number, total: number, 
+/**
+ * Why the index cannot be read or kept up to date, in one sentence for
+ * the person who asks. Only when that failed.
+ */
+problem?: string, };

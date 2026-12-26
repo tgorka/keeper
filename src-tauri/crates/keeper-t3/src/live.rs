@@ -23,7 +23,7 @@ use crate::{Config, Environment, T3Server};
 const LIVE_PORT: u64 = 3773;
 
 #[derive(Default)]
-struct Store(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
+pub(crate) struct Store(std::sync::Mutex<std::collections::BTreeMap<String, String>>);
 
 impl Secrets for Store {
     fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
@@ -42,7 +42,7 @@ impl Secrets for Store {
     }
 }
 
-struct Now;
+pub(crate) struct Now;
 
 impl Clock for Now {
     fn now_ms(&self) -> u64 {
@@ -86,8 +86,8 @@ fn sandboxed() -> Result<(PathBuf, Option<PathBuf>), String> {
     Ok((home, cli))
 }
 
-/// Private to this test: launch a conversation with a first message.
-async fn launch(server: &T3Server, project_id: &str, title: &str, text: &str) -> String {
+/// Private to the live tests: launch a conversation with a first message.
+pub(crate) async fn launch(server: &T3Server, project_id: &str, title: &str, text: &str) -> String {
     let provider = server
         .call("server.getConfig", json!({}))
         .await
@@ -150,7 +150,7 @@ async fn message(server: &T3Server, thread_id: &str, text: &str) {
 
 /// A project to launch in: the first listed, else one made in a scratch
 /// folder.
-async fn project(server: &T3Server, scratch: &std::path::Path) -> String {
+pub(crate) async fn project(server: &T3Server, scratch: &std::path::Path) -> String {
     let snapshot = server.snapshot().await.expect("a snapshot");
     if let Some(project) = snapshot.projects.first() {
         return project.id.clone();

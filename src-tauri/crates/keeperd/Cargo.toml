@@ -23,6 +23,12 @@ keeper-wire-api = { path = "../keeper-wire-api" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 
+# `keeperd --keep-key` (D-118, AD-12): the keeper of the key, and the socket it
+# listens on. Linux alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+keeper-key = { path = "../keeper-key" }
+keeper-wire = { path = "../keeper-wire" }
+
 [dependencies]
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -34,6 +40,8 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+# Parse production store path expressions in the store inventory test.
+syn = { version = "2", features = ["full", "visit"] }
 keeper-wire-api = { path = "../keeper-wire-api" }
 rusqlite = { workspace = true }
 # `examples/companion_e2e`: the companion on a real T3 Code server
@@ -61,3 +69,8 @@ matrix-sdk = { workspace = true }
 keeper-logfile = { path = "../keeper-logfile" }
 # epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
 url = { workspace = true }
+
+# `tests/shell_e2e/stop.rs`: a person's click on the window's close button, and whether the
+# question it leads to is on the screen.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"

@@ -17,7 +17,7 @@
  * Its second mode, *Group*, makes a Matrix room for several ({@link NewGroup}, D-53). The dialog does
  * not close while a group is being made: whom the server would not invite is said here.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type MadeGroup, NewGroup, NotInvited } from "@/components/chat/room-people/new-group";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,6 +39,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useBridgeCatalog } from "@/hooks/use-bridge-catalog";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { logFailure } from "@/lib/failure";
 import { goToView } from "@/lib/go-to-view";
 import type { BridgeNetworkVm, IpcError, ResolveSupportVm } from "@/lib/ipc/client";
@@ -50,14 +51,27 @@ import { roomsStore } from "@/lib/stores/rooms";
 
 export function NewChatDialog() {
   const isOpen = useNewChatStore((s) => s.isOpen);
+  const { onCloseAutoFocus } = useReturnFocus(isOpen);
+  // Closed by the chat that was made, the focus is that chat's.
+  const dismissed = useRef(false);
   const close = () => {
     const { busy, close } = newChatStore.getState();
-    if (!busy) close();
+    if (busy) return;
+    dismissed.current = true;
+    close();
   };
 
   return (
     <Dialog open={isOpen} onOpenChange={(next) => !next && close()}>
-      <DialogContent className="sm:max-w-md">{isOpen && <NewChatBody />}</DialogContent>
+      <DialogContent
+        className="sm:max-w-md"
+        onCloseAutoFocus={(event) => {
+          if (dismissed.current) onCloseAutoFocus(event);
+          dismissed.current = false;
+        }}
+      >
+        {isOpen && <NewChatBody />}
+      </DialogContent>
     </Dialog>
   );
 }

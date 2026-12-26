@@ -26,6 +26,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { offeredActions } from "@/lib/action-views";
 import { logFailure } from "@/lib/failure";
 import type { MenuSectionVm } from "@/lib/ipc/client";
@@ -36,6 +37,7 @@ import { useHiddenViews } from "@/lib/stores/home";
 export function CheatSheetOverlay() {
   const isOpen = useCheatSheetStore((state) => state.isOpen);
   const close = useCheatSheetStore((state) => state.close);
+  const { onCloseAutoFocus } = useReturnFocus(isOpen);
   const [reference, setSections] = useState<MenuSectionVm[]>([]);
   // Without the shortcuts of a view this device's home hides, nor a group left empty.
   const hidden = useHiddenViews();
@@ -74,6 +76,7 @@ export function CheatSheetOverlay() {
     <CommandDialog
       open={isOpen}
       onOpenChange={onOpenChange}
+      onCloseAutoFocus={onCloseAutoFocus}
       title="Keyboard Shortcuts"
       description="Every keeper shortcut, grouped by category."
       className="w-[560px] max-w-[560px]"

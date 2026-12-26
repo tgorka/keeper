@@ -20,8 +20,8 @@ dirs = { workspace = true }
 futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 # `stdio`: the companion window's process moves its two ends off its standard
-# streams (`src/companion_process/`).
-rustix = { workspace = true, features = ["stdio"] }
+# streams (`src/companion_process/`); `fs`: non-following bounded reads (`data.rs`).
+rustix = { workspace = true, features = ["stdio", "fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The companion window's process (CO/AD-8, story companion E01 S5,

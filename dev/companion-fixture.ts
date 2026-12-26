@@ -12,12 +12,15 @@ import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
+import type { LinkedMachineVm } from "@/lib/ipc/gen/LinkedMachineVm";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
+import type { OtherMachinesVm } from "@/lib/ipc/gen/OtherMachinesVm";
 import type { PendingApprovalVm } from "@/lib/ipc/gen/PendingApprovalVm";
 import type { RunPhaseVm } from "@/lib/ipc/gen/RunPhaseVm";
 import type { SendInput } from "@/lib/ipc/gen/SendInput";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { StopInput } from "@/lib/ipc/gen/StopInput";
+import type { ThreadMachineVm } from "@/lib/ipc/gen/ThreadMachineVm";
 import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
@@ -103,8 +106,85 @@ export const companionProject = (
   pinnedAtMs,
 });
 
+export const HERE: ThreadMachineVm = {
+  environmentId: "env-fixture",
+  label: "",
+  here: true,
+  oldMs: null,
+};
+
+/** A machine linked in the fixture's one server, called as its environment without `env-`. */
+export const companionMachine = (
+  environmentId: string,
+  parts: Partial<LinkedMachineVm> = {},
+): LinkedMachineVm => ({
+  environmentId,
+  label: environmentId.replace(/^env-/, ""),
+  state: "answers",
+  heardAtMs: 0,
+  complete: true,
+  sentence: null,
+  ...parts,
+});
+
+/** A conversation of `machine`: it says when its rows are from once the machine does not answer. */
+export function linkedThread(
+  machine: LinkedMachineVm,
+  id: string,
+  parts: Partial<ThreadRowVm> = {},
+): ThreadRowVm {
+  const { environmentId, label, state, heardAtMs } = machine;
+  const project = parts.project ?? companionProject("orchard", "Orchard", "orchard");
+  return companionThread(id, {
+    ...parts,
+    machine: { environmentId, label, here: false, oldMs: state === "answers" ? null : heardAtMs },
+    project: { ...project, key: `${environmentId}/${project.id}` },
+  });
+}
+
+const OTHERS_ON: OtherMachinesVm = { access: "on", sentence: null };
+/** `others_sentence` (`keeper-companion-api`), for a person who did not switch them on. */
+const othersOff = (count: number): OtherMachinesVm => ({
+  access: "off",
+  sentence:
+    count === 0
+      ? null
+      : `The conversations of ${count} other ${count === 1 ? "machine" : "machines"} are left out.`,
+});
+
+/** Two linked machines as of `now`: one answers, and one has not since a while. */
+export function companionLinked(now: number): { machines: LinkedMachineVm[]; rows: ThreadRowVm[] } {
+  const birch = companionMachine("env-birch", { heardAtMs: now });
+  const cedar = companionMachine("env-cedar", {
+    state: "silent",
+    heardAtMs: now - 95 * 60_000,
+    sentence: "cedar does not answer.",
+  });
+  return {
+    machines: [birch, cedar],
+    rows: [
+      linkedThread(birch, "t-graft", {
+        title: "Graft the old pear trees",
+        state: "needs_you",
+        updatedAtMs: now - 3 * 60_000,
+      }),
+      linkedThread(birch, "t-berths", {
+        title: "Count the seedlings",
+        state: "working",
+        updatedAtMs: now - 6 * 60_000,
+      }),
+      linkedThread(cedar, "t-roof", {
+        title: "Mend the greenhouse roof",
+        state: "needs_you",
+        updatedAtMs: now - 100 * 60_000,
+      }),
+    ],
+  };
+}
+
 export const companionThread = (id: string, parts: Partial<ThreadRowVm> = {}): ThreadRowVm => ({
   id,
+  machine: HERE,
   title: id,
   project: companionProject("harbor", "Harbor plan", "harbor-plan"),
   state: "idle",
@@ -130,6 +210,8 @@ export const companionPage = (
   revision: 1,
   counts: { active: rows.length, settled: 0, archived: 0 },
   rows,
+  machines: [],
+  others: othersOff(0),
   nextCursor: null,
   asOfMs: 0,
   live: true,
@@ -226,6 +308,7 @@ export function companionSettings(
           accessEndsAtMs: connected ? Date.UTC(2027, 0, 21, 12) : null,
         }
       : null,
+    otherMachines: { access: "off", sentence: null },
     projects: connected ? [companionThread("").project, FERRY] : [],
     choices: [],
     // keeper's own, whatever the companion does.
@@ -282,7 +365,10 @@ export function companionFake(
   scene: string,
   now = Date.now(),
   threads: ThreadRowVm[] = companionThreads(now),
+  /** The machines linked in the companion: shown once `companion.other_machines` switched them on. */
+  linked: { machines: LinkedMachineVm[]; rows: ThreadRowVm[] } = { machines: [], rows: [] },
 ) {
+  let othersOn = false;
   let reason = scene in SCENES ? SCENES[scene] : "off";
   let rows = threads;
   let revision = 1;
@@ -728,10 +814,11 @@ export function companionFake(
     const { connected, sentence } = status();
     if (!connected && !down) throw refused("UNAVAILABLE", reason ?? "", sentence);
   };
-  const page = (shelf: Shelf, cursor = "0", limit = 50): ThreadsPageVm => {
+  const page = (shelf: Shelf, cursor = "0", limit = 50, machines = false): ThreadsPageVm => {
     need();
-    const count = (one: Shelf) => rows.filter((row) => shelfOf(row) === one).length;
-    const on = rows
+    const all = machines && othersOn ? [...rows, ...linked.rows] : rows;
+    const count = (one: Shelf) => all.filter((row) => shelfOf(row) === one).length;
+    const on = all
       .filter((row) => shelfOf(row) === shelf)
       .sort(
         (a, b) =>
@@ -751,13 +838,25 @@ export function companionFake(
         archived: archiveRead ? count("archived") : 0,
       },
       rows: on.slice(from, from + limit),
+      machines: machines && othersOn ? linked.machines : [],
+      others: !machines ? othersOff(0) : othersOn ? OTHERS_ON : othersOff(linked.machines.length),
       nextCursor: from + limit < on.length ? String(from + limit) : null,
       asOfMs: down ? now - 12 * MINUTE : Date.now(),
       live: !down,
     };
   };
-  const organize = ({ threadId, change, snoozedUntilMs }: OrganizeInput) => {
+  /** `Companion::only_here`: another machine's conversation is changed by nothing. */
+  const onlyHere = (environmentId?: string) => {
+    if (environmentId === undefined || environmentId === HERE.environmentId) return;
+    throw refused(
+      "REFUSED",
+      "other_machine",
+      "This conversation is on another machine, so keeper changes nothing in it. Open it and do that there.",
+    );
+  };
+  const organize = ({ threadId, environmentId, change, snoozedUntilMs }: OrganizeInput) => {
     need();
+    onlyHere(environmentId);
     const row = rows.find(({ id }) => id === threadId);
     if (row === undefined) {
       throw refused("NOT_FOUND", "unknown_thread", "The companion holds no such conversation.");
@@ -796,25 +895,38 @@ export function companionFake(
       case "companion.status":
         return status();
       case "companion.settings":
-        return companionSettings(status(), { choices });
+        return companionSettings(status(), {
+          choices,
+          otherMachines: othersOn ? OTHERS_ON : othersOff(0),
+        });
+      case "companion.other_machines":
+        need();
+        othersOn = input.on === true;
+        moved();
+        return othersOn ? OTHERS_ON : othersOff(0);
       case "companion.threads":
         return page(
           input.shelf as Shelf,
           input.cursor as string | undefined,
           input.limit as number | undefined,
+          input.machines === true,
         );
       case "companion.next": {
-        const { shelf, limit } = input as { shelf: Shelf; limit?: number };
+        const { shelf, limit, machines } = input as {
+          shelf: Shelf;
+          limit?: number;
+          machines?: boolean;
+        };
         need();
         // Another revision, not only a higher one: keeper's service may have started anew.
-        if (revision !== Number(input.revision)) return page(shelf, "0", limit);
+        if (revision !== Number(input.revision)) return page(shelf, "0", limit, machines);
         return new Promise((resolve, reject) => {
           const wake = () => {
             clearTimeout(timer);
             waiting.delete(wake);
             // Switched off meanwhile, the wait ends with that.
             try {
-              resolve(page(shelf, "0", limit));
+              resolve(page(shelf, "0", limit, machines));
             } catch (error: unknown) {
               reject(error);
             }
@@ -831,6 +943,7 @@ export function companionFake(
         return status();
       case "companion.disconnect":
         reason = "not_connected";
+        othersOn = false;
         return status();
       case "companion.keep": {
         // What was chosen can be taken back whatever the server does, with the switch off too; a yes
@@ -863,6 +976,7 @@ export function companionFake(
       }
       case "companion.save": {
         need();
+        onlyHere(input.environmentId as string | undefined);
         const saved = "keeper://d/harbor/path/60-sessions/active/harbor-plan/conversations/now.md";
         rows = rows.map((row) => (row.id === input.threadId ? { ...row, saved } : row));
         moved();

@@ -125,22 +125,51 @@ fn a_refused_host_is_not_asked_about_again_at_once() {
     assert!(!refused.holds("example.com", start + Duration::from_secs(61)));
 }
 
-/// After a no to what the page asked by itself every host waits, unless the
-/// person clicked something in it; after a no to a click only that host does.
+/// After a no every host waits, unless the person clicked something in the page
+/// since: each click brings one question, and the host they said no to none.
 #[test]
-fn a_page_that_asks_by_itself_is_not_asked_for_with_another_host() {
-    let (start, soon) = (Instant::now(), Duration::from_secs(1));
+fn after_a_no_each_click_brings_one_question() {
+    let start = Instant::now();
+    let soon = start + Duration::from_secs(1);
     let mut refused = Refused::default();
-    refused.said_no("example.com".to_owned(), false, start);
-    assert!(refused.waits("example.com", true, start + soon));
-    assert!(refused.waits("example.org", false, start + soon));
-    assert!(!refused.waits("example.org", true, start + soon));
-    assert!(!refused.waits("example.org", false, start + Duration::from_secs(61)));
+    assert!(!refused.waits("example.com", None, start), "the first one");
+    refused.asks(None, start);
+    refused.said_no("example.com".to_owned(), start);
+    assert!(
+        refused.waits("example.org", None, soon),
+        "by the page itself"
+    );
+    assert!(refused.waits("example.com", Some("c1"), soon));
+    assert!(!refused.waits("example.org", Some("c1"), soon));
 
-    let mut refused = Refused::default();
-    refused.said_no("example.com".to_owned(), true, start);
-    assert!(refused.waits("example.com", true, start + soon));
-    assert!(!refused.waits("example.org", false, start + soon));
+    refused.asks(Some("c1"), soon);
+    assert!(
+        refused.waits("example.net", Some("c1"), soon),
+        "the same click"
+    );
+    refused.said_no("example.org".to_owned(), soon);
+    assert!(refused.waits("example.net", Some("c1"), soon));
+    assert!(refused.waits("example.net", None, soon));
+    assert!(!refused.waits("example.net", Some("c2"), soon), "a new one");
+    let later = start + Duration::from_secs(62);
+    assert!(!refused.waits("example.org", None, later), "not for ever");
+
+    // After Yes (no refusal recorded), the same click still cannot ask again.
+    let mut accepted = Refused::default();
+    assert!(!accepted.waits("example.com", Some("c1"), start));
+    accepted.asks(Some("c1"), start);
+    assert!(
+        accepted.waits("example.org", Some("c1"), soon),
+        "same click after Yes"
+    );
+    assert!(
+        accepted.waits("example.com", Some("c1"), soon),
+        "same click and host after Yes"
+    );
+    assert!(
+        !accepted.waits("example.org", Some("c2"), soon),
+        "a new click after Yes"
+    );
 }
 
 /// keeper's own page is in `inside_linux.rs` alone, which runs one script in it,

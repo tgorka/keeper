@@ -1,0 +1,36 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "1",
+      "tag": "peerLinks.subscribeThread",
+      "payload": {
+        "environmentId": "30000000-0000-4000-8000-00000000000b",
+        "threadId": "__keeper_workflow_probe__"
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "1",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Fail",
+            "error": {
+              "_tag": "PeerLinkThreadReadError",
+              "reason": "thread_not_found",
+              "label": "birch",
+              "message": "That thread is no longer on birch."
+            }
+          }
+        ]
+      }
+    }
+  }
+]

@@ -578,9 +578,15 @@ impl WireHost for GraphWireHost {
             Addressed::Domain(domain) => self
                 .source(domain)
                 .map(|source| self.door.names(&domain.server, source, input, changes)),
-            Addressed::Vault(vault) => self.of_vault(vault, |server, source, drive| {
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, drive| {
                 self.door.names_note(server, source, drive, input)
-            }),
+            }) {
+                Some(result) => Some(result),
+                None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
+                    return false;
+                }
+                None => None,
+            },
         };
         match named {
             Some(Ok(named)) => named,
@@ -597,9 +603,16 @@ impl WireHost for GraphWireHost {
             Addressed::Domain(domain) => self
                 .source(domain)
                 .map(|source| self.door.without(&domain.server, source, answer)),
-            Addressed::Vault(vault) => self.of_vault(vault, |server, source, drive| {
-                self.door.without_notes(server, source, drive, answer)
-            }),
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, drive| {
+                self.door
+                    .without_notes(server, source, drive, answer.clone())
+            }) {
+                Some(result) => Some(result),
+                None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
+                    return Some(answer);
+                }
+                None => None,
+            },
         };
         told?.unwrap_or_else(|error| {
             tracing::warn!(%error, "whether an answer says something private is not known");

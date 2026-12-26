@@ -96,9 +96,11 @@ impl SessionScaffold {
         self.created.push(dir);
     }
 
-    /// The session exists and is the caller's problem now — keep everything.
-    pub fn commit(&mut self) {
+    /// The session exists and is the caller's problem now — keep everything. What was
+    /// made for it, in the order it was made.
+    pub fn commit(&mut self) -> Vec<PathBuf> {
         self.committed = true;
+        std::mem::take(&mut self.created)
     }
 }
 
@@ -207,10 +209,10 @@ where
         let folder = session_folder_path(root, &relative);
         let mut scaffold = SessionScaffold::new();
         create_session_intermediates(root, &relative, &mut scaffold)?;
-        let reservation = LiveFolderReservation::reserve(reserved, folder.clone());
+        let mut reservation = LiveFolderReservation::reserve(reserved, folder.clone());
         match make(folder.clone()) {
             Ok(manifest) => {
-                scaffold.commit();
+                reservation.made_above = scaffold.commit();
                 return Ok((manifest, folder, reservation));
             }
             // That ordinal is taken. Drop the reservation, let the scaffold
@@ -999,7 +1001,7 @@ pub(crate) mod tests {
         .expect("create session folder + manifest");
         std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
         manifest.reconcile_from_dir().expect("reconcile");
-        manifest.set_status(status);
+        manifest.status = status;
         manifest.write().expect("write manifest");
         folder
     }
@@ -1748,7 +1750,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
         manifest.reconcile_from_dir().expect("reconcile");
         manifest.retitle(title.map(str::to_owned));
-        manifest.set_status(ManifestStatus::Finalized);
+        manifest.status = ManifestStatus::Finalized;
         manifest.write().expect("write manifest");
         folder
     }

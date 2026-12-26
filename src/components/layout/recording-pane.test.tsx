@@ -284,7 +284,7 @@ beforeEach(async () => {
   mockOpenSettings.mockReset();
   mockOpenSettings.mockResolvedValue(undefined);
   mockStart.mockReset();
-  mockStart.mockResolvedValue(RECORDING_STATUS);
+  mockStart.mockResolvedValue({ ...RECORDING_STATUS, sessionId: "a-session", linked: false });
   mockStop.mockReset();
   mockStop.mockResolvedValue(undefined);
   mockStatus.mockReset();
@@ -1083,7 +1083,7 @@ describe("RecordingPane", () => {
     fireEvent.click(startButton);
 
     const restart = await screen.findByRole("button", { name: BANNER_RESTART_LABEL });
-    mockStart.mockResolvedValue(RECORDING_STATUS);
+    mockStart.mockResolvedValue({ ...RECORDING_STATUS, sessionId: "a-session", linked: false });
     // Keep the 1 s poll on the live snapshot too, so the fresh session stays
     // rendered while the assertions below run.
     mockStatus.mockResolvedValue(RECORDING_STATUS);

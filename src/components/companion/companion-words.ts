@@ -16,6 +16,10 @@ export const COMPANION_TELL = "Tell me when an agent needs me";
 export const COMPANION_TELL_NOTE =
   "A notice on this computer says which conversation waits, never what is asked. You answer in the conversation. Do Not Disturb keeps it quiet.";
 export const COMPANION_TELL_FAILED = "That setting was not changed.";
+export const COMPANION_MACHINES = "Show conversations of my other machines";
+/** What the person says yes to: what is read, of whom, and how it is taken back. */
+export const COMPANION_MACHINES_NOTE =
+  "keeper then asks T3 Code on this computer for the active conversations of the machines you linked there: titles, projects and what they wait for, never what is written in them. It asks no other machine itself and changes nothing there. T3 Code lists this access as “keeper list”; switching this off gives it back. A link in use does not run out.";
 export const COMPANION_OFF =
   "While this is off, keeper reads nothing of T3 Code and shows nothing of it.";
 export const COMPANION_LOOKING = "Looking for T3 Code on this computer.";

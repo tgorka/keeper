@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import { resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { requestedPlaceStore, requestRiverPlace } from "@/lib/places/requested-place";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
@@ -329,6 +330,24 @@ describe("the way off an open file", () => {
       expect(river(), what).toBe(RIVER_IDS.y2026);
       expect(box(), what).toHaveTextContent("Mine.");
     }
+  });
+
+  it("says to who asked for a place that the person stayed with the text", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    act(() => requestRiverPlace("notifications"));
+    const { seq } = requestedPlaceStore.getState();
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq });
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(requestedPlaceStore.getState().seq).toBe(seq + 1));
+    expect(room()).toBe("stone");
+    // Another way pressed while it is asked takes the place of the first, which nobody goes any more.
+    act(() => requestRiverPlace("notifications"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(back());
+    await waitFor(() => expect(requestedPlaceStore.getState().seq).toBe(seq + 3));
   });
 
   it("takes the way that was pressed last, once the text is let go", async () => {

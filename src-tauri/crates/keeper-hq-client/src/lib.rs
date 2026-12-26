@@ -738,8 +738,7 @@ impl Hq {
         let server = inner.server.as_ref()?;
         let pairing = inner.pairing.as_ref()?;
         let data_dir = self.platform.data_dir().ok()?;
-        let state_dir = databases::replica(&data_dir, server, database, &pairing.actor_id)
-            .with_extension("files");
+        let state_dir = databases::files_state(&data_dir, server, database, &pairing.actor_id);
         Some((server.as_str().to_owned(), state_dir))
     }
 
@@ -779,8 +778,7 @@ impl Hq {
             .iter()
             .find(|db| (db.linked || unlinked) && db.name == database)?;
         let data_dir = self.platform.data_dir().ok()?;
-        let state_dir = databases::replica(&data_dir, server, database, &pairing.actor_id)
-            .with_extension("files");
+        let state_dir = databases::files_state(&data_dir, server, database, &pairing.actor_id);
         Some(DomainLink {
             source: Source {
                 database: db.name.clone(),
@@ -967,8 +965,12 @@ impl Hq {
     /// Follow the effective settings: the view preferences (a settings file
     /// or another device may have switched them) and the server — a no-op
     /// when it still names what this service runs, a restart otherwise.
+    /// Nothing once this service was stopped: [`Hq::start`] alone begins again.
     pub async fn reconcile(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.reread_view_prefs();
         let stored = keeper_core::registry::get_agents_server_url(&self.data_dir()?)?;
         let wanted = stored.as_deref().map(ServerUrl::parse);
@@ -1595,8 +1597,7 @@ impl Hq {
             // device's rows; pinned files stay in their folders (119.1,
             // DF/AD-13). The search index goes with it, as the text of the
             // same files is in it (JS/AD-2).
-            let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
-                .with_extension("files");
+            let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
             let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
             let (server_name, domain) = (server.as_str().to_owned(), name.clone());
             let left_files = tokio::task::spawn_blocking(move || {
@@ -1634,8 +1635,7 @@ impl Hq {
                 if !authorization.open.iter().any(|open| open == name) {
                     continue;
                 }
-                let state_dir = databases::replica(&data_dir, &server, name, &pairing.actor_id)
-                    .with_extension("files");
+                let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
                 let (server_name, domain) = (server.as_str().to_owned(), name.clone());
                 let cleared = tokio::task::spawn_blocking(move || {
                     keeper_files::local::clear_left(

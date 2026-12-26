@@ -87,7 +87,7 @@ impl keeper_core_adapter::notes::Shut for NotesDoor {
     fn left_out(&self, vault: &str, notes: &[&str]) -> Result<HashSet<String>, String> {
         // The window `keeperd` serves holds no domain. Every caller comes through
         // `keeperd` then, whose host looks the answer through by these rows.
-        if self.sources.is_empty() {
+        if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
             return Ok(HashSet::new());
         }
         let (source, drive) = drive_of_vault(&self.server, &self.sources, vault)

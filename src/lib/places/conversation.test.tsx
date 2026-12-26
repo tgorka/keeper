@@ -225,4 +225,35 @@ describe("the feed", () => {
     );
     river.remove();
   });
+
+  it("looks for the river only until it is there, then at what holds it", async () => {
+    const river = (width: number) => {
+      const plane = document.createElement("div");
+      plane.className = "journey-plane";
+      Object.defineProperties(plane, {
+        clientWidth: { value: width },
+        clientHeight: { value: 910 },
+      });
+      return plane;
+    };
+    const held = document.createElement("main");
+    held.append(river(1368));
+    document.body.append(held);
+    const watch = vi.spyOn(MutationObserver.prototype, "observe");
+    const { unmount } = render(<ConversationPlace />);
+    const width = () => companionInsideStore.getState().river?.width;
+    expect(width()).toBe(1368);
+    expect(watch.mock.calls.filter(([, how]) => how?.subtree && how.childList)).toEqual([]);
+    expect(watch).toHaveBeenLastCalledWith(held, { childList: true, subtree: false });
+    // Made anew in the same place, also after it was gone for a moment.
+    held.replaceChildren(river(1200));
+    await waitFor(() => expect(width()).toBe(1200));
+    held.replaceChildren();
+    await act(async () => {});
+    held.replaceChildren(river(1000));
+    await waitFor(() => expect(width()).toBe(1000));
+    unmount();
+    held.remove();
+    watch.mockRestore();
+  });
 });

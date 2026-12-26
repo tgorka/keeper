@@ -426,6 +426,7 @@ async fn a_saved_conversation_is_clean_and_reads_as_keepers_own() {
             drives,
         });
         let save = SaveInput {
+            environment_id: None,
             thread_id: row.id.clone(),
         };
         history::save(&companion, save).await.expect("saved");

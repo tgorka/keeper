@@ -306,7 +306,7 @@ impl Follow {
 /// Resolves once `said` was said again since it was last read: that the person
 /// connected or disconnected, or that the companion was found well. It stays
 /// there until it is read, however far behind the notices are.
-async fn changed_in<T>(said: &mut watch::Receiver<T>) {
+pub(super) async fn changed_in<T>(said: &mut watch::Receiver<T>) {
     if said.changed().await.is_err() {
         // The module's state is gone, and the run with it.
         std::future::pending::<()>().await;
