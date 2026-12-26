@@ -2151,8 +2151,8 @@ impl SessionManifest {
 /// is `{yyyy}/{mm}/{dd}/…`) and far short of a tree worth crawling.
 pub use keeper_core::error::RECORDING_RECOVERY_MAX_DEPTH as RECOVERY_MAX_DEPTH;
 
-/// How many directories one recovery walk examines before it stops and returns
-/// what it has already found.
+/// How many directories that are NOT recordings one recovery walk examines
+/// before it stops and returns what it has already found.
 ///
 /// Depth bounds how *deep* a walk goes, never how *wide*: eight levels of a
 /// destination root that happens to be a Photos library, an iCloud Drive, or a
@@ -2164,9 +2164,58 @@ pub use keeper_core::error::RECORDING_RECOVERY_MAX_DEPTH as RECOVERY_MAX_DEPTH;
 ///
 /// Tripping it is not an error: the walk logs once and returns the sessions it
 /// found, which is strictly better than the nothing an aborted pass would
-/// return. Four thousand directories is far more than a recordings root
-/// accumulates in years of use, and a fraction of a second of `stat` calls.
+/// return. Four thousand directories that hold no recording is far more than a
+/// recordings root nests them in, and a fraction of a second of `stat` calls.
+///
+/// **A recording spends nothing.** A folder whose `manifest.json` loads, or
+/// that holds a finished recording from elsewhere, is what the walk is for, and
+/// a device worn all day adds some thirty of them daily: counted, they would
+/// use the budget up within months, and the recordings left out would be the
+/// newest ones.
 pub const RECOVERY_MAX_VISITS: usize = 4096;
+
+/// How many directories of any kind, recordings with them, one walk examines at
+/// most: sixteen times [`RECOVERY_MAX_VISITS`], some five years of a device
+/// worn all day. It keeps the walk on the Record click bounded whatever a root
+/// holds.
+pub const RECOVERY_MAX_FOLDERS: usize = 65_536;
+
+/// What one walk over a recordings root may still examine, for every walk alike:
+/// this module's, the archive's rebuild and the recorder's scan.
+pub struct WalkBudget {
+    folders: usize,
+    visits: usize,
+}
+
+impl WalkBudget {
+    /// A walk that may examine `visits` directories that are no recording.
+    pub fn new(visits: usize) -> Self {
+        Self {
+            folders: RECOVERY_MAX_FOLDERS,
+            visits,
+        }
+    }
+
+    /// Spends one directory of any kind, before anything of it is read.
+    /// `false`: the walk is over.
+    #[must_use]
+    pub fn folder(&mut self) -> bool {
+        spend(&mut self.folders)
+    }
+
+    /// Spends one directory that turned out to be no recording, before it is
+    /// walked. `false`: the walk is over.
+    #[must_use]
+    pub fn visit(&mut self) -> bool {
+        spend(&mut self.visits)
+    }
+}
+
+fn spend(left: &mut usize) -> bool {
+    let some = *left > 0;
+    *left = left.saturating_sub(1);
+    some
+}
 
 /// Scan `base_dir` for crash-orphaned sessions and recover each one (Story
 /// 17.3, FR-73, AD-37; nested since Story 40.3) — a platform-free,
@@ -2183,10 +2232,11 @@ pub const RECOVERY_MAX_VISITS: usize = 4096;
 /// - **Depth.** At most [`RECOVERY_MAX_DEPTH`] components below `base_dir`; a
 ///   directory at the cap is examined but never descended into, so the pass
 ///   costs a bounded number of `read_dir` calls on a root the user chose.
-/// - **Visits.** At most [`RECOVERY_MAX_VISITS`] directories examined in one
-///   pass; the budget bounds a root that is *wide* rather than deep, which
-///   depth alone cannot. Tripping it logs once at `warn` and returns the
-///   sessions found so far — a truncated salvage, never a failed one.
+/// - **Visits.** At most [`RECOVERY_MAX_VISITS`] directories that are no
+///   recording examined in one pass; the budget bounds a root that is *wide*
+///   rather than deep, which depth alone cannot. Tripping it logs once at
+///   `warn` and returns the sessions found so far — a truncated salvage, never
+///   a failed one. [`RECOVERY_MAX_FOLDERS`] is the ceiling over all of them.
 /// - **A session is a directory whose manifest LOADS.** The `manifest.json`
 ///   probe only nominates a candidate; [`SessionManifest::load`] decides. On a
 ///   load the directory IS the session: it is salvaged and never walked, so a
@@ -2194,7 +2244,9 @@ pub const RECOVERY_MAX_VISITS: usize = 4096;
 ///   On a failure — a truncated write, a hand-edited file, a stray
 ///   `manifest.json` in a year folder — it is logged and walked like any
 ///   ordinary directory, because a file that is not a manifest must never hide
-///   every real session beneath it from salvage.
+///   every real session beneath it from salvage. A finished recording from
+///   elsewhere ([`outside::read`]) is a recording too: nothing in it was
+///   captured here, so there is nothing to salvage and nothing to walk.
 /// - **Symlinks.** Skipped via the `DirEntry` file type, which does not follow
 ///   them (unlike an `is_dir()`-style probe). Recovery must never rewrite a
 ///   manifest outside the destination tree — and, walking recursively now, must
@@ -2254,10 +2306,9 @@ fn recover_orphaned_sessions_within(
     max_visits: usize,
 ) -> Vec<PathBuf> {
     let mut recovered = Vec::new();
-    // Directories examined so far, against `max_visits`. Depth bounds a deep
-    // root; this bounds a wide one — the two guards are independent, and a
-    // Photos library trips only this one.
-    let mut visits = 0usize;
+    // Depth bounds a deep root; this bounds a wide one — the two guards are
+    // independent, and a Photos library trips only this one.
+    let mut budget = WalkBudget::new(max_visits);
     // An explicit worklist of (directory, its depth below `base_dir`) rather
     // than recursion: the depth rides along with each directory, and a deep
     // hand-made tree costs heap, never stack.
@@ -2308,21 +2359,14 @@ fn recover_orphaned_sessions_within(
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            // The budget is spent on directories, and spent BEFORE the manifest
-            // probe: the probe is one of the `stat` calls it exists to bound.
-            // Tripping it truncates the pass rather than failing it — the
-            // sessions already salvaged are salvaged, and the warn names the
-            // budget (never a path: core messages carry none) so the log says
-            // which number to raise.
-            if visits == max_visits {
+            if !budget.folder() {
                 tracing::warn!(
-                    budget = max_visits,
+                    budget = RECOVERY_MAX_FOLDERS,
                     recovered = recovered.len(),
-                    "recovery: stopping the walk at its visit budget; returning the sessions found so far"
+                    "recovery: stopping the walk at its folder ceiling; returning the sessions found so far"
                 );
                 break 'walk;
             }
-            visits += 1;
             let folder = entry.path();
             // A `manifest.json` only NOMINATES a session; the load decides. A
             // truncated write, a hand-edited file, or a stray manifest dropped
@@ -2348,9 +2392,25 @@ fn recover_orphaned_sessions_within(
                         );
                     }
                 }
+            } else if matches!(outside::read(&folder), Ok(Some(_))) {
+                // Finished elsewhere: nothing to salvage, nothing below it.
+                continue;
             }
-            // Not a session: descend, unless its children would sit past the
-            // depth cap.
+            // Not a recording, so it spends the budget: probing it and reading
+            // it are the calls the budget exists to bound. Tripping it
+            // truncates the pass rather than failing it — the sessions already
+            // salvaged are salvaged, and the warn names the budget (never a
+            // path: core messages carry none) so the log says which number to
+            // raise.
+            if !budget.visit() {
+                tracing::warn!(
+                    budget = max_visits,
+                    recovered = recovered.len(),
+                    "recovery: stopping the walk at its visit budget; returning the sessions found so far"
+                );
+                break 'walk;
+            }
+            // Descend, unless its children would sit past the depth cap.
             if depth + 1 < RECOVERY_MAX_DEPTH {
                 pending.push((folder, depth + 1));
             }
@@ -7336,19 +7396,64 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_spends_nothing_of_the_visit_budget() {
+        let base = fresh_temp_dir("recover-many");
+        let elsewhere = |name: &str| {
+            let folder = base.join(name);
+            std::fs::create_dir_all(folder.join("inside")).expect("folder");
+            std::fs::write(folder.join("audio.mp3"), b"sound").expect("audio");
+            let document = serde_json::json!({
+                "schema": "keeper.recording.v1", "source": "omi", "source_id": name, "revision": 1,
+                "audio": "audio.mp3", "recorded_at": "2026-12-24T14:02:36-08:00",
+                "ended_at": "2026-12-24T14:08:48-08:00", "duration_ms": 372_000,
+                "time_quality": "good", "device": { "name": "Omi" }, "overlaps": []
+            });
+            std::fs::write(folder.join("recording.json"), document.to_string()).expect("document");
+            assert!(matches!(outside::read(&folder), Ok(Some(_))), "{name}");
+        };
+        for index in 0..5 {
+            stale_session(
+                &base,
+                &format!("2026/finished {index}"),
+                ManifestStatus::Finalized,
+                1,
+            );
+            elsewhere(&format!("2026/elsewhere {index}"));
+        }
+        let crashed = stale_session(&base, "2026/crashed", ManifestStatus::Recording, 1);
+
+        // The year's folder is the only directory here that is no recording.
+        assert_eq!(
+            recover_orphaned_sessions_within(&base, &no_folder_is_active, 1),
+            vec![crashed]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_walk_ends_at_its_ceiling_whatever_the_folders_are() {
+        let mut budget = WalkBudget::new(1);
+        assert!(budget.visit());
+        assert!(!budget.visit(), "one that is no recording was granted");
+        assert!((0..RECOVERY_MAX_FOLDERS).all(|_| budget.folder()));
+        assert!(!budget.folder());
+        assert!(!budget.folder(), "and it stays over");
+    }
+
+    #[test]
     fn recover_stops_at_the_visit_budget_and_returns_what_it_found() {
         let base = fresh_temp_dir("recover-visits");
         // A destination root that turned out to be wide rather than deep — the
         // Photos library the visit budget exists for. One session sits in the
         // root itself and is therefore examined in the first `read_dir` pass,
-        // whatever order the filesystem lists it in; forty more sit one level
+        // whatever order the filesystem lists it in; forty more sit two levels
         // down, where a truncated walk never reaches them.
         let early = stale_session(&base, "keeper-rec early", ManifestStatus::Recording, 1);
         let buried: Vec<_> = (0..40)
             .map(|index| {
                 stale_session(
                     &base,
-                    &format!("wide-{index:04}/keeper-rec buried"),
+                    &format!("wide-{index:04}/deep/keeper-rec buried"),
                     ManifestStatus::Recording,
                     1,
                 )
@@ -7358,9 +7463,10 @@ mod tests {
         // The real [`RECOVERY_MAX_VISITS`] would need a fixture of four
         // thousand directories to exercise, so the budget's behaviour is proven
         // through the private entry point the public one delegates to, with a
-        // budget of exactly the root's forty-one entries: everything in the
-        // root is examined, and the walk stops before descending anywhere.
-        let recovered = recover_orphaned_sessions_within(&base, &no_folder_is_active, 41);
+        // budget of exactly the root's forty directories that are no session:
+        // everything in the root is examined, and the walk stops at the first
+        // directory below it.
+        let recovered = recover_orphaned_sessions_within(&base, &no_folder_is_active, 40);
         assert_eq!(
             recovered,
             vec![early.clone()],

@@ -108,10 +108,11 @@ for package in ['keeper-core', 'keeper-notes', 'keeper-agents', 'keeper-recordin
 for target in ['aarch64-apple-ios', 'aarch64-linux-android']:
     for package in ['keeper', 'keeper-core', 'keeper-notes', 'keeper-agents', 'keeper-recordings', 'keeper-sessions', 'keeper-document', 'keeper-oidc', 'keeper-telemetry', 'keeper-hq-client', 'keeper-recorder', 'keeper-matrix', 'keeper-agent', 'keeper-nse', 'keeper-graph', 'keeper-graph-protocol']:
         reject_tree(package, r'(keeper-graph-query|keeper-cli|graphqlite.*|cap|landlock|seccompiler)', target)
-    # The graph client is its own crate: no mobile closure of the shell gains it. This is
-    # stricter than invariant 5 (which forbids only `human-reads` outside keeper-cli): a story
-    # that later links the graph client into the mobile shell must amend this rule knowingly.
-    for package in ['keeper', 'keeper-core', 'keeper-notes', 'keeper-agents', 'keeper-recordings', 'keeper-sessions', 'keeper-document', 'keeper-oidc', 'keeper-telemetry', 'keeper-hq-client', 'keeper-recorder', 'keeper-matrix', 'keeper-agent', 'keeper-nse']:
+    # The graph client is its own crate. On a phone the app alone links it, through keeper-daemon, for the
+    # map it reads there (D-116): what binds it is `GraphMap`, which declares no operation that changes the
+    # graph. No other mobile closure gains it, the notification extension's least of all. This is stricter
+    # than invariant 5 (which forbids only `human-reads` outside keeper-cli, on every target).
+    for package in ['keeper-core', 'keeper-notes', 'keeper-agents', 'keeper-recordings', 'keeper-sessions', 'keeper-document', 'keeper-oidc', 'keeper-telemetry', 'keeper-hq-client', 'keeper-recorder', 'keeper-matrix', 'keeper-agent', 'keeper-nse']:
         reject_tree(package, r'keeper-graph', target)
     reject_tree('keeper-graph-query', r'(rusqlite|libsqlite3-sys|cap|nix|rustix|landlock|seccompiler)', target)
 

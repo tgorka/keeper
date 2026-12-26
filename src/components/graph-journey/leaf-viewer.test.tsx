@@ -8,6 +8,10 @@
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  MEDIA_BLOCK_NO_DRIVE,
+  type MediaBlockMountArgs,
+} from "@/components/notes/editor/media-block";
 import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
 import {
   MEDIA_VIEWER_ELEMENT_TESTID,
@@ -29,6 +33,7 @@ import {
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
+import { MayChange } from "@/lib/viewers/may-change";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
 import {
   leafEntryId,
@@ -69,6 +74,15 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   settingsPublication: vi.fn(async () => null),
   settingsPublish: vi.fn(async () => null),
   journeyHoldClose: vi.fn(async () => {}),
+}));
+
+/** The drive each media block's panel was given; the panel itself has tests of its own. */
+const mediaDrives = vi.hoisted((): string[] => []);
+vi.mock("@/components/notes/editor/media-block-host", () => ({
+  mountMediaBlock: (_: HTMLElement, args: MediaBlockMountArgs) => {
+    mediaDrives.push(args.profileId);
+    return { unmount: () => {}, update: () => {} };
+  },
 }));
 
 const views: ViewNode[] = [];
@@ -112,18 +126,26 @@ function rowNode(id: string): GraphRiverNodeVm {
 
 function open(
   id: string,
-  handlers: { onClose?: () => void; onJump?: () => void; standalone?: boolean } = {},
+  handlers: {
+    onClose?: () => void;
+    onJump?: () => void;
+    standalone?: boolean;
+    /** On a map that is only read. */
+    fixed?: boolean;
+  } = {},
 ) {
   const frame = year();
   return render(
-    <LeafViewer
-      domain={RIVER_DOMAIN}
-      node={rowNode(id)}
-      path={frame.path}
-      onClose={handlers.onClose ?? (() => {})}
-      onJump={handlers.onJump ?? (() => {})}
-      standalone={handlers.standalone}
-    />,
+    <MayChange value={handlers.fixed !== true}>
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode(id)}
+        path={frame.path}
+        onClose={handlers.onClose ?? (() => {})}
+        onJump={handlers.onJump ?? (() => {})}
+        standalone={handlers.standalone}
+      />
+    </MayChange>,
   );
 }
 
@@ -215,6 +237,51 @@ describe("which viewer (E02-REQ-33)", () => {
     ]);
     expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
     expect(filesReadonlyText).toHaveBeenCalledWith("tgdrive", leafEntryId("f-2026-0"));
+  });
+
+  it("only shows the file where nothing may be changed: a phone's and a tablet's map (D-116)", async () => {
+    const calls: string[] = [];
+    const client = {
+      async call(operation: string, input: unknown) {
+        calls.push(operation);
+        if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+        throw new Error(`unexpected ${operation}`);
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    render(
+      <MayChange value={false}>
+        <LeafViewer
+          domain={RIVER_DOMAIN}
+          node={rowNode("f-2026-0")}
+          path={year().path}
+          onClose={() => {}}
+          onJump={() => {}}
+        />
+      </MayChange>,
+    );
+    fireEvent.click(await within(dialog()).findByRole("tab", { name: "Source" }));
+    for (const name of ["Save", "Rename file", "Delete file"]) {
+      expect(within(dialog()).queryByRole("button", { name }), name).toBeNull();
+    }
+    // The editor comes a moment after its tab; then it is there to read alone.
+    await waitFor(() => expect(dialog().querySelector(".cm-content")).not.toBeNull(), {
+      timeout: 8000,
+    });
+    expect(dialog().querySelector('[contenteditable="true"]')).toBeNull();
+    for (const name of [/^Comment on selection/, /^Comments/]) {
+      expect(within(dialog()).queryByRole("button", { name }), String(name)).toBeNull();
+    }
+    // It joins no live editing either: only its node was asked for.
+    expect(new Set(calls)).toEqual(new Set(["graph.view_node"]));
+
+    fireEvent.contextMenu(within(dialog()).getByTestId("journey-viewer-body"));
+    expect(await screen.findByRole("menuitem", { name: "Reload file" })).toBeInTheDocument();
+    for (const name of ["Save changes", "Rename…", "Delete…"]) {
+      expect(screen.queryByRole("menuitem", { name }), name).toBeNull();
+    }
   });
 
   it("saves edited Markdown via files.put and guards unsaved changes on close", async () => {
@@ -400,6 +467,42 @@ describe("which viewer (E02-REQ-33)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("resolves a media block in the file's own drive where its player may stand, and nowhere else", async () => {
+    const text = '# A meeting\n\n```keeper-media\nsession = "S1"\n```\n';
+    const meta = { name: "a.md", media_type: null, size_bytes: 9, fetched: false };
+    const see = async (driveId: string | null, playsMedia: boolean) => {
+      mediaDrives.length = 0;
+      vi.mocked(filesReadonlyText).mockResolvedValue({ text } as never);
+      vi.mocked(filesReadonlyGet).mockResolvedValue({ ...meta, drive_id: driveId });
+      const seen = render(
+        <LeafViewer
+          domain={RIVER_DOMAIN}
+          node={rowNode("f-2026-0")}
+          path={year().path}
+          onClose={() => {}}
+          onJump={() => {}}
+          playsMedia={playsMedia}
+        />,
+      );
+      // The view chosen last is remembered, and the source draws no block.
+      fireEvent.click(await screen.findByRole("tab", { name: "Preview" }));
+      return seen;
+    };
+    const first = await see("files-1", true);
+    await waitFor(() => expect(mediaDrives).toEqual(["files-1"]));
+    first.unmount();
+    // A window of its own may not ask, and a drive with no folder here has nothing to ask about.
+    for (const [drive, plays] of [
+      ["files-1", false],
+      [null, true],
+    ] as const) {
+      const one = await see(drive, plays);
+      expect(await screen.findByText(MEDIA_BLOCK_NO_DRIVE)).toBeInTheDocument();
+      expect(mediaDrives).toEqual([]);
+      one.unmount();
+    }
+  });
+
   it("renders HTML through the inert allowlist: no script, no iframe, no request", async () => {
     const { container } = open("f-2026-1");
     const host = await waitFor(() => {
@@ -456,6 +559,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: "image/png",
       size_bytes: 24576,
       fetched: true,
+      drive_id: null,
     });
 
     render(
@@ -488,6 +592,13 @@ describe("which viewer (E02-REQ-33)", () => {
           resolveDownload = resolve;
         }),
     );
+    // A body that is not here is refused at once, before the server is asked.
+    vi.mocked(filesReadonlyText).mockRejectedValueOnce({
+      code: "UNAVAILABLE",
+      reason: "not_cached",
+      message: "This file is not on this device yet.",
+      retryable: true,
+    });
 
     render(
       <LeafViewer
@@ -508,6 +619,39 @@ describe("which viewer (E02-REQ-33)", () => {
       resolveDownload?.(undefined);
     });
     expect(await screen.findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+  });
+
+  it("says nothing of a download while the server is asked about a file that is here", async () => {
+    let answer: ((value: undefined) => void) | undefined;
+    vi.mocked(filesReadonlyGet).mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    open("f-2026-0");
+    const loading = await screen.findByTestId("journey-viewer-loading");
+    // Both questions are out at once: the text does not wait for the first answer.
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledOnce());
+    expect(loading).toHaveAttribute("data-phase", "resolving");
+    expect(loading).not.toHaveTextContent(/Downloading/);
+    act(() => answer?.(undefined));
+    expect(await screen.findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+    expect(filesReadonlyText).toHaveBeenCalledOnce();
+  });
+
+  it("reads the text again when the file was brought or mended just now", async () => {
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "harbor.md",
+      media_type: "text/markdown",
+      size_bytes: 9,
+      fetched: true,
+      drive_id: null,
+    });
+    vi.mocked(filesReadonlyText)
+      .mockResolvedValueOnce({ text: "old bytes", truncated: false })
+      .mockResolvedValueOnce({ text: "new bytes", truncated: false });
+    open("f-2026-0");
+    await waitFor(() =>
+      expect(screen.getByTestId("journey-viewer-body")).toHaveTextContent("new bytes"),
+    );
   });
 
   it("shows TOML as text, with no rendered view", async () => {
@@ -536,6 +680,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: 24,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: "fn main() {}\n",
@@ -589,6 +734,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: 12,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: "<p>literal</p>",
@@ -630,6 +776,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: body.length,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: body,
@@ -670,6 +817,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: "application/zip",
       size_bytes: 512,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockRejectedValueOnce({
       code: "INVALID_ARGUMENT",
@@ -736,12 +884,14 @@ describe("what a leaf cannot show (E02-REQ-33)", () => {
   });
 
   it("says a text read that failed otherwise, with Retry", async () => {
-    vi.mocked(filesReadonlyText).mockRejectedValueOnce({
+    const refusal = {
       code: "UNAVAILABLE",
       reason: "not_cached",
       message: "keeper could not read this file on this device.",
       retryable: true,
-    });
+    };
+    // Not here before it was brought, and not after either.
+    vi.mocked(filesReadonlyText).mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
     open("f-2026-3");
     expect(
       await screen.findByText("keeper could not read this file on this device."),
@@ -901,6 +1051,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: null,
       size_bytes: 120,
       fetched: false,
+      drive_id: null,
     });
     render(
       <LeafViewer
@@ -933,6 +1084,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
@@ -952,6 +1104,48 @@ describe("what the viewer offers when it cannot show a file", () => {
     // The page saves by itself: the viewer around it offers no Save of a text.
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
+  it.each([
+    "Tuesday.page.html",
+    "South ridge.html",
+  ])("shows the page of Keeperbook in %s and writes nothing in it where the map is only read", async (name) => {
+    const calls: string[] = [];
+    const client = {
+      async call(operation: string, input: unknown) {
+        calls.push(operation);
+        if (operation !== "graph.view_node") {
+          throw { code: "NOT_FOUND", reason: "unknown_operation", message: "", retryable: false };
+        }
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-page", format: "html" } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValue({
+      name,
+      media_type: "text/html",
+      size_bytes: 900,
+      fetched: false,
+      drive_id: null,
+    });
+    vi.mocked(filesReadonlyText).mockResolvedValue({
+      text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
+      truncated: false,
+    });
+    open("f-2026-0", { fixed: true });
+    expect(await screen.findByText(/Words of the page/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Rename page/ })).toBeDisabled();
+    for (const tool of ["Eraser", "Text"]) {
+      expect(screen.getByRole("button", { name: tool })).toBeDisabled();
+    }
+    // A new page would lie beside this one, and be written in.
+    fireEvent.click(screen.getAllByRole("button", { name: /^More/ })[0]);
+    expect(await screen.findByRole("button", { name: "Page contents" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+    expect(calls.filter((one) => /put|edit|join|write|save/.test(one))).toEqual([]);
+  });
+
   it("opens a page that a rename left as plain HTML as the page its text says it is", async () => {
     const client = {
       async call(operation: string, input: unknown) {
@@ -970,6 +1164,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
@@ -1019,7 +1214,7 @@ describe("the versions of the file", () => {
   const calls: { operation: string; input: unknown }[] = [];
 
   /** The fixture drive, whose every file has `versions`, and `format` where one is given. */
-  function withVersions(format?: string) {
+  function withVersions(format?: string, canName?: boolean) {
     calls.length = 0;
     const client = {
       async call(operation: string, input: unknown) {
@@ -1037,6 +1232,7 @@ describe("the versions of the file", () => {
               versions,
               next: null,
               newest: "3",
+              can_name: canName,
             };
           case "files.restore":
             return { outcome: "restored" };
@@ -1055,6 +1251,22 @@ describe("the versions of the file", () => {
     fireEvent.click(button);
     return screen.findByRole("region", { name: "Versions" });
   };
+
+  it.each([
+    false,
+    true,
+  ])("are named and put back only where something may change (read alone: %s)", async (fixed) => {
+    withVersions(undefined, true);
+    open("f-2026-0", { fixed });
+    const list = await openVersions();
+    const rows = await within(list).findAllByRole("listitem");
+    expect(within(list).queryAllByRole("button", { name: /^Name / }).length > 0).toBe(!fixed);
+    fireEvent.click(within(rows[2]).getAllByRole("button")[0]);
+    const shown = await screen.findByRole("region", { name: /^The version of/ });
+    expect(within(shown).queryByRole("button", { name: /restore|put back/i }) !== null).toBe(
+      !fixed,
+    );
+  });
 
   it("an older one of a picture is its own bytes, with nothing to save (E09-REQ-03)", async () => {
     withVersions("image/png");
@@ -1234,6 +1446,16 @@ describe("where the file is from (E12-REQ-14)", () => {
     await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledTimes(reads + 1));
     expect(screen.queryByRole("button", { name: BOTH_TEXTS_CLOSE })).toBeNull();
     expect(screen.getByTestId("journey-viewer-body").closest(".hidden")).toBeNull();
+  });
+
+  it("only shows both texts where nothing may change", async () => {
+    vi.mocked(connectionOrigin).mockResolvedValue(origin({ conflict: conflictFixture() }));
+    open(PLAN, { fixed: true });
+    fireEvent.click(await screen.findByRole("button", { name: BOTH_TEXTS_LABEL }));
+    expect(await screen.findByRole("button", { name: BOTH_TEXTS_CLOSE })).toBeInTheDocument();
+    // The choice stands in the head of this, there as soon as it is.
+    await screen.findByRole("region", { name: "Two texts of one file" });
+    expect(screen.queryByRole("button", { name: /^Keep the/ })).toBeNull();
   });
 
   it("reads the file again though nothing tells where it is from any more", async () => {

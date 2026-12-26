@@ -56,8 +56,38 @@ describe("the rows' height", () => {
   it("stays a height a finger can press and a rock can hold", () => {
     for (const lines of [1, 2] as const) {
       expect(rowHeight(lines, 200)).toBeGreaterThanOrEqual(38);
+      expect(rowHeight(lines, 200, true)).toBeGreaterThanOrEqual(44);
       expect(rowHeight(lines, 2000)).toBeLessThanOrEqual(64);
     }
+  });
+});
+
+describe("rows pressed with a finger", () => {
+  it("keep their height where two fill the list to the pixel", () => {
+    // Two rows of 44 px and the insets.
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(108);
+    const rows = [1, 2, 3, 4].map((n): PlaceRow => ({ id: `r${n}`, title: `Row ${n}` }));
+    function Rows() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={rows}
+          width={360}
+          touch
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={() => {}}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={() => {}}
+          onTarget={() => {}}
+        />
+      );
+    }
+    render(<Rows />);
+    expect(screen.getAllByRole("listitem")[0].style.height).toBe("44px");
+    vi.restoreAllMocks();
   });
 });
 

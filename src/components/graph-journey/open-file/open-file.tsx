@@ -27,6 +27,7 @@ import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
+import { MayChange } from "@/lib/viewers/may-change";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
 import { journeyFocusOf, openFileWindow } from "../new-window";
 import type { LinkState } from "../places/links";
@@ -117,7 +118,14 @@ function Frame(props: OpenFileProps) {
     const { leaf, offFile, map } = latest.current;
     const stepped = leaf.step && offFile();
     requestAnimationFrame(() => {
-      const row = leaf.returnTo?.isConnected ? leaf.returnTo : null;
+      // A press gives a button no focus in a webview: what had it then may be another file's row.
+      const own =
+        leaf.row === null
+          ? null
+          : map.current?.querySelector<HTMLElement>(
+              `[data-place="river"] [data-row="${CSS.escape(leaf.row)}"]`,
+            );
+      const row = own ?? (leaf.returnTo?.isConnected ? leaf.returnTo : null);
       if (row !== null) row.focus();
       // The walk brings a row that was scrolled away back into the list by itself.
       else if (!stepped) {
@@ -227,12 +235,14 @@ function Frame(props: OpenFileProps) {
   const tools = useSyncExternalStore(store.subscribe, () => store.said().tools ?? null);
   const modal = useSyncExternalStore(store.subscribe, () => store.said().modal === true);
   const busy = useSyncExternalStore(store.subscribe, () => store.said().busy === true);
-  const { want, setModal } = file;
+  const { want, setModal, setHidden } = file;
   useLayoutEffect(() => {
     // Again whenever it is put before the person anew, which starts on the stone.
     if (onlyFull && file.room === "stone") want("full");
   }, [onlyFull, file.room, want]);
   useLayoutEffect(() => setModal(modal), [modal, setModal]);
+  const hidden = !props.shown && !asking;
+  useLayoutEffect(() => setHidden(hidden), [hidden, setHidden]);
 
   // Under a pen nothing moves: what changed meanwhile is taken up when it is lifted.
   const down = useRef(false);
@@ -309,58 +319,81 @@ function Frame(props: OpenFileProps) {
     }
   }, [room]);
 
+  // Under an answer it is out of reach, and what the map gives the focus to as the answer goes lies under
+  // the file again: whoever comes back goes on where they were in it.
+  const lastIn = useRef<HTMLElement | null>(null);
+  const { shown } = props;
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (wasShown.current === shown) return;
+    wasShown.current = shown;
+    if (!shown) return;
+    // Once the map has given it, and the browser has taken it from what is inert.
+    const frame = requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active !== null && active !== document.body && active.closest("[inert]") === null) return;
+      const back = box.current?.contains(lastIn.current)
+        ? lastIn.current
+        : box.current?.querySelector<HTMLElement>(".journey-viewer");
+      back?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [shown]);
+
   // ── What the viewer does through its host ──
 
   /** Deleted: its step goes from the walk once the file is closed. */
   const gone = useRef<JourneyActionOutcome | null>(null);
   const viewer = (hooks: WorkspaceHooks) => (
-    <Suspense fallback={null}>
-      <shell.LeafViewer
-        domain={leaf.place.drive}
-        node={leaf.node}
-        path={leaf.path}
-        embedded
-        frame={store.host}
-        {...hooks}
-        {...(onStone && talk?.open
-          ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
-          : {})}
-        onOpenInWindow={
-          windows
-            ? () => {
-                pass(closed);
-                void openFileWindow(leaf.node, shell.openWindow);
-              }
-            : undefined
-        }
-        onMutated={(outcome) => {
-          if (outcome.kind === "deleted" && !outcome.proposed) gone.current = outcome;
-          else props.onMutated(outcome);
-        }}
-        onClose={() => {
-          pass(closed);
-          if (gone.current !== null) props.onMutated(gone.current);
-        }}
-        onJump={(node, depth) => pass(() => props.onJump(node, depth))}
-        onKeeperLink={(link) => {
-          coreClient()
-            .call("link.resolve", { link })
-            .then((resolved) => {
-              const target =
-                resolved.kind === "node" &&
-                resolved.domain !== undefined &&
-                resolved.node !== undefined
-                  ? { domain: resolved.domain, node: resolved.node }
-                  : journeyFocusOf(resolved);
-              if (target !== null && mounted.current) pass(() => props.onGo(target));
-            })
-            .catch(logFile);
-        }}
-      />
-    </Suspense>
+    <MayChange value={shell.changes !== false}>
+      <Suspense fallback={null}>
+        <shell.LeafViewer
+          domain={leaf.place.drive}
+          node={leaf.node}
+          path={leaf.path}
+          embedded
+          frame={store.host}
+          playsMedia={shell.playsMedia}
+          {...hooks}
+          {...(onStone && talk?.open
+            ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
+            : {})}
+          onOpenInWindow={
+            windows
+              ? () => {
+                  pass(closed);
+                  void openFileWindow(leaf.node, shell.openWindow ?? null);
+                }
+              : undefined
+          }
+          onMutated={(outcome) => {
+            if (outcome.kind === "deleted" && !outcome.proposed) gone.current = outcome;
+            else props.onMutated(outcome);
+          }}
+          onClose={() => {
+            pass(closed);
+            if (gone.current !== null) props.onMutated(gone.current);
+          }}
+          onJump={(node, depth) => pass(() => props.onJump(node, depth))}
+          onKeeperLink={(link) => {
+            coreClient()
+              .call("link.resolve", { link })
+              .then((resolved) => {
+                const target =
+                  resolved.kind === "node" &&
+                  resolved.domain !== undefined &&
+                  resolved.node !== undefined
+                    ? { domain: resolved.domain, node: resolved.node }
+                    : journeyFocusOf(resolved);
+                if (target !== null && mounted.current) pass(() => props.onGo(target));
+              })
+              .catch(logFile);
+          }}
+        />
+      </Suspense>
+    </MayChange>
   );
   const Host = shell.FileWorkspace;
-  const hidden = !props.shown && !asking;
   return (
     <section
       ref={box}
@@ -379,6 +412,9 @@ function Frame(props: OpenFileProps) {
             }
           : undefined
       }
+      onFocusCapture={(event) => {
+        lastIn.current = event.target;
+      }}
       onKeyDownCapture={passThrough}
       onPasteCapture={passThrough}
       onPointerDownCapture={(event) => {

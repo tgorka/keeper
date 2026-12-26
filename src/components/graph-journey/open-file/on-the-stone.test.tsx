@@ -213,6 +213,23 @@ describe("a file on the writing stone", () => {
     expect(river()).toBe(RIVER_IDS.y2026);
   });
 
+  it("goes back to the row of the file, though another was picked when its arrow was pressed", async () => {
+    await atYear();
+    await waitFor(() => expect(row(LIGHT)).not.toBeNull());
+    fireEvent.click(row(LIGHT));
+    act(() => row(LIGHT).focus());
+    // The arrow takes no focus in a webview: it stays on the row picked before.
+    const arrow = row(WALK).closest("[data-index]")?.querySelector(".journey-face-detach");
+    fireEvent.click(arrow as Element);
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(crumbs().pop()).toContain("Harbor walk");
+    pressEscape(box());
+    await waitFor(() => expect(box()).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(row(WALK)));
+    expect(row(WALK)).toHaveAttribute("aria-current", "true");
+    expect(row(LIGHT)).not.toHaveAttribute("aria-current", "true");
+  });
+
   it("opens a file from Connections and returns to that group and member, with no lines over the file", async () => {
     await atYear({}, true);
     const count = await within(list() as HTMLElement).findByRole("button", {
@@ -402,6 +419,93 @@ describe("an answer over an open file", () => {
     expect(viewer()).toBe(was);
     expect(box()).toHaveTextContent("Mine.");
     expect(question()).toBeNull();
+  });
+
+  it("leaves the map to be pressed: a found row, and the cross that brings the file back as it was", async () => {
+    await atYear();
+    await open();
+    const was = viewer();
+    /** Pressed as a person does: nothing around it is out of reach. */
+    const press = (one: Element | null | undefined) => {
+      expect(one).toBeInstanceOf(HTMLElement);
+      expect(one?.closest("[inert], [aria-hidden='true']")).toBeNull();
+      fireEvent.click(one as HTMLElement);
+    };
+    const bar = screen.getByRole("searchbox");
+    fireEvent.focus(bar);
+    fireEvent.change(bar, { target: { value: "Winter" } });
+    const answer = () => document.querySelector("[data-search-answer]");
+    await waitFor(() => expect(answer()?.querySelector("[data-row]")).toBeTruthy());
+    expect(box()).toHaveAttribute("inert");
+    const found = answer()?.querySelector<HTMLElement>("[data-row]");
+    press(found);
+    await waitFor(() =>
+      expect(
+        answer()?.querySelector(`[data-row="${CSS.escape(found?.dataset.row ?? "")}"]`),
+      ).toHaveAttribute("aria-current", "true"),
+    );
+    press(document.querySelector('[aria-label="Clear search"]'));
+    await waitFor(() => expect(answer()).toBeNull());
+    // Whoever leaves the bar has the file in its place.
+    fireEvent.keyDown(document.activeElement ?? bar, { key: "Escape" });
+    await waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+    expect(room()).toBe("stone");
+    expect(viewer()).toBe(was);
+    // The full room covers the map again, as before.
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(document.querySelector(".journey-body")).toHaveAttribute("inert");
+  });
+});
+
+describe("the focus, once the answer over an open file goes", () => {
+  const ask = async () => {
+    const bar = screen.getByRole("searchbox");
+    act(() => bar.focus());
+    fireEvent.change(bar, { target: { value: "Winter" } });
+    const row = () => document.querySelector<HTMLElement>("[data-search-answer] [data-row]");
+    await waitFor(() => expect(row()).toBeTruthy());
+    return { bar, row: row() as HTMLElement };
+  };
+  const pressEscape = () =>
+    act(() => void fireEvent.keyDown(document.activeElement as Element, { key: "Escape" }));
+  const isBack = () => waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+
+  it("is where it was in the file, out of the answer by Escape", async () => {
+    await atYear();
+    await open();
+    const text = box()?.querySelector<HTMLElement>(".cm-content") as HTMLElement;
+    act(() => text.focus());
+    const { row } = await ask();
+    act(() => row.focus());
+    for (let n = 0; n < 3 && box()?.hasAttribute("inert"); n++) pressEscape();
+    await isBack();
+    await waitFor(() => expect(document.activeElement).toBe(text));
+  });
+
+  it("is where it was in the file, out of the emptied bar by Escape", async () => {
+    await atYear();
+    await open();
+    const text = box()?.querySelector<HTMLElement>(".cm-content") as HTMLElement;
+    act(() => text.focus());
+    await ask();
+    fireEvent.click(document.querySelector('[aria-label="Clear search"]') as Element);
+    pressEscape();
+    await isBack();
+    await waitFor(() => expect(document.activeElement).toBe(text));
+  });
+
+  it("stays with what took it meanwhile", async () => {
+    await atYear();
+    await open();
+    const { row } = await ask();
+    act(() => row.focus());
+    const options = screen.getByRole("button", { name: /options/i });
+    for (let n = 0; n < 3 && box()?.hasAttribute("inert"); n++) pressEscape();
+    act(() => options.focus());
+    await isBack();
+    await settle();
+    expect(document.activeElement).toBe(options);
   });
 });
 
@@ -628,6 +732,7 @@ describe("a file with the full room alone", () => {
       media_type: "text/html",
       size_bytes: 10,
       fetched: false,
+      drive_id: null,
     });
     await atYear();
     await waitFor(() => expect(row(LIGHT)).not.toBeNull());

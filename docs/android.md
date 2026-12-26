@@ -452,16 +452,18 @@ while text-to-speech plays — is story 98.4 #10, owed until its row is in
 - **No backups.** The manifest excludes everything; a restored copy would be
   bytes nobody could open anyway, because no backup carries a Keystore key.
 
-## Files and live pages
+## Files, live pages and the map
 
 A tablet (and a phone) binds keeper's files module to the domains it holds (D-108): `files.*` and `files.live_*` answer
-keeper's own window as on a laptop. Nothing else is bound: no graph, search, notes, jobs or sessions operations, and
-`app.home` is unavailable.
+keeper's own window as on a laptop. Of the graph it binds what the River view reads (D-116): `graph.river`, `graph.view_node`,
+`graph.find`, `graph.search` over names and properties, `graph.rules` and `graph.watch`, from the device's own rows. No
+operation that changes the graph exists there. Nothing else is bound: no search index, notes, jobs or sessions operations,
+and `app.home` is unavailable.
 
 **Which domains are held.** `app.domains` answers them; `files.drives` lists one domain's drives. A call made while keeper
 starts waits for the first binding, thirty seconds at most. `shell_registry_follow` moves its number each time the domains
-were bound anew (a pairing, a sign-out, the server reached after a start without it). The registry itself does not change
-on a phone, so a page that shows the domains asks `app.domains` again on each move.
+were bound anew (a pairing, a sign-out, the server reached after a start without it). The River view joins the registry
+with the first binding, as on a computer; a page that shows the domains asks `app.domains` again on each move.
 
 **A page that is open live** goes on when its domain is bound anew. When its domain goes, its stream says `closed`.
 

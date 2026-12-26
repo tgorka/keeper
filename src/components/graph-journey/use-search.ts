@@ -539,6 +539,7 @@ export function useSearch(
         next.how !== "cypher" &&
         next.literal !== true &&
         !read.current &&
+        atlas?.queries !== false &&
         CLAUSE.exec(next.text);
       if (clause) {
         const [from, before, word] = clause;
@@ -567,7 +568,7 @@ export function useSearch(
       settle();
       timer.current = setTimeout(() => put(next), ASK_PAUSE_MS);
     },
-    [become, displace, placed, put, settle, setQuestion],
+    [atlas, become, displace, placed, put, settle, setQuestion],
   );
 
   const outside = useCallback(
@@ -810,7 +811,7 @@ export function useCypherHelp(
   useEffect(() => {
     if (!active || atlas === null) return;
     let live = true;
-    atlas.vocabulary(where).then(
+    (atlas.queries ? atlas.vocabulary(where) : Promise.resolve(NO_WORDS)).then(
       (names) => {
         if (live) setVocabulary(names);
       },
@@ -825,7 +826,7 @@ export function useCypherHelp(
     };
   }, [atlas, where, active]);
   const check = useCallback(
-    async (query: string) => (atlas === null ? null : atlas.checkCypher(query, where)),
+    async (query: string) => (atlas?.queries ? atlas.checkCypher(query, where) : null),
     [atlas, where],
   );
   /** Names that say `text`; with `collection`, of folders alone or of files alone. */
@@ -885,5 +886,6 @@ export function useCypherHelp(
       (await atlas?.propertiesCalled(written, where.hidden).catch(logHelp)) ?? [],
     [atlas, where],
   );
-  return { vocabulary, questions, check, titles, propertiesCalled };
+  const queries = atlas?.queries !== false;
+  return { queries, vocabulary, questions, check, titles, propertiesCalled };
 }

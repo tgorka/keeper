@@ -145,7 +145,8 @@ export interface RelationNoteProps {
   relation: Relation;
   /** The name that was pressed: the note stands at it, and focus returns to it. */
   anchor: HTMLElement;
-  onAsk(question: SearchQuestion): void;
+  /** Absent where no query is answered: the note then only leads to its ends. */
+  onAsk?(question: SearchQuestion): void;
   onGo(end: RelationEnd): void;
   onClose(): void;
 }
@@ -260,7 +261,7 @@ export function RelationNote({ relation, anchor, onAsk, onGo, onClose }: Relatio
       <span>{end.title}</span>
     </button>
   );
-  const questions = relationQuestions(relation);
+  const questions = onAsk === undefined ? [] : relationQuestions(relation);
 
   return (
     <div
@@ -293,7 +294,7 @@ export function RelationNote({ relation, anchor, onAsk, onGo, onClose }: Relatio
         <ul className="journey-relation-questions" aria-label="Questions">
           {questions.map(({ label, question }) => (
             <li key={label}>
-              <button type="button" onClick={press(() => onAsk(question))}>
+              <button type="button" onClick={press(() => onAsk?.(question))}>
                 <Search aria-hidden />
                 <span>{label}</span>
               </button>

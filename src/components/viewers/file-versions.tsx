@@ -107,6 +107,8 @@ export interface FileVersionsProps {
   file: VersionedFile;
   /** Whether a version may be put back here: where the file can be saved. */
   canRestore: boolean;
+  /** Whether a version may be named here, where its drive takes names. */
+  canName?: boolean;
   /** Why not at the moment, though it may be otherwise: unsaved text of the file. */
   restoreOff?: string | null;
   /** Counts the saves of the file made beside the list: each is a version it has to show. */
@@ -254,6 +256,7 @@ const log = logFailure("files.versions");
 export function FileVersions({
   file,
   canRestore,
+  canName = true,
   restoreOff = null,
   saves = 0,
   onShowing,
@@ -560,7 +563,7 @@ export function FileVersions({
       >
         <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3 py-1">
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{VERSIONS_LABEL}</h2>
-          {listed?.canName === true && (named || listed.versions.length > 1) && (
+          {canName && listed?.canName === true && (named || listed.versions.length > 1) && (
             <Button
               type="button"
               size="xs"
@@ -632,7 +635,7 @@ export function FileVersions({
                   onPick={() => pick(version.revision)}
                   onTick={(on) => tick(version.revision, on)}
                   onName={
-                    listed.canName
+                    canName && listed.canName
                       ? () => setNaming((at) => (at === version.revision ? null : version.revision))
                       : undefined
                   }

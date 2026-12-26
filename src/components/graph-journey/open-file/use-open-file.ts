@@ -11,6 +11,8 @@ import { asks, type KeptFile } from "../places/visits";
 import type { SearchQuestion } from "../search-question";
 
 export interface OpenLeaf extends KeptOpenLeaf {
+  /** Its row in the list it was opened from, which has the focus again when it is closed. */
+  row: string | null;
   /** What had the focus when it was opened. */
   returnTo: HTMLElement | null;
   /** The question of the answer it was opened from: it stands over that answer and under any other. */
@@ -42,7 +44,7 @@ export interface OpenFileState {
   /** The room it has: the stone where that is asked for and the map has it, else all of the view. */
   room: FileRoom;
   face: FileFace | null;
-  /** It stands over the map, which is inert under it. */
+  /** It stands over the map, which is inert under it. Not while it is hidden itself, under an answer. */
   covers: boolean;
   /** Whether it stands before the person, given the answer that stands, if any. */
   shown(answer: SearchQuestion | null): boolean;
@@ -51,6 +53,8 @@ export interface OpenFileState {
   setFace(face: FileFace | null): void;
   /** A dialog of the viewer's is open. */
   setModal(open: boolean): void;
+  /** It is open and not to be seen: an answer stands in its place, and the map is the person's. */
+  setHidden(hidden: boolean): void;
   door: { current: FileDoor | null };
   /** Goes at once while no file is open, else when it may be left. */
   leave(go: () => void): void;
@@ -66,11 +70,12 @@ export interface OpenFileState {
 export function useOpenFile(detached: boolean): OpenFileState {
   const [leaf, setLeaf] = useState<OpenLeaf | null>(() => {
     const kept = detached ? null : leafDraftsStore.getState().restorableOpenLeaf();
-    return kept && { ...kept, returnTo: null, over: null, step: false };
+    return kept && { ...kept, row: null, returnTo: null, over: null, step: false };
   });
   const [wanted, want] = useState<FileRoom>("stone");
   const [face, setFace] = useState<FileFace | null>(null);
   const [modal, setModal] = useState(false);
+  const [hidden, setHidden] = useState(false);
   const door = useRef<FileDoor | null>(null);
   const open = useCallback(
     (next: OpenLeaf | null) => {
@@ -82,6 +87,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
       }
       want("stone");
       setModal(false);
+      setHidden(false);
       setLeaf(next);
     },
     [detached],
@@ -96,7 +102,8 @@ export function useOpenFile(detached: boolean): OpenFileState {
       leaf,
       room,
       face,
-      covers: leaf !== null && (room === "full" || modal),
+      // Under an answer it has no face, and so no other room than the full one.
+      covers: leaf !== null && !hidden && (room === "full" || modal),
       shown: (answer) =>
         leaf !== null &&
         (answer === null || (leaf.over !== null && asks(leaf.over) === asks(answer))),
@@ -104,6 +111,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
       want,
       setFace,
       setModal,
+      setHidden,
       door,
       leave,
       first:
@@ -112,7 +120,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
           unless?.(...to) ? go(...to) : leave(() => go(...to)),
       owns: (event) => door.current?.owns(event) ?? false,
     }),
-    [leaf, room, face, modal, open, leave],
+    [leaf, room, face, modal, hidden, open, leave],
   );
 }
 
@@ -121,8 +129,8 @@ export function walkFile({ leaf, open, leave }: OpenFileState, shown: boolean) {
   return {
     file: (under: boolean): KeptFile | null => {
       if (leaf === null || !leaf.step || !(under || shown)) return null;
-      const { node, place, path, over } = leaf;
-      return { node, place, path, over };
+      const { node, place, path, over, row } = leaf;
+      return { node, place, path, over, row };
     },
     openFile: (kept: KeptFile | null) => {
       if (kept === null) {

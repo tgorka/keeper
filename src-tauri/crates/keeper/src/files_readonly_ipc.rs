@@ -438,6 +438,10 @@ pub struct ReadOnlyGetVm {
     #[ts(type = "number | null")]
     pub size_bytes: Option<u64>,
     pub fetched: bool,
+    /// The id a media block in the file resolves its names against (`Files::folder_id`): `None` while
+    /// its drive has no folder on this device, and from a keeperd that does not say it yet.
+    #[serde(default)]
+    pub drive_id: Option<String>,
 }
 
 /// An entry as keeperd's calls name it. An older version's member is there only
@@ -488,7 +492,11 @@ pub async fn files_readonly_get(
         let (fetched, version) = files
             .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
             .map_err(|error| keeper_files::readonly::not_brought(&error))?;
+        let drive_id = files
+            .folder_id(&fetched.entry.entry.drive)
+            .map_err(|error| error.to_string())?;
         Ok::<_, String>(Relayed::Here(ReadOnlyGetVm {
+            drive_id,
             size_bytes: version.map_or(fetched.entry.entry.size, |version| version.size),
             name: fetched.entry.entry.name,
             media_type: fetched.entry.entry.media_type,

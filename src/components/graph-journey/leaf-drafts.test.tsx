@@ -105,6 +105,7 @@ function setupDrive() {
       media_type: entryId === leafEntryId("f-2026-3") ? "application/toml" : "text/markdown",
       size_bytes: 42,
       fetched: false,
+      drive_id: null,
     }));
   vi.mocked(filesReadonlyText)
     .mockReset()

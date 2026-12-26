@@ -31,6 +31,8 @@ pub struct Scripted {
     server: Mutex<Option<Remote>>,
     /// What was told on each presence key while the link said connected.
     told: Mutex<Vec<(String, Option<Value>)>>,
+    /// The units it was asked to hold, in order.
+    held: Mutex<Vec<Unit>>,
     /// The link it says it has, and its states with that in them; none, and it
     /// says connected and tells `inner`'s states.
     link: Option<(watch::Sender<Says>, watch::Receiver<ReplicaState>)>,
@@ -102,6 +104,7 @@ impl Scripted {
             answers: Mutex::new(HashMap::new()),
             rows: Mutex::new(Vec::new()),
             server: Mutex::new(None),
+            held: Mutex::default(),
             told: Mutex::default(),
             link: None,
         }
@@ -138,6 +141,14 @@ impl Scripted {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.to_string(), rows);
+    }
+
+    /// The units it was asked to hold, in order.
+    pub fn held(&self) -> Vec<Unit> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Every remote query made, in order.
@@ -179,6 +190,10 @@ impl Replica for Scripted {
     }
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(unit.clone());
         self.inner.subscribe(unit)
     }
 

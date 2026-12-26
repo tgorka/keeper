@@ -83,6 +83,7 @@ import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import type { FileFrame } from "@/lib/viewers/file-frame";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
+import { useMayChange } from "@/lib/viewers/may-change";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
@@ -308,6 +309,8 @@ type Shown =
       file: ViewerFile;
       entry: ViewerEntry;
       text: string;
+      /** The drive its media blocks are resolved in; `null` while that has no folder on this device. */
+      driveId: string | null;
     }
   | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
   | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
@@ -360,8 +363,12 @@ async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
 
 /**
  * Read what the viewer shows for `node`: its entry, the body brought into the cache (reporting the
- * downloading phase so uncached remote files animate cleanly while transferring), then its text,
- * PDF bytes or media viewer.
+ * downloading phase when it is not here), then its text, PDF bytes or media viewer.
+ *
+ * A body that is here is handed out only once the server lets this person have it, and that is asked
+ * for the file and again for its text (`Files::may_hand_out`, 119.6). So both are asked at once where the
+ * drive says it is a text; an HTML file may be a page of Keeperbook, which is none. A body that is not
+ * here is refused before anybody is asked: that alone is a download.
  */
 async function read(
   client: CoreClient,
@@ -381,6 +388,7 @@ async function read(
   // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
   // `docx`, `pptx`, `xlsx`), skip bringing bytes to this device. Never decide from `node.title`:
   // a title like `Release 0.14.2` is not a file extension (C1-REQ-07).
+  let asText = false;
   if (locatorFormat !== null) {
     const preliminaryViewerName = leafViewerName(locatorFormat);
     const preliminaryKind = leafViewerKind(preliminaryViewerName, locatorFormat);
@@ -404,10 +412,18 @@ async function read(
         sentence: NOT_HERE_SENTENCE,
       };
     }
+    asText = preliminaryEntry.viewer === "text" && preliminaryEntry.format !== "html";
   }
 
-  onPhase("downloading");
+  const readText = () => filesReadonlyText(domain.domain, entryId);
+  const notHere = (error: unknown) => isCoreError(error) && error.reason === "not_cached";
+  let coming = true;
+  const early = asText ? readText() : null;
+  early?.catch((error: unknown) => {
+    if (coming && notHere(error)) onPhase("downloading");
+  });
   const meta = await filesReadonlyGet(domain.domain, entryId);
+  coming = false;
   const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);
   const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
@@ -444,7 +460,13 @@ async function read(
   }
 
   try {
-    const { text } = await filesReadonlyText(domain.domain, entryId);
+    // What was brought just now, or mended, is read as it is now.
+    const { text } = await (early === null || meta?.fetched
+      ? readText()
+      : early.catch((error: unknown) => {
+          if (notHere(error)) return readText();
+          throw error;
+        }));
     // A page that lost the ending of its name in a rename says itself what it is.
     if (entry.format === "html") {
       const page = (await import("@/lib/viewers/page-by-its-text")).pageByItsText(text);
@@ -453,7 +475,8 @@ async function read(
     // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
-    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text };
+    const driveId = meta?.drive_id ?? null;
+    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text, driveId };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -519,6 +542,8 @@ export interface LeafViewerProps {
    * says there what they would. Absent in a window of its own.
    */
   frame?: HostFrame;
+  /** Whether a text's media blocks have their player here (`JourneyShell.playsMedia`). */
+  playsMedia?: boolean;
 }
 
 const NEVER = () => () => {};
@@ -597,7 +622,7 @@ function LoadingState({ phase, title }: { phase: LoadingPhase; title: string }) 
       <p className="journey-viewer-loading-sub">
         {downloading
           ? "Bringing this file to your device so keeper can render it."
-          : "Checking file details…"}
+          : "Your server is asked first…"}
       </p>
       <div className="journey-viewer-progress-track" aria-hidden>
         <div className="journey-viewer-progress-bar" />
@@ -618,6 +643,7 @@ function Body({
   onPassageSelect,
   views,
   fileFrame,
+  playsMedia,
 }: {
   shown: Shown;
   title: string;
@@ -631,7 +657,9 @@ function Body({
   /** Where the views of a text stand in the frame's bar. */
   views: HTMLElement | null;
   fileFrame?: FileFrame;
+  playsMedia: boolean;
 }) {
+  const mayChange = useMayChange();
   switch (shown.kind) {
     case "loading":
       return <LoadingState phase={shown.phase} title={title} />;
@@ -663,7 +691,8 @@ function Body({
     }
     case "text": {
       const isMarkdown = shown.entry.format === "markdown";
-      const savable = !liveReadOnly && shown.entry.writable && !isOversizeForEditing(shown.text);
+      const savable =
+        mayChange && !liveReadOnly && shown.entry.writable && !isOversizeForEditing(shown.text);
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
           <RawRenderedView
@@ -679,11 +708,12 @@ function Body({
             noteMode={isMarkdown && savable}
             onChange={savable ? onChange : undefined}
             onSave={savable ? onSave : undefined}
-            preview={{ vaultId: null }}
+            preview={{ vaultId: null, mediaDrive: playsMedia ? shown.driveId : null }}
             editor={TextEditorSurface}
             onPassageSelect={onPassageSelect}
             live={live}
             viewsInto={views}
+            foldProperties
           />
         </div>
       );
@@ -735,12 +765,14 @@ export function LeafViewer({
   onFileResolved,
   onFileAccessLost,
   frame,
+  playsMedia = false,
 }: LeafViewerProps) {
   const stand = useSyncExternalStore<HostStand | null>(
     frame?.subscribe ?? NEVER,
     frame?.stand ?? NOWHERE,
   );
   const barred = stand?.bar === true;
+  const mayChange = useMayChange();
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
   const [draft, setDraft] = useState("");
@@ -780,7 +812,9 @@ export function LeafViewer({
   const [diskConflict, setDiskConflict] = useState<{ text: string; open: boolean } | null>(null);
   const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
   const [comments, setComments] = useState<readonly PassageComment[]>([]);
-  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentsAsked, setCommentsOpen] = useState(false);
+  /** A comment is for a conversation, and where nothing is changed there is none to put it in. */
+  const commentsOpen = mayChange && commentsAsked;
   const [commentComposing, setCommentComposing] = useState(false);
   const [CommentsPanelView, setCommentsPanelView] = useState<CommentsPanelComponent | null>(
     () => cachedCommentsPanel,
@@ -1088,7 +1122,8 @@ export function LeafViewer({
     // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
     // the first of them to leave would close it under the other. A page of Keeperbook joins again by
     // itself; a text there is edited and saved by itself, as it always was.
-    if (textEntryId === null || standalone) {
+    // Nor where nothing may change: it is read there, and read again as the map is told of it.
+    if (textEntryId === null || standalone || !mayChange) {
       setLiveState(null);
       return;
     }
@@ -1264,7 +1299,7 @@ export function LeafViewer({
           });
       }
     };
-  }, [client, domain.server, domain.domain, textEntryId, standalone, nodeId]);
+  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange, nodeId]);
 
   const liveActive = liveState?.active === true;
   // Readers watch live read-only; editors whose role was removed (roleLost) MAY keep editing
@@ -1287,12 +1322,14 @@ export function LeafViewer({
   }, [liveActive, liveState, liveRoleLost]);
 
   const savable =
+    mayChange &&
     shown.kind === "text" &&
     !liveReadOnly &&
     !liveRoleLost &&
     shown.entry.writable &&
     !isOversizeForEditing(shown.text);
   const editableLocally =
+    mayChange &&
     shown.kind === "text" &&
     !liveReadOnly &&
     shown.entry.writable &&
@@ -1680,11 +1717,18 @@ export function LeafViewer({
           conflict,
           name: openedFile.file.name,
           kind: openedFile.file.kind,
-          keep: async (side: "here" | "outside") => {
-            const why = await connectionKeep(domain.domain, conflictOf, openedFile.entryId, side);
-            askOrigin();
-            return why;
-          },
+          keep: mayChange
+            ? async (side: "here" | "outside") => {
+                const why = await connectionKeep(
+                  domain.domain,
+                  conflictOf,
+                  openedFile.entryId,
+                  side,
+                );
+                askOrigin();
+                return why;
+              }
+            : undefined,
         }
       : null;
   // A choice that was made is over: what the file holds may be the other text now.
@@ -1716,7 +1760,7 @@ export function LeafViewer({
         onSelect: () => void save(draft),
       });
     }
-    if (shown.kind === "text") {
+    if (shown.kind === "text" && mayChange) {
       entries.push({
         kind: "item",
         id: "comment-selection",
@@ -1764,7 +1808,7 @@ export function LeafViewer({
         onSelect: () => guardNav({ kind: "jump", node: parent, depth: path.length }),
       });
     }
-    entries.push(
+    const manageEntries: RiverMenuEntry[] = [
       { kind: "separator", id: "sep-manage" },
       {
         kind: "item",
@@ -1782,6 +1826,9 @@ export function LeafViewer({
         disabled: !canManageFile,
         onSelect: () => setActionDialog({ kind: "delete", node }),
       },
+    ];
+    entries.push(
+      ...(mayChange ? manageEntries : []),
       { kind: "separator", id: "sep-copy" },
       {
         kind: "item",
@@ -1797,8 +1844,10 @@ export function LeafViewer({
         icon: <Copy className="size-3.5" />,
         onSelect: () => void navigator.clipboard?.writeText(node.link).catch(logLeafFailure),
       },
-      // Of a file that is open: a variant has no row of its own on the map (D-90).
-      {
+    );
+    // Of a file that is open: a variant has no row of its own on the map (D-90).
+    if (mayChange) {
+      entries.push({
         kind: "later",
         id: "variants",
         async load() {
@@ -1814,8 +1863,8 @@ export function LeafViewer({
               )
             : entries;
         },
-      },
-    );
+      });
+    }
     setMenu({ x, y, label: `${name} actions`, entries });
   };
 
@@ -1849,6 +1898,7 @@ export function LeafViewer({
         refused: saveError !== null,
         live: liveState,
         managed: canManageFile,
+        fixed: !mayChange,
         versionsOpen,
         commentsOpen,
         comments: comments.length,
@@ -1887,6 +1937,7 @@ export function LeafViewer({
     passageSelection,
     onOpenInWindow,
     modalLocked,
+    mayChange,
   ]);
   useEffect(() => frame?.say({ ...said, canLeave }), [frame, said, canLeave]);
   // Gone before it answered: whoever waits is not kept waiting.
@@ -1928,7 +1979,7 @@ export function LeafViewer({
                 {saving ? "Saving…" : "Save"}
               </button>
             )}
-            {shown.kind === "text" && (
+            {shown.kind === "text" && mayChange && (
               <>
                 <button
                   type="button"
@@ -1965,26 +2016,30 @@ export function LeafViewer({
               <History className="size-3.5" aria-hidden />
               Versions
             </button>
-            <button
-              type="button"
-              className="journey-viewer-button"
-              aria-label="Rename file"
-              disabled={!canManageFile}
-              onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
-            >
-              <Pencil className="size-3.5" aria-hidden />
-              Rename
-            </button>
-            <button
-              type="button"
-              className="journey-viewer-button"
-              aria-label="Delete file"
-              disabled={!canManageFile}
-              onClick={() => setActionDialog({ kind: "delete", node })}
-            >
-              <Trash2 className="size-3.5" aria-hidden />
-              Delete
-            </button>
+            {mayChange && (
+              <>
+                <button
+                  type="button"
+                  className="journey-viewer-button"
+                  aria-label="Rename file"
+                  disabled={!canManageFile}
+                  onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
+                >
+                  <Pencil className="size-3.5" aria-hidden />
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  className="journey-viewer-button"
+                  aria-label="Delete file"
+                  disabled={!canManageFile}
+                  onClick={() => setActionDialog({ kind: "delete", node })}
+                >
+                  <Trash2 className="size-3.5" aria-hidden />
+                  Delete
+                </button>
+              </>
+            )}
             {onOpenInWindow !== undefined && !standalone && (
               <button
                 type="button"
@@ -2261,7 +2316,8 @@ export function LeafViewer({
                     name: versionsOf.file.name,
                     kind: versionsOf.file.kind,
                   },
-                  canRestore: true,
+                  canRestore: mayChange,
+                  canName: mayChange,
                   restoreOff: dirty || saving ? RESTORE_AFTER_SAVE : null,
                   saves,
                   onAnother: (restored) => {
@@ -2281,6 +2337,7 @@ export function LeafViewer({
             <div className="journey-viewer-body" data-testid="journey-viewer-body">
               <Body
                 shown={shown}
+                playsMedia={playsMedia}
                 title={name}
                 draft={draft}
                 live={liveBridge}

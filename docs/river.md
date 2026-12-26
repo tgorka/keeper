@@ -34,6 +34,10 @@ comments, `Reload file`, a window of its own, `Rename…` and `Delete…`. `Full
 `Back to the stone` or `Escape` brings it back: it is the same file all the while, with its cursor and its place. On a
 map too small for the writing stone a file has the whole view from the start, and so has a page of Keeperbook for now.
 
+A Markdown page begins with its own words. The properties at its head stand in one line over them in Preview and Note,
+`Meeting · 12 properties`, which opens and shows each by its name; `Source` has the file as it is, and that is where they are
+changed. An older version reads the same, and so does a file in Files that you may not change there.
+
 `Back to list` or `Escape` closes it, with the focus on its row, in the list as you left it. An open file is a step: Back
 closes it, Forward opens it again, and Back leads to it from wherever you went. What you did not save is asked about at every
 way off it, a stone, a flag, the path, a link, Back, or another file: save it, let it go, or keep editing. Nobody is asked
@@ -296,6 +300,13 @@ map lists the main file alone, with `2 variants` on its row: press that to open 
 file, and a variant of a variant belongs to the main file as well. A search finds each by its own name. If the main file is deleted,
 its variants are files of their own again; so is one that lies in another folder than its main file. In Files and on the
 disk every variant is the file it is. A drive whose graph has a profile older than version 3 has neither names nor variants (D-90).
+
+**On a phone and a tablet** the map is in the menu too, under River, and is only read there: it shows the folders and files this
+device already holds, also without a connection. Nothing on it creates, renames, moves or deletes, and a file opened from it is
+shown, not written in; a Keeperbook page is written in Keeperbook. Pins, saved searches and the way back are the device’s
+own and work as on a computer. The search finds names, descriptions and properties, and no words in a file’s text. Cypher does
+not work there: a query kept on this device says so when it is opened. Link counts, conversations and
+separate windows are a computer’s alone (D-116).
 
 ## For whoever adds a feature to it
 
