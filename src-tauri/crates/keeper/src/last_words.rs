@@ -80,6 +80,8 @@ struct Page {
     /// said that all is written.
     kept: u32,
     said: u32,
+    // A phone's pages are told of no end.
+    #[cfg_attr(mobile, allow(dead_code))]
     hears: Hears,
 }
 
@@ -118,8 +120,17 @@ fn not_given_up(label: &str, texts: Vec<UnsavedText>) -> Vec<UnsavedText> {
         return texts;
     }
     let given_up = GIVEN_UP.lock().unwrap_or_else(PoisonError::into_inner);
-    let is_kept = |text: &UnsavedText| !given_up.contains(&text.name);
-    texts.into_iter().filter(is_kept).collect()
+    let mut names = BTreeMap::<String, usize>::new();
+    for text in &texts {
+        *names.entry(text.name.clone()).or_default() += 1;
+    }
+    // A name that stands for two files says of neither that it was the one.
+    let is_given_up =
+        |text: &UnsavedText| given_up.contains(&text.name) && names.get(&text.name) == Some(&1);
+    texts
+        .into_iter()
+        .filter(|text| !is_given_up(text))
+        .collect()
 }
 
 /// The page of the window that asks begins, and hears on `channel` that keeper ends. An
@@ -342,6 +353,8 @@ mod tests {
         give_up(vec!["secret plan.md".to_owned()]);
         assert_eq!(left(main), ["two"]);
         assert_eq!(left("file-1"), ["one", "two"]);
+        // Two files of one name: the question named one of them.
+        assert_eq!(not_given_up(main, vec![text("a"), text("d")]).len(), 2);
         give_up(Vec::new());
     }
 
