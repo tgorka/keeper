@@ -118,7 +118,14 @@ function Frame(props: OpenFileProps) {
     const { leaf, offFile, map } = latest.current;
     const stepped = leaf.step && offFile();
     requestAnimationFrame(() => {
-      const row = leaf.returnTo?.isConnected ? leaf.returnTo : null;
+      // A press gives a button no focus in a webview: what had it then may be another file's row.
+      const own =
+        leaf.row === null
+          ? null
+          : map.current?.querySelector<HTMLElement>(
+              `[data-place="river"] [data-row="${CSS.escape(leaf.row)}"]`,
+            );
+      const row = own ?? (leaf.returnTo?.isConnected ? leaf.returnTo : null);
       if (row !== null) row.focus();
       // The walk brings a row that was scrolled away back into the list by itself.
       else if (!stepped) {

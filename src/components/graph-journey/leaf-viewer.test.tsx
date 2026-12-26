@@ -534,6 +534,13 @@ describe("which viewer (E02-REQ-33)", () => {
           resolveDownload = resolve;
         }),
     );
+    // A body that is not here is refused at once, before the server is asked.
+    vi.mocked(filesReadonlyText).mockRejectedValueOnce({
+      code: "UNAVAILABLE",
+      reason: "not_cached",
+      message: "This file is not on this device yet.",
+      retryable: true,
+    });
 
     render(
       <LeafViewer
@@ -554,6 +561,38 @@ describe("which viewer (E02-REQ-33)", () => {
       resolveDownload?.(undefined);
     });
     expect(await screen.findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+  });
+
+  it("says nothing of a download while the server is asked about a file that is here", async () => {
+    let answer: ((value: undefined) => void) | undefined;
+    vi.mocked(filesReadonlyGet).mockImplementationOnce(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    open("f-2026-0");
+    const loading = await screen.findByTestId("journey-viewer-loading");
+    // Both questions are out at once: the text does not wait for the first answer.
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalledOnce());
+    expect(loading).toHaveAttribute("data-phase", "resolving");
+    expect(loading).not.toHaveTextContent(/Downloading/);
+    act(() => answer?.(undefined));
+    expect(await screen.findByRole("tab", { name: "Preview" })).toBeInTheDocument();
+    expect(filesReadonlyText).toHaveBeenCalledOnce();
+  });
+
+  it("reads the text again when the file was brought or mended just now", async () => {
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "harbor.md",
+      media_type: "text/markdown",
+      size_bytes: 9,
+      fetched: true,
+    });
+    vi.mocked(filesReadonlyText)
+      .mockResolvedValueOnce({ text: "old bytes", truncated: false })
+      .mockResolvedValueOnce({ text: "new bytes", truncated: false });
+    open("f-2026-0");
+    await waitFor(() =>
+      expect(screen.getByTestId("journey-viewer-body")).toHaveTextContent("new bytes"),
+    );
   });
 
   it("shows TOML as text, with no rendered view", async () => {
@@ -782,12 +821,14 @@ describe("what a leaf cannot show (E02-REQ-33)", () => {
   });
 
   it("says a text read that failed otherwise, with Retry", async () => {
-    vi.mocked(filesReadonlyText).mockRejectedValueOnce({
+    const refusal = {
       code: "UNAVAILABLE",
       reason: "not_cached",
       message: "keeper could not read this file on this device.",
       retryable: true,
-    });
+    };
+    // Not here before it was brought, and not after either.
+    vi.mocked(filesReadonlyText).mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
     open("f-2026-3");
     expect(
       await screen.findByText("keeper could not read this file on this device."),
