@@ -123,7 +123,7 @@ fn write_session(base: &Path, name: &str, status: ManifestStatus) -> PathBuf {
     .expect("create session folder + manifest");
     std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
     manifest.reconcile_from_dir().expect("reconcile");
-    manifest.set_status(status);
+    manifest.status = status;
     manifest.write().expect("write manifest");
     folder
 }
@@ -237,7 +237,7 @@ fn write_session_with_id(
     .expect("create session folder + manifest");
     std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
     manifest.reconcile_from_dir().expect("reconcile");
-    manifest.set_status(status);
+    manifest.status = status;
     manifest.write().expect("write manifest");
     folder
 }
@@ -364,6 +364,7 @@ fn run_slot_in(state: RecordingUiState, error: Option<&str>) -> Mutex<Option<Rec
     snapshot.state = state;
     snapshot.error = error.map(str::to_owned);
     Mutex::new(Some(RecordingRun {
+        session_id: "a-session".to_owned(),
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
         driver: crate::ipc::state::Driver::over(),
@@ -852,13 +853,8 @@ fn folder_destination(root: &Path) -> RecordingDestination {
     }
 }
 
-/// A sink over a real session folder, with the start manifest REMOVED.
-///
-/// `recording_start` writes `manifest.json` once before the sidecar spawns
-/// (`create_with_meta`) and the sink writes it once at finalize. Deleting the
-/// first one turns "how many times does a session write its metadata" into a
-/// question about a file that either exists or does not — a stronger answer
-/// than a counter the production path would have to carry for the tests.
+/// A sink over a real session folder, with the manifest its start wrote
+/// (`create_with_meta`): the sink writes it once more, at finalize.
 fn recording_sink_in(folder: &Path, sync: Option<RecordingSyncSession>) -> RecordingSink {
     recording_sink_indexed(folder, sync, None)
 }
@@ -887,7 +883,6 @@ fn recording_sink_indexed(
         Some(INDEXED_STARTED_AT.to_owned()),
     )
     .expect("create session folder + manifest");
-    std::fs::remove_file(folder.join("manifest.json")).expect("clear the start manifest");
     RecordingSink {
         machine: RecordingSession::new(),
         manifest,
@@ -899,6 +894,7 @@ fn recording_sink_indexed(
         mic_lost_reported: [false; 3],
         clock: SessionClock::default(),
         writers: None,
+        lock: None,
     }
 }
 
@@ -927,7 +923,12 @@ fn a_session_with_a_writer_left_is_not_finished_here() {
             _ => drop(writer),
         }
         drive_synthetic_session(&mut sink, 1);
-        assert_eq!(folder.join("manifest.json").is_file(), finished, "{what}");
+        let manifest = SessionManifest::load(&folder).expect("a manifest");
+        assert_eq!(
+            manifest.status != ManifestStatus::Recording,
+            finished,
+            "{what}"
+        );
     }
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1095,8 +1096,9 @@ fn a_forty_eight_rotation_session_writes_one_lfs_rule_one_manifest_and_asserts_e
         1,
         "48 rotations must not touch `.gitattributes` again"
     );
+    let live = SessionManifest::load(&folder).expect("the start's manifest");
     assert!(
-        !folder.join("manifest.json").exists(),
+        live.status == ManifestStatus::Recording && live.segments.is_empty(),
         "a live session rewrote its metadata mid-recording"
     );
 
@@ -1348,6 +1350,7 @@ fn durability_slot_indexed(
     snapshot.state = RecordingUiState::Recording;
     snapshot.output_path = Some(folder.to_string_lossy().into_owned());
     Mutex::new(Some(RecordingRun {
+        session_id: "a-session".to_owned(),
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
         driver: crate::ipc::state::Driver::over(),
@@ -1475,6 +1478,7 @@ fn a_plain_folder_session_reads_local_and_never_asks_the_engine() {
     snapshot.state = RecordingUiState::Recording;
     snapshot.output_path = Some(folder.to_string_lossy().into_owned());
     let slot = Mutex::new(Some(RecordingRun {
+        session_id: "a-session".to_owned(),
         stop_tx: None,
         status: Arc::new(Mutex::new(snapshot)),
         driver: crate::ipc::state::Driver::over(),
@@ -1677,6 +1681,7 @@ fn indexed_meta() -> keeper_recordings::recording::SessionMeta {
             value: "Blue".to_owned(),
         }]),
         linked_note: None,
+        unlocked: false,
     }
 }
 
@@ -1990,12 +1995,10 @@ fn forty_eight_rotations_index_forty_eight_segment_rows_and_no_extra_insert() {
 /// send two through its own front door: `handle` only finalizes on a terminal
 /// transition, and the machine rejects a second terminal event, so the second
 /// `Finalized` never reaches `finalize` at all. Called directly — which the
-/// production path never does — `finalize` sends a second completion, and that
-/// is deliberate: it is the same `INSERT OR REPLACE` on the same session id, so
-/// the archive still holds one row. The safety net exists; the code does not
-/// lean on it.
+/// production path never does — `finalize` finds a session that is closed, and
+/// nobody gets that into the hand a second time.
 #[test]
-fn finalize_sends_one_completion_and_a_repeat_is_the_same_upsert() {
+fn finalize_sends_one_completion_and_a_repeat_sends_none() {
     let root = scan_temp_dir("rec-42-1-finalize");
     let folder = root.join("keeper-rec session");
     let spy = Arc::new(ArchiveSpy::default());
@@ -2048,14 +2051,13 @@ fn finalize_sends_one_completion_and_a_repeat_is_the_same_upsert() {
         "a second terminal event reached the archive through the sink"
     );
 
-    // The direct call the production path never makes: a second, identical
-    // upsert onto the same key.
+    // The direct call the production path never makes.
+    let written = std::fs::read(folder.join("manifest.json")).expect("a manifest");
     sink.finalize();
-    let completions = spy.completions();
-    assert_eq!(completions.len(), 2);
+    assert_eq!(spy.completions().len(), 1, "it is closed once");
     assert_eq!(
-        completions[1].session_id, completions[0].session_id,
-        "a duplicate finalize must key onto the same row, never a second one"
+        std::fs::read(folder.join("manifest.json")).expect("a manifest"),
+        written
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2090,6 +2092,7 @@ fn note_stub_sink(folder: &Path, session_id: &str, title: Option<&str>) -> Recor
             tags: Some(vec!["standup".to_owned(), "eng".to_owned()]),
             custom: None,
             linked_note: None,
+            unlocked: false,
         }),
         Some(INDEXED_STARTED_AT.to_owned()),
     )
@@ -2105,6 +2108,7 @@ fn note_stub_sink(folder: &Path, session_id: &str, title: Option<&str>) -> Recor
         mic_lost_reported: [false; 3],
         clock: SessionClock::default(),
         writers: None,
+        lock: None,
     }
 }
 
@@ -2946,6 +2950,7 @@ fn a_start(root: &Path, name: &str, id: &str) -> Made {
         session_id: id.to_owned(),
         folder,
         above: reservation.made_above.clone(),
+        lock: None,
     }
 }
 
@@ -2989,7 +2994,8 @@ fn a_start_that_is_taken_back_takes_only_what_is_its_own() {
 
     // And its own, once there is sound in it.
     let made = a_start(&root, "five", "5");
-    std::fs::write(made.folder.join("audio-0000.ogg.partial"), "sound").expect("sound");
+    // Nobody can make out what these are, so they may be sound.
+    std::fs::write(made.folder.join("audio-0000.ogg.partial"), [7; 400]).expect("sound");
     made.take_back();
     assert!(made.folder.join("manifest.json").is_file());
 }
@@ -3027,8 +3033,48 @@ fn a_last_word_does_not_close_a_session_with_an_open_file() {
     };
     assert_eq!(status(), ManifestStatus::Recording);
     assert!(partial.is_file());
-    assert!(keeper_recordings::recording::close_abandoned_session(
-        &made.folder
-    ));
+    use keeper_recordings::recording::{HeldSession, Unfinished, Writer};
+    let held = HeldSession::open(&made.folder, Some("1"), &Writer::IsDone(None));
+    assert_eq!(held.expect("free").finish(), Unfinished::Finished);
     assert_eq!(status(), ManifestStatus::Recovered);
+}
+
+/// A start holds the slot while its disk takes long, and the tray asks for it each second:
+/// every time limit of the runtime is over in its time all the same, whichever of its
+/// threads it was that asked.
+#[test]
+fn whoever_waits_for_the_slot_stops_no_clock() {
+    use std::time::{Duration, Instant};
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let slot = Arc::new(run_slot_in(RecordingUiState::Recording, None));
+    for _ in 0..5 {
+        let (held, holds) = std::sync::mpsc::channel();
+        let start = Arc::clone(&slot);
+        let start = std::thread::spawn(move || {
+            let _guard = slot_lock(&start);
+            held.send(()).expect("heard");
+            std::thread::sleep(Duration::from_millis(1_500));
+        });
+        holds.recv().expect("held");
+        for _ in 0..2 {
+            let asks = Arc::clone(&slot);
+            runtime.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(slot_lock(&asks));
+            });
+        }
+        let (over, is_over) = std::sync::mpsc::channel();
+        let began = Instant::now();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            over.send(began.elapsed()).expect("heard");
+        });
+        let took = is_over.recv().expect("over");
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+        start.join().expect("over");
+    }
 }

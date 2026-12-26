@@ -293,7 +293,7 @@ async fn started<R: keeper_recordings::recording::Recorder + Send + Sync + 'stat
     state: &AppState,
     telemetry: &Arc<Telemetry>,
     session: SessionStart,
-    recorder: impl FnOnce(Option<Arc<keeper_recorder::session_lock::SessionLock>>) -> Arc<R> + Send,
+    recorder: impl FnOnce(Option<Arc<keeper_recordings::session_lock::SessionLock>>) -> Arc<R> + Send,
 ) -> Result<RecordingStatusVm, IpcError> {
     let started = ipc::start_recording_session(app, state, telemetry, session, recorder).await?;
     Ok(started.status)

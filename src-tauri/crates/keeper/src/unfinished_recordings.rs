@@ -9,16 +9,16 @@
 //! In keeper's data directory, two files for each: `unfinished-recordings/<session>.json`
 //! with the folder's path and how often it was tried, and nothing of what is recorded;
 //! and an empty `<session>.lock`, locked by whoever writes the session
-//! ([`keeper_recorder::session_lock`]).
+//! ([`keeper_recordings::session_lock`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use keeper_recorder::session_lock::{is_held, SessionLock};
 use keeper_recordings::recording::{
-    finish_unfinished_session, sync_folder, SessionManifest, Unfinished,
+    finish_unfinished_session, is_plain, sync_folder, Asked, Locks, SessionManifest, Unfinished,
 };
+use keeper_recordings::session_lock::SessionLock;
 use serde::{Deserialize, Serialize};
 
 const FOLDER: &str = "unfinished-recordings";
@@ -72,8 +72,9 @@ fn entry(data_dir: &Path, session_id: &str) -> PathBuf {
     data_dir.join(FOLDER).join(format!("{session_id}.json"))
 }
 
-fn lock(data_dir: &Path, session_id: &str) -> PathBuf {
-    data_dir.join(FOLDER).join(format!("{session_id}.lock"))
+/// Where the locks of the sessions are.
+pub(crate) fn locks(data_dir: &Path) -> Locks {
+    Locks::within(data_dir.join(FOLDER))
 }
 
 fn made_list(data_dir: &Path) -> std::io::Result<PathBuf> {
@@ -87,6 +88,10 @@ fn made_list(data_dir: &Path) -> std::io::Result<PathBuf> {
 
 fn write(data_dir: &Path, session_id: &str, one: &Entry) -> std::io::Result<()> {
     use std::io::Write as _;
+    // An id may come from a manifest of another computer: it is a name here, or nothing.
+    if !is_plain(session_id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let list = made_list(data_dir)?;
     let at = entry(data_dir, session_id);
     let beside = at.with_extension("tmp");
@@ -106,9 +111,11 @@ pub(crate) fn remember(data_dir: &Path, session_id: &str, folder: &Path) {
 }
 
 /// Lock the session `session_id` for whoever writes it. A recording goes on without it,
-/// as one of an older keeper did: nobody can tell then that a recorder outlives keeper.
+/// and its manifest says so ([`keeper_recordings::recording::SessionMeta::unlocked`]).
 pub(crate) fn lock_session(data_dir: &Path, session_id: &str) -> Option<SessionLock> {
-    let locked = made_list(data_dir).and_then(|_| SessionLock::take(&lock(data_dir, session_id)));
+    let at = locks(data_dir).of(session_id);
+    let at = at.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let locked = made_list(data_dir).and_then(|_| SessionLock::take(&at?));
     locked
         .inspect_err(|error| tracing::warn!(%error, "a recording could not be locked"))
         .ok()
@@ -116,7 +123,8 @@ pub(crate) fn lock_session(data_dir: &Path, session_id: &str) -> Option<SessionL
 
 /// The session's folder is as it stays, or was taken back.
 pub(crate) fn forget(data_dir: &Path, session_id: &str) {
-    for file in [entry(data_dir, session_id), lock(data_dir, session_id)] {
+    let entry = is_plain(session_id).then(|| entry(data_dir, session_id));
+    for file in entry.into_iter().chain(locks(data_dir).of(session_id)) {
         match std::fs::remove_file(file) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 tracing::warn!(%error, "a finished recording stays on the list of unfinished ones");
@@ -129,12 +137,6 @@ pub(crate) fn forget(data_dir: &Path, session_id: &str) {
 
 fn session_id(folder: &Path) -> Option<String> {
     SessionManifest::load(folder).ok()?.meta?.session_id
-}
-
-/// Whether a recorder still writes the session in `folder`: one of this keeper's or of an
-/// earlier one that is gone.
-pub(crate) fn is_written(data_dir: &Path, folder: &Path) -> bool {
-    session_id(folder).is_some_and(|id| is_held(&lock(data_dir, &id)))
 }
 
 /// Every entry that reads, by its session.
@@ -170,17 +172,22 @@ pub(crate) fn resting(data_dir: &Path, now: i64) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// The session in `folder` was tried by another look at this start of keeper, and stays
-/// unfinished: counted here, and written down where nobody had.
-pub(crate) fn hindered(data_dir: &Path, folder: &Path, now: i64) {
-    let Some(id) = session_id(folder) else { return };
+/// The session in `folder` was found by a walk and stays unfinished: write it down where
+/// nobody had, so that it is looked at again. `now` where that was a try that is counted.
+/// Its id.
+pub(crate) fn write_down(data_dir: &Path, folder: &Path, now: Option<i64>) -> Option<String> {
+    let id = session_id(folder).filter(|id| is_plain(id))?;
     let known = std::fs::read(entry(data_dir, &id))
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok());
     // One that is on the list was tried, and counted, by [`look`].
     if known.is_none_or(|one: Entry| one.folder != folder) {
-        count(data_dir, &id, Entry::of(folder), now);
+        match now {
+            Some(now) => count(data_dir, &id, Entry::of(folder), now),
+            None => update(data_dir, &id, &Entry::of(folder)),
+        }
     }
+    Some(id)
 }
 
 fn count(data_dir: &Path, id: &str, mut one: Entry, now: i64) {
@@ -206,7 +213,7 @@ fn update(data_dir: &Path, id: &str, one: &Entry) {
 pub(crate) struct Look {
     /// The folders whose session was finished by it.
     pub finished: Vec<PathBuf>,
-    /// Whether a session has to wait for whoever writes it.
+    /// Whether a session has to wait for whoever writes it, or may.
     pub waits: bool,
     /// The sessions of which something did not read, or could not be renamed or written.
     pub hindered: BTreeSet<String>,
@@ -219,8 +226,8 @@ pub(crate) struct About<'a> {
     pub first: bool,
     /// These are left out.
     pub skip: &'a BTreeSet<String>,
-    /// Whether this keeper records into the folder now.
-    pub records: &'a dyn Fn(&Path) -> bool,
+    /// Who writes them.
+    pub asked: Asked<'a>,
     /// Whether the archive has the finished session in the folder, or never will.
     pub archived: &'a dyn Fn(&Path) -> bool,
 }
@@ -232,15 +239,12 @@ pub(crate) struct About<'a> {
 pub(crate) fn look(data_dir: &Path, about: &About<'_>) -> Look {
     let mut came = Look::default();
     for (id, mut one) in entries(data_dir) {
-        if about.skip.contains(&id) || one.rests(about.now) || (about.records)(&one.folder) {
-            continue;
-        }
-        if is_held(&lock(data_dir, &id)) {
-            came.waits = true;
+        let records = (about.asked.records)(&one.folder);
+        if about.skip.contains(&id) || one.rests(about.now) || records {
             continue;
         }
         let known = one.clone();
-        let after = finish_unfinished_session(&one.folder, &id, &|folder| (about.records)(folder));
+        let after = finish_unfinished_session(&one.folder, &id, about.asked);
         match after {
             Unfinished::Finished => {
                 tracing::info!("an unfinished recording was finished where it was made");
@@ -250,7 +254,7 @@ pub(crate) fn look(data_dir: &Path, about: &About<'_>) -> Look {
                 forget(data_dir, &id);
                 continue;
             }
-            // Somebody else is at it just now.
+            // Its recorder outlived the last keeper, or somebody is at it just now.
             Unfinished::Live => came.waits = true,
             Unfinished::Over | Unfinished::Elsewhere => {}
             Unfinished::Missing => {
@@ -322,7 +326,11 @@ mod tests {
                 now,
                 first: true,
                 skip: &BTreeSet::new(),
-                records,
+                asked: Asked {
+                    locks: &locks(data),
+                    records,
+                    outlives: false,
+                },
                 archived: &|_| archived,
             },
         )
@@ -425,9 +433,21 @@ mod tests {
         std::fs::create_dir_all(&data).expect("data");
         session(&data, &folder, "0");
         forget(&data, "0");
-        hindered(&data, &folder, DAY);
-        hindered(&data, &folder, DAY);
+        for _ in 0..2 {
+            let id = write_down(&data, &folder, Some(DAY));
+            assert_eq!(id.as_deref(), Some("0"));
+        }
         assert_eq!(entries(&data)[0].1.tries, 1);
+        // One that only waits is no try.
+        forget(&data, "0");
+        write_down(&data, &folder, None);
+        assert_eq!(entries(&data)[0].1.tries, 0);
+        // And an id that is a path writes nothing anywhere.
+        let mut manifest = SessionManifest::load(&folder).expect("a manifest");
+        manifest.meta.as_mut().expect("meta").session_id = Some("../../one".to_owned());
+        manifest.write().expect("written");
+        assert_eq!(write_down(&data, &folder, None), None);
+        assert_eq!(listed(&data), ["0"]);
     }
 
     /// keeper was killed, and the program that records for it still closes its files: the
@@ -466,7 +486,6 @@ mod tests {
         // keeper dies.
         drop(lock);
         let before = std::fs::read(folder.join("manifest.json")).expect("a manifest");
-        assert!(is_written(&data, &folder));
         let while_it_lives = plain(&data, DAY);
         assert!(while_it_lives.waits && while_it_lives.finished.is_empty());
         assert_eq!(
@@ -479,7 +498,6 @@ mod tests {
         let mut word = recorder.stdin.take().expect("its input");
         word.write_all(b"\n").expect("told");
         recorder.wait().expect("ended");
-        assert!(!is_written(&data, &folder));
         assert_eq!(plain(&data, DAY).finished, std::slice::from_ref(&folder));
         assert_eq!(
             std::fs::read(folder.join("audio-0001.ogg")).expect("whole"),
@@ -487,6 +505,6 @@ mod tests {
         );
         assert_eq!(plain(&data, DAY), Look::default(), "once");
         assert_eq!(listed(&data), Vec::<String>::new());
-        assert!(!super::lock(&data, "0").exists());
+        assert!(!locks(&data).of("0").expect("a name").exists());
     }
 }

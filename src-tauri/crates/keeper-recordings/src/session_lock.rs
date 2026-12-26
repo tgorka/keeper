@@ -38,17 +38,31 @@ impl SessionLock {
     }
 }
 
-/// Whether somebody still has the lock at `at`. No file is no proof of anything, as for a
-/// session an older keeper made; one that cannot be asked counts as held.
-pub fn is_held(at: &Path) -> bool {
-    let file = match File::options().write(true).open(at) {
-        Ok(file) => file,
-        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
-    };
-    match file.try_lock() {
-        // Let go of again with the file.
-        Ok(()) => false,
-        Err(TryLockError::WouldBlock | TryLockError::Error(_)) => true,
+/// What came of asking for the lock of a session that somebody else began.
+#[derive(Debug)]
+pub enum Taken {
+    /// Nobody writes it, and nobody will while this is kept.
+    Free(SessionLock),
+    Held,
+    /// There is no such file, which proves nothing: an older keeper made none.
+    None,
+    /// Not known. That is no leave to go on.
+    Unknown(std::io::Error),
+}
+
+impl SessionLock {
+    /// Take the lock whose file is at `at`, where there is one.
+    pub fn take_there(at: &Path) -> Taken {
+        let file = match File::options().write(true).open(at) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Taken::None,
+            Err(error) => return Taken::Unknown(error),
+        };
+        match file.try_lock() {
+            Ok(()) => Taken::Free(Self(file)),
+            Err(TryLockError::WouldBlock) => Taken::Held,
+            Err(TryLockError::Error(error)) => Taken::Unknown(error),
+        }
     }
 }
 
@@ -56,6 +70,10 @@ pub fn is_held(at: &Path) -> bool {
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
+
+    fn is_held(at: &Path) -> bool {
+        matches!(SessionLock::take_there(at), Taken::Held)
+    }
 
     fn child(lock: &SessionLock, does: &str) -> Child {
         let spawn = || {
@@ -75,7 +93,7 @@ mod tests {
     fn a_lock_lives_as_long_as_the_last_who_has_it() {
         let place = tempfile::tempdir().expect("a place");
         let at = place.path().join("s.lock");
-        assert!(!is_held(&at), "there is none");
+        assert!(matches!(SessionLock::take_there(&at), Taken::None));
         for kill in [false, true] {
             let lock = SessionLock::take(&at).expect("free");
             assert!(is_held(&at));

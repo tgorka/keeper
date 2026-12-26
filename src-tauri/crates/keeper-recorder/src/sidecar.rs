@@ -35,7 +35,7 @@ use keeper_recordings::recording::{
     verify_protocol_version, RecordingEvent, SessionParams, SidecarLogLevel,
 };
 
-use crate::session_lock::SessionLock;
+use keeper_recordings::session_lock::SessionLock;
 
 /// The logical sidecar name for the first-party Swift capture sidecar (Story 16.1).
 /// Resolved per-arch next to the executable via [`Platform::sidecar_path`]
@@ -408,7 +408,7 @@ async fn fetch_request_camera(
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct DesktopRecorder {
     platform: Arc<dyn Platform>,
-    /// What says that a session is still written ([`crate::session_lock`]): the sidecar
+    /// What says that a session is still written ([`keeper_recordings::session_lock`]): the sidecar
     /// inherits it, and may outlive this process.
     lock: Option<Arc<SessionLock>>,
 }
@@ -813,6 +813,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_sidecar_inherits_the_lock_of_its_session() {
+        use keeper_recordings::session_lock::Taken;
         let place = tempfile::tempdir().expect("place");
         let at = place.path().join("one.lock");
         let lock = SessionLock::take(&at).expect("free");
@@ -821,9 +822,10 @@ mod tests {
         let other = launch(&mut command, None).expect("started");
         let mut sidecar = launch(&mut command, Some(&lock)).expect("started");
         drop(lock);
-        assert!(crate::session_lock::is_held(&at));
+        let is_held = || matches!(SessionLock::take_there(&at), Taken::Held);
+        assert!(is_held());
         sidecar.kill().await.expect("killed");
-        assert!(!crate::session_lock::is_held(&at), "the other one has it");
+        assert!(!is_held(), "the other one has it");
         drop(other);
     }
 

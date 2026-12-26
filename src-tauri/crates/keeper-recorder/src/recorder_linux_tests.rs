@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use keeper_recordings::recording::{
-    recover_orphaned_sessions, CaptureTarget, ManifestStatus, MicSelection, Recorder,
+    recover_orphaned_sessions, Asked, CaptureTarget, Locks, ManifestStatus, MicSelection, Recorder,
     RecordingClock, RecordingEvent, RecordingSession, SegmentEntry, SessionDevices,
     SessionManifest, SessionParams, SessionState,
 };
@@ -811,16 +811,23 @@ fn kill_while_recording(folder: &Path, format: Format, after: Duration) {
     assert!(partial.exists(), "it was killed in the middle of a segment");
 }
 
+/// The sessions a next start finishes.
+fn recovered(base: &Path) -> Vec<PathBuf> {
+    let asked = Asked {
+        locks: &Locks::within(base.join("locks")),
+        records: &|_| false,
+        outlives: false,
+    };
+    recover_orphaned_sessions(base, asked).finished
+}
+
 #[test]
 fn a_killed_recording_is_recovered_as_a_macs_is() {
     for format in formats_here() {
         let place = tempfile::tempdir().expect("place");
         let folder = place.path().join("2026/call");
         kill_while_recording(&folder, format, Duration::from_millis(5_000));
-        assert_eq!(
-            recover_orphaned_sessions(place.path(), &|_| false),
-            std::slice::from_ref(&folder)
-        );
+        assert_eq!(recovered(place.path()), std::slice::from_ref(&folder));
         let manifest = SessionManifest::load(&folder).expect("manifest");
         assert_eq!(manifest.status, ManifestStatus::Recovered);
         let name = format!("audio-0000.{}", format.extension());
@@ -843,10 +850,7 @@ fn a_recording_killed_before_its_first_sound_was_kept_leaves_no_file() {
     let place = tempfile::tempdir().expect("place");
     let folder = place.path().join("call");
     kill_while_recording(&folder, format, Duration::from_millis(300));
-    assert_eq!(
-        recover_orphaned_sessions(place.path(), &|_| false),
-        std::slice::from_ref(&folder)
-    );
+    assert_eq!(recovered(place.path()), std::slice::from_ref(&folder));
     let manifest = SessionManifest::load(&folder).expect("manifest");
     assert!(manifest.segments.is_empty(), "{:?}", manifest.segments);
     let left: Vec<_> = std::fs::read_dir(&folder)

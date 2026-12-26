@@ -80,12 +80,19 @@ numbering, so a recording made here opens there.
   recording by its own folder, also where another one is recorded into by then
   (`unfinished-recordings/` in keeper's data directory lists them). A recorder that is a
   program of its own, as on a Mac, may outlive keeper: it holds a lock there as long as it
-  lives, and its recording is finished once it is gone, in the same run.
-- **A recording is finished only whole**: its folder was listed to the end, and each file
-  with a `.partial` name was given its own name or found to hold nothing. Where one does
-  not read, or cannot be renamed, the recording stays unfinished with what it has, and
-  keeper tries again a minute later and at the next four starts, then once a week. A
-  folder that is not there (a drive that is away) is looked for for ninety days.
+  lives, and its recording is finished once it is gone, in the same run. One without a lock
+  (an older keeper's on a Mac, or where the lock could not be made) is left until none of
+  its files has changed for ten minutes.
+- **A start that does not come to record**, because it was stopped or nothing could be
+  opened, leaves nothing: keeper answers that it did not begin, and takes back its folder
+  and its id. A note's block that asked for it stays as it was.
+- **A recording is finished only whole**, at its ordinary end too: its folder and every
+  segment in it was read, and each file with a `.partial` name was given its own name or
+  found to hold nothing. Only names exactly as the recorder gives them count. Where one does
+  not read, cannot be renamed, or two could be the same segment, the recording stays
+  unfinished with what it has, and keeper tries again a minute later and at the next four
+  starts, then once a week. A folder that is not there (a drive that is away) is looked for
+  for ninety days.
 - **A crash** (or a kill) costs the last two or three seconds: every segment is
   written through under its `.partial` name with its index renewed every two
   seconds, and the next start or launch finishes it or, if it holds no sound yet,

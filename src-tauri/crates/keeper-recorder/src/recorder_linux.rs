@@ -34,8 +34,9 @@ use keeper_core::vm::{
     RecordingCapabilitiesVm, RecordingDeviceVm, RecordingSourcesVm, TccPermission,
 };
 use keeper_recordings::recording::{
-    resolve_partial_segments, sync_folder, PartialSegmentOutcome, Recorder, RecordingEvent,
-    SessionParams, PARTIAL_SEGMENT_SUFFIX,
+    sync_folder, HeldSession, PartialSegmentOutcome, PartialSegmentRecovery, Recorder,
+    RecordingEvent, SessionManifest, SessionParams, Writer as SessionWriter,
+    PARTIAL_SEGMENT_SUFFIX,
 };
 use tokio::sync::mpsc;
 
@@ -305,6 +306,9 @@ impl SoundServer for Tone {
     }
 
     fn microphone(&self, _id: &str) -> Result<gst::Element, String> {
+        if std::env::var("KEEPER_TEST_STALL").is_ok_and(|stalls| stalls == "deaf") {
+            return Err("this microphone cannot be opened".to_owned());
+        }
         let described = format!(
             "audiotestsrc is-live=true samplesperbuffer=480 volume=0.4 \
              ! capsfilter caps=audio/x-raw,rate={RATE},channels=1"
@@ -847,6 +851,9 @@ impl Recorder for LinuxAudioRecorder {
             server: Arc::clone(&self.server),
             format: self.format,
             folder: folder.to_path_buf(),
+            id: SessionManifest::load(folder)
+                .ok()
+                .and_then(|manifest| manifest.session_id().map(str::to_owned)),
             segment_bytes: u64::from(params.segment_mb) * 1_000_000,
             segment_nanos: u64::from(params.max_segment_seconds) * 1_000_000_000,
             picked: params.microphone.and_then(|one| one.device_id),
@@ -926,6 +933,8 @@ struct Session {
     server: Arc<dyn SoundServer>,
     format: Format,
     folder: PathBuf,
+    /// The session's identity, as its manifest had it when it began.
+    id: Option<String>,
     segment_bytes: u64,
     segment_nanos: u64,
     /// The microphone the person picked; `None`, or a lost one, is the default.
@@ -1398,7 +1407,7 @@ impl Session {
             return;
         }
         let ends = std::mem::take(&mut self.unresolved);
-        let mut resolved = match resolve_partial_segments(&self.folder) {
+        let mut resolved = match self.resolve_partials() {
             Ok(resolved) => resolved,
             Err(error) => {
                 tracing::error!(target: "keeper::recording", %error, "the session's folder does not list");
@@ -1427,6 +1436,17 @@ impl Session {
                 PartialSegmentOutcome::Discarded => {}
             }
         }
+    }
+
+    /// Settle what is left in this session's own folder, whatever lies there by now.
+    fn resolve_partials(&self) -> std::io::Result<Vec<PartialSegmentRecovery>> {
+        HeldSession::open(
+            &self.folder,
+            self.id.as_deref(),
+            &SessionWriter::IsDone(None),
+        )
+        .map_err(|why| std::io::Error::other(format!("the session's folder: {why:?}")))?
+        .resolve_partials()
     }
 
     /// Leave a segment's file for [`Self::end`] to look into: it was written to until

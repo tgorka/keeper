@@ -75,7 +75,7 @@ struct GatedWriter {
 
 /// A debug build's seam (`quitting::stalls`): somebody holds the log for a minute, from
 /// when this answers.
-#[cfg(debug_assertions)]
+#[cfg(all(desktop, debug_assertions))]
 pub(crate) fn hold_for_test() {
     let (holds, held) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

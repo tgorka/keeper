@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
         .expect("create session folder + manifest");
         std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
         manifest.reconcile_from_dir().expect("reconcile");
-        manifest.set_status(status);
+        manifest.status = status;
         manifest.write().expect("write manifest");
         folder
     }
@@ -1750,7 +1750,7 @@ pub(crate) mod tests {
         std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 100]).expect("segment");
         manifest.reconcile_from_dir().expect("reconcile");
         manifest.retitle(title.map(str::to_owned));
-        manifest.set_status(ManifestStatus::Finalized);
+        manifest.status = ManifestStatus::Finalized;
         manifest.write().expect("write manifest");
         folder
     }

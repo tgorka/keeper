@@ -21,9 +21,16 @@
 //! no trait object). `is_available()` returns `false` (never an error) when the
 //! sidecar can't be resolved.
 
+mod held;
+#[cfg(all(test, unix))]
+mod held_tests;
 pub mod outside;
 pub mod path_template;
 pub mod removal;
+
+pub use held::{
+    finish_unfinished_session, is_plain, session_is_over, Asked, HeldSession, Locks, Writer,
+};
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1259,15 +1266,6 @@ pub(crate) const AUDIO_SEGMENT_STEM_PREFIX: &str = "audio-";
 /// finished session must never leave behind, and one the ledger never carries.
 pub const PARTIAL_SEGMENT_SUFFIX: &str = ".partial";
 
-/// Whether `extension` is a container a recorder of ours writes a segment in:
-/// `.mov` for screen and camera, `.m4a` for audio, and `.ogg` for the audio of a
-/// Linux machine with no AAC encoder.
-fn is_segment_extension(extension: &str) -> bool {
-    ["mov", "m4a", "ogg"]
-        .iter()
-        .any(|known| extension.eq_ignore_ascii_case(known))
-}
-
 /// Split a directory entry's file name into the name it will carry once
 /// finished and whether it is still being written (Story 41.3).
 ///
@@ -1556,6 +1554,10 @@ pub struct SessionMeta {
     /// [`Self::note`], which is the user's free text.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub linked_note: Option<LinkedNote>,
+    /// Its lock could not be made ([`crate::session_lock`]): nothing but the quiet of its
+    /// files says that nobody writes it any more. Set by the shell at start.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub unlocked: bool,
 }
 
 /// Where a session started from a note came from (story 88.9). Relative to
@@ -1657,6 +1659,7 @@ impl SessionMeta {
             tags,
             custom: (!custom.is_empty()).then_some(custom),
             linked_note: None,
+            unlocked: false,
         }
     }
 
@@ -1888,9 +1891,11 @@ impl SessionManifest {
         // Like the identity, the note a session was started from is not the
         // form's to change.
         let linked_note = self.meta.as_ref().and_then(|meta| meta.linked_note.clone());
+        let unlocked = self.meta.as_ref().is_some_and(|meta| meta.unlocked);
         let edited = SessionMeta {
             title,
             linked_note,
+            unlocked,
             ..SessionMeta::from_input(session_id, input)
         };
         if self.meta.is_some() || edited != SessionMeta::default() {
@@ -1928,9 +1933,9 @@ impl SessionManifest {
         self.segments.push(entry);
     }
 
-    /// Set the persisted session status (the caller then [`Self::write`]s).
-    pub fn set_status(&mut self, status: ManifestStatus) {
-        self.status = status;
+    /// The session's identity, where it has one ([`SessionMeta::session_id`]).
+    pub fn session_id(&self) -> Option<&str> {
+        self.meta.as_ref()?.session_id.as_deref()
     }
 
     /// The number of **main-track** segments in the ledger (Story 20.3, FR-71) —
@@ -2017,117 +2022,68 @@ impl SessionManifest {
     /// [`resolve_partial_segments`] runs BEFORE this on the recovery path and
     /// either renames a usable one onto its final name (so this sees an
     /// ordinary segment) or removes it (so this sees nothing).
-    pub fn reconcile_from_dir(&mut self) -> Result<(), RecordingError> {
-        self.reconcile_what_reads().map(|_whole| ())
-    }
-
-    /// [`Self::reconcile_from_dir`], and whether the ledger is whole: `false` where an
-    /// entry of the folder, or the size of a segment, did not read.
-    fn reconcile_what_reads(&mut self) -> Result<bool, RecordingError> {
+    ///
+    /// The answer is whether the ledger is whole. **An entry goes only where its file is
+    /// known to be gone**: a segment that is listed and does not say its size stays with
+    /// what was known of it, and so does all of the ledger where the folder does not list
+    /// (then this is an error).
+    pub fn reconcile_from_dir(&mut self) -> Result<bool, RecordingError> {
+        let names = names_in(&self.folder).map_err(|e| manifest_io("read session folder", &e))?;
         let mut whole = true;
-        let entries =
-            std::fs::read_dir(&self.folder).map_err(|e| manifest_io("read session folder", &e))?;
-        // Snapshot the only-capture-time-known bounds by (track, index)
-        // before the event-fed list is discarded. Keyed on the PAIR (Story
-        // 20.1, FR-73): `screen-0000` and `camera-0000` share an index by
+        // The only-capture-time-known bounds by (track, index). Keyed on the PAIR
+        // (Story 20.1, FR-73): `screen-0000` and `camera-0000` share an index by
         // design, so an index-only key would let one track's bounds clobber
         // the other's.
-        let known_bounds: std::collections::HashMap<(String, u32), (Option<f64>, Option<f64>)> =
-            self.segments
-                .iter()
-                .map(|s| ((s.track.clone(), s.index), (s.pts_start, s.pts_end)))
+        let known: std::collections::HashMap<(String, u32), SegmentEntry> =
+            std::mem::take(&mut self.segments)
+                .into_iter()
+                .map(|entry| ((entry.track.clone(), entry.index), entry))
                 .collect();
         let mut segments: Vec<SegmentEntry> = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    tracing::warn!(%error, "manifest reconcile: skipping unreadable dir entry");
-                    whole = false;
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
-                tracing::warn!("manifest reconcile: skipping non-UTF-8 file name");
+        for file in names.iter().filter_map(|name| name.to_str()) {
+            // Only a name exactly as the recorders give it is an authoritative entry: a
+            // `.partial` (Story 41.3: committing an in-progress segment at whatever length
+            // it reached is exactly the corrupt-forever entry the suffix exists to
+            // prevent) and a stray `*.mov` are none.
+            let Some((track, index)) = session_segment_identity(file) else {
                 continue;
             };
-            // A `.partial` is refused here explicitly rather than by accident
-            // of its extension (Story 41.3): committing an in-progress segment
-            // to the ledger at whatever length it reached is exactly the
-            // corrupt-forever entry the suffix exists to prevent.
-            if file.ends_with(PARTIAL_SEGMENT_SUFFIX) {
-                continue;
-            }
-            let is_segment_file = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(is_segment_extension);
-            if !is_segment_file {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                tracing::warn!("manifest reconcile: skipping .mov with a non-UTF-8 stem");
-                continue;
-            };
-            // Only this session's own `screen-####.mov` / `camera-####.mov`
-            // segments (Story 20.1) are authoritative ledger entries — a stray
-            // `*.mov` with a trailing digit run must not pollute the ledger or
-            // collide on `(track, index)`. The stem prefix names the track.
-            let track = if stem.starts_with(SEGMENT_STEM_PREFIX) {
-                "screen"
-            } else if stem.starts_with(CAMERA_SEGMENT_STEM_PREFIX) {
-                "camera"
-            } else if stem.starts_with(AUDIO_SEGMENT_STEM_PREFIX) {
-                // Story 21.3: audio-only sessions ledger their `audio-####`
-                // files as their own track.
-                "audio"
-            } else {
-                continue;
-            };
-            let Some(index) = segment_index_from_stem(stem) else {
-                tracing::warn!(
-                    "manifest reconcile: skipping segment-prefixed file without a segment index"
-                );
-                continue;
-            };
+            let path = self.folder.join(file);
+            let known = known.get(&(track.to_owned(), index));
             // `fs::metadata` (follows symlinks) — the authoritative size of the
-            // real file; an unreadable/dangling entry is skipped, never fatal.
-            let metadata = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata,
+            // real file.
+            let bytes = match size_of(&path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    tracing::warn!("manifest reconcile: skipping an entry that is no file");
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    tracing::warn!(%error, "manifest reconcile: skipping unreadable segment");
+                    tracing::warn!(%error, "manifest reconcile: a segment does not read");
                     whole = false;
+                    segments.extend(known.filter(|entry| entry.file == file).cloned());
                     continue;
                 }
             };
-            if !metadata.is_file() {
-                tracing::warn!("manifest reconcile: skipping non-file .mov entry");
-                continue;
-            }
-            let (pts_start, pts_end) = known_bounds
-                .get(&(track.to_owned(), index))
-                .copied()
-                .unwrap_or((None, None));
-            // Disk is authoritative about size — but on a clone that stores
-            // this segment as a git-LFS pointer, `metadata().len()` is the
-            // stand-in's length, not the capture's. The pointer carries the
-            // real number, so prefer it and leave the manifest true on every
-            // machine the folder reaches. Measured field damage without this:
-            // a synced session whose four segments (799 MB … 1.9 GB) were
-            // rewritten to 134 and 135 bytes, then committed (DW-256).
-            let bytes = lfs_pointer_media_size(&path).unwrap_or(metadata.len());
             segments.push(SegmentEntry {
                 index,
                 file: file.to_owned(),
-                bytes,
+                // Disk is authoritative about size — but on a clone that stores
+                // this segment as a git-LFS pointer, `metadata().len()` is the
+                // stand-in's length, not the capture's. The pointer carries the
+                // real number, so prefer it and leave the manifest true on every
+                // machine the folder reaches. Measured field damage without this:
+                // a synced session whose four segments (799 MB … 1.9 GB) were
+                // rewritten to 134 and 135 bytes, then committed (DW-256).
+                bytes: lfs_pointer_media_size(&path).unwrap_or(bytes),
                 track: track.to_owned(),
-                pts_start,
-                pts_end,
+                pts_start: known.and_then(|entry| entry.pts_start),
+                pts_end: known.and_then(|entry| entry.pts_end),
             });
         }
-        // Deterministic order even across equal indices (two files whose stems
-        // share a numeric run) — sort by (index, file), both compared.
+        // Deterministic order even across equal indices (two tracks of one moment) — sort
+        // by (index, file), both compared.
         segments.sort_by(|a, b| (a.index, a.file.as_str()).cmp(&(b.index, b.file.as_str())));
         self.segments = segments;
         Ok(whole)
@@ -2305,7 +2261,7 @@ fn spend(left: &mut usize) -> bool {
 /// **The live-session guard.** An on-disk `status:"recording"` cannot by
 /// itself distinguish a crashed orphan from a session that is *currently*
 /// recording (a live session persists `recording` for its whole duration), so
-/// the shell passes `is_active` — a predicate over its reserved-live-folder
+/// the shell passes `asked` — a predicate over its reserved-live-folder
 /// set. It is consulted **immediately before** the salvage write, and a
 /// reserved folder is skipped untouched: recovery must never rewrite an active
 /// session's manifest to `recovered` mid-capture. A bare `&dyn Fn` keeps this
@@ -2323,11 +2279,8 @@ fn spend(left: &mut usize) -> bool {
 /// Firewall-clean: `std::fs` + serde + the bare predicate only — no shell, no
 /// Apple framework, no process API (enforced by
 /// `tests::dependency_firewall_holds`).
-pub fn recover_orphaned_sessions(
-    base_dir: &Path,
-    is_active: &dyn Fn(&Path) -> bool,
-) -> Vec<PathBuf> {
-    recover_sessions(base_dir, is_active).finished
+pub fn recover_orphaned_sessions(base_dir: &Path, asked: Asked<'_>) -> Recovery {
+    recover_orphaned_sessions_within(base_dir, asked, RECOVERY_MAX_VISITS)
 }
 
 /// What one walk came to, each list in the order of its paths.
@@ -2336,11 +2289,8 @@ pub struct Recovery {
     pub finished: Vec<PathBuf>,
     /// These are as unfinished as they were ([`Unfinished::Hindered`]).
     pub hindered: Vec<PathBuf>,
-}
-
-/// [`recover_orphaned_sessions`], and which sessions are to be tried again.
-pub fn recover_sessions(base_dir: &Path, is_active: &dyn Fn(&Path) -> bool) -> Recovery {
-    recover_orphaned_sessions_within(base_dir, is_active, RECOVERY_MAX_VISITS)
+    /// These are written, or may be ([`Unfinished::Live`]).
+    pub live: Vec<PathBuf>,
 }
 
 /// [`recover_orphaned_sessions`] with its visit budget as an argument, so the
@@ -2349,7 +2299,7 @@ pub fn recover_sessions(base_dir: &Path, is_active: &dyn Fn(&Path) -> bool) -> R
 /// through the public entry point, which always passes the real budget.
 fn recover_orphaned_sessions_within(
     base_dir: &Path,
-    is_active: &dyn Fn(&Path) -> bool,
+    asked: Asked<'_>,
     max_visits: usize,
 ) -> Recovery {
     let mut recovered = Recovery::default();
@@ -2427,13 +2377,19 @@ fn recover_orphaned_sessions_within(
             if folder.join("manifest.json").is_file() {
                 match SessionManifest::load(&folder) {
                     Ok(manifest) => {
-                        match salvage_session_folder(manifest, is_active) {
+                        if manifest.status != ManifestStatus::Recording {
+                            continue;
+                        }
+                        let id = manifest.session_id();
+                        let looked = match HeldSession::open(&folder, id, &Writer::Ask(asked)) {
+                            Ok(mut held) => held.finish(),
+                            Err(why) => why,
+                        };
+                        match looked {
                             Unfinished::Finished => recovered.finished.push(folder),
                             Unfinished::Hindered => recovered.hindered.push(folder),
-                            Unfinished::Over
-                            | Unfinished::Live
-                            | Unfinished::Elsewhere
-                            | Unfinished::Missing => {}
+                            Unfinished::Live => recovered.live.push(folder),
+                            Unfinished::Over | Unfinished::Elsewhere | Unfinished::Missing => {}
                         }
                         continue;
                     }
@@ -2472,6 +2428,7 @@ fn recover_orphaned_sessions_within(
     // deterministic across runs and platforms.
     recovered.finished.sort();
     recovered.hindered.sort();
+    recovered.live.sort();
     recovered
 }
 
@@ -2501,8 +2458,7 @@ fn folder_holds_pointer_segments(folder: &Path) -> bool {
         // The finished name decides identity, `.partial` or not — the suffix
         // is exactly the case that must be caught before it is deleted.
         let (finished, _) = split_partial_suffix(name);
-        session_segment_identity(Path::new(finished)).is_some()
-            && lfs_pointer_media_size(&path).is_some()
+        session_segment_identity(finished).is_some() && lfs_pointer_media_size(&path).is_some()
     })
 }
 
@@ -2524,221 +2480,6 @@ pub enum Unfinished {
     Hindered,
 }
 
-/// The folders that a repair is at work in: whoever finds one in here leaves it. A quit,
-/// the start's own pass and the one before a recording come to the same folder.
-static IN_REPAIR: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-struct Repair(PathBuf);
-
-impl Repair {
-    fn of(folder: &Path) -> Option<Self> {
-        let mut all = IN_REPAIR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        all.insert(folder.to_path_buf())
-            .then(|| Self(folder.to_path_buf()))
-    }
-}
-
-impl Drop for Repair {
-    fn drop(&mut self) {
-        let mut all = IN_REPAIR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        all.remove(&self.0);
-    }
-}
-
-/// Finish the loaded session, if it is unfinished and that can be done.
-///
-/// **The one rule by which a session is closed.** Its folder was listed to the end, and
-/// every segment in it under an in-progress name was either given its own name, or read
-/// to its end and found to hold nothing that plays, or is none of this session's (another
-/// form of name, or a segment that is there already). Then, and only then, the manifest
-/// says that it is over. A listing, a read, a rename or a write that fails leaves it
-/// marked as recording, which is how the next look finds it: also after a kill at any
-/// point of this, because every step before the mark is one the next look takes up.
-///
-/// The manifest arrives loaded because the LOAD is what identified this
-/// directory as a session in the first place: a directory whose `manifest.json`
-/// does not parse is walked, not salvaged, so the failure has to be handled
-/// where the walk can still descend.
-fn salvage_session_folder(
-    manifest: SessionManifest,
-    is_active: &dyn Fn(&Path) -> bool,
-) -> Unfinished {
-    // Only a still-`recording` manifest can be orphaned; a terminal
-    // (`finalized`/`recovered`/`failed`) session is read once and left
-    // untouched — this is what makes recovery idempotent.
-    if manifest.status != ManifestStatus::Recording {
-        return Unfinished::Over;
-    }
-    // Never rewrite an unknown future schema.
-    if manifest.version > MANIFEST_VERSION {
-        tracing::warn!(
-            version = manifest.version,
-            "recovery: skipping newer-schema manifest"
-        );
-        return Unfinished::Elsewhere;
-    }
-    // The live-session guard, consulted IMMEDIATELY before the salvage: a
-    // folder the shell has reserved belongs to a session that is live (or
-    // mid-start, or still landing its terminal write) — skip it untouched.
-    // A genuinely-crashed orphan is never reserved and still salvages.
-    if is_active(&manifest.folder) {
-        tracing::debug!("recovery: skipping reserved live session folder");
-        return Unfinished::Live;
-    }
-    // **A recording this machine does not hold is not this machine's to
-    // salvage (DW-256).** A synced recordings folder arrives on every clone,
-    // including one that stores its media as git-LFS pointers — and on that
-    // clone every filesystem answer below is about a 130-byte stand-in: the
-    // `.partial` probe finds no `moov` in a pointer and would DELETE it, and
-    // the rebuild would write the stand-in's length as the capture's size.
-    // Both then commit and travel back to the machine that owns the bytes.
-    //
-    // So the presence of any pointer among the segment files is the answer to
-    // a question this module could not otherwise ask: *was this recorded
-    // here?* If it was not, leave the folder exactly as it is — the machine
-    // that made it will finish it, and its `recording` status is the honest
-    // description of a session whose end this clone has not seen yet.
-    if folder_holds_pointer_segments(&manifest.folder) {
-        tracing::debug!(
-            "recovery: skipping a synced session whose media is not on this machine (LFS pointers)"
-        );
-        return Unfinished::Elsewhere;
-    }
-    let Some(_repair) = Repair::of(&manifest.folder) else {
-        return Unfinished::Live;
-    };
-    // Asked again behind the claim: whoever had it may have finished the session.
-    let mut manifest = match SessionManifest::load(&manifest.folder) {
-        Ok(manifest) if manifest.status == ManifestStatus::Recording => manifest,
-        Ok(_) => return Unfinished::Over,
-        Err(_) => return Unfinished::Hindered,
-    };
-    // The crash left the segment it was writing under its `.partial` name
-    // (Story 41.3). Resolve those FIRST, so the rebuild below sees either an
-    // ordinary finished segment or nothing at all — never a name the ledger
-    // must not carry. Each outcome is logged, because "your last segment was
-    // saved" and "your last segment was empty and is gone" are different
-    // answers and a recovery that does not say which is not a recovery.
-    let known = manifest.segments.clone();
-    let resolved = match partial_segments(&manifest.folder) {
-        Ok(found) => found
-            .into_iter()
-            .map(PartialSegment::resolve)
-            .collect::<Vec<_>>(),
-        Err(error) => {
-            tracing::warn!(%error, "recovery: a session folder could not be listed; it is tried again");
-            return Unfinished::Hindered;
-        }
-    };
-    for one in &resolved {
-        let (index, track) = (one.index, one.track);
-        match one.outcome {
-            PartialSegmentOutcome::Finalized => {
-                tracing::info!(
-                    index,
-                    track,
-                    "recovery: finalised a crash-orphaned partial segment"
-                );
-            }
-            PartialSegmentOutcome::Discarded => {
-                tracing::info!(
-                    index,
-                    track,
-                    "recovery: discarded a partial segment with no usable media"
-                );
-            }
-            // Said where it was decided.
-            PartialSegmentOutcome::Kept | PartialSegmentOutcome::Open => {}
-        }
-    }
-    // Rebuild the ledger from disk (remux-free — only `manifest.json` is
-    // written, and the line above only ever RENAMED a segment file), mark
-    // recovered, atomically rewrite.
-    let whole = manifest.reconcile_what_reads().unwrap_or_else(|error| {
-        tracing::warn!(%error, "recovery: a session folder could not be read; it is tried again");
-        false
-    });
-    let open = |one: &PartialSegmentRecovery| one.outcome == PartialSegmentOutcome::Open;
-    if !whole || resolved.iter().any(open) {
-        // What there is can be played meanwhile.
-        if whole && manifest.segments != known {
-            if let Err(error) = manifest.write() {
-                tracing::warn!(%error, "recovery: an unfinished session's manifest could not be rewritten");
-            }
-        }
-        return Unfinished::Hindered;
-    }
-    manifest.set_status(ManifestStatus::Recovered);
-    if let Err(error) = manifest.write() {
-        tracing::warn!(%error, "recovery: a session's manifest could not be rewritten; it is tried again");
-        return Unfinished::Hindered;
-    }
-    Unfinished::Finished
-}
-
-/// Whether a segment of this session in `folder` still has its in-progress name, or the
-/// folder does not list: then its recorder's last word does not close it, and
-/// [`salvage_session_folder`]'s rule does.
-pub fn has_open_segments(folder: &Path) -> bool {
-    partial_segments(folder).map_or(true, |open| !open.is_empty())
-}
-
-/// Whether anything was recorded into `folder`, under either kind of name; a folder that
-/// does not list may hold everything.
-pub fn holds_segments(folder: &Path) -> bool {
-    names_in(folder).map_or(true, |names| {
-        names
-            .iter()
-            .filter_map(|name| name.to_str())
-            .any(|name| session_segment_identity(Path::new(split_partial_suffix(name).0)).is_some())
-    })
-}
-
-/// Close what the recorder of the session in `folder` left open, once that recorder is
-/// known to be gone: by the rule for a crash, now and not at the next start. Whether
-/// there was anything to close, and it is closed.
-pub fn close_abandoned_session(folder: &Path) -> bool {
-    match SessionManifest::load(folder) {
-        Ok(manifest) => salvage_session_folder(manifest, &|_| false) == Unfinished::Finished,
-        Err(error) => {
-            tracing::warn!(%error, "an abandoned session has no manifest to close it by");
-            false
-        }
-    }
-}
-
-/// Whether the manifest in `folder` says, on the disk, that its session is over.
-pub fn session_is_over(folder: &Path) -> bool {
-    SessionManifest::load(folder).is_ok_and(|manifest| manifest.status != ManifestStatus::Recording)
-}
-
-/// Finish the session `session_id` in `folder`, if that is due, as
-/// [`recover_orphaned_sessions`] does for all below a root. Another session that lies
-/// there by now is not touched.
-pub fn finish_unfinished_session(
-    folder: &Path,
-    session_id: &str,
-    is_active: &dyn Fn(&Path) -> bool,
-) -> Unfinished {
-    let is_there = |file: &Path| file.try_exists().unwrap_or(true);
-    if !is_there(&folder.join("manifest.json")) {
-        return Unfinished::Missing;
-    }
-    let Ok(manifest) = SessionManifest::load(folder) else {
-        return Unfinished::Hindered;
-    };
-    let meta = manifest.meta.as_ref();
-    if meta.and_then(|meta| meta.session_id.as_deref()) != Some(session_id) {
-        return Unfinished::Missing;
-    }
-    salvage_session_folder(manifest, is_active)
-}
-
 /// What [`resolve_partial_segments`] did with one crash-orphaned `.partial`
 /// (Story 41.3, FR-133).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2752,10 +2493,11 @@ pub enum PartialSegmentOutcome {
     /// player could have opened.
     Discarded,
     /// It holds nothing but zeros, which is no segment: it stays under its `.partial`
-    /// name, and its session is over without it.
+    /// name, and holds its session up no longer.
     Kept,
-    /// It did not read, its content could not be made out, or it could not be renamed or
-    /// removed. It stays as it is, to be tried again, and its session unfinished.
+    /// It did not read, its content could not be made out, another file could be the same
+    /// segment, or it could not be renamed or removed. It stays as it is, to be tried
+    /// again, and its session unfinished.
     Open,
 }
 
@@ -2800,88 +2542,208 @@ pub struct PartialSegmentRecovery {
 /// logged and skipped — the bytes stay on disk and one bad file never aborts
 /// the salvage that found it. A finished name that somehow already exists is
 /// never overwritten.
-pub fn resolve_partial_segments(folder: &Path) -> std::io::Result<Vec<PartialSegmentRecovery>> {
-    let found = partial_segments(folder)?;
-    Ok(found.into_iter().map(PartialSegment::resolve).collect())
+fn resolve_partial_segments(folder: &Path) -> std::io::Result<Vec<PartialSegmentRecovery>> {
+    let open = open_segments(folder)?;
+    Ok(open.into_iter().flat_map(OpenSegment::resolve).collect())
 }
 
-/// One of this session's segments under its in-progress name.
-struct PartialSegment {
+/// One segment of a session that has a file under an in-progress name, and none under a
+/// finished one that plays.
+struct OpenSegment {
     track: &'static str,
     index: u32,
-    path: PathBuf,
-    /// Its name once it is finished.
-    finished: PathBuf,
+    /// Each of its files in progress, with the name it takes once it is finished. More
+    /// than one only where they are of different kinds.
+    partials: Vec<(PathBuf, PathBuf)>,
+    /// Whether a file has its finished name already, one that does not play.
+    has_finished: bool,
 }
 
-impl PartialSegment {
-    /// Give it its name, or remove it, or leave it: by what it holds.
-    fn resolve(self) -> PartialSegmentRecovery {
-        let (track, index) = (self.track, self.index);
-        let outcome = self.try_to_resolve().unwrap_or_else(|error| {
-            tracing::warn!(%error, index, track, "recovery: a partial segment does not read or cannot be renamed; it is kept");
-            PartialSegmentOutcome::Open
-        });
-        PartialSegmentRecovery {
-            track,
-            index,
-            outcome,
-        }
-    }
+/// What of a file in progress is known, once it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Plays,
+    /// It was read to its end, and nothing in it plays.
+    Nothing,
+    /// It is zeros to its end.
+    Zeros,
+    /// It did not read, or its content could not be made out.
+    Unknown,
+}
 
-    fn try_to_resolve(&self) -> std::io::Result<PartialSegmentOutcome> {
+impl OpenSegment {
+    /// Give the one file that plays its name, remove what holds nothing, and leave the
+    /// rest: by what all of them hold together, because there is one segment to be had.
+    fn resolve(self) -> Vec<PartialSegmentRecovery> {
         let (track, index) = (self.track, self.index);
-        // A pointer is not media, and "no playable `moov`" is the only thing
-        // the probe below can conclude about one — so without this the
-        // discard arm would delete a synced clone's stand-in for a segment
-        // whose bytes exist on another machine, and commit the deletion
-        // (DW-256). Recovery already refuses such a folder wholesale; this is
-        // the same rule at the one irreversible call in the module, because
-        // this function is public and a future caller will not know.
-        if lfs_pointer_media_size(&self.path).is_some() {
+        let verdicts: Vec<_> = self
+            .partials
+            .iter()
+            .map(|(partial, finished)| {
+                verdict(partial, finished).unwrap_or_else(|error| {
+                    tracing::warn!(%error, index, track, "recovery: a partial segment does not read; it is kept");
+                    Verdict::Unknown
+                })
+            })
+            .collect();
+        let are = |what: Verdict| verdicts.iter().filter(|one| **one == what).count();
+        let plays = are(Verdict::Plays);
+        // One is not published over another, nor beside one that may be the segment too.
+        let conflict = plays > 0 && (plays > 1 || self.has_finished || are(Verdict::Unknown) > 0);
+        if conflict {
             tracing::warn!(
                 index,
                 track,
-                "recovery: leaving a partial segment that is a pointer, not media"
+                "recovery: more than one file could be this segment; all of them are kept, and its session stays unfinished"
             );
-            return Ok(PartialSegmentOutcome::Open);
         }
-        let outcome = match probe_partial_segment(&self.finished, &self.path)? {
-            Probed::Plays => {
-                // Its bytes before its name, as the recorder does it: a power cut must
-                // not leave a finished name with less in it than the partial had.
-                if cfg!(unix) {
-                    std::fs::File::open(&self.path)?.sync_all()?;
-                }
-                // Same directory, same filesystem: a rename, never a copy. Whatever is
-                // in the way there is no segment, or this one would not be here.
-                if std::fs::symlink_metadata(&self.finished).is_ok() {
-                    return Err(std::io::ErrorKind::AlreadyExists.into());
-                }
-                std::fs::rename(&self.path, &self.finished)?;
-                PartialSegmentOutcome::Finalized
-            }
-            // The one removal, and only of what was read to its end and holds nothing.
-            Probed::Nothing => {
-                std::fs::remove_file(&self.path)?;
-                PartialSegmentOutcome::Discarded
-            }
-            Probed::Foreign => {
-                tracing::warn!(
-                    index,
-                    track,
-                    "recovery: keeping a partial segment whose content cannot be made out"
-                );
-                if holds_only_zeros(&self.path)? {
-                    PartialSegmentOutcome::Kept
-                } else {
-                    PartialSegmentOutcome::Open
-                }
-            }
+        let resolved = |outcome| PartialSegmentRecovery {
+            track,
+            index,
+            outcome,
         };
-        cut_here();
-        Ok(outcome)
+        let settle = |((partial, finished), verdict): (&(PathBuf, PathBuf), Verdict)| {
+            if conflict {
+                return resolved(PartialSegmentOutcome::Open);
+            }
+            let settled = settle(partial, finished, verdict).unwrap_or_else(|error| {
+                tracing::warn!(%error, index, track, "recovery: a partial segment could not be renamed or removed; it is kept");
+                PartialSegmentOutcome::Open
+            });
+            resolved(settled)
+        };
+        self.partials
+            .iter()
+            .zip(verdicts.iter().copied())
+            .map(settle)
+            .collect()
     }
+}
+
+/// What the file in progress `partial` holds, which is to be `finished`.
+fn verdict(partial: &Path, finished: &Path) -> std::io::Result<Verdict> {
+    // A pointer is not media, and "no playable `moov`" is the only thing
+    // the probe below can conclude about one — so without this the
+    // discard arm would delete a synced clone's stand-in for a segment
+    // whose bytes exist on another machine, and commit the deletion
+    // (DW-256). Recovery already refuses such a folder wholesale; this is
+    // the same rule at the one irreversible call in the module, because
+    // its caller is public and a future one will not know.
+    if lfs_pointer_media_size(partial).is_some() {
+        tracing::warn!("recovery: leaving a partial segment that is a pointer, not media");
+        return Ok(Verdict::Unknown);
+    }
+    Ok(match probe_partial_segment(finished, partial)? {
+        Probed::Plays => Verdict::Plays,
+        Probed::Nothing => Verdict::Nothing,
+        Probed::Foreign if holds_only_zeros(partial)? => Verdict::Zeros,
+        Probed::Foreign => {
+            tracing::warn!("recovery: the content of a partial segment cannot be made out");
+            Verdict::Unknown
+        }
+    })
+}
+
+/// Do with a file in progress what its `verdict` says.
+fn settle(
+    partial: &Path,
+    finished: &Path,
+    verdict: Verdict,
+) -> std::io::Result<PartialSegmentOutcome> {
+    let outcome = match verdict {
+        Verdict::Plays => {
+            // Its bytes before its name, as the recorder does it: a power cut must
+            // not leave a finished name with less in it than the partial had.
+            if cfg!(unix) {
+                std::fs::File::open(partial)?.sync_all()?;
+            }
+            // Same directory, same filesystem: a rename, never a copy. Whatever is
+            // in the way there is no segment, or this one would not be here.
+            if std::fs::symlink_metadata(finished).is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(partial, finished)?;
+            PartialSegmentOutcome::Finalized
+        }
+        // The one removal, and only of what was read to its end and holds nothing.
+        Verdict::Nothing => {
+            std::fs::remove_file(partial)?;
+            PartialSegmentOutcome::Discarded
+        }
+        Verdict::Zeros => PartialSegmentOutcome::Kept,
+        Verdict::Unknown => PartialSegmentOutcome::Open,
+    };
+    cut_here();
+    Ok(outcome)
+}
+
+/// The size of the file at `path`; `None` where it is no plain file.
+fn size_of(path: &Path) -> std::io::Result<Option<u64>> {
+    #[cfg(test)]
+    tests::a_size_may_fail()?;
+    let metadata = std::fs::metadata(path)?;
+    Ok(metadata.is_file().then_some(metadata.len()))
+}
+
+/// The names in `folder`, all of them or none.
+fn names_in(folder: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    #[cfg(test)]
+    tests::a_listing_may_break_off()?;
+    std::fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+/// Every segment of the session in `folder` that is still open. Where a finished file of it
+/// plays, that is the segment, and what else has its name in progress is left as it is.
+fn open_segments(folder: &Path) -> std::io::Result<Vec<OpenSegment>> {
+    let names = names_in(folder)?;
+    let mut files = std::collections::BTreeMap::<_, (Vec<PathBuf>, Vec<PathBuf>)>::new();
+    for name in names.iter().filter_map(|name| name.to_str()) {
+        let (finished, is_partial) = split_partial_suffix(name);
+        let Some(segment) = session_segment_identity(finished) else {
+            continue;
+        };
+        // A directory (or anything that is not a plain file) named like a
+        // segment is not a segment.
+        let path = folder.join(name);
+        if std::fs::metadata(&path)?.is_file() {
+            let (partials, done) = files.entry(segment).or_default();
+            if is_partial { partials } else { done }.push(path);
+        }
+    }
+    let mut open = Vec::new();
+    for ((track, index), (partials, done)) in files {
+        if partials.is_empty() {
+            continue;
+        }
+        let plays = |done: &PathBuf| {
+            probe_partial_segment(done, done).is_ok_and(|probed| probed == Probed::Plays)
+        };
+        if done.iter().any(plays) {
+            tracing::warn!(
+                index,
+                track,
+                "recovery: leaving a partial segment whose finished one is there"
+            );
+            continue;
+        }
+        let mut named: Vec<_> = partials
+            .into_iter()
+            .map(|partial| {
+                let finished = partial.with_extension("");
+                (partial, finished)
+            })
+            .collect();
+        named.sort();
+        open.push(OpenSegment {
+            track,
+            index,
+            partials: named,
+            has_finished: !done.is_empty(),
+        });
+    }
+    Ok(open)
 }
 
 /// Whether the file is zeros to its end: a power cut kept its length and none of its
@@ -2897,81 +2759,6 @@ fn holds_only_zeros(path: &Path) -> std::io::Result<bool> {
             _ => {}
         }
     }
-}
-
-/// The names in `folder`, all of them or none.
-fn names_in(folder: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
-    #[cfg(test)]
-    tests::a_listing_may_break_off()?;
-    std::fs::read_dir(folder)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect()
-}
-
-/// Every partial segment of the session in `folder` that is still open. One that is not
-/// this session's to finish is told by its form, and left.
-fn partial_segments(folder: &Path) -> std::io::Result<Vec<PartialSegment>> {
-    let names = names_in(folder)?;
-    let names: Vec<&str> = names.iter().filter_map(|name| name.to_str()).collect();
-    let mut found = Vec::new();
-    for name in &names {
-        let (finished, is_partial) = split_partial_suffix(name);
-        let Some(segment) = session_segment_identity(Path::new(finished)).filter(|_| is_partial)
-        else {
-            continue;
-        };
-        let (track, index) = segment;
-        if !is_a_recorders_name(finished, segment) {
-            tracing::warn!(
-                index,
-                track,
-                "recovery: leaving a partial file that is named almost as a segment"
-            );
-            continue;
-        }
-        let path = folder.join(name);
-        // A directory (or anything that is not a plain file) named like a
-        // segment is not a segment.
-        if !std::fs::metadata(&path)?.is_file() {
-            continue;
-        }
-        // The finished segment is already there, under this name or another, so this
-        // `.partial` is not the one that produced it. Refuse to guess: overwriting would
-        // destroy a complete segment, and deleting would destroy bytes nothing else
-        // explains.
-        let is_there = names.iter().any(|other| {
-            session_segment_identity(Path::new(other)) == Some(segment)
-                && std::fs::metadata(folder.join(other)).is_ok_and(|other| other.is_file())
-        });
-        if is_there {
-            tracing::warn!(
-                index,
-                track,
-                "recovery: leaving a partial segment whose finished one already exists"
-            );
-            continue;
-        }
-        found.push(PartialSegment {
-            track,
-            index,
-            path,
-            finished: folder.join(finished),
-        });
-    }
-    Ok(found)
-}
-
-/// Whether `name` is exactly as a recorder names the segment (`track`, `index`), and not
-/// only near enough for the ledger: `screen-copy-0000.mov` is not.
-fn is_a_recorders_name(name: &str, (track, index): (&str, u32)) -> bool {
-    let kinds: &[&str] = if track == "audio" {
-        &["m4a", "ogg"]
-    } else {
-        &["mov"]
-    };
-    kinds
-        .iter()
-        .any(|kind| name == format!("{track}-{index:04}.{kind}"))
 }
 
 /// How many top-level boxes [`probe_partial_movie`] will walk before it
@@ -3154,30 +2941,28 @@ fn probe_partial_movie(path: &Path) -> std::io::Result<Probed> {
     Ok(Probed::Foreign)
 }
 
-/// The `(track, index)` a file name denotes when it is one of THIS session's
-/// own segments, or `None` for anything else (Story 41.3).
+/// The `(track, index)` a finished file name denotes when it is one a recorder writes, or
+/// `None` for anything else: the one rule of what is a segment, for the ledger, for the
+/// files still being written and for the finished ones beside them (Story 41.3).
 ///
-/// The rule is [`SessionManifest::reconcile_from_dir`]'s, applied to a name the
-/// `.partial` suffix has already been stripped from: the recovery pass may
-/// rename or delete only files the ledger would have claimed anyway, or it
-/// would be resolving somebody else's. A stray `*.mov` a user dropped in the
-/// folder has no session stem prefix and is never claimed.
-fn session_segment_identity(file: &Path) -> Option<(&'static str, u32)> {
-    let extension = file.extension().and_then(|ext| ext.to_str())?;
-    if !is_segment_extension(extension) {
-        return None;
-    }
-    let stem = file.file_stem().and_then(|stem| stem.to_str())?;
-    let track = if stem.starts_with(SEGMENT_STEM_PREFIX) {
-        "screen"
-    } else if stem.starts_with(CAMERA_SEGMENT_STEM_PREFIX) {
-        "camera"
-    } else if stem.starts_with(AUDIO_SEGMENT_STEM_PREFIX) {
-        "audio"
-    } else {
-        return None;
-    };
-    Some((track, segment_index_from_stem(stem)?))
+/// Exactly the recorder's own form, with nothing between and nothing more:
+/// `screen-####.mov`, `camera-####.mov`, `audio-####.m4a` (`.ogg` where Linux's recorder
+/// found no AAC encoder). What is only near it, `screen-copy-0000.mov`, is somebody's
+/// file: it is not touched, enters no ledger, and hides no segment.
+fn session_segment_identity(file: &str) -> Option<(&'static str, u32)> {
+    let kinds: [(&str, &str, &[&str]); 3] = [
+        ("screen", SEGMENT_STEM_PREFIX, &["mov"]),
+        ("camera", CAMERA_SEGMENT_STEM_PREFIX, &["mov"]),
+        ("audio", AUDIO_SEGMENT_STEM_PREFIX, &["m4a", "ogg"]),
+    ];
+    let (stem, kind) = file.rsplit_once('.')?;
+    kinds.into_iter().find_map(|(track, prefix, known)| {
+        let digits = stem.strip_prefix(prefix)?;
+        let index = digits.parse().ok()?;
+        // Four digits, and more only where it takes more: so no index has two names.
+        let is_own = known.contains(&kind) && digits == format!("{index:04}");
+        is_own.then_some((track, index))
+    })
 }
 
 /// Extract the segment index from a filename stem's **trailing numeric run**
@@ -3217,7 +3002,7 @@ pub fn session_bytes_on_disk(folder: &Path) -> u64 {
             continue;
         };
         if !matches!(
-            session_segment_identity(Path::new(split_partial_suffix(name).0)),
+            session_segment_identity(split_partial_suffix(name).0),
             Some(("screen" | "audio", _))
         ) {
             continue;
@@ -3261,7 +3046,7 @@ pub fn current_segment_bytes_on_disk(folder: &Path) -> u64 {
             continue;
         };
         let Some(("screen" | "audio", index)) =
-            session_segment_identity(Path::new(split_partial_suffix(name).0))
+            session_segment_identity(split_partial_suffix(name).0)
         else {
             continue;
         };
@@ -5565,7 +5350,7 @@ mod tests {
     /// from a per-test label + a static counter — deliberately no process id
     /// (the dependency firewall bans process APIs from this file, tests
     /// included); a leftover dir from an aborted prior run is removed first.
-    fn fresh_temp_dir(label: &str) -> std::path::PathBuf {
+    pub(super) fn fresh_temp_dir(label: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("keeper-story-17-2-{label}-{n}"));
@@ -5583,7 +5368,7 @@ mod tests {
     }
 
     /// Create a session folder + initial manifest at `folder`.
-    fn test_manifest(folder: std::path::PathBuf) -> SessionManifest {
+    pub(super) fn test_manifest(folder: std::path::PathBuf) -> SessionManifest {
         SessionManifest::create(folder, CaptureTarget::display(None), test_devices())
             .expect("create session folder + initial manifest")
     }
@@ -5949,6 +5734,7 @@ mod tests {
                     value: "KPR-1".to_owned(),
                 }]),
                 linked_note: None,
+                unlocked: false,
             }),
             None,
         )
@@ -6008,6 +5794,7 @@ mod tests {
                     },
                 ]),
                 linked_note: None,
+                unlocked: false,
             }),
             "every edited field lands, a nameless custom row is dropped, and a \
              blank custom VALUE is kept"
@@ -6666,7 +6453,7 @@ mod tests {
             std::fs::write(folder.join("screen-0000.mov"), vec![0u8; 11]).expect("segment 0");
             std::fs::write(folder.join("screen-0001.mov"), vec![0u8; 22]).expect("final segment");
             manifest.reconcile_from_dir().expect("terminal reconcile");
-            manifest.set_status(ManifestStatus::from_state(state));
+            manifest.status = ManifestStatus::from_state(state);
             manifest.write().expect("terminal write");
             let raw =
                 std::fs::read_to_string(folder.join("manifest.json")).expect("manifest on disk");
@@ -6686,7 +6473,51 @@ mod tests {
 
     /// An `is_active` predicate reporting every folder inactive — the shape of
     /// a scan with no live recording session (the common case).
-    fn no_folder_is_active(_folder: &std::path::Path) -> bool {
+    fn recover_all(base: &Path, records: &dyn Fn(&Path) -> bool) -> Recovery {
+        looked(records, |asked| {
+            super::recover_orphaned_sessions(base, asked)
+        })
+    }
+
+    /// The sessions that were finished; what the walks below are about.
+    fn recover_orphaned_sessions(base: &Path, records: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+        recover_all(base, records).finished
+    }
+
+    fn recover_orphaned_sessions_within(
+        base: &Path,
+        records: &dyn Fn(&Path) -> bool,
+        visits: usize,
+    ) -> Recovery {
+        looked(records, |asked| {
+            super::recover_orphaned_sessions_within(base, asked, visits)
+        })
+    }
+
+    /// `look` where no session has a lock and none of them needs one.
+    fn looked<T>(records: &dyn Fn(&Path) -> bool, look: impl FnOnce(Asked<'_>) -> T) -> T {
+        look(Asked {
+            locks: &Locks::within(PathBuf::from("/nonexistent")),
+            records,
+            outlives: false,
+        })
+    }
+
+    fn finish_unfinished_session(folder: &Path, id: &str) -> Unfinished {
+        looked(&no_folder_is_active, |asked| {
+            super::finish_unfinished_session(folder, id, asked)
+        })
+    }
+
+    /// The session as its own recorder leaves it.
+    fn hold(folder: &Path) -> Result<HeldSession, Unfinished> {
+        let id = SessionManifest::load(folder)
+            .ok()
+            .and_then(|manifest| manifest.session_id().map(str::to_owned));
+        HeldSession::open(folder, id.as_deref(), &Writer::IsDone(None))
+    }
+
+    pub(super) fn no_folder_is_active(_folder: &std::path::Path) -> bool {
         false
     }
 
@@ -6818,7 +6649,7 @@ mod tests {
     /// `ftyp wide mdat moov`, then the next fragment and the tail the crash
     /// dropped. The complete `moov` is the whole difference — with it every
     /// flushed fragment plays as-is, no remux.
-    fn flushed_segment_bytes() -> Vec<u8> {
+    pub(super) fn flushed_segment_bytes() -> Vec<u8> {
         let mut out = bmff_box(b"ftyp", 12);
         out.extend(bmff_box(b"wide", 0));
         out.extend(bmff_box(b"mdat", 64));
@@ -7202,7 +7033,7 @@ mod tests {
             std::fs::write(&partial, flushed_segment_bytes()).expect("partial");
             let before = std::fs::read(folder.join("manifest.json")).expect("a manifest");
             assert_eq!(
-                recover_sessions(&base, &no_folder_is_active),
+                recover_all(&base, &no_folder_is_active),
                 Recovery::default()
             );
             assert!(partial.is_file());
@@ -7215,9 +7046,14 @@ mod tests {
     thread_local! {
         /// How many more [`cut_here`] are passed; `None` outside of the tests of them.
         static CUT_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-        /// How many listings of a session's folder, and reads of a segment, fail next.
+        /// Which of the next listings of a session's folder fails, which read of a segment
+        /// and which question for its size: the first is 1, and 0 is none.
         static LISTINGS_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static READS_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static SIZES_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What happens between the first question for a session and the claim on it.
+        pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn cut_here() {
@@ -7236,7 +7072,20 @@ mod tests {
             return Ok(());
         };
         of.set(left);
+        if left > 0 {
+            return Ok(());
+        }
         Err(std::io::Error::other("a passing fault"))
+    }
+
+    pub(super) fn a_size_may_fail() -> std::io::Result<()> {
+        SIZES_FAIL.with(fails_next)
+    }
+
+    pub(super) fn between_check_and_claim() {
+        if let Some(happens) = MEANWHILE.take() {
+            happens();
+        }
     }
 
     pub(super) fn a_listing_may_break_off() -> std::io::Result<()> {
@@ -7260,7 +7109,7 @@ mod tests {
 
     /// Two segments nobody finished, one of them empty, beside one that is finished, in
     /// an unfinished session with an identity of its own.
-    fn a_session_with_partials(base: &Path) -> PathBuf {
+    pub(super) fn a_session_with_partials(base: &Path) -> PathBuf {
         let folder = stale_session(base, "2026/interrupted", ManifestStatus::Recording, 1);
         let partial = |name: &str, bytes: Vec<u8>| {
             std::fs::write(folder.join(name), bytes).expect("partial");
@@ -7342,9 +7191,12 @@ mod tests {
     #[test]
     fn what_fails_in_one_pass_is_taken_up_by_the_next() {
         type Fault = fn(&Path);
-        let faults: [(&str, Fault, Fault); 5] = [
-            ("a listing", |_| LISTINGS_FAIL.set(1), |_| ()),
-            ("a read", |_| READS_FAIL.set(2), |_| ()),
+        let faults: [(&str, Fault, Fault); 8] = [
+            ("a first listing", |_| LISTINGS_FAIL.set(1), |_| ()),
+            ("a second listing", |_| LISTINGS_FAIL.set(2), |_| ()),
+            ("a first read", |_| READS_FAIL.set(1), |_| ()),
+            ("a first size", |_| SIZES_FAIL.set(1), |_| ()),
+            ("a second size", |_| SIZES_FAIL.set(2), |_| ()),
             (
                 "something stands where the segment goes",
                 |folder| std::fs::create_dir(folder.join("screen-0001.mov")).expect("in the way"),
@@ -7361,14 +7213,13 @@ mod tests {
             let base = fresh_temp_dir("recover-hindered");
             let folder = a_session_with_partials(&base);
             fault(&folder);
-            let first = recover_sessions(&base, &no_folder_is_active);
+            let first = recover_all(&base, &no_folder_is_active);
             if what != "nothing" {
                 assert_eq!(first.hindered, std::slice::from_ref(&folder), "{what}");
                 assert!(first.finished.is_empty(), "{what}");
-                assert!(!session_is_over(&folder), "{what}");
+                assert!(!session_is_over(&folder, "device-session"), "{what}");
                 over(&folder);
-                let one =
-                    finish_unfinished_session(&folder, "device-session", &no_folder_is_active);
+                let one = finish_unfinished_session(&folder, "device-session");
                 assert_eq!(one, Unfinished::Finished, "{what}");
             }
             assert_whole(&base, &folder, what);
@@ -7382,7 +7233,7 @@ mod tests {
         let base = fresh_temp_dir("recover-partly");
         let folder = a_session_with_partials(&base);
         std::fs::write(folder.join("screen-0003.mov.partial"), [7; 64]).expect("no movie");
-        let hindered = recover_sessions(&base, &no_folder_is_active).hindered;
+        let hindered = recover_all(&base, &no_folder_is_active).hindered;
         assert_eq!(hindered, std::slice::from_ref(&folder));
         let manifest = SessionManifest::load(&folder).expect("manifest");
         assert_eq!(manifest.status, ManifestStatus::Recording);
@@ -7397,7 +7248,9 @@ mod tests {
     fn a_partial_that_is_not_the_sessions_own_is_left() {
         let base = fresh_temp_dir("recover-copies");
         let folder = a_session_with_partials(&base);
-        std::fs::write(folder.join("audio-0000.m4a"), flushed_segment_bytes()).expect("sound");
+        for finished in ["audio-0000.m4a", "screen-0000.mov"] {
+            std::fs::write(folder.join(finished), flushed_segment_bytes()).expect("a segment");
+        }
         let copies = [
             "screen-copy-0000.mov.partial",
             "screen-0.mov.partial",
@@ -7421,16 +7274,350 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// What a file named as a segment may hold.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Holds {
+        None,
+        /// It plays to its end.
+        Good,
+        /// Its beginning, and nothing that plays.
+        CutOff,
+        Zeros,
+        Empty,
+        /// Something nobody can make out.
+        Unreadable,
+    }
+
+    impl Holds {
+        fn bytes(self, name: &str) -> Vec<u8> {
+            let is_ogg = name.contains(".ogg");
+            match self {
+                Self::Good if is_ogg => {
+                    [ogg_page(0, 19), ogg_page(0, 60), ogg_page(24_000, 200)].concat()
+                }
+                Self::Good => flushed_segment_bytes(),
+                Self::CutOff if is_ogg => [ogg_page(0, 19), ogg_page(0, 60)].concat(),
+                Self::CutOff => unflushed_segment_bytes(),
+                Self::Zeros => vec![0; 400],
+                Self::Empty | Self::None => Vec::new(),
+                Self::Unreadable => vec![7; 400],
+            }
+        }
+    }
+
+    /// The folder of an unfinished session that holds `files`, looked at once.
+    fn looked_at(files: &[(&str, Holds)]) -> (PathBuf, PathBuf, Recovery) {
+        let base = fresh_temp_dir("recover-table");
+        let folder = stale_session(&base, "2026/one", ManifestStatus::Recording, 0);
+        let mut manifest = SessionManifest::load(&folder).expect("manifest");
+        manifest.meta = Some(SessionMeta {
+            session_id: Some("device-session".to_owned()),
+            ..SessionMeta::default()
+        });
+        manifest.write().expect("an identity");
+        for (name, holds) in files {
+            if *holds != Holds::None {
+                std::fs::write(folder.join(name), holds.bytes(name)).expect("a file");
+            }
+        }
+        let recovery = recover_all(&base, &no_folder_is_active);
+        (base, folder, recovery)
+    }
+
+    /// After a look the folder holds exactly `files`, its ledger and the archive exactly
+    /// `ledger`, and the session is open or not; and a second look changes nothing.
+    fn assert_came_to(
+        looked: (PathBuf, PathBuf, Recovery),
+        files: &[(&str, Holds)],
+        ledger: &[&str],
+        is_open: bool,
+        what: &str,
+    ) {
+        let (base, folder, recovery) = looked;
+        assert_eq!(recovery.hindered.len(), usize::from(is_open), "{what}");
+        assert_eq!(recovery.finished.len(), usize::from(!is_open), "{what}");
+        for look in 0..2 {
+            let what = format!("{what}, look {look}");
+            let mut there: Vec<_> = std::fs::read_dir(&folder)
+                .expect("folder")
+                .flatten()
+                .map(|one| one.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "manifest.json")
+                .collect();
+            there.sort();
+            let mut expected: Vec<_> = files.iter().map(|(name, _)| (*name).to_owned()).collect();
+            expected.sort();
+            assert_eq!(there, expected, "{what}");
+            for (name, holds) in files {
+                let bytes = std::fs::read(folder.join(name)).expect("a file");
+                assert_eq!(bytes, holds.bytes(name), "{what}: {name}");
+            }
+            let manifest = SessionManifest::load(&folder).expect("manifest");
+            assert_eq!(
+                manifest.status == ManifestStatus::Recording,
+                is_open,
+                "{what}"
+            );
+            let listed: Vec<_> = manifest.segments.iter().map(|one| &one.file).collect();
+            assert_eq!(listed, ledger, "{what}");
+            let conn = rusqlite::Connection::open_in_memory().expect("an archive");
+            crate::archive_recordings::ensure_recordings_tables(&conn).expect("its tables");
+            let request = crate::archive_recordings::RebuildRequest::new(&base, "folder", None);
+            crate::archive_recordings::recordings::rebuild_from_disk(&conn, &request)
+                .expect("rebuilt");
+            let rows: usize = conn
+                .query_row("SELECT COUNT(*) FROM recording_segments", [], |row| {
+                    row.get(0)
+                })
+                .expect("a count");
+            assert_eq!(rows, ledger.len(), "{what}");
+            recover_all(&base, &no_folder_is_active);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Every pair of a finished file and one in progress, under one name, under the name of
+    /// a copy and with the other ending. A copy counts as if it were not there.
+    #[test]
+    fn a_finished_file_and_one_in_progress_come_to_one_segment() {
+        use Holds::{CutOff, Empty, Good, None, Unreadable, Zeros};
+        const PARTIAL: &str = "audio-0000.ogg.partial";
+        const TAKEN: &str = "audio-0000.ogg";
+        for (name, is_segment) in [
+            (TAKEN, true),
+            ("audio-0000.m4a", true),
+            ("audio-copy-0000.ogg", false),
+            ("audio-0.ogg", false),
+        ] {
+            for finished in [None, Good, Empty, Unreadable] {
+                for partial in [None, Good, CutOff, Zeros, Unreadable] {
+                    let what = format!("{finished:?} {name} beside {partial:?}");
+                    let is_one = is_segment && finished != None;
+                    // What becomes of the partial: it stays, takes its name, or goes.
+                    let (stays, published, is_open) = match (is_one, finished, partial) {
+                        (_, _, None) => (false, false, false),
+                        (true, Good, _) => (true, false, false),
+                        (true, _, Good) => (true, false, true),
+                        (_, _, Good) => (false, true, false),
+                        (_, _, CutOff) => (false, false, false),
+                        (_, _, Zeros) => (true, false, false),
+                        (_, _, Unreadable) => (true, false, true),
+                        (_, _, Empty) => unreachable!("no such partial"),
+                    };
+                    let mut files = Vec::new();
+                    let mut ledger = Vec::new();
+                    if finished != None {
+                        files.push((name, finished));
+                    }
+                    if is_one {
+                        ledger.push(name);
+                    }
+                    if stays {
+                        files.push((PARTIAL, partial));
+                    }
+                    if published {
+                        files.push((TAKEN, partial));
+                        ledger.push(TAKEN);
+                    }
+                    let looked = looked_at(&[(name, finished), (PARTIAL, partial)]);
+                    assert_came_to(looked, &files, &ledger, is_open, &what);
+                }
+            }
+        }
+    }
+
+    /// Two files in progress for one segment, of different kinds: one of them is it, or
+    /// none until that is certain; never both.
+    #[test]
+    fn two_files_in_progress_come_to_one_segment() {
+        use Holds::{CutOff, Good, Unreadable, Zeros};
+        let names = ["audio-0000.m4a", "audio-0000.ogg"];
+        let partials = ["audio-0000.m4a.partial", "audio-0000.ogg.partial"];
+        for first in [Good, CutOff, Zeros, Unreadable] {
+            for second in [Good, CutOff, Zeros, Unreadable] {
+                let both = [first, second];
+                let plays = both.iter().filter(|one| **one == Good).count();
+                let unknown = both.contains(&Unreadable);
+                let conflict = plays == 2 || (plays == 1 && unknown);
+                let (mut files, mut ledger) = (Vec::new(), Vec::new());
+                for at in 0..2 {
+                    match both[at] {
+                        Good if !conflict => {
+                            files.push((names[at], Good));
+                            ledger.push(names[at]);
+                        }
+                        CutOff if !conflict => {}
+                        holds => files.push((partials[at], holds)),
+                    }
+                }
+                let looked = looked_at(&[(partials[0], first), (partials[1], second)]);
+                let what = format!("{both:?}");
+                assert_came_to(looked, &files, &ledger, conflict || unknown, &what);
+            }
+        }
+    }
+
+    /// Main's own pass: each file in progress by itself, against its own name only.
+    fn as_main_did(folder: &Path) {
+        for entry in std::fs::read_dir(folder).expect("folder").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(finished) = name.strip_suffix(PARTIAL_SEGMENT_SUFFIX) else {
+                continue;
+            };
+            let target = folder.join(finished);
+            if target.exists() {
+                continue;
+            }
+            let plays = probe_partial_segment(&target, &path).expect("read") == Probed::Plays;
+            if plays {
+                std::fs::rename(&path, &target).expect("renamed");
+            } else {
+                std::fs::remove_file(&path).expect("removed");
+            }
+        }
+    }
+
+    /// Where main was right it is right still: the same files, the same ledger; and a
+    /// session that main has closed is not touched.
+    #[test]
+    fn where_main_was_right_it_comes_to_the_same() {
+        use Holds::{CutOff, Good};
+        for files in [
+            vec![("audio-0000.ogg.partial", Good)],
+            vec![("audio-0000.ogg.partial", CutOff)],
+            vec![("audio-0000.ogg", Good), ("audio-0001.ogg.partial", Good)],
+            vec![("screen-0000.mov", Good), ("camera-0000.mov.partial", Good)],
+            vec![
+                ("audio-copy-0000.ogg", Good),
+                ("audio-0000.ogg.partial", Good),
+            ],
+        ] {
+            let (ours, folder, _) = looked_at(&files);
+            let (theirs, mains, _) = looked_at(&[]);
+            for (name, holds) in &files {
+                std::fs::write(mains.join(name), holds.bytes(name)).expect("a file");
+            }
+            as_main_did(&mains);
+            let names = |folder: &Path| {
+                let mut all = names_in(folder).expect("listed");
+                all.sort();
+                all
+            };
+            assert_eq!(names(&folder), names(&mains), "{files:?}");
+            let before = std::fs::read(mains.join("manifest.json")).expect("a manifest");
+            assert_eq!(
+                recover_all(&theirs, &no_folder_is_active),
+                Recovery::default()
+            );
+            let after = std::fs::read(mains.join("manifest.json")).expect("a manifest");
+            assert_eq!(before, after, "it is over");
+            let _ = std::fs::remove_dir_all(&ours);
+            let _ = std::fs::remove_dir_all(&theirs);
+        }
+    }
+
+    /// The ordinary end of a session: whatever fails once at it, a listing or the size of a
+    /// segment, wherever it does, closes nothing and loses nothing; what the recorder said
+    /// of its segments is there after the next look.
+    #[test]
+    fn an_ordinary_end_closes_only_what_it_saw_whole() {
+        type Fault = fn();
+        let faults: [(&str, Fault); 5] = [
+            ("the first listing", || LISTINGS_FAIL.set(1)),
+            ("the second listing", || LISTINGS_FAIL.set(2)),
+            ("the first size", || SIZES_FAIL.set(1)),
+            ("the last size", || SIZES_FAIL.set(3)),
+            ("nothing", || ()),
+        ];
+        for (what, fault) in faults {
+            let base = fresh_temp_dir("close-hindered");
+            let folder = stale_session(&base, "2026/one", ManifestStatus::Recording, 3);
+            let mut heard = SessionManifest::load(&folder).expect("manifest");
+            for index in 0..3_u32 {
+                let bounds = Some(f64::from(index));
+                heard.record_segment(SegmentEntry {
+                    pts_start: bounds,
+                    ..screen_entry(index, &format!("screen-{index:04}.mov"), 1)
+                });
+            }
+            fault();
+            let ended = Some("2026-12-26T10:00:00Z".to_owned());
+            let closed = hold(&folder)
+                .is_ok_and(|mut held| held.close(&heard, ManifestStatus::Finalized, ended));
+            assert_eq!(closed, what == "nothing", "{what}");
+            let there = SessionManifest::load(&folder).expect("manifest");
+            assert_eq!(there.status == ManifestStatus::Finalized, closed, "{what}");
+            if !closed {
+                recover_all(&base, &no_folder_is_active);
+            }
+            let whole = SessionManifest::load(&folder).expect("manifest");
+            assert_ne!(whole.status, ManifestStatus::Recording, "{what}");
+            let files: Vec<_> = whole.segments.iter().map(|one| one.index).collect();
+            assert_eq!(files, [0, 1, 2], "{what}");
+            let bounds: Vec<_> = whole.segments.iter().map(|one| one.pts_start).collect();
+            assert_eq!(bounds, [Some(0.0), Some(1.0), Some(2.0)], "{what}");
+            assert!(whole.ended_at.is_some(), "{what}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    /// An entry goes from the ledger only with its file.
+    #[test]
+    fn a_known_segment_stays_until_its_file_is_gone() {
+        let base = fresh_temp_dir("ledger-known");
+        let folder = stale_session(&base, "2026/one", ManifestStatus::Recording, 3);
+        let mut manifest = SessionManifest::load(&folder).expect("manifest");
+        assert!(manifest.reconcile_from_dir().expect("read"));
+        let all = manifest.segments.clone();
+        SIZES_FAIL.set(2);
+        assert!(!manifest.reconcile_from_dir().expect("listed"));
+        assert_eq!(manifest.segments, all);
+        LISTINGS_FAIL.set(1);
+        assert!(manifest.reconcile_from_dir().is_err());
+        assert_eq!(manifest.segments, all);
+        std::fs::remove_file(folder.join("screen-0001.mov")).expect("removed");
+        assert!(manifest.reconcile_from_dir().expect("read"));
+        assert_eq!(manifest.segments.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An id comes from a manifest, and that from anywhere: it names a file only where it
+    /// is a plain name.
+    #[test]
+    fn an_id_that_is_a_path_names_no_file() {
+        let locks = Locks::within(PathBuf::from("locks"));
+        assert_eq!(
+            locks.of("01KY-01KZ"),
+            Some(PathBuf::from("locks/01KY-01KZ.lock"))
+        );
+        for id in ["", "../one", "a/b", "a.b", "..", "a\\b"] {
+            assert_eq!(locks.of(id), None, "{id}");
+        }
+    }
+
+    /// Taken back while another session lies there: that one stays whole.
+    #[test]
+    fn taking_back_is_for_the_session_that_was_meant() {
+        let base = fresh_temp_dir("take-back");
+        let folder = a_session_with_partials(&base);
+        let held = HeldSession::open(&folder, Some("another"), &Writer::IsDone(None));
+        assert_eq!(held.err(), Some(Unfinished::Missing));
+        let held = hold(&folder).expect("free");
+        assert!(!held.take_back(&[]), "it holds segments");
+        assert!(folder.join("manifest.json").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A folder that is gone, or that holds another session by now, is told as that: not
     /// as finished, and nothing in it is touched.
     #[test]
     fn a_remembered_folder_may_be_gone_or_anothers() {
         let base = fresh_temp_dir("recover-elsewhere");
         let folder = a_session_with_partials(&base);
-        let look =
-            |folder: &Path, id: &str| finish_unfinished_session(folder, id, &no_folder_is_active);
+        let look = |folder: &Path, id: &str| finish_unfinished_session(folder, id);
         assert_eq!(look(&folder, "another"), Unfinished::Missing);
-        assert!(!session_is_over(&folder));
+        assert!(!session_is_over(&folder, "device-session"));
         assert_eq!(
             look(&base.join("away"), "device-session"),
             Unfinished::Missing
@@ -7445,13 +7632,14 @@ mod tests {
     fn a_folder_that_is_repaired_is_left_to_whoever_does_it() {
         let base = fresh_temp_dir("recover-twice");
         let folder = a_session_with_partials(&base);
-        let repair = Repair::of(&folder).expect("free");
+        let held = hold(&folder).expect("free");
         assert_eq!(
-            finish_unfinished_session(&folder, "device-session", &no_folder_is_active),
+            finish_unfinished_session(&folder, "device-session"),
             Unfinished::Live
         );
-        drop(repair);
-        assert!(close_abandoned_session(&folder));
+        drop(held);
+        let mut held = hold(&folder).expect("free again");
+        assert_eq!(held.finish(), Unfinished::Finished);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8153,17 +8341,22 @@ mod tests {
             unflushed_segment_bytes(),
         )
         .expect("partial");
-        assert!(close_abandoned_session(&folder));
+        let close = |folder: &Path| hold(folder).map(|mut held| held.finish());
+        assert_eq!(close(&folder), Ok(Unfinished::Finished));
         let closed = SessionManifest::load(&folder).expect("manifest");
         assert_eq!(closed.status, ManifestStatus::Recovered);
         assert!(!folder.join("audio-0000.m4a.partial").exists());
 
-        manifest.set_status(ManifestStatus::Finalized);
+        manifest.status = ManifestStatus::Finalized;
         manifest.write().expect("written");
-        assert!(!close_abandoned_session(&folder));
+        assert_eq!(close(&folder), Err(Unfinished::Over));
         let left = SessionManifest::load(&folder).expect("manifest");
         assert_eq!(left.status, ManifestStatus::Finalized);
-        assert!(!close_abandoned_session(place.path()), "no session at all");
+        assert_eq!(
+            close(place.path()),
+            Err(Unfinished::Missing),
+            "no session at all"
+        );
         assert!(!folder.join(".manifest.json.tmp").exists());
     }
 

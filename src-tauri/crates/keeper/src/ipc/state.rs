@@ -132,6 +132,9 @@ pub struct AppState {
 /// the process-facing pieces (the stop trigger and the polled status snapshot);
 /// the platform-free state machine lives inside the driver task.
 pub struct RecordingRun {
+    /// The session's identity.
+    #[cfg_attr(mobile, allow(dead_code))]
+    pub(crate) session_id: String,
     /// Fires the graceful `stop` request into the session task (one-shot;
     /// `None` after a stop was requested).
     pub(crate) stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -254,10 +257,31 @@ impl Driver {
 /// Lock an optional-slot mutex, recovering a poisoned lock instead of propagating —
 /// these slots hold plain data (a timestamp, a nav selection) with no invariant a
 /// mid-write panic could break, and a resume/nav concern must never panic the app.
+///
+/// A recording that starts holds its slot for as long as its destination takes, so whoever
+/// finds one taken waits beside the runtime ([`in_place`]).
 pub(crate) fn slot_lock<T>(slot: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
-    match slot.lock() {
+    match slot.try_lock() {
         Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            in_place(|| slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        }
+    }
+}
+
+/// Run `waits`, which may wait for a lock or a disk, where it is, and let the runtime's
+/// other tasks go on meanwhile. A worker that waits without saying so may be the one that
+/// drives the runtime's clock: then no time limit is over for as long as it waits, and an
+/// end of keeper has several.
+pub(crate) fn in_place<T>(waits: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let on_workers = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if on_workers {
+        tokio::task::block_in_place(waits)
+    } else {
+        waits()
     }
 }
 

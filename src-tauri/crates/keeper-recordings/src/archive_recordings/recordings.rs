@@ -1216,15 +1216,24 @@ pub fn holds_session(conn: &Connection, manifest: &SessionManifest) -> Result<bo
     let Some(session_id) = meta.and_then(|meta| meta.session_id.as_deref()) else {
         return Ok(true);
     };
-    let (row, segments): (bool, usize) = conn
+    let failed = |e| ArchiveError::Sqlite(format!("could not look for a recording: {e}"));
+    let row: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM recordings WHERE session_id = ?1), \
-             (SELECT COUNT(*) FROM recording_segments WHERE session_id = ?1)",
-            rusqlite::params![session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT EXISTS(SELECT 1 FROM recordings WHERE session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
         )
-        .map_err(|e| ArchiveError::Sqlite(format!("could not look for a recording: {e}")))?;
-    Ok(row && segments == manifest.segments.len())
+        .map_err(failed)?;
+    let mut has = conn
+        .prepare("SELECT 1 FROM recording_segments WHERE session_id = ?1 AND \"index\" = ?2 AND track = ?3")
+        .map_err(failed)?;
+    for one in &manifest.segments {
+        let key = rusqlite::params![session_id, one.index, one.track];
+        if !has.exists(key).map_err(failed)? {
+            return Ok(false);
+        }
+    }
+    Ok(row)
 }
 
 /// [`rebuild_from_disk`] with its visit budget as an argument, so the budget's
@@ -1616,7 +1625,15 @@ fn write_rebuilt_session(
         write_recording_as(conn, &row, &durability)?;
         // Drop only what the ledger has stopped listing — see the note on
         // [`rebuild_from_disk`] about why this is not a wholesale clear.
-        for (index, track) in stale_segment_keys(conn, &row.session_id, manifest)? {
+        // Nor on the word of a manifest that is not whole yet: a session that is
+        // unfinished has the rows its recorder sent, and a ledger that may lack them.
+        let is_whole = manifest.status != crate::recording::ManifestStatus::Recording;
+        let stale = if is_whole {
+            stale_segment_keys(conn, &row.session_id, manifest)?
+        } else {
+            Vec::new()
+        };
+        for (index, track) in stale {
             conn.execute(
                 "DELETE FROM recording_segments \
                  WHERE session_id = ?1 AND \"index\" = ?2 AND track = ?3",
@@ -2434,6 +2451,7 @@ mod tests {
                 value: "3B".to_owned(),
             }]),
             linked_note: None,
+            unlocked: false,
         });
         let mut manifest = SessionManifest::create_with_meta(
             folder.clone(),
@@ -4140,6 +4158,7 @@ mod tests {
                 tags: Some(typed.clone()),
                 custom: None,
                 linked_note: None,
+                unlocked: false,
             }),
             Some("2026-08-08T10:00:00+01:00".to_owned()),
         )
@@ -4193,6 +4212,7 @@ mod tests {
                 tags: Some(vec!["  ".to_owned(), "///".to_owned(), "#---".to_owned()]),
                 custom: None,
                 linked_note: None,
+                unlocked: false,
             }),
             None,
         )
