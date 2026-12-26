@@ -293,7 +293,8 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
     id: hit.sessionId,
     title: listedAs(hit.title, hit.startedTs, hit.relativePath),
     detail,
-    icon: elsewhere ? "drive" : opens ? "play" : "mic",
+    // No sign to play: a press on the row only selects it.
+    icon: elsewhere ? "drive" : "mic",
     drive: driveOf(hit.domain ?? driveAt(state, hit.profileId)?.domain),
     atMs: hit.startedTs,
     target: opens
