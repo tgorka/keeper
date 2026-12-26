@@ -56,8 +56,10 @@ pub(crate) struct Stands {
 }
 
 impl Stands {
-    /// It stands at `path` of the window's origin from `now` on.
+    /// It stands at `path` of the window's origin from `now` on. A page that
+    /// failed says so only once it is there again, a moment before it is drawn.
     pub(crate) fn at(&mut self, path: String, now: Instant) {
+        self.failed = false;
         if path == PAIR && self.path != PAIR {
             self.arrivals += 1;
             let stayed = self

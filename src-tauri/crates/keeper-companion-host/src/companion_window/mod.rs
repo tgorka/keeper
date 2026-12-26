@@ -6,6 +6,8 @@
 //! - [`Windows::open`] shows the [`WindowPlaceVm`] it is handed: in the
 //!   window when there is one (taken there and brought forward), else in a new
 //!   one. There is one at most, and one that ended is started again only here.
+//!   Opened as it was, a new one begins at the conversation that stood there
+//!   last, whose ids are kept in its web data ([`data::last`]).
 //!   Only the window's own word that it came forward is that it did: a place
 //!   asked for while it ends waits until it is over and has a new one, or it is
 //!   said that there is none.
@@ -93,10 +95,6 @@ pub trait Host: Clone + Send + Sync + 'static {
     /// The person pressed the key for full screen in it.
     fn full_screen(&self) {}
 }
-
-/// How long a one-time code may take to sign in the page of a window that has a
-/// process of its own; after that the next open tries again.
-const SIGNS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How many addresses may wait for the browser: each comes of a click, or of
 /// the person's yes.
@@ -329,7 +327,7 @@ impl Windows {
         place: &WindowPlaceVm,
         inside: bool,
     ) -> Result<bool, OpError> {
-        let place = Place::of(place)?;
+        let mut place = Place::of(place)?;
         let mut state = self.state.lock().await;
         let State { open, anew } = &mut *state;
         if let Some(now) = open {
@@ -352,6 +350,10 @@ impl Windows {
             self.board.turn(host, CompanionInsideVm::default());
         }
         let fresh = *anew || place.fresh;
+        if !fresh && place.is_home() {
+            // As it was, when keeper ran before: at that address from the start.
+            place.url = stood(host, &place.origin).await.unwrap_or(place.url);
+        }
         let (now, there) = match self.start(host, place, fresh, inside).await {
             Ok(started) => started,
             Err(failed) => {
@@ -482,11 +484,12 @@ impl Windows {
             let first = std::iter::once(ToWindow::Theme { look: Look::System })
                 .chain(initial_url.map(|url| ToWindow::Go { url }));
             let (heard, there, said) = listener(view.is_none().then(|| Arc::clone(&self.own)));
+            let web_data = start.web_data.clone();
             #[cfg(target_os = "linux")]
             if view.is_some() {
                 let first = std::iter::once(ToWindow::Stand { inside }).chain(first);
                 let process = Process::lay(start, first, self.waits, heard);
-                return Ok((process, data_dir, there, said));
+                return Ok((process, data_dir, web_data, there, said));
             }
             let program = host.program().map_err(|error| {
                 tracing::warn!(%error, "companion: keeper's own program was not found");
@@ -497,7 +500,7 @@ impl Windows {
                     tracing::warn!(%error, "companion: the window's process did not start");
                     window_failed()
                 })?;
-            Ok((process, data_dir, there, said))
+            Ok((process, data_dir, web_data, there, said))
         };
         let mint = async {
             if !pre_mint {
@@ -524,7 +527,7 @@ impl Windows {
         // one-time `/pair` code (avoiding unconsumed tokens or false 30-day
         // `WindowSession::Holds` state). Once spawned, the child boots WebKit /
         // WKWebView concurrently in the OS while `host.sign_in(false)` runs.
-        let (process, data_dir, there, said) =
+        let (process, data_dir, web_data, there, said) =
             boot.await.map_err(|error| Box::new((None, error)))?;
         let minted = mint.await;
         let mut pairing = Pairing::new(place.origin.clone(), place.url.clone());
@@ -574,7 +577,8 @@ impl Windows {
                 own.send_replace(Own::default());
             });
         }
-        follow(window, pairing, data_dir, said, open.process.over(), board);
+        let kept = (data_dir, web_data);
+        follow(window, pairing, kept, said, open.process.over(), board);
         Ok((open, there))
     }
 
@@ -631,6 +635,17 @@ impl Windows {
     }
 }
 
+/// The address of the conversation that stood in the last window of this
+/// connection, if one did.
+async fn stood(host: &impl Host, origin: &Url) -> Option<Url> {
+    let data_dir = host.data_dir()?;
+    let read = blocking(move || {
+        let store = data::current(&data_dir)?;
+        Ok(store.and_then(|store| data::last(&store.at(&data_dir))))
+    });
+    inside::address(origin, &read.await.ok()??)
+}
+
 /// Remove all web data but `kept`: whether none is left.
 async fn sweep(host: &impl Host, data_dir: &Path, kept: Option<Store>) -> bool {
     let at = data_dir.to_owned();
@@ -676,14 +691,12 @@ impl Open {
         if !self.process.runs() || *self.word.borrow_and_update() == Word::Closed {
             return false;
         }
-        // A view says itself that its sign-in came to nothing (`again`).
-        let signing = if self.view.is_some() {
-            inside::STARTS_WITHIN
-        } else {
-            SIGNS_WITHIN
-        };
+        // A page that ended or did not load says so, a sign-in among it. One whose
+        // code came to nothing without a word is tried again after as long as a
+        // page may be on its way: a slow one keeps its code until then.
+        let again = again || self.at.borrow().failed;
         let named = (!place.is_home()).then(|| place.url.clone());
-        if !again && pairing::lock(&self.pairing).wants_after(signing, named) {
+        if !again && pairing::lock(&self.pairing).wants_after(inside::STARTS_WITHIN, named) {
             return self.comes(inside, within).await;
         }
         // Opened as it is, unless it waits to be signed in.
@@ -877,7 +890,7 @@ fn listener(
 fn follow<H: Host>(
     window: Window<H>,
     pairing: Arc<Mutex<Pairing>>,
-    data_dir: PathBuf,
+    (data_dir, web_data): (PathBuf, PathBuf),
     said: Said,
     mut over: watch::Receiver<bool>,
     board: Option<(Board, u64)>,
@@ -930,6 +943,7 @@ fn follow<H: Host>(
     let ends = window.host.clone();
     let signing = async move {
         let mut starting = board.is_some();
+        let mut last = inside::Last::Same;
         loop {
             let late = async {
                 if starting {
@@ -954,11 +968,23 @@ fn follow<H: Host>(
             }
             let now = stands.borrow_and_update().clone();
             let signed = pairing::step(&pairing, &now, &window).await;
+            // What it stands at by now: a question may have taken a while.
+            let now = stands.borrow().clone();
+            let there = inside::last(&now, &pairing::lock(&pairing));
+            if there != inside::Last::Same && there != last {
+                let at = web_data.clone();
+                let ids = match &there {
+                    inside::Last::Conversation(ids) => Some(ids.clone()),
+                    _ => None,
+                };
+                last = there;
+                if let Err(error) = blocking(move || data::stands(&at, ids.as_ref())).await {
+                    tracing::debug!(%error, "companion: the last conversation was not kept");
+                }
+            }
             let Some((board, view)) = &board else {
                 continue;
             };
-            // What it stands at by now: a question may have taken a while.
-            let now = stands.borrow().clone();
             let (state, at) = {
                 let pairing = pairing::lock(&pairing);
                 (inside::state(&now, &pairing, signed), pairing.is_at(&now))

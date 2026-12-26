@@ -412,7 +412,8 @@ starts beside it.
   gets a new one, so nothing an earlier connection left is met again. `companion.disconnect` ends the window, waits until
   its process and the browser engine's are known to be over, and removes it; what could not be removed is the error
   `window_data_left`, and it is tried again when keeper starts and when a window opens. The window's size and place are in
-  `companion/window.json`.
+  `companion/window.json`. In the web data itself the file `last` names the conversation that stood in the window last, by its
+  environment's id and its own: opened as it was by a keeper that runs again, the window begins there, with its first load.
 - **Saving a file.** It arrives in the window's own web data first; then the window asks where it goes, in the desktop's own
   dialog, and moves it there. One that did not arrive whole or could not be written is said, and nothing of it stays.
 - **What it leaves nobody.** Neither it nor the browser engine's processes leave a core dump, and on Linux no other

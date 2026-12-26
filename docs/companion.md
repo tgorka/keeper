@@ -57,6 +57,8 @@ pictures you had not sent; a dictation or a download that is going on ends.
   people. `n links` lists them all in T3 Code's place. A conversation of another machine has none, for keeper knows nothing of it.
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.
+- **After keeper was closed** Companion opens the conversation that stood there last, on this computer; or a new one, when that one is gone or
+  a new one stood there. keeper keeps its number for that, not its title, and forgets it when you disconnect.
 - **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
   works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
   line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.

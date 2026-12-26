@@ -25,6 +25,10 @@ const STORES: &str = "companion/window";
 const FOLDER: &str = "companion";
 /// The name of the one in use.
 const CURRENT: &str = "companion/window.current";
+/// The conversation that stood in the window last, in its web data: it goes with it.
+const LAST: &str = "last";
+/// The longest it is kept or read: two ids and no more.
+const LAST_MOST: u64 = 1024;
 /// How the window stood last.
 const GEOMETRY: &str = "companion/window.json";
 
@@ -183,6 +187,26 @@ pub(crate) fn remember(data_dir: &Path, geometry: &Geometry) -> io::Result<()> {
     write(data_dir, GEOMETRY, &serde_json::to_vec(geometry)?)
 }
 
+/// The ids of the conversation that stood in the window of this web data last,
+/// its environment's first.
+pub(super) fn last(web_data: &Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+    let mut text = Vec::new();
+    let file = std::fs::File::open(web_data.join(LAST)).ok()?;
+    file.take(LAST_MOST).read_to_end(&mut text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// Remember which conversation stands there now, or that none does.
+pub(super) fn stands(web_data: &Path, now: Option<&(String, String)>) -> io::Result<()> {
+    let at = web_data.join(LAST);
+    let text = now.map(serde_json::to_vec).transpose()?;
+    match text.filter(|text| text.len() as u64 <= LAST_MOST) {
+        Some(text) => whole(&at, &text),
+        None => gone(std::fs::remove_file(at)),
+    }
+}
+
 /// `text` at `to`: whole, or what was there.
 fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
@@ -300,6 +324,32 @@ mod tests {
         );
         assert_eq!(old(dir.path(), Some(second)).expect("read"), []);
         assert!(second.at(dir.path()).exists() && beside.exists());
+    }
+
+    /// Which conversation stood there is kept by its ids in the web data, and
+    /// goes with it; anything else there is none.
+    #[test]
+    fn the_last_conversation_is_the_web_datas() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = make(dir.path()).expect("made");
+        let at = store.at(dir.path());
+        assert_eq!(last(&at), None);
+        let one = ("env-1".to_owned(), "t1".to_owned());
+        stands(&at, Some(&one)).expect("kept");
+        assert_eq!(last(&at), Some(one.clone()));
+        stands(&at, None).expect("forgotten");
+        stands(&at, None).expect("twice is once");
+        assert_eq!(last(&at), None);
+        let long = ("env-1".to_owned(), "t".repeat(2_000));
+        stands(&at, Some(&one)).expect("kept");
+        stands(&at, Some(&long)).expect("not kept");
+        assert_eq!(last(&at), None, "nor what was there before it");
+        for text in ["", "{", "[1,2]", "[\"a\"]"] {
+            std::fs::write(at.join(LAST), text).expect("written");
+            assert_eq!(last(&at), None, "{text}");
+        }
+        remove(dir.path(), &at).expect("removed");
+        assert!(stands(&at, Some(&one)).is_err(), "nothing is made again");
     }
 
     /// How the window stood is read back; nothing, or anything else, is a
