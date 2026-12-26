@@ -1059,7 +1059,8 @@ impl LocalStore {
         })?;
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        self.drop_rows(&tx, drive).map_err(db_err)?;
+        self.drop_rows(&tx, drive, &["seen", "materialized"])
+            .map_err(db_err)?;
         tx.execute(
             "DELETE FROM meta WHERE key = ?1",
             params![self.volume_key(drive)],
@@ -1095,7 +1096,8 @@ impl LocalStore {
     pub fn unbind_folder(&self, drive: &str) -> Result<(), FilesError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
-        self.drop_rows(&tx, drive).map_err(db_err)?;
+        self.drop_rows(&tx, drive, &["seen", "materialized"])
+            .map_err(db_err)?;
         for key in [
             self.volume_key(drive),
             self.generation_key(drive),
@@ -1193,18 +1195,12 @@ impl LocalStore {
             params![self.marker_key(drive)],
         )
         .map_err(db_err)?;
-        for table in ["seen", "unsure", "unwalked", "held"] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
-                params![&self.server, &self.domain, drive],
-            )
-            .map_err(db_err)?;
-        }
+        self.drop_rows(&tx, drive, &["seen"]).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
 
-    fn generation_key(&self, drive: &str) -> String {
+    pub(super) fn generation_key(&self, drive: &str) -> String {
         format!("folder_gen:{}:{}:{drive}", self.server, self.domain)
     }
 

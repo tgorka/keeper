@@ -288,7 +288,13 @@ export function DriveCard({
   const label = `${card.drive} on this device`;
   const count = `${card.materialized} files on this device · ${card.pinned} pinned`;
   const held = (
-    <HeldFiles domain={card.domain} drive={card.drive} held={card.held} onChanged={onChanged} />
+    <HeldFiles
+      domain={card.domain}
+      drive={card.drive}
+      held={card.held}
+      onChanged={onChanged}
+      showLooking={!folded}
+    />
   );
   const faults = (
     <>
@@ -315,12 +321,18 @@ export function DriveCard({
     ) : null;
 
   if (folded) {
-    const waiting = needsAttention(card.writeBack) + (card.held?.toCheck ?? 0);
+    const heldWaiting =
+      (card.held?.toCheck ?? 0) +
+      (card.held?.coming ?? 0) +
+      (card.held?.missing ?? 0) +
+      (card.held?.unread ?? 0);
+    const waiting = needsAttention(card.writeBack) + heldWaiting;
     return (
       <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
         {faults}
         {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
         {card.writeBack !== null ? <FolderFaults writeBack={card.writeBack} /> : null}
+        {card.held?.looking ? <p role="status">{card.held.looking}</p> : null}
         <details className="group">
           <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             <ChevronRight

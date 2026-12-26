@@ -1168,6 +1168,8 @@ struct Owner {
     /// The server's standing refusals of uploads, as kept beside the
     /// replica, shared with the replica's readers.
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
+    /// Whether the last round left something to pull, shared with the replica's readers.
+    behind: Arc<AtomicBool>,
     /// Waiting commits set aside in advance, by their replacements, as kept
     /// beside the replica, shared with the replica's readers: a refusal of
     /// one does not stand even before [`Owner::settle_superseded`] resolves
@@ -1275,6 +1277,7 @@ impl Owner {
             cache,
             upload_refusals: Arc::new(Mutex::new(refusals)),
             superseded_waiting: Arc::new(Mutex::new(superseded_waiting)),
+            behind: Arc::new(AtomicBool::new(true)),
             settle: None,
             pull_only: false,
         };
@@ -1855,6 +1858,9 @@ impl Owner {
             })
             .ok();
         let outcome = self.client.sync_until_idle(&mut self.transport, None);
+        // Before anybody hears that the server answered: only a finished idle round catches up.
+        let behind = !matches!(outcome, SyncOutcome::Ok(_));
+        self.behind.store(behind, Ordering::SeqCst);
         if self.connected() {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
@@ -2187,6 +2193,7 @@ pub struct SyncularReplica {
     state: watch::Receiver<ReplicaState>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
+    behind: Arc<AtomicBool>,
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
     /// The sync owner never pushes commits or blobs while this lock is held.
     pull_only: Option<PullOnly>,
@@ -2309,6 +2316,7 @@ impl SyncularReplica {
                             owner.state.subscribe(),
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
+                            Arc::clone(&owner.behind),
                         )));
                         owner.run(inbox);
                         // `run` ends in `stop`; a fault unwinds past this.
@@ -2320,7 +2328,7 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, upload_refusals, superseded_waiting) =
+        let (state, upload_refusals, superseded_waiting, behind) =
             opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
@@ -2332,6 +2340,7 @@ impl SyncularReplica {
             remote,
             upload_refusals,
             superseded_waiting,
+            behind,
             pull_only,
         })
     }
@@ -2752,6 +2761,10 @@ impl Replica for SyncularReplica {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn is_behind(&self) -> bool {
+        self.behind.load(Ordering::SeqCst)
     }
 
     fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
@@ -3943,6 +3956,7 @@ pub(crate) mod tests {
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
+            behind: Arc::clone(&owner.behind),
             pull_only: None,
         });
         let writer = {

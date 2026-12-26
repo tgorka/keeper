@@ -379,21 +379,24 @@ pub async fn files_dehydrate(
 }
 
 /// Do as a person chose with what is to check of `drive` since the system stopped: with the
-/// file at `path`, or with all of them. How many it was.
+/// file at `path`, or with all of them while they are as many as were `seen`. How many it was.
 #[tauri::command]
 pub async fn files_held_choose(
     domain: String,
     drive: String,
     path: Option<String>,
     choice: HeldChoice,
+    seen: Option<u32>,
 ) -> Result<Relayed<u32>, IpcError> {
     relayed!(
         "files_held_choose",
-        serde_json::json!({"domain": domain, "drive": drive, "path": path, "choice": choice})
+        serde_json::json!({
+            "domain": domain, "drive": drive, "path": path, "choice": choice, "seen": seen
+        })
     );
     let of = domain.clone();
     let done = with_files(domain, move |files| {
-        files.choose_held(&drive, path.as_deref(), choice)
+        files.choose_held(&drive, path.as_deref(), choice, seen)
     })
     .await?;
     wake_write_back(Some(&of));

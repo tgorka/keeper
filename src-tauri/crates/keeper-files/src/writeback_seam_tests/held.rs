@@ -4,6 +4,8 @@
 //! Each test leaves what a stop left, and says so if that changed nothing, then opens the
 //! device in the next run of the system.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::after_stop::{HeldChoice, HeldLineVm, HeldWhy};
 use crate::local::boot::seam::next_run;
@@ -225,7 +227,8 @@ impl Here {
     }
 
     fn choose(&self, path: Option<&str>, choice: HeldChoice) -> u32 {
-        self.dev.files.choose_held(DRIVE, path, choice).unwrap()
+        let files = &self.dev.files;
+        files.choose_held(DRIVE, path, choice, None).unwrap()
     }
 
     /// The files in the folder, less keeper's own, by name.
@@ -780,9 +783,12 @@ fn a_version_from_this_run_is_known_after_the_next_stop() {
         (vec!["a.md".to_owned()], Vec::new())
     );
     assert_eq!(here.read("z.md").as_deref(), Some(&b"version two"[..]));
-    assert_eq!(here.choose(None, HeldChoice::Theirs), 1);
+    // Only the object store knows the earlier version's bytes, not an entry of this drive:
+    // the file stays held rather than being unlinked by "use the drive's version".
+    assert_eq!(here.choose(None, HeldChoice::Theirs), 0);
     here.passes(2);
-    assert_eq!(here.files().len(), 1);
+    assert_eq!(here.to_check(), ["a.md"]);
+    assert_eq!(here.files().len(), 2);
 }
 
 /// The stop came between a first fetch and its row, and what lies there is not the file: it
@@ -1175,6 +1181,14 @@ fn nothing_leaves_before_all_was_looked_at() {
         ));
         let queued = put(&elsewhere, "new.md").unwrap();
         assert_eq!(queued.outcome, crate::PutOutcome::Queued);
+        // Its bytes go to the store before the request, so they wait as well.
+        assert_eq!(here.world.store.object(&cid(b"by hand")), None);
+        let proposed = Change::Put {
+            file: elsewhere.clone(),
+            target: at("other.md"),
+        };
+        assert!(looking(files.operation(&proposed).map(|_| ())));
+        assert_eq!(here.world.store.object(&cid(b"by hand")), None);
         let to = |name: &str| Change::Move {
             target: at("c.md"),
             to: at(name),
@@ -1273,6 +1287,153 @@ fn a_renamed_held_file_is_not_sent_by_hand() {
         (here.to_check(), here.back()),
         (vec!["b.md".to_owned()], vec!["a.md".to_owned()])
     );
+}
+
+/// The window sends files a person drags in by a way of its own: none that is to check, by
+/// whatever path or name, and nothing of its bytes either.
+#[test]
+fn the_window_uploads_nothing_that_is_to_check() {
+    use crate::organise::{Collide, UploadOutcomeKind};
+    let mut here = Here::pinned(false);
+    let id = here.file("a.md", WHOLE);
+    here.passes(2);
+    here.cut("a.md", Left::Half);
+    let aside = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(here.folder.path(), aside.path().join("link")).unwrap();
+    let half = cid(&WHOLE[..WHOLE.len() / 2]);
+    let upload = |here: &Here, source: PathBuf| {
+        let files = &here.dev.files;
+        let writes = Some(crate::readonly::Writes::Open);
+        let sources = [source.to_str().unwrap().to_owned()];
+        for collide in [Collide::Replace, Collide::KeepBoth] {
+            let plan = files.upload_plan(writes, DRIVE, "", &sources).unwrap();
+            let ran = files
+                .upload_run(plan, collide, &mut |_| {}, &|| false)
+                .unwrap();
+            let kinds: Vec<_> = ran.outcomes.iter().map(|one| one.kind).collect();
+            assert_eq!(kinds, [UploadOutcomeKind::Refused], "{source:?}");
+        }
+        assert_eq!(here.world.store.object(&half), None);
+    };
+    for looked in [false, true] {
+        assert_eq!(here.to_check().len(), usize::from(looked));
+        upload(&here, here.path("a.md"));
+        upload(&here, aside.path().join("link/a.md"));
+        here.passes(3);
+    }
+    let moved = aside.path().join("moved out.md");
+    fs::rename(here.path("a.md"), &moved).unwrap();
+    upload(&here, moved);
+    assert_eq!(
+        (here.sent(), here.on_the_drive(&id)),
+        (Vec::new(), Some(cid(WHOLE)))
+    );
+}
+
+/// A choice for all is for what the card offers it for: "send mine" leaves alone what is on
+/// its way as the drive's version, "use the drive's version" what the drive has none of, and
+/// either is refused once the list is another than the person was asked about.
+#[test]
+fn a_choice_for_all_is_for_what_it_was_offered_for() {
+    let mut here = Here::pinned(false);
+    let first = here.file("a.md", b"the first text, long enough");
+    let second = here.file("b.md", b"the second text, long enough");
+    let third = here.file("c.md", b"the third text, long enough");
+    here.passes(2);
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(here.path(name), &here.read(name).unwrap()[..9]).unwrap();
+    }
+    here.stop();
+    here.passes(2);
+    fs::rename(here.path("c.md"), here.path("d.md")).unwrap();
+    here.passes(2);
+    assert_eq!(here.to_check(), ["a.md", "b.md", "d.md"]);
+    let all = |here: &Here, choice, seen| {
+        here.dev
+            .files
+            .choose_held(DRIVE, None, choice, Some(seen))
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            all(&here, HeldChoice::Mine, 2),
+            all(&here, HeldChoice::Theirs, 4)
+        ),
+        (0, 0)
+    );
+    // The drive's version of one is chosen, and cannot come yet.
+    here.space.store(1, Ordering::SeqCst);
+    assert_eq!(here.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    here.passes(2);
+    assert_eq!(
+        all(&here, HeldChoice::Theirs, 2),
+        1,
+        "not the one with another name"
+    );
+    assert_eq!(here.to_check(), ["d.md"]);
+    assert_eq!(all(&here, HeldChoice::Mine, 1), 1, "not those on their way");
+    here.space.store(u64::MAX, Ordering::SeqCst);
+    here.passes(5);
+    let texts = [&first, &second, &third].map(|id| here.on_the_drive(id));
+    let whole = ["first", "second", "third"];
+    let whole = whole.map(|text| Some(cid(format!("the {text} text, long enough").as_bytes())));
+    assert_eq!(texts, whole);
+    assert_eq!(
+        here.read("a.md").as_deref(),
+        Some(&b"the first text, long enough"[..])
+    );
+    assert_eq!(
+        (here.to_check(), live_with(&here.world, b"the third")),
+        (Vec::new(), 1)
+    );
+}
+
+/// What leaves this device goes through [`Files::deliver`], and the bytes of a file only
+/// where [`Files::may_leave`], or what it is made of, was asked before. Whoever adds a way
+/// asks there first, and counts it here.
+#[test]
+fn every_way_out_is_known() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut left, mut found) = (vec![src.clone()], BTreeMap::new());
+    while let Some(dir) = left.pop() {
+        for item in fs::read_dir(dir).unwrap().flatten() {
+            let (path, name) = (item.path(), item.file_name().into_string().unwrap());
+            if path.is_dir() {
+                left.push(path);
+            } else if name.ends_with(".rs") && !path.to_string_lossy().contains("test") {
+                let text = fs::read_to_string(&path).unwrap();
+                let ways = [
+                    ".remote_command(",
+                    ".stage_put(",
+                    ".upload_proposal(",
+                    ".upload(",
+                ];
+                let count: usize = ways.map(|way| text.matches(way).count()).iter().sum();
+                if count > 0 {
+                    let name = path
+                        .strip_prefix(&src)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    found.insert(name, count);
+                }
+            }
+        }
+    }
+    let known = [
+        ("command.rs", 1),
+        // Typed text and the server's, never a folder's file.
+        ("live_editor.rs", 4),
+        ("mirror.rs", 1),
+        // Of the memory and the views, no drive's.
+        ("module/live_view.rs", 1),
+        ("module/memory.rs", 2),
+        ("put.rs", 2),
+        ("review.rs", 1),
+    ];
+    let known: BTreeMap<_, _> = known.map(|(name, count)| (name.to_owned(), count)).into();
+    assert_eq!(found, known);
 }
 
 /// A folder that cannot be listed holds up nothing else, and what is in it is looked at once
@@ -1432,13 +1593,21 @@ fn a_choice_stays_on_the_list_until_the_drives_version_is_here() {
         assert_eq!(here.choose(None, HeldChoice::Theirs), 1);
         here.passes(4);
         let lines = here.lines();
+        // The copy already went in and left the path vacant: only the drive's version is missing
+        // now, with the space error shown and no "send mine" offered for an absent file.
         assert_eq!(
             (lines.len(), lines[0].why),
-            (1, HeldWhy::Copy),
+            (1, HeldWhy::Missing),
             "pinned {pinned}"
         );
-        assert_ne!(lines[0].sentence, "The drive's version is on its way here.");
-        assert_eq!(here.dev.files.held_files(DRIVE).unwrap().unwrap().coming, 1);
+        assert_ne!(
+            lines[0].sentence,
+            "Missing. It is fetched when the drive can be reached."
+        );
+        assert_eq!(
+            here.dev.files.held_files(DRIVE).unwrap().unwrap().missing,
+            1
+        );
         assert_eq!(
             live_with(&here.world, b"nobody else has this"),
             1,

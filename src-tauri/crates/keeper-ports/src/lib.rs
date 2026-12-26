@@ -622,6 +622,11 @@ pub trait Replica: Send + Sync {
     /// here reference, each resolved ([`UploadRefusal`]). Answers from what
     /// the replica kept beside its file, never the network.
     fn upload_refusals(&self) -> Vec<UploadRefusal>;
+    /// Whether the last round ended, answered, before this replica had all the server has:
+    /// it has more to pull than one round takes.
+    fn is_behind(&self) -> bool {
+        false
+    }
     /// The bytes of blob bodies the replica caches, as its client reports
     /// them (`blob_cache_bytes_approx`).
     fn blob_cache_bytes(&self) -> Result<u64, ReplicaError>;

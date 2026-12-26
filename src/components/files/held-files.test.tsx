@@ -6,6 +6,7 @@ const filesRevealHere = vi.fn();
 vi.mock("@/lib/ipc/client", () => ({
   filesHeldChoose: (...args: unknown[]) => filesHeldChoose(...args),
   filesRevealHere: (...args: unknown[]) => filesRevealHere(...args),
+  frontendErrorReport: vi.fn().mockResolvedValue(undefined),
 }));
 const capabilities = { revealInFileManager: true };
 vi.mock("@/lib/stores/capabilities", () => ({
@@ -15,7 +16,7 @@ vi.mock("@/lib/stores/capabilities", () => ({
 
 import type { HeldLineVm } from "@/lib/ipc/gen/HeldLineVm";
 import type { HeldVm } from "@/lib/ipc/gen/HeldVm";
-import { HELD_REMOVE_NOTE, HeldFiles } from "./held-files";
+import { HELD_LOOSE_NOTE, HELD_REMOVE_NOTE, HeldFiles } from "./held-files";
 
 const line = (path: string, why: HeldLineVm["why"]): HeldLineVm => ({
   path,
@@ -52,10 +53,10 @@ describe("what a drive has to check after the computer stopped", () => {
     expect(screen.queryByRole("button", { name: /for all/ })).toBeNull();
     press("Use the drive's version: a.md");
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", "a.md", "theirs");
+    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", "a.md", "theirs", null);
     press("Send mine: a.md");
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", "a.md", "mine");
+    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", "a.md", "mine", null);
     press("Show: a.md");
     expect(filesRevealHere).toHaveBeenCalledWith("main", "notes", "a.md");
   });
@@ -67,7 +68,7 @@ describe("what a drive has to check after the computer stopped", () => {
     expect(screen.queryByRole("button", { name: /Show/ })).toBeNull();
     press("Remove it here: a.md");
     await waitFor(() =>
-      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", "a.md", "theirs"),
+      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", "a.md", "theirs", null),
     );
   });
 
@@ -86,10 +87,10 @@ describe("what a drive has to check after the computer stopped", () => {
     press("Send mine for all: 130 files, notes");
     press("Send 130 files: notes");
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "mine");
+    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "mine", 130);
     press("Use the drive's version for all: 130 files, notes");
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "theirs");
+    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "theirs", 130);
   });
 
   it("keeps what is on its way on the list, with what went wrong, and lets a person send theirs", async () => {
@@ -98,7 +99,7 @@ describe("what a drive has to check after the computer stopped", () => {
     expect(screen.getByText("about a.md")).toBeVisible();
     press("Send mine: a.md");
     await waitFor(() =>
-      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", "a.md", "mine"),
+      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", "a.md", "mine", null),
     );
   });
 
@@ -121,6 +122,21 @@ describe("what a drive has to check after the computer stopped", () => {
     ]);
   });
 
+  it("says that one with another name stays when the drive's version is used for all", async () => {
+    const lines = [line("a.md", "differs"), line("b.md", "loose")];
+    const { onChanged, unmount } = show({ toCheck: 2, lines });
+    expect(screen.getByText(new RegExp(HELD_LOOSE_NOTE))).toBeVisible();
+    filesHeldChoose.mockResolvedValue(0);
+    press("Use the drive's version for all: 2 files, notes");
+    // By now they are others: the card is read again, and the person told.
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "theirs", 2);
+    unmount();
+    show({ toCheck: 2, lines: [line("a.md", "loose"), line("b.md", "loose")] });
+    expect(screen.queryByRole("button", { name: /Use the drive's version/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Send mine for all/ })).toBeVisible();
+  });
+
   it("says which files cannot be read, and shows them", () => {
     show({ unread: 2, lines: [line("a.md", "unread"), line("b.md", "unread")] });
     expect(screen.getByText("2 files cannot be read, so keeper has not sent them.")).toBeVisible();
@@ -138,7 +154,7 @@ describe("what a drive has to check after the computer stopped", () => {
     expect(screen.queryByText(/to check/)).toBeNull();
     press("OK: 12 files fetched again, notes");
     await waitFor(() =>
-      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", null, "read"),
+      expect(filesHeldChoose).toHaveBeenCalledWith("main", "notes", null, "read", null),
     );
   });
 });

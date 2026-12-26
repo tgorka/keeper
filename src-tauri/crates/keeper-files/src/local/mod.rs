@@ -1340,9 +1340,25 @@ impl Files {
         }
         // The row's time is taken before the bytes are published: a write to
         // the path after publication is later than it, never within it, so a
-        // server folder's check (119.6) can tell the two apart.
+        // server folder's check (119.6) can tell the two apart. When the path
+        // was empty, never overwrite a save that landed after the last read.
         let published_at = self.now();
-        dir.rename_over(tmp, &dir, leaf).map_err(io("publish"))?;
+        let published = match before {
+            None => dir.rename_if_absent(tmp, &dir, leaf),
+            Some(_) => dir.rename_over(tmp, &dir, leaf),
+        };
+        match published {
+            Ok(()) => {}
+            Err(error) if before.is_none() && error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = dir.remove_file(tmp);
+                let mut settled = flight.clone();
+                settled.fetch_tmp = None;
+                settled.fetch_done = None;
+                self.ledger(&settled, &generation)?;
+                return Err(local(LocalRefusal::Modified { path }));
+            }
+            Err(error) => return Err(io("publish")(error)),
+        }
         #[cfg(test)]
         if let Some(hook) = &self.seam.published {
             hook(self);

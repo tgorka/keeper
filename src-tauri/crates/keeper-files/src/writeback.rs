@@ -1349,6 +1349,8 @@ pub(crate) struct Scan<'f> {
     pub(crate) vanished: Vec<Vanished>,
     /// New files (no live entry at the path), by index into `disk.files`.
     pub(crate) new_files: Vec<usize>,
+    /// Files at a place a put from here waits for.
+    pub(crate) awaited: Vec<usize>,
     /// Changed files of live entries.
     pub(crate) changed: Vec<(usize, Entry)>,
     /// New directories (no live entry at the path).
@@ -1358,7 +1360,7 @@ pub(crate) struct Scan<'f> {
     /// The generation the folder was bound at when it was walked: what this
     /// scan records, and what must still hold before anything it found
     /// missing is removed or moved.
-    generation: String,
+    pub(crate) generation: String,
     pub(crate) report: DriveWriteBack,
 }
 
@@ -1934,6 +1936,7 @@ impl Files {
         // Every bound folder walked whole: only then does a pass learn
         // that nothing this device had is missing from a disk.
         let mut whole = true;
+        let mut walked = Vec::new();
         for row in self.local.drives()? {
             let Some(folder) = row.folder.clone() else {
                 continue;
@@ -1991,10 +1994,18 @@ impl Files {
             if let Some(hook) = &self.seam.after_walk {
                 hook(self);
             }
+            walked.push((row.drive, folder, bound.generation, volume, before, disk));
+        }
+        // Follow held files renamed across bound drives before any drive drops a vanished one.
+        for (drive, _, _, _, _, disk) in &walked {
+            self.follow_renamed(drive, disk)?;
+        }
+        for (drive, folder, generation, volume, before, disk) in walked {
+            let state = wb.state(&drive, &folder)?;
             let mut scan = self.scan(
-                row.drive,
+                drive,
                 folder,
-                bound.generation,
+                generation,
                 before,
                 disk,
                 &waiting,
@@ -2184,7 +2195,9 @@ impl Files {
             // What a walk of this folder would take, read once a delete needs it.
             let mut rules: Option<Rules<'_>> = None;
             // A file whose place another holds waits until that one has left,
-            // and where they wait for each other, one steps aside.
+            // and where they wait for each other, one steps aside. Files held
+            // or not looked at yet after a stop stay untouched until decided.
+            let held_entries = self.local.held_rows(&row.drive)?;
             let mut rows = self.local.seen_in(&row.drive)?;
             while !rows.is_empty() {
                 let ids: Vec<&str> = rows.iter().map(|seen| seen.entry_id.as_str()).collect();
@@ -2192,6 +2205,9 @@ impl Files {
                 let mut waiting_here: Vec<(Seen, Seen)> = Vec::new();
                 let mut any = false;
                 for seen in rows {
+                    if held_entries.contains(&seen.entry_id) {
+                        continue;
+                    }
                     let Some(entry) = entries.get(&seen.entry_id) else {
                         continue;
                     };
@@ -3233,6 +3249,7 @@ impl Files {
             }
         }
         let mut new_files = Vec::new();
+        let mut awaited = Vec::new();
         let mut changed = Vec::new();
         for (index, file) in disk.files.iter().enumerate() {
             if stop.closed.contains(&fold_path(&file.rel)) {
@@ -3278,6 +3295,7 @@ impl Files {
                     .contains(&(parent.id.clone(), name_fold(leaf_of(&file.rel))))
             });
             if waits {
+                awaited.push(index);
                 report.problems.push(WriteBackProblemVm::new(
                     &file.rel,
                     WriteBackProblem::WaitingForNetwork,
@@ -3352,6 +3370,7 @@ impl Files {
             disk,
             vanished,
             new_files,
+            awaited,
             changed,
             new_dirs,
             held: stop,

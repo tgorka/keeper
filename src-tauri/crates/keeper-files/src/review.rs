@@ -114,7 +114,6 @@ impl Files {
     pub fn operation(&self, change: &Change) -> Result<WireOp, FilesError> {
         match change {
             Change::Put { file, .. } | Change::New { file, .. } => {
-                self.refuse_held_file(file)?;
                 let op = match change {
                     Change::New {
                         parent_id, name, ..
@@ -127,6 +126,7 @@ impl Files {
                     | Change::Move { target, .. }
                     | Change::Delete { target } => self.plan(target)?.1,
                 };
+                self.may_leave(file, op.upload_target())?;
                 let transfer = self
                     .transfer
                     .as_ref()
@@ -182,6 +182,7 @@ impl Files {
             }
             Change::Move { target, to } => {
                 let (entry, parent, leaf) = self.resolve_move(target, to)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Move {
                     id: entry.id,
                     expected_revision: entry.revision,
@@ -192,6 +193,7 @@ impl Files {
             }
             Change::Delete { target } => {
                 let entry = self.resolve(target)?;
+                self.refuse_held(&entry)?;
                 Ok(WireOp::Delete {
                     id: entry.id,
                     expected_revision: entry.revision,

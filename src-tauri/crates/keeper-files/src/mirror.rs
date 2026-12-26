@@ -551,6 +551,9 @@ impl Files {
         change_set: &str,
         up: &mut HashSet<String>,
     ) -> Result<Went, FilesError> {
+        for upload in batch.iter().filter_map(|step| step.upload.as_ref()) {
+            self.may_leave(&upload.file, upload.target())?;
+        }
         // A note its person wrote in keeper is theirs no longer (D-59).
         self.unmark_replaced(batch)?;
         let uploads: Vec<&Upload> = {

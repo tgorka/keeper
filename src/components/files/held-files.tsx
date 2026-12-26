@@ -23,13 +23,14 @@ export const HELD_NOT_NOW_LABEL = "Not now";
 export const HELD_THEIRS_NOTE =
   "Your version is kept beside it as a copy, unless the drive has it already.";
 export const HELD_REMOVE_NOTE = "What the drive has moved or deleted is removed here.";
+export const HELD_LOOSE_NOTE = "One the drive has no version of stays on this list.";
 export const HELD_FAILED = "That did not work. Try again.";
 
 const files = (count: number) => (count === 1 ? "1 file" : `${count} files`);
 
 /** What the drive has in another place, or no more, can only go from here. */
 const goes = ({ why }: HeldLineVm) => why === "stray" || why === "folder";
-/** One with another name than keeper knew it by: the drive has no version of it to take. */
+/** One the drive has no version of there: it has another name now, or was never sent. */
 const loose = ({ why }: HeldLineVm) => why === "loose";
 const toCheck = (line: HeldLineVm) => line.why === "differs" || loose(line) || goes(line);
 
@@ -38,12 +39,15 @@ export function HeldFiles({
   drive,
   held,
   onChanged,
+  showLooking = true,
 }: {
   domain: string;
   drive: string;
   /** Not there where nothing is held, nor from a keeper that knows nothing of it. */
   held: HeldVm | null | undefined;
   onChanged: () => unknown;
+  /** False when the enclosing card already shows `held.looking` outside a collapsed fold. */
+  showLooking?: boolean;
 }) {
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const [busy, setBusy] = useState(false);
@@ -57,9 +61,12 @@ export function HeldFiles({
   };
   const choose = (path: string | null, choice: HeldChoice) =>
     void run("files.heldChoose", async () => {
-      await filesHeldChoose(domain, drive, path, choice);
+      const seen = path === null && choice !== "read" ? held.toCheck : null;
+      const done = await filesHeldChoose(domain, drive, path, choice, seen);
       setAsked(false);
       await onChanged();
+      // By now they are others than the person was asked about.
+      if (seen !== null && done === 0) throw new Error("the list has changed");
     });
   const button = (label: string, about: string, act: () => void, quiet = false) => (
     <Button
@@ -90,7 +97,7 @@ export function HeldFiles({
   return (
     <div className="flex flex-col gap-1">
       {/* There may be more to choose about, and nothing can be sent yet. */}
-      {looking ? <p role="status">{looking}</p> : null}
+      {showLooking && looking ? <p role="status">{looking}</p> : null}
       {held.toCheck > 0 && !looking ? (
         <>
           <p role="status" className="font-medium">
@@ -140,11 +147,14 @@ export function HeldFiles({
           ) : (
             <>
               <div className="flex flex-wrap gap-2">
-                {button(`${HELD_THEIRS_LABEL} for all`, all, () => choose(null, "theirs"))}
+                {lines.filter(toCheck).every(loose)
+                  ? null
+                  : button(`${HELD_THEIRS_LABEL} for all`, all, () => choose(null, "theirs"))}
                 {button(`${HELD_MINE_LABEL} for all`, all, () => setAsked(true))}
               </div>
               <p className="text-muted-foreground">
-                {HELD_THEIRS_NOTE} {lines.some(goes) ? HELD_REMOVE_NOTE : null}
+                {HELD_THEIRS_NOTE} {lines.some(goes) ? HELD_REMOVE_NOTE : null}{" "}
+                {lines.some(loose) ? HELD_LOOSE_NOTE : null}
               </p>
             </>
           )}

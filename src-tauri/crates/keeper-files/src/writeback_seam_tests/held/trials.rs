@@ -674,3 +674,499 @@ fn older_keeper_while_held() {
     h.restart();
     assert_eq!(h.to_check(), ["a.md"]);
 }
+
+#[test]
+fn window_during_look() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    let received = h.world.store.store_bytes_received();
+    let f = &h.dev.files;
+    let plan = f
+        .upload_plan(
+            Some(crate::readonly::Writes::Open),
+            DRIVE,
+            "",
+            &[h.path("a.md").display().to_string()],
+        )
+        .unwrap();
+    let answer = f
+        .upload_run(
+            plan,
+            crate::organise::Collide::Replace,
+            &mut |_| {},
+            &|| false,
+        )
+        .unwrap();
+    let sent = h.world.store.store_bytes_received() - received;
+    h.passes(4);
+    assert_eq!(
+        (sent, h.on_the_drive(&id)),
+        (0, Some(cid(WHOLE))),
+        "{:?} {:?} {:?}",
+        answer.summary,
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn use_theirs_all_loose() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.file("other.md", WHOLE);
+    h.world
+        .server
+        .move_entry("owner", &id, &h.world.root, "b.md");
+    h.passes(2);
+    fs::rename(h.path("b.md"), h.path("a.md")).unwrap();
+    fs::write(h.path("other.md"), b"different").unwrap();
+    h.cut("a.md", Left::Half);
+    h.passes(4);
+    let lines = h.lines();
+    assert!(lines.iter().any(|l| l.why == HeldWhy::Loose), "{lines:?}");
+    assert_eq!(h.to_check().len(), 2);
+    h.choose(None, HeldChoice::Theirs);
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "{lines:?} {:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn send_all_after_theirs() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    for name in ["b.md", "c.md"] {
+        h.file(name, WHOLE);
+        fs::write(h.path(name), b"another version").unwrap();
+    }
+    h.cut("a.md", Left::Half);
+    h.passes(3);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    assert_eq!(h.to_check().len(), 2);
+    let count = h.choose(None, HeldChoice::Mine);
+    h.passes(4);
+    assert_eq!(
+        (count, h.on_the_drive(&id)),
+        (2, Some(cid(WHOLE))),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn queued_create_without_seen() {
+    let mut h = Here::new(false);
+    h.offline(true);
+    fs::write(h.path("a.md"), WHOLE).unwrap();
+    let report = h
+        .dev
+        .files
+        .put(&h.path("a.md"), &at("a.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(report.outcome, crate::PutOutcome::Queued);
+    assert!(h.dev.files.local.seen_in(DRIVE).unwrap().is_empty());
+    h.cut("a.md", Left::Half);
+    h.offline(false);
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn while_cached_behind() {
+    let mut h = Here::new(false);
+    let behind = another_replica(&h.world);
+    let id = h.file("a.md", WHOLE);
+    h.dev._replica = behind;
+    h.cut("a.md", Left::Half);
+    assert!(h.dev.files.entry(&id).unwrap().is_none());
+    h.dev.files.write_back(&mut h.wb).unwrap();
+    let looking = h.dev.files.local.is_unwalked(DRIVE).unwrap();
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "looking={looking} {:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn retry_first_probe() {
+    let mut h = Here::new(false);
+    fs::write(h.path("a.md"), b"mine").unwrap();
+    h.stop();
+    h.world.store.set_target_check(|_| false);
+    h.passes(3);
+    let held = h.dev.files.held_files(DRIVE).unwrap().unwrap();
+    assert!(
+        held.looking.as_ref().is_some_and(|s| s.contains("server")) || !held.lines.is_empty(),
+        "{held:?}"
+    );
+}
+
+#[test]
+fn adopt_unfinished_binding() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.sql("DELETE FROM meta WHERE key LIKE 'folder_marker:%';");
+    h.cut("a.md", Left::Half);
+    h.passes(4);
+    assert_eq!(
+        h.on_the_drive(&id),
+        Some(cid(WHOLE)),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn no_drive_in_window() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    h.dev
+        ._replica
+        .set_window(&keeper_ports::WindowBase::along(crate::DRIVE_VARIABLE), &[])
+        .unwrap();
+    h.passes(2);
+    assert!(
+        h.dev.files.local.is_unwalked(DRIVE).unwrap(),
+        "{:?} {:?}",
+        h.on_the_drive(&id),
+        h.lines()
+    );
+}
+
+#[test]
+fn mine_while_no_space() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.file("twin.md", b"old version");
+    h.cut("a.md", Left::Other(b"old version"));
+    h.passes(2);
+    assert_eq!(h.to_check(), ["a.md"]);
+    h.space.store(0, Ordering::SeqCst);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    h.passes(2);
+    let copy = h.lines();
+    assert!(h.read("a.md").is_none(), "{copy:?}");
+    let done = h.choose(Some("a.md"), HeldChoice::Mine);
+    h.passes(4);
+    assert!(
+        h.world.live(&id),
+        "chosen {done} after {copy:?} {:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn copy_deleted_upstream_after_failed_fetch() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.file("twin.md", b"old version");
+    h.cut("a.md", Left::Other(b"old version"));
+    h.passes(2);
+    h.space.store(0, Ordering::SeqCst);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    h.passes(2);
+    assert!(h.read("a.md").is_none());
+    delete_on_server(&h.world, &id);
+    h.space.store(u64::MAX, Ordering::SeqCst);
+    h.passes(3);
+    assert!(h.lines().is_empty(), "{:?}", h.lines());
+}
+
+#[test]
+fn renamed_into_second_drive() {
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let second = TempDir::new().unwrap();
+    h.dev.files.set_folder("other", second.path()).unwrap();
+    h.cut("a.md", Left::Half);
+    h.passes(3);
+    assert_eq!(h.to_check(), ["a.md"]);
+    fs::rename(h.path("a.md"), second.path().join("b.md")).unwrap();
+    h.passes(4);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn stray_renamed_into_second_drive() {
+    let mut h = Here::new(false);
+    h.file("orig.md", WHOLE);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let second = TempDir::new().unwrap();
+    h.dev.files.set_folder("other", second.path()).unwrap();
+    fs::write(h.path("copy.md"), WHOLE).unwrap();
+    h.stop();
+    h.passes(3);
+    assert_eq!(h.to_check(), ["copy.md"]);
+    fs::rename(h.path("copy.md"), second.path().join("moved.md")).unwrap();
+    h.passes(4);
+    assert_eq!(live_with(&h.world, WHOLE), 1, "{:?}", h.sent());
+    let held = h.dev.files.held_files("other").unwrap().unwrap();
+    assert_eq!(held.to_check, 1, "{held:?}");
+    assert_eq!(held.lines[0].why, HeldWhy::Loose, "{held:?}");
+}
+
+#[test]
+fn blocked_drive_queue() {
+    let mut h = Here::new(false);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let temp = TempDir::new().unwrap();
+    h.offline(true);
+    for (drive, text) in [(DRIVE, "first"), ("other", "second")] {
+        let path = temp.path().join(text);
+        fs::write(&path, text).unwrap();
+        let target = Target::Path {
+            drive: drive.to_owned(),
+            path: "a.md".to_owned(),
+        };
+        assert_eq!(
+            h.dev
+                .files
+                .put(&path, &target, &mut |_| {})
+                .unwrap()
+                .outcome,
+            crate::PutOutcome::Queued
+        );
+    }
+    fs::rename(h.folder.path(), temp.path().join("gone")).unwrap();
+    h.stop();
+    h.offline(false);
+    h.passes(4);
+    assert_eq!(
+        live_with(&h.world, b"second"),
+        1,
+        "{:?} {:?}",
+        h.sent(),
+        h.dev.files.pending()
+    );
+}
+
+#[test]
+fn passless_mine() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    let f = h.opened().without_passes();
+    f.on_round().unwrap();
+    assert_eq!(h.to_check(), ["a.md"]);
+    assert_eq!(
+        f.choose_held(DRIVE, Some("a.md"), HeldChoice::Mine, None)
+            .unwrap(),
+        1
+    );
+    f.on_round().unwrap();
+    f.on_round().unwrap();
+    assert_eq!(
+        h.on_the_drive(&id),
+        Some(cid(&WHOLE[..WHOLE.len() / 2])),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn no_reachable_copy() {
+    let mut h = Here::new(false);
+    let text = b"not in any drive or history";
+    h.world.store.seed(text);
+    fs::write(h.path("my.md"), text).unwrap();
+    h.file("peer.md", WHOLE);
+    h.cut("peer.md", Left::Half);
+    h.passes(3);
+    let before = h.lines();
+    assert_eq!(h.to_check().len(), 2);
+    h.choose(None, HeldChoice::Theirs);
+    h.passes(4);
+    assert!(
+        h.read("my.md").is_some() || live_with(&h.world, text) > 0,
+        "{before:?} {:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn held_same_stat_deleted_upstream() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    let file = fs::File::options()
+        .write(true)
+        .open(h.path("a.md"))
+        .unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    let different = vec![b'x'; WHOLE.len()];
+    fs::write(h.path("a.md"), &different).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    h.stop();
+    h.passes(2);
+    assert_eq!(h.to_check(), ["a.md"]);
+    delete_on_server(&h.world, &id);
+    h.passes(4);
+    assert!(
+        h.read("a.md").is_some() || live_with(&h.world, &different) > 0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn pending_new_gone() {
+    let mut h = Here::new(false);
+    h.offline(true);
+    fs::write(h.path("a.md"), WHOLE).unwrap();
+    h.passes(3);
+    assert!(!h.dev.files.pending().unwrap().is_empty());
+    h.cut("a.md", Left::Nothing);
+    h.offline(false);
+    h.passes(6);
+    assert!(h.dev.files.pending().unwrap().is_empty());
+    assert!(
+        !h.lines()
+            .iter()
+            .any(|line| line.why == HeldWhy::Missing && line.sentence.contains("fetched")),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn path_via_folder_alias() {
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    h.passes(2);
+    assert_eq!(h.to_check(), ["a.md"]);
+    let alias = TempDir::new().unwrap();
+    let dir = alias.path().join("drive");
+    std::os::unix::fs::symlink(h.folder.path(), &dir).unwrap();
+    let answer = h
+        .dev
+        .files
+        .put(&dir.join("a.md"), &at("other.md"), &mut |_| {});
+    assert!(answer.is_err(), "{answer:?} {:?} {:?}", h.sent(), h.lines());
+}
+
+#[test]
+fn rebound_during_first_walk() {
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    let new = TempDir::new().unwrap();
+    fs::write(new.path().join("a.md"), &WHOLE[..WHOLE.len() / 2]).unwrap();
+    h.stop();
+    let path = new.path().to_path_buf();
+    h.dev.files.seam.after_walk = Some(once(move |files| files.set_folder(DRIVE, &path).unwrap()));
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn many_150() {
+    let mut h = Here::new(false);
+    for i in 0..150 {
+        let name = format!("file-{i:03}.md");
+        fs::write(h.path(&name), b"same").unwrap();
+    }
+    h.world.file("in-drive.md", b"same");
+    h.stop();
+    h.passes(2);
+    assert_eq!(h.to_check().len(), 150);
+    assert_eq!(h.choose(None, HeldChoice::Theirs), 150);
+    assert_eq!(h.choose(None, HeldChoice::Theirs), 0);
+    h.passes(2);
+    assert!(h.sent().is_empty());
+    assert!(h.lines().is_empty());
+}
+
+#[test]
+fn save_before_recovery_publish() {
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    h.passes(2);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 0);
+    let root = h.folder.path().to_path_buf();
+    let saved = Arc::new(AtomicBool::new(false));
+    let wrote = Arc::clone(&saved);
+    let clock = Arc::clone(&h.clock);
+    let fresh = b"the user's save during recovery";
+    // Interleave after the last content check, just as the publisher asks for its timestamp.
+    h.dev.files.probes.clock = Arc::new(move || {
+        let ready = fs::read_dir(&root).unwrap().flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with(".keeper.") && n.ends_with(".tmp")
+        });
+        if ready && !root.join("a.md").exists() && !wrote.swap(true, Ordering::SeqCst) {
+            save_by_rename(&root.join("a.md"), fresh);
+        }
+        clock.load(Ordering::SeqCst)
+    });
+    h.passes(4);
+    assert!(saved.load(Ordering::SeqCst));
+    assert!(
+        h.files().iter().any(|(_, b)| b == fresh) || live_with(&h.world, fresh) > 0,
+        "{:?} {:?} {:?}",
+        h.files(),
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn mine_twice() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    h.passes(2);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Mine), 1);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Mine), 0);
+    h.passes(4);
+    assert_eq!(h.on_the_drive(&id), Some(cid(&WHOLE[..WHOLE.len() / 2])));
+    assert_eq!(h.sent().len(), 1);
+}

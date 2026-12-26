@@ -435,6 +435,7 @@ args!(HeldChoiceArgs {
     drive: String,
     path: Option<String>,
     choice: HeldChoice,
+    seen: Option<u32>,
 });
 args!(ReleaseModeArgs {
     domain: String,
@@ -1127,11 +1128,17 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 path,
                 choice,
+                seen,
             } = read_args(args)?;
-            with_files(host, domain, move |files| {
-                files.choose_held(&drive, path.as_deref(), choice)
+            let asked = domain.clone();
+            let done = with_files(host, asked, move |files| {
+                files.choose_held(&drive, path.as_deref(), choice, seen)
             })
-            .await
+            .await;
+            if done.is_ok() {
+                host.drives.wake(&domain);
+            }
+            done
         }
         "files_release_now" => {
             let Domain { domain } = read_args(args)?;

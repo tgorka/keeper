@@ -581,6 +581,11 @@ impl Files {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_looked_at(&drive)? {
+            return Err(FilesError::Local(
+                keeper_files_api::local::LocalRefusal::Looking { drive },
+            ));
+        }
         if self.unmark(&entry.id)? != Unmarked::Done {
             return Err(FilesError::Offline(
                 "files.put: the note's mark could not be asked about".to_owned(),

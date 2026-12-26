@@ -134,8 +134,8 @@ pub struct PutReport {
     pub parts_sent: u32,
     /// Parts the store already held (a continued upload).
     pub parts_skipped: u32,
-    /// It waits for its file's mark to go ([`crate::editor`]), not for the
-    /// server: whatever waits behind it need not.
+    /// It waits for its file's mark to go ([`crate::editor`]), or for its drive's
+    /// files to be looked at, not for the server: whatever waits behind it need not.
     pub held: bool,
     /// The revision at which the file holds exactly these bytes, once the
     /// server accepted them.
@@ -228,7 +228,6 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<PutReport, FilesError> {
         self.guard_left()?;
-        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         self.put_planned(file, drive, op, None, written, progress, &|| true)
     }
@@ -251,7 +250,6 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
-        self.refuse_held_file(file)?;
         let (drive, op) = {
             let _queue_guard = self.lock_queue();
             let (drive, op) = match self.plan(target) {
@@ -376,7 +374,6 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
-        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         if matches!(op, PendingOp::Replace { .. }) {
             return Ok(None);
@@ -399,7 +396,6 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Option<PutReport>, FilesError> {
         self.guard_left()?;
-        self.refuse_held_file(file)?;
         let (drive, op) = self.plan(target)?;
         if self.writes_over_the_inbox(&op)? {
             return Ok(None);
@@ -469,6 +465,9 @@ impl Files {
         still: &dyn Fn() -> bool,
         relies: Relies<'_>,
     ) -> Result<PutReport, FilesError> {
+        self.refuse_held_file(file)?;
+        // While the drive's files here are looked at the put waits, and its bytes with it.
+        let looked_at = self.is_looked_at(&drive)?;
         let mut sent = (0, 0, 0);
         let modified = mtime_ms(file);
         let changed = |op: &PendingOp, content_id: String, size: u64| PutReport {
@@ -497,6 +496,7 @@ impl Files {
                 .any(|earlier| !earlier.written && same_place(&earlier.op, &op));
         // Until its mark is gone nothing goes up: the put waits in the queue.
         let may_go = match &op {
+            _ if looked_at => false,
             PendingOp::Replace { entry_id, .. } if !written => {
                 self.unmark(entry_id)? == Unmarked::Done
             }
@@ -861,8 +861,11 @@ impl Files {
         if pending.landed {
             return self.settle_landed(&pending, report);
         }
-        // Its bytes wait with it.
+        // Its bytes wait with it. They are what was put, by their hash, whatever became of
+        // the file since.
         if self.is_looked_at(&pending.drive)? {
+            // What waits behind it for another drive need not.
+            report.held = true;
             return Ok(report);
         }
         let mut unmarked = unmarked;

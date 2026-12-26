@@ -245,7 +245,7 @@ impl Walk {
     /// whatever it is.
     fn choose(&mut self, choice: HeldChoice) {
         for line in self.here.lines() {
-            if matches!(line.why, HeldWhy::Differs | HeldWhy::Loose) {
+            if line.why == HeldWhy::Differs {
                 self.mine
                     .extend(self.here.read(&line.path).map(|bytes| cid(&bytes)));
             }
@@ -570,6 +570,14 @@ impl Walk {
             }
             self.choose(choice);
             self.choose(HeldChoice::Read);
+            // The drive has no version of these to take.
+            for line in self.here.lines() {
+                if line.why == HeldWhy::Loose {
+                    let bytes = self.here.read(&line.path).unwrap_or_default();
+                    self.mine.insert(cid(&bytes));
+                    self.here.choose(Some(&line.path), HeldChoice::Mine);
+                }
+            }
         }
         for _ in 0..3 {
             self.take(Step::Pass)?;

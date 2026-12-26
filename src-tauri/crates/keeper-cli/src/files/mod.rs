@@ -1056,7 +1056,7 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             let mut chosen = 0;
             if let Some(choice) = choice {
                 chosen = files
-                    .choose_held(drive, path.as_deref(), choice)
+                    .choose_held(drive, path.as_deref(), choice, None)
                     .map_err(|e| files_failure(&e))?;
                 files.on_round().map_err(|e| files_failure(&e))?;
             }
@@ -1333,8 +1333,9 @@ fn held_lines(answer: &Value) -> String {
     let mut lines = vec![match held.is_null() {
         true => "Nothing to check.".to_owned(),
         false => format!(
-            "{} to check, {} missing, {} fetched again, {} that cannot be read",
+            "{} to check, {} on the way, {} missing, {} fetched again, {} that cannot be read",
             count("toCheck").unwrap_or_default(),
+            count("coming").unwrap_or_default(),
             count("missing").unwrap_or_default(),
             count("back").unwrap_or_default(),
             count("unread").unwrap_or_default()
