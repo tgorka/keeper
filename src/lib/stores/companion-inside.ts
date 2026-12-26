@@ -155,29 +155,34 @@ async function goInside(target: CompanionTarget, enters: boolean): Promise<boole
   turn += 1;
   const mine = turn;
   const named = names(target);
+  const { last: before } = getState();
   setState({
     opening: target,
     refusal: null,
     enters: named && enters,
     ...(named ? { last: target } : {}),
   });
+  // Only now: a view that comes up with nothing on its way asks for the companion as it was.
+  show();
   try {
     const opened = await companionInsideOpen(target);
     if (mine === turn) {
-      setState(
-        opened
-          ? { opening: null, last: withoutDraft(getState().last) }
-          : { opening: null, refusal: NOT_OPENED, enters: false },
-      );
+      if (opened) setState({ opening: null, last: withoutDraft(getState().last) });
+      else refuse(NOT_OPENED, before);
     }
     return opened;
   } catch (raw: unknown) {
     logFailure("companion.inside.open")(raw);
-    if (mine === turn) {
-      setState({ opening: null, refusal: syncErrorMessage(raw, NOT_OPENED), enters: false });
-    }
+    if (mine === turn) refuse(syncErrorMessage(raw, NOT_OPENED), before);
     throw raw;
   }
+}
+
+/** Whoever asked says why. The slot keeps it only where no conversation is in it: a live one stays. */
+function refuse(refusal: string, before: CompanionTarget | null): void {
+  const { state, place } = getState().vm;
+  const lives = state === "ready" && place === "inside";
+  setState({ opening: null, enters: false, ...(lives ? { last: before } : { refusal }) });
 }
 
 export interface CompanionOpening {
@@ -198,11 +203,12 @@ export async function openCompanion(
   if (!opensHere()) return await companionOpen(target);
   if (where !== undefined) choosePlace(where);
   if (getState().window) return await companionOpen(target);
-  show();
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
-  if (!names(target) && place === "inside" && (state === "starting" || state === "ready"))
+  if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
+    show();
     return true;
+  }
   return await goInside(target, enters);
 }
 

@@ -105,6 +105,17 @@ describe("where a conversation opens", () => {
     expect(fake.vm().threadId).toBe("t-5");
   });
 
+  it("says what it opens before the view is there, which else asks for it as it was", async () => {
+    await follow();
+    const seen: unknown[] = [];
+    const off = primaryViewStore.subscribe(({ view: now }) => {
+      if (now === COMPANION_VIEW) seen.push(state().opening);
+    });
+    await openCompanion({ threadId: "t-1" });
+    off();
+    expect(seen).toEqual([{ threadId: "t-1" }]);
+  });
+
   it("opens the pinned conversation at the same place, with its draft", async () => {
     resetPinnedCompanionForTest({ label: "Guide", threadId: "t-9", environmentId: "env-b" }, true);
     await follow();
@@ -167,6 +178,28 @@ describe("what goes wrong", () => {
     expect(state().refusal).toContain("asleep");
     await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
     expect(last(fake.calls)?.input).toEqual(asked);
+  });
+
+  it("keeps to the live conversation when another one was refused", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    const open = fake.handlers.companion_inside_open;
+    fake.handlers.companion_inside_open = () =>
+      Promise.reject({
+        code: "UNAVAILABLE",
+        reason: "asleep",
+        message: "It is asleep.",
+        retryable: true,
+      });
+    await expect(openCompanion({ threadId: "t-2" })).rejects.toMatchObject({
+      message: "It is asleep.",
+    });
+    expect(state().refusal).toBeNull();
+    fake.handlers.companion_inside_open = open;
+    fake.say({ state: "failed" });
+    await vi.waitFor(() => expect(state().vm.state).toBe("failed"));
+    await bringBack();
+    expect(last(fake.calls)?.input).toMatchObject({ threadId: "t-1" });
   });
 
   it("never writes a draft twice that the client had", async () => {
