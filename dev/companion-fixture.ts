@@ -278,9 +278,13 @@ const refused = (code: string, reason: string, message: string) => ({
 });
 
 /** The companion in memory: what the mock shell answers `core_call("companion.*")` with. */
-export function companionFake(scene: string, now = Date.now()) {
+export function companionFake(
+  scene: string,
+  now = Date.now(),
+  threads: ThreadRowVm[] = companionThreads(now),
+) {
   let reason = scene in SCENES ? SCENES[scene] : "off";
-  let rows = companionThreads(now);
+  let rows = threads;
   let revision = 1;
   let choices: CompanionSettingsVm["choices"] = [];
   const waiting = new Set<() => void>();

@@ -205,6 +205,8 @@ export interface PlaceReading {
   act?: PlaceAct;
   /** Opens the stone on its fresh rows alone. */
   onlyFresh?: boolean;
+  /** What a press anywhere on the flag does instead of leading to its stone; its menu still leads there. */
+  press?(): void;
   /** What is so now is not known: `yet` while nobody answered, `now` where nobody can. A sum of it is not quiet. */
   unknown?: "yet" | "now";
 }

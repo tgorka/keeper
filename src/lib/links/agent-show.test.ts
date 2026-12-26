@@ -8,8 +8,9 @@ import {
   resetAgentShowForTest,
   type WindowShowEvent,
 } from "@/lib/links/agent-show";
+import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { filesTargetStore } from "@/lib/stores/files-target";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { registerRiverShowHost } from "./agent-show-river";
 
 function nodeEvent(
@@ -46,6 +47,20 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     expect(agentShowByLabel("mcp")).toBe("an agent (MCP)");
     expect(agentShowByLabel("cli")).toBe("a local program (CLI)");
     expect(agentShowSummary(nodeEvent())).toBe("an item in alpha");
+  });
+
+  it("waits while the person may be writing in the companion's client, which has no focus here", () => {
+    const vm = { state: "ready", place: "inside", threadId: "t-1", environmentId: "e" } as const;
+    resetCompanionInsideForTest({ main: true, vm });
+    primaryViewStore.setState({ view: COMPANION_VIEW });
+    agentShowStore.getState().receive(nodeEvent());
+    expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
+    expect(agentShowStore.getState()).toMatchObject({ waiting: nodeEvent(), active: null });
+    // In a window of its own nothing of keeper's takes the keyboard from it.
+    resetCompanionInsideForTest({ main: true, vm: { ...vm, place: "window" } });
+    agentShowStore.getState().receive(nodeEvent({ seq: 2 }));
+    expect(primaryViewStore.getState().view).toBe("journey");
+    resetCompanionInsideForTest();
   });
 
   it("keeps original place across several calls in a row and returns in one press", () => {

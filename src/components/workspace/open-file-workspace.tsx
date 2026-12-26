@@ -21,9 +21,10 @@ import {
 import { coreClient } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { companionOpen, type PinnedConversationVm } from "@/lib/ipc/client";
+import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import { openCompanion as openInCompanion } from "@/lib/stores/companion-inside";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { cn } from "@/lib/utils";
 import type { PutCommentsInChat } from "@/lib/viewers/comment-types";
@@ -153,7 +154,7 @@ export function OpenFileWorkspace({
   asideSlot,
   asideLabel,
   asideShortLabel,
-  openCompanion = companionOpen,
+  openCompanion = openInCompanion,
   readPinnedCompanion = ensurePinnedCompanion,
   onOpenFile,
   onCloseFile,

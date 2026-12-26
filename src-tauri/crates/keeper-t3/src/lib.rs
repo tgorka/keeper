@@ -876,8 +876,10 @@ impl T3Server {
             WindowTarget::New { prompt, .. } => match prompt_query(prompt.as_deref()) {
                 Some(query) => format!("{origin}/new?{query}"),
                 // T3 v0.1.17 rejects `/new` without a prompt (`parseNewThreadLink`);
-                // `/` opens a new draft in the most recent project (`_chat.index.tsx`).
-                None => format!("{origin}/"),
+                // `/` opens a new draft in the most recent project (`_chat.index.tsx`), whatever its
+                // query. It has one so that it is not `Home`, which a window that is open takes
+                // for "as it is".
+                None => format!("{origin}/?new=1"),
             },
             WindowTarget::Workflow {
                 run_id,

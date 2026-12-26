@@ -2851,7 +2851,7 @@ export default function RiverView({
         return;
       }
       case "flag":
-        goFlag(key.slot);
+        (places.flags[key.slot]?.reading.press ?? (() => goFlag(key.slot)))();
     }
   };
 

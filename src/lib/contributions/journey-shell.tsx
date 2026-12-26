@@ -15,7 +15,6 @@ import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
-  companionOpen,
   connectionChange,
   connectionsSubscribe,
   connectionsUnsubscribe,
@@ -39,10 +38,12 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
+import { openCompanion } from "@/lib/stores/companion-inside";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
@@ -143,12 +144,12 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
 }
 
 /**
- * What a row and the main act of the Conversations place do (CO/AD-10): the companion window, opened
- * by keeper's own native code, in the app window and in a detached one alike (`window_gate.rs`
- * grants both `companion_open`). The place's feed takes it from here, so no feed holds a shell
- * command of its own.
+ * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
+ * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
+ * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
+ * of its own.
  */
-export const companionShell = { open: companionOpen };
+export const companionShell = { open: openCompanion };
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
@@ -188,7 +189,7 @@ export const desktopJourneyShell: JourneyShell = {
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
-    openCompanion: companionOpen,
+    openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];
@@ -215,7 +216,8 @@ export const desktopJourneyShell: JourneyShell = {
   conversation: {
     localEnvironment: companionLocalEnvironment,
     canChat: () => companionStore.getState().status?.connected === true,
-    openInT3: ({ threadId, environmentId }) => companionOpen({ threadId, environmentId }),
+    openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
+    elsewhere: companionElsewhere,
     chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
   },
 };
@@ -272,7 +274,10 @@ const detachedJourneyShell: JourneyShell = {
   nodeOpen: undefined,
   promote: undefined,
   talk: undefined,
-  commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
+  commands: {
+    openCompanion: (target) => openCompanion(target),
+    pinnedCompanion: ensurePinnedCompanion,
+  },
 };
 
 /**

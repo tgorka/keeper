@@ -17,6 +17,7 @@ workspace = true
 keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 dirs = { workspace = true }
+percent-encoding = { workspace = true }
 # `stdio`: the companion window's process moves its two ends off its standard
 # streams (`src/companion_process/`).
 rustix = { workspace = true, features = ["stdio"] }
@@ -30,17 +31,18 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 ulid = { workspace = true }
 url = { workspace = true }
-wry = { version = "0.55.1", default-features = false, features = ["os-webview"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The companion window's page (`src/companion_process/view_linux.rs`): what a
 # navigation came of, a script world of keeper's own and the windows a page
-# opens, none of which `wry` tells.
+# opens, none of which `wry` tells. The view is made with them alone: one that
+# `wry` makes never lets go of its web data (`view_linux.rs`).
 gtk = { version = "0.18", features = ["v3_24"] }
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 javascriptcore-rs = { version = "1.1.2", features = ["v2_28"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+wry = { version = "0.55.1", default-features = false, features = ["os-webview"] }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 # `WKUserScript`, `WKContentWorld`, `WKFrameInfo` and the controller they are

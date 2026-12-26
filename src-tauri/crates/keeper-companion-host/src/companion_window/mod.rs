@@ -16,12 +16,18 @@
 //!   over its input alone, never in an argument or a variable.
 //! - [`pairing`] signs the page in when it stands on the server's sign-in
 //!   page, with [`Host::sign_in`]'s one-time code.
+//! - On Linux, where [`prepare`] made room for it, the window is no process:
+//!   it is one live view that stands inside keeper's own window
+//!   ([`open_inside`]) or in a window of its own ([`open`], [`detach`]) and is
+//!   moved between them (AA/AD-2). All of the above holds for it as it is;
+//!   [`inside`] is what keeper's page hears of it.
 //!
 //! It is keeper's window process that starts it, in both of keeper's
 //! modes. No line logs the window's address, a code, a conversation or a
 //! prompt.
 
 pub mod data;
+mod inside;
 #[cfg(test)]
 mod live_tests;
 pub mod pairing;
@@ -31,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_companion_api::WindowPlaceVm;
+use keeper_companion_api::{CompanionInsideState, CompanionInsideVm, WindowPlaceVm};
 use keeper_runtime_api::{ErrorCode, OpError};
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
@@ -39,6 +45,7 @@ use url::Url;
 use crate::companion_process::messages::{FromWindow, Geometry, Look, ToWindow};
 use crate::companion_process::Start;
 use data::Store;
+use inside::Board;
 use pairing::{Pairing, SignIn, Stands};
 use process::{Process, Waits};
 
@@ -76,7 +83,17 @@ pub trait Host: Clone + Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
+    /// The page inside keeper's window is so now: tell keeper's own page.
+    fn inside(&self, _vm: &CompanionInsideVm) {}
+    /// The person left it by a key; keeper's page has the focus.
+    fn left(&self, _back: bool, _shrink: bool) {}
+    /// The person pressed the key for full screen in it.
+    fn full_screen(&self) {}
 }
+
+/// How long a one-time code may take to sign in the page of a window that has a
+/// process of its own; after that the next open tries again.
+const SIGNS_WITHIN: Duration = Duration::from_secs(10);
 
 /// How many addresses may wait for the browser: each comes of a click, or of
 /// the person's yes.
@@ -152,6 +169,8 @@ struct Open {
     /// Where its page stands.
     at: watch::Receiver<Stands>,
     word: watch::Receiver<Word>,
+    /// What [`Board`] calls it, when it is a view in keeper's own process.
+    view: Option<u64>,
 }
 
 /// The window's last word of itself; said again, it is a new one.
@@ -172,6 +191,7 @@ pub struct Windows {
     state: tokio::sync::Mutex<State>,
     sweeping: Arc<tokio::sync::Mutex<()>>,
     waits: Waits,
+    board: Board,
 }
 
 #[derive(Default)]
@@ -189,7 +209,69 @@ static WINDOWS: std::sync::LazyLock<Windows> = std::sync::LazyLock::new(Windows:
 
 /// Show `place` in the companion window: whether it is open.
 pub async fn open(host: &impl Host, place: &WindowPlaceVm) -> Result<bool, OpError> {
-    WINDOWS.open(host, place).await
+    WINDOWS.open(host, place, false).await
+}
+
+/// Show `place` inside keeper's own window: whether it is open.
+pub async fn open_inside(host: &impl Host, place: &WindowPlaceVm) -> Result<bool, OpError> {
+    if !can_lay() {
+        return Err(window_failed());
+    }
+    WINDOWS.open(host, place, true).await
+}
+
+/// Give the page inside keeper's window a window of its own, as it is
+/// ([`Windows::detach`]).
+pub async fn detach(host: &impl Host) -> Result<bool, OpError> {
+    WINDOWS.detach(host).await
+}
+
+/// How the page inside keeper's window is now.
+#[must_use]
+pub fn inside() -> CompanionInsideVm {
+    WINDOWS.board.vm()
+}
+
+/// Whether the page can stand inside keeper's own window: on Linux, where
+/// [`prepare`] made room for it.
+#[must_use]
+pub fn can_lay() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::companion_process::inside::there();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub use crate::companion_process::inside::prepare;
+#[cfg(target_os = "linux")]
+pub use crate::companion_process::placement::Rect;
+
+/// keeper's page shows the page inside its window at `rect`, or hides it.
+#[cfg(target_os = "linux")]
+pub fn place_inside(rect: Rect, shown: bool) {
+    crate::companion_process::inside::place(rect, shown);
+}
+
+/// keeper may quit now: wait until the page inside its window, if any, wrote
+/// down what the person typed a moment ago. Bounded, and the page goes on: the
+/// person may yet keep keeper open.
+#[cfg(target_os = "linux")]
+pub async fn write_down() {
+    if !can_lay() {
+        return;
+    }
+    let (written, done) = oneshot::channel();
+    crate::companion_process::inside::write_down(move || {
+        let _ = written.send(());
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(2), done).await;
+}
+
+/// The keyboard goes into the page inside keeper's window.
+#[cfg(target_os = "linux")]
+pub fn focus_inside() {
+    crate::companion_process::inside::focus();
 }
 
 /// The person disconnected the companion ([`Windows::disconnected`]).
@@ -210,15 +292,25 @@ pub async fn tidy(host: &impl Host) {
 impl Windows {
     /// Show `place` in the window, starting one when there is none and
     /// bringing it forward when there is: whether it is open.
-    pub async fn open(&self, host: &impl Host, place: &WindowPlaceVm) -> Result<bool, OpError> {
+    /// `inside` is where a view in keeper's own process stands from then on.
+    pub async fn open(
+        &self,
+        host: &impl Host,
+        place: &WindowPlaceVm,
+        inside: bool,
+    ) -> Result<bool, OpError> {
         let place = Place::of(place)?;
         let mut state = self.state.lock().await;
         let State { open, anew } = &mut *state;
         if let Some(now) = open {
             let same = !*anew && now.origin.origin() == place.origin.origin();
-            if same && now.show(&place, self.waits.ready).await {
-                tracing::debug!("companion: the open window came forward");
-                return Ok(true);
+            if same {
+                let again = self.board.failed();
+                self.goes(host, now, &place, inside);
+                if now.show(&place, inside, again, self.waits.ready).await {
+                    tracing::debug!("companion: the open window came forward");
+                    return Ok(true);
+                }
             }
             // It ended or is about to, hangs, is another connection's, or stays
             // on another origin (the server moved).
@@ -227,13 +319,15 @@ impl Windows {
                 return Err(window_failed());
             }
             *open = None;
+            self.board.turn(host, CompanionInsideVm::default());
         }
         let fresh = *anew || place.fresh;
-        let (now, there) = match self.start(host, place, fresh).await {
+        let (now, there) = match self.start(host, place, fresh, inside).await {
             Ok(started) => started,
             Err(failed) => {
                 let (lingering, error) = *failed;
                 *open = lingering;
+                self.board.turn(host, CompanionInsideVm::default());
                 return Err(error);
             }
         };
@@ -245,10 +339,44 @@ impl Windows {
             if now.process.stop().await {
                 *open = None;
             }
+            self.board.turn(host, CompanionInsideVm::default());
             return Err(window_failed());
         }
         *anew = false;
         tracing::debug!("companion: the window is open");
+        Ok(true)
+    }
+
+    /// Say where a view in keeper's own process is taken now.
+    fn goes(&self, host: &impl Host, now: &Open, place: &Place, inside: bool) {
+        let Some(view) = now.view else { return };
+        self.board.change(host, view, |vm| {
+            vm.place = inside::place(inside);
+            if vm.state == CompanionInsideState::Failed {
+                vm.state = CompanionInsideState::Starting;
+                if !place.is_home() {
+                    (vm.thread_id, vm.environment_id) = inside::conversation(&place.url);
+                }
+            }
+        });
+    }
+
+    /// Give the view inside keeper's window a window of its own, as it is and
+    /// where it is: whether there was one.
+    pub async fn detach(&self, host: &impl Host) -> Result<bool, OpError> {
+        let mut state = self.state.lock().await;
+        let Some((now, view)) = state
+            .open
+            .as_mut()
+            .and_then(|now| now.view.map(|view| (now, view)))
+        else {
+            return Ok(false);
+        };
+        if !now.comes(false, self.waits.ready).await {
+            return Err(window_failed());
+        }
+        self.board
+            .change(host, view, |vm| vm.place = inside::place(false));
         Ok(true)
     }
 
@@ -261,8 +389,19 @@ impl Windows {
         host: &H,
         place: Place,
         fresh: bool,
+        inside: bool,
     ) -> Result<(Open, oneshot::Receiver<()>), Box<(Option<Open>, OpError)>> {
         let pre_mint = place.fresh;
+        let view = can_lay().then(|| {
+            let (thread_id, environment_id) = inside::conversation(&place.url);
+            let vm = CompanionInsideVm {
+                state: CompanionInsideState::Starting,
+                place: inside::place(inside),
+                thread_id,
+                environment_id,
+            };
+            self.board.turn(host, vm)
+        });
         let initial_url = (!pre_mint).then(|| place.url.as_str().to_owned());
         let boot = async {
             let Some(data_dir) = host.data_dir() else {
@@ -287,10 +426,6 @@ impl Windows {
                 let _guard = sweeping.lock().await;
                 sweep(&sweep_host, &sweep_dir, Some(store)).await;
             });
-            let program = host.program().map_err(|error| {
-                tracing::warn!(%error, "companion: keeper's own program was not found");
-                window_failed()
-            })?;
             let at = data_dir.clone();
             let geometry = blocking(move || Ok(data::geometry(&at))).await;
             let start = Start {
@@ -302,6 +437,16 @@ impl Windows {
             let first = std::iter::once(ToWindow::Theme { look: Look::System })
                 .chain(initial_url.map(|url| ToWindow::Go { url }));
             let (heard, there, said) = listener();
+            #[cfg(target_os = "linux")]
+            if view.is_some() {
+                let first = std::iter::once(ToWindow::Stand { inside }).chain(first);
+                let process = Process::lay(start, first, self.waits, heard);
+                return Ok((process, data_dir, there, said));
+            }
+            let program = host.program().map_err(|error| {
+                tracing::warn!(%error, "companion: keeper's own program was not found");
+                window_failed()
+            })?;
             let process =
                 Process::start(&program, &start, first, self.waits, heard).map_err(|error| {
                     tracing::warn!(%error, "companion: the window's process did not start");
@@ -355,6 +500,7 @@ impl Windows {
             pairing: Arc::clone(&pairing),
             at: at.clone(),
             word,
+            view,
         };
         let go_url = match first_go {
             Ok(url) => url,
@@ -374,7 +520,8 @@ impl Windows {
             to: open.process.teller(),
             at,
         };
-        follow(window, pairing, data_dir, said, open.process.over());
+        let board = view.map(|view| (self.board.clone(), view));
+        follow(window, pairing, data_dir, said, open.process.over(), board);
         Ok((open, there))
     }
 
@@ -395,6 +542,7 @@ impl Windows {
                 return Err(data_left());
             }
             state.open = None;
+            self.board.turn(host, CompanionInsideVm::default());
         }
         let _guard = self.sweeping.lock().await;
         if !sweep(host, &data_dir, None).await {
@@ -470,18 +618,49 @@ async fn blocking<T: Send + 'static>(
 impl Open {
     /// Take the window to `place` and bring it forward; `false` when it is
     /// over or closed, or ends before it did that, and when it does not do it
-    /// `within`.
-    async fn show(&mut self, place: &Place, within: Duration) -> bool {
+    /// `within`. `again`: its page is not there any more, and is loaded anew.
+    async fn show(&mut self, place: &Place, inside: bool, again: bool, within: Duration) -> bool {
         if !self.process.runs() || *self.word.borrow_and_update() == Word::Closed {
             return false;
         }
+        // A view says itself that its sign-in came to nothing (`again`).
+        let signing = if self.view.is_some() {
+            inside::STARTS_WITHIN
+        } else {
+            SIGNS_WITHIN
+        };
+        if !again && pairing::lock(&self.pairing).signs(signing) {
+            if !place.is_home() {
+                pairing::lock(&self.pairing).want_after(place.url.clone());
+            }
+            return self.comes(inside, within).await;
+        }
         // Opened as it is, unless it waits to be signed in.
-        if !place.is_home() || self.at.borrow().is_pair() {
-            pairing::lock(&self.pairing).want(place.url.clone());
-            let url = place.url.as_str().to_owned();
+        if !place.is_home() || again || self.at.borrow().is_pair() {
+            let url = {
+                let mut pairing = pairing::lock(&self.pairing);
+                let was = pairing.is_at(&self.at.borrow());
+                let to = if place.is_home() && again {
+                    was
+                } else {
+                    place.url.clone()
+                };
+                pairing.want(to.clone());
+                to.as_str().to_owned()
+            };
             if !self.process.tell(ToWindow::Go { url }) {
                 return false;
             }
+        }
+        self.comes(inside, within).await
+    }
+
+    /// Bring the window forward, a view in keeper's own process where it is to
+    /// stand; `false` as [`Open::show`].
+    async fn comes(&mut self, inside: bool, within: Duration) -> bool {
+        self.word.borrow_and_update();
+        if self.view.is_some() && !self.process.tell(ToWindow::Stand { inside }) {
+            return false;
         }
         if !self.process.tell(ToWindow::Raise {}) {
             return false;
@@ -529,6 +708,13 @@ impl<H: Host> pairing::Page for Window<H> {
     }
 
     async fn ask(&self) -> bool {
+        // Nobody is asked about a view they do not look at; opened again, it
+        // asks then.
+        #[cfg(target_os = "linux")]
+        if can_lay() && !crate::companion_process::inside::looked_at() {
+            tracing::debug!("companion: a view nobody looks at is to be signed in");
+            return false;
+        }
         self.host.ask().await
     }
 
@@ -544,6 +730,14 @@ struct Said {
     stands: watch::Receiver<Stands>,
     geometry: watch::Receiver<Option<Geometry>>,
     browse: mpsc::Receiver<Url>,
+    keys: mpsc::Receiver<Key>,
+}
+
+/// A key keeper took in the view inside its window.
+#[derive(Clone, Copy)]
+enum Key {
+    Leave { back: bool, shrink: bool },
+    FullScreen,
 }
 
 /// Hears the window; the receiver is told once, when it is there.
@@ -557,6 +751,7 @@ fn listener() -> (
     let (stood, stands) = watch::channel(Stands::default());
     let (stands_so, geometry) = watch::channel(None);
     let (open, browse) = mpsc::channel(BROWSE_MOST);
+    let (pressed, keys) = mpsc::channel(BROWSE_MOST);
     let mut ready = Some(ready);
     let heard = move |said| match said {
         FromWindow::Ready {} => {
@@ -568,6 +763,17 @@ fn listener() -> (
             speaks.send_replace(Word::Came);
         }
         FromWindow::At { path } => stood.send_modify(|at| at.at(path, Instant::now())),
+        FromWindow::Drawn {} => stood.send_modify(Stands::drew),
+        FromWindow::Failed {} => {
+            tracing::warn!("companion: the window's page ended, hangs or did not load");
+            stood.send_modify(Stands::fails);
+        }
+        FromWindow::Leave { back, shrink } => {
+            let _ = pressed.try_send(Key::Leave { back, shrink });
+        }
+        FromWindow::FullScreen {} => {
+            let _ = pressed.try_send(Key::FullScreen);
+        }
         FromWindow::External { url } => match Url::parse(&url) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {
                 if open.try_send(url).is_err() {
@@ -593,6 +799,7 @@ fn listener() -> (
         stands,
         geometry,
         browse,
+        keys,
     };
     (heard, there, said)
 }
@@ -605,14 +812,36 @@ fn follow<H: Host>(
     data_dir: PathBuf,
     said: Said,
     mut over: watch::Receiver<bool>,
+    board: Option<(Board, u64)>,
 ) {
     let Said {
         mut stands,
         mut geometry,
         mut browse,
-        ..
+        mut word,
+        mut keys,
     } = said;
     let host = window.host.clone();
+    let hears = host.clone();
+    tokio::spawn(async move {
+        while let Some(key) = keys.recv().await {
+            match key {
+                Key::Leave { back, shrink } => hears.left(back, shrink),
+                Key::FullScreen => hears.full_screen(),
+            }
+        }
+    });
+    if let Some((board, view)) = board.clone() {
+        // Its own window closed: the view is back in keeper's.
+        let host = host.clone();
+        tokio::spawn(async move {
+            while word.changed().await.is_ok() {
+                if *word.borrow_and_update() == Word::Hidden {
+                    board.change(&host, view, |vm| vm.place = inside::place(true));
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         while let Some(url) = browse.recv().await {
             host.browse(&url);
@@ -629,10 +858,48 @@ fn follow<H: Host>(
             }
         }
     });
+    let told = board.clone();
+    let ends = window.host.clone();
     let signing = async move {
-        while stands.changed().await.is_ok() {
+        let mut starting = board.is_some();
+        loop {
+            let late = async {
+                if starting {
+                    tokio::time::sleep(inside::STARTS_WITHIN).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::select! {
+                changed = stands.changed() => if changed.is_err() { return },
+                () = late => {
+                    starting = false;
+                    if let Some((board, view)) = &board {
+                        board.change(&window.host, *view, |vm| {
+                            if vm.state == CompanionInsideState::Starting {
+                                vm.state = CompanionInsideState::Failed;
+                            }
+                        });
+                    }
+                    continue;
+                }
+            }
             let now = stands.borrow_and_update().clone();
-            pairing::step(&pairing, &now, &window).await;
+            let signed = pairing::step(&pairing, &now, &window).await;
+            let Some((board, view)) = &board else {
+                continue;
+            };
+            // What it stands at by now: a question may have taken a while.
+            let now = stands.borrow().clone();
+            let (state, at) = {
+                let pairing = pairing::lock(&pairing);
+                (inside::state(&now, &pairing, signed), pairing.is_at(&now))
+            };
+            starting = state == CompanionInsideState::Starting;
+            board.change(&window.host, *view, |vm| {
+                vm.state = state;
+                (vm.thread_id, vm.environment_id) = inside::conversation(&at);
+            });
         }
     };
     // When it is over nothing more is done for it.
@@ -640,6 +907,9 @@ fn follow<H: Host>(
         tokio::select! {
             () = signing => {}
             _ = over.wait_for(|over| *over) => {}
+        }
+        if let Some((board, view)) = told {
+            board.change(&ends, view, |vm| *vm = CompanionInsideVm::default());
         }
     });
 }
