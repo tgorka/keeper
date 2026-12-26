@@ -398,39 +398,63 @@ pub(crate) fn then_restart_service(app: &AppHandle) {
 /// From here on SIGTERM, SIGINT and SIGHUP end keeper as [`by_system`] does. A login
 /// session's end sends SIGHUP right after SIGTERM, so one that is not heard would cut the
 /// other short.
+///
+/// Heard on a thread of its own, with a runtime of its own: the deadline of a stop is armed
+/// by whoever hears it, so nothing that holds keeper's own runtime up may keep it from being
+/// heard.
 #[cfg(unix)]
 pub(crate) fn follow_signals(app: &AppHandle) {
-    use tokio::signal::unix::{signal, SignalKind};
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let heard = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        );
-        let (Ok(mut terminate), Ok(mut interrupt)) = heard else {
-            tracing::error!("keeper cannot hear the signals that end it");
-            return;
-        };
-        // One that keeper was started not to hear (`nohup`) stays unheard.
-        let mut hangup = if ignores_hangup() {
-            None
-        } else {
-            signal(SignalKind::hangup()).ok()
-        };
-        let hung_up = async {
-            match hangup.as_mut() {
-                Some(hangup) => hangup.recv().await,
-                None => std::future::pending().await,
-            }
-        };
-        let why = tokio::select! {
-            _ = terminate.recv() => "SIGTERM",
-            _ = interrupt.recv() => "SIGINT",
-            _ = hung_up => "SIGHUP",
-        };
+    let hears = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        if let Some(why) = runtime.block_on(a_signal()) {
+            by_system(&app, why);
+        }
         // A second one kills nothing either: the handlers stay as long as the process.
-        by_system(&app, why);
+        std::io::Result::Ok(())
+    };
+    let thread = std::thread::Builder::new().name("keeper-signals".to_owned());
+    let begun = thread.spawn(move || {
+        if let Err(error) = hears() {
+            tracing::error!(%error, "keeper cannot hear the signals that end it");
+        }
     });
+    if let Err(error) = begun {
+        tracing::error!(%error, "keeper cannot hear the signals that end it");
+    }
+}
+
+/// The first signal that ends keeper, by its name; `None` where none can be heard.
+#[cfg(unix)]
+async fn a_signal() -> Option<&'static str> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let heard = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
+    let (Ok(mut terminate), Ok(mut interrupt)) = heard else {
+        tracing::error!("keeper cannot hear the signals that end it");
+        return None;
+    };
+    // One that keeper was started not to hear (`nohup`) stays unheard.
+    let mut hangup = if ignores_hangup() {
+        None
+    } else {
+        signal(SignalKind::hangup()).ok()
+    };
+    let hung_up = async {
+        match hangup.as_mut() {
+            Some(hangup) => hangup.recv().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = terminate.recv() => Some("SIGTERM"),
+        _ = interrupt.recv() => Some("SIGINT"),
+        _ = hung_up => Some("SIGHUP"),
+    }
 }
 
 /// Whether this process was started with SIGHUP ignored. Linux says so; elsewhere it is
