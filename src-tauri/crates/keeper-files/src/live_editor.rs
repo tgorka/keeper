@@ -1843,6 +1843,12 @@ fn is_empty_yjs_update(bytes: &[u8]) -> bool {
 // LiveSession: full lifecycle of one open live file
 // ---------------------------------------------------------------------------
 
+/// How long words may lie unsaved with the server before its save counts as missed. Its timer goes
+/// round every `checkpoint_interval_ms` and leaves out a file saved less than that ago, by the end
+/// of that save: while somebody writes on it saves at every second round. That is the longest a
+/// save is due; half a round more is room for a slow one.
+const SAVE_MISSED_MS: i64 = FILES_LIVE_LIMITS.checkpoint_interval_ms as i64 * 5 / 2;
+
 /// How many edits on their way are told apart. Of more, the last ones count as one.
 const SENT_KEPT: usize = 64;
 
@@ -1922,6 +1928,11 @@ pub struct LiveSession {
     opened_by_actor: String,
     opened_at_ms: i64,
     checkpoint_at_ms: Option<i64>,
+    /// Since when this device sees the server have words that are not in the file, by its own
+    /// clock. A save begins it anew: what is unsaved then was written after it.
+    unsaved_since: Option<i64>,
+    /// When it looked last.
+    looked_at: i64,
     row_version: Option<i64>,
     doc_version: u64,
     last_applied_edit_id: u64,
@@ -2516,12 +2527,6 @@ impl LiveSession {
         let page = is_page(source.replica.as_ref(), entry_id, &server_text);
         let dirty_vs_drive = sha256_content_id(&server_text) != row.base_content_id;
         let now = now_ms();
-        let last_ckpt = row.checkpoint_at_ms.unwrap_or(row.opened_at_ms);
-        let no_eligible_writer = role == LiveRole::Editor
-            && !offline_resume
-            && source.replica.state().link == LinkState::Connected
-            && dirty_vs_drive
-            && now.saturating_sub(last_ckpt) > FILES_LIVE_LIMITS.checkpoint_interval_ms as i64;
 
         let mut session = Self {
             source,
@@ -2546,6 +2551,8 @@ impl LiveSession {
             opened_by_actor: row.opened_by_actor,
             opened_at_ms: row.opened_at_ms,
             checkpoint_at_ms: row.checkpoint_at_ms,
+            unsaved_since: None,
+            looked_at: now,
             row_version: row.row_version,
             doc_version: 1,
             last_applied_edit_id: 0,
@@ -2568,12 +2575,11 @@ impl LiveSession {
                 Some(OFFLINE_LIVE_MESSAGE.to_owned())
             } else if role == LiveRole::Reader {
                 Some(READ_ONLY_LIVE_MESSAGE.to_owned())
-            } else if no_eligible_writer {
-                Some(NO_ELIGIBLE_WRITER_MESSAGE.to_owned())
             } else {
                 None
             },
-            no_eligible_writer,
+            // How long the words of others have been unsaved nobody says: it shows from here on.
+            no_eligible_writer: false,
             closed: false,
             last_presence: None,
             push_count: 0,
@@ -3155,6 +3161,33 @@ impl LiveSession {
             // The draft on the disk does not say so yet.
             self.draft_kept = self.draft_kept.map(|(_, at)| (0, at));
         }
+    }
+
+    /// Whether the server had words that are not in the file, and let a save of them that was due
+    /// go by. `unsaved`: it can be reached, and the file does not have the text. The time counts
+    /// from when it had the first of them, as this device saw it; anew after a time without a
+    /// connection, or without a look (a device that slept), in which a save may have been made
+    /// that is not here yet, and after which the server had no chance to save what it is sent;
+    /// and when the clock was set back, or it would count for as long as it was.
+    fn save_was_missed(&mut self, now: i64, unsaved: bool) -> bool {
+        let slept =
+            now.saturating_sub(self.looked_at) > FILES_LIVE_LIMITS.checkpoint_interval_ms as i64;
+        let set_back = now < self.looked_at;
+        self.looked_at = now;
+        if !unsaved || slept || set_back {
+            self.unsaved_since = None;
+        }
+        // An edit still on its way is nothing the server could have saved. Once there are words
+        // it has, another edit changes nothing for them.
+        if unsaved
+            && self.unsaved_since.is_none()
+            && self.outbox_pending() == 0
+            && !self.pending_local_edits
+        {
+            self.unsaved_since = Some(now);
+        }
+        self.unsaved_since
+            .is_some_and(|since| now.saturating_sub(since) > SAVE_MISSED_MS)
     }
 
     /// How many commits of this file have not arrived: they wait for the server, or it took them
@@ -3913,6 +3946,7 @@ impl LiveSession {
             std::thread::sleep(Duration::from_millis(10));
         };
         self.checkpoint_at_ms = Some(now_ms());
+        self.unsaved_since = None;
         self.no_eligible_writer = false;
         if self.message.as_deref() == Some(NO_ELIGIBLE_WRITER_MESSAGE) {
             self.message = None;
@@ -4178,6 +4212,9 @@ impl LiveSession {
                         self.see_what_arrived(waiting);
                     }
                 }
+                if row.checkpoint_at_ms != self.checkpoint_at_ms {
+                    self.unsaved_since = None;
+                }
                 let checkpoint_advanced = row.base_content_id != self.base_content_id
                     || row.checkpoint_at_ms != self.checkpoint_at_ms;
                 self.base_revision = row.base_revision;
@@ -4224,14 +4261,8 @@ impl LiveSession {
 
         let current_text = self.doc.text();
         let dirty = self.is_dirty_text(&current_text);
-        let last_ckpt = self.checkpoint_at_ms.unwrap_or(self.opened_at_ms);
-        self.no_eligible_writer = self.role == LiveRole::Editor
-            && replica_state.link == LinkState::Connected
-            && dirty
-            && self.outbox_pending() == 0
-            && !self.pending_local_edits
-            && current_ms.saturating_sub(last_ckpt)
-                > FILES_LIVE_LIMITS.checkpoint_interval_ms as i64;
+        self.no_eligible_writer =
+            self.save_was_missed(current_ms, connected && dirty) && self.role == LiveRole::Editor;
 
         // Recompute user-facing status message in priority order.
         if self.refused_code.is_some() {
@@ -4373,6 +4404,7 @@ impl LiveSession {
         self.opened_by_actor = reopened.opened_by_actor;
         self.opened_at_ms = reopened.opened_at_ms;
         self.checkpoint_at_ms = reopened.checkpoint_at_ms;
+        self.unsaved_since = None;
         self.row_version = reopened.row_version;
         self.last_synced_text = reopened_text;
         self.served = reopened.crdt;

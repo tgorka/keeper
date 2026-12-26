@@ -1579,6 +1579,236 @@ fn a_page_hears_what_the_background_heard() {
     assert_eq!(asked, 2, "once, and once more, for both of them");
 }
 
+/// The minutes of a file that is open: the server's timer goes round every thirty seconds, and
+/// everybody looks each second.
+struct Minutes {
+    server: LiveTestServer,
+    now: i64,
+    began: i64,
+    /// Whether the timer goes round at all.
+    saves: bool,
+}
+
+impl Minutes {
+    fn new(whole: &str) -> Self {
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, whole);
+        server.state.lock().expect("server").saving_takes_ms = 800;
+        let now = now_ms();
+        Self {
+            server,
+            now,
+            began: now,
+            saves: true,
+        }
+    }
+
+    fn at(&self) -> i64 {
+        (self.now - self.began) / 1_000
+    }
+
+    /// `seconds` go by, `each` second something may be done: when one of `people` is told that
+    /// nobody can save, in seconds since the beginning, for each of them the first time.
+    fn pass(
+        &mut self,
+        seconds: i64,
+        people: &mut [&mut LiveSession],
+        mut each: impl FnMut(i64, &mut [&mut LiveSession]),
+    ) -> Vec<Option<i64>> {
+        let mut warned = vec![None; people.len()];
+        for _ in 0..seconds {
+            self.now += 1_000;
+            each(self.at(), people);
+            // What was written is with the server, and what it saved is here, before anybody looks.
+            until("the server has what was written", || {
+                people.iter_mut().all(|person| {
+                    person.source().replica.sync_now();
+                    person.source().replica.state().link != LinkState::Connected
+                        || person.role() != LiveRole::Editor
+                        || person.sync_from_replica(self.now).outbox_pending == 0
+                })
+            });
+            self.server.advance_clock_ms(1_000);
+            if self.saves && self.at() % 30 == 0 {
+                let (saved, _) = self.server.sweep();
+                if !saved.is_empty() {
+                    let state = self.server.state.lock().expect("server");
+                    let base = state.live.get(PAGE).expect("open").base_revision.clone();
+                    drop(state);
+                    until("everybody has the save", || {
+                        people.iter_mut().all(|person| {
+                            person.source().replica.sync_now();
+                            person.source().replica.state().link != LinkState::Connected
+                                || person.sync_from_replica(self.now).base_revision == base
+                        })
+                    });
+                }
+            }
+            for (person, warned) in people.iter_mut().zip(&mut warned) {
+                let seen = person.sync_from_replica(self.now);
+                if seen.no_eligible_writer && warned.is_none() {
+                    *warned = Some(self.at());
+                }
+            }
+        }
+        warned
+    }
+}
+
+fn write_on(person: &mut LiveSession, words: &str) {
+    let at = person.text().find("start").expect("there") + "start".len();
+    let at = u32::try_from(at).expect("length");
+    assert!(person.edit(&[splice_at(at, words)], true).accepted);
+}
+
+const NOTE: &str = "start\nend\n";
+
+fn two_people(minutes: &Minutes) -> (LiveSession, LiveSession, [TempDir; 2]) {
+    let dirs = [TempDir::new().expect("dir"), TempDir::new().expect("dir")];
+    let mut open = ["person-a", "person-b"]
+        .iter()
+        .zip(&dirs)
+        .map(|(actor, dir)| {
+            let token = minutes
+                .server
+                .add_actor(actor, actor, "person", "editor", actor);
+            let source = minutes.server.open_sqlite_client(dir, actor, actor, &token);
+            LiveSession::join(source, PAGE, None, Duration::ZERO, &[])
+                .1
+                .expect("live")
+        });
+    let (a, b) = (open.next().expect("a"), open.next().expect("b"));
+    drop(open);
+    (a, b, dirs)
+}
+
+/// The server answers, and saves as it does: nobody is told that nobody can, neither who writes
+/// again after a pause nor who writes on and on, nor whoever has the file open beside them.
+fn no_false_warning(whole: &str) {
+    let mut minutes = Minutes::new(whole);
+    let (mut a, mut b, _dirs) = two_people(&minutes);
+    let none = [None, None];
+    assert_eq!(minutes.pass(95, &mut [&mut a, &mut b], |_, _| {}), none);
+    // After a pause, once; it is saved at the next round.
+    write_on(&mut a, "1");
+    assert_eq!(minutes.pass(70, &mut [&mut a, &mut b], |_, _| {}), none);
+    assert!(minutes.server.file_text(PAGE).contains("start1"));
+    // On and on.
+    let told = minutes.pass(200, &mut [&mut a, &mut b], |at, people| {
+        if at % 3 == 0 {
+            write_on(people[0], "2");
+        }
+    });
+    assert_eq!(told, none);
+    assert!(minutes.server.file_text(PAGE).contains("start2"));
+}
+
+/// Nothing is saved any more: both are told, after the save that was due and before two minutes
+/// are over, whoever writes and whether they write on; and no more once it is saved.
+fn a_true_warning(whole: &str) {
+    for on_and_on in [false, true] {
+        let mut minutes = Minutes::new(whole);
+        let (mut a, mut b, _dirs) = two_people(&minutes);
+        assert_eq!(
+            minutes.pass(40, &mut [&mut a, &mut b], |_, _| {}),
+            [None, None]
+        );
+        minutes.saves = false;
+        let wrote = minutes.at();
+        write_on(&mut a, "1");
+        let told = minutes.pass(110, &mut [&mut a, &mut b], |at, people| {
+            if on_and_on && at % 3 == 0 {
+                write_on(people[0], "2");
+            }
+        });
+        for told in told {
+            let after = told.expect("told") - wrote;
+            assert!((61..=90).contains(&after), "after {after} s, {on_and_on}");
+        }
+        // It stays while nothing is saved, also with an edit on its way.
+        write_on(&mut a, "3");
+        assert!(a.sync_from_replica(minutes.now).no_eligible_writer);
+        minutes.pass(1, &mut [&mut a, &mut b], |_, _| {});
+        // The clock is set back by an hour: it is told again, and not an hour later.
+        minutes.now -= 3_600_000;
+        minutes.began -= 3_600_000;
+        let told = minutes.pass(100, &mut [&mut a, &mut b], |_, _| {});
+        assert!(told.iter().all(Option::is_some), "{told:?}");
+        assert!(b.checkpoint().expect("saves").checkpointed);
+        assert_eq!(
+            minutes.pass(20, &mut [&mut a, &mut b], |_, _| {}),
+            [None, None]
+        );
+    }
+}
+
+/// Back after a long time without a connection, or from sleep: the server had no chance to save
+/// what it has just been sent, so nobody is told before it had one.
+fn no_warning_on_the_way_back(whole: &str) {
+    let mut minutes = Minutes::new(whole);
+    let (mut a, mut b, _dirs) = two_people(&minutes);
+    minutes.pass(5, &mut [&mut a, &mut b], |_, _| {});
+    minutes.server.set_offline("tok-person-a-person-a", true);
+    until("a is away", || {
+        a.source().replica.sync_now();
+        a.sync_from_replica(minutes.now).link_state != "connected"
+    });
+    write_on(&mut a, "1");
+    assert_eq!(
+        minutes.pass(180, &mut [&mut a, &mut b], |_, _| {}),
+        [None, None]
+    );
+    minutes.server.set_offline("tok-person-a-person-a", false);
+    until("a is back", || {
+        a.source().replica.sync_now();
+        a.sync_from_replica(minutes.now).link_state == "connected"
+    });
+    assert_eq!(
+        minutes.pass(70, &mut [&mut a, &mut b], |_, _| {}),
+        [None, None]
+    );
+    assert!(minutes.server.file_text(PAGE).contains("start1"));
+
+    // The device sleeps with words that are not saved, and its clock goes on.
+    write_on(&mut a, "2");
+    minutes.pass(1, &mut [&mut a, &mut b], |_, _| {});
+    minutes.now += 600_000;
+    assert_eq!(
+        minutes.pass(50, &mut [&mut a, &mut b], |_, _| {}),
+        [None, None]
+    );
+}
+
+#[test]
+fn who_writes_is_not_told_that_nobody_can_save_in_a_page() {
+    no_false_warning(A_BOX);
+}
+
+#[test]
+fn who_writes_is_not_told_that_nobody_can_save_in_a_note() {
+    no_false_warning(NOTE);
+}
+
+#[test]
+fn nobody_can_save_is_told_in_time_in_a_page() {
+    a_true_warning(A_BOX);
+}
+
+#[test]
+fn nobody_can_save_is_told_in_time_in_a_note() {
+    a_true_warning(NOTE);
+}
+
+#[test]
+fn nobody_is_told_so_on_the_way_back_to_a_page() {
+    no_warning_on_the_way_back(A_BOX);
+}
+
+#[test]
+fn nobody_is_told_so_on_the_way_back_to_a_note() {
+    no_warning_on_the_way_back(NOTE);
+}
+
 /// Another keeper on the same folder has the draft: the background leaves it alone, and the page
 /// waits until that one is done, or gone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
