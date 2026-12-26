@@ -12,6 +12,7 @@ import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageElement } from "@/lib/keeperbook/types";
 import { FakeShelf, HOME, notebook, page, pageText } from "../shelf/test/fake-shelf";
 import { NotebookBar } from "./notebook-bar";
+import { NotebookOnStone } from "./notebook-on-stone";
 import { NotebookShelf, type NotebookShelfProps } from "./notebook-shelf";
 import { PageFacts } from "./page-facts";
 import { pageFileType } from "./page-mark";
@@ -452,6 +453,23 @@ describe("beside a notebook's name", () => {
     may(true);
     act(() => shelf.changed());
     await screen.findByRole("button", { name: "New page" });
+  });
+
+  it("is a notebook nobody may write in on a map that only reads, whatever the drive allows", async () => {
+    const onNotebook = vi.fn();
+    const parts = {
+      at: { ...AT, node: "n-book" },
+      onNotebook,
+      onPress: () => ({ gone: () => false, open: vi.fn() }),
+      onRefuse: vi.fn(),
+      shelf,
+    };
+    const { rerender } = render(<NotebookOnStone {...parts} mayChange={false} />);
+    await screen.findByRole("button", { name: "Shelf" });
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+    expect(onNotebook.mock.lastCall?.[0].notebook.writable).toBe(false);
+    rerender(<NotebookOnStone {...parts} />);
+    expect(screen.getByRole("button", { name: "New page" })).toBeInTheDocument();
   });
 
   it("says why it made none: the notebook is only read now, or is gone", async () => {

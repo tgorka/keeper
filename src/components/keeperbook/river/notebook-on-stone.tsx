@@ -26,6 +26,8 @@ export interface NotebookOnStoneProps {
   /** Something that leads to a page was pressed; it opens a page by its entry in the drive. */
   readonly onPress: () => PagePress;
   readonly onRefuse: (sentence: string | null) => void;
+  /** Whether anything may be changed from this map; where not, the notebook is one that nobody may write in. */
+  readonly mayChange?: boolean;
   readonly shelf?: Shelf;
   readonly client?: CoreClient;
 }
@@ -35,6 +37,7 @@ export function NotebookOnStone({
   onNotebook,
   onPress,
   onRefuse,
+  mayChange = true,
   shelf,
   client,
 }: NotebookOnStoneProps) {
@@ -53,7 +56,12 @@ export function NotebookOnStone({
     },
     [press],
   );
-  const { notebook, view, setView } = here ?? {};
+  const { view, setView } = here ?? {};
+  const found = here?.notebook;
+  const notebook = useMemo(
+    () => found && (mayChange ? found : { ...found, writable: false }),
+    [found, mayChange],
+  );
   const [Shelf, setShelf] = useState<Shelves | null>(null);
   const wanted = view === "shelf" && Shelf === null;
   useEffect(() => {

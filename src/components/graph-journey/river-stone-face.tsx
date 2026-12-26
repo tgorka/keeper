@@ -481,6 +481,8 @@ export function RiverStoneFace({
                 onNotebook={setBook}
                 onPress={notebook.onPress}
                 onRefuse={setUnmade}
+                // Where nothing may be changed the map offers no new file either (D-116).
+                mayChange={onNewFile !== undefined}
               />
             )}
           </div>
