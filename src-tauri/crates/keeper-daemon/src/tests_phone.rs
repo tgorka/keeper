@@ -204,6 +204,12 @@ async fn a_phone_follows_its_domains_without_a_restart() {
         .await
         .expect_err("no longer held");
     assert_eq!(gone.reason, "not_held");
+    let map = core
+        .local()
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("nor on the map");
+    assert_eq!(map.reason, "unknown_domain");
 
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), task)

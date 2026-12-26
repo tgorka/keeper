@@ -14,9 +14,13 @@ the river there: on 2026-12-25 he was offered the map on the phone, read only an
 map and better Files, and answered **"mapa A"**, the first. It holds for the iPhone and for Android alike.
 
 - **The graph module, as its reads alone.** `GraphMap` is the same module id over the same readers. It declares `graph.river`,
-  `graph.view_node`, `graph.find`, `graph.search`, `graph.level`, `graph.rules` and `graph.watch`. An operation that changes the graph
-  is not refused there: it does not exist, for keeper's own window too. No queue is opened and nothing is sent.
-- **From the replica.** Each read is over the rows this device holds, as on a computer (INV-18). The map answers in a train.
+  `graph.view_node`, `graph.find`, `graph.search`, `graph.rules` and `graph.watch`. An operation that changes the graph
+  is not refused there: it does not exist, for keeper's own window too. No queue is made and nothing is sent; one that an earlier life
+  of the device left is read for what its edits say.
+- **From the replica.** Each read is over the rows this device holds, as on a computer (INV-18). The map answers in a train. The rows
+  are asked for when the domains are bound, before any file is opened.
+- **A device its server removed shows no map**, as it opens no file.
+- **No reader of files' texts**, which may fetch them: `graph.level` stays off, and `graph.rules` copies no file.
 - **No search in the text of files.** The search index stays off a phone (`check:ios-graph`, `check:android-graph`), so
   `graph.search` finds names, descriptions and properties, and says so in its answer.
 - **No Cypher and no vocabulary.** Each draws the whole of a domain's graph in memory. So on such a device the search bar takes words and no
@@ -30,9 +34,11 @@ map and better Files, and answered **"mapa A"**, the first. It holds for the iPh
   | `graph.find`, `graph.search` | 0.3 to 1.1 s | 26 MB |
   | `graph.view_node` | 2 ms | 25 MB |
   | `graph.watch`, opened | 0.2 s | 24 MB |
+  | `graph.watch`, opened over 45 000 nodes | 0.4 s | 92 MB |
   | `graph.vocabulary` (left out) | 4.2 s | 1.6 GB |
   | `graph.cypher` (left out) | 9.0 s | 3.5 GB |
 
+  A watch keeps a fingerprint of every row up to 100 000 rows and one signature above, so a drive of middling size costs it the most.
   The sample held no rows of files, which `graph.find` and the levels join, and no phone has run it yet.
 - **One dependency rule is amended, knowingly.** `check:graph-boundary` kept the graph client out of every mobile build until a story
   should link it. Now the app alone may, through `keeper-daemon`; the notification extension and every other crate still may not.

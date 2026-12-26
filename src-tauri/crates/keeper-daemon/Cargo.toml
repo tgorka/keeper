@@ -24,8 +24,6 @@ native-kce = ["keeper-hq-client/native-kce"]
 test-support = []
 
 [dependencies]
-# The graph module on a computer; on a phone and a tablet its map alone (D-116).
-keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
@@ -43,6 +41,10 @@ keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing = { workspace = true }
+
+# The graph module on a computer; on a phone and a tablet its map alone (D-116). It is not made for Windows.
+[target.'cfg(unix)'.dependencies]
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
 
 # The desktop half (`src/desktop.rs`): the modules bound to this device's
 # domains at a switch-on, the one A2UI store's module, and the socket's

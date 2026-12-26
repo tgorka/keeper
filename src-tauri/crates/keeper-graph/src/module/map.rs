@@ -3,11 +3,13 @@
 //! The same facade as [`GraphModule`], the same module id and the same River view, and of the
 //! operations only those the map reads. A change to the graph is no operation here: it is not
 //! declared, so no caller, keeper's own window included, can ask for one. Nothing is sent, no
-//! queue is opened and no worker is run.
+//! queue is made and no worker is run. A queue an earlier life of this device left is only read, for
+//! what its edits say.
 //!
 //! Every read is over the replica this device holds (INV-18), so the map answers without a
 //! connection. No search index is composed: `graph.search` finds names, descriptions and
-//! properties, and nothing that stands in a file's text.
+//! properties, and nothing that stands in a file's text. Nor is a reader of files' texts, which may
+//! fetch them: `graph.level` is not among the reads, and `graph.rules` copies no file.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -21,7 +23,6 @@ use super::{DomainBinding, GraphConfig, GraphFacade, GraphModule, CONTRIBUTIONS}
 /// whole of a domain's graph in memory, gigabytes of it for a large drive (D-116, `map_tests.rs`).
 pub const READS: &[&str] = &[
     "graph.find",
-    "graph.level",
     "graph.river",
     "graph.rules",
     "graph.search",
@@ -85,7 +86,6 @@ impl Module for GraphMap {
         bind!(b, f, read, "graph.river", river);
         bind!(b, f, read, "graph.view_node", view_node);
         bind!(b, f, read, "graph.find", find);
-        bind!(b, f, read, "graph.level", level);
         bind!(b, f, read, "graph.rules", rules);
         let facade = Arc::clone(f);
         b.read("graph.search", move |context, input| {

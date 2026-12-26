@@ -3,7 +3,8 @@
 //!
 //! `files.*` and `files.live_*` answer as on a laptop, live files over the replica's own
 //! connection. Of the graph only what the River view reads answers ([`GraphMap`]), over the replica
-//! and without a connection: no operation that changes the graph exists here. Nothing else is bound:
+//! and without a connection: no operation that changes the graph exists here. Its rows are asked for
+//! when it is bound. Nothing else is bound:
 //! no search index, notes, jobs, sessions, wire, A2UI, companion or messages module, and `app.home`
 //! stays unavailable (`check:android-graph`, `check:ios-graph`).
 //!
@@ -13,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_files::Files;
+#[cfg(unix)]
 use keeper_graph::module::{DomainBinding, GraphMap};
 use keeper_hq_client::Hq;
 use keeper_runtime::{ClosedHost, Runtime};
-use keeper_runtime_api::Listener;
+use keeper_runtime_api::{Listener, Module};
 use tokio::sync::watch;
 
 use crate::held::{files_module, server_and_state, Holder};
@@ -45,6 +47,36 @@ impl Holder for dyn Phone {
     }
 }
 
+/// The map over `sources`, whose graph rows are asked for here: a replica is opened with its
+/// directory alone, and a person may look at the map before any file is opened. Asking again
+/// changes nothing. A device its server `removed` reads nothing of it, as it reads no file.
+#[cfg(unix)]
+fn map_over(
+    server: &str,
+    state: PathBuf,
+    removed: bool,
+    sources: &[keeper_ports::Source],
+) -> GraphMap {
+    let held = if removed { &[] } else { sources };
+    for source in held {
+        let rows = keeper_graph::ui::rows_unit(&source.database);
+        if let Err(error) = source.replica.subscribe(rows) {
+            tracing::warn!(%error, "the graph of a domain was not asked for");
+        }
+    }
+    let domains = held
+        .iter()
+        .map(|source| DomainBinding {
+            server: server.to_owned(),
+            database: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+            source: Ok(source.clone()),
+        })
+        .collect();
+    GraphMap::new(state, domains)
+}
+
 impl Core {
     /// Bind the files module and the map to what `phone` holds and make it live, unless it
     /// is bound to that already: answers whether it bound. Reads `keeper.db`:
@@ -62,19 +94,16 @@ impl Core {
                 &sources,
                 &self.live_files,
             );
-            let map = GraphMap::new(
+            let mut bound: Vec<Arc<dyn Module>> = vec![Arc::new(files)];
+            #[cfg(unix)]
+            bound.push(Arc::new(map_over(
+                &server,
                 state,
-                sources
-                    .iter()
-                    .map(|source| DomainBinding {
-                        server: server.clone(),
-                        database: source.database.clone(),
-                        actor: source.actor.clone(),
-                        client: source.client.clone(),
-                        source: Ok(source.clone()),
-                    })
-                    .collect(),
-            );
+                hq.as_ref().is_some_and(|hq| hq.removed()),
+                &sources,
+            )));
+            #[cfg(not(unix))]
+            drop(state);
             let domains = sources
                 .into_iter()
                 .map(|source| keeper_app_api::DomainVm {
@@ -84,11 +113,7 @@ impl Core {
                 .collect();
             let (runtime, local) = Runtime::build(
                 info(self.build.clone(), domains, self.reserved_actions.clone()),
-                modules(
-                    keeper_runtime::app_module(),
-                    Some(vec![Arc::new(files), Arc::new(map)]),
-                    Vec::new(),
-                ),
+                modules(keeper_runtime::app_module(), Some(bound), Vec::new()),
             )
             .map_err(|error| error.to_string())?;
             // No socket: whoever is not the person reaches nothing.
@@ -110,5 +135,42 @@ impl Core {
             Arc::new(move || core.bind_phone(&data_dir, &phone))
         };
         self.follow_held(phone, bind, quit).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use keeper_ports::{Replica, ReplicaSpec, Source};
+    use keeper_testkit::scripted::Scripted;
+
+    use super::*;
+
+    /// The map asks for the graph's rows by itself, and a removed device's asks for nothing.
+    #[test]
+    fn the_map_asks_for_the_rows_it_reads() {
+        for removed in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let replica = keeper_replica::SyncularReplica::open(ReplicaSpec {
+                database: "tgdrive".to_owned(),
+                path: dir.path().join("a.sqlite"),
+                client_id: Some("dev1".to_owned()),
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("opens");
+            let replica = Arc::new(Scripted::new(Arc::new(replica)));
+            let source = Source {
+                database: "tgdrive".to_owned(),
+                replica: Arc::clone(&replica) as Arc<dyn Replica>,
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let map = map_over("https://hq.example", dir.path().into(), removed, &[source]);
+            assert_eq!(map.manifest().id, "graph");
+            let rows = keeper_graph::ui::rows_unit("tgdrive");
+            let asked = if removed { vec![] } else { vec![rows] };
+            assert_eq!(replica.held(), asked, "removed: {removed}");
+        }
     }
 }

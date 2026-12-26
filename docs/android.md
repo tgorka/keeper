@@ -440,7 +440,7 @@ while text-to-speech plays — is story 98.4 #10, owed until its row is in
 
 A tablet (and a phone) binds keeper's files module to the domains it holds (D-108): `files.*` and `files.live_*` answer
 keeper's own window as on a laptop. Of the graph it binds what the River view reads (D-116): `graph.river`, `graph.view_node`,
-`graph.find`, `graph.search` over names and properties, `graph.level`, `graph.rules` and `graph.watch`, from the device's own rows. No
+`graph.find`, `graph.search` over names and properties, `graph.rules` and `graph.watch`, from the device's own rows. No
 operation that changes the graph exists there. Nothing else is bound: no search index, notes, jobs or sessions operations,
 and `app.home` is unavailable.
 

@@ -92,6 +92,8 @@ async fn the_map_reads_and_has_no_way_to_change_the_graph() {
         let refused = d.call(spec.id, json!({})).await.expect_err("not here");
         assert_eq!(refused.reason, "unknown_operation", "{}", spec.id);
     }
+    let rules = asked(json!({"node": id(2)}));
+    d.call("graph.rules", rules).await.expect("the rules");
     // Nothing was opened beside the replica: no queue, no projection.
     let mut names: Vec<String> = std::fs::read_dir(dir.path())
         .expect("dir")
@@ -105,6 +107,31 @@ async fn the_map_reads_and_has_no_way_to_change_the_graph() {
         .collect();
     names.retain(|name| !name.starts_with("graph.")); // The replica's own.
     assert_eq!(names, Vec::<String>::new());
+}
+
+/// A queue an earlier life of the device left is read and not touched.
+#[tokio::test(flavor = "current_thread")]
+async fn a_queue_left_here_is_only_read() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    let mut s = Seed::new();
+    s.node(1, "Collection", "Root", json!({"okf:profile_version": 2}));
+    s.member(1, 2, "Resource", "Tide table", json!({}), Some("a"));
+    replica.mutate(s.ops).expect("committed");
+    let file = crate::ui::queue_file(dir.path(), DB);
+    let binding = crate::queue::Binding {
+        server: SERVER.into(),
+        domain: DB.into(),
+        actor: "ana".into(),
+        client: "dev1".into(),
+    };
+    drop(crate::queue::GraphQueue::open(&file, binding).expect("a queue"));
+    let was = std::fs::read(&file).expect("its bytes");
+    let d = over(dir.path(), &replica);
+    for op in ["graph.view_node", "graph.rules"] {
+        d.call(op, asked(json!({"node": id(2)}))).await.expect(op);
+    }
+    assert_eq!(std::fs::read(&file).expect("its bytes"), was);
 }
 
 /// The memory this process holds, in MB (Linux; 0 elsewhere).
