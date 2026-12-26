@@ -58,10 +58,36 @@ pub(crate) fn waiting_connections(dir: &Path) -> Result<Vec<String>, SettingsErr
             .strip_prefix(&first)
             .and_then(|rest| rest.strip_suffix(".json"))
             .map(|rest| format!("{}{rest}", connections::PREFIX));
-        keys.extend(key.filter(|key| connections::name_of(key).is_some()));
+        keys.extend(key.filter(|key| connections::name_of(key).is_some_and(connections::is_name)));
     }
     keys.sort();
     Ok(keys)
+}
+
+/// Whether `name` carries the sealed file ending (`.kseal`) under the exact
+/// Unicode case-folding rule `keeper_ports::sealed` uses
+/// (`keeper_paths::names::same_entry_folded`), catching `.kseal`, `.KSEAL`,
+/// `.Kseal`, and `.kſeal` even on case-sensitive volumes.
+#[must_use]
+pub fn has_sealed_ending(name: &str) -> bool {
+    let Some((at, _)) = name.rmatch_indices('.').next() else {
+        return false;
+    };
+    let (stem, end) = name.split_at(at);
+    !stem.is_empty()
+        && keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING)
+}
+
+/// Whether `entry` is a sealed companion of `plain` under the exact Unicode
+/// case-folding rule `keeper_ports::sealed` uses (`same_entry_folded`).
+#[must_use]
+pub fn is_sealed_companion(entry: &str, plain: &str) -> bool {
+    let Some((at, _)) = entry.rmatch_indices('.').next() else {
+        return false;
+    };
+    let (stem, end) = entry.split_at(at);
+    keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING)
+        && keeper_paths::names::same_entry_folded(stem, plain)
 }
 
 /// Remove every readable waiting document in `dir` and then remove `dir` if
@@ -613,7 +639,9 @@ mod waiting_io {
     use keeper_ports::sealed::{plain_names, SEALED_ENDING};
     use keeper_settings_api::connections;
 
-    use super::{documents, waiting_error, waiting_file, Waiting};
+    use super::{
+        documents, has_sealed_ending, is_sealed_companion, waiting_error, waiting_file, Waiting,
+    };
     use crate::SettingsError;
 
     /// Serialises read/write/remove operations on waiting files within one
@@ -633,15 +661,11 @@ mod waiting_io {
     }
 
     /// True only for canonical publishable keys (`documents()` or
-    /// `connections/<single-segment>.toml`), making `waiting_name`'s `/` -> `-`
-    /// mapping injective so key-mismatched files cannot pass `drop_dir`.
+    /// `connections/<valid-name>.toml`), making `waiting_name`'s `/` -> `-`
+    /// mapping injective so key-mismatched files cannot pass `read` or `drop_dir`.
     fn is_canonical_waiting_key(key: &str) -> bool {
-        if documents().any(|known| known == key) {
-            return true;
-        }
-        connections::name_of(key).is_some_and(|name| {
-            !name.is_empty() && !name.contains(['/', '\\', '\0']) && !name.starts_with('.')
-        })
+        documents().any(|known| known == key)
+            || connections::name_of(key).is_some_and(connections::is_name)
     }
 
     #[cfg(unix)]
@@ -701,13 +725,13 @@ mod waiting_io {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(waiting_error(&error)),
         }
-        // Catch mixed-case `.KSEAL` companions even on case-sensitive volumes.
+        // Catch mixed-case & Unicode-folded `.kseal` companions (e.g. `.KSEAL`,
+        // `.Kseal`, `.kſeal`) even on case-sensitive volumes.
         let (Some(parent), Some(plain_name)) =
             (path.parent(), path.file_name().and_then(|n| n.to_str()))
         else {
             return Ok(false);
         };
-        let target_folded = format!("{plain_name}{SEALED_ENDING}").to_ascii_lowercase();
         let entries = match std::fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -718,7 +742,7 @@ mod waiting_io {
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.to_ascii_lowercase() == target_folded)
+                .is_some_and(|name| is_sealed_companion(name, plain_name))
             {
                 return Ok(true);
             }
@@ -818,6 +842,11 @@ mod waiting_io {
     }
 
     pub(super) fn write(dir: &Path, waiting: &Waiting) -> Result<(), SettingsError> {
+        if !is_canonical_waiting_key(&waiting.key) {
+            return Err(SettingsError::Malformed(
+                "waiting document key is not a canonical publishable key".to_owned(),
+            ));
+        }
         let bytes = serde_json::to_vec(waiting)
             .map_err(|error| SettingsError::Malformed(error.to_string()))?;
         let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -890,7 +919,7 @@ mod waiting_io {
                 });
                 continue;
             };
-            if name.to_ascii_lowercase().ends_with(SEALED_ENDING) {
+            if has_sealed_ending(name) {
                 first_err.get_or_insert_with(|| {
                     SettingsError::Table("a sealed waiting document stands here".to_owned())
                 });

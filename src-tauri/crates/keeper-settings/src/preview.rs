@@ -110,7 +110,7 @@ fn has_protection_trace(dir: &Path) -> Result<bool, InspectError> {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".kseal"))
+            .is_some_and(crate::publish::has_sealed_ending)
         {
             return Ok(true);
         }
@@ -1068,10 +1068,6 @@ mod tests {
 
     fn person_record(key: &str, value: &str) -> AccountRecord {
         AccountRecord::inline(Device::Person, key, value, "desk.1", 1_000, 1)
-    }
-
-    fn device_record(dev: &str, key: &str, value: &str) -> AccountRecord {
-        AccountRecord::inline(Device::Device(dev.to_owned()), key, value, "dev1", 1_000, 1)
     }
 
     #[derive(Debug, PartialEq, Eq)]

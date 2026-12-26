@@ -890,7 +890,7 @@ async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwr
         "alpha-box",
     )
     .await;
-    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 45\n", Some(&hq));
+    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 30\n", Some(&hq));
     let Evaluation::Install {
         layers: Some(layers),
         ..
@@ -903,7 +903,7 @@ async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwr
     else {
         panic!("expected live layers from drive");
     };
-    assert_eq!(layers.overrides["recording.fps"].value, "45");
+    assert_eq!(layers.overrides["recording.fps"].value, "30");
     assert_eq!(
         std::fs::read(&path).expect("corrupt file untouched"),
         corrupt_bytes
@@ -930,9 +930,14 @@ async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwr
     hq.shutdown().await;
     std::fs::remove_file(&path).expect("clean up corrupt fixture");
 
-    // 2. `.kseal` companion alone (lowercase and uppercase `.KSEAL`):
-    //    reported Unreadable, untouched.
-    for ending in [keeper_ports::sealed::SEALED_ENDING, ".KSEAL"] {
+    // 2. `.kseal` companion alone (lowercase, uppercase `.KSEAL`, Unicode
+    //    Kelvin sign `.Kseal`, and long-s `.kſeal`): reported Unreadable, untouched.
+    for ending in [
+        keeper_ports::sealed::SEALED_ENDING,
+        ".KSEAL",
+        ".\u{212A}seal",
+        ".k\u{017F}eal",
+    ] {
         let sealed_path = {
             let mut os = path.as_os_str().to_os_string();
             os.push(ending);

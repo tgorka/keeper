@@ -222,13 +222,13 @@ mod cache_io {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
-        // Catch mixed-case `.KSEAL` companions even on case-sensitive volumes.
+        // Catch mixed-case & Unicode-folded `.kseal` companions (e.g. `.KSEAL`,
+        // `.Kseal`, `.kſeal`) even on case-sensitive volumes.
         let (Some(parent), Some(plain_name)) =
             (path.parent(), path.file_name().and_then(|n| n.to_str()))
         else {
             return Ok(false);
         };
-        let target_folded = format!("{plain_name}{SEALED_ENDING}").to_ascii_lowercase();
         let entries = match std::fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -239,7 +239,7 @@ mod cache_io {
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.to_ascii_lowercase() == target_folded)
+                .is_some_and(|name| keeper_settings::publish::is_sealed_companion(name, plain_name))
             {
                 return Ok(true);
             }

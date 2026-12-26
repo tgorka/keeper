@@ -1615,6 +1615,7 @@ impl Hq {
             if let Err(error) = left_files {
                 tracing::warn!(%error, database = name.as_str(), "a left domain's files state could not be deleted");
             }
+            let mut unsent = unsent;
             if unsent.keeps_copy() {
                 tracing::info!(
                     database = name.as_str(),
@@ -1622,9 +1623,14 @@ impl Hq {
                     graph_intents = unsent.graph_intents,
                     "a domain the person left holds unsent writes; its copy is kept on this device"
                 );
-            } else {
-                self.delete_copy(&data_dir, &server, name, &pairing.actor_id)
-                    .await;
+            } else if !self
+                .delete_copy(&data_dir, &server, name, &pairing.actor_id)
+                .await
+            {
+                // Cleanup failed (e.g., blocked waiting settings prevented
+                // deletion): mark the copy as kept so an offline restart does
+                // not reopen the departed domain's replica.
+                unsent.unreadable = true;
             }
             left.push((name.clone(), unsent));
         }
@@ -1782,7 +1788,7 @@ impl Hq {
         server: &ServerUrl,
         database: &str,
         actor: &str,
-    ) {
+    ) -> bool {
         let replica = databases::replica(data_dir, server, database, actor);
         let beside = databases::beside_replica(data_dir, server, database, actor);
         let waiting = databases::settings_waiting(data_dir, server, database, actor);
@@ -1816,15 +1822,20 @@ impl Hq {
         })
         .await;
         match deleted {
-            Ok(Ok(())) => tracing::info!(
-                database,
-                "a domain the person left was deleted from this device"
-            ),
+            Ok(Ok(())) => {
+                tracing::info!(
+                    database,
+                    "a domain the person left was deleted from this device"
+                );
+                true
+            }
             Ok(Err(error)) => {
-                tracing::warn!(%error, database, "a left domain's copy could not be deleted")
+                tracing::warn!(%error, database, "a left domain's copy could not be deleted");
+                false
             }
             Err(error) => {
-                tracing::warn!(%error, database, "a left domain's copy could not be deleted")
+                tracing::warn!(%error, database, "a left domain's copy could not be deleted");
+                false
             }
         }
     }
@@ -2422,16 +2433,43 @@ fn drop_server_waiting_settings(server_dir: &std::path::Path) -> std::io::Result
     }
     #[cfg(not(unix))]
     {
-        match std::fs::symlink_metadata(server_dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-            Ok(meta) if !meta.is_dir() => {
+        match std::fs::metadata(server_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "server directory is not a directory",
                 ));
             }
-            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut cur = Some(server_dir);
+                while let Some(path) = cur {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "server directory ancestor is a broken symbolic link",
+                            ));
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            let _ = std::fs::read_dir(path)?;
+                            return Ok(());
+                        }
+                        Ok(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "server directory ancestor is not a directory",
+                            ));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            cur = path.parent();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         }
     }
     for db_entry in std::fs::read_dir(server_dir)? {

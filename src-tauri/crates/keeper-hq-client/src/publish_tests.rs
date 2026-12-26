@@ -659,51 +659,88 @@ async fn a_default_that_is_not_here_is_not_taken_for_none() {
 
 /// S1: both left-domain cleanup (`delete_copy`) and explicit `Hq::forget()`
 /// route `settings_waiting` through `drop_waiting` so sealed (`.kseal`) or
-/// corrupt waiting documents fail closed and are never deleted by
-/// `remove_dir_all`.
+/// corrupt waiting documents fail closed, are never deleted by `remove_dir_all`,
+/// and mark the retained replica as `kept` so an offline restart does not reopen
+/// the departed domain.
 #[tokio::test]
 async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
-    let world = World::new();
-    let server = Server::of(&["own", "crew", "makidrive"]);
-    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
-    let hq = device(&world, &server, Some(hers())).await;
-    until("crew links", || linked(&hq, "crew")).await;
+    for (file_name, contents) in [
+        ("drive-card.toml.json.kseal", b"sealed-waiting".as_slice()),
+        ("drive-card.toml.json", b"{corrupt json".as_slice()),
+    ] {
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
 
-    let address = ServerUrl::parse("https://hq.example.org")
-        .expect("parses")
-        .expect("an address");
-    let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
-    std::fs::create_dir_all(&crew_waiting).expect("mkdir waiting");
-    let sealed_file = crew_waiting.join("drive-card.toml.json.kseal");
-    std::fs::write(&sealed_file, b"sealed-waiting").expect("seed sealed");
+        let address = ServerUrl::parse("https://hq.example.org")
+            .expect("parses")
+            .expect("an address");
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        std::fs::create_dir_all(&crew_waiting).expect("mkdir waiting");
+        let blocked_file = crew_waiting.join(file_name);
+        std::fs::write(&blocked_file, contents).expect("seed blocked waiting file");
 
-    // 1. Leaving `crew` runs `delete_copy` + `drop_waiting_settings`: both must
-    //    fail closed and leave the sealed waiting file intact.
-    let without_crew: Vec<DomainEntry> = hers()
-        .into_iter()
-        .filter(|entry| entry.name != "crew")
-        .collect();
-    hq.apply_discovery(generation(&hq), Ok(without_crew))
-        .await
-        .expect("apply discovery");
-    assert_eq!(
-        std::fs::read(&sealed_file).expect("left domain must not delete sealed waiting file"),
-        b"sealed-waiting"
-    );
+        // 1. Leaving `crew` runs `delete_copy` + `drop_waiting_settings`: both
+        //    must fail closed, preserve the blocked waiting file, and mark `crew`
+        //    as `kept = true` so an offline restart does not reopen it.
+        let without_crew: Vec<DomainEntry> = hers()
+            .into_iter()
+            .filter(|entry| entry.name != "crew")
+            .collect();
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("apply discovery");
+        assert_eq!(
+            std::fs::read(&blocked_file).expect("left domain must keep blocked waiting file"),
+            contents,
+            "case {file_name}"
+        );
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "failed delete_copy must mark left domain as kept ({file_name})"
+        );
 
-    // 2. Explicit `Hq::forget()` must also fail closed and keep the sealed file
-    //    untouched rather than running `remove_dir_all` over it.
-    assert!(
-        hq.forget().await.is_err(),
-        "forget must refuse when a sealed waiting document cannot be dropped"
-    );
-    assert_eq!(
-        std::fs::read(&sealed_file).expect("forget must not delete sealed waiting file"),
-        b"sealed-waiting"
-    );
+        // 2. Offline restart must NOT reopen the departed domain's retained replica.
+        assert!(
+            databases::replica(&world.data_dir(), &address, "crew", "ana").exists(),
+            "failed delete_copy preserves the replica file on disk ({file_name})"
+        );
+        hq.shutdown().await;
+        server.online.store(false, Ordering::SeqCst);
+        let restarted = device(&world, &server, None).await;
+        assert!(
+            !restarted
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "offline restart must not reopen departed domain ({file_name})"
+        );
+        assert_eq!(
+            std::fs::read(&blocked_file).expect("restart keeps blocked waiting file"),
+            contents
+        );
 
-    // Removing the sealed fixture lets `forget()` succeed cleanly.
-    std::fs::remove_file(&sealed_file).expect("clean sealed fixture");
-    hq.forget().await.expect("forget succeeds once clean");
-    hq.shutdown().await;
+        // 3. Explicit `Hq::forget()` must also fail closed and keep the blocked
+        //    waiting file untouched rather than running `remove_dir_all` over it.
+        assert!(
+            restarted.forget().await.is_err(),
+            "forget must refuse when a blocked waiting document cannot be dropped ({file_name})"
+        );
+        assert_eq!(
+            std::fs::read(&blocked_file).expect("forget must keep blocked waiting file"),
+            contents
+        );
+
+        // Removing the blocked fixture lets `forget()` succeed cleanly.
+        std::fs::remove_file(&blocked_file).expect("clean blocked fixture");
+        restarted
+            .forget()
+            .await
+            .expect("forget succeeds once clean");
+        restarted.shutdown().await;
+    }
 }

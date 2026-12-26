@@ -559,10 +559,15 @@ fn corrupt_sealed_and_unreadable_waiting_files_fail_closed_and_stay_untouched() 
         std::fs::remove_file(&card_file).expect("remove mismatched");
     }
 
-    // 3. `.kseal` companion files (lowercase `.kseal`, uppercase `.KSEAL`, and
-    //    a sealed connection waiting file): never mistaken for absent, never
-    //    overwritten, never deleted.
-    for sealed_name in ["drive-card.toml.json.kseal", "drive-card.toml.json.KSEAL"] {
+    // 3. `.kseal` companion files (lowercase, uppercase `.KSEAL`, Unicode
+    //    Kelvin sign `.Kseal`, long-s `.kſeal`, and a sealed connection waiting
+    //    file): never mistaken for absent, never overwritten, never deleted.
+    for sealed_name in [
+        "drive-card.toml.json.kseal",
+        "drive-card.toml.json.KSEAL",
+        "drive-card.toml.json.\u{212A}seal",
+        "drive-card.toml.json.k\u{017F}eal",
+    ] {
         let sealed_card = device.waiting.path().join(sealed_name);
         std::fs::write(&sealed_card, b"sealed-waiting").expect("write sealed");
         device.online(false);
@@ -650,7 +655,9 @@ fn corrupt_sealed_and_unreadable_waiting_files_fail_closed_and_stay_untouched() 
             .expect("restore mode");
         std::fs::remove_file(&card_file).expect("remove file");
 
-        // Dangling ancestor symlink must fail closed rather than look absent.
+        // Dangling ancestor symlink must fail closed rather than look absent
+        // (reconnect first so `send_waiting` does not short-circuit offline!).
+        device.online(true);
         let parent_tmp = tempfile::tempdir().expect("parent tmp");
         let broken_ancestor = parent_tmp.path().join("broken-link");
         symlink(parent_tmp.path().join("does-not-exist"), &broken_ancestor)
