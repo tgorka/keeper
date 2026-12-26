@@ -96,12 +96,16 @@ says in one line how many machines are left out.
   in it. A machine does not say whether it asks a question or for approval, so the row says "Needs you".
 - **Of whom:** T3 Code on this computer, and nobody else. It asks the other machines itself, over the links you made. This computer must be
   linked **to** the machine; a link in the other direction does not show it here. A link for reading is enough.
-- **What keeper may do there:** open a conversation, on the stone or in full screen. T3 Code's page then connects to that machine itself. Pin,
-  snooze, settle, archive and save are for this computer's conversations; do those in T3 Code there.
-- **How fresh it is:** within 20 seconds while keeper shows the list, else within a minute.
+- **What keeper may do there:** open a conversation, where your conversations opened last: on the stone, in full screen, or in the
+  separate window when you chose that. Over a link for reading T3 Code's page shows it, and asks for a pairing code of that machine before you
+  can write or answer there; over a link that lets this computer work there it connects by itself. Pin, snooze, settle, archive and save are for this
+  computer's conversations; do those in T3 Code there.
+- **How fresh it is:** what works or waits within 20 seconds while keeper shows the list, else within a minute; all the rest within five
+  minutes, such as a conversation that began and ended between two looks.
 - **A machine that does not answer** keeps its rows, dimmed, with the time they are from: "birch does not answer. Its list is from 14:05."
   keeper cannot tell whether it is asleep, off or elsewhere. A link that has expired, or that the machine does not accept any more, is said as
-  that: link it again in T3 Code. Rows of an older list are not counted with who needs you now.
+  that: link it again in T3 Code. When it answers and yet gives no list twice in a row, keeper says to update T3 Code
+  there. Rows of an older list are not counted with who needs you now.
 - **Settled, archived and saved** conversations, and notices, stay this computer's. At most 16 machines and 400 conversations of each.
 
 **The access it takes:** a second one, for reading alone, listed in T3 Code as **keeper list** beside *keeper*. Switching the list off,
