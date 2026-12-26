@@ -2551,7 +2551,7 @@ impl Hq {
     /// this re-authorization. If draining fails, omit that domain from
     /// `authorization.open` so `restart()` does not reopen its retained replica
     /// and auto-publish stale pre-departure documents.
-    pub(super) fn drain_rejoining_before_auth_save(
+    pub(crate) fn drain_rejoining_before_auth_save(
         &self,
         data_dir: &std::path::Path,
         server: &ServerUrl,
