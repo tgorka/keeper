@@ -4723,12 +4723,13 @@ fn words_wait_until_the_queue_can_be_written() {
     std::fs::write(&path, &bytes).expect("saved");
     drive.saved(&format!("{TEXT}new text\n"));
     drive.another_opening(&replica);
-    let tmp = drive.state.path().join("files-queue.json.tmp");
-    std::fs::create_dir(&tmp).expect("block save");
+    let lock = drive.state.path().join("files-queue.json.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).expect("block save");
     drop(joined(&drive));
     let aside = drive.drafts("copy").pop().expect("aside remains");
     assert_eq!(std::fs::read(&aside).expect("read"), bytes);
-    std::fs::remove_dir(&tmp).expect("save ok");
+    std::fs::remove_dir(&lock).expect("save ok");
     drive.files.settle_live_drafts().expect("resume");
     drive.files.flush().expect("sent");
     assert_eq!(
@@ -5077,7 +5078,8 @@ fn a_queue_that_cannot_be_written_is_no_refusal() {
     offline.flush().expect("convert to recreate");
     let waiting = drive.files.pending().expect("pending");
     assert!(waiting[0].recreates);
-    let blocked = layout.queue_file.with_added_extension("tmp");
+    let blocked = layout.queue_file.with_added_extension("lock");
+    let _ = std::fs::remove_file(&blocked);
     std::fs::create_dir(&blocked).expect("block atomic save");
     let before = drive.world.store.store_bytes_received();
     let first = drive.files.flush();
@@ -5624,5 +5626,389 @@ fn a_refused_parent_revival_keeps_the_copys_request_id_and_handoff() {
     assert!(
         handoff.exists(),
         "parent revival refusal must not delete the copy's staged handoff"
+    );
+}
+
+/// Blocker 5 (re-check): Legacy `30232adf5` interrupted departure (`left` set in SQLite `meta`,
+/// NO `departures` key, NO `purge_pending` key, unstamped legacy drafts + queue + cache + plans
+/// remaining on disk). Upgrading and reopening via `Files::new` bumps `departures >= 1`, runs a
+/// full purge BEFORE clearing `left`, and replays nothing.
+#[test]
+fn legacy_interrupted_departure_bumps_generation_and_purges_all_state() {
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    // 1. Seed a legacy unstamped queue entry, a legacy unstamped draft, a cached body, and a plan.
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("legacy-put.txt");
+    std::fs::write(&local, "LEGACY_SHOULD_PURGE").expect("write");
+    offline
+        .put(
+            &local,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "legacy-put.txt".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    drive.left_in_a_draft("LEGACY_DRAFT_WORDS");
+    // Strip `membership` from both the queue entry and the draft to match pre-generation `30232adf5`.
+    let mut raw_q: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("read queue"))
+            .expect("json");
+    for entry in &mut raw_q {
+        entry.as_object_mut().expect("obj").remove("membership");
+        entry.as_object_mut().expect("obj").remove("domain");
+    }
+    std::fs::write(
+        &layout.queue_file,
+        serde_json::to_vec(&raw_q).expect("encode queue"),
+    )
+    .expect("rewrite queue");
+    let draft_path = drive.drafts("json").pop().expect("draft");
+    let mut raw_d: Value =
+        serde_json::from_slice(&std::fs::read(&draft_path).expect("read draft")).expect("json");
+    raw_d.as_object_mut().expect("obj").remove("membership");
+    std::fs::write(
+        &draft_path,
+        serde_json::to_vec(&raw_d).expect("encode draft"),
+    )
+    .expect("rewrite draft");
+    std::fs::create_dir_all(&layout.plans_dir).expect("plans");
+    let stale_plan = layout.plans_dir.join("stale.plan");
+    std::fs::write(&stale_plan, b"old plan").expect("plan");
+
+    // 2. Write exact `30232adf5` interrupted-departure SQLite state: `left` set, NO `departures`,
+    //    NO `purge_pending`.
+    let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+    conn.execute(
+        "DELETE FROM meta WHERE key LIKE 'departures:%' OR key LIKE 'purge_pending:%'",
+        [],
+    )
+    .expect("clear new keys");
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        rusqlite::params![format!("left:{SERVER}:alpha"), "alpha"],
+    )
+    .expect("set legacy left");
+    drop(conn);
+
+    // 3. Open via `Files::new`: must upgrade legacy left -> bump departures >= 1, purge all state,
+    //    and never replay the unstamped queue or draft.
+    let token = drive
+        .live
+        .add_actor("ana", "tab-legacy", "person", "owner", "Ana");
+    let fresh_dir = TempDir::new().expect("fresh dir");
+    let live_source = drive
+        .live
+        .open_sqlite_client(&fresh_dir, "ana", "tab-legacy", &token);
+    let fresh = Files::new(
+        SERVER,
+        Source {
+            replica: Arc::new(Both {
+                files: Arc::clone(&drive.replica),
+                live: live_source.replica,
+                faults: Arc::clone(&drive.faults),
+            }),
+            ..live_source
+        },
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("reopen after legacy left");
+
+    assert!(!keeper_files::local::has_left(&layout, SERVER, "alpha"));
+    assert!(!layout.queue_file.exists(), "legacy queue was not purged");
+    assert!(!stale_plan.exists(), "legacy plan was not purged");
+    assert!(
+        drive.drafts("json").is_empty(),
+        "legacy draft was not purged"
+    );
+    assert!(fresh.pending().expect("pending").is_empty());
+    assert!(fresh.flush().expect("flush").is_empty());
+    let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
+    let page = page.expect("session");
+    assert!(!text(&page).contains("LEGACY_DRAFT_WORDS"));
+    assert!(drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .all(|entry| entry.name != "legacy-put.txt"));
+    // Verify `departures` was bumped to >= 1 in SQLite so any late unstamped file stays rejected.
+    let conn = rusqlite::Connection::open(&layout.local_db).expect("db check");
+    let dep: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            rusqlite::params![format!("departures:{SERVER}:alpha")],
+            |r| r.get(0),
+        )
+        .expect("departures key exists");
+    assert!(dep.parse::<i64>().expect("i64") >= 1);
+}
+
+/// Blocker 3 (re-check): Same-actor concurrent recovery MUST NOT adopt, overwrite, or delete an
+/// active writer's locked draft (neither in `note_arrivals` nor in `keep_drafts_in`).
+#[test]
+fn same_actor_recovery_never_deletes_an_active_writers_newer_draft() {
+    let server = world();
+    let tablet_a = Tablet::new(&server, "person-a", "tab-a1");
+    let tablet_b = Tablet::new(&server, "person-a", "tab-a2");
+    let files_a = tablet_a.start(&server);
+    let a = open(&files_a);
+    away(&server, &tablet_a, &a);
+    append(&a, "WORDS_V1");
+    a.lock().expect("a").suspend();
+    let draft_a = tablet_a.drafts("json");
+    assert_eq!(draft_a.len(), 1, "writer A holds its locked draft D");
+    let draft_a_path = draft_a[0].clone();
+
+    // Writer B joins as the SAME actor over the same folder while A is still alive and holds D.
+    // Neither `note_arrivals` nor `keep_drafts_in` may adopt, overwrite, or unlink A's locked D.
+    let files_b = tablet_a.over(tablet_b.source(&server));
+    let b = open(&files_b);
+    away(&server, &tablet_b, &b);
+    // A keeps editing and durably updates D with newer words.
+    append(&a, "NEWER_FROM_A");
+    a.lock().expect("a").suspend();
+    // B writes its own edits into B's own locked draft, then comes online and delivers them.
+    append(&b, "FROM_B");
+    b.lock().expect("b").suspend();
+    assert_eq!(
+        tablet_a.drafts("json").len(),
+        2,
+        "A and B each have their own distinct locked draft"
+    );
+    server.set_offline(&tablet_b.token, false);
+    until("B delivered its edits and removed only B's draft", || {
+        tick(&b);
+        tablet_a.drafts("json").len() == 1
+    });
+    assert!(
+        draft_a_path.exists(),
+        "B deleted active writer A's locked draft D"
+    );
+    let d_contents = std::fs::read_to_string(&draft_a_path).expect("read D");
+    assert!(
+        d_contents.contains("NEWER_FROM_A"),
+        "A's newer words were overwritten or lost: {d_contents}"
+    );
+
+    // Now A crashes/drops (OS releases D's lock); a new session as the same actor claims D and
+    // brings A's newer words onto the server!
+    drop(a);
+    drop(files_a);
+    server.set_offline(&tablet_a.token, false);
+    let fresh_a = tablet_a.start(&server);
+    let reopened = open(&fresh_a);
+    until(
+        "both A's newer words and B's words stand in the page",
+        || {
+            tick(&reopened);
+            tick(&b);
+            let t = text(&reopened);
+            t.contains("WORDS_V1") && t.contains("NEWER_FROM_A") && t.contains("FROM_B")
+        },
+    );
+}
+
+/// Blocker 4A (re-check): A draft written with `membership_unverified = true` when the store was
+/// unreadable at `held_again` is NOT cached in `draft_kept`, so once the store is readable at
+/// `departures == 0`, a plain `sync_from_replica` tick (with NO new user keystroke) automatically
+/// promotes it to verified `Some(0)` and makes it recoverable.
+#[test]
+fn unverified_draft_promotes_automatically_on_tick_at_generation_zero() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+
+    // Hide `meta` and rebind (`move_to` -> `held_again`), putting `drafts` in `Unknown` state.
+    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
+    conn.execute_batch("ALTER TABLE meta RENAME TO away")
+        .expect("hide meta");
+    let rebound_source = page.lock().expect("session").source().clone();
+    page.lock().expect("session").move_to(rebound_source);
+    append(&page, "PROMOTE_ON_TICK");
+    page.lock().expect("session").suspend();
+    let drafts = tablet.drafts("json");
+    assert_eq!(drafts.len(), 1);
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(&drafts[0]).expect("read")).expect("json");
+    assert_eq!(before["membership_unverified"], true);
+    assert!(before.get("membership").is_none());
+
+    // Restore `meta` (still `departures == 0`) and tick with NO new keystroke.
+    conn.execute_batch("ALTER TABLE away RENAME TO meta")
+        .expect("restore meta");
+    drop(conn);
+    tick(&page);
+
+    let after: Value =
+        serde_json::from_slice(&std::fs::read(&drafts[0]).expect("read")).expect("json");
+    assert!(
+        !after["membership_unverified"].as_bool().unwrap_or(false),
+        "tick should have promoted unverified draft: {after}"
+    );
+    assert_eq!(after["membership"], json!(0));
+
+    // Kill offline and reopen online: the promoted draft must recover intact!
+    kill(page, files);
+    server.set_offline(&tablet.token, false);
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    until("promoted draft recovered", || {
+        tick(&reopened);
+        text(&reopened).contains("PROMOTE_ON_TICK")
+    });
+}
+
+/// Blocker 4B (re-check): While a session's membership is `Unknown`, another process leaves and
+/// rejoins (`departures` becomes `1`). Once the store is readable, the session MUST NOT adopt
+/// generation `1`, discards its unverified draft, and never resurrects departed edits.
+#[test]
+fn unknown_membership_never_adopts_rejoined_generation_or_resurrects_departed_edits() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+
+    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
+    conn.execute_batch("ALTER TABLE meta RENAME TO away")
+        .expect("hide meta");
+    let rebound_source = page.lock().expect("session").source().clone();
+    page.lock().expect("session").move_to(rebound_source);
+    append(&page, "MUST_NOT_RESURRECT");
+    page.lock().expect("session").suspend();
+    assert_eq!(tablet.drafts("json").len(), 1);
+
+    // Restore `meta`, then another process leaves & rejoins (`departures` becomes 1) and wipes the
+    // old replica copy.
+    conn.execute_batch("ALTER TABLE away RENAME TO meta")
+        .expect("restore meta");
+    drop(conn);
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    replica.close();
+    replica.join();
+    files.leave().expect("leave");
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
+    }
+    keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("rejoin gen 1");
+
+    // Now the old `Unknown` session ticks and ends: it sees `departures == 1 > 0`, refuses
+    // continuity, and leaves NO draft on disk.
+    tick(&page);
+    page.lock().expect("session").end();
+    assert!(
+        tablet.drafts("json").is_empty(),
+        "unknown session adopted generation 1 and kept a draft"
+    );
+    drop(page);
+    drop(files);
+
+    server.set_offline(&tablet.token, false);
+    let fresh = tablet.start(&server);
+    let reopened = open(&fresh);
+    assert!(!text(&reopened).contains("MUST_NOT_RESURRECT"));
+    assert!(server
+        .live_text(PAGE)
+        .is_none_or(|t| !t.contains("MUST_NOT_RESURRECT")));
+}
+
+/// Blocker 6 (re-check): When two concurrent flushers observe `Outcome::Conflict` on the same
+/// queued request `R` and both try to settle `R` with their own conflict copy, the second
+/// flusher sees `R` is already gone, does NOT append a duplicate, and does NOT send a second
+/// conflict copy to the server.
+#[test]
+fn two_concurrent_flushers_produce_only_one_conflict_copy() {
+    let mut drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("edit.txt");
+    std::fs::write(&local, "local edit").expect("write");
+    offline
+        .put(&local, &Target::Entry(drive.page.clone()), &mut |_| {})
+        .expect("queue replace");
+    drop(offline);
+    // Advance server revision so the queued Replace gets `Outcome::Conflict`.
+    drive.saved("server edit\n");
+    drive.replica.pull();
+
+    let orig = drive.files.pending().expect("pending").remove(0);
+    let orig_id = orig.request_id.clone();
+    let mut winner = orig.clone();
+    winner.request_id = ulid::Ulid::new().to_string();
+    winner.conflict_of = Some(drive.page.clone());
+    winner.op = keeper_files::queue::PendingOp::Create {
+        entry_id: ulid::Ulid::new().to_string(),
+        parent_id: drive
+            .world
+            .server
+            .entry(&drive.page)
+            .expect("entry")
+            .parent_id,
+        name: "day.page (winner copy).html".to_owned(),
+    };
+    winner.body = None;
+
+    // Hook `probes.clock` (called inside `conflict_copy` after Flusher 1 receives
+    // `Outcome::Conflict` and right before Flusher 1 calls `queue.settle(orig_id, Some(&copy))`)
+    // to simulate Flusher 2 winning the settlement race first.
+    let q_file = layout.queue_file.clone();
+    let winner_for_hook = winner.clone();
+    let raced = Arc::new(AtomicBool::new(false));
+    let raced_flag = Arc::clone(&raced);
+    let mut probes = drive.knobs.probes();
+    probes.clock = Arc::new(move || {
+        if !raced_flag.swap(true, Ordering::SeqCst) {
+            let settled = keeper_files::queue::Queue::new(q_file.clone())
+                .settle(&orig_id, Some(&winner_for_hook))
+                .expect("winner settles first");
+            assert!(settled);
+        }
+        1_800_000_000_000
+    });
+    drive.files = drive.files.with_probes(probes);
+
+    // Flusher 1 observes Conflict, builds its own copy, calls `settle` -> gets `false`, and stops
+    // WITHOUT appending or sending its duplicate copy!
+    let reports = drive.files.flush().expect("flusher 1 finishes cleanly");
+    assert!(raced.load(Ordering::SeqCst), "race hook did not run");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].outcome, PutOutcome::Queued);
+    assert!(reports[0].held);
+
+    let waiting = drive.files.pending().expect("pending");
+    assert_eq!(
+        waiting.len(),
+        1,
+        "loser flusher appended a duplicate replacement: {waiting:?}"
+    );
+    assert_eq!(waiting[0].request_id, winner.request_id);
+
+    // Flush once more to deliver the single winning conflict copy -> exactly ONE copy on server.
+    let final_reports = drive.files.flush().expect("deliver winner");
+    assert_eq!(final_reports.len(), 1);
+    assert!(matches!(
+        final_reports[0].outcome,
+        PutOutcome::ConflictCopy { .. }
+    ));
+    let copies: Vec<_> = drive
+        .world
+        .server
+        .entries()
+        .into_iter()
+        .filter(|e| e.name.contains("day.page") && e.id != drive.page)
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "expected exactly 1 conflict copy: {copies:?}"
     );
 }

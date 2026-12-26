@@ -456,15 +456,12 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
-        let local = LocalStore::open(&layout.local_db, server, &source.database)?;
-        if local.purge_pending()? {
-            local::purge_layout(layout)?;
-            local.clear_purge_pending()?;
-        }
-        if local.left()?.is_some() {
-            let _ = local.clear_left()?;
-        }
-        let local = Arc::new(local);
+        let local = Arc::new(LocalStore::open(
+            &layout.local_db,
+            server,
+            &source.database,
+        )?);
+        local::finish_rejoin(layout, &local)?;
         let membership = Membership::now(&local)?;
         let queue = Queue::new(layout.queue_file.clone()).of(membership.clone());
         queue.purge_stale(&layout.live_drafts_dir())?;

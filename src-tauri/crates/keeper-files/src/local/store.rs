@@ -324,23 +324,110 @@ impl LocalStore {
         format!("purge_pending:{}:{}", self.server, self.domain)
     }
 
-    /// Whether an earlier `leave` recorded a full directory purge that did not finish.
-    pub(crate) fn purge_pending(&self) -> Result<bool, FilesError> {
+    /// The departure generation recorded by an unfinished full directory purge, if any.
+    pub(crate) fn purge_pending(&self) -> Result<Option<i64>, FilesError> {
         let conn = self.conn();
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
-            params![self.purge_key()],
-            |row| row.get(0),
-        )
-        .map_err(db_err)
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match value {
+            None => Ok(None),
+            Some(text) => text
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| FilesError::Storage("local: bad purge_pending value".into())),
+        }
     }
 
-    /// Record that the full directory purge for a departure finished.
-    pub(crate) fn clear_purge_pending(&self) -> Result<(), FilesError> {
+    /// Record that the full directory purge for departure generation `expected` finished.
+    /// Clears the marker only if it still names `expected`.
+    pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
         let conn = self.conn();
-        conn.execute("DELETE FROM meta WHERE key = ?1", params![self.purge_key()])
-            .map_err(db_err)?;
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            params![self.purge_key(), expected.to_string()],
+        )
+        .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Clear the `left` marker only if `departures == expected` and `purge_pending` is absent.
+    /// Prevents a concurrent `leave()` that advanced `departures` from having its fresh `left`
+    /// marker accidentally cleared by an in-flight rejoin of an earlier generation.
+    pub(crate) fn clear_left_if_generation(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let has_purge: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+        if has_purge || current != expected {
+            return Ok(false);
+        }
+        let removed = tx
+            .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(removed > 0)
+    }
+
+    /// Upgrade a legacy pre-generation interrupted departure (`left` set, no `purge_pending`, and
+    /// `departures == 0`) by atomically advancing `departures` to `1` and recording
+    /// `purge_pending = 1`. Returns `Some(1)` if upgraded, `None` otherwise (including `fence_left`
+    /// where `departures > 0`).
+    pub(crate) fn upgrade_legacy_left_to_purge(&self) -> Result<Option<i64>, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let marked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.left_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if !marked {
+            return Ok(None);
+        }
+        let has_purge: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if has_purge {
+            return Ok(None);
+        }
+        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+        if current > 0 {
+            return Ok(None);
+        }
+        let next = 1_i64;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), next.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.purge_key(), next.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(Some(next))
     }
 
     /// In one transaction: delete this server and domain's rows of `materialized`,
@@ -351,16 +438,17 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn mark_left(&self) -> Result<(), FilesError> {
-        self.mark_left_inner(false)
+        self.mark_left_inner(false).map(|_| ())
     }
 
-    /// Like [`Self::mark_left`], and also records `purge_pending` in the same transaction so an
-    /// interrupted or failed filesystem cleanup is finished before any rejoin uses the directory.
-    pub(crate) fn mark_left_and_purge(&self) -> Result<(), FilesError> {
+    /// Like [`Self::mark_left`], and also records `purge_pending = <new departures>` in the same
+    /// transaction so an interrupted or failed filesystem cleanup is finished before any rejoin
+    /// uses the directory. Returns the committed departure generation.
+    pub(crate) fn mark_left_and_purge(&self) -> Result<i64, FilesError> {
         self.mark_left_inner(true)
     }
 
-    fn mark_left_inner(&self, purge_pending: bool) -> Result<(), FilesError> {
+    fn mark_left_inner(&self, purge_pending: bool) -> Result<i64, FilesError> {
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -418,7 +506,8 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        Ok(left)
     }
 
     /// The `seen` row of `entry_id`, if any.

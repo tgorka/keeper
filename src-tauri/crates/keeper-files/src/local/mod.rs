@@ -439,13 +439,13 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-/// Delete all per-domain filesystem state under `layout`.
+/// Delete all per-domain filesystem state under `layout`, preserving `.lock` files so active
+/// cross-process `flock` inodes stay stable across departures and rejoins.
 pub(crate) fn purge_layout(layout: &Layout) -> Result<(), FilesError> {
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
-    remove_tree(&layout.live_drafts_dir())?;
+    purge_live_drafts(&layout.live_drafts_dir())?;
     remove_file(&layout.queue_file)?;
-    remove_file(&layout.queue_file.with_added_extension("lock"))?;
     remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
@@ -456,12 +456,107 @@ pub(crate) fn purge_layout(layout: &Layout) -> Result<(), FilesError> {
             for item in read.flatten() {
                 let file = item.file_name();
                 let file = file.to_string_lossy();
-                if file.starts_with(&prefix) && file.ends_with(".handoff") {
+                if file.starts_with(&prefix)
+                    && (file.ends_with(".handoff")
+                        || file.ends_with(".json.tmp")
+                        || file.ends_with(".tmp"))
+                {
                     remove_file(&item.path())?;
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Remove every draft, copy, words, and temp file under `dir` while leaving `.lock` files intact
+/// so no active cross-process lock inode is unlinked. Removes `dir` if empty.
+fn purge_live_drafts(dir: &Path) -> Result<(), FilesError> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(FilesError::storage("leave", &error)),
+    };
+    let mut kept_lock = false;
+    for item in read {
+        let item = item.map_err(|error| FilesError::storage("leave", &error))?;
+        let path = item.path();
+        if path.is_dir() {
+            remove_tree(&path)?;
+        } else if path.extension().is_some_and(|ext| ext == "lock") {
+            kept_lock = true;
+        } else {
+            remove_file(&path)?;
+        }
+    }
+    if !kept_lock {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(error) => return Err(FilesError::storage("leave", &error)),
+        }
+    }
+    Ok(())
+}
+
+/// Complete the filesystem purge for departure generation `expected` under the cross-process
+/// queue/lifecycle lock, only if `purge_pending == Some(expected)`, `departures == expected`, and
+/// `left` is still set. Returns `true` if this call performed the purge, `false` if another
+/// process already completed it or moved past `expected`.
+pub(crate) fn complete_pending_purge(
+    layout: &Layout,
+    store: &LocalStore,
+    expected: i64,
+) -> Result<bool, FilesError> {
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    if store.purge_pending()? == Some(expected)
+        && store.departures()? == expected
+        && store.left()?.is_some()
+    {
+        purge_layout(layout)?;
+        store.clear_purge_pending(expected)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
+/// cross-process lifecycle lock before a rejoined domain writes or reads its queue/drafts.
+pub(crate) fn finish_rejoin(
+    layout: &Layout,
+    store: &std::sync::Arc<LocalStore>,
+) -> Result<(), FilesError> {
+    if store.purge_pending()?.is_none() && store.left()?.is_none() {
+        return Ok(());
+    }
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    let generation = if let Some(d) = store.purge_pending()? {
+        let current = store.departures()?;
+        purge_layout(layout)?;
+        store.clear_purge_pending(d)?;
+        current
+    } else if let Some(d) = store.upgrade_legacy_left_to_purge()? {
+        purge_layout(layout)?;
+        store.clear_purge_pending(d)?;
+        d
+    } else {
+        store.departures()?
+    };
+    if !store.clear_left_if_generation(generation)? && store.left()?.is_some() {
+        return Err(local(LocalRefusal::Left {
+            domain: store.domain().to_owned(),
+        }));
+    }
+    let membership = crate::Membership::now(store)?;
+    let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
+    let _ = queue.purge_stale_locked(&layout.live_drafts_dir());
+    #[cfg(feature = "module")]
+    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale(&queue);
     Ok(())
 }
 
@@ -480,9 +575,8 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
     let store = LocalStore::open(&layout.local_db, server, domain)?;
     // From here on nobody who began before writes into what is taken away now,
     // and any crash before `purge_layout` finishes is completed before rejoin.
-    store.mark_left_and_purge()?;
-    purge_layout(layout)?;
-    store.clear_purge_pending()?;
+    let generation = store.mark_left_and_purge()?;
+    let _ = complete_pending_purge(layout, &store, generation)?;
     Ok(())
 }
 
@@ -520,11 +614,7 @@ pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), Fil
         return Ok(());
     }
     let store = std::sync::Arc::new(LocalStore::open(&layout.local_db, server, domain)?);
-    if store.purge_pending()? {
-        purge_layout(layout)?;
-        store.clear_purge_pending()?;
-    }
-    let _ = store.clear_left()?;
+    finish_rejoin(layout, &store)?;
     let membership = crate::Membership::now(&store)?;
     let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
     let _ = queue.purge_stale(&layout.live_drafts_dir());

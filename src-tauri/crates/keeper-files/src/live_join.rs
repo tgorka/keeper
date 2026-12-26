@@ -185,14 +185,14 @@ impl Files {
     }
 
     /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
-    /// Later it may not: once the file is opened anew only the texts are left to compare. The
-    /// caller has the draft for itself.
+    /// Later it may not: once the file is opened anew only the texts are left to compare. Only
+    /// unlocked drafts are touched; drafts held by an active live session are skipped.
     fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
-        for (place, draft) in drafts.of_actor(entry_id, &self.source.actor) {
+        for (owned, draft) in drafts.of_actor_claimed(entry_id, &self.source.actor) {
             match less_what_arrived(self.source.replica.as_ref(), &draft) {
-                Some(None) => LiveDrafts::remove(&place),
+                Some(None) => owned.remove(),
                 Some(Some(left)) => {
-                    if let Err(error) = drafts.save(&place, &left) {
+                    if let Err(error) = drafts.save(&owned, &left) {
                         tracing::warn!(%error, "files: a live draft was not brought up to date");
                     }
                 }
@@ -239,7 +239,7 @@ impl Files {
         let drafts = LiveDrafts::of(self);
         let mut waiting = 0;
         let actor = &self.source.actor;
-        let owed = |entry_id: &str| usize::from(!drafts.of_actor(entry_id, actor).is_empty());
+        let owed = |entry_id: &str| usize::from(drafts.has_actor_draft(entry_id, actor));
         for found in drafts.all() {
             if found.actor != *actor {
                 continue;
@@ -259,21 +259,24 @@ impl Files {
                 continue;
             }
             self.note_arrivals(&drafts, &found.entry_id);
-            // As it is now that nobody else has it.
-            let left = drafts.of_actor(&found.entry_id, actor);
-            let Some((_, draft)) = left.first() else {
+            // As it is now that nobody else has it; drafts locked by an active session are skipped.
+            let left = drafts.of_actor_claimed(&found.entry_id, actor);
+            if left.is_empty() {
+                if drafts.has_actor_draft(&found.entry_id, actor) {
+                    waiting += 1;
+                }
                 continue;
-            };
+            }
             // The file is gone, and nobody opens it any more: its words come back beside it.
             let gone = |entry: keeper_files_api::rows::Entry| {
                 entry.lifecycle != keeper_files_api::rows::Lifecycle::Live
             };
             if self.entry(&found.entry_id)?.is_some_and(gone) {
-                for (place, draft) in &left {
+                for (owned, draft) in left {
                     if draft.changes_nothing() {
-                        LiveDrafts::remove(place);
+                        owned.remove();
                     } else {
-                        drafts.set_aside(place, draft)?;
+                        drafts.set_aside_owned(owned, &draft)?;
                     }
                 }
                 continue;
@@ -286,9 +289,13 @@ impl Files {
                 waiting += 1;
                 continue;
             }
+            let entry_id = left[0].1.entry_id.clone();
+            // Release per-draft locks before `join_held` claims them (we still hold `bringing`
+            // and `_alone`, so no other recoverer can race in between).
+            drop(left);
             // Also what the server took: another opening of the file may have, and then it is not
             // in it. In its own opening a draft that arrived changes nothing, and goes.
-            let (answer, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
+            let (answer, session) = self.join_held(&entry_id, None, Duration::ZERO, true);
             // A page that waits goes on from here: with the session as it is, its edits on their
             // way, or with the answer there was.
             let awaited = || bringing.waiting.load(Ordering::SeqCst) > 0;
@@ -296,7 +303,7 @@ impl Files {
                 if awaited() {
                     *held = Some(HandedOver::Answer(Box::new(answer)));
                 }
-                waiting += owed(&draft.entry_id);
+                waiting += owed(&entry_id);
                 continue;
             };
             let start = Instant::now();
@@ -314,8 +321,8 @@ impl Files {
                 *held = Some(HandedOver::Session(session));
                 continue;
             }
-            self.leave_live(&draft.entry_id, &session, Duration::ZERO);
-            waiting += owed(&draft.entry_id);
+            self.leave_live(&entry_id, &session, Duration::ZERO);
+            waiting += owed(&entry_id);
         }
         Ok(waiting + self.copies_beside())
     }

@@ -136,8 +136,31 @@ impl Pending {
     }
 }
 
-/// Exclusive cross-process file lock for serializing read-modify-write of the queue file.
-struct QueueLock(#[allow(dead_code)] Option<std::fs::File>);
+/// Exclusive cross-process file lock for serializing queue read-modify-writes and domain
+/// departure/rejoin purges. The lock file itself is never unlinked so its inode stays stable.
+pub(crate) struct QueueLock(#[allow(dead_code)] Option<std::fs::File>);
+
+/// Acquire the exclusive cross-process lifecycle lock beside `queue_file`.
+pub(crate) fn lock_queue_file(queue_file: &std::path::Path) -> Result<QueueLock, FilesError> {
+    let fail = |error: std::io::Error| FilesError::storage("queue lock", &error);
+    if let Some(dir) = queue_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(queue_file.with_added_extension("lock"))
+        .map_err(fail)?;
+    match file.lock() {
+        Ok(()) => Ok(QueueLock(Some(file))),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            tracing::warn!(%error, "files: queue lock unsupported on this volume");
+            Ok(QueueLock(None))
+        }
+        Err(error) => Err(fail(error)),
+    }
+}
 
 /// The queue's file.
 #[derive(Debug, Clone)]
@@ -163,29 +186,8 @@ impl Queue {
         self
     }
 
-    fn lock_file(&self) -> PathBuf {
-        self.file.with_added_extension("lock")
-    }
-
     fn acquire_lock(&self) -> Result<QueueLock, FilesError> {
-        let fail = |error: std::io::Error| FilesError::storage("queue lock", &error);
-        if let Some(dir) = self.file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(fail)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.lock_file())
-            .map_err(fail)?;
-        match file.lock() {
-            Ok(()) => Ok(QueueLock(Some(file))),
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
-                tracing::warn!(%error, "files: queue lock unsupported on this volume");
-                Ok(QueueLock(None))
-            }
-            Err(error) => Err(fail(error)),
-        }
+        lock_queue_file(&self.file)
     }
 
     /// Kept beside the queue, including offline, and isolated from other requests
@@ -255,6 +257,17 @@ impl Queue {
             return Ok(0);
         }
         let _lock = self.acquire_lock()?;
+        self.purge_stale_locked(drafts_dir)
+    }
+
+    /// Like [`Self::purge_stale`], when the caller already holds [`QueueLock`].
+    pub(crate) fn purge_stale_locked(
+        &self,
+        drafts_dir: &std::path::Path,
+    ) -> Result<usize, FilesError> {
+        let Some(membership) = &self.membership else {
+            return Ok(0);
+        };
         let (other_domains, newer, stale, mine) = self.partition_for(self.load_raw()?, membership);
         if stale.is_empty() {
             return Ok(0);
@@ -381,11 +394,12 @@ impl Queue {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
         }
-        let mut staging = self.file.clone().into_os_string();
-        staging.push(".tmp");
-        let staging = PathBuf::from(staging);
-        use serde::Serializer as _;
-        {
+        // Unique per write so two writers can never collide on one fixed `.tmp` pathname.
+        let staging = self
+            .file
+            .with_added_extension(format!("{}.json.tmp", ulid::Ulid::new()));
+        let write_staging = || -> Result<(), FilesError> {
+            use serde::Serializer as _;
             use std::io::{BufWriter, Write as _};
             let mut file = BufWriter::new(std::fs::File::create(&staging).map_err(fail)?);
             serde_json::Serializer::pretty(&mut file)
@@ -393,6 +407,11 @@ impl Queue {
                 .map_err(|error| FilesError::Storage(format!("queue: {error}")))?;
             file.flush().map_err(fail)?;
             file.get_ref().sync_all().map_err(fail)?;
+            Ok(())
+        };
+        if let Err(error) = write_staging() {
+            let _ = std::fs::remove_file(&staging);
+            return Err(error);
         }
         // Re-check membership with a fast read-only query right before publishing, without
         // having held a SQLite transaction across `sync_all`.
@@ -402,7 +421,10 @@ impl Queue {
                 return Err(FilesError::Storage("queue: the domain was left".into()));
             }
         }
-        std::fs::rename(&staging, &self.file).map_err(fail)?;
+        if let Err(error) = std::fs::rename(&staging, &self.file) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(fail(error));
+        }
         #[cfg(unix)]
         std::fs::File::open(
             self.file
@@ -415,12 +437,16 @@ impl Queue {
         Ok(())
     }
 
-    /// Replace the put whose request id is `request_id` with `next`
-    /// (`None` removes it), re-reading the queue inside the exclusive lock so concurrent
-    /// updates from other processes are never lost.
-    pub fn settle(&self, request_id: &str, next: Option<&Pending>) -> Result<(), FilesError> {
-        self.mutate(|all| {
-            let changed = if let Some(index) = all
+    /// Replace the put whose request id is `request_id` with `next` (`None` removes it),
+    /// re-reading the queue inside the exclusive lock so concurrent updates from other processes
+    /// are never lost.
+    ///
+    /// Returns `Ok(true)` if `request_id` was present and settled. Returns `Ok(false)` if
+    /// `request_id` was already removed or replaced by another flusher: `next` is NOT appended,
+    /// and any unused handoff created for a replacement request id is cleaned up.
+    pub fn settle(&self, request_id: &str, next: Option<&Pending>) -> Result<bool, FilesError> {
+        let settled = self.mutate(|all| {
+            if let Some(index) = all
                 .iter()
                 .position(|pending| pending.request_id == request_id)
             {
@@ -430,15 +456,19 @@ impl Queue {
                         all.remove(index);
                     }
                 }
-                true
-            } else if let Some(replacement) = next {
-                all.push(replacement.clone());
-                true
+                Ok((true, true))
             } else {
-                false
-            };
-            Ok((changed, ()))
-        })
+                Ok((false, false))
+            }
+        })?;
+        if !settled {
+            if let Some(replacement) = next {
+                if replacement.request_id != request_id {
+                    let _ = Self::release_handoff(&self.handoff(&replacement.request_id));
+                }
+            }
+        }
+        Ok(settled)
     }
 }
 
@@ -497,11 +527,11 @@ mod tests {
                             })
                             .expect("push");
                         if item == 0 {
-                            queue.settle(&req, None).expect("remove first");
+                            assert!(queue.settle(&req, None).expect("remove first"));
                         } else if item == 1 {
                             let mut updated = pending(&req, &format!("{req}.txt"));
                             updated.refused = Some("marked".to_owned());
-                            queue.settle(&req, Some(&updated)).expect("update second");
+                            assert!(queue.settle(&req, Some(&updated)).expect("update second"));
                         }
                     }
                 });
@@ -527,5 +557,137 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Blocker 6: Two concurrent flushers load the same request `R`, both construct a conflict
+    /// replacement (`R1` and `R2`), and both call `settle(R, Some(Ri))`. Exactly one wins; the
+    /// losing flusher gets `Ok(false)`, does not append a duplicate, and has its unused handoff
+    /// cleaned up.
+    #[test]
+    fn concurrent_flushers_settling_same_request_create_only_one_replacement() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("files-queue.json");
+        let base = Queue::new(file.clone());
+        let original = pending("req-orig", "doc.txt");
+        base.save(std::slice::from_ref(&original)).expect("seed");
+
+        let r1 = pending("req-copy-1", "doc (conflict 1).txt");
+        let r2 = pending("req-copy-2", "doc (conflict 2).txt");
+        let h1 = base.handoff(&r1.request_id);
+        let h2 = base.handoff(&r2.request_id);
+        std::fs::write(&h1, b"handoff-1").expect("h1");
+        std::fs::write(&h2, b"handoff-2").expect("h2");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let (won1, won2) = std::thread::scope(|scope| {
+            let f1 = file.clone();
+            let b1 = Arc::clone(&barrier);
+            let c1 = r1.clone();
+            let t1 = scope.spawn(move || {
+                let q = Queue::new(f1);
+                b1.wait();
+                q.settle("req-orig", Some(&c1)).expect("settle 1")
+            });
+            let f2 = file.clone();
+            let b2 = Arc::clone(&barrier);
+            let c2 = r2.clone();
+            let t2 = scope.spawn(move || {
+                let q = Queue::new(f2);
+                b2.wait();
+                q.settle("req-orig", Some(&c2)).expect("settle 2")
+            });
+            (t1.join().expect("t1"), t2.join().expect("t2"))
+        });
+
+        assert_ne!(won1, won2, "exactly one flusher must win settlement");
+        let loaded = base.load().expect("load");
+        assert_eq!(
+            loaded.len(),
+            1,
+            "must contain only one replacement: {loaded:?}"
+        );
+        if won1 {
+            assert_eq!(loaded[0].request_id, "req-copy-1");
+            assert!(h1.exists(), "winner handoff kept");
+            assert!(!h2.exists(), "loser unused handoff cleaned up");
+        } else {
+            assert_eq!(loaded[0].request_id, "req-copy-2");
+            assert!(h2.exists(), "winner handoff kept");
+            assert!(!h1.exists(), "loser unused handoff cleaned up");
+        }
+    }
+
+    /// Blocker 2: Interleaving queue publishes with `leave()` and `clear_left()` never races on
+    /// the lock inode or staging temp filename and never leaks pre-departure entries after rejoin.
+    #[cfg(unix)]
+    #[test]
+    fn queue_publish_interleaved_with_leave_and_rejoin_never_races_on_lock_or_tmp() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = crate::Layout::under(&dir.path().join("state"));
+        let at = "https://hq.example/";
+        let store0 = std::sync::Arc::new(
+            crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("store"),
+        );
+        let m0 = crate::Membership::now(&store0).expect("m0");
+        let q0 = Queue::new(layout.queue_file.clone()).of(m0);
+        q0.save(std::slice::from_ref(&pending("gen0-seed", "seed.txt")))
+            .expect("seed");
+        let lock_path = layout.queue_file.with_added_extension("lock");
+        let initial_ino = std::fs::metadata(&lock_path).expect("lock meta").ino();
+
+        let barrier = Arc::new(Barrier::new(3));
+        std::thread::scope(|scope| {
+            for worker in 0..2 {
+                let q = q0.clone();
+                let b = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for i in 0..10 {
+                        let entry = pending(&format!("gen0-w{worker}-{i}"), "old.txt");
+                        let _ = q.mutate(|all| {
+                            all.push(entry);
+                            Ok((true, ()))
+                        });
+                    }
+                });
+            }
+            let l = layout.clone();
+            let b = Arc::clone(&barrier);
+            scope.spawn(move || {
+                b.wait();
+                crate::local::leave(&l, at, "alpha").expect("leave");
+                crate::local::clear_left(&l, at, "alpha").expect("rejoin");
+            });
+        });
+
+        assert_eq!(
+            std::fs::metadata(&lock_path)
+                .expect("lock meta after")
+                .ino(),
+            initial_ino,
+            "queue lock inode changed during concurrent leave/rejoin"
+        );
+        let store1 = std::sync::Arc::new(
+            crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("store1"),
+        );
+        let m1 = crate::Membership::now(&store1).expect("m1");
+        assert!(m1.departures() >= 1);
+        let q1 = Queue::new(layout.queue_file.clone()).of(m1);
+        assert!(
+            q1.load().expect("load gen 1").is_empty(),
+            "gen 0 entries leaked into gen 1"
+        );
+        // No leftover `.json.tmp` staging files after concurrent mutations.
+        let leftover_tmp: Vec<_> = std::fs::read_dir(layout.queue_file.parent().expect("dir"))
+            .expect("read_dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "leftover tmp files: {leftover_tmp:?}"
+        );
     }
 }

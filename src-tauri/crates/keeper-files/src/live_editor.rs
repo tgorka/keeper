@@ -11,7 +11,6 @@
 //! payloads.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,7 +36,7 @@ use yrs::{
     StateVector, Text, Transact, UndoManager, Update,
 };
 
-use crate::live_draft::{DraftStep, LiveDraft, LiveDrafts};
+use crate::live_draft::{DraftStep, LiveDraft, LiveDrafts, OwnedDraft, SavedDraft};
 use crate::page_lines::{bounded, is_page_name, page_ops, with_arrived, without_removed};
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
@@ -1752,8 +1751,9 @@ struct Steps {
 
 /// What became of an earlier session's draft.
 enum Taken {
-    /// It is in the text, and on its way.
-    Over,
+    /// It is in the text, and on its way. `kept` is `true` only once our new verified draft is
+    /// durably on disk (or everything already arrived), so the caller may safely unlink the prior.
+    Over { kept: bool },
     /// With it the file is too large. It stays where it is.
     DoesNotFit,
     /// The ground it was written on is not known, and the file is another text now. Merged, it
@@ -1926,8 +1926,9 @@ pub struct LiveSession {
     drafts: Option<LiveDrafts>,
     /// The steps of the last draft ([`Self::steps_on_their_way`]).
     steps: Option<Steps>,
-    /// This session's draft among them, from when it is written first until everything arrived.
-    draft_place: Option<PathBuf>,
+    /// This session's exclusively locked draft among them, from when it is written first until
+    /// everything arrived or the session ends.
+    draft_place: Option<OwnedDraft>,
     /// The last draft could not be written.
     draft_failed: bool,
     owed_since: Option<Instant>,
@@ -2619,12 +2620,13 @@ impl LiveSession {
     // A page that is left, comes back, or finds its file under another roof
     // -----------------------------------------------------------------------
 
-    /// Keep unsent work in `drafts` from now on, and when `recover_prior` is true take over what
-    /// an earlier session on this file left there. Words that cannot be merged for certain are set
-    /// aside for a copy beside the file ([`crate::Files::place_copies`]).
+    /// Keep unsent work in `drafts` from now on, and when `recover_prior` is true take over any
+    /// unlocked draft an earlier session on this file left there. Active drafts locked by another
+    /// live session are skipped untouched. Words that cannot be merged for certain are set aside
+    /// for a copy beside the file ([`crate::Files::place_copies`]).
     pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts, recover_prior: bool) {
-        let mut left = if recover_prior && self.role == LiveRole::Editor {
-            drafts.of_actor(&self.entry_id, &self.source.actor)
+        let left = if recover_prior && self.role == LiveRole::Editor {
+            drafts.of_actor_claimed(&self.entry_id, &self.source.actor)
         } else {
             Vec::new()
         };
@@ -2638,24 +2640,30 @@ impl LiveSession {
         };
         let has_all = |one: &usize| (0..left.len()).all(|other| *one == other || has(*one, other));
         let goes_on = (0..left.len()).find(has_all).unwrap_or(0);
-        for (n, (place, draft)) in left.iter().enumerate() {
-            if n != goes_on && has(goes_on, n) {
-                LiveDrafts::remove(place);
-            } else if n != goes_on {
-                self.set_aside(place, draft);
+        let mut chosen = None;
+        for (n, (owned, draft)) in left.into_iter().enumerate() {
+            if n == goes_on {
+                chosen = Some((owned, draft));
+            } else if has(goes_on, n) {
+                owned.remove();
+            } else {
+                self.set_aside(owned, &draft);
             }
         }
-        if goes_on < left.len() {
-            let (place, draft) = left.swap_remove(goes_on);
-            // Keep this session's own unique draft place separate from `place` so we never
+        if let Some((owned, draft)) = chosen {
+            // Keep this session's own unique locked draft separate from `owned` so we never
             // clobber or unlink a concurrent writer's file.
             self.draft_place = None;
-            match self.take_over(&place, &draft) {
-                Taken::Over => {}
+            match self.take_over(&draft) {
+                Taken::Over { kept } => {
+                    if kept {
+                        owned.remove();
+                    }
+                }
                 Taken::DoesNotFit => self.draft_place = None,
                 Taken::Doubtful => {
                     self.draft_place = None;
-                    self.set_aside(&place, &draft);
+                    self.set_aside(owned, &draft);
                 }
             }
         }
@@ -2665,17 +2673,16 @@ impl LiveSession {
         }
     }
 
-    fn set_aside(&self, place: &Path, draft: &LiveDraft) {
-        let aside = self
-            .drafts
-            .as_ref()
-            .map_or(Ok(()), |drafts| drafts.set_aside(place, draft).map(drop));
+    fn set_aside(&self, owned: OwnedDraft, draft: &LiveDraft) {
+        let aside = self.drafts.as_ref().map_or(Ok(()), |drafts| {
+            drafts.set_aside_owned(owned, draft).map(drop)
+        });
         if let Err(error) = aside {
             tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not set aside");
         }
     }
 
-    fn take_over(&mut self, prior_place: &Path, draft: &LiveDraft) -> Taken {
+    fn take_over(&mut self, draft: &LiveDraft) -> Taken {
         let same_opening = draft.opened_at_ms == self.opened_at_ms
             && draft.opened_by_actor == self.opened_by_actor;
         if !same_opening {
@@ -2748,16 +2755,13 @@ impl LiveSession {
         self.handled_refused_commits
             .extend(draft.commits.iter().cloned());
         // From here it is a draft of this opening and of what is known of it now, on the disk
-        // under this session's own path before anything is sent. Only once our new draft is
-        // durably on disk (or everything already arrived) do we remove the prior draft file.
+        // under this session's own locked path before anything is sent. The caller removes the
+        // prior draft (while holding its lock) only when `kept` is true.
         self.draft_kept = None;
         let kept = self.keep_owed(Keep::Now);
-        if kept {
-            LiveDrafts::remove(prior_place);
-        }
         let _ = self.push(standing);
         self.keep_owed(Keep::Looking);
-        Taken::Over
+        Taken::Over { kept }
     }
 
     /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
@@ -2893,6 +2897,7 @@ impl LiveSession {
     /// with the domain.
     pub fn end(&mut self) {
         self.keep_owed(Keep::Now);
+        self.draft_place = None;
         self.closed = true;
     }
 
@@ -2957,13 +2962,21 @@ impl LiveSession {
             self.owed_since = None;
             self.draft_failed = false;
             if let Some(place) = self.draft_place.take() {
-                LiveDrafts::remove(&place);
+                place.remove();
             }
             self.draft_kept = None;
             return true;
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
-        if when != Keep::Now {
+        // When an unverified draft sits on disk (`draft_place.is_some()` and `draft_kept.is_none()`),
+        // retry validation immediately once the store becomes readable, without waiting for a new
+        // keystroke or grace window (skipping redundant passive rewrites while still unreadable).
+        let unverified_on_disk = self.draft_place.is_some() && self.draft_kept.is_none();
+        let pending_verify = unverified_on_disk && !drafts.still_unknown();
+        if when == Keep::Looking && unverified_on_disk && !pending_verify {
+            return false;
+        }
+        if when != Keep::Now && !pending_verify {
             let arriving = when != Keep::NotSent
                 && self.source.replica.state().link == LinkState::Connected
                 && since.elapsed() < OWED_GRACE;
@@ -2994,11 +3007,20 @@ impl LiveSession {
                 owed.push(commit.clone());
             }
         }
-        // Each session gets its own unique draft pathname so concurrent writers never collide.
-        let place = self
-            .draft_place
-            .take()
-            .unwrap_or_else(|| drafts.new_place(&self.entry_id));
+        // Each session gets its own unique, OS-locked draft file so concurrent writers never collide.
+        let place = match self.draft_place.take() {
+            Some(place) => place,
+            None => match drafts.claim_new_place(&self.entry_id) {
+                Ok(place) => place,
+                Err(error) => {
+                    if drafts.left() {
+                        return false;
+                    }
+                    tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not kept");
+                    return self.draft_was_not_kept();
+                }
+            },
+        };
         let text = self.doc.text();
         let draft = LiveDraft {
             entry_id: self.entry_id.clone(),
@@ -3015,17 +3037,31 @@ impl LiveSession {
             membership_unverified: false,
         };
         match drafts.save(&place, &draft) {
-            Ok(()) => {
+            Ok(SavedDraft::Verified) => {
                 self.draft_kept = Some((self.doc_version, Instant::now()));
                 self.draft_place = Some(place);
                 self.draft_failed = false;
                 true
             }
+            Ok(SavedDraft::Unverified) => {
+                // Keep retrying validation on subsequent ticks without needing a new keystroke;
+                // never treat an unverified draft as durably kept.
+                self.draft_kept = None;
+                self.draft_place = Some(place);
+                self.draft_failed = false;
+                false
+            }
             Err(error) => {
-                // One from before is still there.
-                self.draft_place = self.draft_kept.is_some().then_some(place);
                 if drafts.left() {
+                    place.remove();
+                    self.draft_kept = None;
                     return false;
+                }
+                if self.draft_kept.is_some() || place.path().exists() {
+                    // One from before is still there; keep holding its lock.
+                    self.draft_place = Some(place);
+                } else {
+                    place.remove();
                 }
                 tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not kept");
                 self.draft_was_not_kept()
@@ -4426,6 +4462,9 @@ impl LiveSession {
             self.message = None;
         }
         self.keep_owed(Keep::Looking);
+        if self.closed {
+            self.draft_place = None;
+        }
 
         LiveSyncSnapshot {
             doc_version: self.doc_version,
@@ -4719,6 +4758,7 @@ impl LiveSession {
             .set_window(&WindowBase::along(LIVE_SCOPE_VARIABLE), remaining_live_keys);
 
         self.keep_owed(Keep::Now);
+        self.draft_place = None;
         self.closed = true;
         let text = self.doc.text();
         let dirty = self.is_dirty_text(&text);

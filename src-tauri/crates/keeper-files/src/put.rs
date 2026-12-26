@@ -167,6 +167,8 @@ enum Parent {
     Ready,
     /// Its folder's change did not reach the server; it waits.
     Waiting,
+    /// Another flusher already settled this request while reviving its parent.
+    Held,
     /// The server refused bringing it back.
     Refused(String),
     /// The bytes it would keep are no longer at their source: nothing to
@@ -922,7 +924,9 @@ impl Files {
             Ok(Some(staged)) => {
                 // Historic send counters belong to the handoff, not to this replay call.
                 pending.body = PendingBody::after_stage(staged).2;
-                self.queue.settle(&pending.request_id, Some(pending))?;
+                if !self.queue.settle(&pending.request_id, Some(pending))? {
+                    return Ok(Recovered::Held);
+                }
                 Ok(Recovered::Done)
             }
             Ok(None) => Ok(Recovered::Done),
@@ -979,8 +983,11 @@ impl Files {
             {
                 let mut copy = self.conflict_copy(&pending)?;
                 copy.body = pending.body.take();
+                if !self.queue.settle(&pending.request_id, Some(&copy))? {
+                    report.held = true;
+                    return Ok(report);
+                }
                 crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
-                self.queue.settle(&pending.request_id, Some(&copy))?;
                 pending = copy;
             }
             // Asked before a folder is brought back for it: nothing is made
@@ -998,8 +1005,11 @@ impl Files {
                     }
                 }
                 if matches!(pending.body, Some(PendingBody::Source(_))) {
-                    self.queue.settle(&pending.request_id, None)?;
-                    crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                    if self.queue.settle(&pending.request_id, None)? {
+                        crate::queue::Queue::release_handoff(
+                            &self.queue.handoff(&pending.request_id),
+                        )?;
+                    }
                     report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
                     return Ok(report);
                 }
@@ -1007,12 +1017,19 @@ impl Files {
             match self.revive_parent(&mut pending)? {
                 Parent::Ready => {}
                 Parent::Waiting => return Ok(report),
+                Parent::Held => {
+                    report.held = true;
+                    return Ok(report);
+                }
                 Parent::Refused(reason) => {
                     return self.keep_refused(pending, report, reason, false);
                 }
                 Parent::Dropped(why) => {
-                    self.queue.settle(&pending.request_id, None)?;
-                    crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
+                    if self.queue.settle(&pending.request_id, None)? {
+                        crate::queue::Queue::release_handoff(
+                            &self.queue.handoff(&pending.request_id),
+                        )?;
+                    }
                     report.outcome = PutOutcome::Dropped(why);
                     return Ok(report);
                 }
@@ -1049,15 +1066,17 @@ impl Files {
                 match crate::cache::digest_file(body) {
                     Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
                     Ok(_) => {
-                        self.queue.settle(&pending.request_id, None)?;
-                        crate::queue::Queue::release_handoff(&handoff)?;
+                        if self.queue.settle(&pending.request_id, None)? {
+                            crate::queue::Queue::release_handoff(&handoff)?;
+                        }
                         report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                         return Ok(report);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        self.queue.settle(&pending.request_id, None)?;
+                        if self.queue.settle(&pending.request_id, None)? {
+                            crate::queue::Queue::release_handoff(&handoff)?;
+                        }
                         report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
-                        crate::queue::Queue::release_handoff(&handoff)?;
                         return Ok(report);
                     }
                     Err(error) => return Err(FilesError::storage("put", &error)),
@@ -1071,8 +1090,9 @@ impl Files {
                 ) {
                     Ok(stage) => {
                         if stage.upload.content_id != pending.content_id {
-                            self.queue.settle(&pending.request_id, None)?;
-                            crate::queue::Queue::release_handoff(&handoff)?;
+                            if self.queue.settle(&pending.request_id, None)? {
+                                crate::queue::Queue::release_handoff(&handoff)?;
+                            }
                             report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                             return Ok(report);
                         }
@@ -1080,7 +1100,10 @@ impl Files {
                         report.parts_sent += stage.upload.parts_sent;
                         report.parts_skipped += stage.upload.parts_skipped;
                         pending.body = PendingBody::after_stage(stage).2;
-                        self.queue.settle(&pending.request_id, Some(&pending))?;
+                        if !self.queue.settle(&pending.request_id, Some(&pending))? {
+                            report.held = true;
+                            return Ok(report);
+                        }
                     }
                     Err(error) => match StoreSays::of(error) {
                         StoreSays::Nothing => return Ok(report),
@@ -1119,11 +1142,14 @@ impl Files {
                 match result {
                     Ok(()) => {
                         pending.body = None;
-                        self.queue.settle(&pending.request_id, Some(&pending))?;
+                        if !self.queue.settle(&pending.request_id, Some(&pending))? {
+                            report.held = true;
+                            return Ok(report);
+                        }
                     }
                     Err(error) => {
                         if probe_changed {
-                            self.queue.settle(&pending.request_id, Some(&pending))?;
+                            let _ = self.queue.settle(&pending.request_id, Some(&pending))?;
                         }
                         return match StoreSays::of(error) {
                             StoreSays::Nothing => Ok(report),
@@ -1219,7 +1245,11 @@ impl Files {
                     }
                     Outcome::Conflict => {
                         let copy = self.conflict_copy(&pending)?;
-                        self.queue.settle(&pending.request_id, Some(&copy))?;
+                        if !self.queue.settle(&pending.request_id, Some(&copy))? {
+                            report.outcome = PutOutcome::Queued;
+                            report.held = true;
+                            return Ok(report);
+                        }
                         pending = copy;
                     }
                     Outcome::Proposed => {
@@ -1434,7 +1464,9 @@ impl Files {
         if let PendingOp::Create { parent_id, .. } = &mut pending.op {
             *parent_id = parent;
         }
-        self.queue.settle(&pending.request_id, Some(pending))?;
+        if !self.queue.settle(&pending.request_id, Some(pending))? {
+            return Ok(Parent::Held);
+        }
         Ok(Parent::Ready)
     }
 
@@ -1453,14 +1485,20 @@ impl Files {
     ) -> Result<PutReport, FilesError> {
         tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
         let previous = if rotate_request {
-            let refused = std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string());
-            crate::queue::Queue::release_handoff(&self.queue.handoff(&refused))?;
-            refused
+            std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string())
         } else {
             pending.request_id.clone()
         };
         pending.refused = Some(reason.clone());
-        self.queue.settle(&previous, Some(&pending))?;
+        let settled = self.queue.settle(&previous, Some(&pending))?;
+        if rotate_request && settled {
+            crate::queue::Queue::release_handoff(&self.queue.handoff(&previous))?;
+        }
+        if !settled {
+            report.outcome = PutOutcome::Queued;
+            report.held = true;
+            return Ok(report);
+        }
         report.outcome = PutOutcome::Refused { reason };
         Ok(report)
     }
