@@ -1,0 +1,288 @@
+/**
+ * What a stop by the system left of a file, as the person meets it again: beside the file, and in its
+ * editor only on their word; never in a file that others write in live, and never another person's.
+ */
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { useEditorsKey } from "@/hooks/use-turn";
+import { claimText, unclaimText } from "@/lib/close-report";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import type { ViewNode } from "@/lib/core/gen/operations";
+import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
+import { heard, lookAtTexts, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
+import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import {
+  leafEntryId,
+  RIVER_DOMAIN,
+  RIVER_IDS,
+  riverLeafText,
+  riverViewNode,
+} from "../../../dev/river-fixture";
+import { ELSEWHERE_SENTENCE } from "./kept-offer";
+import { LeafViewer } from "./leaf-viewer";
+
+const toast = vi.hoisted(() => ({ info: vi.fn(), error: vi.fn(), dismiss: vi.fn() }));
+vi.mock("sonner", () => ({ toast }));
+// Rust's word on whose a text is: this window's, unless a test says otherwise.
+vi.mock("@/lib/close-report", () => ({
+  claimText: vi.fn(async (offer: KeptTextVm) => offer),
+  unclaimText: vi.fn(async () => {}),
+}));
+vi.mock("@/lib/ipc/client", async (real) => ({
+  ...(await real<typeof import("@/lib/ipc/client")>()),
+  connectionKeep: vi.fn(async () => null),
+  connectionOrigin: vi.fn(async () => null),
+  filesReadonlyGet: vi.fn(),
+  filesReadonlyText: vi.fn(),
+  settingsPublication: vi.fn(async () => null),
+  settingsPublish: vi.fn(async () => null),
+  journeyHoldClose: vi.fn(async () => {}),
+}));
+
+const [ANA, BO] = [3, 4];
+const answer = (turn: number, texts: KeptTextVm[] = []) => setOffers({ turn, texts });
+/** What is to be told of one turn. */
+const of = (turn: number) =>
+  untold().find((told) => told.turn === turn) ?? { turn, texts: [], ended: [], refused: [] };
+// A TOML file: it opens in the text editor at once.
+const NODE = "f-2026-3";
+const ENTRY = leafEntryId(NODE);
+const FILE = riverLeafText(ENTRY) ?? "";
+const MINE = `${FILE}\n# typed before the stop\n`;
+let joined: unknown[] = [];
+
+function core(live: boolean) {
+  joined = [];
+  const client = {
+    async call(operation: string, input: unknown) {
+      if (operation === "graph.view_node") return riverViewNode(input as ViewNode);
+      if (operation === "files.live_join" && live) {
+        joined.push(input);
+        return {
+          status: "live",
+          role: "editor",
+          live_key: `alpha/${ENTRY}`,
+          text: FILE,
+          base_revision: "1",
+          dirty: false,
+          can_undo: false,
+          can_redo: false,
+          no_eligible_writer: false,
+          link_state: "connected",
+          peers: [],
+          doc_version: 1,
+          message: null,
+        };
+      }
+      throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+    },
+    watch: () => ({ started: Promise.resolve(), stop() {} }),
+    describe: () => Promise.reject(new Error("not in this test")),
+  };
+  resetCoreClientForTest(client as unknown as CoreClient);
+}
+
+const text = (more: Partial<KeptTextVm> = {}): KeptTextVm => ({
+  id: "t",
+  version: 3,
+  domain: RIVER_DOMAIN.domain,
+  entryId: ENTRY,
+  nodeId: NODE,
+  name: "jetty.toml",
+  text: MINE,
+  baseText: FILE,
+  ...more,
+});
+
+/** As a window has it: under the key of what a person writes in. */
+const Window = (props: ComponentProps<typeof LeafViewer>) => (
+  <LeafViewer key={useEditorsKey()} {...props} />
+);
+
+async function open(standalone = false) {
+  render(
+    <Window
+      domain={RIVER_DOMAIN}
+      node={{
+        id: NODE,
+        kind: "Resource",
+        title: "Jetty repairs",
+        priority: "normal",
+        link: `keeper://d/alpha/node/${NODE}`,
+      }}
+      path={[]}
+      onClose={() => {}}
+      onJump={() => {}}
+      standalone={standalone}
+      embedded={!standalone}
+    />,
+  );
+  await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+}
+const editor = () =>
+  EditorView.findFromDOM(
+    document.querySelector(".cm-content") as HTMLElement,
+  )?.state.doc.toString();
+const type = (insert: string) =>
+  EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)?.dispatch({
+    changes: { from: 0, insert },
+  });
+const offer = () => screen.queryByRole("region", { name: "Your unsaved text of this file" });
+const button = (name: string) => screen.queryByRole("button", { name });
+
+beforeEach(() => {
+  resetLeafDraftsForTest();
+  resetKeptTextsForTest();
+  core(false);
+  vi.mocked(filesReadonlyGet).mockResolvedValue({
+    name: "jetty.toml",
+    media_type: "application/toml",
+    size_bytes: 9,
+    fetched: false,
+    drive_id: null,
+  });
+  vi.mocked(filesReadonlyText).mockResolvedValue({ text: FILE, truncated: false });
+  expect(RIVER_IDS.y2026).toBeDefined();
+});
+
+it.each([
+  ["on the map", false],
+  ["in a window of its own", true],
+])("goes on with the text on the person's word alone, %s", async (_, standalone) => {
+  answer(ANA, [text()]);
+  await open(standalone);
+  await waitFor(() => expect(offer()).not.toBeNull());
+  expect(editor()).toBe(FILE);
+  expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
+  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  fireEvent.click(button("Go on with my text") as HTMLElement);
+  await waitFor(() => expect(editor()).toBe(MINE));
+  expect(offer()).toBeNull();
+  lookAtTexts();
+  // It is the same text under the same name, and the disk has it: there is nothing to tell.
+  expect(claimText).toHaveBeenCalledWith(expect.objectContaining({ id: "t", version: 3 }), ANA);
+  expect(untold()).toEqual([]);
+  act(() => type("# more\n"));
+  await waitFor(() => {
+    lookAtTexts();
+    expect(of(ANA).texts).toMatchObject([{ id: "t", version: 4, text: `# more\n${MINE}` }]);
+  });
+});
+
+it("never puts a text into a file that others write in live", async () => {
+  core(true);
+  answer(ANA, [text()]);
+  await open();
+  await waitFor(() => expect(joined).toHaveLength(1));
+  await waitFor(() => expect(offer()).toHaveTextContent("copy what you need"));
+  expect(JSON.stringify(joined)).not.toContain("typed before the stop");
+  expect(button("Go on with my text")).toBeNull();
+  expect(editor()).toBe(FILE);
+  fireEvent.click(button("Show my text") as HTMLElement);
+  expect(offer()).toHaveTextContent("typed before the stop");
+  expect(untold()).toEqual([]);
+});
+
+it("shows a text beside a file that changed since, and lets it go in two steps", async () => {
+  answer(ANA, [text({ baseText: "an older file" })]);
+  await open(true);
+  await waitFor(() => expect(offer()).toHaveTextContent("The file has changed since"));
+  expect(button("Go on with my text")).toBeNull();
+  fireEvent.click(button("Discard my text") as HTMLElement);
+  expect(untold()).toEqual([]);
+  fireEvent.click(button("Keep it") as HTMLElement);
+  fireEvent.click(button("Discard my text") as HTMLElement);
+  fireEvent.click(button("Discard for good") as HTMLElement);
+  expect(of(ANA).refused).toEqual([{ id: "t", version: 3 }]);
+  expect(offer()).toBeNull();
+});
+
+it("offers nothing where the file has every word of it", async () => {
+  answer(ANA, [text({ text: FILE })]);
+  await open(true);
+  await waitFor(() => expect(of(ANA).refused).toEqual([{ id: "t", version: 3 }]));
+  expect(offer()).toBeNull();
+});
+
+it.each([
+  ["on the map", false],
+  ["in a window of its own", true],
+])("shows the next person neither the text nor what was typed here, %s", async (_, standalone) => {
+  answer(ANA, [text()]);
+  await open(standalone);
+  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  fireEvent.click(button("Go on with my text") as HTMLElement);
+  await waitFor(() => expect(editor()).toBe(MINE));
+  act(() => type("# hers\n"));
+  await waitFor(() => expect(leafDraftsStore.getState().listDrafts()).toHaveLength(1));
+  lookAtTexts();
+  untold().map(heard);
+  act(() => type("# her last word\n"));
+
+  act(() => answer(BO));
+  // His viewer begins with the file as it is.
+  await waitFor(() => expect(editor()).toBe(FILE));
+  expect(offer()).toBeNull();
+  expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
+  // Her last word is told as hers, and nothing said that it was saved or discarded.
+  lookAtTexts();
+  const mine = { id: "t", text: `# her last word\n# hers\n${MINE}` };
+  expect(of(ANA)).toMatchObject({ texts: [mine], ended: [] });
+
+  // What he types is his, under a name of its own.
+  act(() => type("# his\n"));
+  await waitFor(() => {
+    lookAtTexts();
+    expect(of(ANA).texts).toMatchObject([mine]);
+    expect(of(BO).texts).toMatchObject([{ text: `# his\n${FILE}` }]);
+  });
+  expect(of(BO).texts[0].id).not.toBe("t");
+  // She is back, in another turn: her text waits for her, and her viewer has none of his.
+  act(() => answer(ANA + 9, [text({ version: 5, text: mine.text })]));
+  await waitFor(() => expect(editor()).toBe(FILE));
+  await waitFor(() => expect(offer()).not.toBeNull());
+});
+
+it("leaves the file as it is where another window has the text", async () => {
+  answer(ANA, [text()]);
+  await open(true);
+  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  vi.mocked(claimText).mockResolvedValueOnce(null);
+  fireEvent.click(button("Go on with my text") as HTMLElement);
+  await waitFor(() => expect(toast.info).toHaveBeenCalledWith(ELSEWHERE_SENTENCE));
+  expect(editor()).toBe(FILE);
+  expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
+});
+
+it("keeps what is typed while the text is asked for, and offers the text again", async () => {
+  answer(ANA, [text()]);
+  await open(true);
+  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  let claimed = (_: KeptTextVm) => {};
+  vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
+  fireEvent.click(button("Go on with my text") as HTMLElement);
+  act(() => type("# typed meanwhile\n"));
+  await act(async () => claimed(text()));
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  expect(editor()).toBe(`# typed meanwhile\n${FILE}`);
+});
+
+it("puts a text that was claimed in one turn into no editor of the next", async () => {
+  answer(ANA, [text()]);
+  await open();
+  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  let claimed = (_: KeptTextVm) => {};
+  vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
+  fireEvent.click(button("Go on with my text") as HTMLElement);
+  act(() => answer(BO));
+  await act(async () => claimed(text()));
+  // It goes back to where it was asked from, or nobody would be offered it again.
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  await waitFor(() => expect(editor()).toBe(FILE));
+  lookAtTexts();
+  expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
+  expect(of(BO).texts).toEqual([]);
+});

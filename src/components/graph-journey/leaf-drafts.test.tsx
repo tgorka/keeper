@@ -3,17 +3,8 @@
  * (epic-open-and-read, story 1.3 review; INV-3).
  */
 import { EditorView } from "@codemirror/view";
-import {
-  act,
-  fireEvent,
-  render,
-  renderHook,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useQuitting } from "@/hooks/use-quitting";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   filesDelete,
@@ -22,7 +13,6 @@ import {
   filesReadonlyText,
   filesRename,
   journeyOpenWindow,
-  windowUnsavedFilesSet,
 } from "@/lib/ipc/client";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
@@ -48,7 +38,6 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   connectionOrigin: vi.fn(async () => null),
   settingsPublication: vi.fn(async () => null),
   settingsPublish: vi.fn(async () => null),
-  windowUnsavedFilesSet: vi.fn(async () => {}),
 }));
 
 const testShell: JourneyShell = {
@@ -163,7 +152,6 @@ beforeEach(() => {
   resetLeafDraftsForTest();
   resetOpenFilesPrefForTest();
   primaryViewStore.getState().setView(RIVER_VIEW);
-  vi.mocked(windowUnsavedFilesSet).mockReset().mockResolvedValue(undefined);
   setupDrive();
 });
 
@@ -420,26 +408,5 @@ describe("unsaved file drafts survive view switches, second files, and external 
     fireEvent.click(within(deleteDialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(leafDraftsStore.getState().listDrafts()).toHaveLength(0);
-  });
-
-  it("reports unsaved file names to Rust for the quit guard and clears them when saved or discarded", async () => {
-    renderHook(() => useQuitting());
-
-    act(() => {
-      leafDraftsStore.getState().setDraft({
-        domain: "alpha",
-        entryId: "e-1",
-        nodeId: "n-1",
-        name: "notes.md",
-        draft: "unsaved",
-        baseText: "orig",
-      });
-    });
-    await waitFor(() => expect(windowUnsavedFilesSet).toHaveBeenLastCalledWith(["notes.md"]));
-
-    act(() => {
-      leafDraftsStore.getState().clearDraft("alpha", "e-1");
-    });
-    await waitFor(() => expect(windowUnsavedFilesSet).toHaveBeenLastCalledWith([]));
   });
 });

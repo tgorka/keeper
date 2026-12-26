@@ -9,9 +9,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { writeAllNow } from "@/lib/draft-writes";
 import type * as IpcClient from "@/lib/ipc/client";
 import type { NoteWriteVm } from "@/lib/ipc/client";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import {
   adoptBodySubscription,
   applyBodyBatch,
+  dropNoteDocument,
   editBuffer,
   openNoteDocument,
   readNoteDocument,
@@ -19,9 +21,11 @@ import {
 } from "@/lib/stores/notes-editor";
 import { saveNote, useNotesBody } from "./use-notes-body";
 
+const notesClose = vi.fn(async (_id: string, _request: unknown) => false);
 const notesSave = vi.fn<(id: string, text: string, rev: string) => Promise<NoteWriteVm>>();
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof IpcClient>()),
+  notesClose: (id: string, request: unknown) => notesClose(id, request),
   notesSave: (id: string, text: string, rev: string) => notesSave(id, text, rev),
 }));
 
@@ -85,7 +89,7 @@ describe("saveNote", () => {
   });
 });
 
-it("writes the words of a moment ago when keeper ends, and none once the note was left", () => {
+it("writes the words of a moment ago when keeper quits, and none once the note was left", () => {
   notesSave.mockResolvedValue(written("rev-2"));
   const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
   editBuffer(VAULT, NOTE, "typed just now");
@@ -96,4 +100,52 @@ it("writes the words of a moment ago when keeper ends, and none once the note wa
   notesSave.mockClear();
   writeAllNow();
   expect(notesSave).not.toHaveBeenCalled();
+});
+
+it("keeps the words that a note does not take as keeper ends, until one save takes them", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  notesSave.mockRejectedValue(new Error("no"));
+  const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
+  editBuffer(VAULT, NOTE, "the newest words");
+  await writeAllNow();
+  const words = { text: "the newest words", entryId: NOTE };
+  expect(untold()).toMatchObject([{ turn: 3, texts: [words] }]);
+  notesSave.mockResolvedValue(written("rev-2"));
+  expect(await saveNote(VAULT, NOTE)).toBe(true);
+  expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ version: 1 }] }]);
+  unmount();
+});
+
+it("keeps the words that a note does not take as its editor closes", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  notesClose.mockRejectedValueOnce(new Error("no"));
+  const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
+  // This editor is the last one over the note.
+  expect(dropNoteDocument(VAULT, NOTE)).toBeNull();
+  editBuffer(VAULT, NOTE, "typed and left");
+  unmount();
+  // They ride the close itself: no save was asked for that could have kept them.
+  await vi.waitFor(() => expect(untold()).toHaveLength(1));
+  expect(notesSave).not.toHaveBeenCalled();
+  expect(untold()).toMatchObject([{ turn: 3, texts: [{ text: "typed and left" }] }]);
+});
+
+it("keeps a failed save as the words of whoever typed them, also where the next one is here by then", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  let refuse = (_: Error) => {};
+  notesSave.mockReturnValueOnce(new Promise((_, no) => (refuse = no)));
+  notesClose.mockRejectedValueOnce(new Error("no"));
+  const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
+  editBuffer(VAULT, NOTE, "hers");
+  const written = writeAllNow();
+  // Somebody else is here before the note has answered, and her editor goes down.
+  setOffers({ turn: 4, texts: [] });
+  unmount();
+  refuse(new Error("no"));
+  await written;
+  await vi.waitFor(() => expect(untold()).toHaveLength(1));
+  expect(untold()).toMatchObject([{ turn: 3, texts: [{ text: "hers" }] }]);
 });

@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { AddAccountOverlay } from "@/components/auth/add-account-overlay";
 import { LoginScreen } from "@/components/auth/login-screen";
+import { KeptText } from "@/components/kept-text";
 import { AppShell } from "@/components/layout/app-shell";
 import { AppToaster } from "@/components/layout/app-toaster";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
@@ -12,12 +13,12 @@ import { useActiveChatReporter } from "@/hooks/use-active-chat-reporter";
 import { useAppLifecycle } from "@/hooks/use-app-lifecycle";
 import { useAutoUpdate } from "@/hooks/use-auto-update";
 import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
+import { useCloseReport } from "@/hooks/use-close-report";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
-import { useLastWords } from "@/hooks/use-last-words";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
@@ -79,8 +80,7 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
 function App() {
-  // What was typed a moment ago is written before keeper ends.
-  useLastWords();
+  useCloseReport();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
     // Retry stale disclosure only here, never before the study's synchronous network fence.
@@ -367,6 +367,7 @@ function App() {
   return (
     <>
       <AppToaster />
+      <KeptText />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
           the content gate, like the Toaster, only when reduced-tier gates open so
           closed-at-boot dialog chunks stay unmounted on desktop and before restore. */}

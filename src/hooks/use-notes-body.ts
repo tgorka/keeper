@@ -64,7 +64,8 @@ import {
   notesOpen,
   notesSave,
 } from "@/lib/ipc/client";
-import type { NotePending } from "@/lib/stores/notes-editor";
+import { keepNote, noteSaved, UNKNOWN } from "@/lib/kept-texts";
+import type { NoteDocument, NotePending } from "@/lib/stores/notes-editor";
 import {
   adoptBodySubscription,
   applyBodyBatch,
@@ -121,8 +122,17 @@ function mayDiscard(vaultId: string, noteId: string): boolean {
   return !panelsStore.getState().panels.some((panel) => sameTarget(panel.target, note));
 }
 
-/** Hand one subscription back to Rust, and follow a removal out of every panel. */
-function release(vaultId: string, noteId: string, subscriptionId: string, request: NoteReleaseReq) {
+/**
+ * Hand one subscription back to Rust, and follow a removal out of every panel. Words that ride it and that
+ * the note does not take are kept as those of the turn their buffer began in.
+ */
+function release(
+  vaultId: string,
+  noteId: string,
+  subscriptionId: string,
+  request: NoteReleaseReq,
+  { turn, edit }: Pick<NoteDocument, "turn" | "edit">,
+) {
   notesClose(subscriptionId, request)
     .then((removed) => {
       if (removed) {
@@ -135,11 +145,11 @@ function release(vaultId: string, noteId: string, subscriptionId: string, reques
     // is only logged — unless it carried unsaved words, which then never
     // reached the disk: that the person has to hear, and the toast outlives
     // the editor.
-    .catch(
-      request.text === null
-        ? logFailure("notes.release")
-        : sayFailure("notes.release", "keeper couldn't save the note."),
-    );
+    .catch((error: unknown) => {
+      if (request.text === null) return logFailure("notes.release")(error);
+      keepNote(turn, vaultId, noteId, request.text, edit);
+      sayFailure("notes.release", "keeper couldn't save the note. Its text is kept.")(error);
+    });
 }
 
 /**
@@ -216,6 +226,7 @@ async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
       written,
       await notesSave(document.subscriptionId, written, document.rev),
     );
+    noteSaved(document.turn, vaultId, noteId, document.edit);
     return true;
   } catch (error: unknown) {
     // The editor says it inline (the save bar); the log says it too (R387).
@@ -260,8 +271,18 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     await saveNote(vaultId, noteId);
   }, [vaultId, noteId]);
 
-  // keeper ends: words younger than the autosave's pause are written now.
-  useEffect(() => writesWhenAsked(save), [save]);
+  // keeper quits, or the system ends it: words younger than the autosave's pause are written now. What the
+  // note does not take is kept beside it, as the text of a file nobody saved.
+  useEffect(
+    () =>
+      writesWhenAsked(async () => {
+        await save();
+        if (vaultId === null || noteId === null) return;
+        const { dirty, text, turn, edit } = readNoteDocument(vaultId, noteId);
+        if (dirty) keepNote(turn, vaultId, noteId, text, edit);
+      }),
+    [save, vaultId, noteId],
+  );
 
   const onEdit = useCallback(
     (next: string) => {
@@ -313,11 +334,8 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
           // a new note left before its open resolved (⌘⌥N twice) must go
           // like any other.
           if (readNoteDocument(vaultId, noteId).views === 0) {
-            release(vaultId, noteId, subscriptionId, {
-              text: null,
-              baseRev: "",
-              discard: mayDiscard(vaultId, noteId),
-            });
+            const request = { text: null, baseRev: "", discard: mayDiscard(vaultId, noteId) };
+            release(vaultId, noteId, subscriptionId, request, { turn: UNKNOWN, edit: 0 });
           } else {
             notesClose(subscriptionId, null).catch(logFailure("notes.close"));
           }
@@ -342,8 +360,11 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       clearTimeout(saveTimer.current);
       saveTimer.current = undefined;
       const closed = dropNoteDocument(vaultId, noteId);
-      if (closed === null || closed.subscriptionId === null) {
-        // Another view still holds the document, or the channel never opened.
+      // Another view still holds the document.
+      if (closed === null) return;
+      if (closed.subscriptionId === null) {
+        // The channel never opened: there is nothing to give back, and no note to write in.
+        if (closed.dirty) keepNote(closed.turn, vaultId, noteId, closed.text, closed.edit);
         return;
       }
       // Switching notes — or switching vaults, which hands this hook a null
@@ -353,13 +374,14 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       // save. Unreported on purpose: by the time the release resolves this
       // document is gone, and stamping its revision onto whatever replaced it
       // would be a genuine corruption.
-      release(vaultId, noteId, closed.subscriptionId, {
+      const request = {
         text: closed.dirty ? closed.text : null,
         baseRev: closed.rev,
         // Read now, not at mount: by the time this cleanup runs the panel has
         // already moved on, folded, or gone.
         discard: mayDiscard(vaultId, noteId),
-      });
+      };
+      release(vaultId, noteId, closed.subscriptionId, request, closed);
     };
   }, [vaultId, noteId]);
 

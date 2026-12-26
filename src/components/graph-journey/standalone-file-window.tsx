@@ -6,10 +6,11 @@
 import "./river.css";
 import { Loader2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { closeThisWindow } from "@/lib/close-report";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { journeyClose, journeyOpenWindow } from "@/lib/ipc/client";
+import { journeyOpenWindow } from "@/lib/ipc/client";
 import { withoutDriveFolder } from "./atlas";
 import { LeafViewer } from "./leaf-viewer";
 import { journeyViewLink } from "./new-window";
@@ -29,7 +30,7 @@ type State =
   | { kind: "ready"; domain: DomainVm; node: GraphRiverNodeVm; path: GraphRiverNodeVm[] };
 
 const close = () => {
-  journeyClose().catch(logFailure("journey.fileWindow.close"));
+  closeThisWindow().catch(logFailure("journey.fileWindow.close"));
 };
 
 export default function StandaloneFileWindow({ focus, onTitle }: StandaloneFileWindowProps) {

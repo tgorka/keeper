@@ -1,0 +1,124 @@
+/** Per webview. Only counts and the quit question's fixed categories leave it. */
+import { useLayoutEffect, useRef } from "react";
+import type { Unsaved } from "@/lib/kept-drafts";
+import { isUntouched } from "@/lib/kept-texts";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+
+export type EditKind =
+  | "file"
+  | "page"
+  | "node"
+  | "comments"
+  | "note"
+  | "session"
+  | "thread"
+  | "message"
+  | "attachments"
+  | "transcript"
+  | "recording"
+  | "approval";
+
+const held = new Map<symbol, { key: string | symbol; kind: EditKind }>();
+const sessions = new Map<symbol, string>();
+let kept: readonly Unsaved[] = [];
+let newSession = false;
+let threads = 0;
+const listeners = new Set<() => void>();
+
+function changed() {
+  for (const listener of listeners) listener();
+}
+
+/** An editor can hold changes outside the leaf store. Use its kept key to avoid double counting. */
+export function useUnkeptFile(dirty: boolean, file?: string, kind: EditKind = "file") {
+  const id = useRef(Symbol());
+  useLayoutEffect(() => {
+    if (!dirty) return;
+    const editor = id.current;
+    held.set(editor, { key: file ?? editor, kind });
+    changed();
+    return () => {
+      held.delete(editor);
+      changed();
+    };
+  }, [dirty, file, kind]);
+}
+
+/** A composer reports on typing, including before a link takes its editor away. */
+export function useSessionDraft(key: string) {
+  const id = useRef(Symbol());
+  useLayoutEffect(() => {
+    const editor = id.current;
+    return () => {
+      if (sessions.delete(editor)) changed();
+    };
+  }, []);
+  return (dirty: boolean) => {
+    if (dirty === sessions.has(id.current)) return;
+    if (dirty) sessions.set(id.current, key);
+    else sessions.delete(id.current);
+    changed();
+  };
+}
+
+export function keptDraftsChanged(values: Iterable<Unsaved>) {
+  kept = [...values];
+  changed();
+}
+
+export function keptDrafts() {
+  return kept;
+}
+
+export function newSessionDraftChanged(dirty: boolean) {
+  if (dirty === newSession) return;
+  newSession = dirty;
+  changed();
+}
+
+export function threadDraftsChanged(count: number) {
+  if (threads === count) return;
+  threads = count;
+  changed();
+}
+
+export function editCounts() {
+  const { drafts, comments } = leafDraftsStore.getState();
+  const files = new Set<string | symbol>();
+  const unsent = new Set<string | symbol>(sessions.values());
+  const kinds = new Set<EditKind>();
+  // Only a local edit sets wroteRef in the live editor. Peer text came
+  // through the replica and does not depend on this view staying alive.
+  // One that came back from the disk and is as it was costs nothing: the disk has it.
+  for (const [key, draft] of Object.entries(drafts)) {
+    if (draft.others !== true && !isUntouched(key)) files.add(key);
+  }
+  for (const key of Object.keys(comments)) {
+    files.add(key);
+    kinds.add("comments");
+  }
+  const add = (key: string | symbol, kind: EditKind) => {
+    kinds.add(kind);
+    if (kind === "message" || kind === "attachments" || kind === "session" || kind === "approval")
+      unsent.add(key);
+    else files.add(key);
+  };
+  for (const { key, kind } of held.values()) add(key, kind);
+  for (const draft of kept) add(draft.key, draft.kind ?? "session");
+  if (newSession || sessions.size) kinds.add("session");
+  if (threads) kinds.add("thread");
+  return {
+    files: files.size,
+    drafts: unsent.size + Number(newSession) + threads,
+    kinds: [...kinds].sort(),
+  };
+}
+
+export function followEdits(listener: () => void) {
+  listeners.add(listener);
+  const stop = leafDraftsStore.subscribe(listener);
+  return () => {
+    stop();
+    listeners.delete(listener);
+  };
+}

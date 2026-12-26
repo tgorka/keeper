@@ -25,6 +25,8 @@ export interface KeptLeafDraft {
    * nobody is asked to save what is not theirs.
    */
   others?: boolean;
+  /** The turn its editor began in (`kept-texts.ts`): the text is of that turn to its end. */
+  turn?: number;
 }
 
 /** Unsaved passage comments waiting beside one drive file in this run (story 1.4, CV/AD-9). */

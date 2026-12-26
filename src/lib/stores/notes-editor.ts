@@ -72,6 +72,7 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { NoteBodyBatch, NoteNodeVm, NoteWriteVm } from "@/lib/ipc/client";
+import { turnNow } from "@/lib/kept-texts";
 
 /** Which kind of arrival raised the diff bar. */
 export type NotePendingKind = "external" | "diverged";
@@ -130,6 +131,12 @@ export interface NoteDocument {
   rev: string;
   /** The buffer: the body, and never the block. */
   text: string;
+  /**
+   * The turn a person began to change this buffer in (`kept-texts.ts`), and how often a person changed it. A save settles what
+   * was changed up to the one it was given; what is newer stays unsaved.
+   */
+  turn: number;
+  edit: number;
   /**
    * The note's frontmatter block, verbatim — fences and trailing newline
    * included — or empty when it has none.
@@ -219,6 +226,8 @@ export function documentKey(vaultId: string, noteId: string): string {
  * note that is not open.
  */
 export const EMPTY_NOTE_DOCUMENT: NoteDocument = Object.freeze({
+  turn: 0,
+  edit: 0,
   views: 0,
   generation: 0,
   subscriptionId: null,
@@ -308,7 +317,11 @@ export function openNoteDocument(vaultId: string, noteId: string): boolean {
     }));
     return false;
   }
-  const created: NoteDocument = { ...EMPTY_NOTE_DOCUMENT, views: 1, generation: nextGeneration };
+  const created: NoteDocument = {
+    ...EMPTY_NOTE_DOCUMENT,
+    views: 1,
+    generation: nextGeneration,
+  };
   nextGeneration += 1;
   notesEditorStore.setState((state) => ({
     documents: { ...state.documents, [key]: created },
@@ -446,6 +459,8 @@ export function applyBodyBatch(vaultId: string, noteId: string, batch: NoteBodyB
 export function editBuffer(vaultId: string, noteId: string, text: string): void {
   mutate(vaultId, noteId, (document) => ({
     text,
+    turn: document.edit === 0 ? turnNow() : document.turn,
+    edit: document.edit + 1,
     dirty: text !== document.base,
     pending: text === document.base ? null : document.pending,
   }));
