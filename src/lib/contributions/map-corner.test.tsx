@@ -1,9 +1,10 @@
 /** The corner of a tablet's wide map: the way to the menu, and one page for one press. */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { setMapBarSlot } from "@/lib/stores/map-bar";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import MapCorner from "./map-corner";
 
@@ -35,7 +36,7 @@ vi.mock("./offline-word", () => ({
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
-const NEW = { name: "New Keeperbook page" };
+const NEW = { name: "New page" };
 const refuse = vi.fn();
 const draw = () => render(<MapCorner drives={["alpha", "beta"]} at={AT} onRefuse={refuse} />);
 
@@ -63,9 +64,26 @@ it("has no buttons where the shell has its own bar, but the word of the servers"
 });
 
 it("asks for the word of the drives one stands in, and is silent while there is none", () => {
-  draw();
+  const { container } = draw();
   expect(seen.asked).toHaveBeenLastCalledWith(["alpha", "beta"], ["alpha"]);
-  expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  // Beside it stands what "Pen only" says of itself.
+  expect(container.querySelector(".journey-corner > [role=status]")).toBeEmptyDOMElement();
+});
+
+it("gives the new page to a tablet's bar where that stands, and no second way to the menu", async () => {
+  seen.wide = false;
+  const bar = document.createElement("div");
+  document.body.append(bar);
+  setMapBarSlot(bar);
+  const { container } = draw();
+  const button = await within(bar).findByRole("button", { name: "New page" });
+  expect(within(container).queryByRole("button")).toBeNull();
+  fireEvent.click(button);
+  expect(seen.make.mock.calls[0][0]).toBe(AT);
+  await act(async () => {});
+  act(() => setMapBarSlot(null));
+  expect(bar).toBeEmptyDOMElement();
+  bar.remove();
 });
 
 it("opens the menu, and has the focus as the map comes and once the menu closes", () => {

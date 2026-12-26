@@ -165,6 +165,9 @@ chacha20poly1305 = { workspace = true }
 # defect. Already in the tree through keeper-files; only the edge is new.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 keeper-folder = { path = "../keeper-folder" }
+# A sound played in a real web view (`src/playback_tests.rs`), registered as Tauri registers
+# keeper's addresses. In the tree through Tauri; only the edge is new.
+wry = { version = "0.55.1", default-features = false, features = ["os-webview", "protocol"] }
 
 # Desktop-only surfaces (Story 12.2, compile seam): these crates are
 # `#![cfg(not(target_os = "ios"))]`-style desktop plugins, so iOS must never link

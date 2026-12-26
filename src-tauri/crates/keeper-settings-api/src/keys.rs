@@ -1316,7 +1316,7 @@ pub const KEYS: &[KeySpec] = &[
         settable: Settable::AnyLayer,
         shape: Shape::Choice(&["journey", "inbox", "home", "agents"]),
         default: "journey",
-        summary: "Which primary view keeper starts on when the person has not moved yet on desktops (epic-open-and-read, C1-REQ-08, C1-REQ-10). Absent means the river (`journey`).",
+        summary: "Which primary view keeper starts on when the person has not moved yet, on a desktop and on a tablet (epic-open-and-read, C1-REQ-08, C1-REQ-10, D-116). A phone starts on its chats. Absent means the river (`journey`).",
         example: "\"inbox\"",
     },
     KeySpec {

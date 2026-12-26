@@ -17,6 +17,7 @@
  * `src/test/contribution-bindings.test.ts` fails on a section the registry
  * names that this table does not bind, and on a binding no section names.
  */
+
 import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
 import { CompanionSection } from "@/components/companion/companion-section";
@@ -50,6 +51,7 @@ import { SyncSection } from "@/components/settings/sync-section";
 import { TelemetrySection } from "@/components/settings/telemetry-section";
 import { TranscriptionSection } from "@/components/settings/transcription-section";
 import { VoiceSection } from "@/components/settings/voice-section";
+import { StartViewSetting } from "@/components/settings/window-launch-settings";
 import { logFailure } from "@/lib/failure";
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import {
@@ -64,6 +66,7 @@ import {
   STORE_POSTURE_NOTE,
   VOICE_NOTE,
 } from "@/lib/settings-device-notes";
+import { usePlatformStore } from "@/lib/stores/platform";
 
 /** Code of its own: the form is long, and few open it. */
 const ConnectionsSection = lazy(() =>
@@ -97,6 +100,16 @@ export interface SettingsSectionBinding {
   staysHere?: readonly DeviceNote[] | ((capabilities: CapabilitiesVm) => readonly DeviceNote[]);
 }
 
+/** On a computer it is the Background section's, which no tablet has. */
+function TabletStartView({ open }: { open: boolean }) {
+  const tablet = usePlatformStore((s) => s.tablet);
+  return tablet ? (
+    <div className="mt-4 border-border border-t pt-3 text-sm">
+      <StartViewSetting open={open} />
+    </div>
+  ) : null;
+}
+
 /** Section component id → its binding. */
 export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>> = {
   // An account is how settings arrive on a device, so setting one up is the
@@ -113,7 +126,14 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   },
   encryption: { render: () => <EncryptionSection /> },
   setup: { render: ({ onOpenChange }) => <SetupSection onOpenChange={onOpenChange} /> },
-  notifications: { render: ({ open }) => <NotificationsSection open={open} /> },
+  notifications: {
+    render: ({ open }) => (
+      <>
+        <NotificationsSection open={open} />
+        <TabletStartView open={open} />
+      </>
+    ),
+  },
   background: {
     render: ({ open }) => <BackgroundSection open={open} />,
     staysHere: (capabilities) => (capabilities.launchAtLogin ? [LAUNCH_AT_LOGIN_NOTE] : []),

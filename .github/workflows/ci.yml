@@ -5,9 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# A push to a pull request replaces its run. One on main is finished, and only the newest waits behind it: with a merge
+# every half hour the slow Mac jobs would otherwise never end there.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   crate-graph:

@@ -17,6 +17,7 @@ import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inkColor } from "@/lib/keeperbook/page-style";
+import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type {
   PageView,
@@ -69,6 +70,7 @@ import {
 } from "./page-geometry";
 import { headerRoom, PageHeader, type PageMenu } from "./page-header";
 import { PaperPanel } from "./paper-panel";
+import { PEN_ONLY, PEN_SETTINGS, PenPanel } from "./pen-panel";
 import { headerName, type Person, peopleOf } from "./people";
 import { PeoplePanel } from "./people-panel";
 import { PeoplePlaces } from "./people-places";
@@ -83,7 +85,7 @@ import {
   pictureBox,
   TroubleBox,
 } from "./pictures";
-import { PEN_ONLY, Rail, type RailPlace, railHeight, TOOL_NAMES } from "./rail";
+import { Rail, type RailPlace, railHeight, TOOL_NAMES } from "./rail";
 import { RenamePanel } from "./rename-panel";
 import {
   continuedTitle,
@@ -96,13 +98,14 @@ import {
 } from "./save-state";
 import { TextBox } from "./text-boxes";
 import { type EditedBox, TextEditor } from "./text-editor";
-import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
+import { EraserPanel, MarkerPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useCalmLabel } from "./use-calm-label";
 import { useFold } from "./use-fold";
 import { useHandSeen } from "./use-hand-seen";
 import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
 import { PressingProvider, usePress } from "./use-press";
+import { useQuietWriting } from "./use-quiet-writing";
 import { usePageDoc, useSessionState } from "./use-session";
 import { useWhose } from "./use-whose";
 import { linksIn } from "./words";
@@ -129,6 +132,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
+  /** `onClose` leads to the river map, and not to the shelf. */
+  readonly fromRiver?: boolean;
   /** Makes another page in this one's notebook. Absent where nobody may write in that, or the page lies in none. */
   onNewPage?(next: NextPage): void | Promise<void>;
   /** It is only shown: it has no tools, no paper to choose and no name to give. One that may only be read has them, disabled. */
@@ -189,7 +194,7 @@ const MENU_TITLES: Readonly<Record<PageMenu, string>> = {
   more: "More",
   contents: "Page contents",
   links: "Links",
-  pen: TOOL_NAMES.pen,
+  pen: PEN_SETTINGS,
   marker: TOOL_NAMES.marker,
   eraser: TOOL_NAMES.eraser,
   room: TOOL_NAMES.room,
@@ -239,6 +244,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const onNewPage = reading || state.notice === "role_lost" ? undefined : props.onNewPage;
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
+  useEffect(() => tools.getState().follow(account), [tools, account]);
   const held = useStore(tools);
   const { tool, preferences, fingerDraws } = held;
   const toolState = useMemo(() => toolStateOf(held), [held]);
@@ -252,6 +258,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const menuAnchor = useRef<HTMLElement | null>(null);
 
   const isMine = useWhose(root, rock, framed);
+  useQuietWriting(root, writable);
 
   const [phone] = useState(isPhone);
   const zoomIsAbove = useRef(false);
@@ -524,6 +531,14 @@ function OpenPage(props: KeeperbookPageProps) {
     [tools, tell],
   );
 
+  const switchFingerDraws = useCallback(
+    (on: boolean) => {
+      tools.getState().setFingerDraws(on);
+      tell(on ? "Finger drawing on" : "Finger drawing off");
+    },
+    [tools, tell],
+  );
+
   const chooseTool = useCallback(
     (next: ToolId, button: HTMLElement | null) => {
       doings.current += 1;
@@ -687,6 +702,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
+  const hereWords = saveState === "offline" ? lampWords(state) : null;
   // What the session has to tell comes first; the page's own waits behind it.
   const said = pageNotice(state);
   const told =
@@ -706,8 +722,8 @@ function OpenPage(props: KeeperbookPageProps) {
       : { ...found, actions: found.actions.filter(can) };
 
   useEffect(() => {
-    if (saveState === "offline") say("Offline · Saved on this device");
-  }, [saveState, say]);
+    if (hereWords !== null) say(hereWords);
+  }, [hereWords, say]);
 
   /** Runs what a button promises; when it fails, the page says so and stays as it is. */
   const attempt = async (work: () => void | Promise<void>) => {
@@ -962,9 +978,8 @@ function OpenPage(props: KeeperbookPageProps) {
       toggleTheme();
     },
     onFingerDraws: (on) => {
-      tools.getState().setFingerDraws(on);
       closeMenu();
-      tell(on ? "Finger drawing on" : "Finger drawing off");
+      switchFingerDraws(on);
     },
     onPenOnly: (on) => {
       closeMenu();
@@ -1177,6 +1192,7 @@ function OpenPage(props: KeeperbookPageProps) {
               people={people}
               menu={menu}
               onShelf={onClose === undefined ? undefined : close}
+              fromRiver={props.fromRiver}
               onMenu={openMenu}
               onUndo={() => undo(true)}
               onRedo={() => undo(false)}
@@ -1439,15 +1455,20 @@ function OpenPage(props: KeeperbookPageProps) {
                 RAIL_MENUS.has(menu) ? (railPlace === "along" ? "top" : otherSide) : undefined
               }
               fromStart={framed && menu === "rename"}
+              icon={menu === "pen" ? "pen" : undefined}
               {...menuProps}
             >
               {menu === "pen" && (
                 <PenPanel
-                  slot={preferences.pen}
-                  pen={preferences.pens[preferences.pen]}
-                  shapeHold={preferences.shapeHold}
+                  preferences={preferences}
+                  onPen={(slot) => {
+                    tools.getState().choosePen(slot);
+                    say(`Pen ${slot + 1}`);
+                  }}
                   onEdit={tools.getState().editPen}
-                  onShapeHold={(shapeHold) => tools.getState().prefer({ shapeHold })}
+                  onPrefer={tools.getState().prefer}
+                  onPenOnly={hands ? switchPenOnly : undefined}
+                  finger={{ on: fingerDraws, onChange: switchFingerDraws }}
                 />
               )}
               {menu === "marker" && <MarkerPanel />}

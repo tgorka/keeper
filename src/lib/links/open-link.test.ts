@@ -186,6 +186,7 @@ describe("openKeeperLink", () => {
       drive: "tgdrive",
       folder: "reports",
       entryId: "E1",
+      open: true,
     });
   });
 

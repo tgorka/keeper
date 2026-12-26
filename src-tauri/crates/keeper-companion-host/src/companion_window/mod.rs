@@ -372,6 +372,21 @@ impl Windows {
         else {
             return Ok(false);
         };
+        if self.board.failed() {
+            // Its page is not there any more and forgot where it was: keeper
+            // knows, and the one that comes goes there.
+            let was = {
+                let mut pairing = pairing::lock(&now.pairing);
+                let was = pairing.is_at(&now.at.borrow());
+                pairing.want(was.clone());
+                was.as_str().to_owned()
+            };
+            if !now.process.tell(ToWindow::Stand { inside: false })
+                || !now.process.tell(ToWindow::Go { url: was })
+            {
+                return Err(window_failed());
+            }
+        }
         if !now.comes(false, self.waits.ready).await {
             return Err(window_failed());
         }
@@ -648,6 +663,10 @@ impl Open {
                 pairing.want(to.clone());
                 to.as_str().to_owned()
             };
+            // Where it is to stand first: the view that is there then loads it.
+            if self.view.is_some() && !self.process.tell(ToWindow::Stand { inside }) {
+                return false;
+            }
             if !self.process.tell(ToWindow::Go { url }) {
                 return false;
             }

@@ -1,5 +1,5 @@
 {
-  "about": "Texts are lists of lines to be joined. Offsets are UTF-16 code units of the text before. In a merge `mine` is late: its change from `base` is carried over the change from `base` to `theirs`; what both put in at one place stands mine first when `map(..., true)` of CodeMirror says so. With `twins`, what both sides put in may be left standing twice, line for line: the reader counts it once; `merged` has it once. A case of `large` is a text of at least `bytes` letters made of `line`, `{i}` being the number of the line from 0; in the text after, every line with an even number is `changed`. Its splices must be exact, no more than `most`, and take no long time.",
+  "about": "Texts are lists of lines to be joined. Offsets are UTF-16 code units of the text before. In a merge `mine` is late: its change from `base` is carried over the change from `base` to `theirs`; what both put in at one place stands mine first when `map(..., true)` of CodeMirror says so. With `twins`, what both sides put in may be left standing twice, line for line: the reader counts it once; `merged` has it once. With `looks`, both sides give one box the same attributes: the core takes them once, as `merged` has it, while a window that carries its change over by CodeMirror's `map` may hold them twice until the core has answered. The reader takes both for one. A case of `large` is a text of at least `bytes` letters made of `line`, `{i}` being the number of the line from 0; in the text after, every line with an even number is `changed`. Its splices must be exact, no more than `most`, and take no long time.",
   "diffs": [
     {
       "name": "nothing changed",
@@ -963,6 +963,107 @@
         "</section>\n",
         "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
         "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "they remove a box and leave its husk while I type in it: my letters lie in the husk, in its place",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "<svg id=\"stroke0001\" class=\"s\" style=\"left:1px;top:1px\"><path d=\"m0 0 9 9\"/></svg>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one new two</div>\n",
+        "<svg id=\"stroke0001\" class=\"s\" style=\"left:1px;top:1px\"><path d=\"m0 0 9 9\"/></svg>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\"></div>\n",
+        "<svg id=\"stroke0001\" class=\"s\" style=\"left:1px;top:1px\"><path d=\"m0 0 9 9\"/></svg>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">new </div>\n",
+        "<svg id=\"stroke0001\" class=\"s\" style=\"left:1px;top:1px\"><path d=\"m0 0 9 9\"/></svg>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I make a box of a husk with letters while they type in it",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">new one</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">new one two</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "both make a box of the same husk, and each writes in it",
+      "looks": true,
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">new one</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">new one two</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "two husks of one id: I type in the second while they make a box of the first",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">two new</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<div id=\"box0000001\" class=\"u\" style=\"left:80px;top:10px;width:420px\">two new</div>\n",
         "</section>\n"
       ]
     }

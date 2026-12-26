@@ -30,9 +30,10 @@ import type { PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageTemplate } from "@/lib/keeperbook/types";
+import { mayDo, ofPage } from "@/lib/notes/one/note";
 import { cn } from "@/lib/utils";
 import { useThumbnail } from "./use-thumbnail";
-import { CONFLICT_COPY, PAGE_NOT_HERE, PAGE_STATES } from "./words";
+import { CONFLICT_COPY, PAGE_NOT_HERE, PAGE_OFFLINE, PAGE_STATES } from "./words";
 
 export interface PageTileProps {
   readonly shelf: Shelf;
@@ -176,8 +177,9 @@ export const PageTile = memo(function PageTile({
   const longPress = useLongPress();
   /** Known once the page was read for its picture. */
   const [paper, setPaper] = useState<PageTemplate | null>(null);
-  const state = PAGE_STATES[offline && page.state === "unsaved" ? "offline" : page.state];
-  const writable = page.notebook?.writable !== false && page.state !== "read_only";
+  const isHereAlone = page.state === "unsaved" || page.state === "offline";
+  const state = offline && isHereAlone ? PAGE_OFFLINE : PAGE_STATES[page.state];
+  const writable = mayDo(ofPage(page)).has("rename");
   const place = [page.notebook?.name, paper === null ? undefined : TEMPLATES[paper].name]
     .filter((part) => part !== undefined)
     .join(" · ");

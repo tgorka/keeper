@@ -582,7 +582,7 @@ impl App {
         let view = {
             use gtk::prelude::WidgetExt as _;
             use tao::platform::unix::WindowExtUnix as _;
-            let view = view::View::new(window.default_vbox()?, page)?;
+            let view = view::View::new(window.default_vbox()?, page, None)?;
             view.widget().grab_focus();
             view
         };

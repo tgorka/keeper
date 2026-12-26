@@ -107,3 +107,15 @@ it("has a new page open while the network is gone, and shows it among the others
   ).toBeInTheDocument();
   expect([...drive.files.values()].map((file) => file.id)).toEqual(["a", "n"]);
 });
+
+it("names no private note, and says how many it leaves out", async () => {
+  drive.graph = true;
+  drive.file("d", "wiki/deep/Diary.md", "# Diary");
+  drive.tags.set("d", ["private/health"]);
+  drive.tags.set("n", ["walk"]);
+  const draw = async () => null;
+  render(<KeeperbookShelf shelf={realShelf()} onOpenPage={() => {}} onLeave={null} draw={draw} />);
+  expect(await screen.findByText("Route")).toBeInTheDocument();
+  expect(screen.queryByText("Diary")).toBeNull();
+  expect(screen.getByText("1 private")).toBeInTheDocument();
+});

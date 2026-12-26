@@ -6,7 +6,7 @@ import type { DomainsState } from "@/lib/ipc/gen/DomainsState";
 import type { DomainsVm } from "@/lib/ipc/gen/DomainsVm";
 import type { HqDatabaseState } from "@/lib/ipc/gen/HqDatabaseState";
 import { OFFLINE_AFTER_MS } from "@/lib/keeperbook/session/link";
-import { offlineWord, silentOf, useOfflineWord } from "./offline-word";
+import { offlineWord, useOfflineWord } from "./offline-word";
 
 const shell = vi.hoisted(() => ({
   hear: null as null | ((status: HqStatusVm) => void),
@@ -55,19 +55,6 @@ describe("the word", () => {
     expect(word(["elsewhere"], all, [])).toBeNull();
     expect(word(["alpha", "elsewhere"], ["alpha"], [])).toBe("Offline");
     expect(word([], [], [])).toBeNull();
-  });
-
-  it("is of a server that does not answer, and of a first reading only while it never did", () => {
-    const { databases } = status({
-      a: "connected",
-      b: "offline",
-      c: "connecting",
-      d: "removed",
-      e: "noServer",
-      f: "notOpen",
-    });
-    expect(silentOf(databases, false)).toEqual(["b"]);
-    expect(silentOf(databases, true)).toEqual(["b", "c"]);
   });
 });
 

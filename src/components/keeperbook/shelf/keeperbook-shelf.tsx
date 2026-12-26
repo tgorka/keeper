@@ -13,6 +13,7 @@ import {
   ShelfFailure,
 } from "@/lib/keeperbook/shelf";
 import { type DrawThumbnail, drawThumbnail } from "@/lib/keeperbook/thumbnail";
+import { inNotebook, isPrivate, ofFile, ofPage } from "@/lib/notes/one/note";
 import { NameDialog, type NameRequest } from "./name-dialog";
 import { NoteReader } from "./note-reader";
 import { NOTE_ATTRIBUTE, OtherNotes } from "./other-notes";
@@ -22,7 +23,16 @@ import { ShelfNav } from "./shelf-nav";
 import { TrashDialog } from "./trash-dialog";
 import { useOffline } from "./use-offline";
 import { useShelf } from "./use-shelf";
-import { NO_DRIVE, NO_PAGES, refusal, SHELF_NOT_HERE, SHELF_OFFLINE, SHELF_UNREAD } from "./words";
+import {
+  NO_DRIVE,
+  NO_PAGES,
+  NO_SERVER,
+  refusal,
+  SET_SERVER,
+  SHELF_NOT_HERE,
+  SHELF_OFFLINE,
+  SHELF_UNREAD,
+} from "./words";
 
 export interface KeeperbookShelfProps {
   readonly shelf: Shelf;
@@ -38,6 +48,8 @@ export interface KeeperbookShelfProps {
   readonly onEditNote?: (note: OrdinaryNote) => void;
   /** Leads to where a drive is added to this device. */
   readonly onChooseDrive?: () => void;
+  /** Leads to where the server is set; given only while this device knows none. */
+  readonly onSetServer?: (() => void) | null;
   /** Draws a page's thumbnail; a test passes its own. */
   readonly draw?: DrawThumbnail;
 }
@@ -69,6 +81,7 @@ export function KeeperbookShelf({
   onTheme,
   onEditNote,
   onChooseDrive,
+  onSetServer = null,
   draw = drawThumbnail,
 }: KeeperbookShelfProps) {
   const themeOfWindow = useWindowTheme();
@@ -89,17 +102,16 @@ export function KeeperbookShelf({
 
   const pages = useMemo(
     () =>
-      contents?.pages.filter((page) => notebook === null || page.notebook?.id === notebook.id) ??
+      contents?.pages.filter((page) => notebook === null || inNotebook(ofPage(page), notebook)) ??
       null,
     [contents, notebook],
   );
-  const notes = useMemo(
-    () =>
-      contents?.notes.filter(
-        (note) => notebook === null || note.path.startsWith(`${notebook.path}/`),
-      ) ?? [],
-    [contents, notebook],
-  );
+  const [notes, hidden] = useMemo(() => {
+    const here = contents?.notes.map(ofFile) ?? [];
+    const lying = here.filter((one) => notebook === null || inNotebook(one, notebook));
+    const shown = lying.filter((one) => !isPrivate(one));
+    return [shown.map(({ file }) => file), lying.length - shown.length];
+  }, [contents, notebook]);
   const stop = pages?.some((page) => page.id === tabStop) ? tabStop : pages?.[0]?.id;
   const noDrive = drives !== null && drives.length === 0;
 
@@ -279,14 +291,14 @@ export function KeeperbookShelf({
           {noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>
-              <p>{NO_DRIVE}</p>
-              {onChooseDrive !== undefined && (
+              <p>{onSetServer === null ? NO_DRIVE : NO_SERVER}</p>
+              {(onSetServer !== null || onChooseDrive !== undefined) && (
                 <Button
                   variant="secondary"
                   className="h-11 rounded-sm border-0"
-                  onClick={onChooseDrive}
+                  onClick={onSetServer ?? onChooseDrive}
                 >
-                  Choose drive
+                  {onSetServer === null ? "Choose drive" : SET_SERVER}
                 </Button>
               )}
             </div>
@@ -371,6 +383,7 @@ export function KeeperbookShelf({
               <OtherNotes
                 key={notebook?.id ?? "recent"}
                 notes={notes}
+                hidden={hidden}
                 onRead={(note) => setReading(note)}
               />
             </>
