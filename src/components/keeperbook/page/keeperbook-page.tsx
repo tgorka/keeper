@@ -127,7 +127,10 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
-  onNewPage(next: NextPage): void | Promise<void>;
+  /** Makes another page in this one's notebook. Not offered without it, nor where this person may only read. */
+  onNewPage?(next: NextPage): void | Promise<void>;
+  /** It was opened to be read, and by nobody written in: it has no tools, no paper to choose and no name to give. */
+  readonly reading?: boolean;
   /**
    * Renames the page and its file if it is still called `over`, right before each is written; else answers its newer name.
    * Without it only the page's own title changes. Rejects with a `ShelfFailure`.
@@ -210,7 +213,8 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
 }
 
 function OpenPage(props: KeeperbookPageProps) {
-  const { session, notebookName, account = "device", onClose, onNewPage, className, ref } = props;
+  const { session, notebookName, account = "device", onClose, className, ref } = props;
+  const { reading = false } = props;
   const { model } = session;
   const { fileFrame } = props;
   const stand = useFileStand(fileFrame);
@@ -221,6 +225,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const doc = usePageDoc(model);
   const state = useSessionState(session);
   const save = useCalmLabel(saveLabel(state));
+  // One rule wherever New page stands: only where one may write.
+  const onNewPage = reading || state.save === "read_only" ? undefined : props.onNewPage;
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
   const held = useStore(tools);
@@ -668,10 +674,14 @@ function OpenPage(props: KeeperbookPageProps) {
   if (dismissed !== null && dismissed !== told?.kind) setDismissed(null);
 
   const found = told === null || dismissed === told.kind ? null : told;
+  const can = (action: NoticeAction) =>
+    action === "copy"
+      ? props.onSaveCopy !== undefined
+      : (action !== "new_page" && action !== "continue") || onNewPage !== undefined;
   const notice =
-    found === null || props.onSaveCopy !== undefined
+    found === null || found.actions.every(can)
       ? found
-      : { ...found, actions: found.actions.filter((action) => action !== "copy") };
+      : { ...found, actions: found.actions.filter(can) };
 
   useEffect(() => {
     if (saveState === "offline") say("Offline · Saved on this device");
@@ -691,7 +701,7 @@ function OpenPage(props: KeeperbookPageProps) {
     leave(async () => {
       // Read now: the page may have another name or paper than when this was asked for.
       const { meta } = model.doc;
-      await onNewPage({ template: meta.template, title: title(meta.title) });
+      await onNewPage?.({ template: meta.template, title: title(meta.title) });
     });
   const copy = async () => {
     commitText.current?.();
@@ -919,10 +929,12 @@ function OpenPage(props: KeeperbookPageProps) {
 
   const moreActs: MoreActs = {
     onBoard: enterBoard,
-    onNewPage: () => {
-      closeMenu();
-      void attempt(() => goOn(() => null));
-    },
+    onNewPage:
+      onNewPage &&
+      (() => {
+        closeMenu();
+        void attempt(() => goOn(() => null));
+      }),
     onTheme: () => {
       closeMenu();
       toggleTheme();
@@ -944,6 +956,8 @@ function OpenPage(props: KeeperbookPageProps) {
 
   // --- in a frame ------------------------------------------------------------------------------------------------
 
+  /** The way off the board is on the bar, for whoever only reads too. */
+  const hasRail = !reading || boardOn;
   const railNeeds = railHeight({ penOnly: preferences.penOnly, hands });
   const railPlace: RailPlace =
     rock !== null ? "rock" : onStone && (height ?? 0) < railNeeds ? "along" : "page";
@@ -953,7 +967,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const clear: Clear = {
     header,
     zoom: zoomStrip,
-    rail: railPlace === "rock" ? null : railPlace === "along" ? "bottom" : railSide,
+    rail: railPlace === "rock" || !hasRail ? null : railPlace === "along" ? "bottom" : railSide,
   };
   const clearTop = header ? 64 : 12;
   /**
@@ -1000,9 +1014,10 @@ function OpenPage(props: KeeperbookPageProps) {
       text: doc.meta.title,
       rename: writable ? (anchor) => openMenu("rename", anchor) : undefined,
     },
-    tools: { edge: railSide, label: "Writing tools" },
+    tools: hasRail ? { edge: railSide, label: "Writing tools" } : null,
     controls: [
       ...barControls({
+        reading,
         writable,
         canUndo: model.canUndo,
         canRedo: model.canRedo,
@@ -1016,6 +1031,7 @@ function OpenPage(props: KeeperbookPageProps) {
       }),
       ...moreControls({
         dark: look.dark,
+        reading,
         writable,
         fingerDraws,
         hands,
@@ -1039,7 +1055,7 @@ function OpenPage(props: KeeperbookPageProps) {
     noticeAtTop,
   ]);
 
-  const rail = (
+  const rail = hasRail && (
     <Rail
       tool={tool}
       preferences={preferences}
@@ -1136,7 +1152,7 @@ function OpenPage(props: KeeperbookPageProps) {
               onTheme={toggleTheme}
             />
           )}
-          {rock === null ? rail : createPortal(rail, rock)}
+          {rock === null ? rail : rail && createPortal(rail, rock)}
           <div
             className={cn(
               "absolute inset-0",

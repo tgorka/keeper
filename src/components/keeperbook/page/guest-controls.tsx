@@ -10,6 +10,8 @@ import { canZoom } from "./zoom-strip";
 type OpenMenu = (menu: PageMenu, button: HTMLElement) => void;
 
 export function barControls(of: {
+  /** Nobody writes on it here: nothing to take back and no paper to choose. */
+  readonly reading: boolean;
   readonly writable: boolean;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
@@ -22,7 +24,7 @@ export function barControls(of: {
   onFit(): void;
   onMenu: OpenMenu;
 }): readonly FileControl[] {
-  const { writable, percent, paper } = of;
+  const { reading, writable, percent, paper } = of;
   const history = [
     { id: "undo", label: "Undo", back: true, can: of.canUndo, keys: "Control+Z" },
     {
@@ -33,16 +35,26 @@ export function barControls(of: {
       keys: "Control+Shift+Z",
     },
   ] as const;
+  const written: readonly FileControl[] = history.map(({ id, label, back, can, keys }) => ({
+    id,
+    label,
+    keys,
+    group: "history",
+    icon: <Icon name={id} />,
+    disabled: !writable || !can,
+    run: () => of.onUndo(back),
+  }));
+  const ruling: FileControl = {
+    id: "paper",
+    label: `Paper, ${paper}`,
+    icon: <Icon name="paper" />,
+    text: paper,
+    disabled: !writable,
+    opens: "dialog",
+    run: (button) => of.onMenu("paper", button),
+  };
   return [
-    ...history.map(({ id, label, back, can, keys }) => ({
-      id,
-      label,
-      keys,
-      group: "history",
-      icon: <Icon name={id} />,
-      disabled: !writable || !can,
-      run: () => of.onUndo(back),
-    })),
+    ...(reading ? [] : written),
     ...(percent === null
       ? []
       : [
@@ -73,21 +85,14 @@ export function barControls(of: {
             run: () => of.onZoom(false),
           },
         ]),
-    {
-      id: "paper",
-      label: `Paper, ${paper}`,
-      icon: <Icon name="paper" />,
-      text: paper,
-      disabled: !writable,
-      opens: "dialog",
-      run: (button) => of.onMenu("paper", button),
-    },
+    ...(reading ? [] : [ruling]),
   ];
 }
 
 export function moreControls(
   of: MoreActs & {
     readonly dark: boolean;
+    readonly reading: boolean;
     readonly writable: boolean;
     readonly fingerDraws: boolean;
     readonly hands: boolean;
@@ -95,7 +100,7 @@ export function moreControls(
     onMenu: OpenMenu;
   },
 ): readonly FileControl[] {
-  const { preferences, writable, fingerDraws, hands } = of;
+  const { preferences, reading, writable, fingerDraws, hands, onNewPage } = of;
   const { penOnly, leftHanded, hideWhileWriting, follow } = preferences;
   const items: readonly (Omit<FileControl, "at"> | false)[] = [
     { id: "board", label: "Show as board", run: of.onBoard },
@@ -105,26 +110,27 @@ export function moreControls(
       pressed: fingerDraws,
       run: () => of.onFingerDraws(!fingerDraws),
     },
-    hands && {
-      id: "pen-only",
-      label: PEN_ONLY,
-      hint: PEN_ONLY_WORDS,
-      pressed: penOnly,
-      run: () => of.onPenOnly(!penOnly),
-    },
-    {
+    !reading &&
+      hands && {
+        id: "pen-only",
+        label: PEN_ONLY,
+        hint: PEN_ONLY_WORDS,
+        pressed: penOnly,
+        run: () => of.onPenOnly(!penOnly),
+      },
+    !reading && {
       id: "left-handed",
       label: "Left-handed",
       pressed: leftHanded,
       run: () => of.onPrefer({ leftHanded: !leftHanded }),
     },
-    {
+    !reading && {
       id: "hide-tools",
       label: "Hide tools while writing",
       pressed: hideWhileWriting,
       run: () => of.onPrefer({ hideWhileWriting: !hideWhileWriting }),
     },
-    {
+    !reading && {
       id: "no-follow",
       label: "Disable automatic scrolling",
       pressed: !follow,
@@ -137,7 +143,7 @@ export function moreControls(
       opens: "dialog",
       run: (button) => of.onMenu("contents", button),
     },
-    { id: "new-page", label: "New page", run: of.onNewPage },
+    onNewPage !== undefined && { id: "new-page", label: "New page", run: onNewPage },
   ];
   return items.flatMap((item) => (item === false ? [] : [{ ...item, at: "more" as const }]));
 }

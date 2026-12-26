@@ -256,7 +256,8 @@ it("in the frame of a file a new page is the frame's to open, once it is made an
   expect(frame.opened[0]).toMatchObject({
     ...TARGET,
     drive: "main",
-    name: "Untitled 1.page.html",
+    // A page that a test before this one left waiting on this device has the first number.
+    name: expect.stringMatching(/^Untitled \d+\.page\.html$/),
   });
   // This page stays until the frame has the other one.
   expect(frame.said?.title?.text).toBe("One");

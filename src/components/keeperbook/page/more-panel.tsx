@@ -6,7 +6,8 @@ import { PEN_ONLY, PEN_ONLY_WORDS } from "./rail";
 /** What More does by itself; the same for its panel and for a frame that has the menu. */
 export interface MoreActs {
   onBoard(): void;
-  onNewPage(): void;
+  /** Absent where this person may only read. */
+  onNewPage?: () => void;
   onTheme(): void;
   onFingerDraws(on: boolean): void;
   onPenOnly(on: boolean): void;
@@ -73,7 +74,7 @@ export function MorePanel(props: MorePanelProps) {
         onPress={() => onPrefer({ follow: !preferences.follow })}
       />
       <PanelItem label="Page contents" onPress={props.onContents} />
-      <PanelItem label="New page" onPress={props.onNewPage} />
+      {props.onNewPage && <PanelItem label="New page" onPress={props.onNewPage} />}
     </>
   );
 }

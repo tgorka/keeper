@@ -109,7 +109,7 @@ function both(base: string, mine: string, theirs: string): string {
   );
 }
 
-class FakeServer {
+export class FakeServer {
   readonly files = new Map<string, FakeFile>();
   readonly folders = new Set([""]);
   /** What was put, byte for byte, by its content: a picture is no text. */

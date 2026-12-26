@@ -50,6 +50,7 @@ export function PageView(props: PageViewProps) {
       <Page
         session={session}
         location={null}
+        reading
         onBack={props.onBack}
         onOpen={setOther}
         fileFrame={props.fileFrame}
@@ -61,6 +62,7 @@ export function PageView(props: PageViewProps) {
       <Page
         session={opening.session}
         location={location}
+        reading={other === null && props.readOnly === true}
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
         fileFrame={props.fileFrame}
@@ -108,6 +110,7 @@ function notebookOf(path: string): string | null {
 function Page({
   session,
   location,
+  reading = false,
   onBack,
   onOpen,
   fileFrame,
@@ -116,6 +119,8 @@ function Page({
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
   location: PagePlace | null;
+  /** It was opened to be read. */
+  reading?: boolean;
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
   fileFrame?: FileFrame;
@@ -190,6 +195,7 @@ function Page({
           account={account ?? undefined}
           onClose={onBack}
           fileFrame={fileFrame}
+          reading={reading}
           onHolds={onHolds}
           onNewPage={async ({ template, title }) => {
             const path = lies()?.path;
@@ -205,7 +211,7 @@ function Page({
             await show(await shelf.createPage(place, notebook, template, title ?? undefined));
           }}
           onRename={
-            place === null || at === null
+            place === null || at === null || reading
               ? undefined
               : async (title, over) => {
                   const path = lies()?.path ?? at.path;

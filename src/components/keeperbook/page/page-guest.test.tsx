@@ -204,6 +204,40 @@ describe("the writing bar", () => {
   });
 });
 
+describe("a page that is opened to be read", () => {
+  it("has no pens, no paper to choose, no name to give and no New page", () => {
+    const session = fakeSession([strokeOn(2, 100)]);
+    session.tell({ writable: false, save: "read_only" });
+    const { frame } = guest(new StandIn(), session, { reading: true });
+    expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
+    expect(frame.said?.tools).toBeNull();
+    expect(frame.said?.title?.rename).toBeUndefined();
+    expect(labels(frame, "bar")).toEqual(["Zoom out", "Fit width, 100%", "Zoom in"]);
+    expect(labels(frame, "more")).toEqual(["Show as board", "Dark paper", "Page contents"]);
+    // The paper has the whole sheet: there is no bar to begin beside.
+    expect(screen.getByTestId("surface").parentElement?.className).not.toMatch(
+      /left-|right-|bottom-/,
+    );
+  });
+
+  it("is shown as a board with the way off it", () => {
+    const session = fakeSession([]);
+    session.tell({ writable: false, save: "read_only" });
+    const { frame } = guest(new StandIn("full"), session, { reading: true });
+    act(() => frame.control("board")?.run(document.body));
+    press("Leave board");
+    expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
+  });
+
+  it("offers New page nowhere once the right to write has gone, and keeps the rest", () => {
+    const { frame, session } = guest();
+    expect(labels(frame, "more")).toContain("New page");
+    act(() => session.tell({ writable: false, save: "read_only", notice: "role_lost" }));
+    expect(labels(frame, "more")).not.toContain("New page");
+    expect(rail()).toBeInTheDocument();
+  });
+});
+
 describe("the paper beside the bar in the whole window", () => {
   const wide = (width: number) =>
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
