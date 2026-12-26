@@ -103,6 +103,23 @@ describe("a pen near the glass", () => {
     expect(penNear()).toBe(false);
   });
 
+  it("is still there when somebody else on the page takes over its events, and until it lifts", () => {
+    const presses = { buttons: 1, pressure: 0.4 };
+    says("pointerdown", presses);
+    says("lostpointercapture", presses);
+    says("gotpointercapture", presses);
+    pass(5_000);
+    expect(penNear()).toBe(true);
+    // A window that comes to the front under a pen hears no `down` of it.
+    window.dispatchEvent(new Event("blur"));
+    says("pointermove", presses);
+    pass(5_000);
+    expect(penNear()).toBe(true);
+    says("pointerup");
+    pass(360);
+    expect(penNear()).toBe(false);
+  });
+
   it("is listened for only while somebody follows it", () => {
     stop();
     says("pointermove");

@@ -80,6 +80,17 @@ describe("Pen only", () => {
     stop();
   });
 
+  it("is another window's word also where nobody here followed it when that was said", async () => {
+    const before = renderHook(() => usePenOnly("mia"));
+    expect(before.result.current).toBe(false);
+    before.unmount();
+    vi.resetModules();
+    const other = await import("./pen-only");
+    other.setPenOnly(true, "mia");
+    window.dispatchEvent(new Event("focus"));
+    expect(renderHook(() => usePenOnly("mia")).result.current).toBe(true);
+  });
+
   it("holds for as long as keeper runs where nothing can be remembered", () => {
     vi.spyOn(Document.prototype, "cookie", "set").mockImplementation(() => {});
     vi.stubGlobal("localStorage", undefined);

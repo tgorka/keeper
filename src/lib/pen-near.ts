@@ -35,10 +35,13 @@ function hear(event: PointerEvent): void {
   const { type, pointerId, buttons, pressure, relatedTarget } = event;
   // From one element to another it has gone nowhere.
   if (type === "pointerout" && relatedTarget !== null) return;
+  const presses = buttons !== 0 || pressure > 0;
+  // Its events go to somebody else on the page from now on, and it lies there as before.
+  if (type === "lostpointercapture" && presses) return;
   const comes = type === "pointerdown" || type === "pointermove";
-  if (type === "pointerdown") down = pointerId;
+  if (type === "pointerdown" || (comes && presses)) down = pointerId;
   // One that moves without touching has lifted, though nobody said so. Another pen's end is not this one's.
-  else if (pointerId === down && (!comes || (buttons === 0 && !(pressure > 0)))) down = null;
+  else if (pointerId === down) down = null;
   until = performance.now() + (comes ? HOVER_SILENCE_MS : HAND_MS);
   // Asked at every move of the pen: the timer that runs looks for itself whether its time is over.
   if (!near || timer === null || !comes) look();
@@ -51,7 +54,7 @@ function away(): void {
   look();
 }
 
-/** Where the window hears them: also the end of a pen whose events go elsewhere from then on. */
+/** What the window hears of a pen. A lost capture is the end of one that does not press any more, if no other word of it came. */
 const WORDS = [
   "pointerdown",
   "pointermove",
