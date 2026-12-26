@@ -110,7 +110,9 @@ pub async fn files_upload_run(
         return upload_relayed(domain, drive, folder, sources, collide, run_id, on_progress).await;
     }
     let id = run_id.clone();
+    let upload = crate::close_work::UPLOADS.enter();
     let ran = with_domain(domain, move |files, writes| {
+        let _upload = upload;
         let plan = files.upload_plan(writes, &drive, &folder, &sources)?;
         files.upload_run(
             plan,

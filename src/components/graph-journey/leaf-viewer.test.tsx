@@ -5,6 +5,7 @@
  * iframe, no request), PDF in the document viewer, TOML as text; a row with no file, a failed read
  * with Retry and a body that is not text; the breadcrumb from the root to the row; Esc and Back.
  */
+
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +19,7 @@ import {
   MEDIA_VIEWER_TESTID,
 } from "@/components/viewers/media-viewer";
 import { HTML_PANE_TESTID } from "@/components/viewers/raw-rendered-view";
+import { editCounts } from "@/lib/close-edits";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
 import {
@@ -453,6 +455,7 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
+    expect(editCounts().files).toBe(1);
     // The person closes the window: the page asks, and the window is still there.
     const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
     act(() => asked?.());
@@ -463,6 +466,7 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     // Nothing is held for a page that has nothing to lose, or is gone.
     unmount();
+    expect(editCounts().files).toBe(0);
     expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]);
     vi.unstubAllGlobals();
   });

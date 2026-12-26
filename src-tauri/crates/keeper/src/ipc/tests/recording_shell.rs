@@ -2836,3 +2836,34 @@ fn a_retitle_outside_the_destination_root_repoints_nothing() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn safe_to_close_waits_for_the_driver_after_the_terminal_snapshot() {
+    let recording = || crate::daemon_shell::close_facts(std::iter::empty()).recording;
+    let dir = tempfile::tempdir().expect("private folder");
+    let guard = crate::close_work::RECORDINGS.enter();
+    assert_eq!(recording(), Some(true));
+    let folder = dir
+        .path()
+        .canonicalize()
+        .expect("scratch root")
+        .join("session");
+    let mut sink = note_stub_sink(&folder, STUB_SESSION_A, Some("Weekly sync"));
+    let status = Arc::clone(&sink.status);
+    let (ended, terminal) = tokio::sync::oneshot::channel();
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    let driver = crate::ipc::spawn_driver(guard, async move {
+        drive_synthetic_session(&mut sink, 1);
+        ended.send(()).expect("terminal");
+        wait.await.expect("finish");
+    });
+    terminal.await.expect("recording ended");
+    assert!(!status_lock(&status).state.is_live());
+    assert!(folder.join("manifest.json").is_file());
+    assert_eq!(markdown_names(dir.path()).len(), 1);
+    assert_eq!(recording(), Some(true));
+    finish.send(()).expect("release");
+    driver.await.expect("driver completed");
+    assert_eq!(recording(), Some(false));
+}

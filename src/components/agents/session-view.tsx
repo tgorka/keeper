@@ -19,6 +19,7 @@ import { announcedElsewhere, announcedRejection, Composer } from "@/components/c
 import { Button } from "@/components/ui/button";
 import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useSessionDraft } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { formatMessageTime } from "@/lib/format-time";
 import {
@@ -97,6 +98,7 @@ export function SessionView({
   const { database, sessionId } = target;
   const draftKey = JSON.stringify(["session", database, sessionId]);
   const written = useRef("");
+  const reportDraft = useSessionDraft(draftKey);
   // While one is on its way it is not unsaved: had again, it could be sent twice.
   const sending = useRef(0);
   const whileSending = async <T,>(send: Promise<T>): Promise<T> => {
@@ -113,7 +115,11 @@ export function SessionView({
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
   useEffect(() => {
     const kept = takeDraft(draftKey);
-    if (kept !== null) stores.composer.getState().restore(database, sessionId, kept.text);
+    if (kept !== null) {
+      written.current = kept.text;
+      reportDraft(kept.text !== "");
+      stores.composer.getState().restore(database, sessionId, kept.text);
+    }
   }, []);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
   // session answers it: with drives the menu opens; without (the role or the agent's profile
@@ -768,6 +774,7 @@ export function SessionView({
                 disabled={!vm?.complete}
                 onDraftChange={(body) => {
                   written.current = body;
+                  reportDraft(body !== "");
                 }}
                 // A session's files carry the words as their caption, so none ever follow.
                 onSendAttachments={(files, caption) => whileSending(attach(files, caption))}

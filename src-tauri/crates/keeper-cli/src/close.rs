@@ -45,7 +45,7 @@ pub(crate) fn print(printer: &Printer, answer: Option<Value>) -> u8 {
     let report = answer
         .and_then(|value| serde_json::from_value::<SafeToCloseVm>(value).ok())
         .and_then(|vm| {
-            let checked = SafeToCloseVm::new(vm.blocks, vm.waits);
+            let checked = SafeToCloseVm::new(vm.blocks, vm.waits, vm.waiting_uploads);
             (checked.status == vm.status).then_some(checked)
         })
         .unwrap_or_default();
@@ -71,11 +71,14 @@ fn human(report: &SafeToCloseVm) -> String {
     let mut lines = vec![
         status.to_owned(),
         format!(
-            "Blocks closing if active — recording {}, device fetch {}, unsaved files {}.",
+            "Blocks closing if active — recording {}, device fetch {}, transcription {}, unsaved files {}, unsaved drafts {}.",
             fact(b.recording),
             fact(b.device_fetch),
-            fact(b.unsaved_files)
+            fact(b.transcription),
+            fact(b.unsaved_files),
+            fact(b.unsaved_drafts)
         ),
+        format!("Waiting uploads {}. Check unfinished transfers after restarting.", fact(report.waiting_uploads)),
         "Waiting changes survive a restart.".to_owned(),
     ];
     match &report.waits {

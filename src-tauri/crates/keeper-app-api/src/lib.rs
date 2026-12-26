@@ -188,13 +188,15 @@ pub struct AppHomeVm {
     pub unused_documents: u32,
 }
 
-/// Only these three facts can block closing keeper.
+/// Work in memory, or work that closing keeper interrupts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CloseBlockers {
     pub recording: Option<bool>,
     pub device_fetch: Option<bool>,
     pub unsaved_files: Option<u32>,
+    pub unsaved_drafts: Option<u32>,
+    pub transcription: Option<bool>,
 }
 
 /// Durable work for one anonymous domain. Counts can overlap.
@@ -225,27 +227,31 @@ pub struct SafeToCloseVm {
     pub status: CloseStatus,
     pub blocks: CloseBlockers,
     pub waits: Option<Vec<WaitingChanges>>,
+    /// Files pane uploads in progress, across all domains.
+    pub waiting_uploads: Option<u32>,
 }
 
 impl SafeToCloseVm {
     #[must_use]
-    pub fn new(blocks: CloseBlockers, waits: Option<Vec<WaitingChanges>>) -> Self {
-        let known = waits.as_ref().is_some_and(|domains| {
-            domains.iter().all(|d| {
-                [d.files, d.graph, d.jobs, d.outbox, d.live_drafts]
-                    .iter()
-                    .all(Option::is_some)
-            })
-        });
-        let status = match (blocks.recording, blocks.device_fetch, blocks.unsaved_files) {
-            (Some(true), _, _) | (_, Some(true), _) | (_, _, Some(1..)) => CloseStatus::Blocked,
-            (Some(false), Some(false), Some(0)) if known => CloseStatus::Safe,
-            _ => CloseStatus::Unknown,
+    pub fn new(
+        blocks: CloseBlockers,
+        waits: Option<Vec<WaitingChanges>>,
+        waiting_uploads: Option<u32>,
+    ) -> Self {
+        let activity = [blocks.recording, blocks.device_fetch, blocks.transcription];
+        let edits = [blocks.unsaved_files, blocks.unsaved_drafts];
+        let status = if activity.contains(&Some(true)) || edits.iter().flatten().any(|&n| n > 0) {
+            CloseStatus::Blocked
+        } else if activity.contains(&None) || edits.contains(&None) {
+            CloseStatus::Unknown
+        } else {
+            CloseStatus::Safe
         };
         Self {
             status,
             blocks,
             waits,
+            waiting_uploads,
         }
     }
 }
@@ -308,7 +314,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
     ),
     op(
         SAFE_TO_CLOSE,
-        "whether keeper can close now and what survives a restart (exit 0 safe, 1 blocked, 3 unknown)",
+        "whether keeper can close now (exit 0 safe, 1 blocked, 3 unknown). Requires the local socket. Waiting changes do not block closing",
         &["app", "safe-to-close"],
         schema::<SafeToCloseVm>,
     ),

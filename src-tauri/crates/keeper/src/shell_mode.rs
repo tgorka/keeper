@@ -360,7 +360,7 @@ struct Window {
 
 impl RelayHost for Window {
     fn close_facts(&self) -> keeper_daemon::shell::WindowFacts {
-        crate::daemon_shell::close_facts(&self.app)
+        crate::daemon_shell::window_facts(&self.app)
     }
 
     fn relayed_call(

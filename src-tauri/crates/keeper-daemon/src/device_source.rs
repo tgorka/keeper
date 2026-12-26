@@ -743,7 +743,7 @@ pub async fn seen(kind: DeviceWarningKind, at_ms: i64) -> Option<String> {
 impl DeviceSource {
     #[must_use]
     pub(crate) fn fetching(&self) -> bool {
-        self.one.try_lock().is_err()
+        lock(&self.running).is_some()
     }
 
     #[must_use]

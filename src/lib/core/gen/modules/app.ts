@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/app.json` these types were generated from. */
-export const MODULE_DIGEST = "ef61cc627826d886b3e725b2072dcb199d9c2ce6c86f4aa8b0d0ac0997c6cfa3";
+export const MODULE_DIGEST = "fef32e3c2bd45ea40c0db2404ffeef81b58786d1c6a21fd0d02eb01e12cca3d9";
 
 export type AppCapabilitiesVm = {
   operations: Array<OperationAvailabilityVm>;
@@ -70,11 +70,13 @@ export type AppHomeVm = {
 export type AppNoInput = Record<string, never>;
 
 /**
- * Only these three facts can block closing keeper.
+ * Work in memory, or work that closing keeper interrupts.
  */
 export type CloseBlockers = {
   device_fetch?: boolean | null;
   recording?: boolean | null;
+  transcription?: boolean | null;
+  unsaved_drafts?: number | null;
   unsaved_files?: number | null;
 };
 
@@ -126,6 +128,10 @@ export type OperationAvailabilityVm = {
 export type SafeToCloseVm = {
   blocks: CloseBlockers;
   status: CloseStatus;
+  /**
+   * Files pane uploads in progress, across all domains.
+   */
+  waiting_uploads?: number | null;
   waits?: Array<WaitingChanges> | null;
 };
 

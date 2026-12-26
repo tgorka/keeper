@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionView } from "@/components/agents/session-view";
 import { FILE_READ_TIMEOUT_MS } from "@/components/chat/composer";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { editCounts } from "@/lib/close-edits";
 import type * as Ipc from "@/lib/ipc/client";
 import type { AgentChildSessionVm, AgentSessionViewVm } from "@/lib/ipc/client";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
@@ -161,12 +162,15 @@ it("has the message being written again when a link took the person away", async
   const message = () => screen.getByRole("textbox", { name: "Message" });
   const { unmount } = await draw();
   fireEvent.change(message(), { target: { value: "Look at the tide tables, then" } });
+  expect(editCounts().drafts).toBe(1);
   leaveKeepingDrafts(unmount);
+  expect(editCounts().drafts).toBe(1);
   const back = await draw();
   expect(message()).toHaveValue("Look at the tide tables, then");
   // Sent, there is nothing to have again.
   fireEvent.keyDown(message(), { key: "Enter" });
   await waitFor(() => expect(message()).toHaveValue(""));
+  expect(editCounts().drafts).toBe(0);
   leaveKeepingDrafts(back.unmount);
   await draw();
   expect(message()).toHaveValue("");

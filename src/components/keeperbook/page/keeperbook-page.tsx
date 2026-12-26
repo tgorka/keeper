@@ -14,6 +14,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inkColor } from "@/lib/keeperbook/page-style";
@@ -471,6 +472,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
   const unkept = state.notice === "device_failed" || pending.length > 0;
+  useUnkeptFile(unkept);
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);

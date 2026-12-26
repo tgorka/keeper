@@ -12,6 +12,7 @@ command_domain! {
         window_show_ipc::window_show_listen,
         journey_window::journey_open_window,
         journey_window::journey_hold_close,
+        close_work::window_report_edits,
         journey_window::journey_close,
         companion_ipc::companion_open,
         pinned_companion::companion_pinned_get,

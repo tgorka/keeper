@@ -1490,7 +1490,9 @@ pub async fn recording_start(
     // block names the session itself, from the webview, once this answers.
     note: Option<keeper_recordings::recording::LinkedNote>,
 ) -> Result<RecordingStatusVm, IpcError> {
+    let busy = crate::close_work::RECORDINGS.enter();
     let start = SessionStart {
+        busy,
         target,
         system_audio,
         microphone_enabled,
@@ -1514,6 +1516,7 @@ pub async fn recording_start(
 /// What one start asks for: [`recording_start`]'s arguments, and what only an audio
 /// recording into a chosen drive says (`recording_audio.rs`).
 pub(crate) struct SessionStart {
+    pub busy: crate::close_work::Busy,
     pub target: Option<RecordingTargetVm>,
     pub system_audio: Option<bool>,
     pub microphone_enabled: Option<bool>,
@@ -1534,6 +1537,18 @@ pub(crate) struct SessionStart {
     pub pause: Option<PauseControl>,
 }
 
+/// The terminal snapshot precedes the manifest and note writes. Keep the
+/// start's guard until the driver finishes, including on cancellation.
+pub(crate) fn spawn_driver(
+    busy: crate::close_work::Busy,
+    driver: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        driver.await;
+        drop(busy);
+    })
+}
+
 /// The whole start, for whichever recorder records it ([`recording_start`]'s contract).
 pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     app: tauri::AppHandle,
@@ -1543,6 +1558,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     recorder: Arc<R>,
 ) -> Result<RecordingStatusVm, IpcError> {
     let SessionStart {
+        busy,
         target,
         system_audio,
         microphone_enabled,
@@ -1953,7 +1969,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     let task_clock = clock.clone();
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
-    let driver = tauri::async_runtime::spawn(async move {
+    let driver = spawn_driver(busy, async move {
         // Fold sidecar events through the platform-free machine into the shared
         // snapshot as they arrive (live — unlike `drive_session`'s buffered
         // replay), and hand every closed segment to the destination profile.

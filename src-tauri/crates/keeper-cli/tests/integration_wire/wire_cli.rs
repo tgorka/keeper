@@ -1304,12 +1304,31 @@ async fn safe_to_close_reports_each_exit_and_never_claims_a_stopped_state() {
     assert_eq!(
         doc(&out),
         json!({"status":"unknown",
-        "blocks":{"recording":null,"device_fetch":null,"unsaved_files":null}, "waits":null})
+        "blocks":{"recording":null,"device_fetch":null,"unsaved_files":null,"unsaved_drafts":null,"transcription":null}, "waits":null, "waiting_uploads":null})
     );
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    // These files survive a stop. Probing them could race a new window.
+    let service = DataLock::acquire(dir.path(), "service").unwrap();
+    // The service holds its lock but the socket is switched off.
+    let disabled = check().await;
+    assert_eq!((disabled.0, disabled.1), (Some(3), out));
+    drop(service);
+    drop(DataLock::acquire_shell(dir.path(), "window").unwrap());
+    assert_eq!(check().await.0, Some(3));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("shell.lock")).unwrap(),
+        "window\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("keeper.lock")).unwrap(),
+        "service\n"
+    );
     let (code, help, _) = run(cli(&["app", "safe-to-close", "--state", &state, "--help"])).await;
     assert_eq!(code, Some(0));
-    assert!(help.contains("1 blocked"), "{help}");
+    assert!(
+        help.contains("1 blocked") && help.contains("transcription") && help.contains("uploads"),
+        "{help}"
+    );
 
     let waiting = WaitingChanges {
         files: Some(2),
@@ -1322,10 +1341,13 @@ async fn safe_to_close_reports_each_exit_and_never_claims_a_stopped_state() {
         recording: Some(false),
         device_fetch: Some(false),
         unsaved_files: Some(0),
+        unsaved_drafts: Some(0),
+        transcription: Some(false),
     };
     let answer = Arc::new(std::sync::Mutex::new(SafeToCloseVm::new(
         quiet.clone(),
         Some(vec![waiting.clone()]),
+        Some(1),
     )));
     let current = Arc::clone(&answer);
     let app = keeper_runtime::desktop_app_module(
@@ -1341,16 +1363,26 @@ async fn safe_to_close_reports_each_exit_and_never_claims_a_stopped_state() {
     assert_eq!(
         doc(&out),
         json!({"status":"safe",
-        "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+        "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,"unsaved_drafts":0,"transcription":false},"waiting_uploads":1,
         "waits":[{"files":2,"graph":3,"jobs":4,"outbox":5,"live_drafts":6}]})
     );
     let (code, human, _) = run(cli(&["app", "safe-to-close", "--state", &state])).await;
     assert_eq!(code, Some(0));
     assert!(
-        human.contains("Safe to close.") && human.contains("live drafts 6"),
+        human.contains("Safe to close.")
+            && human.contains("live drafts 6")
+            && human.contains("Waiting uploads 1"),
         "{human}"
     );
     for blocks in [
+        CloseBlockers {
+            transcription: Some(true),
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            unsaved_drafts: Some(1),
+            ..quiet.clone()
+        },
         CloseBlockers {
             recording: Some(true),
             ..quiet.clone()
@@ -1364,19 +1396,49 @@ async fn safe_to_close_reports_each_exit_and_never_claims_a_stopped_state() {
             ..Default::default()
         },
     ] {
-        *answer.lock().unwrap() = SafeToCloseVm::new(blocks, Some(vec![waiting.clone()]));
+        *answer.lock().unwrap() = SafeToCloseVm::new(blocks, Some(vec![waiting.clone()]), None);
         let (code, out, _) = check().await;
         assert_eq!(code, Some(1), "{out}");
         assert_eq!(doc(&out)["status"], "blocked");
     }
-    *answer.lock().unwrap() =
-        SafeToCloseVm::new(quiet, Some(vec![waiting, WaitingChanges::default()]));
+    *answer.lock().unwrap() = SafeToCloseVm::new(
+        quiet.clone(),
+        Some(vec![waiting, WaitingChanges::default()]),
+        None,
+    );
     let (code, out, _) = check().await;
-    assert_eq!(code, Some(3));
+    assert_eq!(code, Some(0));
     assert_eq!(
         doc(&out)["waits"][1],
         json!({"files":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null})
     );
+    *answer.lock().unwrap() = SafeToCloseVm::new(quiet.clone(), None, None);
+    assert_eq!(check().await.0, Some(0));
+    for partial in [
+        CloseBlockers {
+            transcription: None,
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            unsaved_drafts: None,
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            unsaved_files: None,
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            recording: None,
+            ..quiet.clone()
+        },
+        CloseBlockers {
+            device_fetch: None,
+            ..quiet
+        },
+    ] {
+        *answer.lock().unwrap() = SafeToCloseVm::new(partial, Some(vec![]), Some(0));
+        assert_eq!(check().await.0, Some(3));
+    }
     listening.server.stop().await;
 }
 

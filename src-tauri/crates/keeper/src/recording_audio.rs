@@ -162,11 +162,13 @@ pub async fn recording_audio_start(
     telemetry: State<'_, Arc<Telemetry>>,
     start: RecordingAudioStartVm,
 ) -> Result<RecordingStatusVm, IpcError> {
+    let busy = crate::close_work::RECORDINGS.enter();
     let profile_id = start.profile_id.clone();
     let destination = ipc::off_async_runtime(move || drive_destination(&profile_id))
         .await?
         .ok_or_else(|| refused("That drive is not on this device now. Choose another one."))?;
     let session = SessionStart {
+        busy,
         target: Some(RecordingTargetVm::AudioOnly),
         system_audio: Some(start.system_audio),
         microphone_enabled: Some(true),
@@ -636,6 +638,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn nothing_asked() -> SessionStart {
         SessionStart {
+            busy: crate::close_work::RECORDINGS.enter(),
             target: Some(RecordingTargetVm::AudioOnly),
             system_audio: None,
             microphone_enabled: Some(true),

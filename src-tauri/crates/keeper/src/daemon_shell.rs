@@ -10,13 +10,21 @@ use keeper_core_adapter::notes::NotesVaults;
 use keeper_files::Files;
 use keeper_hq_client::Hq;
 
-pub(crate) fn close_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
+pub(crate) fn window_facts(app: &tauri::AppHandle) -> keeper_daemon::shell::WindowFacts {
     use tauri::Manager as _;
+    close_facts(app.webview_windows().keys().map(String::as_str))
+}
+
+pub(crate) fn close_facts<'a>(
+    labels: impl Iterator<Item = &'a str>,
+) -> keeper_daemon::shell::WindowFacts {
+    let edits = crate::close_work::totals(labels);
     keeper_daemon::shell::WindowFacts {
-        recording: app
-            .try_state::<crate::ipc::AppState>()
-            .map(|state| crate::ipc::is_recording(&state)),
-        unsaved_files: crate::window_launch::unsaved_file_count(),
+        recording: Some(crate::close_work::RECORDINGS.count() != 0),
+        transcription: Some(crate::transcribe_ipc::requested()),
+        unsaved_files: edits.map(|(files, _)| files),
+        unsaved_drafts: edits.map(|(_, drafts)| drafts),
+        waiting_uploads: u32::try_from(crate::close_work::UPLOADS.count()).ok(),
     }
 }
 
@@ -67,7 +75,7 @@ impl keeper_daemon::Shell for ShellPorts {
 
     fn close_facts(&self) -> keeper_daemon::shell::WindowFacts {
         crate::module_ports::app()
-            .map(close_facts)
+            .map(window_facts)
             .unwrap_or_default()
     }
 

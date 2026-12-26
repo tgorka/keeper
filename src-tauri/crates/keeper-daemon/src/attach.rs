@@ -99,7 +99,7 @@ pub trait RelayHost: Send + Sync + 'static {
         operation: String,
         input: Value,
     ) -> BoxStream<'static, Reply>;
-    /// Read the quit prompt's inputs, without showing or focusing a window.
+    /// Read the window's close facts, without showing or focusing a window.
     fn close_facts(&self) -> crate::shell::WindowFacts {
         crate::shell::WindowFacts::default()
     }
@@ -672,7 +672,12 @@ fn received(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, bytes: &[u8]) {
             }
         }
         Some("close_facts") => {
-            inner.send(&json!({"type": "reply", "call_id": call_id, "output": host.close_facts()}));
+            let host = Arc::clone(host);
+            let inner = Arc::clone(inner);
+            tokio::task::spawn_blocking(move || {
+                let facts = host.close_facts();
+                inner.send(&json!({"type": "reply", "call_id": call_id, "output": facts}));
+            });
         }
         Some("open_window") => {
             let link = frame.get("link").and_then(Value::as_str).map(str::to_owned);

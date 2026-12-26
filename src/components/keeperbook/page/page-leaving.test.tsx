@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import { KeeperbookPage, type PageHandle } from "./index";
 import * as pictures from "./pictures";
 import { type FakeSession, fakeSession, strokeOn, textOn } from "./test/fake-session";
@@ -71,8 +72,10 @@ describe("a button that is held down", () => {
     fireEvent.pointerDown(keep);
     fail(session);
     expect(screen.getByRole("alert")).toHaveTextContent(FAILED);
+    expect(editCounts().files).toBe(1);
     expect(keep).toBeInTheDocument();
     act(() => session.tell({ save: "saved", notice: null }));
+    expect(editCounts().files).toBe(0);
     expect(screen.queryByText(FAILED)).toBeNull();
     expect(keep).toBeInTheDocument();
   });

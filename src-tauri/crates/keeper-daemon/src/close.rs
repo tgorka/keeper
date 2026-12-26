@@ -8,7 +8,7 @@ use keeper_hq_client::{databases, DomainQueues, Hq};
 
 #[derive(Clone)]
 pub(crate) enum Window {
-    Attached(crate::shell::ShellLink),
+    Attached(crate::headless::CloseWindow),
     Embedded(Arc<dyn crate::Shell>),
 }
 
@@ -30,15 +30,24 @@ pub(crate) fn provider(hq: Option<Arc<Hq>>, window: Window) -> keeper_runtime::C
             .ok()
             .flatten();
             let facts = match window {
-                Window::Attached(link) => link.close_facts().await,
-                Window::Embedded(shell) => shell.close_facts(),
+                Window::Attached(window) => window.facts().await,
+                Window::Embedded(shell) => tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || shell.close_facts()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
             };
             let blocks = CloseBlockers {
                 recording: facts.recording,
+                transcription: facts.transcription,
+                unsaved_drafts: facts.unsaved_drafts,
                 unsaved_files: facts.unsaved_files,
                 device_fetch: crate::device_source::here().map(|source| source.fetching()),
             };
-            SafeToCloseVm::new(blocks, waits)
+            SafeToCloseVm::new(blocks, waits, facts.waiting_uploads)
         })
     })
 }

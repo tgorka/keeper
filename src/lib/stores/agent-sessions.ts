@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { newSessionDraftChanged } from "@/lib/close-edits";
 import { logFailure } from "@/lib/failure";
 import {
   type AgentDefaultSessionVm,
@@ -187,7 +188,10 @@ export const agentSessionsStore = createStore<AgentSessionsState>()((set) => ({
     });
   },
   startNew: () => set({ selected: null, gone: null, newSession: null, creating: true }),
-  keepNewDraft: (newDraft) => set({ newDraft }),
+  keepNewDraft: (newDraft) => {
+    set({ newDraft });
+    newSessionDraftChanged(newDraft !== null);
+  },
 }));
 
 export function useAgentSessionsStore<T>(selector: (state: AgentSessionsState) => T): T {

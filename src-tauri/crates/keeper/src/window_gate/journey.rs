@@ -8,6 +8,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "core_describe",
     "journey_open_window",
     "journey_hold_close",
+    "window_report_edits",
     "journey_close",
     "companion_open",
     "companion_open_pinned",

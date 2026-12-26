@@ -3877,6 +3877,10 @@ export async function windowUnsavedFilesSet(names: string[]): Promise<void> {
   await invoke<void>("window_unsaved_files_set", { names });
 }
 
+export async function windowReportEdits(files: number, drafts: number): Promise<void> {
+  await invoke<void>("window_report_edits", { files, drafts });
+}
+
 /**
  * Read whether launch-at-login is enabled (Story 10.3, FR-53, AD-25). The autostart
  * plugin's LaunchAgent state is authoritative; off by default on a fresh install.

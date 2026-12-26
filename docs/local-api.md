@@ -228,7 +228,8 @@ pair carries `keeper.wire.v1` both ways, told apart by `type`:
 4. `{"type":"domains",…}` replaces the report; `{"type":"server_url","value":<string|null>}` updates keeperd's mirror
    of `agents.server_url` (`null` removes it).
 5. On a close check keeperd sends `{"type":"close_facts","call_id":"…"}` on the attached pair. The
-   window replies with only `recording` and `unsaved_files`, read from the same state as the quit prompt.
+   window answers off its frame reader with recording and transcription flags and counts of unsaved
+   files, drafts and uploads. Keeperd uses its own upload registry in daemon mode.
    No window is launched or focused. A detach, a missing reply after one second or an unreadable reply
    leaves those facts unknown. Keeperd keeps no previous answer.
 
@@ -516,38 +517,62 @@ missing (the wire off, the lock held, no listener and no state of its own), `4` 
 
 Run `keeper-cli app safe-to-close` for text or `keeper-cli app safe-to-close --json` for one JSON
 line. Both ask the read-only operation `app.safe_to_close` with `{}` once on the existing socket.
-This command needs the wire on. Even with `--state <dir>` it only dials the listener, never claims
-the directory or opens a replica. The default timeout is five seconds, including the dial.
+Only the CLI door exposes this operation. MCP and Web omit it from `describe` and `app.capabilities` and answer
+`NOT_FOUND`. Even with `--state <dir>` the command only dials the listener. It never claims the
+directory or opens a replica. The default timeout is five seconds, including the dial.
 Use `--deadline <seconds>` to change it.
 
 ```json
-{"status":"safe","blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},"waits":[{"files":2,"graph":0,"jobs":1,"outbox":3,"live_drafts":1}]}
+{"status":"safe","blocks":{"recording":false,"device_fetch":false,"transcription":false,"unsaved_files":0,"unsaved_drafts":0},"waits":[{"files":2,"graph":0,"jobs":1,"outbox":3,"live_drafts":1}],"waiting_uploads":0}
 ```
 
 | Exit | Status | What an installer should do |
 | --- | --- | --- |
-| 0 | `safe` | All facts are known and nothing blocks closing. Proceed promptly. |
-| 1 | `blocked` | Wait for the recording or device fetch to finish, or for unsaved window files to be saved. A known blocker wins even when other facts are unknown. |
-| 3 | `unknown` | Defer replacement. At least one fact is missing and there is no known blocker. |
+| 0 | `safe` | All blockers are known and clear. Request a normal shutdown promptly. |
+| 1 | `blocked` | Let active work finish and ask the person to save or discard edits. Any known blocker wins. |
+| 3 | `unknown` | Defer automatic replacement. At least one blocker is unknown and none is known to be active. |
 
-Each entry in `waits` describes one domain. These changes survive a restart. The counts cover file
-puts still to send, unresolved graph intents, queued or sent jobs commands, commits in the replica's
-outbox and saved live drafts. A draft can also have commits in the outbox, so do not sum the counts.
-This device-wide check includes domains outside the socket's reach list. It reveals the number of
-domains and their counts, with no names, paths, identifiers or content. Array positions identify
-domains only within this answer.
+`recording` covers start through the driver's final manifest and note writes. `device_fetch` covers
+a sound-device sync. `transcription` covers jobs the person requested, including those queued only
+in memory. `unsaved_files` sums each window's edited files, including standalone files, files with
+passage comments and Keeperbook pages with work held only in memory. A file with both text and
+comments counts once in that window. `unsaved_drafts` includes text in agent session composers
+and text held in memory for editors the person left.
 
-An unknown fact is `null`. An unmounted domain has five null counts. An unknown domain list is
-`null`, and a known empty list is `[]`. With no window attached, the recording and unsaved-file
-facts are unknown. A stopped service, disabled wire, older listener without the operation or timeout
-gives the same shape with every fact unknown.
+An unknown fact is `null`. A starting, unresponsive or detaching window can leave blockers unknown.
+With no window attached, keeperd can rule out window work only when no start is in progress and
+`shell.lock` is free. It checks under the launch mutex and rechecks the attachment.
+
+Only `blocks` determines the exit status. Each entry in `waits` describes durable work in one
+domain. The counts cover file puts still to send, unresolved graph intents, queued or sent jobs
+commands, commits in the replica's outbox and saved live drafts. A draft can also have commits in the
+outbox, so do not sum the counts. An unmounted domain has five null counts. An unknown domain list is
+`null`, and a known empty list is `[]`. This device-wide check includes domains outside the socket's
+reach list. It reveals the number of domains and their counts, with no names, paths, identifiers or
+content. Array positions identify domains only within this answer.
+
+`waiting_uploads` counts active Files pane upload runs across domains. These are waits. Queued
+files resume and a retried transfer can reuse completed parts. **Let uploads finish before forcing
+an exit.** The folder plan lives in memory. A cut during staging, before the file enters the queue,
+can require picking the source again for that file and the remaining files.
+
+#### Installing an upgrade
+
+The local socket catalogue is off by default. Turn it on in Settings → Agents → Local socket for
+unattended checks. A stopped keeper, disabled socket, first upgrade from a version without this
+operation, or timeout gives exit 3 and the same unknown shape.
 
 ```json
-{"status":"unknown","blocks":{"recording":null,"device_fetch":null,"unsaved_files":null},"waits":null}
+{"status":"unknown","blocks":{"recording":null,"device_fetch":null,"transcription":null,"unsaved_files":null,"unsaved_drafts":null},"waits":null,"waiting_uploads":null}
 ```
 
-The check takes a snapshot. It does not reserve a quiet period or stop new work from starting.
-Only exit 0 from a completed check permits replacement.
+The command cannot safely test for a stopped installation by taking the locks itself. It cannot
+exclude a concurrent launch, and a starting window exits if it meets another holder of `shell.lock`.
+For a first upgrade or a stopped installation, prevent relaunch through the service manager and
+launcher, have the person quit normally if needed, then verify both the app and keeperd have exited
+before replacing either. If starts cannot be excluded or shutdown cannot be verified, defer the
+upgrade. Never infer liveness from lock-file existence or read SQLite to decide. A successful check
+is a snapshot and does not stop new work from starting.
 
 ## What a caller may do
 

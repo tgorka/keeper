@@ -56,6 +56,7 @@ import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
 import { WithVersions } from "@/components/viewers/with-versions";
 import { useSettingsPublication } from "@/hooks/use-settings-publication";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -72,7 +73,7 @@ import {
   journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
-import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import { leafDraftKey, leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
   PassageComment,
@@ -1343,6 +1344,10 @@ export function LeafViewer({
     !isOversizeForEditing(shown.text);
   const dirty =
     editableLocally && (liveActive ? liveState.dirty || draft !== savedText : draft !== savedText);
+  useUnkeptFile(
+    standalone && dirty,
+    textEntryId === null ? undefined : leafDraftKey(domain.domain, textEntryId),
+  );
   dirtyRef.current = dirty;
   // A settings document is a whole TOML file; Rust says whether this one is. Saving is offered
   // while one may still be published, though nothing changed.

@@ -264,6 +264,51 @@ struct Starting {
     backoff: Duration,
 }
 
+/// A detached window can still be starting or finishing. Exclude starts
+/// while asking the kernel: a new window would exit on meeting our probe.
+#[derive(Clone)]
+pub(crate) struct CloseWindow {
+    link: ShellLink,
+    starting: Arc<Mutex<Starting>>,
+    data: PathBuf,
+    uploads: crate::window::Uploads,
+}
+
+impl CloseWindow {
+    fn absent(&self) -> bool {
+        let Ok(starting) = self.starting.lock() else {
+            return false;
+        };
+        !starting.active
+            && keeper_wire_api::lock::shell_is_free(&self.data)
+            && !self.link.attached()
+    }
+
+    pub(crate) async fn facts(self) -> crate::shell::WindowFacts {
+        let mut facts = if self.link.attached() {
+            self.link.close_facts().await
+        } else {
+            let probe = self.clone();
+            if matches!(
+                tokio::task::spawn_blocking(move || probe.absent()).await,
+                Ok(true)
+            ) {
+                crate::shell::WindowFacts {
+                    recording: Some(false),
+                    transcription: Some(false),
+                    unsaved_files: Some(0),
+                    unsaved_drafts: Some(0),
+                    waiting_uploads: None,
+                }
+            } else {
+                crate::shell::WindowFacts::default()
+            }
+        };
+        facts.waiting_uploads = u32::try_from(self.uploads.running()).ok();
+        facts
+    }
+}
+
 /// The cooldown after the first failed start; each failure in a row doubles
 /// it, up to [`COOLDOWN_MAX`]; an attach resets it (security review MED 5:
 /// any process running as the person may send `open_window`, so a window
@@ -528,6 +573,7 @@ fn modules(
     manifests: Option<Manifests>,
     view: HostView,
     window: WindowModule,
+    close_window: CloseWindow,
     hq: Option<Arc<keeper_hq_client::Hq>>,
 ) -> Result<Vec<Arc<dyn Module>>, HeadlessError> {
     // Story E05 S2 (E05-REQ-09): `app.domains` answers the person the
@@ -550,7 +596,7 @@ fn modules(
             crate::desktop::home(hq.clone()),
             Some(crate::close::provider(
                 hq,
-                crate::close::Window::Attached(link.clone()),
+                crate::close::Window::Attached(close_window),
             )),
         ),
         Arc::new(
@@ -1216,6 +1262,7 @@ impl Headless {
                 Arc::new(move || synced.load(Ordering::Acquire))
             },
         };
+        let starting = Arc::new(Mutex::new(Starting::default()));
         let composed = modules(
             &store,
             a2ui.slot,
@@ -1225,6 +1272,12 @@ impl Headless {
             manifests,
             view,
             window,
+            CloseWindow {
+                link: link.clone(),
+                starting: Arc::clone(&starting),
+                data: data_dir.clone(),
+                uploads: window_host.uploads().clone(),
+            },
             hq.as_ref().map(DaemonHq::hq),
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
@@ -1246,7 +1299,7 @@ impl Headless {
             local: Arc::clone(&channel),
             limits: limits.clone(),
             shutdown: pair_quit.subscribe(),
-            starting: Arc::new(Mutex::new(Starting::default())),
+            starting,
             windows: Arc::clone(&windows),
         });
         {
@@ -1840,6 +1893,20 @@ mod cooldown_tests {
     use std::time::{Duration, Instant};
 
     use super::{StartGuard, Starting, COOLDOWN_FIRST, COOLDOWN_MAX};
+
+    #[tokio::test]
+    async fn safe_to_close_never_probes_during_a_start() {
+        let dir = crate::tests_replicas::private_dir();
+        let window = super::CloseWindow {
+            link: crate::shell::ShellLink::new(),
+            starting: Arc::default(),
+            data: dir.path().to_owned(),
+            uploads: Default::default(),
+        };
+        assert_eq!(window.clone().facts().await.recording, Some(false));
+        window.starting.lock().unwrap().active = true;
+        assert_eq!(window.facts().await.recording, None);
+    }
 
     /// Security review MED 5: a failed start cools the next one down for
     /// 1 s, doubling while starts keep failing, never past 60 s; an attach

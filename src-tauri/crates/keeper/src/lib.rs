@@ -79,6 +79,8 @@ mod files_sync_ipc;
 // An open drive's writes from the Files pane: upload, rename, delete, a new
 // folder, a file opened or shown from its folder. Every target.
 mod files_organise_ipc;
+// Counts the local socket can ask this window for on a close check.
+mod close_work;
 // keeper's path readers over a keeper-files drive's folder (119.4).
 mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
@@ -1350,6 +1352,7 @@ pub fn run_with(mode: Mode) {
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
+            close_work::gone(window.label());
         }
         if window.label() == "main" {
             match event {

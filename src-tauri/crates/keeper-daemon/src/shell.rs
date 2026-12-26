@@ -49,12 +49,15 @@ pub type ServerUrlSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
 /// What runs when the attached shell detaches (its subscriptions end).
 pub type DetachSink = Arc<dyn Fn() + Send + Sync>;
 
-/// The quit prompt's inputs. No file or session identity crosses the pair.
+/// Work an exit would interrupt, and uploads to check on restart. No file or session identity crosses the pair.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowFacts {
     pub recording: Option<bool>,
     pub unsaved_files: Option<u32>,
+    pub unsaved_drafts: Option<u32>,
+    pub transcription: Option<bool>,
+    pub waiting_uploads: Option<u32>,
 }
 
 /// One domain the shell holds, as its report says it.

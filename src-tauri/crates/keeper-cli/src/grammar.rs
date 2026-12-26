@@ -520,9 +520,11 @@ pub fn verb_command(verb: &Verb) -> Command {
     let mut cmd = Command::new(verb.word.clone()).about(verb.summary.clone());
     if verb.id == keeper_app_api::SAFE_TO_CLOSE {
         cmd = cmd.after_help(
-            "This check only asks the running listener, even with --state. It requires the wire on. \
-             The default deadline is five seconds. A recording, device fetch or unsaved files block \
-             closing. Saved queues and drafts can wait. Unknown facts are null in JSON.",
+            "This check only asks the running listener, even with --state. The local socket is off \
+             by default. A stopped or older service can give exit 3. The default deadline is five \
+             seconds. A recording, device fetch, requested transcription or unsaved files or drafts \
+             block closing. Queues, saved drafts and uploads can wait. Check unfinished uploads \
+             after restarting. Unknown facts are null in JSON. Missing wait counts leave the exit code unchanged.",
         );
     }
     let props = properties(verb);

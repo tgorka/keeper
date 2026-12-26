@@ -26,11 +26,11 @@ use crate::tests_replicas::{directory_synced, keeperd_holding_seeded};
 use crate::window::Bounds;
 
 /// keeper's window: it hosts nothing keeperd relays in these tests.
-struct Window(Arc<std::sync::Mutex<crate::shell::WindowFacts>>);
+struct Window(Box<dyn Fn() -> crate::shell::WindowFacts + Send + Sync>);
 
 impl RelayHost for Window {
     fn close_facts(&self) -> crate::shell::WindowFacts {
-        *self.0.lock().unwrap()
+        (self.0)()
     }
 
     fn relayed_call(&self, _: Relayed, _: String, _: Value) -> BoxFuture<'static, Reply> {
@@ -66,7 +66,7 @@ async fn attached(report: AttachReport) -> (tempfile::TempDir, Headless, String,
 
 /// The window attached to `headless` over a real pair.
 pub(crate) async fn attach(headless: &Headless, report: AttachReport) -> ShellChannel {
-    attach_window(headless, report, Window(Arc::default())).await
+    attach_window(headless, report, Window(Box::new(Default::default))).await
 }
 
 async fn attach_window(headless: &Headless, report: AttachReport, window: Window) -> ShellChannel {
@@ -1782,17 +1782,65 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     use std::fs;
 
     let mut replica = std::path::PathBuf::new();
-    let (dir, headless, _) = keeperd_holding_seeded(&[("wire.domains", "[]")], |path| {
-        with_an_agent(path);
-        replica = path.to_owned();
-    })
-    .await;
+    let (dir, headless, _) =
+        keeperd_holding_seeded(&[("wire.domains", "[]"), ("wire.web", "on")], |path| {
+            with_an_agent(path);
+            replica = path.to_owned();
+        })
+        .await;
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let check = || wire.call("app.safe_to_close", json!({}), door(Door::Cli));
     let absent = check().await.unwrap();
-    assert_eq!(absent["status"], "unknown");
-    assert!(absent["blocks"]["recording"].is_null());
-    assert!(absent["blocks"]["unsaved_files"].is_null());
+    assert_eq!(absent["status"], "safe", "{absent}");
+    assert!(!dir.path().join("shell.lock").exists());
+    assert_eq!(absent["blocks"]["recording"], false);
+    assert_eq!(absent["blocks"]["unsaved_files"], 0);
+    let lock = keeper_wire_api::DataLock::acquire_shell(dir.path(), "window").unwrap();
+    let held = check().await.unwrap();
+    assert_eq!(held["status"], "unknown");
+    assert!(held["blocks"]["recording"].is_null());
+    drop(lock);
+    let path = dir.path().join("shell.lock");
+    assert_eq!(check().await.unwrap()["status"], "safe");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "window\n");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(check().await.unwrap()["status"], "unknown");
+    fs::remove_dir(&path).unwrap();
+    for d in [Door::Cli, Door::Mcp, Door::Web] {
+        let capabilities = wire
+            .call("app.capabilities", json!({}), door(d))
+            .await
+            .unwrap();
+        assert_eq!(
+            capabilities["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["id"] == "app.safe_to_close"),
+            d == Door::Cli
+        );
+        if d == Door::Cli {
+            continue;
+        }
+        let refused = wire
+            .call("app.safe_to_close", json!({}), door(d))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, Code::NotFound);
+        let catalogue = wire
+            .describe(Describe {
+                door: Some(d),
+                detail: Some(Detail::Concise),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!catalogue
+            .operations
+            .iter()
+            .any(|op| op.id == "app.safe_to_close"));
+    }
     assert!(!headless.link().attached());
 
     // A device run alone is conclusive even with the window detached.
@@ -1819,23 +1867,52 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
 
     let facts = Arc::new(std::sync::Mutex::new(WindowFacts {
         recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        waiting_uploads: None,
         unsaved_files: Some(0),
     }));
-    let channel = attach_window(&headless, report(), Window(Arc::clone(&facts))).await;
+    let channel = attach_window(
+        &headless,
+        report(),
+        Window(Box::new({
+            let facts = Arc::clone(&facts);
+            move || *facts.lock().unwrap()
+        })),
+    )
+    .await;
     let idle = check().await.unwrap();
     assert_eq!(
         idle,
         json!({
-            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,"unsaved_drafts":0,"transcription":false},"waiting_uploads":0,
             "waits":[{"files":0,"graph":0,"jobs":0,"outbox":0,"live_drafts":0}]
         })
     );
+    let ticket = headless
+        .window_host()
+        .uploads()
+        .register("private")
+        .unwrap();
+    let upload = check().await.unwrap();
+    assert_eq!(upload["waiting_uploads"], 1);
+    assert_eq!(upload["status"], "safe");
+    drop(ticket);
+    facts.lock().unwrap().transcription = Some(true);
+    assert_eq!(check().await.unwrap()["status"], "blocked");
+    facts.lock().unwrap().transcription = Some(false);
+    facts.lock().unwrap().unsaved_drafts = Some(1);
+    assert_eq!(check().await.unwrap()["status"], "blocked");
+    facts.lock().unwrap().unsaved_drafts = Some(0);
     facts.lock().unwrap().recording = Some(true);
     let recording = check().await.unwrap();
     assert_eq!(recording["status"], "blocked");
     assert_eq!(recording["blocks"]["recording"], true);
     *facts.lock().unwrap() = WindowFacts {
         recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        waiting_uploads: None,
         unsaved_files: Some(2),
     };
     let edits = check().await.unwrap();
@@ -1913,20 +1990,20 @@ async fn safe_to_close_asks_the_attached_window_and_counts_durable_work() {
     assert_eq!(
         waiting,
         json!({
-            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0},
+            "status":"safe", "blocks":{"recording":false,"device_fetch":false,"unsaved_files":0,"unsaved_drafts":0,"transcription":false},"waiting_uploads":0,
             "waits":[{"files":1,"graph":1,"jobs":2,"outbox":outbox,"live_drafts":1}]
         })
     );
     fs::write(&puts, "unreadable").unwrap();
     let partial = check().await.unwrap();
-    assert_eq!(partial["status"], "unknown");
+    assert_eq!(partial["status"], "safe");
     assert!(partial["waits"][0]["files"].is_null());
     assert_eq!(partial["waits"][0]["jobs"], 2);
     facts.lock().unwrap().recording = Some(true);
     assert_eq!(check().await.unwrap()["status"], "blocked");
     drop(channel);
     assert!(eventually(Duration::from_secs(2), || !headless.link().attached()).await);
-    assert_eq!(check().await.unwrap()["status"], "unknown");
+    assert_eq!(check().await.unwrap()["status"], "safe");
     wire.close().await;
     drop(headless.stop().await);
 }
@@ -1947,20 +2024,18 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
     let headless = crate::test_support::keeperd_over(dir.path(), hq, &[]).await;
     let facts = crate::shell::WindowFacts {
         recording: Some(false),
+        transcription: Some(false),
+        unsaved_drafts: Some(0),
+        waiting_uploads: None,
         unsaved_files: Some(0),
     };
-    let channel = attach_window(
-        &headless,
-        report(),
-        Window(Arc::new(std::sync::Mutex::new(facts))),
-    )
-    .await;
+    let channel = attach_window(&headless, report(), Window(Box::new(move || facts))).await;
     let wire = Client::connect(dir.path(), "close-test").await.unwrap();
     let answer = wire
         .call("app.safe_to_close", json!({}), door(Door::Cli))
         .await
         .unwrap();
-    assert_eq!(answer["status"], "unknown", "{answer}");
+    assert_eq!(answer["status"], "safe", "{answer}");
     assert_eq!(
         answer["waits"],
         json!([
@@ -1968,6 +2043,51 @@ async fn safe_to_close_keeps_an_unmounted_domain_unknown() {
             {"files":null,"graph":null,"jobs":null,"outbox":null,"live_drafts":null}
         ])
     );
+    drop(channel);
+    wire.close().await;
+    drop(headless.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_to_close_bounds_a_silent_window_without_stalling_its_reader() {
+    let (dir, headless, _) = keeperd_holding_seeded(&[], with_an_agent).await;
+    let (started, mut reading) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let window = Window(Box::new(move || {
+        started.send(()).unwrap();
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        crate::shell::WindowFacts {
+            recording: Some(true),
+            ..Default::default()
+        }
+    }));
+    let channel = attach_window(&headless, report(), window).await;
+    let wire = Client::connect(dir.path(), "close-test").await.unwrap();
+    let before = tokio::time::Instant::now();
+    let query = wire.call("app.safe_to_close", json!({}), door(Door::Cli));
+    let (answer, ()) = tokio::join!(query, async {
+        tokio::time::timeout(Duration::from_secs(2), reading.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            headless.link().open_window(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    let elapsed = before.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(950) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    let answer = answer.unwrap();
+    assert_eq!(answer["status"], "unknown");
+    assert!(answer["blocks"]["recording"].is_null());
+    release.send(()).unwrap();
     drop(channel);
     wire.close().await;
     drop(headless.stop().await);

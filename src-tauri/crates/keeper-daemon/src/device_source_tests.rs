@@ -696,6 +696,12 @@ async fn without_leave_to_take_it_only_looks() {
 async fn two_presses_are_one_run() {
     let rig = Rig::new(&format!("sleep 1; {NOTHING}"));
     assert!(!rig.source.fetching());
+    {
+        // Admission can be held without a fetch. Reading progress must
+        // never contend with Sync now for this permit.
+        let _permit = rig.source.one.try_lock().unwrap();
+        assert!(!rig.source.fetching());
+    }
     let run = rig.source.start(false).await.unwrap();
     assert!(rig.device().running.is_some());
     assert!(rig.source.fetching());
