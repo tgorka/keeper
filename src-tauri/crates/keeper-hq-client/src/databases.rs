@@ -323,6 +323,13 @@ fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("authorization.json")
 }
 
+/// Whether the server's last authorization word has been persisted for
+/// `server` (distinguishing "never discovered yet" from "authorized for an
+/// empty list of domains").
+pub fn has_authorization(data_dir: &Path, server: &ServerUrl) -> bool {
+    authorization_file(data_dir, server).is_file()
+}
+
 impl Authorization {
     /// What a successful answer said: `open` are the databases it names.
     pub fn listed(

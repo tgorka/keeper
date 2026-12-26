@@ -845,6 +845,7 @@ fn has_pulled_settings_owner(
             error,
         })?;
 
+    let mut matched = false;
     for item in rows {
         let (scopes_raw, echo_raw) = item.map_err(|error| InspectError::Sqlite {
             path: path.display().to_string(),
@@ -887,7 +888,7 @@ fn has_pulled_settings_owner(
             continue;
         }
         match scopes.get("settings_owner").map(String::as_str) {
-            Some(actor) if actor == owner_actor => return Ok(true),
+            Some(actor) if actor == owner_actor => matched = true,
             Some(_) => {}
             None => {
                 if fenced
@@ -895,12 +896,12 @@ fn has_pulled_settings_owner(
                     .and_then(Value::as_array)
                     .is_some_and(|vals| vals.iter().any(|v| v.as_str() == Some(owner_actor)))
                 {
-                    return Ok(true);
+                    matched = true;
                 }
             }
         }
     }
-    Ok(false)
+    Ok(matched)
 }
 
 /// Separate-process-only helper (see module-level Process Safety note):
@@ -1414,23 +1415,38 @@ mod tests {
             "undeclared scope variable must not grant Synced"
         );
 
-        let bad_echo_db = external_replica_dir.path().join("bad-echo.db");
-        {
-            let conn = Connection::open(&bad_echo_db).expect("bad-echo.db");
-            conn.execute_batch(
-                "CREATE TABLE _syncular_units(id TEXT, status TEXT, scopes TEXT, cursor INTEGER, bootstrap_state TEXT, echo TEXT);
-                 CREATE TABLE settings_values(id TEXT PRIMARY KEY, owner_actor TEXT, device TEXT, key TEXT, value TEXT, value_blob TEXT, revision INTEGER, updated_at_ms INTEGER, updated_by_client TEXT);
-                 INSERT INTO _syncular_units VALUES ('u1', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, '{malformed echo');",
-            )
-            .expect("seed malformed echo");
-        }
-        assert!(
-            matches!(
-                inspect_replica_readonly(&bad_echo_db, dir.path(), "ana"),
-                Err(InspectError::MalformedMetadata { .. })
+        // Both row orders (malformed before valid AND valid before malformed)
+        // must validate every eligible row and fail closed on malformed `echo`.
+        for (name, sql_rows) in [
+            (
+                "bad-echo-first.db",
+                "INSERT INTO _syncular_units VALUES ('u1', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, '{malformed echo');
+                 INSERT INTO _syncular_units VALUES ('u2', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, NULL);",
             ),
-            "malformed echo JSON must fail closed instead of looking unrevoked"
-        );
+            (
+                "valid-before-bad-echo.db",
+                "INSERT INTO _syncular_units VALUES ('u1', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, NULL);
+                 INSERT INTO _syncular_units VALUES ('u2', 'active', '{\"settings_owner\":\"ana\"}', 1, NULL, '{malformed echo');",
+            ),
+        ] {
+            let bad_echo_db = external_replica_dir.path().join(name);
+            {
+                let conn = Connection::open(&bad_echo_db).expect("bad-echo.db");
+                conn.execute_batch(&format!(
+                    "CREATE TABLE _syncular_units(id TEXT, status TEXT, scopes TEXT, cursor INTEGER, bootstrap_state TEXT, echo TEXT);
+                     CREATE TABLE settings_values(id TEXT PRIMARY KEY, owner_actor TEXT, device TEXT, key TEXT, value TEXT, value_blob TEXT, revision INTEGER, updated_at_ms INTEGER, updated_by_client TEXT);
+                     {sql_rows}"
+                ))
+                .expect("seed malformed echo");
+            }
+            assert!(
+                matches!(
+                    inspect_replica_readonly(&bad_echo_db, dir.path(), "ana"),
+                    Err(InspectError::MalformedMetadata { .. })
+                ),
+                "malformed echo JSON must fail closed regardless of row order ({name})"
+            );
+        }
 
         // Concurrent preview lock protection: an active preview holding
         // StagingLock MUST NOT have its working directory deleted by a second

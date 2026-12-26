@@ -906,5 +906,79 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "forget must not delete waiting files through a symlinked server directory"
         );
         linked_hq.shutdown().await;
+
+        // 7. INV-2 when BOTH `drop_waiting` AND `domains.json` persistence fail
+        //    at departure: an offline restart STILL must not reopen `crew`, and
+        //    rejoining once readable must wipe the stale waiting doc with zero
+        //    publication to the server.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD).state,
+            State::Waiting
+        );
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        // Block `domains.json` persistence by placing a directory at `domains.json.new`.
+        let domains_staged =
+            databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
+        std::fs::create_dir(&domains_staged).expect("block domains.json.new");
+
+        let without_crew: Vec<DomainEntry> = hers()
+            .into_iter()
+            .filter(|entry| entry.name != "crew")
+            .collect();
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with domains.json blocked");
+        // Confirm `domains.json` on disk indeed missed the `crew` departure marker!
+        assert!(
+            !databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "precondition: domains.json persistence failed"
+        );
+
+        // Offline restart MUST still refuse to reopen `crew` (using persisted `authorization.json`).
+        hq.shutdown().await;
+        server.online.store(false, Ordering::SeqCst);
+        let restarted = device(&world, &server, None).await;
+        assert!(
+            !restarted
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "offline restart must not reopen crew even when domains.json persistence failed"
+        );
+
+        // Restore permissions and unblock `domains.json.new`, then rejoin:
+        // stale waiting file MUST be dropped before opening and NEVER published!
+        std::fs::remove_dir(&domains_staged).expect("unblock domains.json.new");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        server.online.store(true, Ordering::SeqCst);
+        restarted
+            .apply_discovery(generation(&restarted), Ok(described(&hers())))
+            .await
+            .expect("clean rejoin after failed domains.json");
+        until("crew links again", || linked(&restarted, "crew")).await;
+        assert!(
+            !waiting_file.exists(),
+            "stale waiting file must be dropped on rejoin even without domains.json marker"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting doc must NEVER publish after failed domains.json + restart (INV-2)"
+        );
+        restarted.shutdown().await;
     }
 }
