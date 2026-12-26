@@ -211,8 +211,10 @@ describe("what a phone's map is pressed with", () => {
 describe("what the shell's corner is told", () => {
   it("is the folder one stands on in each drive on the map, and none on All drives", async () => {
     let at: MapCornerProps["at"] = [];
+    let drives: readonly string[] = [];
     const Corner = (props: MapCornerProps) => {
       at = props.at;
+      drives = props.drives;
       return null;
     };
     expect(PHONE.Corner).toBeDefined();
@@ -225,8 +227,11 @@ describe("what the shell's corner is told", () => {
     const [first, ...others] = domains();
     // A drive that is switched off on the map is not written to from it.
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    expect(drives).toContain(first);
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: new RegExp(first) }));
     await waitFor(() => expect(domains()).toEqual(others));
+    // Nor is anything said of its server.
+    expect(drives).not.toContain(first);
   });
 });
 

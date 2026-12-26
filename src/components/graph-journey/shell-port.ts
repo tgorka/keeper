@@ -159,6 +159,8 @@ export interface TalkPort {
 
 /** What the shell draws over the map's corner, under the breadcrumb. */
 export interface MapCornerProps {
+  /** The domains of the drives on the map. */
+  drives: readonly string[];
   /** The folder the person stands on, in each drive that has it; none for all drives together. */
   at: readonly { server: string; domain: string; node: string }[];
   /** Say on the map why something did not go through. */

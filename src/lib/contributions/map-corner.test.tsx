@@ -12,7 +12,7 @@ const seen = vi.hoisted(() => ({
   drives: vi.fn(),
   make: vi.fn(),
   told: new Set<() => void>(),
-  word: null as string | null,
+  word: null as { name: string | null; says: string } | null,
   asked: vi.fn(),
 }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -27,8 +27,8 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
   }),
 }));
 vi.mock("./offline-word", () => ({
-  useOfflineWord: (at: readonly string[]) => {
-    seen.asked(at);
+  useOfflineWord: (...asked: unknown[]) => {
+    seen.asked(...asked);
     return seen.word;
   },
 }));
@@ -37,7 +37,7 @@ vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.ma
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
 const NEW = { name: "New Keeperbook page" };
 const refuse = vi.fn();
-const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
+const draw = () => render(<MapCorner drives={["alpha", "beta"]} at={AT} onRefuse={refuse} />);
 
 beforeEach(() => {
   seen.wide = true;
@@ -55,16 +55,16 @@ afterEach(() => {
 
 it("has no buttons where the shell has its own bar, but the word of the servers", async () => {
   seen.wide = false;
-  seen.word = "Offline";
+  seen.word = { name: "beta", says: "is offline" };
   draw();
   await act(async () => {});
   expect(screen.queryByRole("button")).toBeNull();
-  expect(screen.getByRole("status")).toHaveTextContent("Offline");
+  expect(screen.getByRole("status")).toHaveTextContent(/^beta ?is offline$/);
 });
 
 it("asks for the word of the drives one stands in, and is silent while there is none", () => {
   draw();
-  expect(seen.asked).toHaveBeenLastCalledWith(["alpha"]);
+  expect(seen.asked).toHaveBeenLastCalledWith(["alpha", "beta"], ["alpha"]);
   expect(screen.getByRole("status")).toBeEmptyDOMElement();
 });
 

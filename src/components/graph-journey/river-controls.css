@@ -61,7 +61,8 @@
 }
 
 @container (max-height: 699px) {
-  .journey-corner button + button {
+  .journey-corner button + button,
+  .journey-corner[data-wide] .journey-corner-word {
     display: none;
   }
 }
@@ -69,12 +70,22 @@
 .journey-corner-word {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   border-radius: 999px;
   padding: 4px 10px;
   background: color-mix(in srgb, var(--river-pill) 80%, transparent);
   color: var(--journey-ink);
   font-size: 12px;
+  max-width: min(46cqw, 320px);
+  white-space: nowrap;
+}
+
+.journey-corner-word > bdi {
+  /* The name gives way, what is said of it stays. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* The word alone: in the corner of a phone; on an upright tablet between the flags of the far bank. */

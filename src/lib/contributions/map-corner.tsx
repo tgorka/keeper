@@ -59,7 +59,7 @@ function useMenuFocus(there: boolean) {
   return button;
 }
 
-export default function MapCorner({ at, onRefuse }: MapCornerProps) {
+export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
   const wide = useWideMap();
   const menu = useMenuFocus(wide);
   const shown = useCapabilitiesStore((s) => phoneSurfaceFor("keeperbook", s.capabilities) !== null);
@@ -72,7 +72,10 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       here.current = false;
     };
   }, []);
-  const word = useOfflineWord(at.map(({ domain }) => domain));
+  const word = useOfflineWord(
+    drives,
+    at.map(({ domain }) => domain),
+  );
   // The level goes a moment after the person has: where they are is the view's to say.
   const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
   const make = async () => {
@@ -114,7 +117,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
         {word !== null && (
           <span className="journey-corner-word" title="The map shows what this device has.">
             <CloudOff className="size-3.5" aria-hidden />
-            {word}
+            {word.name !== null && <bdi>{word.name}</bdi>} {word.says}
           </span>
         )}
       </p>

@@ -4434,6 +4434,7 @@ export default function RiverView({
               </div>
               {shell?.Corner !== undefined && (
                 <shell.Corner
+                  drives={mapDrives.map(({ domain }) => domain)}
                   at={(current === null || (atlas?.several && atlas.isRoot(current.node.id))
                     ? []
                     : onMap(atlas?.placesOf(current.node.id) ?? [])
