@@ -81,11 +81,16 @@ export function Boulder({ cutout }: { cutout: string }) {
   );
 }
 
+/** The least height a finger presses well. */
+export const TOUCH = 44;
+
 /** Rows of one height: a share of the stone's width, within two bounds. */
 export interface Pitch {
   share: number;
   least: number;
   most: number;
+  /** Pressed with a finger: no row is squeezed under `least` for one more. */
+  touch?: boolean;
 }
 
 export interface FaceListProps<T> {
@@ -128,16 +133,23 @@ export function FaceList<T>(props: FaceListProps<T>) {
   const { top, height, width, extent } = position;
   const usable = Math.max(0, height - 20);
   const own = typeof wanted === "function";
+  const snug = props.reading || (!own && wanted.touch === true);
   const ideal = own ? 0 : Math.max(wanted.least, Math.min(wanted.most, width * wanted.share));
   // At its reading size the stone never squeezes a row: it lists as many as fit whole and shares what
   // is left among them, since a row's height left over would be a row the person does not see.
   const visible = own
     ? 0
-    : Math.max(1, props.reading ? Math.floor(usable / ideal) : Math.round(usable / ideal));
+    : Math.max(1, snug ? Math.floor(usable / ideal) : Math.round(usable / ideal));
   const pitch =
     height === 0
       ? ideal
-      : Math.max(32, Math.min(props.reading ? 40 : Number.POSITIVE_INFINITY, usable / visible));
+      : Math.max(
+          32,
+          Math.min(
+            props.reading ? Math.max(40, ideal) : Number.POSITIVE_INFINITY,
+            usable / visible,
+          ),
+        );
   const heights = useMemo(
     () => (own ? items.map((item) => sizes.get(idOf(item)) ?? wanted(item)) : pitch),
     [own, items, sizes, idOf, wanted, pitch],

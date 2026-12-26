@@ -493,6 +493,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     cypher: cypher || question.literal === true,
     unfolded,
     shell: commandShell,
+    queries: help.queries,
     saved,
     getInput: () => field.current,
     onText: (nextText) => {
@@ -571,7 +572,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
     const pasted = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
     const whole = value.slice(0, from) + pasted + value.slice(to);
     setNotice(null);
-    if (isQuery(whole)) {
+    if (help.queries && isQuery(whole)) {
       event.preventDefault();
       wanted.current = { query: true };
       search.unfold();
@@ -727,7 +728,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
       )}
       {unfolded && (
         <div className="journey-search-how">
-          <Tabs id={tabs} controls={sheet} how={question.how} onPick={how} />
+          <Tabs id={tabs} controls={sheet} how={question.how} queries={help.queries} onPick={how} />
           {search.switched && (
             <button
               type="button"
@@ -778,7 +779,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
             <Before
               recent={search.recent}
               drives={drives}
-              questions={help.questions}
+              questions={help.queries ? help.questions : []}
               onPick={pick}
               onAsk={({ query, parts }) => {
                 wanted.current = { query: true };
@@ -802,14 +803,18 @@ function Tabs({
   id,
   controls,
   how,
+  queries,
   onPick,
 }: {
   id: string;
   controls: string;
   how: SearchQuestion["how"];
+  queries: boolean;
   onPick(how: SearchQuestion["how"], from: "press" | "arrow"): void;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  // Where no query is answered, a kept one still stands under its own name.
+  const ways = queries ? HOW : HOW.filter(({ id }) => id !== "cypher" || id === how);
   return (
     <div
       ref={list}
@@ -817,25 +822,25 @@ function Tabs({
       aria-label="How to search"
       className="journey-search-tabs"
       onKeyDown={(event) => {
-        const at = HOW.findIndex((one) => one.id === how);
+        const at = ways.findIndex((one) => one.id === how);
         const to =
           event.key === "ArrowRight"
-            ? (at + 1) % HOW.length
+            ? (at + 1) % ways.length
             : event.key === "ArrowLeft"
-              ? (at + HOW.length - 1) % HOW.length
+              ? (at + ways.length - 1) % ways.length
               : event.key === "Home"
                 ? 0
                 : event.key === "End"
-                  ? HOW.length - 1
+                  ? ways.length - 1
                   : -1;
         if (to < 0 || event.ctrlKey || event.metaKey || event.altKey) return;
         event.preventDefault();
         event.stopPropagation();
-        onPick(HOW[to].id, "arrow");
+        onPick(ways[to].id, "arrow");
         list.current?.querySelectorAll<HTMLElement>('[role="tab"]')[to]?.focus();
       }}
     >
-      {HOW.map((one) => (
+      {ways.map((one) => (
         <button
           key={one.id}
           id={`${id}-${one.id}`}

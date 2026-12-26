@@ -8,6 +8,7 @@
  * those that stay in sight ({@link PlaceRow.actsStay}) are pressed as any button.
  * An act is pressed once until it is settled, and what it refused is one sentence for the stone to say.
  */
+
 import { ArrowRight, LoaderCircle } from "lucide-react";
 import {
   type MouseEvent,
@@ -25,6 +26,7 @@ import { logFailure } from "@/lib/failure";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { DriveMark } from "../drive-marks";
+import { TOUCH } from "../stone-face";
 import { VirtualList } from "../virtual-list";
 import type { PlaceAct, PlaceRow, PlaceTarget } from "./contract";
 import { PlaceGlyph } from "./icons";
@@ -347,14 +349,16 @@ export const rowLines = (rows: readonly PlaceRow[], width: number): 1 | 2 =>
 const NARROW = 260;
 
 /** A row's height, in whole pixels, on a stone `width` wide. */
-export const rowHeight = (lines: 1 | 2, width: number) =>
-  lines === 2 ? within(46, width * 0.105, 64) : within(38, width * 0.068, 46);
+export const rowHeight = (lines: 1 | 2, width: number, touch = false) =>
+  lines === 2 ? within(46, width * 0.105, 64) : within(touch ? TOUCH : 38, width * 0.068, 46);
 
 export interface PlaceRowsProps {
   label: string;
   rows: readonly PlaceRow[];
   /** The stone's width: what a row's height follows. */
   width: number;
+  /** Pressed with a finger: no row is lower than {@link TOUCH}. */
+  touch?: boolean;
   /** The row the person came back to, until something else is chosen. */
   returnedTo: string | null;
   selected: string | null;
@@ -373,6 +377,7 @@ export function PlaceRows({
   label,
   rows,
   width,
+  touch = false,
   returnedTo,
   selected,
   openAt,
@@ -384,15 +389,16 @@ export function PlaceRows({
   const [view, read] = useScrolled(scroller);
   const now = useNow(rows.some((r) => r.atMs != null) ? MINUTE / 2 : null);
   const lines = rowLines(rows, width);
-  const ideal = rowHeight(lines, width);
+  const ideal = rowHeight(lines, width, touch);
   const whole = rows.length * ideal + INSETS;
   const usable = Math.max(0, view.height - INSETS);
+  const count = touch ? Math.floor(usable / ideal) : Math.round(usable / ideal);
   // No row is cut in half at rest: as many as fit, each a little taller or lower, in whole pixels
   // under what there is, or all of them would still leave something to scroll.
   const pitch =
     view.height === 0 || whole <= view.height
       ? ideal
-      : Math.max(32, Math.floor((usable - 0.5) / Math.max(1, Math.round(usable / ideal))));
+      : Math.max(touch ? ideal : 32, Math.floor((usable - 0.5) / Math.max(1, count)));
 
   // The list opens where it was, or else on the row the person came back to when that is not in
   // sight there; and it keeps its first row in place whenever the rows grow or shrink, as their

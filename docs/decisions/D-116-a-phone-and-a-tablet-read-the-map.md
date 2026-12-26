@@ -44,7 +44,10 @@ map and better Files, and answered **"mapa A"**, the first. It holds for the iPh
   should link it. Now the app alone may, through `keeper-daemon`; the notification extension and every other crate still may not.
   The app gains `keeper-graph` and `keeper-cypher`, keeper's own, and no crate of anybody else. The query worker, GraphQLite, a person's
   graph reader (`human-reads`) and the search index stay forbidden.
-- **Pages are written as before.** Read only is said of the map. A Keeperbook page goes through the files module (D-108).
+- **Pages are written in Keeperbook, as before**, through the files module (D-108). Read only is said of the map: a file opened
+  from it is shown and not written in, and a Keeperbook page opened there is the page, for reading.
+- **No connections on a file, no conversation and no comments beside it.** The connections are read by a query, and the companion is
+  not on such a device.
 - **Refused:** binding the whole module and hiding its changes in the interface, which leaves the way open to every other caller; a
   second reader of the map for phones.
 - **Open:** time, memory and battery on a real phone and a real tablet.

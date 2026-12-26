@@ -39,6 +39,8 @@ export interface LeafNow {
   live: LiveFileState | null;
   /** It has an entry of a drive: it can be renamed, deleted and has versions. */
   managed: boolean;
+  /** Nothing may be changed from here (`lib/viewers/may-change.ts`): it is neither renamed nor deleted. */
+  fixed?: boolean;
   versionsOpen: boolean;
   commentsOpen: boolean;
   comments: number;
@@ -103,7 +105,8 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
     disabled: !now.managed,
     run: acts.versions,
   });
-  if (now.text) {
+  // A comment is for a conversation, and there is none where nothing is changed.
+  if (now.text && now.fixed !== true) {
     controls.push(
       {
         id: "comment",
@@ -144,26 +147,27 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
       run: acts.window,
     });
   }
-  controls.push(
-    {
-      id: "rename",
-      label: "Rename…",
-      icon: <Pencil className="size-3.5" aria-hidden />,
-      group: "file",
-      at: "more",
-      disabled: !now.managed,
-      run: acts.rename,
-    },
-    {
-      id: "delete",
-      label: "Delete…",
-      icon: <Trash2 className="size-3.5" aria-hidden />,
-      group: "file",
-      at: "more",
-      disabled: !now.managed,
-      run: acts.remove,
-    },
-  );
+  if (now.fixed !== true)
+    controls.push(
+      {
+        id: "rename",
+        label: "Rename…",
+        icon: <Pencil className="size-3.5" aria-hidden />,
+        group: "file",
+        at: "more",
+        disabled: !now.managed,
+        run: acts.rename,
+      },
+      {
+        id: "delete",
+        label: "Delete…",
+        icon: <Trash2 className="size-3.5" aria-hidden />,
+        group: "file",
+        at: "more",
+        disabled: !now.managed,
+        run: acts.remove,
+      },
+    );
   // As in its row: what lies in a page's file is no matter of the person's.
   const badge = now.page || isPageName(now.fileName) ? PAGE_EXTENSION : extensionOf(now.fileName);
   return {

@@ -14,6 +14,7 @@ import {
   bookNode,
   box,
   disk,
+  draw,
   drive,
   idOf,
   inBar,
@@ -21,6 +22,7 @@ import {
   river,
   room,
   row,
+  strokes,
   tests,
 } from "./test/page-rig";
 
@@ -199,6 +201,30 @@ describe("a notebook on the river", () => {
     );
     await waitFor(() => expect(document.activeElement).toHaveAttribute("data-row", node));
   });
+
+  it("on a map that only reads it is looked at as a list and as a shelf, and its pages are read", async () => {
+    await atBook({ changes: false });
+    fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+    await screen.findByRole("list", { name: `Pages of ${book()}` });
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open North ridge" }));
+    await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+    expect(room()).toBe("stone");
+    expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
+    expect(
+      within(bar() as HTMLElement).queryByRole("button", { name: /^(Undo|Redo|Paper)/ }),
+    ).toBeNull();
+    fireEvent.click(inBar("More"));
+    const more = within(await screen.findByRole("menu")).getAllByRole("menuitem");
+    expect(more.map((one) => one.textContent)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/New page|Rename|Delete/)]),
+    );
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    // No pen of anybody's writes on it.
+    draw(1);
+    await settle(600);
+    expect(strokes()).toHaveLength(0);
+  }, 20_000);
 
   it("other folders have no such bar, and neither has a map whose shell brings no Keeperbook", async () => {
     await atBook({ keeperbook: undefined });

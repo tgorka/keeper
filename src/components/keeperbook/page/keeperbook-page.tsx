@@ -90,6 +90,7 @@ import {
   type NoticeAction,
   pageNotice,
   saveLabel,
+  TO_A_WRITER,
   UNREAD_NOTICE,
 } from "./save-state";
 import { TextBox } from "./text-boxes";
@@ -669,7 +670,10 @@ function OpenPage(props: KeeperbookPageProps) {
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
   // What the session has to tell comes first; the page's own waits behind it.
-  const told = pageNotice(state) ?? (doc.unread.size > 0 ? UNREAD_NOTICE : null);
+  const said = pageNotice(state);
+  const told =
+    (reading && said !== null && TO_A_WRITER.has(said.kind) ? null : said) ??
+    (doc.unread.size > 0 ? UNREAD_NOTICE : null);
   // Put away until something else is told: passing the same mark again is told again.
   if (dismissed !== null && dismissed !== told?.kind) setDismissed(null);
 

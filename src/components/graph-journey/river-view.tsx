@@ -456,8 +456,10 @@ function JourneyMap(
       onPickHit(hit: FinderHit): void;
       /** Opens a page of Keeperbook the map may have no node of yet. Absent where no notebook is shown. */
       onPagePress?(): PagePress;
-      onNewFile(stone: GraphRiverStoneVm): void;
-      onNewFolder(stone: GraphRiverStoneVm): void;
+      /** Its rows are pressed with a finger. */
+      touch: boolean;
+      onNewFile?(stone: GraphRiverStoneVm): void;
+      onNewFolder?(stone: GraphRiverStoneVm): void;
       bankOffset: number;
       bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
       revealed: boolean;
@@ -492,6 +494,7 @@ function JourneyMap(
     agentResolver,
     windowsOpen,
     onPickHit,
+    touch,
     onNewFile,
     onNewFolder,
     bankOffset,
@@ -1145,6 +1148,7 @@ function JourneyMap(
         key={place.id}
         place={place}
         bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+        touch={touch}
         cutout={landscape.recordsCutout}
         onlyFresh={props.onlyFresh}
         onOnlyFresh={props.onOnlyFresh}
@@ -1188,6 +1192,7 @@ function JourneyMap(
         onInspectStone={(s) => onActivate(s.node.id, "river")}
         onOpenRow={onOpenRow}
         onPickHit={onPickHit}
+        touch={touch}
         onNewFile={onNewFile}
         onNewFolder={onNewFolder}
         onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
@@ -1731,7 +1736,7 @@ export default function RiverView({
     const opened = !detached && count > followedLinks ? journeyFocusOf(latest) : null;
     return { focus: focus ?? opened ?? undefined, opened: focus ? null : opened, count };
   });
-  const river = useRiver(initial.focus);
+  const river = useRiver(initial.focus, shell?.queries);
   const { frame, shown, status, atlas, error } = river;
   const client = coreClient();
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -1785,6 +1790,8 @@ export default function RiverView({
    * What was asked of topics, and then what became of it, which is said above the map; what became of a web
    * page is said there too.
    */
+  /** Whether anything is changed from here (`lib/viewers/may-change.ts`): a phone's map is only read (D-116). */
+  const mayChange = shell?.changes !== false;
   const [topics, setTopics] = useState<TopicState | null>(null);
   const TopicDialog = usePressed(TOPIC_DIALOG, topics !== null, {
     close: () => setTopics(null),
@@ -3176,7 +3183,7 @@ export default function RiverView({
     if (shell === undefined) return;
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
       fileOpened.current?.(node);
-      void openFileWindow(node, shell.openWindow);
+      void openFileWindow(node, shell.openWindow ?? null);
       return;
     }
     const [place] = atlas.placesOf(node.id);
@@ -3922,6 +3929,7 @@ export default function RiverView({
     node: GraphRiverNodeVm,
     asking: CoreClient = client,
   ): Promise<RiverMenuEntry[]> => {
+    if (!mayChange) return [];
     await TOPIC_ENTRIES.load();
     const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
     const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
@@ -4048,7 +4056,7 @@ export default function RiverView({
     if (atlas === null) return [];
     const acts: VariantActs = {
       open: (one, { drive }) => openViewer({ ...one, id: atlas.idOf(drive, one.id) }, path),
-      ...(shell === undefined
+      ...(shell === undefined || !mayChange
         ? {}
         : {
             make: (places: readonly Place[]) => setActionDialog({ kind: "variant", node, places }),
@@ -4606,8 +4614,12 @@ export default function RiverView({
                         )
                   }
                   onPagePress={shell?.keeperbook && pagePress}
-                  onNewFile={(stone) => createIn("create-file", stone.node)}
-                  onNewFolder={(stone) => createIn("create-folder", stone.node)}
+                  touch={shell?.touch === true}
+                  {...(mayChange && {
+                    onNewFile: (stone: GraphRiverStoneVm) => createIn("create-file", stone.node),
+                    onNewFolder: (stone: GraphRiverStoneVm) =>
+                      createIn("create-folder", stone.node),
+                  })}
                   bankOffset={river.bankOffset}
                   bankCache={river.bankCache}
                   revealed={shown.minPriority === "low"}
@@ -4678,34 +4690,32 @@ export default function RiverView({
                   onOpenLink={openLink}
                   openAddress={shell?.openAddress}
                   sources={shell?.sources}
-                  onNewFile={(node) =>
-                    setActionDialog({
-                      kind: "create-file",
-                      parentId: node.id,
-                      parentTitle: node.title,
-                      places: inspectedAt === null ? [] : [inspectedAt],
-                    })
-                  }
-                  onNewFolder={(node) =>
-                    setActionDialog({
-                      kind: "create-folder",
-                      parentId: node.id,
-                      parentTitle: node.title,
-                      places: inspectedAt === null ? [] : [inspectedAt],
-                    })
-                  }
-                  onRules={(node) =>
-                    inspectedAt !== null &&
-                    writeRules({ ...node, id: inspected ?? node.id }, inspectedAt)
-                  }
-                  onRenameNode={(node) =>
-                    inspectedAt !== null &&
-                    change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt])
-                  }
-                  onDeleteNode={(node) =>
-                    inspectedAt !== null &&
-                    change("delete", { ...node, id: inspected ?? node.id }, [inspectedAt])
-                  }
+                  {...(mayChange && {
+                    onNewFile: (node: GraphRiverNodeVm) =>
+                      setActionDialog({
+                        kind: "create-file",
+                        parentId: node.id,
+                        parentTitle: node.title,
+                        places: inspectedAt === null ? [] : [inspectedAt],
+                      }),
+                    onNewFolder: (node: GraphRiverNodeVm) =>
+                      setActionDialog({
+                        kind: "create-folder",
+                        parentId: node.id,
+                        parentTitle: node.title,
+                        places: inspectedAt === null ? [] : [inspectedAt],
+                      }),
+                    onRules: (node: GraphRiverNodeVm) =>
+                      inspectedAt !== null &&
+                      writeRules({ ...node, id: inspected ?? node.id }, inspectedAt),
+                    onRenameNode: (node: GraphRiverNodeVm) =>
+                      inspectedAt !== null &&
+                      change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt]),
+                    onDeleteNode: (node: GraphRiverNodeVm) =>
+                      inspectedAt !== null &&
+                      change("delete", { ...node, id: inspected ?? node.id }, [inspectedAt]),
+                  })}
+                  fixed={!mayChange}
                   conversation={shell?.conversation}
                   promote={shell?.promote}
                   onOpenChat={(req) => setActionDialog({ kind: "chat", ...req })}
@@ -4728,7 +4738,7 @@ export default function RiverView({
           <RelationNote
             relation={related.relation}
             anchor={related.anchor}
-            onAsk={askFrom}
+            onAsk={atlas?.queries ? askFrom : undefined}
             onGo={goEnd}
             onClose={() => setRelated(null)}
           />
@@ -4759,25 +4769,27 @@ export default function RiverView({
             }}
           />
         )}
-        <LaterInboxDrop
-          viewRef={viewRef}
-          client={client}
-          atlas={atlas}
-          hiddenDrives={shown.hidden}
-          stones={dropStones}
-          current={current}
-          standing={standing}
-          placeHere={placeHere}
-          inFolder={places.inFolder}
-          inboxPlace={places.byId.get("inbox")}
-          modalOpen={modalOpen}
-          file={file}
-          filesShell={shell?.files}
-          connectionsShell={shell?.connections}
-          onRefuse={(sentence) => setRefusal(sentence)}
-          onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
-          onDone={refresh}
-        />
+        {mayChange && (
+          <LaterInboxDrop
+            viewRef={viewRef}
+            client={client}
+            atlas={atlas}
+            hiddenDrives={shown.hidden}
+            stones={dropStones}
+            current={current}
+            standing={standing}
+            placeHere={placeHere}
+            inFolder={places.inFolder}
+            inboxPlace={places.byId.get("inbox")}
+            modalOpen={modalOpen}
+            file={file}
+            filesShell={shell?.files}
+            connectionsShell={shell?.connections}
+            onRefuse={(sentence) => setRefusal(sentence)}
+            onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
+            onDone={refresh}
+          />
+        )}
         {opened !== null && NodeOpen !== null && (
           <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
