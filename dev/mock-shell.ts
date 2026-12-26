@@ -8820,6 +8820,13 @@ const MOCK_TO_CHECK: { lines: HeldLineVm[] } = {
     },
   ],
 };
+function mockChoiceToken(lines: HeldLineVm[]): string {
+  return lines
+    .filter(({ why }) => why !== "back" && why !== "copy" && why !== "missing" && why !== "unread")
+    .map(({ path, why }) => `${path}:${why}`)
+    .sort()
+    .join("|");
+}
 function mockFilesToCheck(): HeldVm | null {
   const { lines } = MOCK_TO_CHECK;
   const back = lines.filter(({ why }) => why === "back").length;
@@ -8833,6 +8840,7 @@ function mockFilesToCheck(): HeldVm | null {
         unread: 0,
         lines,
         looking: null,
+        choiceToken: mockChoiceToken(lines),
       };
 }
 function mockDrivesSync(): DrivesSyncVm {
@@ -13212,7 +13220,15 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     MOCK_FILES_LOCAL.here.add(String(payload.path ?? ""));
     return null;
   },
-  files_held_choose: ({ path, choice }): number => {
+  files_held_choose: ({ path, choice, token }): number => {
+    if (
+      path === null &&
+      choice !== "read" &&
+      typeof token === "string" &&
+      token !== mockChoiceToken(MOCK_TO_CHECK.lines)
+    ) {
+      return 0;
+    }
     const before = MOCK_TO_CHECK.lines.length;
     MOCK_TO_CHECK.lines = MOCK_TO_CHECK.lines.filter(
       (line) =>

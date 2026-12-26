@@ -3,22 +3,10 @@ import type { HeldLineVm } from "./HeldLineVm";
 
 /**
  * What is held of a drive since the system stopped with keeper at work.
+ *
+ * Counts all holds (`to_check`, `coming` for copies on their way, `missing`, `back`, and
+ * `unread`); `lines` holds the first slice; `looking` describes an in-progress look while
+ * nothing of the drive is sent or chosen; `choice_token` identifies the exact current set of
+ * `to_check` holds so bulk choices reject a changed list even of the same length.
  */
-export type HeldVm = { toCheck: number, 
-/**
- * Those of which a person takes the drive's version, until it lies here.
- */
-coming: number, missing: number, back: number, 
-/**
- * Those that cannot be read.
- */
-unread: number, 
-/**
- * The first of them; the numbers count all.
- */
-lines: Array<HeldLineVm>, 
-/**
- * While the files here are still looked at: how far that is, and what it waits for.
- * Nothing of the drive is sent then, and there is nothing to choose yet.
- */
-looking: string | null, };
+export type HeldVm = { toCheck: number, coming: number, missing: number, back: number, unread: number, lines: Array<HeldLineVm>, looking: string | null, choiceToken: string, };

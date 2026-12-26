@@ -51,22 +51,23 @@ export function HeldFiles({
 }) {
   const canReveal = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const [busy, setBusy] = useState(false);
-  const [asked, setAsked] = useState(false);
+  const [askedToken, setAskedToken] = useState<string | null>(null);
   if (held === null || held === undefined) return null;
 
+  const asked = askedToken !== null;
   const run = async (source: string, call: () => Promise<unknown>) => {
     setBusy(true);
     await call().catch(sayFailure(source, HELD_FAILED));
     setBusy(false);
   };
-  const choose = (path: string | null, choice: HeldChoice) =>
+  const choose = (path: string | null, choice: HeldChoice, expectedToken?: string | null) =>
     void run("files.heldChoose", async () => {
-      const seen = path === null && choice !== "read" ? held.toCheck : null;
-      const done = await filesHeldChoose(domain, drive, path, choice, seen);
-      setAsked(false);
+      const token = path === null && choice !== "read" ? (expectedToken ?? held.choiceToken) : null;
+      const done = await filesHeldChoose(domain, drive, path, choice, token);
+      setAskedToken(null);
       await onChanged();
       // By now they are others than the person was asked about.
-      if (seen !== null && done === 0) throw new Error("the list has changed");
+      if (token !== null && done === 0) throw new Error("the list has changed");
     });
   const button = (label: string, about: string, act: () => void, quiet = false) => (
     <Button
@@ -140,8 +141,8 @@ export function HeldFiles({
                 Earlier versions stay in its history.
               </p>
               <div className="flex flex-wrap gap-2">
-                {button(`Send ${count}`, drive, () => choose(null, "mine"))}
-                {button(HELD_NOT_NOW_LABEL, drive, () => setAsked(false), true)}
+                {button(`Send ${count}`, drive, () => choose(null, "mine", askedToken))}
+                {button(HELD_NOT_NOW_LABEL, drive, () => setAskedToken(null), true)}
               </div>
             </fieldset>
           ) : (
@@ -149,8 +150,10 @@ export function HeldFiles({
               <div className="flex flex-wrap gap-2">
                 {lines.filter(toCheck).every(loose)
                   ? null
-                  : button(`${HELD_THEIRS_LABEL} for all`, all, () => choose(null, "theirs"))}
-                {button(`${HELD_MINE_LABEL} for all`, all, () => setAsked(true))}
+                  : button(`${HELD_THEIRS_LABEL} for all`, all, () =>
+                      choose(null, "theirs", held.choiceToken),
+                    )}
+                {button(`${HELD_MINE_LABEL} for all`, all, () => setAskedToken(held.choiceToken))}
               </div>
               <p className="text-muted-foreground">
                 {HELD_THEIRS_NOTE} {lines.some(goes) ? HELD_REMOVE_NOTE : null}{" "}

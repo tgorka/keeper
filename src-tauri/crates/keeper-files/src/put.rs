@@ -453,6 +453,30 @@ impl Files {
         )
     }
 
+    /// [`Files::put`] for a held file a person explicitly chose to send in
+    /// passless mode: skips only the held-file refusal while still obeying the
+    /// drive look gate.
+    pub(crate) fn put_chosen_held(
+        &self,
+        file: &Path,
+        target: &Target,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<PutReport, FilesError> {
+        self.guard_left()?;
+        let (drive, op) = self.plan(target)?;
+        self.put_planned_inner(
+            file,
+            drive,
+            op,
+            None,
+            false,
+            progress,
+            &|| true,
+            Relies::Nothing,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)] // One put, each part of it once.
     fn put_planned_relying(
         &self,
@@ -465,7 +489,35 @@ impl Files {
         still: &dyn Fn() -> bool,
         relies: Relies<'_>,
     ) -> Result<PutReport, FilesError> {
-        self.refuse_held_file(file)?;
+        self.put_planned_inner(
+            file,
+            drive,
+            op,
+            conflict_of,
+            written,
+            progress,
+            still,
+            relies,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // One put, each part of it once.
+    fn put_planned_inner(
+        &self,
+        file: &Path,
+        drive: String,
+        op: PendingOp,
+        conflict_of: Option<String>,
+        written: bool,
+        progress: &mut dyn FnMut(Progress),
+        still: &dyn Fn() -> bool,
+        relies: Relies<'_>,
+        allow_held: bool,
+    ) -> Result<PutReport, FilesError> {
+        if !allow_held {
+            self.refuse_held_file(file)?;
+        }
         // While the drive's files here are looked at the put waits, and its bytes with it.
         let looked_at = self.is_looked_at(&drive)?;
         let mut sent = (0, 0, 0);
@@ -858,15 +910,15 @@ impl Files {
             held: false,
             revision: None,
         };
-        if pending.landed {
-            return self.settle_landed(&pending, report);
-        }
         // Its bytes wait with it. They are what was put, by their hash, whatever became of
-        // the file since.
+        // the file since. Gate landed puts too before touching marks.
         if self.is_looked_at(&pending.drive)? {
             // What waits behind it for another drive need not.
             report.held = true;
             return Ok(report);
+        }
+        if pending.landed {
+            return self.settle_landed(&pending, report);
         }
         let mut unmarked = unmarked;
         for _ in 0..COPY_ATTEMPTS {
@@ -1486,7 +1538,13 @@ impl Files {
         // (keeper's own absence is never the person's delete), and a file
         // saved there since is never overwritten by the fetch.
         self.local.forget_seen(of)?;
-        if let Err(error) = self.materialize(&Target::Entry(of.to_owned()), &mut |_| {}) {
+        let fetched = self
+            .resolve(&Target::Entry(of.to_owned()))
+            .and_then(|entry| {
+                let listed = self.listed(&entry)?;
+                self.materialize_recovered(&entry, listed, &mut |_| {})
+            });
+        if let Err(error) = fetched {
             tracing::warn!(%error, "files: the accepted revision did not arrive yet");
         }
         Ok(())

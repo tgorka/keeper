@@ -33,12 +33,14 @@ use keeper_ports::transfer::UploadTarget;
 use keeper_ports::{LinkState, WindowBase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::command::unreachable;
 use crate::folder::{DirHandle, Item, ItemKind};
 use crate::live_tree::LiveTree;
 use crate::local::held::Hold;
 use crate::local::{Seen, DOMAIN_WIDE};
+use crate::put::{PutOutcome, PutReport};
 use crate::queue::Pending;
 use crate::writeback::{
     content_of, fold_path, identity_of, join, parent_of, under, Cards, Disk, DiskFile,
@@ -132,22 +134,48 @@ pub struct HeldLineVm {
 }
 
 /// What is held of a drive since the system stopped with keeper at work.
+///
+/// Counts all holds (`to_check`, `coming` for copies on their way, `missing`, `back`, and
+/// `unread`); `lines` holds the first slice; `looking` describes an in-progress look while
+/// nothing of the drive is sent or chosen; `choice_token` identifies the exact current set of
+/// `to_check` holds so bulk choices reject a changed list even of the same length.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HeldVm {
     pub to_check: u32,
-    /// Those of which a person takes the drive's version, until it lies here.
     pub coming: u32,
     pub missing: u32,
     pub back: u32,
-    /// Those that cannot be read.
     pub unread: u32,
-    /// The first of them; the numbers count all.
     pub lines: Vec<HeldLineVm>,
-    /// While the files here are still looked at: how far that is, and what it waits for.
-    /// Nothing of the drive is sent then, and there is nothing to choose yet.
     pub looking: Option<String>,
+    pub choice_token: String,
+}
+
+/// A deterministic digest of the exact set of to-check holds currently offered for a bulk choice.
+fn choice_token(holds: &[Hold]) -> String {
+    let mut items: Vec<&Hold> = holds.iter().filter(|hold| hold.why.is_to_check()).collect();
+    items.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+    let mut hasher = Sha256::new();
+    for hold in items {
+        let file = &hold.file;
+        let why = serde_json::to_string(&hold.why).unwrap_or_default();
+        for part in [
+            file.path.as_str(),
+            file.entry_id.as_str(),
+            file.content_id.as_str(),
+            why.as_str(),
+        ] {
+            let len = u64::try_from(part.len()).unwrap_or(u64::MAX);
+            hasher.update(len.to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hasher.update(file.size.to_le_bytes());
+        hasher.update(file.mtime_ns.to_le_bytes());
+        hasher.update(file.inode.to_le_bytes());
+    }
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 /// What a pass leaves alone in a drive's folder.
@@ -620,9 +648,12 @@ impl Files {
         }
     }
 
-    /// The one gate for what leaves this device ([`Files::deliver`]): why a request of
-    /// `payload` stays here while the files of a drive it changes are looked at. One that
-    /// names nothing this device knows may be of any drive.
+    /// The gate for entry-mutating requests leaving this device ([`Files::deliver`]): holds
+    /// any request naming `id`, `entry_id`, or `parent_id` while a drive it changes is still
+    /// looked at (or while any drive is looked at if none of the named IDs is in this replica
+    /// yet). Server-side requests that name no entry (proposal decisions, event
+    /// acknowledgements/reversals, retention settings) do not send local folder state and are
+    /// not held.
     pub(crate) fn still_looked_at(
         &self,
         payload: &Value,
@@ -740,6 +771,8 @@ impl Files {
                     if safe && !self.take_away(&hold)? {
                         continue;
                     }
+                    // The person chose Theirs for this file while it still lies at its place.
+                    self.local.release_held_note(&hold.file)?;
                 }
                 self.local.rehold(&hold, None)?;
                 self.local.forget_seen(&hold.file.entry_id)?;
@@ -772,6 +805,7 @@ impl Files {
         };
         let there =
             || sample_at(&bound.dir, path).map_err(|error| FilesError::storage("look", &error));
+        let mut handled_here = false;
         if let Some((dir, sample)) = there()? {
             if !identity_of(&hold.file, &sample) {
                 // The drive's by now, or somebody's.
@@ -805,10 +839,20 @@ impl Files {
                     self.local.note_failure(hold, Some(why))?;
                 }
             }
+            handled_here = true;
         }
         match there()? {
-            Some((_, sample)) => Ok(!identity_of(&hold.file, &sample)),
+            Some((_, sample)) => {
+                let done = !identity_of(&hold.file, &sample);
+                if done && handled_here {
+                    self.local.release_held_note(&hold.file)?;
+                }
+                Ok(done)
+            }
             None => {
+                if handled_here {
+                    self.local.release_held_note(&hold.file)?;
+                }
                 // One that lies at another place here comes from there by itself.
                 let row = self.local.seen(&entry.id)?;
                 let lies = |row: &Seen| {
@@ -817,7 +861,7 @@ impl Files {
                 };
                 if !row.is_some_and(|row| fold_path(&row.path) != fold_path(path) && lies(&row)) {
                     let listed = self.listed(entry)?;
-                    self.materialize_listed(entry, listed, &mut |_| {})?;
+                    self.materialize_recovered(entry, listed, &mut |_| {})?;
                 }
                 Ok(true)
             }
@@ -863,7 +907,7 @@ impl Files {
                 return Ok(());
             }
             let listed = self.listed(&entry)?;
-            match self.materialize_listed(&entry, listed, &mut |_| {}) {
+            match self.materialize_recovered(&entry, listed, &mut |_| {}) {
                 Ok(_) => {
                     // One that was on its way here for the first time was nobody's to delete.
                     let was_here = !hold.file.content_id.is_empty();
@@ -886,14 +930,20 @@ impl Files {
         Ok(())
     }
 
-    /// What is held of `drive`. A held file a person gave another name is held there, also
-    /// where it comes from another drive's folder or was away for a while: a name says
-    /// nothing of what is in it.
+    /// What is held of `drive`. A held or pre-stop missing file that appears under another
+    /// name — including across drives, before the first walk, after choosing `Theirs`, or
+    /// after confirming `Back` — is held there until the person explicitly sends it.
     pub(crate) fn follow_renamed(&self, drive: &str, disk: &Disk) -> Result<Vec<Hold>, FilesError> {
+        if self.local.is_unwalked(drive)? {
+            return self.local.holds(drive);
+        }
         let mut all = Vec::new();
         for row in self.local.drives()? {
             all.extend(self.local.holds(&row.drive)?);
         }
+        let unsure_all = self.local.unsure_all()?;
+        let remembered = self.local.remembered_holds()?;
+        let start = self.local.start()?;
         let is_there = |hold: &Hold| {
             let there = disk.file_at(&hold.file.path);
             there.is_some_and(|there| identity_of(&hold.file, &there.sample))
@@ -901,51 +951,206 @@ impl Files {
         let of_here = |hold: &Hold| hold.file.drive == drive;
         let follows = |hold: &&Hold| {
             !matches!(hold.why, HeldWhy::Folder | HeldWhy::Unread)
-                && hold.file.mtime_ns != 0
+                && hold.file.inode != 0
                 && !(of_here(hold) && is_there(hold))
         };
         let left: Vec<&Hold> = all.iter().filter(follows).collect();
-        let mut by_inode: HashMap<u64, usize> = HashMap::new();
-        if !left.is_empty() {
-            let files = disk.files.iter().enumerate();
-            by_inode.extend(files.map(|(at, file)| (file.sample.inode, at)));
+        let mut by_inode: HashMap<u64, Vec<usize>> = HashMap::new();
+        if !left.is_empty() || !unsure_all.is_empty() || !remembered.is_empty() {
+            for (at, file) in disk.files.iter().enumerate() {
+                by_inode.entry(file.sample.inode).or_default().push(at);
+            }
         }
         let mut moved = Vec::new();
+        let mut queued_places: HashSet<String> = HashSet::new();
+        let make_seen = |found: &DiskFile, known_content: Option<&str>| -> (Seen, bool) {
+            if let Some(content) = known_content.filter(|c| !c.is_empty()) {
+                return (
+                    Seen {
+                        entry_id: String::new(),
+                        drive: drive.to_owned(),
+                        path: found.rel.clone(),
+                        content_id: content.to_owned(),
+                        size: found.sample.size,
+                        mtime_ns: found.sample.mtime_ns,
+                        inode: found.sample.inode,
+                    },
+                    false,
+                );
+            }
+            match content_of(&found.abs, &found.sample) {
+                Some(content) => (
+                    Seen {
+                        entry_id: String::new(),
+                        drive: drive.to_owned(),
+                        path: found.rel.clone(),
+                        content_id: content,
+                        size: found.sample.size,
+                        mtime_ns: found.sample.mtime_ns,
+                        inode: found.sample.inode,
+                    },
+                    false,
+                ),
+                None => (
+                    Seen {
+                        entry_id: String::new(),
+                        drive: drive.to_owned(),
+                        path: found.rel.clone(),
+                        content_id: found.sample.ctime_ns.to_string(),
+                        size: found.sample.size,
+                        mtime_ns: found.sample.mtime_ns,
+                        inode: found.sample.inode,
+                    },
+                    true,
+                ),
+            }
+        };
         for hold in left {
-            let found = by_inode.get(&hold.file.inode).map(|at| &disk.files[*at]);
-            let Some(found) = found.filter(|found| identity_of(&hold.file, &found.sample)) else {
+            let Some(indices) = by_inode.get(&hold.file.inode) else {
                 continue;
             };
-            let place = fold_path(&found.rel);
-            let is_here = |file: &Seen| file.drive == drive && fold_path(&file.path) == place;
-            let file = Seen {
-                drive: drive.to_owned(),
-                path: found.rel.clone(),
-                entry_id: String::new(),
-                ..hold.file.clone()
-            };
-            if self.local.rows_of(&file)?.iter().any(is_here)
-                || all.iter().any(|one| is_here(&one.file) && is_there(one))
-            {
-                continue;
-            }
-            // Release or transition the original place once the file no longer lies there.
-            let gone_there = of_here(hold) || !self.lies_there(hold)?;
-            if gone_there && matches!(hold.why, HeldWhy::Differs | HeldWhy::Copy) {
-                self.local.rehold(hold, Some(HeldWhy::Missing))?;
-            } else if gone_there && matches!(hold.why, HeldWhy::Stray | HeldWhy::Loose) {
-                self.local.rehold(hold, None)?;
-            }
-            // One of which the drive's version was taken goes in under its new name.
-            if hold.why != HeldWhy::Copy {
-                let why = match hold.why {
-                    HeldWhy::Stray if of_here(hold) => HeldWhy::Stray,
-                    _ => HeldWhy::Loose,
+            for &at in indices {
+                let found = &disk.files[at];
+                let matches = if hold.file.mtime_ns != 0 {
+                    identity_of(&hold.file, &found.sample)
+                } else {
+                    !start.is_before(&found.sample)
                 };
-                let failed = None;
-                moved.push(Hold { file, why, failed });
-            } else {
-                self.local.release_held_note(&file)?;
+                if !matches {
+                    continue;
+                }
+                let place = fold_path(&found.rel);
+                if of_here(hold) && place == fold_path(&hold.file.path) {
+                    continue;
+                }
+                let is_here = |file: &Seen| file.drive == drive && fold_path(&file.path) == place;
+                let known_content =
+                    (hold.file.mtime_ns != 0).then_some(hold.file.content_id.as_str());
+                let (file, unread) = make_seen(found, known_content);
+                if queued_places.contains(&place)
+                    || self.local.rows_of(&file)?.iter().any(is_here)
+                    || all.iter().any(|one| is_here(&one.file) && is_there(one))
+                {
+                    continue;
+                }
+                // Release or transition the original place once the file no longer lies there.
+                // When an entire parent folder on this drive moved, wait until `structure()`
+                // tries to rename that folder before marking its old paths Missing (otherwise
+                // a concurrent round would recreate the old folder and split the rename).
+                let gone_there = of_here(hold) || !self.lies_there(hold)?;
+                let folder_moved_here = of_here(hold)
+                    && hold.why == HeldWhy::Differs
+                    && !parent_of(&hold.file.path).is_empty()
+                    && !disk.has_dir(parent_of(&hold.file.path));
+                if gone_there
+                    && !folder_moved_here
+                    && (hold.why == HeldWhy::Differs
+                        || (of_here(hold) && hold.why == HeldWhy::Copy))
+                {
+                    self.local.rehold(hold, Some(HeldWhy::Missing))?;
+                } else if gone_there && matches!(hold.why, HeldWhy::Stray | HeldWhy::Loose) {
+                    self.local.rehold(hold, None)?;
+                }
+                let why = if unread {
+                    HeldWhy::Unread
+                } else if (hold.why == HeldWhy::Stray && of_here(hold))
+                    || (hold.file.mtime_ns == 0 && self.lives(drive, &file.content_id)?)
+                {
+                    HeldWhy::Stray
+                } else {
+                    HeldWhy::Loose
+                };
+                queued_places.insert(place);
+                moved.push(Hold {
+                    file,
+                    why,
+                    failed: None,
+                });
+            }
+        }
+        // Pre-stop unsure files from any drive that moved before their own drive walked.
+        for was in &unsure_all {
+            if was.inode == 0 {
+                continue;
+            }
+            let Some(indices) = by_inode.get(&was.inode) else {
+                continue;
+            };
+            for &at in indices {
+                let found = &disk.files[at];
+                let place = fold_path(&found.rel);
+                if was.drive == drive && place == fold_path(&was.path) {
+                    continue;
+                }
+                if start.is_before(&found.sample) {
+                    continue;
+                }
+                let is_here = |file: &Seen| file.drive == drive && fold_path(&file.path) == place;
+                let (file, unread) = make_seen(found, None);
+                if queued_places.contains(&place)
+                    || self.local.rows_of(&file)?.iter().any(is_here)
+                    || all.iter().any(|one| is_here(&one.file) && is_there(one))
+                {
+                    continue;
+                }
+                let why = if unread {
+                    HeldWhy::Unread
+                } else if self.lives(drive, &file.content_id)? {
+                    HeldWhy::Stray
+                } else {
+                    HeldWhy::Loose
+                };
+                queued_places.insert(place);
+                moved.push(Hold {
+                    file,
+                    why,
+                    failed: None,
+                });
+            }
+        }
+        // Held or missing identities remembered across Copy/Back completion and offline drives.
+        for rem in &remembered {
+            if rem.inode == 0 {
+                continue;
+            }
+            let Some(indices) = by_inode.get(&rem.inode) else {
+                continue;
+            };
+            for &at in indices {
+                let found = &disk.files[at];
+                let matches = if rem.mtime_ns != 0 {
+                    found.sample.size == rem.size
+                        && found.sample.mtime_ns == rem.mtime_ns
+                        && found.sample.inode == rem.inode
+                } else {
+                    !start.is_before(&found.sample)
+                };
+                if !matches {
+                    continue;
+                }
+                let place = fold_path(&found.rel);
+                let is_here = |file: &Seen| file.drive == drive && fold_path(&file.path) == place;
+                let known_content = (rem.mtime_ns != 0).then_some(rem.content_id.as_str());
+                let (file, unread) = make_seen(found, known_content);
+                if queued_places.contains(&place)
+                    || self.local.rows_of(&file)?.iter().any(is_here)
+                    || all.iter().any(|one| is_here(&one.file) && is_there(one))
+                {
+                    continue;
+                }
+                let why = if unread {
+                    HeldWhy::Unread
+                } else if rem.mtime_ns == 0 && self.lives(drive, &file.content_id)? {
+                    HeldWhy::Stray
+                } else {
+                    HeldWhy::Loose
+                };
+                queued_places.insert(place);
+                moved.push(Hold {
+                    file,
+                    why,
+                    failed: None,
+                });
             }
         }
         if moved.is_empty() && all.iter().all(|hold| !of_here(hold)) {
@@ -964,7 +1169,18 @@ impl Files {
         tree: &LiveTree<'_>,
     ) -> Result<HeldHere, FilesError> {
         let mut here = HeldHere::default();
-        for mut hold in self.follow_renamed(drive, disk)? {
+        let unwalked = self.local.is_unwalked(drive)?;
+        let holds = if unwalked {
+            self.local.holds(drive)?
+        } else {
+            self.follow_renamed(drive, disk)?
+        };
+        let moved_in_folder: HashSet<(u64, u64, i128)> = holds
+            .iter()
+            .filter(|h| h.why != HeldWhy::Differs && disk.file_at(&h.file.path).is_some())
+            .map(|h| (h.file.inode, h.file.size, h.file.mtime_ns))
+            .collect();
+        for mut hold in holds {
             let place = fold_path(&hold.file.path);
             let is_held = matches!(
                 hold.why,
@@ -1025,6 +1241,7 @@ impl Files {
                         .is_some_and(|one| one.content_id.as_ref() == Some(&file.content_id)) =>
                 {
                     self.local.rehold(&hold, None)?;
+                    self.local.release_held_note(file)?;
                 }
                 HeldWhy::Back => {}
                 HeldWhy::Missing if there.is_none() && !taken => {
@@ -1042,8 +1259,15 @@ impl Files {
                     here.rows.insert(file.entry_id.clone());
                 }
                 // Taken away, and it was only held: it comes back once, and is said.
+                // Defer while unwalked or while a whole folder rename is being paired on this pass.
                 HeldWhy::Differs if there.is_none() => {
-                    self.local.rehold(&hold, Some(HeldWhy::Missing))?;
+                    let defer = unwalked
+                        || (!parent_of(&file.path).is_empty()
+                            && !disk.has_dir(parent_of(&file.path))
+                            && moved_in_folder.contains(&(file.inode, file.size, file.mtime_ns)));
+                    if !defer {
+                        self.local.rehold(&hold, Some(HeldWhy::Missing))?;
+                    }
                     here.rows.insert(file.entry_id.clone());
                 }
                 _ => {
@@ -1054,6 +1278,45 @@ impl Files {
             }
         }
         Ok(here)
+    }
+
+    /// After `structure()` finishes pairing folder renames: any `Differs` hold whose parent
+    /// folder is still missing on disk (was not renamed on the server) transitions to `Missing`
+    /// so the original is fetched back and not listed twice.
+    pub(crate) fn settle_deferred_folder_holds(
+        &self,
+        drive: &str,
+        disk: &Disk,
+    ) -> Result<(), FilesError> {
+        if self.local.is_unwalked(drive)? {
+            return Ok(());
+        }
+        for hold in self.local.holds(drive)? {
+            if hold.why == HeldWhy::Differs
+                && !parent_of(&hold.file.path).is_empty()
+                && !disk.has_dir(parent_of(&hold.file.path))
+                && disk.file_at(&hold.file.path).is_none()
+            {
+                self.local.rehold(&hold, Some(HeldWhy::Missing))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// After a folder rename `from -> to` succeeds on the server, drop superseded `Differs`
+    /// holds still pointing at `from/...` whose files are already held under `to/...`.
+    pub(crate) fn drop_moved_folder_holds(
+        &self,
+        drive: &str,
+        from: &str,
+    ) -> Result<(), FilesError> {
+        let from_fold = fold_path(from);
+        for hold in self.local.holds(drive)? {
+            if hold.why == HeldWhy::Differs && under(&fold_path(&hold.file.path), &from_fold) {
+                self.local.rehold(&hold, None)?;
+            }
+        }
+        Ok(())
     }
 
     /// The first time a pass walks a drive's folder after a stop: of the files no row
@@ -1097,14 +1360,27 @@ impl Files {
         let moved: HashSet<(u64, u64, i128)> = gone
             .map(|seen| (seen.inode, seen.size, seen.mtime_ns))
             .collect();
-        let (were, start) = (self.missing_files(drive)?, self.local.start()?);
-        // Folders keeper knew by their device and inode: if a folder was renamed before the
-        // look, a file inside it may have come from its former place even with a new inode.
-        let mut renamed_dirs = HashMap::new();
-        for (entry_id, dir_id) in self.local.folder_ids(drive, disk.dev)? {
-            if let Some(orig) = scan.tree.path_of(&entry_id)? {
+        let (were, start) = (self.missing_files()?, self.local.start()?);
+        // Folders keeper knew by their device and inode: pre-stop snapshots are kept untouched
+        // by mkdir, pin, and materialize until the walk finishes, so a file inside a renamed
+        // folder is still traced back to its former place.
+        let stop_places = self.local.stop_folder_places(drive)?;
+        let mut renamed_dirs: HashMap<_, String> = HashMap::new();
+        let mut dir_entry_ids: HashMap<_, String> = HashMap::new();
+        for (entry_id, dir_id) in self
+            .local
+            .folder_ids(drive, disk.dev)?
+            .into_iter()
+            .chain(self.local.stop_folder_ids(drive, disk.dev)?)
+        {
+            let orig = match scan.tree.path_of(&entry_id)? {
+                Some(orig) => Some(orig.to_string()),
+                None => stop_places.get(&entry_id).cloned(),
+            };
+            if let Some(orig) = orig {
                 renamed_dirs.insert(dir_id, orig);
             }
+            dir_entry_ids.insert(dir_id, entry_id);
         }
         let mut holds = Vec::new();
         let began = Instant::now();
@@ -1142,18 +1418,6 @@ impl Files {
                 looked = Looked::Again;
                 break;
             }
-            let above = scan
-                .tree
-                .at(parent_of(&file.rel))?
-                .map(|dir| dir.id.clone());
-            let name = file
-                .rel
-                .rsplit_once('/')
-                .map_or(&*file.rel, |(_, name)| name);
-            let awaited = above
-                .as_deref()
-                .and_then(|above| waiting.get(&(above, name_fold(name))))
-                .map(Vec::as_slice);
             let former = (!renamed_dirs.is_empty()).then(|| {
                 let mut dir = parent_of(&file.rel);
                 while !dir.is_empty() {
@@ -1171,6 +1435,35 @@ impl Files {
                 None
             });
             let former = former.flatten();
+            // Match pending Creates under the current parent, the recorded former parent path,
+            // and the recorded pre-stop entry ID of the containing directory.
+            let mut awaited_list: Vec<&str> = Vec::new();
+            for rel in std::iter::once(file.rel.as_str()).chain(former.as_deref()) {
+                if let Some(dir) = scan.tree.at(parent_of(rel))? {
+                    let leaf_name = rel.rsplit_once('/').map_or(rel, |(_, name)| name);
+                    if let Some(digests) = waiting.get(&(dir.id.as_str(), name_fold(leaf_name))) {
+                        awaited_list.extend(digests.iter().copied());
+                    }
+                }
+            }
+            let parent_rel = parent_of(&file.rel);
+            if !parent_rel.is_empty() {
+                if let Some(parent_entry_id) = disk
+                    .dir_id(parent_rel)
+                    .and_then(|id| dir_entry_ids.get(&id))
+                {
+                    let leaf_name = file
+                        .rel
+                        .rsplit_once('/')
+                        .map_or(&*file.rel, |(_, name)| name);
+                    if let Some(digests) =
+                        waiting.get(&(parent_entry_id.as_str(), name_fold(leaf_name)))
+                    {
+                        awaited_list.extend(digests.iter().copied());
+                    }
+                }
+            }
+            let awaited = (!awaited_list.is_empty()).then_some(awaited_list.as_slice());
             let at = self::place(drive, &file.rel, id);
             let known = (&were, awaited, former.as_deref());
             match self.judge(&scan.tree, &at, &file.abs, sample, known)? {
@@ -1222,13 +1515,28 @@ impl Files {
         Ok(looked)
     }
 
-    /// The files of `drive`, by number, of which a row speaks and which are not found at
-    /// their places since the stop.
-    fn missing_files(&self, drive: &str) -> Result<HashSet<u64>, FilesError> {
-        let holds = self.local.holds(drive)?.into_iter();
-        let gone = holds.filter(|hold| matches!(hold.why, HeldWhy::Missing | HeldWhy::Back));
-        let inodes = gone.map(|hold| hold.file.inode);
-        Ok(inodes.filter(|inode| *inode != 0).collect())
+    /// The files across all drives of this domain, by inode, of which a row spoke and which
+    /// are missing, unsure, or remembered as held since the stop.
+    fn missing_files(&self) -> Result<HashSet<u64>, FilesError> {
+        let mut inodes = HashSet::new();
+        for row in self.local.drives()? {
+            for hold in self.local.holds(&row.drive)? {
+                if matches!(hold.why, HeldWhy::Missing | HeldWhy::Back) && hold.file.inode != 0 {
+                    inodes.insert(hold.file.inode);
+                }
+            }
+        }
+        for was in self.local.unsure_all()? {
+            if was.inode != 0 {
+                inodes.insert(was.inode);
+            }
+        }
+        for rem in self.local.remembered_holds()? {
+            if rem.inode != 0 {
+                inodes.insert(rem.inode);
+            }
+        }
+        Ok(inodes)
     }
 
     /// What a file at `at`, of which no row speaks, is after a stop, where the files `were`
@@ -1375,6 +1683,7 @@ impl Files {
             }
             .to_owned(),
         };
+        let token = choice_token(&holds);
         let mut lines: Vec<HeldLineVm> = holds.iter().map(line).collect();
         lines.sort_by_key(|line| (!line.why.is_to_check(), line.why == HeldWhy::Back));
         lines.truncate(LINES);
@@ -1386,18 +1695,19 @@ impl Files {
             unread: count(&|why| why == HeldWhy::Unread),
             lines,
             looking,
+            choice_token: token,
         }))
     }
 
     /// Send a file a person chose, where no pass comes that would.
-    fn put_held(&self, hold: &Hold) -> Result<(), FilesError> {
+    fn put_held(&self, hold: &Hold) -> Result<Option<PutReport>, FilesError> {
         let (drive, path) = (hold.file.drive.clone(), hold.file.path.clone());
         let Some(folder) = self.local.folder_binding(&drive)?.folder else {
-            return Ok(());
+            return Ok(None);
         };
         let file = folder.join(&path);
-        self.put(&file, &Target::Path { drive, path }, &mut |_| {})?;
-        Ok(())
+        self.put_chosen_held(&file, &Target::Path { drive, path }, &mut |_| {})
+            .map(Some)
     }
 
     /// Whether the held file still lies where it was held.
@@ -1437,7 +1747,7 @@ impl Files {
     }
 
     /// Do as a person chose with what is held at `path` of `drive`, or, with none, with all
-    /// that is to check: with `seen`, only while that is as many as they were asked about.
+    /// that is to check: with `token`, only while the offered set matches that exact token.
     /// How many it was. What is on its way as the drive's version is left to that then, and
     /// what the drive has no version of stays to check.
     ///
@@ -1449,7 +1759,7 @@ impl Files {
         drive: &str,
         path: Option<&str>,
         choice: HeldChoice,
-        seen: Option<u32>,
+        token: Option<&str>,
     ) -> Result<u32, FilesError> {
         self.guard_left()?;
         // There may be more to choose about, and nothing can be sent yet.
@@ -1458,8 +1768,10 @@ impl Files {
         }
         let mut done = 0;
         let holds = self.local.holds(drive)?;
-        let to_check = holds.iter().filter(|hold| hold.why.is_to_check()).count();
-        if path.is_none() && seen.is_some_and(|seen| usize::try_from(seen) != Ok(to_check)) {
+        if path.is_none()
+            && choice != HeldChoice::Read
+            && token.is_some_and(|expected| expected != choice_token(&holds))
+        {
             return Ok(0);
         }
         for hold in holds {
@@ -1486,11 +1798,19 @@ impl Files {
                 _ => continue,
             };
             let let_go = choice == HeldChoice::Mine && is_file;
+            if let_go && self.passless {
+                let Some(report) = self.put_held(&hold)? else {
+                    continue;
+                };
+                if matches!(
+                    report.outcome,
+                    PutOutcome::Dropped(_) | PutOutcome::Refused { .. }
+                ) {
+                    continue;
+                }
+            }
             let changed = self.local.choose_row(&hold, to, doubt, let_go)?;
             done += u32::from(changed);
-            if changed && let_go && self.passless {
-                self.put_held(&hold)?;
-            }
         }
         Ok(done)
     }
@@ -1561,8 +1881,11 @@ impl Files {
             && identity_of(&hold.file, &sample)
             && content_of(&dir.path().join(leaf(path)), &sample).as_deref() == content
             && self.take_file(&dir, leaf(path), &sample, &closed, content);
-        if gone && hold.why == HeldWhy::Stray {
-            take_folders(parent_of(path));
+        if gone {
+            let _ = self.local.release_held_note(&hold.file);
+            if hold.why == HeldWhy::Stray {
+                take_folders(parent_of(path));
+            }
         }
         Ok(gone)
     }
@@ -1595,6 +1918,7 @@ impl Files {
         };
         let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let file = real(file);
+        let mut copy_in_place = false;
         for row in self.local.drives()? {
             let Some(folder) = row.folder else {
                 continue;
@@ -1610,14 +1934,39 @@ impl Files {
                 let drive = row.drive;
                 return Err(FilesError::Local(LocalRefusal::Looking { drive }));
             }
-            // One whose copy a person chose goes in as that.
+            let holds = self.local.holds(&row.drive)?;
+            // One whose copy a person chose goes in from its own place as that.
+            if place.as_ref().is_some_and(|at| {
+                holds.iter().any(|hold| {
+                    hold.why == HeldWhy::Copy
+                        && &fold_path(&hold.file.path) == at
+                        && identity_of(&hold.file, &sample)
+                })
+            }) {
+                copy_in_place = true;
+            }
             let is_it = |hold: &Hold| {
                 (hold.why.is_to_check() || hold.why == HeldWhy::Unread)
                     && (identity_of(&hold.file, &sample)
                         || place.as_ref() == Some(&fold_path(&hold.file.path)))
             };
-            if self.local.holds(&row.drive)?.iter().any(is_it) {
+            if holds.iter().any(is_it) {
                 let path = below.map_or_else(|| file.display().to_string(), str::to_owned);
+                return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
+            }
+        }
+        if !copy_in_place {
+            let start = self.local.start()?;
+            let remembered = self.local.remembered_holds()?;
+            if remembered.iter().any(|rem| {
+                rem.inode == sample.inode
+                    && if rem.mtime_ns != 0 {
+                        rem.size == sample.size && rem.mtime_ns == sample.mtime_ns
+                    } else {
+                        !start.is_before(&sample)
+                    }
+            }) {
+                let path = file.display().to_string();
                 return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
             }
         }

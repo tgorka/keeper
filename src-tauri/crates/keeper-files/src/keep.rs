@@ -270,7 +270,7 @@ impl Files {
             failed: Vec::new(),
         };
         self.check_held(&drive, &rule.folder, &generation, &mut report)?;
-        for pinned in self.sync_pins_in(Some(&drive), &mut |_| {})? {
+        for pinned in self.sync_pins_in(Some(&drive), false, &mut |_| {})? {
             report.arrived.extend(pinned.arrived);
             report.left_out.extend(pinned.left_out);
             report.failed.extend(pinned.failed);

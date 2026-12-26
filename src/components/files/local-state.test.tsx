@@ -459,6 +459,7 @@ describe("the drive card on a phone", () => {
             unread: 1,
             lines: [],
             looking,
+            choiceToken: "sha256:test",
           },
         }}
         busy={false}

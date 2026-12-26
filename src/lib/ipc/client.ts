@@ -5305,16 +5305,16 @@ export async function filesDehydrate(domain: string, drive: string, path: string
 
 /**
  * Do as the person chose with what is to check of a drive since the computer stopped: with the
- * file at `path`, or with all of them while they are as many as were `seen`. How many it was.
+ * file at `path`, or with all of them while the offered set matches `token`. How many it was.
  */
 export async function filesHeldChoose(
   domain: string,
   drive: string,
   path: string | null,
   choice: HeldChoice,
-  seen: number | null,
+  token: string | null,
 ): Promise<number> {
-  return await invoke<number>("files_held_choose", { domain, drive, path, choice, seen });
+  return await invoke<number>("files_held_choose", { domain, drive, path, choice, token });
 }
 
 /** *Release now*: one release pass over every drive of the domain with a folder (119.1). */

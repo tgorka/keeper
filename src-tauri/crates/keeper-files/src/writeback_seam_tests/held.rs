@@ -1348,16 +1348,25 @@ fn a_choice_for_all_is_for_what_it_was_offered_for() {
     fs::rename(here.path("c.md"), here.path("d.md")).unwrap();
     here.passes(2);
     assert_eq!(here.to_check(), ["a.md", "b.md", "d.md"]);
-    let all = |here: &Here, choice, seen| {
+    let all = |here: &Here, choice, token: &str| {
         here.dev
             .files
-            .choose_held(DRIVE, None, choice, Some(seen))
+            .choose_held(DRIVE, None, choice, Some(token))
             .unwrap()
     };
+    let token = |here: &Here| {
+        here.dev
+            .files
+            .held_files(DRIVE)
+            .unwrap()
+            .unwrap()
+            .choice_token
+    };
+    let before = token(&here);
     assert_eq!(
         (
-            all(&here, HeldChoice::Mine, 2),
-            all(&here, HeldChoice::Theirs, 4)
+            all(&here, HeldChoice::Mine, "sha256:stale"),
+            all(&here, HeldChoice::Theirs, "sha256:other")
         ),
         (0, 0)
     );
@@ -1365,13 +1374,20 @@ fn a_choice_for_all_is_for_what_it_was_offered_for() {
     here.space.store(1, Ordering::SeqCst);
     assert_eq!(here.choose(Some("a.md"), HeldChoice::Theirs), 1);
     here.passes(2);
+    assert_eq!(all(&here, HeldChoice::Theirs, &before), 0, "stale token");
+    let after_a = token(&here);
     assert_eq!(
-        all(&here, HeldChoice::Theirs, 2),
+        all(&here, HeldChoice::Theirs, &after_a),
         1,
         "not the one with another name"
     );
     assert_eq!(here.to_check(), ["d.md"]);
-    assert_eq!(all(&here, HeldChoice::Mine, 1), 1, "not those on their way");
+    let after_b = token(&here);
+    assert_eq!(
+        all(&here, HeldChoice::Mine, &after_b),
+        1,
+        "not those on their way"
+    );
     here.space.store(u64::MAX, Ordering::SeqCst);
     here.passes(5);
     let texts = [&first, &second, &third].map(|id| here.on_the_drive(id));

@@ -275,7 +275,9 @@ pub struct RoundReport {
     pub scheduled: Vec<DriveRelease>,
 }
 
-/// A drive's card (UX-DR-E119-6): its folder, mode and what it holds here.
+/// A drive's card (UX-DR-E119-6): its folder, mode, what it holds here, and
+/// (`held`) what the drive's folder has to check since the system stopped and
+/// what came back.
 #[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -294,7 +296,7 @@ pub struct DriveCardVm {
     /// What write-back is doing in the drive's folder (119.2): filled in by
     /// the shell from the domain's [`crate::writeback::WriteBack`] cards.
     pub write_back: Option<crate::writeback::WriteBackVm>,
-    /// What the drive's folder has to check since the system stopped, and what came back.
+    // What the drive's folder has to check since the system stopped, and what came back.
     #[ts(optional = nullable)]
     pub held: Option<crate::after_stop::HeldVm>,
 }
@@ -1134,6 +1136,27 @@ impl Files {
         listed: Listed,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Materialized, FilesError> {
+        self.materialize_listed_inner(entry, listed, false, progress)
+    }
+
+    /// Recovery fetch after a stop: publishing onto an absent path requires an
+    /// atomic no-clobber primitive (`publish_if_absent`), never a racy fallback.
+    pub(crate) fn materialize_recovered(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
+        self.materialize_listed_inner(entry, listed, true, progress)
+    }
+
+    fn materialize_listed_inner(
+        &self,
+        entry: &Entry,
+        listed: Listed,
+        atomic_only: bool,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Materialized, FilesError> {
         let (Some(content_id), Some(size)) = (entry.content_id.clone(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
@@ -1344,6 +1367,7 @@ impl Files {
         // was empty, never overwrite a save that landed after the last read.
         let published_at = self.now();
         let published = match before {
+            None if atomic_only => dir.publish_if_absent(tmp, &dir, leaf),
             None => dir.rename_if_absent(tmp, &dir, leaf),
             Some(_) => dir.rename_over(tmp, &dir, leaf),
         };
@@ -1410,7 +1434,15 @@ impl Files {
         self.local.set_entry_pinned(&entry.id, true)?;
         let mut report = Pinned::of(listed.clone());
         let labelled = self.labelled_entries()?;
-        self.fetch_under(&entry, listed, false, &labelled, &mut report, progress)?;
+        self.fetch_under(
+            &entry,
+            listed,
+            false,
+            true,
+            &labelled,
+            &mut report,
+            progress,
+        )?;
         Ok(report)
     }
 
@@ -1439,11 +1471,13 @@ impl Files {
         self.local.set_pin_rules_anew(drive, rules, &chosen)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_under(
         &self,
         root: &Entry,
         listed: Listed,
         from_sweep: bool,
+        skip_unwalked: bool,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -1462,18 +1496,28 @@ impl Files {
                     }
                 }
                 Kind::File => {
-                    self.fetch_one(&entry, listed, from_sweep, labelled, report, progress)?;
+                    self.fetch_one(
+                        &entry,
+                        listed,
+                        from_sweep,
+                        skip_unwalked,
+                        labelled,
+                        report,
+                        progress,
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_one(
         &self,
         entry: &Entry,
         listed: Listed,
         from_sweep: bool,
+        skip_unwalked: bool,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -1489,12 +1533,26 @@ impl Files {
             return Ok(());
         }
         let dest = self.local_path(&listed.entry.drive, &path)?;
-        // Until the first walk after a stop finishes, do not fetch missing files or recreate
-        // missing folders (which would overwrite recorded folder inodes before renamed folders
-        // are recognized). Existing matching files may still be adopted.
+        // Until the first walk after a stop finishes on a write-back drive, do not fetch
+        // missing files or recreate missing folders (which would overwrite recorded folder
+        // inodes before renamed folders are recognized). Existing matching files may still
+        // be adopted, and pull-only `keep` fetches missing files safely without write-back.
         if from_sweep
+            && skip_unwalked
             && self.local.is_unwalked(&listed.entry.drive)?
             && std::fs::symlink_metadata(&dest).is_err()
+        {
+            return Ok(());
+        }
+        // On a write-back drive, entries still unsure or held after a stop are handled by
+        // `after_stop` (so `sync_pins` never recreates a renamed folder or fetches over a
+        // held file behind write-back's back).
+        if from_sweep
+            && skip_unwalked
+            && self
+                .local
+                .held_rows(&listed.entry.drive)?
+                .contains(&entry.id)
         {
             return Ok(());
         }
@@ -1536,7 +1594,7 @@ impl Files {
     /// Fetch every pinned file of every drive with a folder that is not here
     /// yet (the other device's new file under a pinned folder among them).
     pub fn sync_pins(&self, progress: &mut dyn FnMut(Progress)) -> Result<Vec<Pinned>, FilesError> {
-        self.sync_pins_in(None, progress)
+        self.sync_pins_in(None, true, progress)
     }
 
     /// [`Self::sync_pins`], of `only` when it names a drive: no other
@@ -1544,6 +1602,7 @@ impl Files {
     pub(crate) fn sync_pins_in(
         &self,
         only: Option<&str>,
+        skip_unwalked: bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Pinned>, FilesError> {
         self.guard_left()?;
@@ -1573,13 +1632,22 @@ impl Files {
                 let listed = self.listed(&entry)?;
                 let mut report = Pinned::of(listed.clone());
                 if self.local.pins(&drive.drive)?.contains(&id) {
-                    self.fetch_under(&entry, listed, true, &labelled, &mut report, progress)?;
+                    self.fetch_under(
+                        &entry,
+                        listed,
+                        true,
+                        skip_unwalked,
+                        &labelled,
+                        &mut report,
+                        progress,
+                    )?;
                 } else {
                     let rules = self.pin_rule_set(&drive.drive)?;
                     self.fetch_ruled(
                         &drive.drive,
                         &entry,
                         listed,
+                        skip_unwalked,
                         &rules,
                         &labelled,
                         &mut report,
@@ -1601,6 +1669,7 @@ impl Files {
         drive: &str,
         root: &Entry,
         listed: Listed,
+        skip_unwalked: bool,
         rules: &RuleSet,
         labelled: &HashSet<String>,
         report: &mut Pinned,
@@ -1625,7 +1694,15 @@ impl Files {
                     }
                     Kind::File => {
                         if rules.source_of(&path, child.size) == PinSource::Rule {
-                            self.fetch_one(&child, child_listed, true, labelled, report, progress)?;
+                            self.fetch_one(
+                                &child,
+                                child_listed,
+                                true,
+                                skip_unwalked,
+                                labelled,
+                                report,
+                                progress,
+                            )?;
                         }
                     }
                 }
@@ -1640,7 +1717,15 @@ impl Files {
                     && rules.source_of(&path, file.size) == PinSource::Rule
                 {
                     let listed = self.listed_at(&file, drive.to_owned(), path.to_string());
-                    self.fetch_one(&file, listed, true, labelled, report, progress)?;
+                    self.fetch_one(
+                        &file,
+                        listed,
+                        true,
+                        skip_unwalked,
+                        labelled,
+                        report,
+                        progress,
+                    )?;
                 }
             }
         }

@@ -120,6 +120,33 @@ fn started_at() -> Option<i128> {
     None
 }
 
+/// Advance past any timestamp already assigned to a file on non-Linux systems so a
+/// simulated boot boundary falls strictly between prior and subsequent writes.
+#[cfg(test)]
+fn portable_boot_boundary() -> i128 {
+    let now_ns = || -> i128 {
+        #[cfg(unix)]
+        {
+            use rustix::time::{clock_gettime, ClockId};
+            let at = clock_gettime(ClockId::Realtime);
+            i128::from(at.tv_sec) * 1_000_000_000 + i128::from(at.tv_nsec)
+        }
+        #[cfg(not(unix))]
+        {
+            let elapsed = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+            i128::try_from(elapsed.as_nanos()).unwrap_or_default()
+        }
+    };
+    let before = now_ns();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut at = now_ns();
+    while at <= before {
+        std::thread::yield_now();
+        at = now_ns();
+    }
+    at
+}
+
 #[cfg(test)]
 pub(crate) mod seam {
     use std::cell::{Cell, RefCell};
@@ -139,7 +166,7 @@ pub(crate) mod seam {
         RUN.with(|run| *run.borrow_mut() = Some(ulid::Ulid::new().to_string()));
         // By the clock files get their times from: what is written from now on has another.
         #[cfg(target_os = "linux")]
-        {
+        let at = {
             use rustix::time::{clock_gettime, ClockId};
             let now = || {
                 let at = clock_gettime(ClockId::RealtimeCoarse);
@@ -154,8 +181,11 @@ pub(crate) mod seam {
                     at = now();
                 }
             }
-            STARTED.with(|started| started.set(Some(at)));
-        }
+            at
+        };
+        #[cfg(not(target_os = "linux"))]
+        let at = super::portable_boot_boundary();
+        STARTED.with(|started| started.set(Some(at)));
     }
 }
 
@@ -181,5 +211,29 @@ mod tests {
         assert!(is("at:1000") && is("at:993") && is("at:1010"));
         assert!(!is("at:1060") && !is("at:900") && !is("at:x") && !is("1000"));
         assert!(started().starts_with("at:"));
+    }
+
+    #[test]
+    fn portable_boot_clock_separates_writes_before_and_after() {
+        let before = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let before = i128::try_from(before.as_nanos()).unwrap_or_default();
+        let boundary = portable_boot_boundary();
+        assert!(boundary > before);
+        seam::STARTED.with(|started| started.set(Some(boundary)));
+        let start = Start::after(Some(before));
+        let earlier = FileSample {
+            size: 4,
+            mtime_ns: before,
+            ctime_ns: before,
+            inode: 1,
+        };
+        assert!(!start.is_before(&earlier));
+        let after = FileSample {
+            size: 4,
+            mtime_ns: boundary,
+            ctime_ns: boundary,
+            inode: 1,
+        };
+        assert!(start.is_before(&after));
     }
 }

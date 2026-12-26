@@ -644,7 +644,7 @@ impl Disk {
         self.dir_ids.get(&fold_path(rel)).copied()
     }
 
-    fn has_dir(&self, rel: &str) -> bool {
+    pub(crate) fn has_dir(&self, rel: &str) -> bool {
         self.dir_index.contains(&fold_path(rel))
     }
 
@@ -2044,6 +2044,9 @@ impl Files {
         let mut sent_ok = true;
         let mut stirred = false;
         self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
+        for scan in &scans {
+            self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+        }
         let mut puts = Vec::new();
         for scan in &mut scans {
             let state = wb.state(&scan.drive, &scan.folder)?;
@@ -3785,6 +3788,7 @@ impl Files {
                         self.moved_seen(&moved, &generation)?;
                     }
                 }
+                self.drop_moved_folder_holds(&from_drive, from)?;
                 scans[*target]
                     .report
                     .moved

@@ -24,7 +24,16 @@ const line = (path: string, why: HeldLineVm["why"]): HeldLineVm => ({
   sentence: `about ${path}`,
 });
 const show = (held: Partial<HeldVm> | null | undefined, onChanged = vi.fn()) => {
-  const none = { toCheck: 0, coming: 0, missing: 0, back: 0, unread: 0, lines: [], looking: null };
+  const none = {
+    toCheck: 0,
+    coming: 0,
+    missing: 0,
+    back: 0,
+    unread: 0,
+    lines: [],
+    looking: null,
+    choiceToken: "sha256:initial",
+  };
   const all = held && { ...none, ...held };
   return {
     onChanged,
@@ -76,6 +85,7 @@ describe("what a drive has to check after the computer stopped", () => {
     const { onChanged } = show({
       toCheck: 130,
       lines: [line("a.md", "differs"), line("b.md", "differs")],
+      choiceToken: "sha256:batch-130",
     });
     expect(screen.getByText("and 128 more, listed when these are done")).toBeVisible();
     press("Send mine for all: 130 files, notes");
@@ -87,10 +97,56 @@ describe("what a drive has to check after the computer stopped", () => {
     press("Send mine for all: 130 files, notes");
     press("Send 130 files: notes");
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "mine", 130);
+    expect(filesHeldChoose).toHaveBeenLastCalledWith(
+      "main",
+      "notes",
+      null,
+      "mine",
+      "sha256:batch-130",
+    );
     press("Use the drive's version for all: 130 files, notes");
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "theirs", 130);
+    expect(filesHeldChoose).toHaveBeenLastCalledWith(
+      "main",
+      "notes",
+      null,
+      "theirs",
+      "sha256:batch-130",
+    );
+  });
+
+  it("keeps the reviewed token if a 1-for-1 swap replaces the list before confirmation", async () => {
+    const first: HeldVm = {
+      toCheck: 2,
+      coming: 0,
+      missing: 0,
+      back: 0,
+      unread: 0,
+      lines: [line("b.md", "differs"), line("c.md", "differs")],
+      looking: null,
+      choiceToken: "sha256:before-swap",
+    };
+    const swapped: HeldVm = {
+      ...first,
+      lines: [line("c.md", "differs"), line("incoming.md", "loose")],
+      choiceToken: "sha256:after-swap",
+    };
+    const onChanged = vi.fn();
+    filesHeldChoose.mockResolvedValue(0);
+    const view = render(
+      <HeldFiles domain="main" drive="notes" held={first} onChanged={onChanged} />,
+    );
+    press("Send mine for all: 2 files, notes");
+    view.rerender(<HeldFiles domain="main" drive="notes" held={swapped} onChanged={onChanged} />);
+    press("Send 2 files: notes");
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+    expect(filesHeldChoose).toHaveBeenLastCalledWith(
+      "main",
+      "notes",
+      null,
+      "mine",
+      "sha256:before-swap",
+    );
   });
 
   it("keeps what is on its way on the list, with what went wrong, and lets a person send theirs", async () => {
@@ -124,13 +180,23 @@ describe("what a drive has to check after the computer stopped", () => {
 
   it("says that one with another name stays when the drive's version is used for all", async () => {
     const lines = [line("a.md", "differs"), line("b.md", "loose")];
-    const { onChanged, unmount } = show({ toCheck: 2, lines });
+    const { onChanged, unmount } = show({
+      toCheck: 2,
+      lines,
+      choiceToken: "sha256:mixed-two",
+    });
     expect(screen.getByText(new RegExp(HELD_LOOSE_NOTE))).toBeVisible();
     filesHeldChoose.mockResolvedValue(0);
     press("Use the drive's version for all: 2 files, notes");
     // By now they are others: the card is read again, and the person told.
     await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
-    expect(filesHeldChoose).toHaveBeenLastCalledWith("main", "notes", null, "theirs", 2);
+    expect(filesHeldChoose).toHaveBeenLastCalledWith(
+      "main",
+      "notes",
+      null,
+      "theirs",
+      "sha256:mixed-two",
+    );
     unmount();
     show({ toCheck: 2, lines: [line("a.md", "loose"), line("b.md", "loose")] });
     expect(screen.queryByRole("button", { name: /Use the drive's version/ })).toBeNull();

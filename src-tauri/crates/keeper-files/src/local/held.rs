@@ -54,6 +54,16 @@ fn word(why: HeldWhy) -> String {
     serde_json::to_string(&why).unwrap_or_default()
 }
 
+/// A held or missing file's disk identity remembered across drives and rounds, until
+/// explicitly released by the person ("send mine") or handled by keeper itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldIdentity {
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) content_id: String,
+}
+
 /// One held place of a drive: `file.entry_id` is empty where no entry is named, and the
 /// rest of `file` is what lay there when it was looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +103,12 @@ impl LocalStore {
                       content_id, size_bytes, mtime_ns, inode FROM seen; \
                      INSERT OR IGNORE INTO unwalked SELECT server, domain, drive FROM drives \
                       WHERE folder IS NOT NULL; \
+                     INSERT OR IGNORE INTO meta (key, value) \
+                      SELECT 'stop_dirid:' || substr(key, 7), value FROM meta \
+                      WHERE key >= 'dirid:' AND key < 'dirid;'; \
+                     INSERT OR IGNORE INTO meta (key, value) \
+                      SELECT 'stop_dirat:' || substr(key, 7), value FROM meta \
+                      WHERE key >= 'dirat:' AND key < 'dirat;'; \
                      UPDATE materialized SET revision = '', content_id = (SELECT content_id \
                        FROM seen AS s WHERE s.server = materialized.server \
                        AND s.domain = materialized.domain AND s.entry_id = materialized.entry_id) \
@@ -187,6 +203,77 @@ impl LocalStore {
         rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
+    /// All unsure rows across every drive of this `(server, domain)`.
+    pub(crate) fn unsure_all(&self) -> Result<Vec<Seen>, FilesError> {
+        let conn = self.conn();
+        let mut found = conn
+            .prepare_cached(
+                "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM unsure \
+                 WHERE server = ?1 AND domain = ?2 ORDER BY drive, path",
+            )
+            .map_err(db_err)?;
+        let rows = found
+            .query_map(params![self.server(), self.domain()], map_seen)
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
+    }
+
+    fn held_id_prefix(&self) -> String {
+        format!("held_id:{}:{}:", self.server(), self.domain())
+    }
+
+    fn held_id_key(&self, inode: u64, mtime_ns: i128, size: u64) -> String {
+        format!(
+            "held_id:{}:{}:{inode}:{mtime_ns}:{size}",
+            self.server(),
+            self.domain()
+        )
+    }
+
+    /// All held or missing file identities remembered for this `(server, domain)`.
+    pub(crate) fn remembered_holds(&self) -> Result<Vec<HeldIdentity>, FilesError> {
+        let prefix = self.held_id_prefix();
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![prefix, upper], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (key, content_id) = row.map_err(db_err)?;
+            let Some(rest) = key.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            let mut parts = rest.split(':');
+            let (Some(ino), Some(mtime), Some(size), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (Ok(inode), Ok(mtime_ns), Ok(size)) = (
+                ino.parse::<u64>(),
+                mtime.parse::<i128>(),
+                size.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            found.push(HeldIdentity {
+                inode,
+                size,
+                mtime_ns,
+                content_id,
+            });
+        }
+        Ok(found)
+    }
+
     /// The files of `looked` were looked at, and `holds` came of it, while `drive` is still
     /// bound at `generation`: `lost` entries are forgotten too. `false`, changing nothing, if
     /// `drive` was bound anew meanwhile.
@@ -265,6 +352,22 @@ impl LocalStore {
                 ])
             })
             .map_err(db_err)?;
+            if file.inode != 0
+                && !matches!(hold.why, HeldWhy::Folder | HeldWhy::Unread | HeldWhy::Back)
+            {
+                let (mtime_ns, size) = match hold.why {
+                    HeldWhy::Missing => (0, 0),
+                    _ => (file.mtime_ns, file.size),
+                };
+                tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
+                    .and_then(|mut row| {
+                        row.execute(params![
+                            self.held_id_key(file.inode, mtime_ns, size),
+                            &file.content_id,
+                        ])
+                    })
+                    .map_err(db_err)?;
+            }
         }
         Ok(())
     }
@@ -418,7 +521,7 @@ impl LocalStore {
         if let_go {
             tx.execute(
                 "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
-                 AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
+                 AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6, ?7)",
                 params![
                     self.server(),
                     self.domain(),
@@ -426,6 +529,15 @@ impl LocalStore {
                     file.mtime_ns.to_string(),
                     word(HeldWhy::Missing),
                     word(HeldWhy::Back),
+                    word(HeldWhy::Copy),
+                ],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2)",
+                params![
+                    self.held_id_key(file.inode, file.mtime_ns, file.size),
+                    self.held_id_key(file.inode, 0, 0),
                 ],
             )
             .map_err(db_err)?;
@@ -434,23 +546,33 @@ impl LocalStore {
         Ok(true)
     }
 
-    /// A person has sent the held `file`: nothing else that was said of it holds it again.
+    /// A person has sent the held `file`, or keeper handled it in place: nothing else that
+    /// was said of it holds it again.
     pub(crate) fn release_held_note(&self, file: &Seen) -> Result<(), FilesError> {
-        self.conn()
-            .execute(
-                "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
-                 AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
-                params![
-                    self.server(),
-                    self.domain(),
-                    file.inode.to_string(),
-                    file.mtime_ns.to_string(),
-                    word(HeldWhy::Missing),
-                    word(HeldWhy::Back),
-                ],
-            )
-            .map(|_| ())
-            .map_err(db_err)
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
+             AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
+            params![
+                self.server(),
+                self.domain(),
+                file.inode.to_string(),
+                file.mtime_ns.to_string(),
+                word(HeldWhy::Missing),
+                word(HeldWhy::Back),
+            ],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1, ?2)",
+            params![
+                self.held_id_key(file.inode, file.mtime_ns, file.size),
+                self.held_id_key(file.inode, 0, 0),
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
     /// In `tx`, the rows of `drive` in `tables` go, and with them what is known of its files
@@ -565,6 +687,7 @@ impl LocalStore {
                 params![self.server(), self.domain(), drive],
             )
             .map_err(db_err)?;
+            self.clear_stop_folders(&tx, drive).map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
         Ok(true)

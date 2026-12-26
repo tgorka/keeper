@@ -1198,3 +1198,495 @@ fn renamed_folder_with_replaced_torn_file() {
     );
     assert_eq!(h.sent(), Vec::new());
 }
+
+#[test]
+fn renamed_folder_with_queued_create_without_seen() {
+    let mut h = Here::pinned(false);
+    h.file_in("box", "keep.md", b"keep me here");
+    h.passes(2);
+    h.offline(true);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    fs::write(h.path("box/a.md"), WHOLE).unwrap();
+    let put = h
+        .dev
+        .files
+        .put(&h.path("box/a.md"), &at("box/a.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(put.outcome, crate::PutOutcome::Queued);
+    fs::write(h.path("box/a.md"), half).unwrap();
+    h.stop();
+    fs::rename(h.path("box"), h.path("renamed")).unwrap();
+    h.offline(false);
+    h.passes(4);
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert!(
+        h.to_check().iter().any(|p| p == "renamed/a.md"),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert_eq!(h.sent(), Vec::new());
+}
+
+#[test]
+fn renamed_folder_keeps_pre_stop_ids_across_pre_walk_actions() {
+    let half = &WHOLE[..WHOLE.len() / 2];
+    for action in ["mkdir", "pin", "materialize"] {
+        let mut h = Here::pinned(false);
+        let (_dir, id) = h.file_in("box", "a.md", b"version one");
+        h.passes(2);
+        replace_on_server(&h.world, &id, WHOLE);
+        save_by_rename(&h.path("box/a.md"), half);
+        h.stop();
+        fs::rename(h.path("box"), h.path("renamed")).unwrap();
+        match action {
+            "mkdir" => fs::create_dir(h.path("box")).unwrap(),
+            "pin" => {
+                h.dev._replica.pull();
+                h.dev.files.pin(&at("box"), &mut |_| {}).unwrap();
+            }
+            "materialize" => {
+                h.dev._replica.pull();
+                h.dev
+                    .files
+                    .materialize(&at("box/a.md"), &mut |_| {})
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        h.passes(4);
+        assert_eq!(
+            live_with(&h.world, half),
+            0,
+            "{action}: {:?} {:?}",
+            h.sent(),
+            h.lines()
+        );
+        assert!(
+            h.to_check().iter().any(|p| p == "renamed/a.md"),
+            "{action}: {:?} {:?}",
+            h.sent(),
+            h.lines()
+        );
+        assert_eq!(h.sent(), Vec::new(), "{action}");
+    }
+}
+
+#[test]
+fn bulk_choice_rejects_swapped_list_of_same_count() {
+    let mut h = Here::pinned(false);
+    let b_body = b"second whole file body";
+    let c_body = b"third whole file body";
+    let in_body = b"incoming whole file body";
+    let b_id = h.file("b.md", b_body);
+    let c_id = h.file("c.md", c_body);
+    let other_root = h.world.server.create_drive("owner", "other");
+    let in_size = u64::try_from(in_body.len()).unwrap();
+    h.world.server.create_file(
+        "owner",
+        &other_root,
+        "incoming.md",
+        &h.world.store.seed(in_body),
+        in_size,
+    );
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let second = TempDir::new().unwrap();
+    h.dev.files.set_folder("other", second.path()).unwrap();
+    h.dev
+        .files
+        .materialize(
+            &crate::Target::Path {
+                drive: "other".to_owned(),
+                path: "incoming.md".to_owned(),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+    h.passes(2);
+    fs::write(h.path("b.md"), &b_body[..9]).unwrap();
+    fs::write(h.path("c.md"), &c_body[..9]).unwrap();
+    fs::write(second.path().join("incoming.md"), &in_body[..9]).unwrap();
+    h.stop();
+    h.passes(3);
+    assert_eq!(h.to_check(), ["b.md", "c.md"]);
+    let vm = h.dev.files.held_files(DRIVE).unwrap().unwrap();
+    let token = vm.choice_token;
+    let aside = TempDir::new().unwrap();
+    fs::rename(h.path("b.md"), aside.path().join("b.md")).unwrap();
+    fs::rename(second.path().join("incoming.md"), h.path("incoming.md")).unwrap();
+    h.passes(3);
+    assert_eq!(h.to_check(), ["c.md", "incoming.md"]);
+    let done = h
+        .dev
+        .files
+        .choose_held(DRIVE, None, HeldChoice::Mine, Some(&token))
+        .unwrap();
+    h.passes(4);
+    assert_eq!(done, 0, "swapped list must be rejected");
+    assert_eq!(live_with(&h.world, &in_body[..9]), 0, "{:?}", h.sent());
+    assert_eq!(h.on_the_drive(&b_id), Some(cid(b_body)));
+    assert_eq!(h.on_the_drive(&c_id), Some(cid(c_body)));
+}
+
+#[test]
+fn moved_to_second_drive_before_first_walk() {
+    let mut h = Here::new(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    h.file("a.md", WHOLE);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let second = TempDir::new().unwrap();
+    h.dev.files.set_folder("other", second.path()).unwrap();
+    h.passes(2);
+    fs::write(h.path("a.md"), half).unwrap();
+    h.stop();
+    fs::rename(h.path("a.md"), second.path().join("b.md")).unwrap();
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.dev.files.held_files("other").unwrap()
+    );
+    let other_held = h.dev.files.held_files("other").unwrap();
+    assert!(
+        other_held
+            .as_ref()
+            .is_some_and(|vm| vm.lines.iter().any(|l| l.path == "b.md")),
+        "{other_held:?}"
+    );
+}
+
+#[test]
+fn copy_moved_to_second_drive_before_next_round() {
+    let mut h = Here::new(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    h.file("a.md", WHOLE);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let second = TempDir::new().unwrap();
+    h.dev.files.set_folder("other", second.path()).unwrap();
+    h.passes(2);
+    h.cut("a.md", Left::Half);
+    h.passes(3);
+    assert_eq!(h.to_check(), ["a.md"]);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    fs::rename(h.path("a.md"), second.path().join("b.md")).unwrap();
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.dev.files.held_files("other").unwrap()
+    );
+    assert_eq!(h.read("a.md").as_deref(), Some(WHOLE));
+    let other_held = h.dev.files.held_files("other").unwrap();
+    assert!(
+        other_held
+            .as_ref()
+            .is_some_and(|vm| vm.lines.iter().any(|l| l.path == "b.md")),
+        "{other_held:?}"
+    );
+}
+
+#[test]
+fn moved_to_offline_second_drive_survives_back_confirmation() {
+    let mut h = Here::new(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    h.file("a.md", WHOLE);
+    h.world.server.create_drive("owner", "other");
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    let base = TempDir::new().unwrap();
+    let second_path = base.path().join("other");
+    let offline_path = base.path().join("other-offline");
+    fs::create_dir(&second_path).unwrap();
+    h.dev.files.set_folder("other", &second_path).unwrap();
+    h.passes(2);
+    h.cut("a.md", Left::Half);
+    h.passes(3);
+    assert_eq!(h.to_check(), ["a.md"]);
+    fs::rename(h.path("a.md"), second_path.join("b.md")).unwrap();
+    fs::rename(&second_path, &offline_path).unwrap();
+    h.passes(4);
+    assert_eq!(h.read("a.md").as_deref(), Some(WHOLE));
+    assert_eq!(h.choose(None, HeldChoice::Read), 1);
+    fs::rename(&offline_path, &second_path).unwrap();
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.dev.files.held_files("other").unwrap()
+    );
+    let other_held = h.dev.files.held_files("other").unwrap();
+    assert!(
+        other_held
+            .as_ref()
+            .is_some_and(|vm| vm.lines.iter().any(|l| l.path == "b.md")),
+        "{other_held:?}"
+    );
+}
+
+#[test]
+fn moved_out_and_back_after_back_confirmation() {
+    let mut h = Here::new(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    h.file("a.md", WHOLE);
+    h.passes(2);
+    h.cut("a.md", Left::Half);
+    h.passes(3);
+    assert_eq!(h.to_check(), ["a.md"]);
+    let aside = TempDir::new().unwrap();
+    let outside = aside.path().join("saved.md");
+    fs::rename(h.path("a.md"), &outside).unwrap();
+    h.passes(4);
+    assert_eq!(h.read("a.md").as_deref(), Some(WHOLE));
+    assert_eq!(h.choose(None, HeldChoice::Read), 1);
+    fs::rename(&outside, h.path("c.md")).unwrap();
+    h.passes(5);
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert!(
+        h.to_check().iter().any(|p| p == "c.md"),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+}
+
+#[test]
+fn pull_only_keep_fetches_new_file_after_stop() {
+    let mut h = Here::new(false);
+    h.world.file("a.md", WHOLE);
+    h.dev._replica.pull();
+    let rule = crate::keep::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: h.folder.path().to_path_buf(),
+        below: None,
+        pins: vec!["**".to_owned()],
+    };
+    let first = h.dev.files.keep(&rule).unwrap();
+    assert_eq!(first.arrived, vec!["a.md".to_owned()]);
+    h.stop();
+    h.world.file("new.md", b"arrived upstream");
+    h.world.file("local.md", b"upstream version");
+    fs::write(h.path("local.md"), b"local bytes").unwrap();
+    h.dev._replica.pull();
+    let before = h.world.server.events().len();
+    for _ in 0..3 {
+        let _ = h.dev.files.keep(&rule).unwrap();
+    }
+    assert_eq!(h.read("new.md").as_deref(), Some(&b"arrived upstream"[..]));
+    assert_eq!(h.read("local.md").as_deref(), Some(&b"local bytes"[..]));
+    assert_eq!(h.world.server.events().len(), before);
+}
+
+#[test]
+fn recovery_publish_without_no_clobber_refuses_unsafe_overwrite() {
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.cut("a.md", Left::Half);
+    h.passes(2);
+    assert_eq!(h.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    // On a volume with neither no-clobber rename nor hard links, recovery publish must not
+    // fall back to a racy check-then-rename that could overwrite a concurrent save.
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+    crate::folder::seam::NO_LINK.with(|on| on.set(true));
+    h.passes(3);
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(false));
+    crate::folder::seam::NO_LINK.with(|on| on.set(false));
+    assert!(
+        !h.lines().is_empty(),
+        "recovery must stay pending rather than publishing non-atomically: {:?}",
+        h.files()
+    );
+    // When hard links work (NO_CLOBBER only), recovery publishes atomically via link+unlink
+    // and preserves any fresh save arriving just before publication.
+    let fresh = b"saved right before publish";
+    let root = h.folder.path().to_path_buf();
+    let saved = Arc::new(AtomicBool::new(false));
+    let probe_saved = Arc::clone(&saved);
+    let clock = Arc::clone(&h.clock);
+    h.dev.files.probes.clock = Arc::new(move || {
+        let ready = fs::read_dir(&root).unwrap().flatten().any(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with(".keeper.") && n.ends_with(".tmp")
+        });
+        if ready && !root.join("a.md").exists() && !probe_saved.swap(true, Ordering::SeqCst) {
+            save_by_rename(&root.join("a.md"), fresh);
+        }
+        clock.load(Ordering::SeqCst)
+    });
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+    h.passes(4);
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(false));
+    assert!(saved.load(Ordering::SeqCst));
+    assert!(
+        h.files().iter().any(|(_, b)| b == fresh) || live_with(&h.world, fresh) > 0,
+        "{:?} {:?}",
+        h.files(),
+        h.lines()
+    );
+}
+
+#[test]
+fn passless_mine_keeps_hold_when_put_fails() {
+    let mut h = Here::pinned(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    h.file_in("box", "a.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("box/a.md"), half).unwrap();
+    h.stop();
+    fs::rename(h.path("box"), h.path("renamed")).unwrap();
+    h.passes(4);
+    assert!(
+        h.to_check().iter().any(|p| p == "renamed/a.md"),
+        "{:?}",
+        h.lines()
+    );
+    let alone = h.opened().without_passes();
+    let result = alone.choose_held(DRIVE, Some("renamed/a.md"), HeldChoice::Mine, None);
+    assert!(result.is_err(), "parent folder does not exist on server");
+    assert!(
+        h.to_check().iter().any(|p| p == "renamed/a.md"),
+        "hold must stay when put fails: {:?}",
+        h.lines()
+    );
+    assert_eq!(h.sent(), Vec::new());
+}
+
+#[test]
+fn landed_put_waits_for_look_before_removing_mark() {
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlakyMarks {
+        calls: AtomicUsize,
+        fail_call: usize,
+        after_stop: AtomicBool,
+        post_stop_calls: AtomicUsize,
+    }
+    impl WrittenMarks for FlakyMarks {
+        fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.after_stop.load(Ordering::SeqCst) {
+                self.post_stop_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+            if n == self.fail_call {
+                Err(MarkStays::Waiting)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.passes(2);
+    let marks = Arc::new(FlakyMarks {
+        calls: AtomicUsize::new(0),
+        fail_call: 1,
+        after_stop: AtomicBool::new(false),
+        post_stop_calls: AtomicUsize::new(0),
+    });
+    fs::write(h.path("a.md"), b"updated text for mark").unwrap();
+    let with_marks = h
+        .opened()
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    let put = with_marks
+        .put(&h.path("a.md"), &at("a.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(put.outcome, crate::PutOutcome::Sent);
+    assert_eq!(h.dev.files.queue.load().unwrap().len(), 1);
+    assert!(h.dev.files.queue.load().unwrap()[0].landed);
+
+    h.stop();
+    marks.after_stop.store(true, Ordering::SeqCst);
+    let after = h
+        .opened()
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    assert!(after.local.is_unwalked(DRIVE).unwrap());
+    let reports = after.flush().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].held,
+        "landed put must wait behind unwalked gate: {reports:?}"
+    );
+    assert_eq!(
+        marks.post_stop_calls.load(Ordering::SeqCst),
+        0,
+        "mark must not be removed while drive is unwalked"
+    );
+}
+
+#[test]
+fn renamed_folder_with_held_and_intact_files_moves_whole_folder() {
+    let mut h = Here::pinned(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    let (_box_id, _box_file) = h.file_in("box", "a.md", b"version one");
+    let (bag_id, bag_held) = h.file_in("bag", "b.md", b"version one");
+    let bag_intact = h.world.server.create_file(
+        "owner",
+        &bag_id,
+        "c.md",
+        &h.world.store.seed(WHOLE),
+        u64::try_from(WHOLE.len()).unwrap(),
+    );
+    h.fetch("bag/c.md");
+    h.passes(2);
+    // Server advances bag/b.md to v2 while disk keeps torn bytes and seen still has v1.
+    replace_on_server(&h.world, &bag_held, WHOLE);
+    fs::write(h.path("box/a.md"), half).unwrap();
+    fs::write(h.path("bag/b.md"), half).unwrap();
+    h.stop();
+    // Rename box before the look begins, finish look so bag/b.md is Differs, then rename bag
+    // right before an on_round() sweep runs (matching the daemon round vs write-back interleaving).
+    fs::rename(h.path("box"), h.path("box renamed")).unwrap();
+    h.passes(2);
+    assert!(h.to_check().iter().any(|p| p == "bag/b.md"));
+    fs::rename(h.path("bag"), h.path("bag renamed")).unwrap();
+    let _ = h.dev.files.on_round();
+    assert!(
+        !h.path("bag").exists(),
+        "on_round must not recreate renamed folder for held Differs entry"
+    );
+    h.passes(5);
+    assert_eq!(
+        h.world.server.entry(&bag_id).unwrap().name,
+        "bag renamed",
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert_eq!(
+        h.world.server.entry(&bag_intact).unwrap().parent_id,
+        bag_id,
+        "intact file must stay inside moved bag, not a duplicate folder"
+    );
+    assert_eq!(h.on_the_drive(&bag_held), Some(cid(WHOLE)));
+    assert_eq!(live_with(&h.world, half), 0);
+}

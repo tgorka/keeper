@@ -336,6 +336,9 @@ impl LocalStore {
             format!("folder_marker:{}:{}:", self.server, self.domain),
             format!("blind:{}:{}:", self.server, self.domain),
             format!("pin_floor:{}:{}:", self.server, self.domain),
+            format!("stop_dirid:{}:{}:", self.server, self.domain),
+            format!("stop_dirat:{}:{}:", self.server, self.domain),
+            format!("held_id:{}:{}:", self.server, self.domain),
         ] {
             tx.execute(
                 "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1",
@@ -634,7 +637,24 @@ impl LocalStore {
         drive: &str,
         root_dev: u64,
     ) -> Result<HashMap<String, FolderId>, FilesError> {
-        let prefix = self.folder_id_key(drive, "");
+        self.read_folder_ids(self.folder_id_key(drive, ""), root_dev)
+    }
+
+    /// Pre-stop folder ids snapshotted when the unclean stop was noted, untouched
+    /// by pre-walk folder creation, pinning, or materialization until the walk ends.
+    pub(crate) fn stop_folder_ids(
+        &self,
+        drive: &str,
+        root_dev: u64,
+    ) -> Result<HashMap<String, FolderId>, FilesError> {
+        self.read_folder_ids(self.stop_folder_id_key(drive, ""), root_dev)
+    }
+
+    fn read_folder_ids(
+        &self,
+        prefix: String,
+        root_dev: u64,
+    ) -> Result<HashMap<String, FolderId>, FilesError> {
         // `prefix` ends with `':'` (0x3A); replacing that single trailing byte with `';'` (0x3B)
         // gives the exact exclusive upper bound for every string starting with `prefix`.
         let upper = prefix
@@ -716,13 +736,27 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn folder_places(&self, drive: &str) -> Result<HashMap<String, String>, FilesError> {
-        let prefix = self.folder_place_key(drive, "");
+        self.read_folder_places(self.folder_place_key(drive, ""))
+    }
+
+    /// Pre-stop folder places snapshotted when the unclean stop was noted.
+    pub(crate) fn stop_folder_places(
+        &self,
+        drive: &str,
+    ) -> Result<HashMap<String, String>, FilesError> {
+        self.read_folder_places(self.stop_folder_place_key(drive, ""))
+    }
+
+    fn read_folder_places(&self, prefix: String) -> Result<HashMap<String, String>, FilesError> {
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
         let conn = self.conn();
         let mut statement = conn
-            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?1 || char(0x10ffff)")
+            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
             .map_err(db_err)?;
         let rows = statement
-            .query_map(params![prefix], |r| {
+            .query_map(params![prefix, upper], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;
@@ -960,6 +994,34 @@ impl LocalStore {
         format!("dirid:{}:{}:{drive}:{entry}", self.server, self.domain)
     }
 
+    fn stop_folder_place_key(&self, drive: &str, entry: &str) -> String {
+        format!("stop_dirat:{}:{}:{drive}:{entry}", self.server, self.domain)
+    }
+
+    fn stop_folder_id_key(&self, drive: &str, entry: &str) -> String {
+        format!("stop_dirid:{}:{}:{drive}:{entry}", self.server, self.domain)
+    }
+
+    pub(super) fn clear_stop_folders(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+    ) -> rusqlite::Result<()> {
+        for prefix in [
+            self.stop_folder_id_key(drive, ""),
+            self.stop_folder_place_key(drive, ""),
+        ] {
+            let upper = prefix
+                .strip_suffix(':')
+                .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+            tx.execute(
+                "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+                params![prefix, upper],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The generation `drive`'s folder is bound at (119.2): the one keeper
     /// wrote into the folder's own marker when it was chosen, if any.
     ///
@@ -1061,6 +1123,7 @@ impl LocalStore {
         let tx = conn.transaction().map_err(db_err)?;
         self.drop_rows(&tx, drive, &["seen", "materialized"])
             .map_err(db_err)?;
+        self.clear_stop_folders(&tx, drive).map_err(db_err)?;
         tx.execute(
             "DELETE FROM meta WHERE key = ?1",
             params![self.volume_key(drive)],
@@ -1098,6 +1161,7 @@ impl LocalStore {
         let tx = conn.transaction().map_err(db_err)?;
         self.drop_rows(&tx, drive, &["seen", "materialized"])
             .map_err(db_err)?;
+        self.clear_stop_folders(&tx, drive).map_err(db_err)?;
         for key in [
             self.volume_key(drive),
             self.generation_key(drive),

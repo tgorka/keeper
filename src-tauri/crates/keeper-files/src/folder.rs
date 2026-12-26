@@ -497,10 +497,48 @@ impl DirHandle {
         Ok(())
     }
 
+    fn link_and_unlink(&self, name: &OsStr, to: &DirHandle, to_name: &OsStr) -> io::Result<()> {
+        #[cfg(test)]
+        if seam::no_link() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        use rustix::fs::{linkat, AtFlags};
+        match linkat(&self.fd, name, &to.fd, to_name, AtFlags::empty()) {
+            Ok(()) => {
+                let _ = self.remove_file(name);
+                Ok(())
+            }
+            Err(rustix::io::Errno::EXIST) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Move the regular file `name` here to `to_name` in `to` atomically, only
+    /// while nothing holds `to_name` there: a no-clobber rename, or an atomic
+    /// hard link followed by unlinking the source when the volume has no
+    /// no-clobber rename. Never falls back to a non-atomic check-then-rename.
+    pub(crate) fn publish_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        match self.rename_no_clobber(name, to, to_name) {
+            Err(error)
+                if no_clobber_unsupported(&error)
+                    && error.kind() != io::ErrorKind::CrossesDevices =>
+            {
+                self.link_and_unlink(name, to, to_name)
+            }
+            renamed => renamed,
+        }
+    }
+
     /// Move `name` here to `to_name` in `to` only while nothing holds
-    /// `to_name` there: a no-clobber rename, or where the volume has none
-    /// a plain one right after a look finds the name free. Never across
-    /// volumes.
+    /// `to_name` there: a no-clobber rename, then an atomic hard link + unlink
+    /// for regular files, and only where neither is supported (such as a
+    /// directory on a volume without no-clobber rename) a plain rename after a
+    /// look finds the name free. Never across volumes.
     pub(crate) fn rename_if_absent(
         &self,
         name: &OsStr,
@@ -512,11 +550,17 @@ impl DirHandle {
                 if no_clobber_unsupported(&error)
                     && error.kind() != io::ErrorKind::CrossesDevices =>
             {
-                use rustix::fs::{statat, AtFlags};
-                match statat(&to.fd, to_name, AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-                    Err(rustix::io::Errno::NOENT) => self.rename_over(name, to, to_name),
-                    Err(error) => Err(error.into()),
+                match self.link_and_unlink(name, to, to_name) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+                    Err(_) => {
+                        use rustix::fs::{statat, AtFlags};
+                        match statat(&to.fd, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+                            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                            Err(rustix::io::Errno::NOENT) => self.rename_over(name, to, to_name),
+                            Err(error) => Err(error.into()),
+                        }
+                    }
                 }
             }
             renamed => renamed,
@@ -910,6 +954,22 @@ impl DirHandle {
             std::fs::remove_file(&target)?;
         }
         std::fs::rename(self.path.join(name), target)
+    }
+
+    /// Move the regular file `name` here to `to_name` in `to` atomically, only
+    /// while nothing holds `to_name` there: hard link + unlink, never falling
+    /// back to a non-atomic check-then-rename.
+    pub(crate) fn publish_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        let from = self.path.join(name);
+        let target = to.path.join(to_name);
+        std::fs::hard_link(&from, &target)?;
+        let _ = std::fs::remove_file(&from);
+        Ok(())
     }
 
     /// Move `name` here to `to_name` in `to` right after a look finds
@@ -1389,5 +1449,39 @@ mod tests {
             .map(|item| (item.name.to_string_lossy().into_owned(), item.kind))
             .collect();
         assert_eq!(names, vec![("a.txt".to_owned(), ItemKind::File)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_if_absent_uses_atomic_link_and_refuses_non_atomic_fallback() {
+        use super::seam::{NO_CLOBBER, NO_LINK};
+        let folder = tempfile::TempDir::new().expect("folder");
+        let dir = DirHandle::open(folder.path()).expect("open");
+        std::fs::write(folder.path().join("tmp1"), b"from server").expect("tmp1");
+        NO_CLOBBER.with(|on| on.set(true));
+        NO_LINK.with(|on| on.set(false));
+        dir.publish_if_absent("tmp1".as_ref(), &dir, "a.txt".as_ref())
+            .expect("atomic link+unlink succeeds");
+        assert_eq!(
+            std::fs::read(folder.path().join("a.txt")).expect("a"),
+            b"from server"
+        );
+        assert!(!folder.path().join("tmp1").exists());
+        // Already exists: refused without overwriting.
+        std::fs::write(folder.path().join("tmp2"), b"other").expect("tmp2");
+        let existing = dir.publish_if_absent("tmp2".as_ref(), &dir, "a.txt".as_ref());
+        assert!(existing.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(
+            std::fs::read(folder.path().join("a.txt")).expect("a"),
+            b"from server"
+        );
+        // Neither no-clobber rename nor hard link supported: refused rather than racy rename.
+        NO_LINK.with(|on| on.set(true));
+        let unsupported = dir.publish_if_absent("tmp2".as_ref(), &dir, "b.txt".as_ref());
+        NO_CLOBBER.with(|on| on.set(false));
+        NO_LINK.with(|on| on.set(false));
+        assert!(unsupported.is_err());
+        assert!(!folder.path().join("b.txt").exists());
+        assert!(folder.path().join("tmp2").exists());
     }
 }
