@@ -328,8 +328,9 @@ fn who_only_asks_is_told_what_a_question_meets() {
     assert_eq!(problem(&beside).as_deref(), Some(DAMAGED));
     std::fs::write(world.index_file(), &whole).expect("as it was");
     beside.drives[0].readers.renew();
-    assert_eq!(finds(&beside, "latarnia"), Some(1));
-    assert_eq!(problem(&beside), None);
+    let again = Asked(Arc::new(beside)).rank(GraphSearchMode::Words, "latarnia");
+    assert_eq!(again.ranked.len(), 1);
+    assert_eq!(again.index.problem, None, "nor with this answer");
 }
 
 /// The first page is an index's, and what it says of the tables is not, with a
@@ -381,6 +382,35 @@ fn a_log_whose_file_went_is_not_taken_in() {
     for suffix in ["", "-wal"] {
         let bytes = std::fs::read(side(&world, suffix)).expect("a file");
         assert!(!bytes.windows(8).any(|part| part == b"Latarnia"));
+    }
+}
+
+/// The old index went and no new one could be made. Once one can it holds all of
+/// the drive, though nothing in the drive has changed: on a person's word, and
+/// where damage alone has it made anew.
+#[test]
+fn one_that_is_made_later_is_filled_though_nothing_changed() {
+    for unreadable in [Unreadable::Stays, Unreadable::MadeAnew] {
+        let world = one_note();
+        let indexes = opened_as(&world, unreadable);
+        Arc::clone(&indexes).follow();
+        until("it is built", || finds(&indexes, "latarnia") == Some(1));
+        // What is open already is not asked.
+        let shut = shut(&world.index_file());
+        if unreadable == Unreadable::Stays {
+            assert!(indexes.make_anew(SERVER, DB));
+        } else {
+            let drive = &indexes.drives[0];
+            let met = Trouble::Damaged(rusqlite::Error::InvalidQuery);
+            *drive.met.lock().expect("met") = Some(met);
+            drive.mail.wake.notify_one();
+        }
+        until("the old one went", || problem(&indexes).is_some());
+        assert_eq!(finds(&indexes, "latarnia"), None);
+        assert!(!world.index_file().exists());
+        shut.store(false, Ordering::SeqCst);
+        until("all of it again", || finds(&indexes, "latarnia") == Some(1));
+        until("nothing is said", || problem(&indexes).is_none());
     }
 }
 

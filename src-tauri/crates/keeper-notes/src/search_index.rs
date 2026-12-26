@@ -44,6 +44,9 @@ pub enum SearchIndexError {
     Refused(String),
     #[error("the notes index is damaged: {0}")]
     Damaged(String),
+    /// Another connection has it for the moment.
+    #[error("the notes index is busy: {0}")]
+    Busy(String),
     #[error("notes search IO: {0}")]
     Io(String),
     #[error("notes search vector: {0}")]
@@ -66,6 +69,7 @@ impl From<rusqlite::Error> for SearchIndexError {
                 Self::Refused(e.to_string())
             }
             Some(ErrorCode::DatabaseCorrupt) => Self::Damaged(e.to_string()),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy(e.to_string()),
             _ => Self::Sqlite(e.to_string()),
         }
     }
@@ -84,6 +88,9 @@ pub enum Unreadable {
     /// nothing is made beside it. One that opens and is damaged further in is
     /// told as damaged; until then SQLite may have taken in the log beside it,
     /// as with any other.
+    ///
+    /// Whether a connection is let in is settled before the file is read at
+    /// all, so none is let in to one part of it and not to another.
     Stays,
 }
 
@@ -1430,6 +1437,22 @@ mod tests {
                 assert!(!bytes.windows(6).any(|part| part == b"needle"));
             }
         }
+    }
+
+    /// One that another has for itself is busy, and neither damaged nor refused.
+    #[test]
+    fn an_index_another_has_for_itself_is_busy() {
+        let scratch = Scratch::new();
+        drop(scratch.index());
+        let other = Connection::open(scratch.path()).expect("the file");
+        other
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; DELETE FROM silent;")
+            .expect("held");
+        let asked = SearchIndex::open_bounded(&scratch.path(), Duration::ZERO, || false)
+            .and_then(|index| index.query("needle", 10));
+        assert!(matches!(asked, Err(SearchIndexError::Busy(_))), "{asked:?}");
+        drop(other);
+        SearchIndex::open_read_only(&scratch.path()).expect("free again");
     }
 
     /// The looks before the opening count in the reader's time.

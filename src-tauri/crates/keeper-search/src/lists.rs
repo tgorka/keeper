@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rusqlite::Connection;
 
 use crate::question::Unit;
-use crate::store::{number, Trouble, BM25, BM25_OF_CODE};
+use crate::store::{whole, Trouble, BM25, BM25_OF_CODE};
 
 /// A word in more rows than this is in too many for `bm25()` to tell them
 /// apart, and asking would take longer than the rest of the answer.
@@ -42,7 +42,9 @@ impl Lists {
     /// Forgets what a commit since the last question may have changed. To be
     /// called inside the transaction the lists are read in.
     pub fn renew(&mut self, db: &Connection) -> Result<(), Trouble> {
-        let version = number(db, "data_version")?;
+        let version = db
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], whole)?;
         if self.version != version {
             self.version = version;
             self.held.clear();

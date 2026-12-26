@@ -421,9 +421,15 @@ impl<'a> Writer<'a> {
     }
 
     /// Nobody has the file open any more, but a question that is being answered.
+    /// What was read of the replica was read into it: whatever is opened next,
+    /// and whenever, may hold none of that.
     fn let_go(&mut self) {
         self.hold(None);
         self.drive.unload();
+        self.seen = None;
+        self.looked = None;
+        self.places = None;
+        self.line.clear();
     }
 
     /// Goes on with `db`, which was just made and holds nothing.
@@ -432,10 +438,6 @@ impl<'a> Writer<'a> {
         // A question may have opened the old file meanwhile.
         self.drive.readers.renew();
         self.hold(Some(db));
-        self.seen = None;
-        self.looked = None;
-        self.places = None;
-        self.line.clear();
         self.shut = false;
         Ok(())
     }

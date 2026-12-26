@@ -1174,7 +1174,9 @@ async fn sync_search(
     mut changes: Option<Vec<SearchChange>>,
     lexical_refused: bool,
 ) -> bool {
-    let cold = changes.is_none();
+    // What the last call could not take in is in none of these changes, and the
+    // index opened now may be a new one: everything is compared again.
+    let cold = changes.is_none() || lexical_refused;
     if let Some(changes) = changes.as_mut() {
         let live: HashSet<&str> = state
             .entries
@@ -1262,9 +1264,8 @@ async fn sync_search(
                     progress.send_modify(|vm| vm.indexed = u32::try_from(ordinal + 1).unwrap_or(u32::MAX));
                 }
             }
-        } else {
-            for change in changes.unwrap_or_default() { failed |= !apply(change); }
         }
+        for change in changes.unwrap_or_default() { failed |= !apply(change); }
         if cold {
             let ids = entries.into_iter().map(|entry| entry.id).filter(|id| !nothing.contains(id)).collect();
             if index.retain_notes(&ids).is_err() {
@@ -4296,6 +4297,50 @@ mod tests {
             std::fs::remove_dir_all(vault.root).expect("cleanup");
         }
         drop(receivers);
+    }
+
+    /// An index that could not be opened or made is filled with every note once
+    /// it can be, though only one of them is told to have changed.
+    #[tokio::test]
+    async fn an_index_that_opens_later_holds_every_note() {
+        let vault = test_vault("opens-later");
+        let mut state = ReconcilerState::default();
+        for (at, name) in ["a.md", "b.md"].into_iter().enumerate() {
+            let text = "The tide is low.";
+            std::fs::write(vault.join(name), text).expect("a note");
+            let entry = entry(name, stat(text.len() as u64, 1, at as u64));
+            state.entries.insert(name.to_owned(), entry);
+        }
+        let all = LeftOut::default();
+        let writer: SearchWriter = Arc::new(Mutex::new(None));
+        let (progress, shown) = watch::channel(NoteSearchStateVm {
+            vault_id: vault.id.clone(),
+            phase: "indexing".to_owned(),
+            indexed: 0,
+            total: 0,
+            embedded: 0,
+            embeddable: 0,
+            model: String::new(),
+            sentence: String::new(),
+        });
+        // A folder stands where the file is to be.
+        let file = vault.keeper_dir().join(SEARCH_DB_FILE);
+        std::fs::create_dir_all(&file).expect("in the way");
+        assert!(!sync_search(&vault, &all, &state, &writer, &progress, None, false).await);
+        assert_eq!(shown.borrow().phase, "refused");
+        std::fs::remove_dir(&file).expect("out of the way");
+        let changed = SearchChange::Replace(
+            Box::new(state.entries["a.md"].clone()),
+            "The tide is low.".to_owned(),
+        );
+        let changes = Some(vec![changed]);
+        assert!(sync_search(&vault, &all, &state, &writer, &progress, changes, true).await);
+        assert_eq!(shown.borrow().phase, "words");
+        let reader = SearchIndex::open_read_only(&file).expect("the index");
+        assert_eq!(reader.query("tide", 10).expect("words").len(), 2);
+        drop(reader);
+        *writer.lock().expect("lock") = None;
+        std::fs::remove_dir_all(vault.root).expect("cleanup");
     }
 
     /// A rebuild by hand closes the index, lets both caches go and leaves an

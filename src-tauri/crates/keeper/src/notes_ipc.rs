@@ -47,7 +47,7 @@ use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::index::{IndexEntry, IndexSnapshot, TagTerms};
 use keeper_notes::live_editor::{self, split_note, LiveEditor, SaveBase};
 use keeper_notes::node_facts::MadeNote;
-use keeper_notes::search_index::{self, MatchWhy, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::search_index::{self, MatchWhy, SearchIndex, SearchIndexError, SEARCH_DB_FILE};
 use keeper_notes::template_update::{
     self, TemplateUpdateAppliedVm, TemplateUpdateApplyReq, TemplateUpdateOfferVm,
     TemplateUpdateResultVm,
@@ -838,16 +838,16 @@ async fn project_list(
             None => (None, None),
         }
     };
-    let mut unread = false;
+    let mut unread = None;
     let search = match text.is_empty() {
         true => None,
         false => search_reader(vault, &mut unread),
     };
     let scores = search.as_ref().and_then(|index| {
-        let Ok(lexical) = index.query(&text, search_index::LEXICAL_POOL) else {
-            unread = true;
-            return None;
-        };
+        let lexical = index
+            .query(&text, search_index::LEXICAL_POOL)
+            .map_err(|error| not_read(&mut unread, &error))
+            .ok()?;
         let vector = vector.and_then(|(model, vector)| {
             match index.cosine_top_k(model, vector, search_index::VECTOR_POOL) {
                 Ok(scores) => Some(scores),
@@ -871,8 +871,8 @@ async fn project_list(
     // admits, is ordered by the first, and caps per space below.
     let union = req.spaces.len() > 1;
     let tests = lens_tests(vault, &snapshot, lenses, union, &mut unread);
-    if unread {
-        notice = Some(UNREAD.to_owned());
+    if let Some(why) = unread {
+        notice = Some(why.to_owned());
     }
     let now_ms = notes_vault::local_now_ms();
     // A union with a capped space caps each space on its own below, so the one
@@ -1589,14 +1589,17 @@ enum PromptWords {
 }
 
 impl PromptWords {
-    /// `unread` is set where the index is there and could not answer.
-    fn read(text: &str, index: Option<&SearchIndex>, unread: &mut bool) -> Self {
-        match index.map(|index| index.query(text, search_index::LEXICAL_POOL)) {
-            Some(Ok(hits)) => Self::Ids(hits.into_iter().map(|hit| hit.note_id).collect()),
-            answer => {
-                *unread |= answer.is_some();
-                Self::Text(text.trim().to_owned())
-            }
+    /// `unread` says why where the index is there and could not answer.
+    fn read(text: &str, index: Option<&SearchIndex>, unread: &mut Unread) -> Self {
+        let hits = index.and_then(|index| {
+            index
+                .query(text, search_index::LEXICAL_POOL)
+                .map_err(|error| not_read(unread, &error))
+                .ok()
+        });
+        match hits {
+            Some(hits) => Self::Ids(hits.into_iter().map(|hit| hit.note_id).collect()),
+            None => Self::Text(text.trim().to_owned()),
         }
     }
 
@@ -1629,16 +1632,37 @@ impl LensTest {
 /// index that has the rest could not be read.
 const UNREAD: &str = "The search index could not be read, so what the notes say was not searched — rebuild the index.";
 
-/// The vault's search index to ask, once it is filled; `unread` is set where it
+/// The same where another only had it for the moment: it is as good as it was.
+const BUSY: &str =
+    "The search index is busy, so what the notes say was not searched — try again in a moment.";
+
+/// Why an index did not answer, for the person who asked: [`UNREAD`] or
+/// [`BUSY`].
+type Unread = Option<&'static str>;
+
+fn not_read(unread: &mut Unread, error: &SearchIndexError) {
+    match error {
+        SearchIndexError::Busy(_) => {
+            unread.get_or_insert(BUSY);
+        }
+        _ => *unread = Some(UNREAD),
+    }
+}
+
+/// The vault's search index to ask, once it is filled; `unread` says why where it
 /// is there and does not open.
-fn search_reader(vault: &Vault, unread: &mut bool) -> Option<SearchIndex> {
+fn search_reader(vault: &Vault, unread: &mut Unread) -> Option<SearchIndex> {
     if notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing") {
         return None;
     }
     let file = vault.keeper_dir().join(SEARCH_DB_FILE);
-    let opened = SearchIndex::open_read_only(&file).ok();
-    *unread |= opened.is_none() && file.exists();
-    opened
+    SearchIndex::open_read_only(&file)
+        .map_err(|error| {
+            if file.exists() {
+                not_read(unread, &error);
+            }
+        })
+        .ok()
 }
 
 fn lens_tests(
@@ -1646,7 +1670,7 @@ fn lens_tests(
     snapshot: &IndexSnapshot,
     lenses: &[&SpaceLens],
     union: bool,
-    unread: &mut bool,
+    unread: &mut Unread,
 ) -> Vec<LensTest> {
     let prompted = lenses
         .iter()
@@ -1959,7 +1983,9 @@ pub(crate) async fn project_vaults(
         private = private.saturating_add(answer.private);
         notice = match (notice, answer.notice) {
             // Whatever another drive had to say, this is said too, once.
-            (Some(said), Some(also)) if also == UNREAD && !said.contains(UNREAD) => {
+            (Some(said), Some(also))
+                if [UNREAD, BUSY].contains(&also.as_str()) && !said.contains(&also) =>
+            {
                 Some(format!("{said} {also}"))
             }
             (said, also) => said.or(also),
@@ -7926,6 +7952,21 @@ mod tests {
             flags: Vec::new(),
             snippet: String::new(),
             order: keeper_notes::order::NoteOrder::default(),
+        }
+    }
+
+    /// Only an index that is not merely busy is one to rebuild.
+    #[test]
+    fn a_busy_index_is_not_one_to_rebuild() {
+        let busy = SearchIndexError::Busy(String::new());
+        let damaged = SearchIndexError::Damaged(String::new());
+        let mut why = None;
+        not_read(&mut why, &busy);
+        assert_eq!(why, Some(BUSY));
+        assert!(!BUSY.contains("rebuild"));
+        for error in [&damaged, &busy] {
+            not_read(&mut why, error);
+            assert_eq!(why, Some(UNREAD));
         }
     }
 

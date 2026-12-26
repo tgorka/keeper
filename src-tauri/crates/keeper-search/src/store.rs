@@ -241,6 +241,9 @@ pub enum Unreadable {
     /// nothing is made beside it. One that opens and is damaged further in is
     /// told as damaged; until then SQLite may have taken in the log beside it,
     /// as with any other.
+    ///
+    /// Whether a connection is let in is settled before the file is read at
+    /// all, so none is let in to one part of it and not to another.
     Stays,
 }
 

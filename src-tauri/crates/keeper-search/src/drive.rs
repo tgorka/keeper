@@ -594,12 +594,7 @@ impl Drive {
             return None;
         }
         match rank::rank(self, question) {
-            Ok(ranking) => {
-                if !self.keep {
-                    self.well();
-                }
-                Some(ranking)
-            }
+            Ok(ranking) => Some(ranking),
             Err(Trouble::TimeUp) => None,
             Err(error) => {
                 // The words asked for are the person's: never in a log.
