@@ -599,10 +599,13 @@ impl LiveServerState {
                     closed.push(id);
                 }
             } else {
+                // The time of its end is written down; the timer goes on from its beginning.
+                let began = self.now_ms;
                 self.now_ms += self.saving_takes_ms;
                 if let Ok((_, true)) = self.checkpoint_live(&actor_id, &id) {
                     checkpointed.push(id);
                 }
+                self.now_ms = began;
             }
         }
         (checkpointed, closed)
