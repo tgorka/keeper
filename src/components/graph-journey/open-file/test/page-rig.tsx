@@ -13,6 +13,7 @@ import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { pageViewerLoaded } from "@/test/page-viewer-loaded";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
 import {
   entryName,
@@ -35,9 +36,7 @@ const client = {
 } as CoreClient;
 
 // What the first page asks for is loaded here: on a busy machine that alone takes longer than a test waits for a page.
-beforeAll(async () => {
-  await Promise.all([import("@/lib/viewers"), import("@/components/keeperbook/page-viewer")]);
-}, 60_000);
+beforeAll(pageViewerLoaded, 60_000);
 
 beforeEach(() => {
   at.writable = true;
