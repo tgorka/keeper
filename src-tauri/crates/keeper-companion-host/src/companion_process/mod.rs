@@ -716,6 +716,25 @@ struct Refused(Vec<(String, Instant)>);
 
 impl Refused {
     const FOR: Duration = Duration::from_secs(60);
+    /// Stands for every host: no address has an empty one.
+    const EVERY: &str = "";
+
+    /// Whether the person is not to be asked about `host` now: they said no to
+    /// it a moment ago, or to what the page asked by itself. After that it may
+    /// ask about no host at all, until the person `clicked` something in it
+    /// again.
+    fn waits(&mut self, host: &str, clicked: bool, now: Instant) -> bool {
+        self.holds(host, now) || (!clicked && self.holds(Self::EVERY, now))
+    }
+
+    /// The person said no to `host`, asked after they `clicked` something or
+    /// by the page itself.
+    fn said_no(&mut self, host: String, clicked: bool, now: Instant) {
+        self.add(host, now);
+        if !clicked {
+            self.add(Self::EVERY.to_owned(), now);
+        }
+    }
 
     fn add(&mut self, host: String, now: Instant) {
         self.0.push((host, now));
