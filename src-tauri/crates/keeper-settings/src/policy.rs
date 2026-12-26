@@ -937,12 +937,23 @@ pub fn redact_key(key: &str, mode: RedactionMode) -> String {
     let has_secret = credential_shaped(key).is_some();
     if let Some(rest) = key.strip_prefix("offer:") {
         if let Some((kind, reference)) = rest.split_once(':') {
-            if has_secret || credential_shaped(reference).is_some() {
-                return format!("offer:{}:<redacted-secret>", sanitize_text(kind));
+            if matches!(kind, "drive" | "provider" | "matrix") {
+                if has_secret || credential_shaped(reference).is_some() {
+                    return format!("offer:{kind}:<redacted-secret>");
+                }
+                if mode == RedactionMode::Strict {
+                    return format!("offer:{kind}:<redacted>");
+                }
+            } else {
+                if has_secret {
+                    return "<redacted-secret-key>".to_owned();
+                }
+                if mode == RedactionMode::Strict {
+                    return "offer:<redacted>".to_owned();
+                }
             }
-            if mode == RedactionMode::Strict {
-                return format!("offer:{}:<redacted>", sanitize_text(kind));
-            }
+        } else if has_secret {
+            return "<redacted-secret-key>".to_owned();
         }
     }
     if let Some(rest) = key.strip_prefix("roles:drive:") {
@@ -2021,6 +2032,18 @@ mod tests {
                 r#"{"homeserver":"https://matrix.example.test"}"#,
             ),
             person_record(
+                "offer:sk-ant-9876543210abcdefghijklmnop:malformed-ref",
+                r#"{"url":"https://malformed.example.test"}"#,
+            ),
+            person_record(
+                "offer:ghp_123456789012345678901234567890123456:bar",
+                r#"{"url":"https://malformed2.example.test"}"#,
+            ),
+            person_record(
+                "offer:weirdkind:https://secretless.example.test/ref",
+                r#"{"url":"https://secretless.example.test"}"#,
+            ),
+            person_record(
                 "drives.retired",
                 r#"[{"drive":"private-vault","device":"01JDEV999","remote":"/Users/alice/PrivateVault"}]"#,
             ),
@@ -2028,6 +2051,14 @@ mod tests {
         ];
 
         for mode in [RedactionMode::Strict, RedactionMode::OwnerScreen] {
+            assert_eq!(
+                redact_key("offer:sk-ant-9876543210abcdefghijklmnop:foo", mode),
+                "<redacted-secret-key>"
+            );
+            assert_eq!(
+                redact_key("offer:ghp_123456789012345678901234567890123456:bar", mode),
+                "<redacted-secret-key>"
+            );
             let report = diff(&local, &remote, FirstSyncPolicy::AccountWinsAll, mode);
             let table = report.render_table(true);
             let json_out = serde_json::to_string(&report).expect("json");
@@ -2037,6 +2068,8 @@ mod tests {
                 "leaked-local-val",
                 "topsecretpass",
                 "sk-ant-1234567890",
+                "sk-ant-9876543210",
+                "ghp_1234567890123456",
                 "\x1b[31m",
             ] {
                 assert!(
@@ -2045,10 +2078,16 @@ mod tests {
                 );
             }
             if mode == RedactionMode::Strict {
+                assert_eq!(
+                    redact_key("offer:weirdkind:https://secretless.example.test/ref", mode),
+                    "offer:<redacted>"
+                );
                 for strict_hidden in [
                     "@alice:matrix.example.test",
                     "files.example.test",
                     "matrix.example.test",
+                    "secretless.example.test",
+                    "weirdkind",
                     "private-vault",
                     "01JDEV999",
                     "/Users/alice/PrivateVault",

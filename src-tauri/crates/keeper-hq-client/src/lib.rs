@@ -560,7 +560,7 @@ async fn keep(
     let (said, dir, at) = (authorization.clone(), data_dir.to_owned(), server.clone());
     let kept = tokio::task::spawn_blocking(move || {
         said.save(&dir, &at).inspect_err(|_| {
-            if less {
+            if less && Authorization::load(&dir, &at).waiting_stale.is_empty() {
                 if let Err(error) = Authorization::forget(&dir, &at) {
                     tracing::warn!(%error, "what the agents server said before could not be dropped");
                 }
@@ -1148,7 +1148,9 @@ impl Hq {
                     .into_iter()
                     .filter(|name| {
                         !inner.domains.is_kept(name)
-                            && !inner.authorization.waiting_stale.contains(name)
+                            && !inner
+                                .authorization
+                                .is_waiting_stale(name, &pairing.actor_id)
                     })
                     .collect()
             }
@@ -1428,30 +1430,50 @@ impl Hq {
             let mut must_drain: Vec<(String, Option<keeper_accounts::LeftDomainVm>)> = Vec::new();
             match answer {
                 Ok(found) => {
-                    // INV-2: any domain in `found.databases` that is in
-                    // `domains.left` OR `authorization.waiting_stale` (departed
-                    // earlier while waiting cleanup failed) must have its stale
-                    // `settings_waiting` files drained BEFORE it is authorized
-                    // or reopened.
+                    // INV-2: any domain in `found.databases` marked in
+                    // `authorization.waiting_stale` for THIS actor (persisted
+                    // with the departure authorization before replica
+                    // retirement and cleared only once guarded cleanup
+                    // succeeds) must have its stale `settings_waiting` files
+                    // drained BEFORE it is authorized or reopened. We never
+                    // drain based on `domains.left` alone, so a failed
+                    // `domains.json` persist on rejoin cannot later erase
+                    // legitimate new saves, nor affect another actor.
                     must_drain = found
                         .databases
                         .iter()
                         .filter_map(|name| {
+                            if !inner
+                                .authorization
+                                .is_waiting_stale(name, &pairing.actor_id)
+                            {
+                                return None;
+                            }
                             let departed = inner
                                 .domains
                                 .left
                                 .iter()
                                 .find(|left| left.name == *name)
                                 .cloned();
-                            let stale = inner.authorization.waiting_stale.contains(name);
-                            (departed.is_some() || stale).then(|| (name.clone(), departed))
+                            Some((name.clone(), departed))
                         })
+                        .collect();
+                    // Domains departing right now for this actor: record them
+                    // in `authorization.waiting_stale` WITH the first
+                    // authorization write (before replica retirement) so a
+                    // crash during retirement cannot drop the cleanup marker.
+                    let departing_names: std::collections::BTreeSet<String> = inner
+                        .dbs
+                        .iter()
+                        .map(|db| db.name.as_str())
+                        .chain(inner.authorization.open.iter().map(String::as_str))
+                        .filter(|name| !found.databases.iter().any(|open| open == name))
+                        .map(str::to_owned)
                         .collect();
                     inner.domains.discovered(&found.entries, sessions::now_ms());
                     // Keep each rejoining domain's departure marker in
                     // `domains.left` until its stale `settings_waiting` files
-                    // are actually drained below, so any intermediate
-                    // `self.publish()` or crash-restart cannot lose it.
+                    // are drained and the cleared authorization is persisted.
                     for (_, departed) in &must_drain {
                         if let Some(departed) = departed {
                             if !inner.domains.left.iter().any(|l| l.name == departed.name) {
@@ -1472,6 +1494,9 @@ impl Hq {
                     inner.offline = false;
                     let mut auth = Authorization::listed(found.databases, &found.entries);
                     auth.waiting_stale = inner.authorization.waiting_stale.clone();
+                    for name in &departing_names {
+                        auth.mark_waiting_stale(name, &pairing.actor_id);
+                    }
                     Some(auth)
                 }
                 Err(RouteError::Unauthorized) => {
@@ -1497,29 +1522,31 @@ impl Hq {
                 }
             }
             .map(|authorization| {
-                // Whether this device may read less than it might until now.
+                // Whether this device may read less than it might until now,
+                // or gained a new pending departure cleanup marker.
                 let less = authorization.removed
                     || (inner.authorization.open.iter())
-                        .any(|name| !authorization.open.contains(name));
+                        .any(|name| !authorization.open.contains(name))
+                    || authorization
+                        .waiting_stale
+                        .iter()
+                        .any(|entry| !inner.authorization.waiting_stale.contains(entry));
                 (server, pairing, authorization, less, must_drain)
             })
         };
-        let Some((server, pairing, mut authorization, mut less, must_drain)) = decided else {
+        let Some((server, pairing, mut authorization, less, must_drain)) = decided else {
             self.publish();
             return Ok(());
         };
         // INV-2: drain stale `settings_waiting` files BEFORE persisting
-        // `authorization.json` or opening any newly joined / rejoined domain.
+        // `authorization.json` or opening any rejoined domain for this actor.
         // If draining fails (e.g., unreadable/sealed/corrupt waiting file),
-        // exclude the domain from `authorization.open` so neither `domains.json`
-        // nor `authorization.json` lets a restart reopen it or auto-publish
-        // stale pre-departure settings.
+        // exclude the domain from `authorization.open` and keep its
+        // `(database, actor_id)` entry in `waiting_stale`.
         let mut rejoin_deferred = false;
+        let mut cleared_rejoins: Vec<(String, Option<keeper_accounts::LeftDomainVm>)> = Vec::new();
+        let mut deferred_rejoins: Vec<(String, Option<keeper_accounts::LeftDomainVm>)> = Vec::new();
         if !authorization.removed && !must_drain.is_empty() {
-            let mut cleared_rejoins: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            let mut deferred_rejoins: Vec<(String, Option<keeper_accounts::LeftDomainVm>)> =
-                Vec::new();
             for (name, departed) in &must_drain {
                 let waiting =
                     databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id);
@@ -1529,7 +1556,7 @@ impl Hq {
                 };
                 match cleared {
                     Ok(()) => {
-                        cleared_rejoins.insert(name.clone());
+                        cleared_rejoins.push((name.clone(), departed.clone()));
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -1541,49 +1568,53 @@ impl Hq {
                     }
                 }
             }
-            if !cleared_rejoins.is_empty() {
-                authorization
-                    .waiting_stale
-                    .retain(|stale| !cleared_rejoins.contains(stale));
+            for (name, _) in &cleared_rejoins {
+                authorization.clear_waiting_stale(name, &pairing.actor_id);
             }
             if !deferred_rejoins.is_empty() {
                 rejoin_deferred = true;
-                less = true;
                 for (name, _) in &deferred_rejoins {
                     authorization.open.retain(|open| open != name);
-                    if !authorization.waiting_stale.contains(name) {
-                        authorization.waiting_stale.push(name.clone());
-                    }
-                }
-                authorization.waiting_stale.sort();
-            }
-            {
-                let mut inner = lock(&self.inner);
-                if inner.generation != generation {
-                    return Ok(());
-                }
-                if !cleared_rejoins.is_empty() {
-                    inner
-                        .domains
-                        .left
-                        .retain(|l| !cleared_rejoins.contains(&l.name));
-                }
-                for (name, departed) in deferred_rejoins {
-                    inner.domains.domains.retain(|d| d.name != name);
-                    if let Some(departed) = departed {
-                        if !inner.domains.left.iter().any(|l| l.name == departed.name) {
-                            inner.domains.left.insert(0, departed);
-                        }
-                    }
+                    authorization.mark_waiting_stale(name, &pairing.actor_id);
                 }
             }
         }
         // On the disk before anything here acts upon it: a process killed in
         // between must not read by the word before, at its next start without
-        // the server (`Hq::domain_here`).
+        // the server (`Hq::domain_here`), nor lose a pending `waiting_stale`
+        // cleanup marker (INV-2).
         let kept = keep(&authorization, &data_dir, &server, less).await;
+        // If clearing `waiting_stale` on disk failed, do NOT open the rejoined
+        // domains yet: otherwise a new offline Save could be wiped after a
+        // restart when the older on-disk `waiting_stale` marker runs again.
+        if !cleared_rejoins.is_empty() && !kept {
+            rejoin_deferred = true;
+            for (name, departed) in cleared_rejoins.drain(..) {
+                authorization.open.retain(|open| open != &name);
+                authorization.mark_waiting_stale(&name, &pairing.actor_id);
+                deferred_rejoins.push((name, departed));
+            }
+        }
         {
             let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return Ok(());
+            }
+            if !cleared_rejoins.is_empty() {
+                inner.domains.left.retain(|left| {
+                    !cleared_rejoins
+                        .iter()
+                        .any(|(cleared, _)| cleared == &left.name)
+                });
+            }
+            for (name, departed) in deferred_rejoins {
+                inner.domains.domains.retain(|d| d.name != name);
+                if let Some(departed) = departed {
+                    if !inner.domains.left.iter().any(|l| l.name == departed.name) {
+                        inner.domains.left.insert(0, departed);
+                    }
+                }
+            }
             inner.authorization = authorization.clone();
             if !kept {
                 let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
@@ -1746,62 +1777,71 @@ impl Hq {
             }
             left.push((name.clone(), unsent));
         }
-        // Record departed domains and persist `domains.json` BEFORE `open_all`
-        // so a simultaneous error opening another domain can never leave a
-        // departed domain's retained replica unrecorded and eligible for
-        // offline reopening on restart.
+        // Record departed domains BEFORE `open_all`, and drain stale waiting
+        // settings for every leaving domain AND any earlier crashed-departure
+        // `waiting_stale` domain for this actor that is still omitted from
+        // `authorization.open`.
+        let mut cleanup_targets: Vec<String> = left.iter().map(|(name, _)| name.clone()).collect();
+        if !authorization.removed {
+            for entry in &authorization.waiting_stale {
+                if entry.actor_id == pairing.actor_id
+                    && !authorization.open.contains(&entry.database)
+                    && !cleanup_targets.contains(&entry.database)
+                {
+                    cleanup_targets.push(entry.database.clone());
+                }
+            }
+        }
         if !left.is_empty() {
             let left_at = sessions::now_ms();
-            {
+            let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return Ok(());
+            }
+            for (name, unsent) in &left {
+                inner.dbs.retain(|db| db.name != *name);
+                inner.refusals.remove(name);
+                inner.stores.remove(name);
+                inner.domains.leave(name, *unsent, left_at);
+            }
+        }
+        if !cleanup_targets.is_empty() {
+            // A settings document still waiting for a domain the person left is
+            // not theirs to publish, not even when they are let in again. Once
+            // the domain is off the list, no Save can add another. Clear its
+            // `(database, actor_id)` marker from `waiting_stale` ONLY once
+            // guarded cleanup succeeds; if cleanup fails, the marker persisted
+            // before retirement stays in `authorization.json` (INV-2).
+            let mut stale_changed = false;
+            let mut stale_added = false;
+            for name in &cleanup_targets {
+                if self.drop_waiting_settings(
+                    &data_dir,
+                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
+                ) {
+                    if authorization.clear_waiting_stale(name, &pairing.actor_id) {
+                        stale_changed = true;
+                    }
+                } else if authorization.mark_waiting_stale(name, &pairing.actor_id) {
+                    stale_changed = true;
+                    stale_added = true;
+                }
+            }
+            if stale_changed {
+                let stale_kept = keep(&authorization, &data_dir, &server, stale_added).await;
                 let mut inner = lock(&self.inner);
                 if inner.generation != generation {
                     return Ok(());
                 }
-                for (name, unsent) in &left {
-                    inner.dbs.retain(|db| db.name != *name);
-                    inner.refusals.remove(name);
-                    inner.stores.remove(name);
-                    inner.domains.leave(name, *unsent, left_at);
+                inner.authorization = authorization.clone();
+                if !stale_kept {
+                    let task =
+                        self.keep_later(generation, data_dir.clone(), server.clone(), stale_added);
+                    inner.tasks.push(task);
                 }
             }
-            // A settings document still waiting for a domain the person left is
-            // not theirs to publish, not even when they are let in again. Once
-            // the domain is off the list, no Save can add another. If guarded
-            // cleanup fails, record the domain in `authorization.waiting_stale`
-            // and persist `authorization.json` so INV-2 holds across restarts
-            // even if `domains.json` fails to save or the device is removed.
-            let mut stale_left = Vec::new();
-            for (name, _) in &left {
-                if !self.drop_waiting_settings(
-                    &data_dir,
-                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
-                ) {
-                    stale_left.push(name.clone());
-                }
-            }
-            if !stale_left.is_empty() {
-                let mut changed = false;
-                for name in stale_left {
-                    if !authorization.waiting_stale.contains(&name) {
-                        authorization.waiting_stale.push(name);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    authorization.waiting_stale.sort();
-                    let stale_kept = keep(&authorization, &data_dir, &server, true).await;
-                    let mut inner = lock(&self.inner);
-                    if inner.generation != generation {
-                        return Ok(());
-                    }
-                    inner.authorization = authorization.clone();
-                    if !stale_kept {
-                        let task =
-                            self.keep_later(generation, data_dir.clone(), server.clone(), true);
-                        inner.tasks.push(task);
-                    }
-                }
-            }
+        }
+        if !left.is_empty() {
             self.publish();
         }
         if rejoin_deferred {
@@ -2586,11 +2626,12 @@ impl Hq {
     }
     /// INV-2 guard shared by re-pairing (`pair_with_code`) and re-enrollment
     /// (`signin::enroll`): before overwriting `authorization.json` and calling
-    /// `restart()`, drain stale `settings_waiting` files ONLY for domains on
-    /// `server` that are marked departed (`domains.left`) or blocked on a prior
-    /// departure (`authorization.waiting_stale`). Never inspects another
-    /// server's in-memory `inner.dbs`, so switching/re-pairing a different
-    /// server never discards legitimate offline saves.
+    /// `restart()`, drain stale `settings_waiting` files ONLY for
+    /// `(database, actor_id)` entries recorded in `authorization.waiting_stale`
+    /// on `server`. Entries belonging to other actors are preserved untouched
+    /// so switching actors neither deletes the incoming actor's legitimate
+    /// offline saves nor clears another actor's pending cleanup marker. Never
+    /// inspects another server's in-memory `inner.dbs` or `domains.left`.
     pub(crate) fn drain_rejoining_before_auth_save(
         &self,
         data_dir: &std::path::Path,
@@ -2599,27 +2640,15 @@ impl Hq {
         authorization: &mut Authorization,
     ) {
         let prev_auth = Authorization::load(data_dir, server);
-        let prev_domains = databases::load_domains(data_dir, server);
-        let (mem_left, mem_stale): (
-            std::collections::BTreeSet<String>,
-            std::collections::BTreeSet<String>,
-        ) = {
+        let mem_stale: Vec<databases::StaleWaiting> = {
             let inner = lock(&self.inner);
             if inner.server.as_ref() == Some(server) {
-                (
-                    inner
-                        .domains
-                        .left
-                        .iter()
-                        .map(|left| left.name.clone())
-                        .collect(),
-                    inner.authorization.waiting_stale.iter().cloned().collect(),
-                )
+                inner.authorization.waiting_stale.clone()
             } else {
-                Default::default()
+                Vec::new()
             }
         };
-        let mut stale_set: std::collections::BTreeSet<String> =
+        let mut stale_set: std::collections::BTreeSet<databases::StaleWaiting> =
             prev_auth.waiting_stale.into_iter().collect();
         stale_set.extend(mem_stale);
 
@@ -2627,14 +2656,19 @@ impl Hq {
             .open
             .iter()
             .filter(|name| {
-                stale_set.contains(*name)
-                    || mem_left.contains(*name)
-                    || prev_domains.left.iter().any(|left| left.name == **name)
+                stale_set.contains(&databases::StaleWaiting {
+                    database: (*name).clone(),
+                    actor_id: actor_id.to_owned(),
+                })
             })
             .cloned()
             .collect();
         let mut deferred = Vec::new();
         for name in &to_drain {
+            let entry = databases::StaleWaiting {
+                database: name.clone(),
+                actor_id: actor_id.to_owned(),
+            };
             let waiting = databases::settings_waiting(data_dir, server, name, actor_id);
             let cleared = {
                 let _one = lock(&self.publishing);
@@ -2642,7 +2676,7 @@ impl Hq {
             };
             match cleared {
                 Ok(()) => {
-                    stale_set.remove(name);
+                    stale_set.remove(&entry);
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -2650,7 +2684,7 @@ impl Hq {
                         database = %name,
                         "stale waiting settings could not be deleted before re-authorization; deferring domain"
                     );
-                    stale_set.insert(name.clone());
+                    stale_set.insert(entry);
                     deferred.push(name.clone());
                 }
             }

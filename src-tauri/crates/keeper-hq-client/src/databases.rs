@@ -285,6 +285,16 @@ pub fn save_domains(
     keeper_accounts::keep_view(data_dir, server, domains)
 }
 
+/// One `(database, actor_id)` pair whose `settings_waiting` directory belongs
+/// to a departed domain and MUST be drained before that actor may reopen,
+/// re-authorize, or auto-publish settings for `database` (INV-2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleWaiting {
+    pub database: String,
+    pub actor_id: String,
+}
+
 /// What the server last said about this device: whether it was removed,
 /// which databases its token opens, and the repositories the cut-over ones
 /// replaced. Nothing secret.
@@ -306,12 +316,13 @@ pub struct Authorization {
     /// `delegated_keys` of each entry that names any.
     #[serde(default)]
     pub delegated: BTreeMap<String, Vec<String>>,
-    /// Domains that departed while their `settings_waiting` files could not be
-    /// dropped: kept unopened across restart (even if `domains.json` failed to
-    /// persist or the device was later removed) and drained before reopening or
-    /// re-authorizing (INV-2).
+    /// Actor-scoped `(database, actor_id)` pairs whose `settings_waiting`
+    /// directory is pending departure cleanup (written with the departure
+    /// authorization BEFORE replica retirement and cleared only once guarded
+    /// cleanup succeeds): kept unopened across restarts and drained before
+    /// that actor reopens or re-authorizes `database` (INV-2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waiting_stale: Vec<String>,
+    pub waiting_stale: Vec<StaleWaiting>,
 }
 
 /// Put on the disk what was renamed or removed in `server`'s directory.
@@ -345,6 +356,38 @@ impl Authorization {
                 .collect(),
             waiting_stale: Vec::new(),
         }
+    }
+
+    /// Whether `(database, actor_id)` still has stale departure waiting
+    /// settings that must be drained before opening or publishing (INV-2).
+    #[must_use]
+    pub fn is_waiting_stale(&self, database: &str, actor_id: &str) -> bool {
+        self.waiting_stale
+            .iter()
+            .any(|entry| entry.database == database && entry.actor_id == actor_id)
+    }
+
+    /// Record `(database, actor_id)` as needing stale waiting-settings cleanup.
+    /// Returns `true` if newly added.
+    pub fn mark_waiting_stale(&mut self, database: &str, actor_id: &str) -> bool {
+        if self.is_waiting_stale(database, actor_id) {
+            return false;
+        }
+        self.waiting_stale.push(StaleWaiting {
+            database: database.to_owned(),
+            actor_id: actor_id.to_owned(),
+        });
+        self.waiting_stale.sort();
+        true
+    }
+
+    /// Clear `(database, actor_id)` from `waiting_stale` once its waiting
+    /// directory has been drained cleanly. Returns `true` if removed.
+    pub fn clear_waiting_stale(&mut self, database: &str, actor_id: &str) -> bool {
+        let before = self.waiting_stale.len();
+        self.waiting_stale
+            .retain(|entry| !(entry.database == database && entry.actor_id == actor_id));
+        self.waiting_stale.len() != before
     }
 
     /// The repositories the cut-over domains among `entries` replaced:
@@ -564,7 +607,10 @@ mod tests {
             open: vec!["alpha".to_owned()],
             replaced: vec!["github.com/org/drive".to_owned()],
             delegated: BTreeMap::from([("alpha".to_owned(), vec!["drive/card.toml".to_owned()])]),
-            waiting_stale: vec!["beta".to_owned()],
+            waiting_stale: vec![StaleWaiting {
+                database: "beta".to_owned(),
+                actor_id: "ana".to_owned(),
+            }],
         };
         said.save(dir.path(), &a).expect("saves");
         assert_eq!(Authorization::load(dir.path(), &a), said);

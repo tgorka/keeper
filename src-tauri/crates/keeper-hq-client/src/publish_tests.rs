@@ -1249,5 +1249,227 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "narrower re-pairing must still let Fate::Leave clean omitted waiting settings"
         );
         hq.shutdown().await;
+
+        // 14. Blocker 1 (crash during departure before replica retirement):
+        //     `authorization.json` persisted with `waiting_stale` during the
+        //     first write (before `domains.left` or `drop_waiting_settings`),
+        //     followed by restart and rejoin, drains the stale waiting doc
+        //     before opening and NEVER publishes it.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let mut crashed_auth =
+            Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew);
+        crashed_auth.mark_waiting_stale("crew", "ana");
+        crashed_auth
+            .save(&world.data_dir(), &address)
+            .expect("simulate pre-retirement authorization write");
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        std::fs::create_dir_all(&crew_waiting).expect("mkdir crew waiting");
+        let stale_card = crew_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &stale_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\nname = \"stale\"\n","base_version":0}"#,
+        )
+        .expect("seed pre-crash waiting doc");
+        // Offline restart keeps `crew` unopened because of `waiting_stale`.
+        server.online.store(false, Ordering::SeqCst);
+        let hq = device(&world, &server, None).await;
+        assert!(
+            !hq.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "crash-recovery restart must not open crew while waiting_stale is set"
+        );
+        // Server re-lists `crew`: stale doc is drained BEFORE opening and never published.
+        server.online.store(true, Ordering::SeqCst);
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("rejoin after departure crash");
+        until("crew links cleanly after crash recovery", || {
+            linked(&hq, "crew")
+        })
+        .await;
+        assert!(
+            !stale_card.exists(),
+            "stale waiting doc from crashed departure must be dropped on rejoin"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "crashed departure waiting doc must NEVER auto-publish on rejoin (INV-2)"
+        );
+        assert!(
+            Authorization::load(&world.data_dir(), &address)
+                .waiting_stale
+                .is_empty(),
+            "waiting_stale cleared once drained and persisted"
+        );
+        hq.shutdown().await;
+
+        // 15. Blocker 2 (failed rejoin persistence):
+        //     (a) When `domains.json` fails to persist on rejoin, a subsequent
+        //         legitimate offline Save survives restart and publishes.
+        //     (b) When `authorization.json` fails to persist after clearing
+        //         `waiting_stale`, the domain stays deferred until persistence
+        //         succeeds so no new Save can be wiped by an older on-disk marker.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
+            State::Waiting
+        );
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with unreadable waiting");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+
+        // (b) Block `authorization.json.new` on rejoin: `crew` stays deferred!
+        let auth_staged =
+            databases::server_dir(&world.data_dir(), &address).join("authorization.json.new");
+        std::fs::create_dir(&auth_staged).expect("block authorization.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("rejoin with blocked authorization.json.new");
+        assert!(
+            !hq.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "crew must stay deferred when cleared waiting_stale could not persist to authorization.json"
+        );
+        assert!(
+            Authorization::load(&world.data_dir(), &address).is_waiting_stale("crew", "ana"),
+            "on-disk authorization.json still holds waiting_stale until persist succeeds"
+        );
+        std::fs::remove_dir(&auth_staged).expect("unblock authorization.json.new");
+
+        // (a) Now block `domains.json.new` on rejoin: `authorization.json` persists
+        //     cleanly, `crew` opens, user makes a legitimate new offline Save,
+        //     restarts (with obsolete `domains.left` still on disk!), and the new
+        //     Save MUST survive and publish!
+        let domains_staged =
+            databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
+        std::fs::create_dir(&domains_staged).expect("block domains.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("rejoin with blocked domains.json.new");
+        until("crew links again", || linked(&hq, "crew")).await;
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "precondition: obsolete domains.left stayed on disk because domains.json failed to save"
+        );
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("new legitimate offline save")
+                .state,
+            State::Waiting
+        );
+        hq.shutdown().await;
+        std::fs::remove_dir(&domains_staged).expect("unblock domains.json.new");
+        lock(&server.open)["crew"].set_online(true);
+        let restarted = device(&world, &server, Some(hers())).await;
+        until("new legitimate save publishes after restart", || {
+            server.card("crew").as_deref() == Some(CARD)
+        })
+        .await;
+        restarted.shutdown().await;
+
+        // 16. Blocker 3 (actor-scoped `waiting_stale`): re-pairing the same
+        //     server as `bob` MUST NOT drain `bob`'s legitimate waiting doc nor
+        //     clear `ana`'s pending `waiting_stale` marker.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 ana card");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("ana departs crew");
+        let bob_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "bob");
+        std::fs::create_dir_all(&bob_waiting).expect("mkdir bob waiting");
+        let bob_card = bob_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &bob_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed bob legitimate waiting doc");
+
+        // Re-pair same server as `bob`: `bob`'s card stays, `ana`'s marker stays!
+        let mut bob_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &address, "bob", &mut bob_auth);
+        assert!(
+            bob_card.exists(),
+            "re-pairing as bob must not drain bob's legitimate waiting doc"
+        );
+        assert!(
+            bob_auth.open.contains(&"crew".to_owned()),
+            "bob's own crew authorization must not be deferred by ana's stale marker"
+        );
+        assert!(
+            bob_auth.is_waiting_stale("crew", "ana"),
+            "ana's pending waiting_stale marker must survive bob's re-pairing"
+        );
+        bob_auth
+            .save(&world.data_dir(), &address)
+            .expect("save bob auth");
+
+        // Later re-pairing as `ana` still enforces `ana`'s marker!
+        let mut ana_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &address, "ana", &mut ana_auth);
+        assert!(
+            !ana_auth.open.contains(&"crew".to_owned()),
+            "ana must still be deferred while ana's stale card is unreadable"
+        );
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600 ana card");
+        let mut ana_auth = Authorization::listed(
+            vec!["own".into(), "crew".into(), "makidrive".into()],
+            &hers(),
+        );
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &address, "ana", &mut ana_auth);
+        assert!(ana_auth.open.contains(&"crew".to_owned()));
+        assert!(!ana_card.exists(), "ana's stale card drained on rejoin");
+        assert!(
+            bob_card.exists(),
+            "draining ana's stale card must not touch bob's waiting doc"
+        );
+        assert!(
+            !ana_auth.is_waiting_stale("crew", "ana"),
+            "ana's marker cleared after drain"
+        );
+        hq.shutdown().await;
     }
 }
