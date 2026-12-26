@@ -133,6 +133,16 @@ describe("in the window, as it always was", () => {
     expect(readColumnFold(document.cookie)["notes-rail"]).toBe(true);
   });
 
+  it("does not take the assistant's return from a narrow box for the person opening it", () => {
+    act(() => resizeWindow(1100));
+    const { rerender } = render(boxed(600));
+    toggle("notes-agent");
+    toggle("notes-list");
+    expect(folded()).toContain("notes-agent");
+    rerender(boxed(null));
+    expect(folded()).toEqual([]);
+  });
+
   it("leaves it at 1136, until the window is made narrower", () => {
     act(() => resizeWindow(1136));
     render(boxed(null));

@@ -50,7 +50,10 @@ export function notesAway(fold: ColumnFold, width: number, opened: SurfaceColumn
 
 /** The window's rule: at every resize, and as the assistant is opened. */
 function useWindowRoom(boxed: boolean): void {
-  const dockFolded = useColumnFold((state) => state.columns["notes-agent"]);
+  // As the person has it: one that a box put away does not count as opened when it comes back.
+  const dockFolded = useColumnFold(
+    ({ columns, away }) => columns["notes-agent"] && !away.includes("notes-agent"),
+  );
   const wasFolded = useRef(dockFolded);
   useEffect(() => {
     const opened = wasFolded.current && !dockFolded;
