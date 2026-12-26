@@ -28,6 +28,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { Toaster } from "@/components/ui/sonner";
 import { IconHint, TooltipProvider } from "@/components/ui/tooltip";
 import { useFollowedRoom } from "@/hooks/use-followed-room";
+import { useLastWords } from "@/hooks/use-last-words";
 import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
 import { accountHueVar } from "@/lib/account-hue";
 import { DraftsAtOnce, draftsWritten } from "@/lib/draft-writes";
@@ -333,6 +334,7 @@ function OneRoom() {
 }
 
 export function MessagesWindow() {
+  useLastWords();
   return (
     <>
       <AppCrashBoundary>

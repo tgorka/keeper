@@ -5,24 +5,21 @@ vi.mock("@/lib/ipc/client", () => ({
   autoUpdateGet: vi.fn(),
   autoUpdateRestartCheck: vi.fn(),
   frontendErrorReport: vi.fn(() => Promise.resolve()),
+  windowRelaunch: vi.fn(() => Promise.resolve()),
 }));
 vi.mock("@tauri-apps/plugin-updater", () => ({
   check: vi.fn(),
 }));
-vi.mock("@tauri-apps/plugin-process", () => ({
-  relaunch: vi.fn(() => Promise.resolve()),
-}));
 
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import { useAutoUpdate } from "@/hooks/use-auto-update";
-import { autoUpdateGet, autoUpdateRestartCheck } from "@/lib/ipc/client";
+import { autoUpdateGet, autoUpdateRestartCheck, windowRelaunch } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { updateStore } from "@/lib/stores/update";
 
 const mockPlan = vi.mocked(autoUpdateGet);
 const mockCheck = vi.mocked(check);
-const mockRelaunch = vi.mocked(relaunch);
+const mockRelaunch = vi.mocked(windowRelaunch);
 const mockRestartCheck = vi.mocked(autoUpdateRestartCheck);
 
 /** The desktop tier: the only one with an in-app updater. */

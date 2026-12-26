@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 /// it repeats one. Its release may have gone to another program.
 const DOWN: Duration = Duration::from_secs(2);
 
-/// How long after the shell brought up the view's own window its first presses
-/// are taken for keys held since before: they may have been pressed in any
-/// window of keeper's.
+/// How long after the shell brought up a window its first presses are taken for
+/// keys held since before: they may have been pressed in any window.
 const QUIET: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +33,10 @@ struct Key {
 #[derive(Default)]
 pub(crate) struct Keys {
     down: HashMap<u16, Key>,
+    /// Until then the view hears no key pressed anew.
     quiet: Option<Instant>,
+    /// Nor does keeper's page.
+    all_quiet: Option<Instant>,
 }
 
 impl Keys {
@@ -47,7 +49,8 @@ impl Keys {
             key.at = now;
             return key.side == Some(side);
         }
-        let quiet = side == Side::View && self.quiet.is_some_and(|until| now < until);
+        let within = |until: Option<Instant>| until.is_some_and(|until| now < until);
+        let quiet = within(self.all_quiet) || (side == Side::View && within(self.quiet));
         let side = (!quiet).then_some(side);
         self.down.insert(key, Key { side, at: now });
         !quiet
@@ -71,6 +74,21 @@ impl Keys {
     /// The shell brings up the view's own window now.
     pub(crate) fn brought_up(&mut self, now: Instant) {
         self.quiet = Some(now + QUIET);
+    }
+
+    /// The view's page is on its way, or came just now: it hears no key that
+    /// went down before it was there, one the page before it heard among them.
+    pub(crate) fn page_comes(&mut self, now: Instant) {
+        self.brought_up(now);
+        for key in self.down.values_mut() {
+            key.side = key.side.filter(|side| *side != Side::View);
+        }
+    }
+
+    /// keeper's own window comes up now, over whatever program the person was
+    /// in: what is held or typed there is for neither page.
+    pub(crate) fn raised(&mut self, now: Instant) {
+        self.all_quiet = Some(now + QUIET);
     }
 }
 
@@ -144,5 +162,49 @@ mod tests {
             keys.pressed(F6, Keeper, at(100)),
             "keeper's page is not quiet"
         );
+    }
+
+    /// The view's own window is up long before its page: a key that goes down in
+    /// it meanwhile, or that the page before heard, is not the page's however
+    /// long it is held, and one pressed anew is.
+    #[test]
+    fn a_key_held_as_the_page_comes_is_not_heard_by_it() {
+        const ONE: u16 = 10;
+        let (at, mut keys) = (clock(), Keys::default());
+        assert!(keys.pressed(ONE, View, at(0)));
+        // Each press while the page is on its way says so first.
+        for ms in [900, 1_400] {
+            keys.page_comes(at(ms));
+            assert!(!keys.pressed(ENTER, View, at(ms)), "{ms}");
+            assert!(!keys.pressed(ONE, View, at(ms)), "{ms}");
+        }
+        keys.page_comes(at(1_500));
+        for ms in [1_540, 2_190, 2_600] {
+            assert!(!keys.pressed(ENTER, View, at(ms)), "{ms}");
+            assert!(!keys.pressed(ONE, View, at(ms)), "{ms}");
+        }
+        assert!(!keys.released(ENTER, View));
+        assert!(keys.pressed(ENTER, View, at(2_700)));
+        // What is held in keeper's page stays keeper's.
+        assert!(keys.pressed(F6, Keeper, at(2_700)));
+        keys.page_comes(at(2_710));
+        assert!(keys.pressed(F6, Keeper, at(2_720)));
+    }
+
+    /// A notice's press brings keeper's window up while Enter is held in
+    /// another program: neither page hears it, however long it is held, and the
+    /// next press is heard.
+    #[test]
+    fn a_key_held_as_the_main_window_comes_up_is_heard_by_neither_page() {
+        for (first, then) in [(View, View), (Keeper, View), (Keeper, Keeper)] {
+            let (at, mut keys) = (clock(), Keys::default());
+            keys.raised(at(0));
+            assert!(!keys.pressed(ENTER, first, at(40)));
+            for ms in [80, 900, 2_000] {
+                assert!(!keys.pressed(ENTER, then, at(ms)), "{ms}");
+            }
+            assert!(!keys.released(ENTER, then));
+            assert!(keys.pressed(ENTER, then, at(2_100)));
+        }
     }
 }

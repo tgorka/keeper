@@ -26,4 +26,7 @@ rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"]
 rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
 
 [dev-dependencies]
+# `tests/vault.rs` alone: the files and the key of the real vault. No program links
+# it through this crate.
+keeper-vault = { path = "../keeper-vault" }
 tempfile = { workspace = true }

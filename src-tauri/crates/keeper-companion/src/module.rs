@@ -7,10 +7,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use keeper_companion_api::{
-    CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, SendInput, StopInput,
-    ThreadsInput, TranscribeInput, TranscriptInput, WindowInput, WindowSignInInput,
+    CompanionNoInput, KeepInput, NeedsInput, NextInput, OrganizeInput, SaveInput, SendInput,
+    StopInput, ThreadsInput, TranscribeInput, TranscriptInput, WindowInput, WindowSignInInput,
     WorkflowAnswerInput, WorkflowCancelInput, WorkflowStartInput, WorkflowsInput, ASK_FIRST,
-    CONNECT, DISCONNECT, KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE,
+    CONNECT, DISCONNECT, KEEP, LINK_NOT_PAIRED, MODULE, NEEDS, NEXT, OPERATIONS, ORGANIZE,
     PEER_UNREACHABLE, SAVE, SEND, SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS,
     TRANSCRIBE, TRANSCRIPT, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER,
     WORKFLOW_CANCEL, WORKFLOW_START,
@@ -232,5 +232,10 @@ impl Module for CompanionModule {
         bindings.secret(WINDOW_SIGN_IN, move |_: CallContext<Secret>, input| {
             sign_in(input)
         });
+
+        let waiting = run(&self.companion, |c, input: NeedsInput| async move {
+            index::needs(&c, input).await
+        });
+        bindings.secret(NEEDS, move |_: CallContext<Secret>, input| waiting(input));
     }
 }

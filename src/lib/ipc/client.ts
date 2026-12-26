@@ -39,6 +39,7 @@ import type { DomainsVm } from "./gen/DomainsVm";
 import type { DriveOfVm } from "./gen/DriveOfVm";
 import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
+import type { EndingVm } from "./gen/EndingVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
@@ -784,6 +785,7 @@ export type { RecordingProfileVm } from "./gen/RecordingProfileVm";
 export type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 export type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 export type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
+export type { RecordingStartedVm } from "./gen/RecordingStartedVm";
 export type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 export type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 export type { RecordingTargetVm } from "./gen/RecordingTargetVm";
@@ -1022,6 +1024,7 @@ import type { RecordingProfileVm } from "./gen/RecordingProfileVm";
 import type { RecordingSearchVm } from "./gen/RecordingSearchVm";
 import type { RecordingSettingsVm } from "./gen/RecordingSettingsVm";
 import type { RecordingSourcesVm } from "./gen/RecordingSourcesVm";
+import type { RecordingStartedVm } from "./gen/RecordingStartedVm";
 import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
@@ -3282,7 +3285,8 @@ export async function openCameraSettings(): Promise<void> {
  * Start the (at most one) full-screen + system-audio recording session (Story
  * 16.6, FR-68/FR-69/FR-71). The Rust command resolves the output file
  * (`~/Movies/keeper/keeper-rec <local timestamp>.mp4`), spawns the capture
- * sidecar session, and resolves the initial {@link RecordingStatusVm} snapshot.
+ * sidecar session, and resolves the session's identity with its first snapshot
+ * ({@link RecordingStartedVm}).
  * Progress is polled via {@link recordingStatus}; a mid-session failure surfaces
  * on the snapshot (`state: "failed"` + message), never a silent reset. Rejects
  * with the {@link IpcError} envelope when a session is already live or the
@@ -3303,7 +3307,7 @@ export async function recordingStart(
     custom?: { name: string; value: string }[];
   },
   note?: RecordingNoteLink,
-): Promise<RecordingStatusVm> {
+): Promise<RecordingStartedVm> {
   // Story 19.1: the picker's selected source/target (a display or an
   // application). Omitted (`undefined`) preserves the 16.6 main-display default.
   // Story 19.2: the Audio card's ephemeral per-session toggle. Omitted
@@ -3315,7 +3319,7 @@ export async function recordingStart(
   // preserves the camera-off default (`camera_enabled.unwrap_or(false)` in
   // Rust — no camera file, no Camera-TCC touch); `cameraDeviceId` null = the
   // system default camera.
-  return await invoke<RecordingStatusVm>("recording_start", {
+  return await invoke<RecordingStartedVm>("recording_start", {
     target: target ?? null,
     systemAudio: systemAudio ?? null,
     microphoneEnabled: micEnabled ?? null,
@@ -3870,6 +3874,42 @@ export async function windowFullscreenGet(): Promise<boolean> {
 /** Enter or leave full screen on keeper's main window; resolves with the resulting state. */
 export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean> {
   return await invoke<boolean>("window_fullscreen_set", { fullscreen });
+}
+
+/** Hear, for as long as this page is there, that keeper ends. The answer is the page's number. */
+export async function windowEndFollow(onEnding: (word: EndingVm) => void): Promise<number> {
+  const channel = new Channel<EndingVm>();
+  channel.onmessage = onEnding;
+  return await invoke<number>("window_end_follow", { channel });
+}
+
+/** Hand over the texts of files nobody saved: keeper ends, and asks nobody. */
+export async function windowEndKeep(
+  page: number,
+  token: number,
+  texts: readonly UnsavedText[],
+): Promise<void> {
+  await invoke<void>("window_end_keep", { page, token, texts });
+}
+
+/** The text of a file nobody saved, as its editor has it. */
+export interface UnsavedText {
+  domain: string;
+  entryId: string;
+  nodeId: string;
+  name: string;
+  text: string;
+  baseText: string;
+}
+
+/** This page has written all it had when it heard of the end `token`. */
+export async function windowEndSaid(page: number, token: number): Promise<void> {
+  await invoke<void>("window_end_said", { page, token });
+}
+
+/** Start keeper anew for an update that is installed, as at any end and without a question. */
+export async function windowRelaunch(): Promise<void> {
+  await invoke<void>("window_relaunch");
 }
 
 /** Report open/kept unsaved file names so quitting keeper asks before discarding them (INV-3). */

@@ -246,8 +246,8 @@ export function GraphPane() {
           {current?.sentence ? (
             <p className="text-muted-foreground text-sm">{current.sentence}</p>
           ) : null}
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto md:grid-cols-[minmax(0,1fr)_minmax(280px,360px)] md:overflow-hidden xl:grid-cols-[200px_minmax(0,1fr)_minmax(300px,380px)]">
-            <div className="hidden min-h-0 border-r pr-2 last:border-r-0 xl:block">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto pane-md:grid-cols-[minmax(0,1fr)_minmax(280px,360px)] pane-md:overflow-hidden pane-xl:grid-cols-[200px_minmax(0,1fr)_minmax(300px,380px)]">
+            <div className="hidden min-h-0 border-r pr-2 last:border-r-0 pane-xl:block">
               <CollectionsOutline
                 domain={domain}
                 focus={focus}
@@ -256,7 +256,7 @@ export function GraphPane() {
               />
             </div>
             <div className="flex min-h-0 min-w-0 flex-col gap-2">
-              <details className="xl:hidden">
+              <details className="pane-xl:hidden">
                 <summary className="cursor-pointer text-meta text-muted-foreground">
                   Collections
                 </summary>
@@ -282,7 +282,7 @@ export function GraphPane() {
                 onFocusNode={setFocus}
                 onChanged={changed}
                 queueShown={Boolean(pending?.sentence)}
-                className="min-h-0 rounded-md border md:overflow-y-auto"
+                className="min-h-0 rounded-md border pane-md:overflow-y-auto"
               />
             ) : null}
           </div>

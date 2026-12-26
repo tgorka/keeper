@@ -79,6 +79,9 @@ pub(crate) fn notify_report() {
 /// (the agents server's start), so the first report names them.
 const BIND_WAIT: Duration = Duration::from_secs(30);
 
+/// How often a window that waits for its domains looks whether keeperd is still there.
+const CLOSED_LOOK: Duration = Duration::from_millis(200);
+
 /// This process's hosting: `Embedded(Embedded)` unless `run` said
 /// otherwise.
 pub(crate) fn hosting() -> Hosting {
@@ -418,22 +421,62 @@ pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
         match attached {
             Ok(channel) => {
                 channel.closed().await;
-                tracing::info!(target: "keeper::shell", "keeper's background service closed the window's channel; keeper's window exits");
-                app.exit(0);
+                // Said in the log by the stop itself, once its deadline stands.
+                crate::quitting::by_system(&app, "the background service stopped");
             }
             Err(AttachRefusal::Digest { ours, theirs }) => {
                 tracing::warn!(target: "keeper::shell", %ours, %theirs, "keeper's background service runs a different version of keeper; the window does not attach");
                 crate::launch::offer_restart(
                     &app,
                     "keeper's background service runs a different version of keeper.",
+                    // Only once keeper really goes: the person may be asked, and stay.
+                    crate::quitting::then_restart_service,
                 );
             }
             Err(error) => {
+                crate::quitting::by_system(
+                    &app,
+                    "the background service does not take this window",
+                );
                 tracing::error!(target: "keeper::shell", %error, "keeper's window could not attach to keeper's background service");
-                app.exit(1);
             }
         }
     });
+}
+
+/// Whether the window's domains are bound in time.
+async fn binds(core: &Arc<keeper_daemon::Core>) -> bool {
+    #[cfg(debug_assertions)]
+    if crate::quitting::stalls("bind") {
+        tokio::time::sleep(BIND_WAIT).await;
+    }
+    core.bound(BIND_WAIT).await
+}
+
+/// The other end of `stream` is closed. keeperd may stop while its window still starts,
+/// and waits for it then.
+async fn closed(stream: &tokio::net::UnixStream) {
+    while !is_closed(stream) {
+        tokio::time::sleep(CLOSED_LOOK).await;
+    }
+}
+
+/// Asked of the channel and not read from it: what keeperd wrote last may still lie there
+/// before its end, and nobody reads it any more.
+fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // A hang-up is told whether it is asked for or not.
+    let mut end = [PollFd::new(&stream, PollFlags::empty())];
+    match poll(&mut end, Some(&now)) {
+        Ok(_) => end[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL),
+        Err(error) => error != rustix::io::Errno::INTR,
+    }
 }
 
 async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel>, AttachRefusal> {
@@ -458,7 +501,13 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
         crate::daemon_shell::ports(),
         watching,
     ));
-    if !core.bound(BIND_WAIT).await {
+    let bound = tokio::select! {
+        bound = binds(&core) => bound,
+        () = closed(&stream) => {
+            return Err(AttachRefusal::Protocol("the pair closed before the window attached".into()));
+        }
+    };
+    if !bound {
         tracing::warn!(target: "keeper::shell", "keeper's window attaches before its domains were bound");
     }
     let first = report(data_dir, &core.runtime());
@@ -766,6 +815,18 @@ mod tests {
             assert!(matches!(answer, Ok(None)), "{data_lock}: {answer:?}");
             assert!(!dir.path().join("elsewhere").exists(), "never followed");
         }
+    }
+
+    /// The end of the channel is seen also behind words nobody read.
+    #[test]
+    fn a_closed_channel_is_seen_behind_what_was_written_last() {
+        use std::io::Write as _;
+        let (ours, mut keeperds) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!super::is_closed(&ours));
+        keeperds.write_all(b"{}\n").unwrap();
+        assert!(!super::is_closed(&ours));
+        drop(keeperds);
+        assert!(super::is_closed(&ours));
     }
 
     /// An unsafe data directory fails closed with a sentence.

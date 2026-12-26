@@ -180,10 +180,7 @@ pub(crate) fn geometry(data_dir: &Path) -> Option<Geometry> {
 
 /// Remember how the window stands.
 pub(crate) fn remember(data_dir: &Path, geometry: &Geometry) -> io::Result<()> {
-    if !folder(data_dir)? {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    whole(&data_dir.join(GEOMETRY), &serde_json::to_vec(geometry)?)
+    write(data_dir, GEOMETRY, &serde_json::to_vec(geometry)?)
 }
 
 /// `text` at `to`: whole, or what was there.
@@ -195,6 +192,15 @@ fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
     gone(std::fs::remove_file(&new))?;
     std::fs::File::create_new(&new)?.write_all(text)?;
     std::fs::rename(&new, to)
+}
+
+/// `text` at `name` of the folder all of it is in, when that is the person's
+/// own: whole, or what was there.
+pub(crate) fn write(data_dir: &Path, name: &str, text: &[u8]) -> io::Result<()> {
+    if !folder(data_dir)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    whole(&data_dir.join(name), text)
 }
 
 #[cfg(test)]

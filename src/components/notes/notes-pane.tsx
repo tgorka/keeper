@@ -53,6 +53,7 @@ import { NoteFilterBar, SAVE_UNION_REFUSED } from "@/components/notes/note-filte
 import { NoteList } from "@/components/notes/note-list";
 import { NotesAgentDock } from "@/components/notes/notes-agent-dock";
 import { type NotesEmptyKind, NotesEmptyState } from "@/components/notes/notes-empty-state";
+import { NotesRoom } from "@/components/notes/notes-room";
 import { PhysicalTree } from "@/components/notes/physical-tree";
 import { SpaceList } from "@/components/notes/space-list";
 import { SpaceNamePopover } from "@/components/notes/space-name-popover";
@@ -801,6 +802,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
           is what ticks the note's drive for the agent, and what you send from
           it tells the agent which note is in front of you. */}
       <NotesAgentDock />
+      <NotesRoom />
       {naming !== null && (
         <SpaceNamePopover
           anchor={naming.anchor}

@@ -15,7 +15,7 @@ import {
   askForNeeds,
   COMPANION_VIEW,
   foldCompanion,
-  returnToCompanion,
+  showCompanion,
   useOpensHere,
 } from "@/lib/stores/companion-inside";
 import { usePrimaryView } from "@/lib/stores/primary-view";
@@ -61,7 +61,7 @@ export function CompanionEntry({ collapsed }: { collapsed: boolean }) {
     .join(", ");
   const hint = !current ? name : folded ? `${name}. Show the conversations` : `${name}. Show who`;
   const press = () => {
-    if (!current) returnToCompanion();
+    if (!current) showCompanion();
     else if (folded) foldCompanion(false, narrow);
     else askForNeeds();
   };

@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
+  windowRelaunch: vi.fn(() => Promise.resolve()),
   egressList: vi.fn(() => Promise.resolve([])),
   // The background-update plan (`update.auto` + the cadence): on by default,
   // exactly as an install that has never answered reads it.
@@ -54,16 +55,12 @@ vi.mock("@tauri-apps/api/app", () => ({
 vi.mock("@tauri-apps/plugin-updater", () => ({
   check: vi.fn(() => Promise.resolve(null)),
 }));
-vi.mock("@tauri-apps/plugin-process", () => ({
-  relaunch: vi.fn(() => Promise.resolve()),
-}));
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(() => Promise.resolve()),
 }));
 
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import {
   AboutSection,
@@ -86,6 +83,7 @@ import {
   type PlatformDisclosureVm,
   releaseCheck,
   voiceAvailability,
+  windowRelaunch,
 } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -95,7 +93,7 @@ import { voiceStore } from "@/lib/stores/voice";
 
 const mockEgress = vi.mocked(egressList);
 const mockCheck = vi.mocked(check);
-const mockRelaunch = vi.mocked(relaunch);
+const mockRelaunch = vi.mocked(windowRelaunch);
 const mockOpenUrl = vi.mocked(openUrl);
 const mockGetVersion = vi.mocked(getVersion);
 const mockVoiceAvailability = vi.mocked(voiceAvailability);

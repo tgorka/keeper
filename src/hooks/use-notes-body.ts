@@ -54,6 +54,7 @@
  * finds the document already there.
  */
 import { useCallback, useEffect, useRef } from "react";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
   type IpcError,
@@ -258,6 +259,9 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     }
     await saveNote(vaultId, noteId);
   }, [vaultId, noteId]);
+
+  // keeper ends: words younger than the autosave's pause are written now.
+  useEffect(() => writesWhenAsked(save), [save]);
 
   const onEdit = useCallback(
     (next: string) => {

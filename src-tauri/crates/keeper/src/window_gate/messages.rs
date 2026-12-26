@@ -76,6 +76,9 @@ pub(crate) const MESSAGES_COMMANDS: &[&str] = &[
     "typing_subscribe",
     "typing_unsubscribe",
     "unsubscribe_outbox",
+    "window_end_follow",
+    "window_end_keep",
+    "window_end_said",
 ];
 
 /// The one main-only command another window invokes: the messages window is

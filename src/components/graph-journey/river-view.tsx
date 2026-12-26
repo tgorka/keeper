@@ -221,7 +221,7 @@ import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
-import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
+import { type SearchAnswer, type SearchState, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 import { writingBounds, writingLayout } from "./writing-layout";
@@ -546,7 +546,7 @@ function JourneyMap(
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
   const showPins = props.pins !== undefined;
-  const writing = useMemo(
+  const layout = useMemo(
     () =>
       measured &&
       writingLayout(
@@ -558,6 +558,8 @@ function JourneyMap(
       ),
     [measured, id, bottomReserve, filled, showPins],
   );
+  // The same one for as long as that is.
+  const writing = place && feature ? feature.wide(layout, size, place) : layout;
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -1898,9 +1900,6 @@ export default function RiverView({
   /** What the search stone shows: all of the answer, or what is new in it. */
   const found = fresh.shown;
   const cypher = search.question.how === "cypher";
-  // For the query that is written, and for the questions offered before a word is.
-  const asking = cypher || search.question.text.trim() === "";
-  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking, search.question);
   /** The result picked on the search stone: the map's own selection waits for the search to end. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const picked =
@@ -2555,7 +2554,7 @@ export default function RiverView({
       });
     }
   };
-  useRequestedPlace(places.byId, goPlace, detached);
+  useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -2584,6 +2583,9 @@ export default function RiverView({
       case "open":
         setRefusal(null);
         setOpened(target.what);
+        return;
+      case "under":
+        walk.toUnder();
         return;
       case "elsewhere":
         target.run();
@@ -2670,7 +2672,7 @@ export default function RiverView({
     if (places.doc === null || frame === null || atlas === null) return null;
     if (keptHere !== null)
       return { pin: { kind: "search", id: keptHere.id }, title: keptHere.name };
-    if (standing) return null;
+    if (standing || placeHere?.face.draw) return null;
     if (placeHere !== null)
       return { pin: { kind: "place", id: placeHere.id }, title: placeHere.title };
     const picked = rowToo ? (selection?.node ?? null) : null;
@@ -2795,7 +2797,9 @@ export default function RiverView({
   // comes after the map (`talk/talk-host.tsx`).
   const companion = places.byId.get("companion");
   const talkPort =
-    companion !== undefined && companion.reading.unknown !== "yet" ? shell?.talk : undefined;
+    !placeHere?.face.draw && companion !== undefined && companion.reading.unknown !== "yet"
+      ? shell?.talk
+      : undefined;
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
@@ -3449,8 +3453,8 @@ export default function RiverView({
     if (found === null) return;
     const next = { ...found.question, ...part };
     // A query is run; words are asked by being there.
-    if (next.how === "cypher") search.run(next);
-    else search.change(next);
+    if (next.how === "cypher") search.run(next, true);
+    else search.change(next, { external: true });
   };
 
   // An agent surface's NodeRef focuses the journey as a pick does (E03-REQ-06): read through a
@@ -4414,10 +4418,14 @@ export default function RiverView({
                   }
                   within={within}
                   motion={ambience.motion}
-                  help={help}
+                  atlas={atlas}
+                  hidden={shown.hidden}
                   commands={shell?.commands}
                   saved={{ places, go: goCommand }}
                   onOpenPlace={(id) => void goPlace(id)}
+                  onTyping={() => {
+                    openedNode.current = null;
+                  }}
                   onLeave={leaveBar}
                 />
                 <button
@@ -4433,6 +4441,7 @@ export default function RiverView({
               </div>
               {shell?.Corner !== undefined && (
                 <shell.Corner
+                  drives={mapDrives.map(({ domain }) => domain)}
                   at={(current === null || (atlas?.several && atlas.isRoot(current.node.id))
                     ? []
                     : onMap(atlas?.placesOf(current.node.id) ?? [])

@@ -191,10 +191,12 @@ function here(parts: Stone): PlaceVm {
 const acts = (place: PlaceVm) => place.face.acts.map(({ id, main }) => (main ? `${id}*` : id));
 
 describe("what Recordings says", () => {
-  it("is not there with nothing to record with and nothing recorded, or before either is known", () => {
+  it("is not there with nothing to record with and nothing recorded", () => {
     expect(vm({ setup: NOTHING })).toBeNull();
-    expect(vm({ setup: null })).toBeNull();
-    expect(vm({ saved: null })).toBeNull();
+    // Until both were read it says that it is loading, and its flag keeps its place.
+    for (const unread of [{ setup: null }, { saved: null }]) {
+      expect(vm(unread)?.reading).toMatchObject({ text: "Loading", unknown: "yet" });
+    }
   });
 
   it("offers its settings where a fill has them, and gives them the stone while they are open", () => {

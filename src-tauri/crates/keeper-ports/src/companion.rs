@@ -234,6 +234,9 @@ pub struct ThreadRecord {
     /// Whether a run is active (an active run id, or a run status).
     pub active: bool,
     pub pending: Option<Pending>,
+    /// Which request `pending` is: another one is another id. It names a
+    /// request and answers none: nothing of keeper's sends it back.
+    pub request_id: Option<String>,
     pub last_error: Option<String>,
     pub archived_at_ms: Option<u64>,
     /// Settled by hand or by the server (`settledOverride == "settled"`).
@@ -438,6 +441,9 @@ pub struct ThreadSnapshot {
     pub run_phase: RunPhase,
     pub last_error: Option<String>,
     pub pending: Option<PendingApproval>,
+    /// The ids of every request that waits for the person, of which a row names
+    /// one ([`ThreadRecord::request_id`]) and `pending` one.
+    pub waiting: Vec<String>,
     pub items: Vec<ThreadItem>,
 }
 
