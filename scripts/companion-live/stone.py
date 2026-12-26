@@ -462,7 +462,8 @@ def stone_after_window(world):
             button()
         else:
             words, there = places()
-            began = ["mousemove", *words] if turn.startswith("too soon") else []
+            # Two moves at once come to the page as one, which never left where it began.
+            began = ["mousemove", *words, "sleep", 0.05] if turn.startswith("too soon") else []
             world.run("xdotool", *began, "mousemove", *there, "click", 1)
             the_rows()
             if turn.startswith("never"):
