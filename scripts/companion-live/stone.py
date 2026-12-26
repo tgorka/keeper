@@ -192,14 +192,33 @@ def stone_covered(world):
     def over(name, opens, stands, closes):
         opens()
         wait(f"{name} is there", lambda: world.own(f"Boolean({stands})"), 10)
-        world.hidden_now(name)
+        # A menu beside the stone, as Options where its words are short, hides nothing.
+        x, y, width, height = world.at_rest(world.slot)
+        lies = world.own(
+            f"(() => {{ const r = {stands}.getBoundingClientRect(); return r.left < {x + width} && r.right > {x}"
+            f" && r.top < {y + height} && r.bottom > {y}; }})()"
+        )
+        if lies:
+            world.hidden_now(name)
+        else:
+            same(world.on_screen(), True, f"T3 stays beside {name}")
         world.still(name)
         closes()
         wait(f"{name} is gone", lambda: not world.own(f"Boolean({stands})"), 10)
         back(name)
 
+    sunk = "document.querySelector('.journey-plane[data-sunk]')"
+
+    def close_search():
+        # One Escape for each thing that is open; the next one would put the conversation away.
+        for _ in range(3):
+            if not world.own(f"Boolean({sunk})"):
+                break
+            world.key("Escape")
+            time.sleep(0.6)
+
     over("search", lambda: world.tap(world.named("Search Atlas") + " ?? document.querySelector('.journey-search button, .journey-search input')"),
-         "document.querySelector('.journey-plane[data-sunk]')", lambda: world.key("Escape", "Escape"))
+         sunk, close_search)
     over("options", lambda: world.tap(world.named("Options")), "document.querySelector('[role=menu]')", lambda: world.key("Escape"))
     over("palette", lambda: world.key("alt+n"), "document.querySelector('[role=dialog]')", lambda: world.key("Escape"))
 
@@ -273,10 +292,11 @@ def stone_hears(world):
     world.from_the_list("Plan the picnic", first)
     speak = "document.querySelector('button[aria-label=\"Start voice input\"]')"
     question = "Let T3 Code use the microphone\\?"
-    # Every stream T3 asks for is noted, with what becomes of its sound.
+    # Every stream T3 asks for is noted, with what becomes of its sound: on the prototype,
+    # since the engine may let go of what is written on the object itself.
     world.view(
-        "(() => { const all = window.sounds = [], media = navigator.mediaDevices, was = media.getUserMedia.bind(media);"
-        " media.getUserMedia = async (...a) => { const s = await was(...a), track = s.getAudioTracks()[0];"
+        "(() => { const all = window.sounds = [], media = MediaDevices.prototype, was = media.getUserMedia;"
+        " media.getUserMedia = async function (...a) { const s = await was.apply(this, a), track = s.getAudioTracks()[0];"
         " const one = { track, was: [] }; for (const n of ['mute', 'unmute', 'ended']) track.addEventListener(n, () => one.was.push(n));"
         " all.push(one); return s; }; return 1; })()"
     )
