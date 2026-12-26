@@ -9,6 +9,7 @@ import { resetCoreClientForTest } from "@/lib/core";
 import { applied } from "@/lib/places/kept";
 import {
   answer,
+  crumbs,
   enter,
   goTo as goToFlag,
   NO_PINS,
@@ -226,6 +227,27 @@ describe("what the shell's corner is told", () => {
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: new RegExp(first) }));
     await waitFor(() => expect(domains()).toEqual(others));
+  });
+});
+
+describe("the keys on the shell's corner", () => {
+  it("are the shell's: no arrow travels, and Escape goes on to whoever is around the map", async () => {
+    const Corner = () => (
+      <div className="journey-corner">
+        <button type="button">Corner</button>
+      </div>
+    );
+    rig();
+    await opened({ shell: { ...PHONE, Corner } });
+    await enter("Session records");
+    const corner = screen.getByRole("button", { name: "Corner" });
+    act(() => corner.focus());
+    fireEvent.keyDown(corner, { key: "ArrowLeft" });
+    await settle(200);
+    expect(crumbs()).toEqual(["All drives", "Session records"]);
+    // Not taken by the map: `false` is what a prevented event answers.
+    expect(fireEvent.keyDown(corner, { key: "Escape" })).toBe(true);
+    expect(corner).toHaveFocus();
   });
 });
 

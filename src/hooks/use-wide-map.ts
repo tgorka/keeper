@@ -3,8 +3,8 @@ import { useShellLayout } from "./use-shell-layout";
 
 /** The map's own wide layout begins here (`writing-layout.ts`); below it the flags stand where the corner is. */
 const WIDE = "(min-width: 940px)";
-/** The least short side of a screen that holds that layout under the system's bars. */
-const SHORT_SIDE = 740;
+/** The least short side of a screen that holds that layout: its 700 px, and the system's bars of 24 and 48. */
+const SHORT_SIDE = 772;
 
 const list = () => window.matchMedia?.(WIDE);
 const subscribe = (changed: () => void) => {
