@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentApprovalVm, AgentSessionRowVm, JobVm, WireProposalVm } from "@/lib/ipc/client";
+import type { DeviceSourceVm } from "@/lib/ipc/gen/DeviceSourceVm";
 import type { ProposedFolderVm } from "@/lib/ipc/gen/ProposedFolderVm";
 import {
   domainFixture,
@@ -8,6 +9,7 @@ import {
   putFixture,
   queueFixture,
 } from "@/test/drives-sync-fixture";
+import { NO_SOURCE } from "./device-source";
 import { isFresh, type Notice, type NoticeSignals, noticesOf } from "./notices";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
@@ -24,6 +26,7 @@ const NOTHING: NoticeSignals = {
   sync: { ...NOT_READ, vm: overviewFixture(domainFixture("neuradrive")) },
   jobs: { value: { domains: [] }, failed: null },
   recordings: [],
+  source: NO_SOURCE,
   update: { kind: "upToDate" },
   failures: [],
   faults: [],
@@ -382,5 +385,43 @@ describe("new, seen, gone", () => {
     const known = Object.fromEntries(of(lost(1))[0].covers.map((id) => [id, NOW]));
     expect(fresh(lost(1), known)).toEqual([]);
     expect(fresh(lost(2), known)).toEqual(["neuradrive is offline"]);
+  });
+});
+
+describe("a recording device a program serves", () => {
+  const source = (...warnings: DeviceSourceVm["warnings"]): NoticeSignals["source"] => ({
+    answer: { device: { name: "Omi", warnings } as DeviceSourceVm, problem: null },
+    nowMs: NOW,
+  });
+  const missing = (atMs: number, sentence = "About 40 minutes did not arrive. They are lost.") => ({
+    kind: "missing" as const,
+    atMs,
+    sentence,
+  });
+
+  it("tells what it lost, and tells it anew when a run adds to it", () => {
+    const [notice, ...rest] = of({ source: source(missing(NOW - HOUR)) });
+    expect(rest).toEqual([]);
+    expect(notice).toMatchObject({
+      title: "Omi: about 40 minutes did not arrive",
+      detail: "They are lost.",
+      tone: "warn",
+      atMs: NOW - HOUR,
+      lead: { to: "place", id: "devices" },
+    });
+    const seen = Object.fromEntries(notice.covers.map((id) => [id, NOW]));
+    expect(isFresh(notice, seen)).toBe(false);
+    const [later] = of({ source: source(missing(NOW)) });
+    expect(isFresh(later, seen)).toBe(true);
+  });
+
+  it("does not say its name twice, and is quiet where there is nothing", () => {
+    const connected = {
+      kind: "connected" as const,
+      atMs: NOW,
+      sentence: "Omi is still connected. Turn Bluetooth off and on.",
+    };
+    expect(said(of({ source: source(connected) }))).toEqual(["Omi is still connected"]);
+    expect(of({ source: source() })).toEqual([]);
   });
 });
