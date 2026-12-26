@@ -931,8 +931,12 @@ fn private_notes_and_nodes_are_left_out_of_the_snapshot() -> Result<()> {
     assert_eq!(mems[0]["topic"], "open.topic");
     drop(db);
 
-    // An older snapshot without the `private` meta key is refused.
+    // An older snapshot with rule "1" or without the `private` meta key is refused.
     let mut lease: Value = serde_json::from_slice(&fs::read(path.join("lease"))?)?;
+    assert_eq!(lease["private"], json!("2"));
+    lease["private"] = json!("1");
+    fs::write(path.join("lease"), serde_json::to_vec(&lease)?)?;
+    assert!(open(path, CLIENT).is_err());
     lease.as_object_mut().expect("lease").remove("private");
     fs::write(path.join("lease"), serde_json::to_vec(&lease)?)?;
     assert!(open(path, CLIENT).is_err());

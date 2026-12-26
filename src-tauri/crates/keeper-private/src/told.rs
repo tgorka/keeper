@@ -176,6 +176,23 @@ impl Sight<'_> {
     }
 
     fn fields(&self, fields: Map<String, Value>) -> Option<Map<String, Value>> {
+        let of = |key: &str| fields.get(key).and_then(Value::as_str);
+        // Generated content owned by a veiled folder (whose members include
+        // something private) is left out as a whole.
+        if of("owner_node_id").is_some_and(|id| self.hidden.veiled.contains(id))
+            && fields.get("generated_by").is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        let veiled = of("id")
+            .or_else(|| of("node_id"))
+            .is_some_and(|id| self.hidden.veiled.contains(id));
+        let inspect_veiled = fields
+            .get("rows")
+            .and_then(|rows| rows.get("image"))
+            .and_then(|image| image.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| self.hidden.veiled.contains(id));
         let mut kept = Map::new();
         // An event is there for its operations, and says how many it has.
         let mut operations = None;
@@ -183,6 +200,21 @@ impl Sight<'_> {
             if PAGING.contains(&key.as_str()) {
                 kept.insert(key, value);
                 continue;
+            }
+            if inspect_veiled && key == "generated" {
+                kept.insert(key, Value::Null);
+                continue;
+            }
+            if veiled {
+                if matches!(key.as_str(), "description" | "summary" | "generated_title") {
+                    kept.insert(key, Value::Null);
+                    continue;
+                }
+                if key == "properties" {
+                    let stripped = strip_generated_properties(value);
+                    kept.insert(key, self.without(stripped)?);
+                    continue;
+                }
             }
             let had = value.as_array().map(Vec::len);
             let value = self.without(value)?;
@@ -202,6 +234,27 @@ impl Sight<'_> {
             kept.insert("op_count".to_owned(), Value::from(count));
         }
         Some(kept)
+    }
+}
+
+/// Remove model-generated folder summary/title keys from a veiled node's
+/// `properties` (whether already parsed as an object or still a JSON string).
+fn strip_generated_properties(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            map.remove("okf:summary");
+            map.remove("okf:generated_title");
+            Value::Object(map)
+        }
+        Value::String(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(mut map)) => {
+                map.remove("okf:summary");
+                map.remove("okf:generated_title");
+                serde_json::to_string(&Value::Object(map)).map_or(Value::String(raw), Value::String)
+            }
+            _ => Value::String(raw),
+        },
+        other => other,
     }
 }
 
@@ -318,5 +371,58 @@ mod tests {
             assert!(!sight.tells(&json!({"description": "Words. #privateer"})));
             assert!(!sight.tells(&json!({"node_id": OPEN})));
         });
+    }
+
+    #[test]
+    fn a_veiled_folder_loses_its_generated_description_and_properties() {
+        let hidden = Hidden {
+            veiled: HashSet::from([OPEN.to_owned()]),
+            known: HashSet::from([OPEN.to_owned()]),
+            ..Hidden::default()
+        };
+        let sight = Sight {
+            hidden: &hidden,
+            judged: &Judgements::at(None),
+            also: HashSet::new(),
+            from_elsewhere: false,
+        };
+        let inspect = json!({
+            "rows": {
+                "image": {
+                    "id": OPEN,
+                    "title": "Folder",
+                    "description": "Derived from private descendant",
+                    "properties": {
+                        "okf:summary": "Secret summary",
+                        "okf:generated_title": "Secret title",
+                        "okf:directory": "files:mine/01J0000000000000000000000D"
+                    }
+                },
+                "tags": []
+            }
+        });
+        let filtered = sight.without(inspect).expect("veiled node stays");
+        assert_eq!(filtered["rows"]["image"]["description"], Value::Null);
+        assert_eq!(filtered["rows"]["image"]["title"], "Folder");
+        assert!(filtered["rows"]["image"]["properties"]
+            .get("okf:summary")
+            .is_none());
+        assert!(filtered["rows"]["image"]["properties"]
+            .get("okf:generated_title")
+            .is_none());
+        assert_eq!(
+            filtered["rows"]["image"]["properties"]["okf:directory"],
+            "files:mine/01J0000000000000000000000D"
+        );
+        // Generated content row owned by a veiled folder is omitted.
+        let content = json!({
+            "rows": [
+                {"id": "c1", "owner_node_id": OPEN, "generated_by": "model", "body": "secret"},
+                {"id": "c2", "owner_node_id": OPEN, "generated_by": null, "body": "authored"}
+            ]
+        });
+        let filtered_content = sight.without(content).expect("list stays");
+        assert_eq!(filtered_content["rows"].as_array().expect("rows").len(), 1);
+        assert_eq!(filtered_content["rows"][0]["id"], "c2");
     }
 }

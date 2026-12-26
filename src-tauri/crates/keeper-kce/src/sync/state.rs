@@ -44,7 +44,7 @@ pub(super) struct Meta {
 
 /// The number of that rule here. It rises when the rule's answers change, or what is
 /// kept out by it.
-const PRIVATE: &str = "1";
+const PRIVATE: &str = "2";
 
 impl Meta {
     pub fn new(client: &str, manifest: &Manifest) -> Self {

@@ -507,7 +507,7 @@ fn an_older_version_is_shown_once_it_was_judged_open_itself() {
     let versions = [marked, plain].map(|text| (content_id(text.as_bytes()), text.len() as u64));
     world
         .door
-        .read_versions(SERVER, DOMAIN, &id("note"), &versions);
+        .read_versions(SERVER, DOMAIN, &id("note"), "note.md", &versions);
     assert_eq!(world.ids("files_event_ops"), ["e/1"]);
     world.node_of("note", "Resource");
     world.tag("note", "private");
@@ -655,4 +655,279 @@ fn a_door_that_can_read_nothing_shows_no_file_that_can_hold_a_tag() {
         .query("SELECT name FROM files_entries WHERE kind = 'file'", &[])
         .expect("rows");
     assert_eq!(json!(rows), json!([{"name": "picture.png"}]));
+}
+
+#[test]
+fn steady_retries_when_cache_advances_before_read() {
+    use keeper_ports::{
+        BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+        ReplicaState, RowOp, RowWrites, RowsAt, Unit, UploadRefusal, WindowBase, WindowState,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RacingReplica {
+        inner: Arc<Tables>,
+        door: Door,
+        server: String,
+        domain: String,
+        raced: AtomicBool,
+    }
+
+    impl Replica for RacingReplica {
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            self.inner.query(sql, params)
+        }
+        fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+            // When the caller runs its rewritten SELECT against files_entries for
+            // the first time, simulate a concurrent thread mutating the replica
+            // (marking `open` private) AND refreshing the door's cache to the new
+            // revision BEFORE this read executes.
+            if sql.contains("AS marker_race") && !self.raced.swap(true, Ordering::SeqCst) {
+                self.inner.put(
+                    "kg_tags",
+                    json!({"id": id("tpriv"), "graph": DOMAIN, "text": "private"}),
+                );
+                self.inner.put(
+                    "kg_nodes",
+                    json!({"id": id("nopen"), "graph": DOMAIN, "kind": "Resource",
+                        "title": "open", "properties": {}, "lifecycle": "active"}),
+                );
+                self.inner.put(
+                    "kg_file_refs",
+                    json!({"entry_id": id("open"), "graph": DOMAIN,
+                        "node_id": id("nopen"), "node_kind": "Resource"}),
+                );
+                self.inner.put(
+                    "kg_node_tags",
+                    json!({"id": "open/priv", "graph": DOMAIN,
+                        "node_id": id("nopen"), "tag_id": id("tpriv")}),
+                );
+                // Refresh the door's shared cache to the new revision!
+                let source = Source {
+                    database: self.domain.clone(),
+                    replica: Arc::clone(&self.inner) as _,
+                    actor: "ana".to_owned(),
+                    client: "device".to_owned(),
+                };
+                let _ = self.door.leaves_out_nothing(&self.server, &source);
+            }
+            self.inner.query_at(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            b: &WindowBase,
+            u: &[String],
+        ) -> Result<Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, b, u)
+        }
+        fn subscribe(&self, u: Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(u)
+        }
+        fn set_window(&self, b: &WindowBase, u: &[String]) -> Result<(), ReplicaError> {
+            self.inner.set_window(b, u)
+        }
+        fn window_state(&self, b: &WindowBase) -> Result<WindowState, ReplicaError> {
+            self.inner.window_state(b)
+        }
+        fn set_presence(&self, k: &str, d: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(k, d)
+        }
+        fn presence(&self, k: &str) -> Result<Vec<Peer>, ReplicaError> {
+            self.inner.presence(k)
+        }
+        fn commit_with_blobs(
+            &self,
+            b: Vec<BlobBody>,
+            o: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(b, o)
+        }
+        fn fetch_blob(&self, b: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(b)
+        }
+        fn cached_blob(&self, b: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(b)
+        }
+        fn delivery(&self, c: &str) -> Result<Delivery, ReplicaError> {
+            self.inner.delivery(c)
+        }
+        fn row_writes(&self, t: &str, r: &str, f: Option<&str>) -> Result<RowWrites, ReplicaError> {
+            self.inner.row_writes(t, r, f)
+        }
+        fn refused_commits(&self, t: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(t)
+        }
+        fn granted(&self, t: &str, v: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(t, v)
+        }
+        fn revoked_units(&self, b: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(b)
+        }
+        fn upload_refusals(&self) -> Vec<UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            o: Vec<RowOp>,
+            e: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(o, e)
+        }
+        fn remote_query(
+            &self,
+            o: &str,
+            p: Value,
+        ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(o, p)
+        }
+        fn remote_command(
+            &self,
+            o: &str,
+            r: &str,
+            p: Value,
+        ) -> Result<CommandResult, ReplicaError> {
+            self.inner.remote_command(o, r, p)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let world = World::new();
+    world.file("open", "root", OPEN, true);
+    let racing = Arc::new(RacingReplica {
+        inner: Arc::clone(&world.tables),
+        door: world.door.clone(),
+        server: SERVER.to_owned(),
+        domain: DOMAIN.to_owned(),
+        raced: AtomicBool::new(false),
+    });
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: racing,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = world.door.source(SERVER, &source);
+    let rows = lesser
+        .replica
+        .query(
+            "SELECT id, 1 AS marker_race FROM files_entries WHERE kind = 'file'",
+            &[],
+        )
+        .expect("retried cleanly");
+    assert!(
+        rows.is_empty(),
+        "stale hidden set must not serve newly private file: {rows:?}"
+    );
+}
+
+#[test]
+fn names_note_checks_dest_and_template_and_without_notes_adjusts_total() {
+    let world = World::new();
+    world.folder("secret", "root", "secret");
+    world.node_of("secret", "Collection");
+    world.tag("secret", "private");
+    world.folder("templates", "root", "templates");
+    world.named("privtpl", "priv.md", "templates", "#private\n", true);
+    world.file("open", "root", OPEN, true);
+    world.file("marked", "root", "Secret #private\n", true);
+
+    let names = |input: Value| {
+        world
+            .door
+            .names_note(SERVER, &world.source, "notes", &input)
+            .expect("names_note")
+    };
+    assert!(names(json!({"dest": "secret"})));
+    assert!(names(json!({"dest": "secret/nested/sub"})));
+    assert!(!names(json!({"dest": "public"})));
+    assert!(names(json!({"template": "priv.md"})));
+    assert!(names(json!({"template": "templates/priv.md"})));
+    assert!(names(json!({"template": "secret/any.md"})));
+    assert!(!names(json!({"template": "open.md"})));
+
+    let page = json!({
+        "vault": "v",
+        "rows": [
+            {"note": "m", "path": "marked.md", "title": "M"},
+            {"note": "o", "path": "open.md", "title": "O"}
+        ],
+        "total": 2
+    });
+    let filtered = world
+        .door
+        .without_notes(SERVER, &world.source, "notes", page)
+        .expect("without")
+        .expect("page stays");
+    assert_eq!(filtered["rows"].as_array().expect("rows").len(), 1);
+    assert_eq!(filtered["rows"][0]["note"], "o");
+    assert_eq!(filtered["total"], 1);
+}
+
+#[test]
+fn recording_manifest_and_saved_panel_and_htm_are_filtered_in_replica() {
+    let world = World::new();
+    world.folder("rec", "root", "2026-12-26 Call");
+    world.named(
+        "recman",
+        "manifest.json",
+        "rec",
+        r#"{"title":"Call","meta":{"tags":["private"]}}"#,
+        true,
+    );
+    world.named("recaudio", "audio.m4a", "rec", "audio", true);
+    world.named("rectx", "transcript.md", "rec", "Open words.\n", true);
+
+    world.named(
+        "panelopen",
+        "dash.panel.json",
+        "root",
+        r#"{"format":1,"panel_id":"p1","tags":["work"],"state":{"tags":["private"]}}"#,
+        true,
+    );
+    world.named(
+        "panelpriv",
+        "secret.panel (2).json",
+        "root",
+        r#"{"format":1,"panel_id":"p2","tags":["private"],"state":{}}"#,
+        true,
+    );
+    world.named("panelbad", "broken.panel.json", "root", "not json", true);
+    world.named("htmpriv", "page.htm", "root", "<p>#private</p>", true);
+    world.named("htmopen", "open.htm", "root", "<p>Hello</p>", true);
+
+    assert!(!world.sees("rec"));
+    assert!(!world.sees("recman"));
+    assert!(!world.sees("recaudio"));
+    assert!(!world.sees("rectx"));
+    assert!(world.sees("panelopen"));
+    assert!(!world.sees("panelpriv"));
+    assert!(!world.sees("panelbad"));
+    assert!(!world.sees("htmpriv"));
+    assert!(world.sees("htmopen"));
 }

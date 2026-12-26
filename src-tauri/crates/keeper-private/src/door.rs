@@ -57,9 +57,9 @@ const FETCHES: usize = 4;
 const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
 /// How long nothing is asked for after the server gave nothing.
-const RESTS: Duration = Duration::from_secs(60);
+const RESTS: Duration = Duration::from_secs(1);
 /// How long a text that was not on this device is not looked for again.
-const AWAY: Duration = Duration::from_secs(60);
+const AWAY: Duration = Duration::from_millis(200);
 /// How often a statement is read again when the rows moved under it.
 const AGAIN: usize = 5;
 
@@ -228,9 +228,25 @@ impl Door {
         Ok(named)
     }
 
-    /// [`Door::names`] of a note of `drive` that `input` names by its `path`. The
-    /// notes of a vault are told by their paths below the vault's own folder, which
-    /// lies somewhere in the drive.
+    /// Whether `content` of a file named `name` with optional `size` is known to
+    /// be open under the shared rule. Returns `false` if private, unknown, or not
+    /// yet judged.
+    #[must_use]
+    pub fn is_content_open(&self, name: &str, content: &str, size: Option<u64>) -> bool {
+        self.inner.judged.open_for(name, content, size) == Some(true)
+    }
+
+    /// Whether `content` was already judged not open under the shared rule,
+    /// regardless of its file's current name.
+    #[must_use]
+    pub fn is_content_known_private(&self, content: &str) -> bool {
+        self.inner.judged.open(content) == Some(false)
+    }
+
+    /// [`Door::names`] of a note of `drive` that `input` names by its `path`,
+    /// destination folder (`dest`), or `template`. The notes of a vault are told
+    /// by their paths below the vault's own folder, which lies somewhere in the
+    /// drive.
     ///
     /// # Errors
     /// The rows could not be read: then nobody knows.
@@ -242,8 +258,35 @@ impl Door {
         input: &Value,
     ) -> Result<bool, ReplicaError> {
         self.look(server, source, |sight| {
-            let path = input.get("path").and_then(Value::as_str);
-            path.is_some_and(|path| sight.hidden.ends_at(drive, path))
+            let matches = |path: &str| sight.hidden.ends_at_or_below(drive, path);
+            if input
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(matches)
+            {
+                return true;
+            }
+            if input
+                .get("dest")
+                .and_then(Value::as_str)
+                .filter(|dest| !dest.trim_matches('/').is_empty())
+                .is_some_and(matches)
+            {
+                return true;
+            }
+            if let Some(tpl) = input
+                .get("template")
+                .and_then(Value::as_str)
+                .filter(|tpl| !tpl.is_empty())
+            {
+                if matches(tpl) {
+                    return true;
+                }
+                if !tpl.contains('/') && matches(&format!("templates/{tpl}")) {
+                    return true;
+                }
+            }
+            false
         })
     }
 
@@ -259,7 +302,7 @@ impl Door {
         answer: Value,
     ) -> Result<Option<Value>, ReplicaError> {
         self.look(server, source, |sight| {
-            without_notes(&answer, &|path| sight.hidden.ends_at(drive, path))
+            without_notes(&answer, &|path| sight.hidden.ends_at_or_below(drive, path))
         })
     }
 
@@ -277,7 +320,7 @@ impl Door {
         self.look(server, source, |sight| {
             let left = notes
                 .iter()
-                .filter(|path| sight.hidden.ends_at(drive, path));
+                .filter(|path| sight.hidden.ends_at_or_below(drive, path));
             left.map(|path| (*path).to_owned()).collect()
         })
     }
@@ -411,27 +454,81 @@ impl Door {
         }
     }
 
-    /// Judge a few of `versions` of `entry` (a content and its size) that nobody
-    /// has judged, the first ones first.
+    /// Read what of `drive` in `source` nobody has read yet (excluding labelled
+    /// entries, which must not be fetched), for at most `most` time. How many
+    /// unread entries remain in `drive`.
+    ///
+    /// # Errors
+    /// The rows could not be read.
+    pub fn read_drive(
+        &self,
+        server: &str,
+        source: &Source,
+        drive: &str,
+        most: Duration,
+    ) -> Result<usize, ReplicaError> {
+        let (started, replica) = (Instant::now(), source.replica.as_ref());
+        let want = keeper_paths::names::name_fold(drive);
+        let labelled = labelled_entries(replica);
+        loop {
+            let hidden = self.inner.current(server, &source.database, replica)?;
+            let eligible: Vec<Unread> = hidden
+                .unread
+                .iter()
+                .filter(|unread| {
+                    unread
+                        .drive
+                        .as_deref()
+                        .is_some_and(|d| keeper_paths::names::name_fold(d) == want)
+                        && !labelled.contains(&unread.entry)
+                })
+                .cloned()
+                .collect();
+            let waits: Vec<Unread> = eligible.iter().take(FETCHES).cloned().collect();
+            let more = started.elapsed() < most;
+            if waits.is_empty()
+                || !more
+                || !self
+                    .inner
+                    .bring(server, &source.database, &waits, MOST, waits.len())
+            {
+                return Ok(eligible.len());
+            }
+        }
+    }
+
+    /// Judge a few of `versions` of `entry` named `name` (a content and its size)
+    /// that nobody has judged, the first ones first.
     pub fn read_versions(
         &self,
         server: &str,
         domain: &str,
         entry: &str,
+        name: &str,
         versions: &[(String, u64)],
     ) {
+        let max_bytes = crate::hidden::max_bytes_for(name);
         let waits: Vec<Unread> = versions
             .iter()
-            .filter(|(content, _)| self.inner.judged.open(content).is_none())
+            .filter(|(content, size)| {
+                *size <= max_bytes
+                    && self
+                        .inner
+                        .judged
+                        .open_for(name, content, Some(*size))
+                        .is_none()
+            })
             .map(|(content, size)| Unread {
                 entry: entry.to_owned(),
+                drive: None,
                 parent: None,
                 content: content.clone(),
                 size: Some(*size),
+                max_bytes,
             })
             .collect();
         self.inner
-            .bring(server, domain, &waits, FETCH_MOST, FETCHES);
+            .bring(server, domain, &waits, FETCH_MOST.min(max_bytes), FETCHES);
     }
 
     /// See with what is left out of `source` now.
@@ -462,16 +559,14 @@ impl Inner {
         domain: &str,
         replica: &dyn Replica,
     ) -> Result<Arc<Hidden>, ReplicaError> {
-        let (_, now) = replica.query_at("SELECT 1 AS one", &[])?;
-        let moved = now != self.revision(server, domain);
-        self.hidden(server, domain, replica, moved)
-    }
-
-    /// The revision what is kept of the domain is of.
-    fn revision(&self, server: &str, domain: &str) -> Option<String> {
-        let held = self.held(server, domain);
-        let kept = lock(&held);
-        kept.as_ref().and_then(|kept| kept.revision.clone())
+        let (_, now) = replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
+        let moved = {
+            let held = self.held(server, domain);
+            let kept = lock(&held);
+            now != kept.as_ref().and_then(|kept| kept.revision.clone())
+        };
+        let (hidden, _) = self.hidden(server, domain, replica, moved)?;
+        Ok(hidden)
     }
 
     fn held(&self, server: &str, domain: &str) -> Held {
@@ -479,15 +574,15 @@ impl Inner {
         Arc::clone(lock(&self.held).entry(key).or_default())
     }
 
-    /// What is left out of the domain, as far as is known: kept until a statement
-    /// finds the rows moved on (`moved`), or a text was judged since.
+    /// What is left out of the domain and the replica revision it was built at,
+    /// captured together as one atomic snapshot.
     fn hidden(
         &self,
         server: &str,
         domain: &str,
         replica: &dyn Replica,
         moved: bool,
-    ) -> Result<Arc<Hidden>, ReplicaError> {
+    ) -> Result<(Arc<Hidden>, Option<String>), ReplicaError> {
         let held = self.held(server, domain);
         let mut kept = lock(&held);
         let judged = self.judged.moved();
@@ -496,8 +591,11 @@ impl Inner {
             .as_ref()
             .filter(|kept| kept.revision.is_some() && !moved);
         if let Some(stands) = stands {
-            if stands.judged == judged {
-                return Ok(Arc::clone(&stands.hidden));
+            if stands.judged == judged
+                && (stands.hidden.unread.is_empty()
+                    || !self.read_here(server, domain, &stands.hidden.unread))
+            {
+                return Ok((Arc::clone(&stands.hidden), stands.revision.clone()));
             }
         }
         let (rows, revision) = match stands {
@@ -513,12 +611,12 @@ impl Inner {
         }
         let hidden = Arc::new(hidden);
         *kept = Some(Kept {
-            revision,
+            revision: revision.clone(),
             rows,
             judged: self.judged.moved(),
             hidden: Arc::clone(&hidden),
         });
-        Ok(hidden)
+        Ok((hidden, revision))
     }
 
     /// Judge what of `unread` is on this device, for a moment. Whether anything
@@ -539,7 +637,7 @@ impl Inner {
                 domain,
                 entry: &unread.entry,
             };
-            match self.texts.here(at, &unread.content, MOST) {
+            match self.texts.here(at, &unread.content, unread.max_bytes) {
                 Some(bytes) => judged |= self.judged.judge(&unread.content, &bytes).is_some(),
                 None => {
                     lock(&self.away).insert(unread.content.clone(), Instant::now());
@@ -563,24 +661,32 @@ impl Inner {
         let mut judged = false;
         let few = unread
             .iter()
-            .filter(|unread| unread.size.is_some_and(|size| size <= most))
+            .filter(|unread| {
+                unread
+                    .size
+                    .is_some_and(|size| size <= most.min(unread.max_bytes))
+            })
             .take(count);
         for unread in few {
             if started.elapsed() > FETCH_LOOKS {
                 break;
             }
+            let bound = most.min(unread.max_bytes);
             let at = At {
                 server,
                 domain,
                 entry: &unread.entry,
             };
-            let mut bytes = self.texts.here(at, &unread.content, most);
+            let mut bytes = self
+                .texts
+                .here(at, &unread.content, bound)
+                .filter(|bytes| crate::judged::content_id(bytes) == unread.content);
             if bytes.is_none() {
                 if lock(&self.rests).is_some_and(|at| at.elapsed() < RESTS) {
                     break;
                 }
-                let size = unread.size.unwrap_or(most);
-                bytes = self.texts.fetch(at, &unread.content, size, most);
+                let size = unread.size.unwrap_or(bound);
+                bytes = self.texts.fetch(at, &unread.content, size, bound);
                 *lock(&self.rests) = bytes.is_none().then(Instant::now);
             }
             if let Some(bytes) = bytes {
@@ -624,12 +730,48 @@ fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> 
             if path.is_some_and(left) && !fields.contains_key("count") {
                 return None;
             }
-            let kept = fields
-                .iter()
-                .map(|(key, value)| Some((key.clone(), without_notes(value, left)?)));
-            Some(Value::Object(kept.collect::<Option<_>>()?))
+            let mut removed_rows = 0u64;
+            let mut out = Map::with_capacity(fields.len());
+            for (key, value) in fields {
+                let had = if key == "rows" {
+                    value.as_array().map(Vec::len)
+                } else {
+                    None
+                };
+                let filtered = without_notes(value, left)?;
+                if let (Some(had), Some(now)) = (had, filtered.as_array().map(Vec::len)) {
+                    removed_rows = u64::try_from(had.saturating_sub(now)).unwrap_or(u64::MAX);
+                }
+                out.insert(key.clone(), filtered);
+            }
+            if removed_rows > 0 {
+                if let Some(total) = out.get("total").and_then(Value::as_u64) {
+                    out.insert(
+                        "total".to_owned(),
+                        Value::from(total.saturating_sub(removed_rows)),
+                    );
+                }
+            }
+            Some(Value::Object(out))
         }
         other => Some(other.clone()),
+    }
+}
+
+/// Entry ids that carry non-empty source labels (`files_entry_sources`) and must
+/// not be fetched eagerly by drive passes.
+fn labelled_entries(replica: &dyn Replica) -> HashSet<String> {
+    let rows = replica.query(
+        "SELECT id FROM files_entry_sources \
+         WHERE sources IS NOT NULL AND sources != '' AND sources != '[]'",
+        &[],
+    );
+    match rows {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect(),
+        Err(_) => HashSet::new(),
     }
 }
 
@@ -790,11 +932,11 @@ impl Lesser {
         }
         let mut moved = false;
         for _ in 0..AGAIN {
-            let hidden =
+            let (hidden, expected) =
                 self.door
                     .hidden(&self.server, &self.domain, self.inner.as_ref(), moved)?;
             let (rows, revision) = read(&self.over(sql, &hidden)?)?;
-            if revision.is_none() || revision == self.door.revision(&self.server, &self.domain) {
+            if revision.is_none() || revision == expected {
                 return Ok(rows);
             }
             moved = true;
@@ -822,7 +964,9 @@ impl Replica for Lesser {
         self.steady(sql, |sql| {
             let covered = self.inner.query_covered(sql, params, base, units)?;
             // Revisions only rise: the same one after it is the same one in it.
-            let (_, revision) = self.inner.query_at("SELECT 1 AS one", &[])?;
+            let (_, revision) = self
+                .inner
+                .query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
             Ok((covered, revision))
         })
     }
@@ -944,7 +1088,11 @@ impl Replica for Lesser {
             hidden: &hidden,
             judged: &self.door.judged,
             also: hidden_among(self.inner.as_ref(), &hidden, &ids)?,
-            from_elsewhere: true,
+            // `context.evidence_snapshot` carries full inline excerpts and node
+            // tags judged directly by `keeper_notes::evidence::assemble`, so
+            // snapshot-only ids not in this device's replica are not dropped as
+            // unheard; anything locally known private is still filtered out.
+            from_elsewhere: operation_id != "context.evidence_snapshot",
         };
         Ok(rows
             .into_iter()

@@ -15,30 +15,67 @@ use std::collections::{HashMap, HashSet};
 use keeper_graph_protocol::private::{is_private, judge, Judged};
 use keeper_paths::names::name_fold;
 
-use crate::judged::{Judgements, MOST};
+use crate::judged::{Judgements, MOST, PANEL_MAX_BYTES};
 use crate::rows::{Entry, Rows};
 
-/// The ends of the names of files that can hold a tag. Of any other its node
-/// and its folders decide.
-pub(crate) const READ: [&str; 6] = [".md", ".markdown", ".txt", ".org", ".rst", ".html"];
+/// The ends of the names of plain-text/markup files that can hold a tag.
+pub(crate) const READ: [&str; 7] = [".md", ".markdown", ".txt", ".org", ".rst", ".html", ".htm"];
 
 /// A path no real tree is as deep as: a row that is its own ancestor ends here.
 const DEEPEST: usize = 1_024;
 
-/// Whether a file called `name` can hold a tag.
+/// Whether `name` is a recording metadata JSON file (`manifest.json` or `recording.json`).
+#[must_use]
+pub fn is_recording_document(name: &str) -> bool {
+    let base = name_fold(name.rsplit('/').next().unwrap_or(name));
+    base == "manifest.json" || base == "recording.json"
+}
+
+/// Whether `name` is a saved panel JSON file (`*.panel.json` or a copy of one,
+/// matching `keeper_files_api::drive_file::is_a_saved_panel`).
+#[must_use]
+pub fn is_saved_panel(name: &str) -> bool {
+    let base = name_fold(name.rsplit('/').next().unwrap_or(name));
+    base.ends_with(".json")
+        && base.match_indices(".panel").any(|(at, word)| {
+            let next = base[at + word.len()..].chars().next();
+            next.is_some_and(|c| !c.is_ascii_alphanumeric())
+        })
+}
+
+/// Whether `name` is a JSON document whose bytes must parse as a JSON object to be open.
+#[must_use]
+pub fn is_json_document(name: &str) -> bool {
+    is_recording_document(name) || is_saved_panel(name)
+}
+
+/// The largest byte size read for judging `name`; a larger file fails closed.
+#[must_use]
+pub fn max_bytes_for(name: &str) -> u64 {
+    if is_saved_panel(name) {
+        PANEL_MAX_BYTES
+    } else {
+        MOST
+    }
+}
+
+/// Whether a file called `name` can hold a tag. Of any other its node and its
+/// folders decide.
 #[must_use]
 pub fn can_hold_a_tag(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    READ.iter().any(|end| name.ends_with(end))
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    READ.iter().any(|end| base.ends_with(end)) || is_json_document(&base)
 }
 
 /// A file that is left out for want of having been read.
 #[derive(Clone, Debug)]
 pub(crate) struct Unread {
     pub(crate) entry: String,
+    pub(crate) drive: Option<String>,
     pub(crate) parent: Option<String>,
     pub(crate) content: String,
     pub(crate) size: Option<u64>,
+    pub(crate) max_bytes: u64,
 }
 
 /// What is left out of one domain, for whoever calls over the socket.
@@ -221,9 +258,11 @@ impl Hidden {
                 .filter_map(|(_, entry)| {
                     Some(Unread {
                         entry: entry.id.clone(),
+                        drive: entry.drive.clone(),
                         parent: entry.parent.clone(),
                         content: entry.content.clone()?,
                         size: entry.size,
+                        max_bytes: max_bytes_for(&entry.name),
                     })
                 })
                 .collect(),
@@ -256,6 +295,14 @@ impl Hidden {
                 .or_default()
                 .push(node.clone());
         }
+        for node in &rows.nodes {
+            if let Some(entry) = node.entry.as_deref().filter(|e| waiting.contains(e)) {
+                of_entry
+                    .entry(entry.to_owned())
+                    .or_default()
+                    .push(node.id.clone());
+            }
+        }
         hidden.of_entry = of_entry;
         hidden.leave_contents(rows, judged);
         hidden.leave_tags(rows);
@@ -275,7 +322,9 @@ impl Hidden {
             } else {
                 shown.insert(content);
             }
-            if can_hold_a_tag(&entry.name) && judged.open(content) != Some(true) {
+            if can_hold_a_tag(&entry.name)
+                && judged.open_for(&entry.name, content, entry.size) != Some(true)
+            {
                 self.contents.insert(content.to_owned());
             }
         }
@@ -343,6 +392,9 @@ impl Hidden {
     /// The entry left out that `path` of `drive`, or of any drive, names or lies
     /// below.
     pub(crate) fn at_path(&self, drive: Option<&str>, path: &str) -> Option<&String> {
+        if path.contains("//") || path.split('/').any(|part| part == "..") {
+            return None;
+        }
         let parts: Vec<String> = path
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
@@ -363,16 +415,28 @@ impl Hidden {
         None
     }
 
-    /// Whether an entry of `drive` that is left out lies at `path` below some folder
-    /// of it.
-    pub(crate) fn ends_at(&self, drive: &str, path: &str) -> bool {
+    /// Whether an entry of `drive` that is left out lies at `path`, or at any
+    /// ancestor folder of `path`, below some folder of `drive`.
+    pub(crate) fn ends_at_or_below(&self, drive: &str, path: &str) -> bool {
         let Some(places) = self.paths.get(&name_fold(drive)) else {
             return false;
         };
-        let parts: Vec<String> = path.split('/').map(name_fold).collect();
-        let path = parts.join("/");
-        let below = format!("/{path}");
-        places.contains_key(&path) || places.keys().any(|place| place.ends_with(&below))
+        if places.contains_key("") {
+            return true;
+        }
+        let parts: Vec<String> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(name_fold)
+            .collect();
+        for long in 1..=parts.len() {
+            let prefix = parts[..long].join("/");
+            let below = format!("/{prefix}");
+            if places.contains_key(&prefix) || places.keys().any(|place| place.ends_with(&below)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `sentence` has the path of a file that is left out in it.
@@ -441,11 +505,16 @@ fn seeds<'a>(
         let said = entry
             .content
             .as_deref()
-            .and_then(|content| judged.open(content));
+            .and_then(|content| judged.open_for(&entry.name, content, entry.size));
         match said {
             Some(true) => {}
             Some(false) => marked.extend(at(&entry.id)),
-            None if entry.size.is_some_and(|size| size > MOST) => marked.extend(at(&entry.id)),
+            None if entry
+                .size
+                .is_some_and(|size| size > max_bytes_for(&entry.name)) =>
+            {
+                marked.extend(at(&entry.id))
+            }
             None => waits.extend(at(&entry.id).map(|at| (at, entry))),
         }
     }

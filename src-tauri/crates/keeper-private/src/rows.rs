@@ -114,7 +114,8 @@ impl Rows {
             .filter_map(|(name, sql)| Some(format!("({}) AS {name}", sql.as_ref()?)))
             .collect();
         if parts.is_empty() {
-            let (_, revision) = replica.query_at("SELECT 1 AS one", &[])?;
+            let (_, revision) =
+                replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
             return Ok((
                 Self {
                     columns,

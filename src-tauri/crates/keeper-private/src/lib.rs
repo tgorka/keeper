@@ -28,8 +28,8 @@ mod tests;
 mod told;
 
 pub use door::{At, Door, Texts};
-pub use hidden::can_hold_a_tag;
-pub use judged::{MOST, RULE};
+pub use hidden::{can_hold_a_tag, is_json_document, is_saved_panel, max_bytes_for};
+pub use judged::{judge_bytes, MOST, PANEL_MAX_BYTES, RULE};
 
 /// The stable reason of a refusal for being private.
 pub const CODE: &str = "private";

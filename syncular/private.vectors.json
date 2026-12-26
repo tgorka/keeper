@@ -531,6 +531,21 @@
       "name": "a line like tags in a block of text",
       "text": "---\nabout: |\n  title: Plan\n    tags: [private]\n---\nWords.\n",
       "judged": "open"
+    },
+    {
+      "name": "a subtag that begins with a slash, in capitals, in the properties",
+      "text": "---\ntags: [/PRIVATE/client]\n---\nBody.\n",
+      "judged": "private"
+    },
+    {
+      "name": "properties that all stand two spaces in",
+      "text": "---\n  tags: [private]\n---\nBody.\n",
+      "judged": "private"
+    },
+    {
+      "name": "a list with public that is never closed",
+      "text": "---\ntags: [public\n---\nBody.\n",
+      "judged": "unknown"
     }
   ]
 }
