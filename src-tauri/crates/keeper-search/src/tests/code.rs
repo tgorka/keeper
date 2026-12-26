@@ -290,25 +290,26 @@ fn source_code_that_is_left_out_goes_and_the_disk_is_given_back() {
     until("it comes back", || asked.words("keep").len() == 40);
 }
 
-/// A stop between the two does not leave it there: the next start goes on, also
-/// with an index of a version that could give nothing back.
-#[test]
-fn what_a_stop_left_behind_goes_with_the_next_start() {
+/// The source code of a drive that leaves it out went, the words of the names
+/// were swept, and a stop came before the rest: an index with megabytes nothing
+/// is in. `vacuum` is what its file may give back.
+fn left_behind(vacuum: &str) -> World {
     let world = programs();
+    world.file(62, ROOT, "stays.md", "The lighthouse stays.");
     let asked = world.built(None);
     world.rules(LEFT_OUT);
     asked.until_words("keep", &[]);
     until("all of it went", || {
-        count(&world, "SELECT count(*) FROM texts") == 0
+        count(&world, "SELECT count(*) FROM texts") == 1
     });
     drop(asked);
     assert!(size(&world) > 4 << 20, "nothing is given back yet");
     let db = Connection::open(world.index_file()).expect("the file");
-    // The names were swept already.
-    let swept = "DELETE FROM meta WHERE key = 'sweep'; PRAGMA auto_vacuum = NONE; VACUUM;";
-    db.execute_batch(swept).expect("as it was left");
-    let left = "SELECT count(*) FROM meta WHERE key = 'sweep code'";
-    assert_eq!(count(&world, left), 1);
+    db.execute_batch(&format!(
+        "DELETE FROM meta WHERE key = 'sweep'; PRAGMA auto_vacuum = {vacuum}; VACUUM;"
+    ))
+    .expect("as it was left");
+    assert_eq!(count(&world, LEFT), 1);
     // What VACUUM gave back is needed again, for a moment.
     db.execute_batch(
         "CREATE TABLE more (text TEXT);
@@ -318,12 +319,46 @@ fn what_a_stop_left_behind_goes_with_the_next_start() {
     )
     .expect("much of nothing");
     drop(db);
-    let _asked = world.follow(None);
-    until("it is swept", || count(&world, left) == 0);
-    until("the disk has it back", || size(&world) < 1 << 20);
-    assert_eq!(count(&world, "PRAGMA auto_vacuum"), 2, "from now on");
+    world
+}
+
+const LEFT: &str = "SELECT count(*) FROM meta WHERE key = 'sweep code'";
+
+fn no_word_is_left(world: &World) {
     let bytes = std::fs::read(world.index_file()).expect("the file");
     assert!(!bytes.windows(6).any(|part| part == b"keepof"));
+}
+
+/// A stop between the two does not leave it there: the next start goes on.
+#[test]
+fn what_a_stop_left_behind_goes_with_the_next_start() {
+    let world = left_behind("INCREMENTAL");
+    let watched = Watched::new();
+    let _asked = world.follow(None);
+    until("it is swept", || count(&world, LEFT) == 0);
+    until("the disk has it back", || size(&world) < 1 << 20);
+    no_word_is_left(&world);
+    assert_eq!(watched.seen(), [""; 0]);
+}
+
+/// An index of a version that could give nothing back stays as large as it is:
+/// its words go all the same, nothing it holds is written anywhere else, and
+/// nothing is read or embedded again.
+#[test]
+fn an_old_index_keeps_its_size_and_all_it_holds() {
+    let world = left_behind("NONE");
+    let (read, before) = (world.bytes.asked().len(), size(&world));
+    let watched = Watched::new();
+    let asked = world.follow(None);
+    until("it is swept", || count(&world, LEFT) == 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(asked.words("lighthouse"), ["stays.md"]);
+    drop(asked);
+    assert_eq!(watched.seen(), [""; 0]);
+    assert_eq!(count(&world, "PRAGMA auto_vacuum"), 0);
+    assert!(size(&world) >= before, "{} of {before}", size(&world));
+    assert_eq!(world.bytes.asked().len(), read);
+    no_word_is_left(&world);
 }
 
 /// Before the drive's list is known nothing of its source code is asked for:
@@ -372,7 +407,12 @@ fn the_oldest_source_code_goes_where_there_is_no_room() {
         format!("A bird. {}", "Word. ".repeat(2_000)),
     );
     let indexes = |most| {
-        let indexes = Arc::new(Indexes::with(vec![world.domain(None)], true, most));
+        let indexes = Arc::new(Indexes::with(
+            vec![world.domain(None)],
+            true,
+            most,
+            Unreadable::MadeAnew,
+        ));
         Arc::clone(&indexes).follow();
         Asked(indexes)
     };
@@ -415,7 +455,12 @@ fn a_file_that_comes_to_nothing_takes_no_room() {
     let line = "let lantern = require('./lantern');";
     world.file(10, ROOT, "old.js", format!("{line}\n").repeat(100));
     world.file(11, ROOT, "bundle.js", line.repeat(100));
-    let indexes = Arc::new(Indexes::with(vec![world.domain(None)], true, 5_000));
+    let indexes = Arc::new(Indexes::with(
+        vec![world.domain(None)],
+        true,
+        5_000,
+        Unreadable::MadeAnew,
+    ));
     Arc::clone(&indexes).follow();
     let asked = Asked(indexes);
     asked.until_words("lantern", &["old.js"]);
@@ -449,7 +494,12 @@ impl Two {
         let mut second = other.domain(None);
         "other".clone_into(&mut second.source.database);
         let most = most(text("one").len() as u64);
-        let indexes = Arc::new(Indexes::with(vec![one.domain(None), second], true, most));
+        let indexes = Arc::new(Indexes::with(
+            vec![one.domain(None), second],
+            true,
+            most,
+            Unreadable::MadeAnew,
+        ));
         Arc::clone(&indexes).follow();
         Self {
             one,

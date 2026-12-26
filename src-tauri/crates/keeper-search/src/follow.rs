@@ -103,6 +103,9 @@ const SLOW_LAST: Duration = Duration::from_secs(60 * 60);
 const FAILED_FIRST: Duration = Duration::from_secs(2);
 const FAILED_LAST: Duration = Duration::from_secs(5 * 60);
 
+/// How many failures in a row are more than a moment's.
+const FAILS: u32 = 3;
+
 /// How long a stop waits.
 const STOP: Duration = Duration::from_millis(200);
 
@@ -262,6 +265,9 @@ struct Writer<'a> {
     shrinking: bool,
     failed: Later,
     failures: u32,
+    /// The index is damaged and stays as it is: nothing is done until somebody
+    /// says that it is made anew.
+    shut: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,6 +325,7 @@ impl<'a> Writer<'a> {
             shrinking: false,
             failed: Later::new(FAILED_FIRST, FAILED_LAST),
             failures: 0,
+            shut: false,
         };
         writer.hold(db);
         writer
@@ -344,11 +351,15 @@ impl<'a> Writer<'a> {
         loop {
             let rest = match self.turn() {
                 Ok(Turn::Again) => {
-                    self.failures = 0;
-                    self.failed.never();
+                    self.goes_on();
                     continue;
                 }
-                Ok(Turn::Rest(until)) => until,
+                Ok(Turn::Rest(until)) => {
+                    if !self.shut && !self.failed.ahead() {
+                        self.goes_on();
+                    }
+                    until
+                }
                 Err(Trouble::Stopped) => break,
                 Err(trouble) => self.after(trouble),
             };
@@ -403,6 +414,32 @@ impl<'a> Writer<'a> {
         self.hold(None);
     }
 
+    fn goes_on(&mut self) {
+        self.failures = 0;
+        self.failed.never();
+        self.drive.well();
+    }
+
+    /// Nobody has the file open any more, but a question that is being answered.
+    fn let_go(&mut self) {
+        self.hold(None);
+        self.drive.unload();
+    }
+
+    /// Goes on with `db`, which was just made and holds nothing.
+    fn begin(&mut self, db: Connection) -> Result<(), Trouble> {
+        self.drive.load(&db)?;
+        // A question may have opened the old file meanwhile.
+        self.drive.readers.renew();
+        self.hold(Some(db));
+        self.seen = None;
+        self.looked = None;
+        self.places = None;
+        self.line.clear();
+        self.shut = false;
+        Ok(())
+    }
+
     /// What follows a failure: the time of the next try.
     fn after(&mut self, trouble: Trouble) -> Option<Instant> {
         // Another may have the file by now, or it was deleted on purpose.
@@ -411,33 +448,30 @@ impl<'a> Writer<'a> {
         }
         self.failures += 1;
         let domain = &self.drive.source.database;
+        let gives_way = self.drive.file.gives_way(&trouble);
         // A file cut short or taken away reads as a failing disk.
         let broken = match &trouble {
-            Trouble::Damaged(_) => true,
             Trouble::Storage(error) => {
-                self.failures >= 3 && error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure)
+                gives_way
+                    && self.failures >= FAILS
+                    && error.sqlite_error_code() == Some(ErrorCode::SystemIoFailure)
             }
-            _ => false,
+            _ => gives_way,
         };
         tracing::warn!(%domain, error = %trouble, broken, "search: indexing met a failure");
         if broken {
-            self.hold(None);
-            self.drive.unload();
-            match store::make(&self.drive.file).and_then(|db| {
-                self.drive.load(&db)?;
-                Ok(db)
-            }) {
+            self.let_go();
+            match self.drive.file.instead_of(trouble) {
                 Ok(db) => {
-                    // A question may have opened the old file meanwhile.
-                    self.drive.readers.renew();
-                    self.hold(Some(db));
-                    self.seen = None;
-                    self.looked = None;
-                    self.places = None;
-                    self.line.clear();
+                    if let Err(error) = self.begin(db) {
+                        tracing::warn!(%domain, %error, "search: the index could not be made anew");
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%domain, %error, "search: the index could not be made anew");
+                    if self.failures >= FAILS {
+                        self.drive.tell(&error);
+                    }
                 }
             }
             // At once the first time; a disk that keeps failing waits.
@@ -445,6 +479,14 @@ impl<'a> Writer<'a> {
                 self.pass_at = Instant::now();
                 return Some(Instant::now());
             }
+        } else if trouble.is_of_the_file() {
+            // Opened anew the next time: it may be read then. One that is
+            // damaged will not.
+            self.let_go();
+            self.shut = matches!(trouble, Trouble::Damaged(_));
+            self.drive.tell(&trouble);
+        } else if self.failures >= FAILS {
+            self.drive.tell(&trouble);
         }
         self.failed.again();
         self.failed.at
@@ -464,14 +506,25 @@ impl<'a> Writer<'a> {
             }
             _ => {}
         }
-        if self.drive.damaged.swap(false, Ordering::AcqRel) {
-            return Err(Trouble::Damaged(rusqlite::Error::InvalidQuery));
+        if self.drive.anew.swap(false, Ordering::AcqRel) {
+            self.let_go();
+            let db = self.drive.file.anew()?;
+            self.begin(db)?;
+            self.pass_at = Instant::now();
+            return Ok(Turn::Again);
+        }
+        let met = lock(&self.drive.met).take();
+        if self.shut {
+            return Ok(Turn::Rest(None));
+        }
+        if let Some(trouble) = met {
+            return Err(trouble);
         }
         if self.failed.ahead() {
             return Ok(Turn::Rest(self.failed.at));
         }
         if self.db.is_none() {
-            let db = store::open(&self.drive.file)?;
+            let db = self.drive.file.open()?;
             self.drive.load(&db)?;
             self.hold(Some(db));
         }
