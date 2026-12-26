@@ -1882,6 +1882,32 @@ pub fn set_agents_server_url(
     )
 }
 
+/// Write `agents.server_url` unless one is set by now, by a settings file too;
+/// a blank row is none. In one statement, so an address set by anyone between a
+/// caller's question and this write stays. Whether it wrote.
+pub fn offer_agents_server_url(
+    data_dir: &Path,
+    server: &keeper_ports::server::ServerUrl,
+) -> Result<bool, CoreError> {
+    if crate::config::setting_override(AGENTS_SERVER_URL_KEY).is_some() {
+        return Ok(false);
+    }
+    let conn = open(data_dir)?;
+    let written = conn
+        .execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value \
+             WHERE trim(settings.value) = ''",
+            rusqlite::params![AGENTS_SERVER_URL_KEY, server.as_str()],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not write setting: {e}")))?
+        > 0;
+    if written {
+        notify_observer(AGENTS_SERVER_URL_KEY);
+    }
+    Ok(written)
+}
+
 /// How an agent's turns read (Story 109.14, Q109-13 a): `normal`,
 /// `thinking` or `verbose`, absent = `normal`. A person's preference, the
 /// same on every device; who may read thinking and tool results at all is the

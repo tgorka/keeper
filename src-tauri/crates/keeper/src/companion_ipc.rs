@@ -88,8 +88,8 @@ pub(crate) fn inside_there() -> bool {
 }
 
 /// Show the companion's page inside the main window, at what `companion_open`
-/// takes or as it was: answers whether it is open. The same live page comes
-/// back from its own window, if it stands there.
+/// takes or as it was: answers whether it is open. From its own window it comes
+/// back at the same conversation, with what nobody sent.
 #[tauri::command]
 pub async fn companion_inside_open(
     webview: tauri::Webview,
@@ -175,16 +175,29 @@ pub async fn companion_inside_detach(webview: tauri::Webview) -> Result<bool, Co
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type Inside = keeper_companion_api::CompanionInsideVm;
+/// A phone links nothing of the companion's (`check:ios-graph`,
+/// `check:android-graph`): it says "no view" in the same words.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+type Inside = serde_json::Value;
+
 /// How the view is now; no view where there cannot be one.
 #[tauri::command]
-pub fn companion_inside_state(
-    webview: tauri::Webview,
-) -> Result<keeper_companion_api::CompanionInsideVm, CoreError> {
+pub fn companion_inside_state(webview: tauri::Webview) -> Result<Inside, CoreError> {
     crate::core_ipc::admit_main(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     return Ok(keeper_companion_host::companion_window::inside());
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    Ok(keeper_companion_api::CompanionInsideVm::default())
+    Ok(no_view())
+}
+
+/// What a computer without a view answers, for a phone.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+fn no_view() -> serde_json::Value {
+    serde_json::json!({
+        "state": "none", "place": "inside", "threadId": null, "environmentId": null,
+    })
 }
 
 /// Open the companion window at a local or linked target from keeper's own

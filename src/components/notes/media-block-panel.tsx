@@ -12,7 +12,8 @@
  *
  * **Everything the block knows came from Rust.** `media_block_resolve` reads the
  * body and answers with the window, the media references and the markers; a
- * refusal is Rust's sentence, shown above the block's own text (UX-DR44). A
+ * refusal is Rust's sentence, shown above the block's own text (UX-DR44), which
+ * a preview keeps folded: there is nothing to mend in it there. A
  * marker edit is `media_block_edit`'s new body, spliced by the editor over the
  * block's range as it is at that moment.
  *
@@ -422,6 +423,12 @@ export function MediaBlockPanel({
   }
 
   if (refusal !== null) {
+    // Where it can be mended the text is what is to be mended; to a reader it says nothing until asked.
+    const text = (
+      <pre className="overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2 font-mono text-xs">
+        {source}
+      </pre>
+    );
     return (
       <section aria-label="Media block" className="flex flex-col gap-2 text-sm">
         <div className="flex items-start gap-2">
@@ -430,9 +437,16 @@ export function MediaBlockPanel({
           </p>
           {blockMenu}
         </div>
-        <pre className="overflow-auto whitespace-pre-wrap rounded-md bg-muted p-2 font-mono text-xs">
-          {source}
-        </pre>
+        {interactive ? (
+          text
+        ) : (
+          <details>
+            <summary className="cursor-pointer text-muted-foreground text-xs">
+              The block's text
+            </summary>
+            {text}
+          </details>
+        )}
         {removeDialog}
       </section>
     );

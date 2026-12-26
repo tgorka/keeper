@@ -15,7 +15,7 @@ import sys
 import time
 
 from page import Page
-from inside import HERE, World, copied, draggable, picture, pictures, same, wait
+from inside import HERE, World, copied, draggable, picture, pictures, same, wait, went_along
 
 # A drive of the test's own on this device; its server answers nobody.
 DRIVE = "harbor"
@@ -1100,7 +1100,7 @@ OTHER = (
 
 def apart(world):
     """To a window of its own and back by the bar's button and the slot's: the
-    draft, the picture and the page go along, and the slot says where it is."""
+    draft, the picture and the conversation go along, and the slot says where it is."""
     first, _ = world.begin(PICNIC, GARDEN)
     world.opened(first)
     world.keep()
@@ -1112,7 +1112,9 @@ def apart(world):
     world.state("ready", place="window")
     window = wait("the window", lambda: world.windows("Companion"))[-1]
     assert "This conversation is in its own window" in world.slot_says(), world.slot_says()
+    went_along(world, first, "Bring the blanket")
     world.still("window")
+    world.keep()
     world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
     world.still("slot")
     world.tap(world.named("Bring it here"))
@@ -1120,8 +1122,7 @@ def apart(world):
     world.shown_now("brought back")
     same(world.windows("Companion"), [], "the window is gone")
     world.stands("back")
-    world.kept()
-    assert "Bring the blanket" in world.draft() and pictures(world), "the draft and the picture are there"
+    went_along(world, first, "Bring the blanket")
     # Closed by its own button it is keeper's again, and is one press away.
     world.tap(world.named("Separate window"))
     world.state("ready", place="window")
@@ -1131,7 +1132,7 @@ def apart(world):
     time.sleep(1)
     world.still("closed")
     print(f"  the window closed: shown {world.on_screen()}, the slot says {world.slot_says()!r}")
-    world.kept()
+    wait("the text is there", lambda: "Bring the blanket" in (world.draft() or ""), 15)
     assert window
 
 

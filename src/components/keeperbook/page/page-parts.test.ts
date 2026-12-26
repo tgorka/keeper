@@ -65,6 +65,14 @@ describe("the parts of a page's window", () => {
     expect(at(780, 0, 20, 600)).toEqual({ left: 588, top: 536 });
   });
 
+  it("covers nothing that stands at the page's foot", () => {
+    const box = { x: 0, y: 0, width: 300, height: 390 };
+    const area = { width: 852, height: 393 };
+    const bar = { width: 200, height: 52 };
+    expect(barPlace(box, bar, area, 64).top).toBe(393 - 52 - 12);
+    expect(barPlace(box, bar, area, 64, 98).top).toBe(393 - 52 - 12 - 98);
+  });
+
   it("puts a picture inside the page", () => {
     const put = (width: number, height: number, x: number, y: number) =>
       pictureBox({ width, height }, { x, y }, 1200);

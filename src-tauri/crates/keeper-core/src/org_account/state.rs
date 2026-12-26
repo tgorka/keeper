@@ -8,7 +8,7 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::descriptor::AccountDescriptor;
+use super::descriptor::{AccountDescriptor, LinkedServer};
 use super::layout::{DeviceClass, DeviceEntry};
 use super::AccountError;
 
@@ -78,6 +78,11 @@ pub struct AccountVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub settings_home: Option<String>,
+    /// Signed in, and this device knows no agents server: the person's
+    /// settings and drives lie there, so none of them can come.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub needs_server: bool,
     /// Increases with every VM this process composes, so a subscriber that
     /// receives two out of order keeps the newer one.
     #[ts(type = "number")]
@@ -218,6 +223,16 @@ pub struct AccountSetupVm {
     /// API hosts of each GitHub source the descriptor adds, in the switcher's
     /// order, once each. The account's own forge is `repo_host`.
     pub forge_hosts: Vec<String>,
+    /// The agents server the link names and Continue would set: only while
+    /// this device has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agents_server: Option<String>,
+    /// The link names a server keeper does not take from a link, and this
+    /// device has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub agents_server_unusable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -429,6 +444,11 @@ pub struct AccountFacts {
     /// This device has moved its settings into the person's domain
     /// (story 121.2).
     pub moved: Option<MovedFacts>,
+    /// See [`AccountVm::needs_server`].
+    pub needs_server: bool,
+    /// None of the person's settings has come to this device yet: it has not
+    /// reached their domain on the agents server.
+    pub waits_for_settings: bool,
 }
 
 /// What a moved device knows (story 121.2): the domain its settings live in
@@ -558,6 +578,7 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
             restore: AccountRestoreVm::default(),
             sign_in_link: None,
             settings_home: None,
+            needs_server: false,
             revision: next_revision(),
         };
     };
@@ -583,6 +604,7 @@ pub fn vm(facts: &AccountFacts) -> AccountVm {
         restore: restore_vm(&facts.restore),
         sign_in_link: facts.sign_in_link.clone(),
         settings_home: facts.moved.as_ref().map(settings_home),
+        needs_server: facts.needs_server && facts.identity.is_some(),
         revision: next_revision(),
     }
 }
@@ -800,9 +822,20 @@ fn compose(facts: &AccountFacts, name: &str) -> (AccountStateVm, String, bool) {
             "Your settings have not been synced yet.".to_owned(),
             false,
         ),
+        // Nothing was fetched, and nothing can be: not "Up to date."
+        _ if facts.needs_server => (S::Ready, NEEDS_SERVER.to_owned(), false),
+        _ if facts.waits_for_settings => (S::Ready, WAITS.to_owned(), false),
         _ => (S::Ready, "Up to date.".to_owned(), false),
     }
 }
+
+/// Signed in where nothing more can come: said in place of "Up to date."
+const NEEDS_SERVER: &str = "Signed in. Your settings and drives come from your agents server, \
+     and this device does not know its address.";
+
+/// The same while that server is known and was not reached yet.
+const WAITS: &str = "Signed in. Your settings come as soon as this device has reached \
+     your agents server.";
 
 /// `14:02` today, `22 Sep, 14:02` before today — local time.
 fn clock(at_ms: i64, now_ms: i64) -> String {
@@ -828,6 +861,7 @@ pub fn setup_vm(
     device_name: String,
     device_class: DeviceClass,
     registered: bool,
+    agents: &LinkedServer,
 ) -> AccountSetupVm {
     AccountSetupVm {
         setup_id,
@@ -843,6 +877,11 @@ pub fn setup_vm(
             .map(|previous| previous.name.clone()),
         broker_host: d.github_broker.as_ref().map(|broker| broker.host()),
         forge_hosts: forge_hosts(d),
+        agents_server: match agents {
+            LinkedServer::Named(server) => Some(server.as_str().to_owned()),
+            _ => None,
+        },
+        agents_server_unusable: *agents == LinkedServer::Unusable,
     }
 }
 
@@ -1095,6 +1134,27 @@ mod tests {
     }
 
     #[test]
+    fn a_device_without_its_agents_server_is_not_up_to_date() {
+        let mut facts = signed_in();
+        facts.needs_server = true;
+        let said = vm(&facts);
+        assert_eq!(said.state, AccountStateVm::Ready);
+        assert_eq!(said.sentence.as_deref(), Some(NEEDS_SERVER));
+        assert!(said.needs_server);
+        // Told its address, it still has nothing before it was there.
+        facts.needs_server = false;
+        facts.waits_for_settings = true;
+        assert_eq!(vm(&facts).sentence.as_deref(), Some(WAITS));
+        facts.needs_server = true;
+        // Whatever else is wrong is said first.
+        facts.problem = Some(AccountProblem::Failed("disk full".to_owned()));
+        assert_ne!(vm(&facts).sentence.as_deref(), Some(NEEDS_SERVER));
+        // Nobody signed in is missing nothing yet.
+        facts.identity = None;
+        assert!(!vm(&facts).needs_server);
+    }
+
+    #[test]
     fn a_clean_sync_is_up_to_date() {
         let facts = signed_in();
         assert_eq!(
@@ -1172,6 +1232,7 @@ mod tests {
             "mac".to_owned(),
             DeviceClass::Desktop,
             false,
+            &LinkedServer::Unnamed,
         )
     }
 

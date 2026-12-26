@@ -129,7 +129,7 @@ impl Desk {
             }),
             shut: Rc::new(|| {}),
         };
-        let view = View::new(&holder, page).expect("a view");
+        let view = View::new(&holder, page, None).expect("a view");
         window.show_all();
         view.go(&origin);
         until("the page is there", Duration::from_secs(30), || {

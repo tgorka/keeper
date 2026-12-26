@@ -790,10 +790,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       return session;
     },
     watchLink: ({ domain }, told) =>
-      (options.follow ?? followStatus)((linked) => {
-        const connected = linked(domain);
-        if (connected !== null) told(connected);
-      }),
+      (options.follow ?? followStatus)((linked) => told(linked(domain) !== false)),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;

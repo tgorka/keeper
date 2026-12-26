@@ -22,7 +22,16 @@ import { ShelfNav } from "./shelf-nav";
 import { TrashDialog } from "./trash-dialog";
 import { useOffline } from "./use-offline";
 import { useShelf } from "./use-shelf";
-import { NO_DRIVE, NO_PAGES, refusal, SHELF_NOT_HERE, SHELF_OFFLINE, SHELF_UNREAD } from "./words";
+import {
+  NO_DRIVE,
+  NO_PAGES,
+  NO_SERVER,
+  refusal,
+  SET_SERVER,
+  SHELF_NOT_HERE,
+  SHELF_OFFLINE,
+  SHELF_UNREAD,
+} from "./words";
 
 export interface KeeperbookShelfProps {
   readonly shelf: Shelf;
@@ -38,6 +47,8 @@ export interface KeeperbookShelfProps {
   readonly onEditNote?: (note: OrdinaryNote) => void;
   /** Leads to where a drive is added to this device. */
   readonly onChooseDrive?: () => void;
+  /** Leads to where the server is set; given only while this device knows none. */
+  readonly onSetServer?: (() => void) | null;
   /** Draws a page's thumbnail; a test passes its own. */
   readonly draw?: DrawThumbnail;
 }
@@ -69,6 +80,7 @@ export function KeeperbookShelf({
   onTheme,
   onEditNote,
   onChooseDrive,
+  onSetServer = null,
   draw = drawThumbnail,
 }: KeeperbookShelfProps) {
   const themeOfWindow = useWindowTheme();
@@ -279,14 +291,14 @@ export function KeeperbookShelf({
           {noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>
-              <p>{NO_DRIVE}</p>
-              {onChooseDrive !== undefined && (
+              <p>{onSetServer === null ? NO_DRIVE : NO_SERVER}</p>
+              {(onSetServer !== null || onChooseDrive !== undefined) && (
                 <Button
                   variant="secondary"
                   className="h-11 rounded-sm border-0"
-                  onClick={onChooseDrive}
+                  onClick={onSetServer ?? onChooseDrive}
                 >
-                  Choose drive
+                  {onSetServer === null ? "Choose drive" : SET_SERVER}
                 </Button>
               )}
             </div>

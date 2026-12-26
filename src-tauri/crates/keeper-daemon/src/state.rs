@@ -272,6 +272,25 @@ impl StateStore {
         self.set_agent_settings(&[(key, value.map(str::to_owned))])
     }
 
+    /// Set the agents server's address unless one is stored by now; a blank one
+    /// is none. In one statement. Whether it was set.
+    pub fn offer_server_url(&self, address: &str) -> Result<bool, StateError> {
+        let set = self
+            .lock()
+            .execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value \
+                 WHERE trim(settings.value) = ''",
+                [SERVER_URL, address],
+            )
+            .map_err(|error| self.sqlite(error))?
+            > 0;
+        if set {
+            self.changed();
+        }
+        Ok(set)
+    }
+
     /// Set several of [`AGENT_KEYS`] in one transaction (`None` removes
     /// one): all or none. A key not of [`AGENT_KEYS`] refuses them all.
     pub fn set_agent_settings(&self, values: &[(&str, Option<String>)]) -> Result<(), StateError> {
