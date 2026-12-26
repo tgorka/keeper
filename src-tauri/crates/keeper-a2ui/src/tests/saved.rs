@@ -37,14 +37,16 @@ fn export(store: &Store, id: &str) -> String {
 fn check(store: &Store, text: &str) -> StateCheckOutput {
     store
         .state_check(&StateCheckInput {
-            text: text.to_owned(),
+            text: Some(text.to_owned()),
+            kept_id: None,
         })
         .expect("an answer")
 }
 
 fn restore(store: &Store, text: &str) -> Result<SurfaceRestoreOutput, A2uiError> {
     store.surface_restore(&SurfaceRestoreInput {
-        text: text.to_owned(),
+        text: Some(text.to_owned()),
+        ..SurfaceRestoreInput::default()
     })
 }
 

@@ -253,8 +253,13 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
             .await
             .expect_err("nobody has it");
         assert_eq!(unknown.code, ErrorCode::NotFound);
-        for operation in ["a2ui.state_check", "a2ui.surface_restore"] {
-            for input in [text.clone(), json!({})] {
+        for operation in [
+            "a2ui.state_check",
+            "a2ui.surface_restore",
+            "a2ui.kept_list",
+            "a2ui.kept_remove",
+        ] {
+            for input in [text.clone(), json!({}), json!({"kept_id": "0"})] {
                 let refused = wire
                     .call(door, "d1", operation, input)
                     .await
@@ -295,6 +300,49 @@ async fn an_agents_door_finds_no_check_and_no_restore() {
         .expect_err("nobody listens");
     assert_eq!(click.code, ErrorCode::InvalidArgument);
     assert_eq!(click.reason, keeper_a2ui_api::reason::RESTORED);
+
+    // The person puts it here, looks at what was kept and undoes it; the agent is
+    // told `CONFLICT` until it has polled.
+    let here = json!({"text": exported["text"], "here": "orders"});
+    let restored = local
+        .call("a2ui.surface_restore", here)
+        .await
+        .expect("here");
+    let list = local
+        .call("a2ui.kept_list", json!({}))
+        .await
+        .expect("a list");
+    assert_eq!(list["kept"][0]["kept_id"], restored["undo"]);
+    assert_eq!(list["kept"][0]["why"], "restored_over");
+    let patch = json!({"surface_id": "orders", "owner_token": token,
+                       "patches": [{"path": "/state/n", "value": 1}]});
+    let stale = wire
+        .call(Door::Mcp, "p1", "a2ui.state_patch", patch.clone())
+        .await
+        .expect_err("not heard yet");
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert_eq!(stale.reason, keeper_a2ui_api::reason::RESTORED_SINCE);
+    assert!(!stale.retryable, "again would be refused again");
+    let poll = json!({"surface_id": "orders", "owner_token": token});
+    let heard = wire
+        .call(Door::Mcp, "p2", "a2ui.action_poll", poll)
+        .await
+        .expect("polled");
+    assert_eq!(heard["actions"][0]["event"], "surface_restored");
+    wire.call(Door::Mcp, "p3", "a2ui.state_patch", patch)
+        .await
+        .expect("heard");
+    let one = json!({"kept_id": restored["undo"]});
+    local
+        .call("a2ui.kept_remove", one.clone())
+        .await
+        .expect("removed");
+    let gone = local
+        .call("a2ui.kept_remove", one)
+        .await
+        .expect_err("gone for good");
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    assert_eq!(gone.reason, keeper_a2ui_api::reason::UNKNOWN_KEPT);
 }
 
 /// The store's refusals reach a wire caller with their code and `a2ui_`

@@ -15,6 +15,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::saved::KeptWhy;
+
 /// The codec every stored blob is written by.
 pub const CODEC: &str = "loro";
 /// The version of [`CODEC`]'s stored format.
@@ -103,6 +105,10 @@ pub struct SurfaceRow {
     /// The person drew it from a saved state. No agent holds a token of it,
     /// so it takes no action (D-125). Local only.
     pub restored: bool,
+    /// The sequence number of the `surface_restored` action its agent has not
+    /// been seen to read; 0, there is none. Until it is read the agent changes
+    /// nothing (D-125). Local only.
+    pub unread_restore: u64,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.
@@ -139,8 +145,82 @@ pub struct StoredSurface {
     /// The deltas after the snapshot, in arrival order, each headed by
     /// [`CODEC_HEADER`].
     pub deltas: Vec<Vec<u8>>,
-    /// The retained action log, oldest first.
+    /// The retained action log, oldest first. An entry that cannot be read is
+    /// left out, and stays in the backend until the log's bound takes it.
     pub actions: Vec<ActionRecord>,
+    /// A text of `row` is not UTF-8, and stands there with replacement
+    /// characters: nothing of the surface may be drawn or sent.
+    pub unreadable: bool,
+}
+
+/// A panel's last state, to be kept on this device alone (D-125).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptState {
+    /// 32 random lowercase hex characters.
+    pub kept_id: String,
+    pub panel_id: String,
+    /// The surface it was.
+    pub surface_id: String,
+    pub why: KeptWhy,
+    /// The clock when it was kept.
+    pub kept_at_ms: u64,
+    /// The panel's own last moment, or the clock when that is later. A backend
+    /// counts the age from here, and never from before what it kept last: a
+    /// clock that was set back for a while makes nothing look old.
+    pub counted_from_ms: u64,
+    pub wire_authored: bool,
+    pub content: KeptContent,
+}
+
+/// What of a panel is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeptContent {
+    /// The definition's text, which names its catalog, digest and slot, and
+    /// `/state` as JSON.
+    Json {
+        title: Option<String>,
+        definition: String,
+        state: String,
+    },
+    /// The same, `/state` as a snapshot of the codec: it nests deeper than JSON
+    /// is read.
+    Blob {
+        title: Option<String>,
+        definition: String,
+        snapshot: Vec<u8>,
+    },
+    /// Whatever the backend holds of the surface, copied byte by byte, for it
+    /// cannot be read.
+    Held,
+}
+
+/// What a backend says of a kept state without its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptRow {
+    pub kept_id: String,
+    pub panel_id: String,
+    pub surface_id: String,
+    pub title: Option<String>,
+    pub why: KeptWhy,
+    pub kept_at_ms: u64,
+    pub counted_from_ms: u64,
+    pub wire_authored: bool,
+    /// The bytes of its texts and blobs.
+    pub bytes: u64,
+    /// Its `/state` is not JSON.
+    pub raw: bool,
+}
+
+/// A kept state with its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptWhole {
+    pub row: KeptRow,
+    /// `None` where it is not UTF-8.
+    pub definition: Option<String>,
+    /// `/state` as JSON; `None` where it is in `blobs`.
+    pub state: Option<String>,
+    /// A snapshot and the deltas after it, in order.
+    pub blobs: Vec<Vec<u8>>,
 }
 
 /// One change a commit applies.
@@ -176,6 +256,15 @@ pub enum Change {
         surface_id: String,
         through_seq: u64,
     },
+    /// Keep a panel's state, before the change of the same commit that removes
+    /// or replaces it. The kept ones past a bound of `limits.json` go in the same
+    /// transaction, the oldest first. This and the two below are this device's
+    /// alone: a replicating backend hands nothing of them on.
+    KeepState(KeptState),
+    /// Remove one kept state.
+    RemoveKept { kept_id: String },
+    /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
+    ExpireKept { now_ms: u64 },
 }
 
 /// What one surface id's removed documents leave behind: the highest epoch
@@ -294,6 +383,18 @@ pub trait StateBackend: Send + Sync {
     /// # Errors
     /// [`PortError::Storage`].
     fn floors(&self) -> Result<Floors, PortError>;
+
+    /// Every kept state without its content, oldest first.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn kept(&self) -> Result<Vec<KeptRow>, PortError>;
+
+    /// One kept state whole, if it is there.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn kept_whole(&self, kept_id: &str) -> Result<Option<KeptWhole>, PortError>;
 
     /// Apply `changes` all or none, durably, before returning.
     /// [`Change::DeleteSurface`] and [`Change::EvictSurface`] raise the
@@ -422,6 +523,12 @@ mod tests {
             }
             fn floors(&self) -> Result<Floors, PortError> {
                 Ok(Floors::default())
+            }
+            fn kept(&self) -> Result<Vec<KeptRow>, PortError> {
+                Ok(Vec::new())
+            }
+            fn kept_whole(&self, _: &str) -> Result<Option<KeptWhole>, PortError> {
+                Ok(None)
             }
             fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
                 self.0

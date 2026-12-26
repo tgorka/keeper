@@ -5,8 +5,9 @@
 //! (an integration test cannot reach the store's crate-private mutators).
 
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, StateCheckInput, StateGetInput, StatePatchInput,
-    StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
+    StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput,
+    SurfaceUpsertInput,
 };
 use keeper_a2ui_api::LIMITS;
 use serde::de::DeserializeOwned;
@@ -124,6 +125,8 @@ fn call(store: &Store, operation: &str, caller: Caller, input: Value) -> Result<
         "a2ui.surface_restore" => {
             answer(store.surface_restore(&typed::<SurfaceRestoreInput>(input)))
         }
+        "a2ui.kept_list" => answer(store.kept_list(&typed::<KeptListInput>(input))),
+        "a2ui.kept_remove" => answer(store.kept_remove(&typed::<KeptRemoveInput>(input))),
         "a2ui.state_watch" => store
             .watch(caller, typed::<StateWatchInput>(input))
             .map(|_| Value::Null),

@@ -10,6 +10,8 @@ pub enum Code {
     NotFound,
     InvalidArgument,
     ResourceExhausted,
+    /// What the caller knew of the surface is no longer so.
+    Conflict,
     /// The store's storage or codec failed; nothing changed.
     Internal,
 }
@@ -22,6 +24,7 @@ impl Code {
             Self::NotFound => reason::NOT_FOUND,
             Self::InvalidArgument => reason::INVALID_ARGUMENT,
             Self::ResourceExhausted => reason::RESOURCE_EXHAUSTED,
+            Self::Conflict => reason::CONFLICT,
             Self::Internal => "INTERNAL",
         }
     }
@@ -31,6 +34,7 @@ impl Code {
         match reason::code_of(reason) {
             Some(reason::NOT_FOUND) => Self::NotFound,
             Some(reason::RESOURCE_EXHAUSTED) => Self::ResourceExhausted,
+            Some(reason::CONFLICT) => Self::Conflict,
             _ => Self::InvalidArgument,
         }
     }

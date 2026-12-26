@@ -17,10 +17,24 @@ reason = "read: a page of one surface's action log, data a click produced and fr
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "a2ui.kept_list"
+change = "added"
+reviewer = "a2ui-saved-states S3 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"
+reason = "decide: names the last states of panels keeper kept by itself on this device, without their content, and removes those past their thirty days as it reads; no agent may learn that there is one, so it is the person's alone and never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
+
+[[classified]]
+id = "a2ui.kept_remove"
+change = "added"
+reviewer = "a2ui-saved-states S3 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"
+reason = "decide: removes one kept state from this device for good, the disk included; it touches no panel, no file and no node, and is never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
+sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
+
+[[classified]]
 id = "a2ui.state_check"
 change = "added"
 reviewer = "a2ui-saved-states S1 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"
-reason = "decide: whether the text of one saved state may be drawn, what is in it and how the live panels of its id differ; it changes nothing, and it reads panels with no owner token, so it is the person's alone and never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
+reason = "decide: whether the text of one saved state, or a state keeper kept by itself, may be drawn, what is in it and how the live panels of its id differ; it changes nothing, and it reads panels with no owner token, so it is the person's alone and never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
 sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 
 [[classified]]
@@ -69,7 +83,7 @@ sha256 = "f657683b577bd6f6cea23ee64f758d025b0858753dc5e4398fff7d9f85afa539"
 id = "a2ui.surface_restore"
 change = "added"
 reviewer = "a2ui-saved-states S1 (D-125), Opus 5.6 implementer; the review lane's check against the built code is owed"
-reason = "decide: draws the text of one saved state as a new surface beside the others, checked as an upsert is and all or nothing; it answers no owner token, never takes a live surface's place and is never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
+reason = "decide: draws one saved or kept state, checked as an upsert is and all or nothing: as a new surface beside the others, which takes no live one's place, or here, in the place of the same panel, whose present state is kept first and whose agent is refused until it has read of it; it answers no owner token and is never reachable from the wire (D-125); device-scoped; proposal \"none\", no wire rule"
 sha256 = "7e244139a4301ecd451a65ed5e0b2309a77f6e65247b09b783f035ad94a1a7f7"
 
 [[classified]]

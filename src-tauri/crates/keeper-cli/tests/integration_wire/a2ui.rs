@@ -155,8 +155,14 @@ async fn the_wire_reaches_the_store_under_its_rule() {
             .await
             .expect_err("decide");
         assert_eq!(bytes(emit), bytes(unknown.clone()), "{door:?}");
-        // D-125: nor is there a check of a saved state, or a restore.
-        for operation in ["a2ui.state_check", "a2ui.surface_restore"] {
+        // D-125: nor is there a check of a saved state, a restore, or anything
+        // keeper kept by itself.
+        for operation in [
+            "a2ui.state_check",
+            "a2ui.surface_restore",
+            "a2ui.kept_list",
+            "a2ui.kept_remove",
+        ] {
             let refused = client
                 .call(operation, json!({"text": "{}"}), through(door, "r1"))
                 .await
@@ -332,6 +338,8 @@ async fn the_mcp_door_says_what_present_does() {
         "a2ui.action_emit",
         "a2ui.state_check",
         "a2ui.surface_restore",
+        "a2ui.kept_list",
+        "a2ui.kept_remove",
     ] {
         assert!(!ids.contains(&decide), "no decide: {ids:?}");
     }
@@ -505,8 +513,8 @@ async fn the_thin_client_draws_and_follows() {
     let listening = Listening::start(dir.path(), &store, true);
 
     // Every wire-reachable a2ui operation is listed and is a verb; the
-    // person's own (`action_emit`, `state_check`, `surface_restore`: decide)
-    // are neither.
+    // person's own (`action_emit`, `state_check`, `surface_restore`,
+    // `kept_list`, `kept_remove`: decide) are neither.
     let (code, out) = run(cli(&["--json", "describe", "a2ui"], dir.path())).await;
     assert_eq!(code, Some(0), "{out}");
     let mut listed: Vec<String> = last_json(&out)["operations"]

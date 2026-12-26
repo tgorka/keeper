@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_a2ui_api::{
-    reason, Arrival, Change, Floors, PeerId, PortError, Receipt, Remote, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
+    reason, Arrival, Change, Floors, KeptRow, KeptWhole, PeerId, PortError, Receipt, Remote,
+    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
 };
 use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
@@ -984,6 +984,9 @@ impl SyncularBackend {
                     state.in_flight.remove(surface_id);
                     state.replicated.remove(surface_id);
                 }
+                // Kept states are this device's alone (D-125): nothing of one
+                // is a row of the replica, whatever the policy says.
+                Change::KeepState(_) | Change::RemoveKept { .. } | Change::ExpireKept { .. } => {}
             }
         }
         self.sweep(state, now, policy)?;
@@ -1153,6 +1156,12 @@ impl SyncularBackend {
         for (surface, origins) in stored {
             let row = &surface.row;
             let id = row.surface_id.as_str();
+            if surface.unreadable {
+                // Nothing of it is sent: the store keeps it raw and lets go of
+                // the row as it opens.
+                state.catch_up_pending.remove(id);
+                continue;
+            }
             if retry {
                 if state.deleted.contains_key(id) || !state.known.contains_key(id) {
                     // Deleted since it was read: nothing of it goes.
@@ -2068,6 +2077,14 @@ impl StateBackend for SyncularBackend {
 
     fn floors(&self) -> Result<Floors, PortError> {
         self.inner.local.floors()
+    }
+
+    fn kept(&self) -> Result<Vec<KeptRow>, PortError> {
+        self.inner.local.kept()
+    }
+
+    fn kept_whole(&self, kept_id: &str) -> Result<Option<KeptWhole>, PortError> {
+        self.inner.local.kept_whole(kept_id)
     }
 
     /// `a2ui.db` first; then the rows the change means are queued.

@@ -65,9 +65,81 @@ pub struct SavedPanel {
     pub digest: Option<String>,
 }
 
+/// Why keeper kept a panel's state by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum KeptWhy {
+    /// Another panel needed its place.
+    Evicted,
+    /// It did not pass keeper's check when keeper started, or could not be read.
+    Refused,
+    /// It was removed on another device.
+    RemovedElsewhere,
+    /// A panel drawn anew on another device took its place.
+    ReplacedElsewhere,
+    /// Another device changed it. Kept at most once an hour for each panel.
+    ChangedElsewhere,
+    /// Its components or its whole `/state` were replaced on this device. Kept
+    /// at most once an hour for each panel.
+    Replaced,
+    /// The person put a saved state in its place.
+    RestoredOver,
+    /// The person dismissed it.
+    Dismissed,
+    /// Its agent deleted it.
+    Deleted,
+}
+
+impl KeptWhy {
+    /// Every one.
+    pub const ALL: [Self; 9] = [
+        Self::Evicted,
+        Self::Refused,
+        Self::RemovedElsewhere,
+        Self::ReplacedElsewhere,
+        Self::ChangedElsewhere,
+        Self::Replaced,
+        Self::RestoredOver,
+        Self::Dismissed,
+        Self::Deleted,
+    ];
+
+    /// Its word, as JSON and a store have it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Evicted => "evicted",
+            Self::Refused => "refused",
+            Self::RemovedElsewhere => "removed_elsewhere",
+            Self::ReplacedElsewhere => "replaced_elsewhere",
+            Self::ChangedElsewhere => "changed_elsewhere",
+            Self::Replaced => "replaced",
+            Self::RestoredOver => "restored_over",
+            Self::Dismissed => "dismissed",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// The one whose word is `word`.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|why| why.as_str() == word)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_why_has_one_word() {
+        for why in KeptWhy::ALL {
+            assert_eq!(serde_json::json!(why), why.as_str());
+            assert_eq!(KeptWhy::of(why.as_str()), Some(why));
+        }
+        assert_eq!(KeptWhy::of("lost"), None);
+    }
 
     /// The list of members is the file's, in its order.
     #[test]

@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "9cc6e6d5fe23be8c79c45f2338f298b62e3e97858dc83dacd48cbf128c358649";
+export const MODULE_DIGEST = "4ba850b457b6f16b1e98daab3330f0fd995e8de3cfa93dcff147341bfe35bdc7";
 
 export type { A2uiBatchVm };
 
@@ -84,6 +84,74 @@ export type ActionPollOutput = {
 };
 
 /**
+ * `a2ui.kept_list`'s input.
+ */
+export type KeptListInput = {
+  /**
+   * One panel's alone.
+   */
+  panel_id?: string | null;
+};
+
+/**
+ * `a2ui.kept_list`'s answer.
+ */
+export type KeptListOutput = {
+  /**
+   * Newest first.
+   */
+  kept: Array<KeptPanel>;
+};
+
+/**
+ * A state keeper kept by itself, on this device alone.
+ */
+export type KeptPanel = {
+  bytes: number;
+  /**
+   * The surfaces of its `panel_id` it can be put in the place of, a dismissed
+   * one that still has its row among them.
+   */
+  here: Array<string>;
+  /**
+   * When it was kept, in ms since the epoch.
+   */
+  kept_at_ms: number;
+  kept_id: string;
+  panel_id: string;
+  /**
+   * It was kept as it lay in the store, not as JSON. `a2ui.state_check` says
+   * whether it can be drawn.
+   */
+  raw: boolean;
+  /**
+   * The surface it was.
+   */
+  surface_id: string;
+  title?: string | null;
+  why: KeptWhy;
+};
+
+/**
+ * `a2ui.kept_remove`'s input.
+ */
+export type KeptRemoveInput = {
+  kept_id: string;
+};
+
+/**
+ * `a2ui.kept_remove`'s answer: it is gone, and nothing brings it back.
+ */
+export type KeptRemoveOutput = {
+  kept_id: string;
+};
+
+/**
+ * Why keeper kept a panel's state by itself.
+ */
+export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "restored_over" | "dismissed" | "deleted";
+
+/**
  * A panel as it is now, beside a saved state of it.
  */
 export type PanelNow = {
@@ -157,13 +225,17 @@ export type SavedPanel = {
 };
 
 /**
- * `a2ui.state_check`'s input.
+ * `a2ui.state_check`'s input: one of the two.
  */
 export type StateCheckInput = {
   /**
+   * A state keeper kept by itself, as `a2ui.kept_list` names it.
+   */
+  kept_id?: string | null;
+  /**
    * The text of a `*.panel.json` file.
    */
-  text: string;
+  text?: string | null;
 };
 
 /**
@@ -178,6 +250,11 @@ export type StateCheckOutput = {
    * `a2ui.surface_restore` would draw it.
    */
   drawable: boolean;
+  /**
+   * The surfaces of its `panel_id` it can be put in the place of, a dismissed
+   * one that still has its row among them.
+   */
+  here: Array<string>;
   /**
    * How each panel of its `panel_id` that is shown now differs from it.
    */
@@ -305,18 +382,27 @@ export type SurfaceInput = {
 };
 
 /**
- * `a2ui.surface_restore`'s input.
+ * `a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.
  */
 export type SurfaceRestoreInput = {
   /**
+   * The surface whose place it takes, of the same `panel_id`. Without it a
+   * new surface is drawn beside the others.
+   */
+  here?: string | null;
+  /**
+   * A state keeper kept by itself, as `a2ui.kept_list` names it.
+   */
+  kept_id?: string | null;
+  /**
    * The text of a `*.panel.json` file.
    */
-  text: string;
+  text?: string | null;
 };
 
 /**
- * `a2ui.surface_restore`'s answer: the new surface. There is no owner token:
- * no agent reaches it.
+ * `a2ui.surface_restore`'s answer. There is no owner token: no agent reaches a
+ * new surface, and one restored `here` keeps the token it had.
  */
 export type SurfaceRestoreOutput = {
   /**
@@ -325,6 +411,10 @@ export type SurfaceRestoreOutput = {
   changed: boolean;
   revision: number;
   surface_id: string;
+  /**
+   * The state that stood `here` before, kept: restoring it `here` undoes this.
+   */
+  undo?: string | null;
 };
 
 /**
@@ -417,6 +507,18 @@ export interface A2uiOperations {
     effect: "read";
     input: ActionPollInput;
     output: ActionPollOutput;
+  };
+  "a2ui.kept_list": {
+    kind: "query";
+    effect: "decide";
+    input: KeptListInput;
+    output: KeptListOutput;
+  };
+  "a2ui.kept_remove": {
+    kind: "command";
+    effect: "decide";
+    input: KeptRemoveInput;
+    output: KeptRemoveOutput;
   };
   "a2ui.state_check": {
     kind: "query";

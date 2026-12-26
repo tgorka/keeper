@@ -1,7 +1,8 @@
 //! Saved states of a panel (D-125): `a2ui.state_export` makes the text of one
 //! `*.panel.json` file from a live surface, `a2ui.state_check` says whether
 //! such a text may be drawn and what is in it, and `a2ui.surface_restore`
-//! draws it again, beside what is there.
+//! draws it again, beside what is there or in the place of its own panel. Both
+//! take a state keeper kept by itself just as well ([`super::kept`]).
 //!
 //! A file is a text from outside, whoever saved it: it passes the checks a
 //! drawn definition and its `/state` pass, whole or not at all. Its digest
@@ -14,14 +15,21 @@ use keeper_a2ui_api::op::{
     PanelNow, StateCheckInput, StateCheckOutput, StateExportOutput, SurfaceInput,
     SurfaceRestoreInput, SurfaceRestoreOutput, ValueChange, ValueDifference,
 };
+use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
-use keeper_a2ui_api::{reason, Change, SnapshotRow, StateCodec, SurfaceRow, LIMITS};
+use keeper_a2ui_api::{
+    reason, Change, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS, RESTORED_EVENT,
+};
+use loro::LoroDoc;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicU64;
 
+use super::kept::{last_state, saved_of};
 use super::{
-    canonical_json, check_definition, full_batch, next_definition_rev, path_error, random,
-    recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live, Store,
+    canonical_json, check_definition, chrome_action, full_batch, next_definition_rev, path_error,
+    random, recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live,
+    Store,
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
@@ -87,7 +95,7 @@ fn in_order(value: Value) -> Value {
     }
 }
 
-fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
+pub(super) fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
     let mut entries: Vec<(String, Value)> = map.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
@@ -140,6 +148,18 @@ struct Reading {
 }
 
 impl Reading {
+    /// Of a state keeper kept by itself.
+    fn of_kept(kept: KeptWhole) -> Self {
+        let panel = saved_of(kept);
+        Self {
+            refused: panel
+                .is_none()
+                .then(|| A2uiError::refuse(reason::SAVED_DAMAGED, "the kept state cannot be read")),
+            panel,
+            changed: false,
+        }
+    }
+
     fn refused(error: A2uiError) -> Self {
         Self {
             panel: None,
@@ -225,6 +245,18 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
     validate::scan_map(&panel.state, false)?;
     validate::post_state(&panel.state, &panel.components)?;
     Ok((definition, text))
+}
+
+/// A saved state that passed every check, ready to be drawn.
+struct Drawn {
+    /// Without a slot.
+    definition: Definition,
+    /// `definition` as a row keeps it.
+    text: String,
+    /// Of `doc`.
+    snapshot: SnapshotRow,
+    state: Map<String, Value>,
+    doc: LoroDoc,
 }
 
 /// The values that differ between two states, each once: a value is a scalar
@@ -392,7 +424,7 @@ impl Store {
         })
     }
 
-    /// `a2ui.state_check`: whether a file's text may be drawn, what is in it,
+    /// `a2ui.state_check`: whether a file's text, or a kept state, may be drawn, what is in it,
     /// and how the panels of its id that are shown now differ from it. What
     /// is wrong with the text is the answer, not an error. The person alone
     /// asks.
@@ -404,7 +436,7 @@ impl Store {
         &self,
         input: &StateCheckInput,
     ) -> Result<StateCheckOutput, A2uiError> {
-        let reading = Reading::of(&input.text);
+        let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
         let refused = match (&reading.refused, &reading.panel) {
             (Some(refused), _) => Some(refused.clone()),
             (None, None) => Some(damaged()),
@@ -414,15 +446,18 @@ impl Store {
                 Err(error) => Some(error),
             },
         };
-        let now = match &reading.panel {
-            None => Vec::new(),
-            Some(panel) => self
-                .read()?
-                .surfaces
-                .values()
-                .filter(|live| live.is_live() && live.row.panel_id == panel.panel_id)
-                .map(|live| compared(live, panel))
-                .collect(),
+        let (now, here) = match &reading.panel {
+            None => (Vec::new(), Vec::new()),
+            Some(panel) => {
+                let inner = self.read()?;
+                let now = inner
+                    .surfaces
+                    .values()
+                    .filter(|live| live.is_live() && live.row.panel_id == panel.panel_id)
+                    .map(|live| compared(live, panel))
+                    .collect();
+                (now, inner.places_of(&panel.panel_id, self))
+            }
         };
         Ok(StateCheckOutput {
             drawable: refused.is_none(),
@@ -430,52 +465,197 @@ impl Store {
             changed: reading.changed,
             saved: reading.panel,
             now,
+            here,
         })
     }
 
-    /// `a2ui.surface_restore`: draw a file's text as a new surface beside the
-    /// others, all of it or nothing. It gets an id of keeper's own and no
+    /// The saved state a caller names: a file's text or a kept state's id.
+    fn reading(&self, text: Option<&str>, kept_id: Option<&str>) -> Result<Reading, A2uiError> {
+        match (text, kept_id) {
+            (Some(text), None) => Ok(Reading::of(text)),
+            (None, Some(kept_id)) => Ok(Reading::of_kept(self.kept_state(kept_id)?)),
+            _ => Err(A2uiError::refuse(
+                reason::SAVED_SOURCE,
+                "a file's text or a kept state's id, one of the two",
+            )),
+        }
+    }
+
+    /// [`Store::surface_restore_declared`] in a composition that declares no
+    /// slot.
+    #[cfg(test)]
+    pub(crate) fn surface_restore(
+        &self,
+        input: &SurfaceRestoreInput,
+    ) -> Result<SurfaceRestoreOutput, A2uiError> {
+        self.surface_restore_declared(input, &[])
+    }
+
+    /// `a2ui.surface_restore`: draw a file's text or a kept state, all of it or
+    /// nothing: beside the others ([`Store::restore_beside`]), or `here`, in the
+    /// place of the same panel ([`Store::restore_here`]). `declared` are the
+    /// slots the composition's modules declare.
+    #[cfg_attr(
+        not(any(test, feature = "module")),
+        allow(dead_code, reason = "bound by module.rs under the `module` feature")
+    )]
+    pub(crate) fn surface_restore_declared(
+        &self,
+        input: &SurfaceRestoreInput,
+        declared: &[&str],
+    ) -> Result<SurfaceRestoreOutput, A2uiError> {
+        let id = match &input.here {
+            Some(here) => here.clone(),
+            None => format!("{RESTORED_ID}{}", new_panel_id()?),
+        };
+        let bytes = input.text.as_ref().map_or(0, String::len);
+        traced(&id, bytes, || {
+            // Every check of the saved state runs before the write lock, as an
+            // upsert's do.
+            validate::surface_id(&id)?;
+            let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
+            if let Some(refused) = reading.refused {
+                return Err(refused);
+            }
+            let mut panel = reading.panel.ok_or_else(damaged)?;
+            let (definition, text) = drawable(&panel, self.catalogs)?;
+            let mut doc = self.codec.empty(self.peer)?;
+            self.codec
+                .set(
+                    &mut doc,
+                    "/state",
+                    &Value::Object(std::mem::take(&mut panel.state)),
+                )
+                .map_err(path_error)?;
+            let drawn = Drawn {
+                definition,
+                text,
+                snapshot: SnapshotRow {
+                    bytes: self.codec.snapshot(&doc)?,
+                    version: self.codec.version(&doc)?,
+                },
+                state: LoroCodec::state(&doc),
+                doc,
+            };
+            let (revision, undo) = if input.here.is_some() {
+                self.restore_here(&id, panel, drawn, declared)?
+            } else {
+                (self.restore_beside(&id, panel, drawn)?, None)
+            };
+            let out = SurfaceRestoreOutput {
+                surface_id: id.clone(),
+                revision,
+                changed: reading.changed,
+                undo,
+            };
+            Ok((out, revision))
+        })
+    }
+
+    /// Draw a saved state in the place of the surface `id`, which is of the same
+    /// panel: as a new document, so that no change made of the present one
+    /// anywhere merges into it. The present state is kept in the same commit, and
+    /// its kept id is what undoes this; a dismissed surface has none.
+    ///
+    /// The surface stays what it is: its token, its marks and its slot. An agent
+    /// that has the token finds `surface_restored` in the action log, and changes
+    /// nothing until it has read that ([`Live::heard`]).
+    fn restore_here(
+        &self,
+        id: &str,
+        panel: SavedPanel,
+        drawn: Drawn,
+        declared: &[&str],
+    ) -> Result<(u64, Option<String>), A2uiError> {
+        let mut inner = self.write()?;
+        let live = inner
+            .surfaces
+            .get(id)
+            .ok_or_else(A2uiError::unknown_surface)?;
+        if live.row.panel_id != panel.panel_id {
+            return Err(A2uiError::refuse(
+                reason::OTHER_PANEL,
+                "a saved state takes the place of its own panel only",
+            ));
+        }
+        if live.is_live() && !live.drawn(self.catalogs) {
+            // Kept it would be, and nothing here could draw it again: that would
+            // be no undo.
+            return Err(A2uiError::refuse(
+                reason::SAVED_NEWER,
+                "the present panel is from a newer keeper and stays",
+            ));
+        }
+        let mut definition = drawn.definition;
+        definition.slot = match &live.definition {
+            Some(present) => present.slot.clone(),
+            // Its row says no more where it stood; the saved state may, as long
+            // as somebody declares that place.
+            None => panel.slot.filter(|slot| declared.contains(&slot.as_str())),
+        };
+        let text = if definition.slot.is_some() {
+            definition.stored()?
+        } else {
+            drawn.text
+        };
+        let now = self.clock.now_ms();
+        let kept = last_state(live, KeptWhy::RestoredOver, now)?;
+        let undo = kept.as_ref().map(|kept| kept.kept_id.clone());
+        let mut row = SurfaceRow {
+            title: panel.title,
+            definition_rev: next_definition_rev(live.row.definition_rev)?,
+            definition: Some(text),
+            revision: live.row.revision + 1,
+            last_active_ms: now,
+            epoch: inner.next_epoch(id)?,
+            ..live.row.clone()
+        };
+        let mut actions = live.actions.clone();
+        let mut told = Vec::new();
+        if live.row.owner_token_sha256.is_some() {
+            let action = chrome_action(live, RESTORED_EVENT, now)?;
+            row.action_seq = action.seq;
+            row.unread_restore = action.seq;
+            actions.push(action.clone());
+            told.push(Change::AppendAction {
+                surface_id: id.to_owned(),
+                action,
+            });
+            told.extend(Self::trim_actions(id, &mut actions));
+        }
+        let mut changes: Vec<Change> = kept.into_iter().map(Change::KeepState).collect();
+        changes.push(Change::PutSurface(row.clone()));
+        changes.push(Change::ReplaceState {
+            surface_id: id.to_owned(),
+            snapshot: Some(drawn.snapshot),
+            covered: live.deltas_held,
+        });
+        changes.extend(told);
+
+        self.backend.commit(&changes)?;
+
+        let live = inner
+            .surfaces
+            .get_mut(id)
+            .ok_or_else(A2uiError::unknown_surface)?;
+        live.row = row;
+        live.definition = Some(definition);
+        live.doc = drawn.doc;
+        live.deltas_held = 0;
+        live.actions = actions;
+        let batch = full_batch(live, drawn.state, self.catalogs);
+        let revision = live.row.revision;
+        self.emit(&batch, false);
+        Ok((revision, undo))
+    }
+
+    /// Draw a saved state as the new surface `id` beside the others. It gets no
     /// slot, keeps the panel's id, and is marked `restored`: nobody holds a
     /// token of it, so it takes no action. It counts as an agent's work
     /// (`wire_authored`), for that is what is drawn: it leaves this device
     /// only to a target the wire reaches. In a full store it takes the place
     /// of a dismissed surface, at once, and never of a live one.
-    #[cfg_attr(
-        not(any(test, feature = "module")),
-        allow(dead_code, reason = "bound by module.rs under the `module` feature")
-    )]
-    pub(crate) fn surface_restore(
-        &self,
-        input: &SurfaceRestoreInput,
-    ) -> Result<SurfaceRestoreOutput, A2uiError> {
-        let id = format!("{RESTORED_ID}{}", new_panel_id()?);
-        traced(&id, input.text.len(), || {
-            self.restore(&id, &input.text).map(|out| {
-                let revision = out.revision;
-                (out, revision)
-            })
-        })
-    }
-
-    fn restore(&self, id: &str, text: &str) -> Result<SurfaceRestoreOutput, A2uiError> {
-        // Every check runs before the write lock, as an upsert's do.
-        validate::surface_id(id)?;
-        let reading = Reading::of(text);
-        if let Some(refused) = reading.refused {
-            return Err(refused);
-        }
-        let panel = reading.panel.ok_or_else(damaged)?;
-        let (definition, definition_text) = drawable(&panel, self.catalogs)?;
-        let mut doc = self.codec.empty(self.peer)?;
-        self.codec
-            .set(&mut doc, "/state", &Value::Object(panel.state))
-            .map_err(path_error)?;
-        let snapshot = SnapshotRow {
-            bytes: self.codec.snapshot(&doc)?,
-            version: self.codec.version(&doc)?,
-        };
-        let state = LoroCodec::state(&doc);
-
+    fn restore_beside(&self, id: &str, panel: SavedPanel, drawn: Drawn) -> Result<u64, A2uiError> {
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
             return Err(A2uiError::internal("a random surface id came twice"));
@@ -485,7 +665,7 @@ impl Store {
             surface_id: id.to_owned(),
             title: panel.title,
             definition_rev: next_definition_rev(0)?,
-            definition: Some(definition_text),
+            definition: Some(drawn.text),
             revision: inner.first_revision(id),
             owner_token_sha256: None,
             last_active_ms: self.clock.now_ms(),
@@ -494,6 +674,7 @@ impl Store {
             wire_authored: true,
             panel_id: panel.panel_id,
             restored: true,
+            unread_restore: 0,
         };
         let mut changes: Vec<Change> = given_up
             .iter()
@@ -504,7 +685,7 @@ impl Store {
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
             surface_id: id.to_owned(),
-            snapshot: Some(snapshot),
+            snapshot: Some(drawn.snapshot),
             covered: 0,
         });
 
@@ -515,20 +696,17 @@ impl Store {
         }
         let live = Live {
             row,
-            definition: Some(definition),
-            doc,
+            definition: Some(drawn.definition),
+            doc: drawn.doc,
             deltas_held: 0,
             actions: Vec::new(),
+            told: AtomicU64::new(0),
         };
         let revision = live.row.revision;
-        let batch = full_batch(&live, state, self.catalogs);
+        let batch = full_batch(&live, drawn.state, self.catalogs);
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
-        Ok(SurfaceRestoreOutput {
-            surface_id: id.to_owned(),
-            revision,
-            changed: reading.changed,
-        })
+        Ok(revision)
     }
 
     /// The dismissed surfaces a restored one takes the place of, the longest

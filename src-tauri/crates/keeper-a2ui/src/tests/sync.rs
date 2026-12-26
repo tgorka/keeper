@@ -1008,7 +1008,10 @@ fn a_restored_panel_out_of_reach_stays_home() {
             .text;
         let copy = a
             .store
-            .surface_restore(&SurfaceRestoreInput { text })
+            .surface_restore(&SurfaceRestoreInput {
+                text: Some(text),
+                ..SurfaceRestoreInput::default()
+            })
             .expect("restored")
             .surface_id;
         a.store
@@ -1063,7 +1066,10 @@ fn panel_of(device: &Device, id: &str) -> (String, bool) {
 fn restored_beside(device: &Device, id: &str) -> String {
     let exported = device.store.state_export(Caller::Person, input(id, None));
     let text = exported.expect("exported").text;
-    let restored = device.store.surface_restore(&SurfaceRestoreInput { text });
+    let restored = device.store.surface_restore(&SurfaceRestoreInput {
+        text: Some(text),
+        ..SurfaceRestoreInput::default()
+    });
     restored.expect("restored").surface_id
 }
 
@@ -1154,12 +1160,27 @@ fn a_dismissal_without_a_token_removes_the_panel_everywhere() {
     assert_eq!(stored_count(&b), 0, "and B does not take it back");
 }
 
-/// The step to schema v6 on a store as a keeper before it left one: a live panel
-/// with a snapshot and deltas, a dismissed one and one that arrived from another
-/// device. Cut off inside the step, the file is as it was, and the next start
-/// takes the whole step. Then every panel is there, with an id of its own.
+/// The steps to the present schema on a store as a keeper of v5 or v6 left one: a
+/// live panel with a snapshot and deltas, a dismissed one and one that arrived
+/// from another device. Cut off inside a step, the file is as it was, and the
+/// next start takes every step whole. Then every panel is there, with an id of
+/// its own.
 #[test]
 fn a_store_of_before_opens_whole_after_a_step_cut_off() {
+    for (version, cut, mend) in [
+        (
+            5,
+            "CREATE TRIGGER cut BEFORE UPDATE ON surface \
+             BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+            "DROP TRIGGER cut",
+        ),
+        (6, "CREATE TABLE kept_blob (cut);", "DROP TABLE kept_blob"),
+    ] {
+        opens_whole_from(version, cut, mend);
+    }
+}
+
+fn opens_whole_from(from: usize, cut: &str, mend: &str) {
     let clock = ManualClock::at(T0);
     let hub = Hub::new();
     let a = device(&hub, "dev-a", &clock, false, false);
@@ -1187,13 +1208,10 @@ fn a_store_of_before_opens_whole_after_a_step_cut_off() {
         dir, store, sync, ..
     } = b;
     drop((store, sync));
-    crate::sqlite::back_to_v5(dir.path());
+    crate::sqlite::back_to(from, dir.path());
 
     let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
-    conn.execute_batch(
-        "CREATE TRIGGER cut BEFORE UPDATE ON surface BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
-    )
-    .expect("a trigger");
+    conn.execute_batch(cut).expect("something in the way");
     let open = || {
         let clock: Arc<dyn Clock> = clock.clone();
         Store::open_local(dir.path(), clock)
@@ -1202,16 +1220,25 @@ fn a_store_of_before_opens_whole_after_a_step_cut_off() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("a version");
-    assert_eq!(version, 5);
+    assert_eq!(usize::try_from(version).expect("n"), from);
     let columns: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('surface') WHERE name IN ('panel_id', 'restored')",
+            "SELECT COUNT(*) FROM pragma_table_info('surface') \
+             WHERE name IN ('panel_id', 'restored', 'unread_restore')",
             [],
             |r| r.get(0),
         )
         .expect("columns");
-    assert_eq!(columns, 0, "nothing of the step is left");
-    conn.execute_batch("DROP TRIGGER cut").expect("dropped");
+    let kept: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'kept'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("tables");
+    let before = if from < 6 { 0 } else { 2 };
+    assert_eq!((columns, kept), (before, 0), "nothing of the steps is left");
+    conn.execute_batch(mend).expect("out of the way");
     drop(conn);
 
     let store = open().expect("the next start takes the step");
@@ -1248,6 +1275,8 @@ fn a_store_of_before_opens_whole_after_a_step_cut_off() {
         .expect("ids");
     assert_eq!(panels.len(), 3, "an id of its own for each");
 }
+
+mod kept;
 
 /// splitmix64.
 struct Rng(u64);

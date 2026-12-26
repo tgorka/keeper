@@ -77,7 +77,8 @@ pub const JSON_DEPTH: &str = "a2ui_json_depth";
 /// `RESOURCE_EXHAUSTED`: a saved state's file over `a2uiKeptFileMaxBytes`.
 pub const SAVED_BYTES: &str = "a2ui_saved_bytes";
 /// `INVALID_ARGUMENT`: a text that is no saved state: not JSON, or a member
-/// that is missing or of another shape.
+/// that is missing or of another shape; or a kept state that could not be read
+/// when it was kept and cannot be now.
 pub const SAVED_DAMAGED: &str = "a2ui_saved_damaged";
 /// `INVALID_ARGUMENT`: a saved state from a newer keeper: a higher format, a
 /// member this one does not know, or a catalog later than this one's.
@@ -86,12 +87,25 @@ pub const SAVED_NEWER: &str = "a2ui_saved_newer";
 /// which no agent listens to.
 pub const RESTORED: &str = "a2ui_restored";
 
+/// `INVALID_ARGUMENT`: a check or a restore that names no saved state, or two: a
+/// file's text or a kept state's id.
+pub const SAVED_SOURCE: &str = "a2ui_saved_source";
+/// `NOT_FOUND`: no kept state has this id, or it is kept no more.
+pub const UNKNOWN_KEPT: &str = "a2ui_unknown_kept";
+/// `INVALID_ARGUMENT`: a saved state of one panel for the place of another.
+pub const OTHER_PANEL: &str = "a2ui_other_panel";
+/// `CONFLICT`: an agent changes a panel whose earlier state the person restored,
+/// and has not read that yet: what it sends was thought for the other state.
+pub const RESTORED_SINCE: &str = "a2ui_restored_since";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
 pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 /// `RESOURCE_EXHAUSTED`.
 pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
+/// `CONFLICT`.
+pub const CONFLICT: &str = "CONFLICT";
 
 /// Every reason with the code it is refused with.
 pub const ALL: &[(&str, &str)] = &[
@@ -123,6 +137,10 @@ pub const ALL: &[(&str, &str)] = &[
     (SAVED_DAMAGED, INVALID_ARGUMENT),
     (SAVED_NEWER, INVALID_ARGUMENT),
     (RESTORED, INVALID_ARGUMENT),
+    (SAVED_SOURCE, INVALID_ARGUMENT),
+    (UNKNOWN_KEPT, NOT_FOUND),
+    (OTHER_PANEL, INVALID_ARGUMENT),
+    (RESTORED_SINCE, CONFLICT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.
@@ -161,5 +179,6 @@ mod tests {
         assert_eq!(NOT_FOUND, ErrorCode::NotFound.as_str());
         assert_eq!(INVALID_ARGUMENT, ErrorCode::InvalidArgument.as_str());
         assert_eq!(RESOURCE_EXHAUSTED, ErrorCode::ResourceExhausted.as_str());
+        assert_eq!(CONFLICT, ErrorCode::Conflict.as_str());
     }
 }
