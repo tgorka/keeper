@@ -3217,7 +3217,14 @@ impl SyncClient {
                 .query_row("PRAGMA page_count", [], |row| row.get(0))?;
             let page_size: i64 = self
                 .conn
-                .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+                // keeper: SQLCipher answers for a closed replica, and in text.
+                .query_row("PRAGMA page_size", [], |row| match row.get_ref(0)? {
+                    ValueRef::Text(said) => std::str::from_utf8(said)
+                        .ok()
+                        .and_then(|said| said.parse().ok())
+                        .ok_or(rusqlite::Error::InvalidQuery),
+                    _ => row.get(0),
+                })?;
             // One cached aggregate, since the FFI host recomputes diagnostics
             // after every command; every invocation still reads current storage.
             let (outbox_bytes, outcome_entries, outcome_bytes): (i64, i64, i64) = self

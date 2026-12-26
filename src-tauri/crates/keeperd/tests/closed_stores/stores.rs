@@ -593,6 +593,12 @@ async fn check(home: &Home, kept: &HashMap<String, Vec<u32>>) -> Result<(), Fail
         "replica body: {}",
         replica.cached_blob(&blob_id(&body)).map(|b| b == body)?
     ));
+    // The figure Settings shows: SQLCipher answers a pragma behind it in text.
+    let cached = replica.blob_cache_bytes()?;
+    say(&format!(
+        "replica cache measured, some of it body: {}",
+        cached > 0
+    ));
     let indexes = index(home, &replica);
     say(&format!("search: {} found", found(home, &indexes, MARK)));
     indexes.stop();

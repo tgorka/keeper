@@ -38,6 +38,9 @@ In `src/client.rs`, each part marked `keeper:`; in `Cargo.toml`, rusqlite's feat
 
 - `replica_is_keyed` asks the replica's own connection whether SQLCipher holds a key for it
   (`PRAGMA cipher_status`). Plain SQLite has no such pragma and answers with no row.
+- `diagnostics_storage` reads `PRAGMA page_size` also as text, as SQLCipher answers it for a closed
+  database. Without that the whole report was "unreadable" there, and keeper could not say how much
+  room its cached files take.
 - `apply_sqlite_segment` begins with that question. With a key it reads the image through
   `image_in_memory` (`sqlite3_deserialize`) and goes on as before. Without one nothing changes: the
   image is the owner-only file beside the replica that it always was.
