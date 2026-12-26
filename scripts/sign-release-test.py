@@ -14,10 +14,14 @@ import os
 import pathlib
 import plistlib
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 
@@ -90,6 +94,46 @@ class Signatures(WithAgent):
             self.agent.named("nobody")
         with self.assertRaisesRegex(s.Stop, "did not sign"):
             self.agent.signer(b"\1" * 32)(b"x")
+        two = s.Agent(self.agent.path)
+        two.keys = lambda: {b"1": "x", b"2": "x"}
+        with self.assertRaisesRegex(s.Stop, "offers 2 keys"):
+            two.named("x")
+
+    def test_an_answer_that_breaks_off_is_none(self):
+        class Says(s.Agent):
+            def _ask(self, body):
+                return self.answer
+        agent = Says(self.agent.path)
+        for answer, words in ((b"\x05", "does not list"), (b"\x0c" + struct.pack(">I", 1) + struct.pack(">I", 9) + b"short", "breaks off")):
+            agent.answer = answer
+            with self.assertRaisesRegex(s.Stop, words):
+                agent.keys()
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as door:
+            door.bind(f"{tmp}/a")
+            door.listen()
+
+            def hang_up():
+                with door.accept()[0] as one:
+                    one.recv(99)
+            threading.Thread(target=hang_up, daemon=True).start()
+            with self.assertRaisesRegex(s.Stop, "hung up"):
+                s.Agent(f"{tmp}/a").keys()
+
+    def test_a_key_of_another_form_is_none(self):
+        def text(raw):
+            return base64.b64encode(b"c\n" + base64.b64encode(raw) + b"\n").decode()
+        for raw in (b"Ed" + bytes(39), b"XX" + bytes(40)):
+            with self.assertRaisesRegex(s.Stop, "public key cannot be read"):
+                s.read_public(text(raw))
+        with self.assertRaisesRegex(s.Stop, "not a minisign secret key"):
+            s.old_signer(text(b"EdXXB2" + bytes(152)), "pw", b"", b"")
+
+    def test_both_signatures_are_checked(self):
+        real, asks = self.agent.signer(self.public), []
+        payload = self.tmp / "both"
+        payload.write_bytes(b"x")
+        with self.assertRaisesRegex(s.Stop, "does not fit"):
+            self.sign(payload, sign=lambda m: asks.append(m) or (real(m) if len(asks) == 1 else bytes(64)))
 
     def test_verify_is_strict(self):
         sign, message = self.agent.signer(self.public), b"m"
@@ -124,6 +168,19 @@ class Signatures(WithAgent):
             s.asked(self.agent.signer(self.public))(b"x")
         self.assertEqual(s.asked(lambda m: time.sleep(s.QUICK + 0.05) or m)(b"x"), b"x")
 
+    def test_nothing_hangs_for_ever(self):
+        gh = self.tmp / "bin" / "gh"
+        gh.parent.mkdir()
+        gh.write_text("#!/bin/sh\nexec sleep 9\n")
+        gh.chmod(0o755)
+        before = os.environ["PATH"], s.SHORT, s.LONG
+        self.addCleanup(lambda: (os.environ.update(PATH=before[0]), setattr(s, "SHORT", before[1]), setattr(s, "LONG", before[2])))
+        os.environ["PATH"] = f"{gh.parent}:{before[0]}"
+        for short, long, args in ((0.1, 99, ("gh", "api", "x")), (99, 0.1, ("gh", "release", "upload"))):
+            s.SHORT, s.LONG = short, long
+            with self.assertRaisesRegex(s.Stop, "no end within 0.1 seconds"):
+                s.run(*args)
+
     def test_the_agent_must_sign_with_the_kind_of_key_asked_for(self):
         class Odd(s.Agent):
             def _ask(self, body):
@@ -136,6 +193,9 @@ class Signatures(WithAgent):
         self.assertIn(f" {s.fingerprint(self.public)} ", said)
 
     def test_nothing_from_outside_steers_the_terminal(self):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            s.say("a\x1b[8m")
+        self.assertEqual(said.getvalue(), "a?[8m\n")
         self.assertEqual(s.plain("a\x1b[8m\u202eb\r\x9bc\nd\t"), "a?[8m?b??c\nd?")
 
     def test_a_question_needs_a_terminal(self):
@@ -147,6 +207,19 @@ def old_pair(folder):
     pub, sec = folder / "old.pub", folder / "old.key"
     subprocess.run(["minisign", "-G", "-f", "-p", pub, "-s", sec], input=b"pw\npw\n", capture_output=True, check=True)
     return tuple(base64.b64encode(f.read_bytes()).decode() for f in (pub, sec))
+
+
+class Terminal(io.StringIO):
+    closed_by_owner = False
+
+    def write(self, text):
+        if self.closed_by_owner:
+            raise OSError(5, "Input/output error")
+        return super().write(text)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
 class Release(WithAgent):
@@ -163,12 +236,12 @@ class Release(WithAgent):
         s.run, s.OLD_PUBLIC = self.gh, s.public_line(self.agent.named("another"))
         agent = self.agent
         s.Agent = lambda: agent
-        s.QUICK, self.swap = 0, {}
+        s.QUICK, s.AGAIN, self.swap, self.more, self.untold = 0, 0, {}, [], ()
         self.addCleanup(self.put_back)
 
     def put_back(self):
         s.run, s.Agent, s.OLD_PUBLIC, s.OLD_LAST = REAL
-        s.QUICK = 0.4
+        s.QUICK, s.AGAIN = 0.4, 3
 
     def signed_last(self, sign, key, version="0.14.3", commit=f"\tcommit:{LAST}"):
         comment = f"timestamp:1\tfile:{s.payload_name(version)}{commit}"
@@ -215,6 +288,12 @@ class Release(WithAgent):
                 "commits/v0.15.0": {"sha": SHA, "commit": {"message": self.title, "committer": {"date": "2026-12-26T01:02:03Z"}}},
                 f"compare/{SHA}...main": {"status": self.status},
                 "releases/latest": {"tag_name": self.latest},
+                "releases?per_page=100": [
+                    {"draft": draft, "tag_name": tag, "assets": [
+                        {"name": n, "state": "uploaded", "digest": None if n in self.untold else f"sha256:{sha(d)}"} for n, d in assets.items()
+                    ]}
+                    for draft, tag, assets in [*self.more, (self.draft, "v0.15.0", self.assets), (False, "v0.14.3", {})]
+                ],
                 f"compare/{LAST}...{SHA}": {"total_commits": 7},
             }[path])
         flags = dict(zip(a[4:], a[5:]))
@@ -222,8 +301,6 @@ class Release(WithAgent):
             if a[4] not in self.assets:
                 raise s.Stop("asset not found")
             self.assets.pop(a[4])
-        if a[2] == "view":
-            return json.dumps({"isDraft": self.draft, "assets": [{"name": n} for n in self.assets], "url": "u"})
         if a[2] == "download" and a[3] == self.latest:
             manifest = {"platforms": {"darwin-aarch64": {"signature": self.last}}}
             pathlib.Path(flags["--dir"], "latest.json").write_text(json.dumps(manifest))
@@ -238,14 +315,17 @@ class Release(WithAgent):
                 self.assets[pathlib.Path(f).name] = pathlib.Path(f).read_bytes()
             self.assets.update(self.swap)
             self.swap = {}
+        if a[2] == "edit":
+            self.draft = False
         self.done.append(a[2])
         return ""
 
-    def go(self, answer="0.15.0", tag="v0.15.0"):
+    def go(self, answer="0.15.0", tag="v0.15.0", stops=None):
         said = io.StringIO()
         real, s.say = s.say, lambda t="": said.write(t + "\n")
         try:
-            s.release(tag, lambda _q: self.asked.append(said.getvalue()) or answer)
+            with self.assertRaisesRegex(s.Stop, stops) if stops else contextlib.nullcontext():
+                s.release(tag, lambda _q: self.asked.append(said.getvalue()) or answer)
         finally:
             s.say = real
         return said.getvalue()
@@ -260,7 +340,7 @@ class Release(WithAgent):
             self.assertIn(word, shown)
         self.assertNotIn("NEW KEY", shown)
         self.assertEqual(self.done, ["upload", "edit"])
-        self.assertEqual(self.calls[-1], ("gh", "release", "edit", "v0.15.0", "--repo", s.REPO, "--draft=false", "--latest"))
+        self.assertEqual([c for c in self.calls if "edit" in c], [("gh", "release", "edit", "v0.15.0", "--repo", s.REPO, "--draft=false", "--latest")])
         manifest = json.loads(self.assets["latest.json"])
         self.assertEqual(manifest["version"], "0.15.0")
         entry = manifest["platforms"]["darwin-aarch64"]
@@ -463,70 +543,272 @@ class Release(WithAgent):
         self.go()
         self.assertEqual(files(self.assets[NAME]), before)
         # Packed again it is the same, byte for byte: a second run signs what the first would have.
-        once, self.done, self.asked = self.assets[NAME], [], []
+        once, self.draft, self.asked = self.assets[NAME], True, []
         self.go()
         self.assertEqual(self.assets[NAME], once)
-        self.done = ["upload", "edit"]
-        self.assertEqual(self.done, ["upload", "edit"])
+
+    def breaks(self, gh, error=s.Stop, words=""):
+        """A release with another `gh`; what it said."""
+        s.run = gh
+        with contextlib.redirect_stdout(io.StringIO()) as said, self.assertRaisesRegex(error, words):
+            s.release("v0.15.0", lambda _q: "0.15.0")
+        return said.getvalue()
+
+    def signed_left(self):
+        return {f"{NAME}.sig", "latest.json"} & set(self.assets)
 
     def test_a_draft_changed_while_the_owner_looked_is_not_published(self):
         for name in (NAME, "keeper_0.15.0_aarch64.dmg", "latest.json", "one-more"):
             with self.subTest(name):
                 self.setUp()
                 self.swap = {name: b"swapped"}
-                with self.assertRaisesRegex(s.Stop, f"changed while you were looking: {name}"):
-                    self.go()
-                # Nothing signed stays in a draft that somebody else could publish.
-                self.assertEqual(self.done, ["upload", "delete-asset", "delete-asset", "upload"])
-                self.assertFalse({f"{NAME}.sig", "latest.json"} & set(self.assets))
+                said = self.breaks(self.gh, words=f"changed while you were looking: {name}")
+                self.assertNotIn("edit", self.done)
+                self.assertFalse(self.signed_left())
+                # A newer build that came meanwhile is not written over with the old one, and that is said.
+                newer = name == NAME
+                self.assertEqual(self.assets[NAME] == b"swapped", newer)
+                self.assertEqual("not known to be the one you looked at" in said, newer)
 
-    def broken(self, at, also=(), lost=False):
-        """`gh` breaks at the first `at` once something was uploaded; `also` never works after that."""
-        real, state = self.gh, {"broke": False}
-        self.setUp()
-        built = self.assets[NAME]
-
+    def test_a_tag_moved_while_the_owner_looked_is_not_published(self):
         def gh(*a):
-            begun = "upload" in self.done or (at == "upload" and a[2:3] == ("upload",))
-            if begun and not state["broke"] and at in a:
-                state["broke"] = True
-                if lost:  # as gh does it: the old file is deleted before the new one is there
-                    self.assets.pop(NAME)
-                raise KeyboardInterrupt
-            if state["broke"] and any(x in a for x in also):
-                raise s.Stop("no network")
-            return real(*a)
-        s.run, said = gh, io.StringIO()
-        say, s.say = s.say, lambda t="": said.write(t + "\n")
-        try:
-            with self.assertRaises(KeyboardInterrupt):
-                s.release("v0.15.0", lambda _q: "0.15.0")
-        finally:
-            s.say = say
-        return built, said.getvalue()
+            out = self.gh(*a)
+            return out.replace(SHA, "f" * 40) if "upload" in self.done and "commits/" in a[2] else out
+        self.breaks(gh, words="was moved to another commit")
+        self.assertFalse(self.signed_left())
+        self.assertNotIn("edit", self.done)
 
-    def test_a_break_after_the_upload_puts_the_draft_back(self):
-        for at, lost in (("download", False), ("upload", True)):
-            with self.subTest(at):
-                built, said = self.broken(at, lost=lost)
-                self.assertFalse({f"{NAME}.sig", "latest.json"} & set(self.assets))
+    def test_a_break_before_the_yes_is_whole_puts_the_draft_back(self):
+        def lost(*a):  # as gh does it: the old file is deleted before the new one is there
+            if a[2] == "upload" and not self.broke:
+                self.broke = True
+                self.assets.pop(NAME)
+                self.assets["latest.json"] = b"{}"
+                raise KeyboardInterrupt
+            return self.gh(*a)
+
+        def later(*a):
+            if a[2] == "download" and self.done == ["upload"]:
+                raise s.Stop("no network")
+            out = self.gh(*a)
+            if a[2] == "delete-asset":  # done, but its words cannot be read
+                b"\xff".decode()
+            return out
+        for gh, error in ((lost, KeyboardInterrupt), (later, s.Stop)):
+            with self.subTest(gh.__name__):
+                self.setUp()
+                self.broke, built = False, self.assets[NAME]
+                said = self.breaks(gh, error)
+                self.assertFalse(self.signed_left())
                 self.assertEqual(self.assets[NAME], built)
-                self.assertNotRegex(said, "LEFT|gone|not known")
+                self.assertRegex(said, f"Putting the draft back. If this does not end and it is a draft still, delete {NAME}.sig and latest.json there")
+                self.assertNotRegex(said, "LEFT|gone|not known|PUBLIC")
 
     def test_what_cannot_be_put_back_is_said(self):
-        _, said = self.broken("download", also=(f"{NAME}.sig",))
+        def broken(*names, lost=False, untold=()):
+            """`gh` breaks after the upload, and what is named here never works again."""
+            self.setUp()
+            self.untold = untold
+
+            def gh(*a):
+                if "upload" in self.done and (any(n in a for n in names) or a[2] == "download"):
+                    raise s.Stop("no network")
+                out = self.gh(*a)
+                if lost and a[2] == "upload":
+                    self.assets.pop(NAME)
+                return out
+            return self.breaks(gh)
         # The second is deleted though the first could not be.
-        self.assertIn(f"LEFT in the draft, signed: {NAME}.sig. ", said)
-        self.assertNotIn("latest.json", self.assets)
-        _, said = self.broken("upload", also=("upload",), lost=True)
-        self.assertRegex(said, "may be gone from the draft.*release-macos.sh v0.15.0")
+        self.assertIn(f"LEFT in the draft, signed: {NAME}.sig. ", broken(f"{NAME}.sig"))
+        self.assertEqual(self.signed_left(), {f"{NAME}.sig"})
+        said = broken("upload", lost=True)
+        self.assertRegex(said, "gone from the draft: scripts/release-macos.sh v0.15.0")
         self.assertNotIn("LEFT", said)
-        _, said = self.broken("download", also=("upload", "view", "delete-asset"))
-        self.assertIn("What the draft holds now is not known", said)
-        # Whether the last step worked is not known then: nothing is deleted, and it is said.
-        _, said = self.broken("edit")
-        self.assertIn("latest.json", self.assets)
-        self.assertIn("Whether it is published is not known", said)
+        self.assertIn("What GitHub holds now is not known", broken("delete-asset", f"repos/{s.REPO}/releases?per_page=100"))
+        # Not known what is there: nothing is written over.
+        self.assertEqual(self.done, ["upload"])
+        # GitHub tells no checksum of the app: it may be a newer one.
+        self.assertIn("not known to be the one you looked at", broken(untold=(NAME,)))
+        self.assertEqual(self.done, ["upload", "delete-asset", "delete-asset"])
+
+    def test_a_second_draft_of_the_tag_is_cleaned_or_named(self):
+        self.more = [(True, "v0.15.0", {})]
+        self.breaks(self.gh, words="GitHub has 2 releases of v0.15.0")
+        self.assertEqual(self.done, [])
+
+        def gh(*a):
+            out = self.gh(*a)
+            if a[2] == "upload" and not self.more:
+                self.more = [(True, "v0.15.0", {"latest.json": b"x", NAME: b"x"})]
+                self.assets["note.txt"] = b"x"
+            return out
+        self.setUp()
+        said = self.breaks(gh)
+        self.assertIn("GitHub has 2 releases of v0.15.0. Delete the one that is not yours", said)
+        self.assertIn("LEFT in the draft, signed: latest.json.", said)
+        self.assertNotIn("gone", said)
+
+    def test_a_signature_of_an_earlier_start_is_named(self):
+        self.go("no", stops="nothing was signed")
+        self.assertNotIn("LEFT", self.asked[-1])
+        self.assets["latest.json"] = b"x"
+        self.go("no", stops="nothing was signed")
+        words = "LEFT in the draft, signed in an earlier start: latest.json. If this one does not publish, delete"
+        self.assertIn(words, self.asked[-1])
+        # Also when the app went away with that start, so that this one stops before it asks.
+        self.assets.pop(NAME)
+        self.assertIn(words, self.breaks(self.gh, words="the draft has no"))
+
+    def test_a_public_release_loses_nothing(self):
+        def meanwhile(*a):
+            out = self.gh(*a)
+            if a[2] == "upload":
+                self.assets["note.txt"], self.draft = b"x", False
+                self.assets.pop(NAME)
+            return out
+        said = self.breaks(meanwhile, words="changed while you were looking")
+        self.assertRegex(said, f"IT IS PUBLIC[^\n]*\n  {NAME} is missing; note.txt is new\n")
+        self.assertEqual(self.done, ["upload"])
+        self.assertEqual(len(self.signed_left()), 2)
+
+        # Published while the owner was reading, with the very same files: nothing is written over them.
+        def read(_q):
+            self.draft = False
+            return "0.15.0"
+        self.setUp()
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(s.Stop, "published already"):
+            s.release("v0.15.0", read)
+        self.assertEqual(self.done, [])
+
+        # Published between two steps of the clean-up, or GitHub does not answer: what is there stays.
+        def between(*a):
+            out = self.gh(*a)
+            if a[2] == "upload":
+                self.assets["note.txt"] = b"x"
+            self.draft = self.draft and a[2] != "delete-asset"
+            return out
+
+        def silent(*a):
+            if "upload" in self.done and "per_page" in a[2]:
+                raise s.Stop("HTTP 502")
+            if a[2] == "upload":
+                self.assets["note.txt"] = b"x"
+            return self.gh(*a)
+        for gh, done, words in (
+            (between, ["upload", "delete-asset"], f"IT IS PUBLIC[^\n]*\n  {NAME}.sig is missing; note.txt is new"),
+            (silent, ["upload"], f"not known. Look: if it is a draft, delete {NAME}.sig and latest.json there"),
+        ):
+            with self.subTest(gh.__name__):
+                self.setUp()
+                self.assertRegex(self.breaks(gh, words="changed while you were looking"), words)
+                self.assertEqual(self.done, done)
+                self.assertIn("latest.json", self.assets)
+
+        # Approved, and the last step breaks or GitHub shows it late: nothing is taken, whatever is told.
+        def fails(*a):
+            if a[2] == "edit":
+                raise KeyboardInterrupt
+            return self.gh(*a)
+
+        def slow(*a):
+            return "" if a[2] == "edit" else self.gh(*a)
+        for gh, error, words in ((fails, KeyboardInterrupt, ""), (slow, s.Stop, "accepted it, but shows a draft still")):
+            with self.subTest(gh.__name__):
+                self.setUp()
+                said = self.breaks(gh, error, words)
+                self.assertRegex(said, "It may be public already. Look: .* If it is a draft still, start again.")
+                self.assertNotIn("published:", said)
+                self.assertEqual((self.done, len(self.signed_left())), (["upload"], 2))
+
+    def test_published_is_said_of_what_was_looked_at(self):
+        def shows(change, looks=99):
+            """What GitHub tells after publishing is `change`d, for so many looks."""
+            self.setUp()
+            self.looks = looks
+
+            def gh(*a):
+                if not self.draft and a[1] == "api" and "per_page" in a[2] and self.looks:
+                    self.looks -= 1
+                    before = dict(self.assets)
+                    change()
+                    try:
+                        return self.gh(*a)
+                    finally:
+                        self.assets = before
+                return self.gh(*a)
+            return gh
+        for change, words in (
+            (lambda: self.assets.update({NAME: b"x"}), f"{NAME} is another one"),
+            (lambda: self.assets.update({"x": b"x"}), "x is new"),
+            (lambda: self.assets.pop("latest.json"), "latest.json is missing"),
+        ):
+            self.assertNotIn("published:", self.breaks(shows(change), words=f"IT IS PUBLIC, and not what you looked at: {words}"))
+            # A moment later it is right: no alarm.
+            s.run = shows(change, looks=2)
+            self.assertIn("published:", self.go())
+        self.setUp()
+        self.untold = (NAME,)
+        self.assertIn(f"no checksum of {NAME}: not compared", self.go())
+
+        def no_answer(looks):
+            def fail():
+                raise s.Stop("HTTP 502")
+            return shows(fail, looks)
+        s.run = no_answer(2)
+        self.assertIn("published:", self.go())
+        self.breaks(no_answer(3), words="accepted it, but does not show it: HTTP 502")
+
+    def test_a_closed_terminal_and_a_second_break_put_the_draft_back(self):
+        argv, ask = sys.argv, s.ask_at_terminal
+        self.addCleanup(lambda: (setattr(sys, "argv", argv), setattr(s, "ask_at_terminal", ask)))
+        sys.argv, s.ask_at_terminal = ["sign-release.py", "v0.15.0"], lambda _q: "0.15.0"
+        # Ignored by the test itself: without the script's own handler nothing would end the release.
+        for n, own in ((signal.SIGHUP, signal.SIG_IGN), (signal.SIGTERM, signal.SIG_IGN), (signal.SIGINT, signal.default_int_handler)):
+            self.addCleanup(signal.signal, n, signal.signal(n, own))
+        for first in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            with self.subTest(first):
+                self.setUp()
+                built = self.assets[NAME]
+
+                def gh(*a):
+                    out = self.gh(*a)
+                    if a[2] == "upload" and len(self.done) == 1:
+                        terminal.closed_by_owner = True
+                        signal.raise_signal(first)
+                    if a[2] == "delete-asset":
+                        for again in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                            signal.raise_signal(again)
+                        # The real `gh` starts with what this script ignores.
+                        child = subprocess.run(["sh", "-c", "kill -INT $$; kill -HUP $$; echo alive"], capture_output=True, text=True)
+                        self.assertEqual(child.stdout, "alive\n")
+                    return out
+                s.run, terminal = gh, Terminal()
+                with contextlib.redirect_stdout(terminal), self.assertRaises(KeyboardInterrupt):
+                    s.main()
+                self.assertFalse(self.signed_left())
+                self.assertEqual(self.assets[NAME], built)
+        self.assertEqual(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_the_trial_claims_no_more_than_it_knows(self):
+        argv = sys.argv
+        self.addCleanup(setattr, sys, "argv", argv)
+        sys.argv = ["sign-release.py", "try"]
+        for n in (signal.SIGHUP, signal.SIGTERM):
+            self.addCleanup(signal.signal, n, signal.getsignal(n))
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            s.main()
+        self.assertRegex(said.getvalue(), "Signing works here, if 1Password asked you exactly twice just now. If not, stop")
+
+    def test_an_interrupted_script_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as silent:
+            silent.bind(f"{tmp}/a")
+            silent.listen()
+            script = subprocess.Popen(
+                [sys.executable, "-I", HERE / "sign-release.py", "key"],
+                env={**os.environ, "KEEPER_SIGN_AGENT": f"{tmp}/a"}, stderr=subprocess.PIPE, text=True)
+            with silent.accept()[0]:
+                script.send_signal(signal.SIGTERM)
+                self.assertEqual((script.communicate(timeout=20)[1], script.returncode), ("STOP: interrupted\n", 1))
 
     def test_a_draft_changed_before_the_yes_is_not_even_signed(self):
         def answer(_q):
@@ -553,10 +835,20 @@ class Release(WithAgent):
         self.last = self.signed_last(s.old_signer(self.secret, "pw", *old), old, commit="")
         self.go()
         self.assertIn(f"NEW KEY  from this release on they check with {s.fingerprint(self.public)}", self.asked[0])
+        self.assertIn("the old one, which installed apps know", self.asked[0])
         self.assertNotIn("exactly twice", self.asked[0])
         text = self.assets[f"{NAME}.sig"].decode()
         self.assertEqual(s.signed_comment(text, [old])[0], old)
         self.assertEqual([c[3] for c in self.calls if c[0] == "op"], [f"{s.OLD_KEY}/credential", f"{s.OLD_KEY}/password"])
+        # A Python without scrypt could not open it: said before anybody is asked.
+        self.draft, self.asked, scrypt = True, [], hashlib.scrypt
+        try:
+            del hashlib.scrypt
+            with self.assertRaisesRegex(s.Stop, "no scrypt"):
+                self.go()
+        finally:
+            hashlib.scrypt = scrypt
+        self.assertEqual(self.asked, [])
         # The next one is signed by the agent, though the old key is still known.
         self.confs[LAST] = ("0.15.0", self.mine)
         self.assertEqual(s.read_public(self.mine)[1], self.public)

@@ -35,6 +35,7 @@ Only Python's standard library, `gh` signed in as the owner, and for the key bef
 
 import argparse
 import base64
+import contextlib
 import datetime
 import gzip
 import hashlib
@@ -61,6 +62,10 @@ OLD_PUBLIC = (
 # The last release from the time of that key. Only the new key says what the owner has seen, so changes
 # are counted from here until a release is signed with it.
 OLD_LAST = "ba95900320f358f8f6269e820a492452bbd9caad"  # v0.14.3
+# GitHub may need a moment to tell what it has just done: seconds between two looks.
+AGAIN = 3
+# Seconds after which a question to GitHub has failed, and a file on its way or a question to the owner.
+SHORT, LONG = 120, 1800
 # Faster than this no person has answered a question.
 QUICK = 0.4
 REPO = os.environ.get("KEEPER_RELEASE_REPO", "tgorka/keeper")
@@ -82,13 +87,19 @@ class Stop(Exception):
     pass
 
 
+# What a question to GitHub can end in.
+NO_ANSWER = (Stop, OSError, ValueError, LookupError, TypeError)
+
+
 def plain(text):
     """Nothing from outside may move the cursor, hide a line or turn it round."""
     return "".join(c if c == "\n" or c.isprintable() else "?" for c in str(text))
 
 
 def say(text=""):
-    print(plain(text), flush=True)
+    # A terminal that was closed must not end the work that puts a draft back.
+    with contextlib.suppress(OSError):
+        print(plain(text), flush=True)
 
 
 # ── Ed25519 (RFC 8032), to check every signature here before it goes anywhere ──────────
@@ -324,7 +335,11 @@ def signature(sign, kid, public, digest, comment):
 
 
 def run(*args):
-    r = subprocess.run(args, capture_output=True, text=True, check=False)
+    limit = SHORT if args[0] == "gh" and not {"upload", "download"} & {*args} else LONG
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, check=False, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"{args[0]} {args[1]}: no end within {limit} seconds") from None
     if r.returncode:
         raise Stop(f"{args[0]} {args[1]}: {r.stderr.strip()[-300:]}")
     return r.stdout
@@ -464,10 +479,10 @@ def release(tag, ask):
     agent = Agent()
     mine = agent.named(KEY_NAME)
     mine = (key_id(mine), mine)
-    draft = json.loads(run("gh", "release", "view", tag, "--repo", REPO, "--json", "isDraft,assets"))
-    if not draft["isDraft"]:
-        raise Stop(f"{tag} is published already")
-    there = [a["name"] for a in draft["assets"]]
+    there = draft(tag)
+    # Said first: whatever stops this start, they lie there.
+    if left := sorted(there.keys() & {f"{name}.sig", "latest.json"}):
+        say(f"LEFT in the draft, signed in an earlier start: {', '.join(left)}. If this one does not publish, delete them at GitHub.")
     if name not in there:
         raise Stop(f"the draft has no {name}: scripts/release-macos.sh {tag} puts it there")
     commit = api(f"commits/{tag}")
@@ -489,6 +504,7 @@ def release(tag, ask):
         raise Stop("this Python cannot open the old key (no scrypt). Use Linux, or another Python")
 
     with tempfile.TemporaryDirectory(prefix="keeper-sign-") as tmp, tempfile.TemporaryDirectory() as scratch:
+        say(f"Fetching the draft of {tag}, some hundred megabytes ...")
         run("gh", "release", "download", tag, "--repo", REPO, "--dir", tmp)
         sums = {f.name: digests(f) for f in sorted(pathlib.Path(tmp).iterdir())}
         when = datetime.datetime.fromisoformat(commit["commit"]["committer"]["date"].replace("Z", "+00:00"))
@@ -521,6 +537,7 @@ def release(tag, ask):
         if ask(f"Type {version} to sign and publish it: ") != version:
             raise Stop("nothing was signed")
 
+        say("Fetching it once more, to see that it is the same ...")
         unchanged(tag, sums, scratch)
         sign = asked(agent.signer(mine[1])) if key == mine else old_key(key)
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -540,43 +557,120 @@ def release(tag, ask):
         sig, latest = pathlib.Path(scratch, f"{name}.sig"), pathlib.Path(scratch, "latest.json")
         sig.write_text(text)
         latest.write_text(json.dumps(manifest, indent=2) + "\n")
+        whole = {**sums, name: ready, sig.name: digests(sig), latest.name: digests(latest)}
+        approved = False
+        draft(tag)
         try:
+            say("Signed. Uploading, then fetching it once more ...")
             run("gh", "release", "upload", tag, "--repo", REPO, str(new), str(sig), str(latest), "--clobber")
-            whole = {**sums, name: ready, sig.name: digests(sig), latest.name: digests(latest)}
             unchanged(tag, whole, scratch)
-        except BaseException:
-            put_back(tag, pathlib.Path(tmp, name), (sig.name, latest.name))
-            raise
-        try:
+            if api(f"commits/{tag}")["sha"] != sha:
+                raise Stop(f"{tag} was moved to another commit while you were looking")
+            # What lies there now is what the owner said yes to. From here on nothing is taken back:
+            # it may be public at any moment, and a public release must not lose a file.
+            approved = True
             run("gh", "release", "edit", tag, "--repo", REPO, "--draft=false", "--latest")
+            published(tag, whole)
         except BaseException:
-            say(f"Whether it is published is not known. Look: https://github.com/{REPO}/releases")
+            if approved:
+                say(f"It may be public already. Look: https://github.com/{REPO}/releases. If it is a draft still, start again.")
+            else:
+                put_back(tag, pathlib.Path(tmp, name), whole, (sig.name, latest.name))
             raise
-    say(f"published: https://github.com/{REPO}/releases/tag/{tag}")
 
 
-def put_back(tag, built, signed):
+def releases(tag):
+    """[(is it a draft, {file: its sha256, or "" when GitHub tells none})]: one tag can have two."""
+    return [
+        (r["draft"], {a["name"]: (a.get("digest") or "").removeprefix("sha256:") for a in r["assets"] if a["state"] == "uploaded"})
+        for r in api("releases?per_page=100")
+        if r["tag_name"] == tag
+    ]
+
+
+def draft(tag):
+    """The files of the one draft of this tag."""
+    found = releases(tag)
+    if len(found) != 1:
+        raise Stop(f"GitHub has {len(found)} releases of {tag}, not one draft")
+    if not found[0][0]:
+        raise Stop(f"{tag} is published already")
+    return found[0][1]
+
+
+def differences(files, whole):
+    """What GitHub holds against what the owner looked at."""
+    return (
+        [f"{n} is missing" for n in sorted(whole.keys() - files)]
+        + [f"{n} is new" for n in sorted(files.keys() - whole)]
+        + [f"{n} is another one" for n in sorted(files.keys() & whole) if files[n] not in ("", whole[n][0])]
+    )
+
+
+def published(tag, whole):
+    """GitHub took it. Does it show what the owner looked at? It may need a moment for that."""
+    for again in (AGAIN, AGAIN, 0):
+        try:
+            public = next((files for is_draft, files in releases(tag) if not is_draft), None)
+            wrong = "GitHub accepted it, but shows a draft still" if public is None else "; ".join(differences(public, whole))
+        except NO_ANSWER as e:
+            wrong = f"GitHub accepted it, but does not show it: {e}"
+        if not wrong:
+            say(f"published: https://github.com/{REPO}/releases/tag/{tag}")
+            if unknown := sorted(n for n, digest in public.items() if not digest):
+                say(f"GitHub tells no checksum of {', '.join(unknown)}: not compared after publishing.")
+            return
+        time.sleep(again)
+    raise Stop(wrong if wrong.startswith("GitHub") else f"IT IS PUBLIC, and not what you looked at: {wrong}")
+
+
+def put_back(tag, built, whole, signed):
     """A signed draft that nobody looked at whole must not lie there for somebody to publish. And `gh`
     deletes a file before it uploads the new one, so a broken upload can have taken the built one."""
+    url, name = f"https://github.com/{REPO}/releases", built.name
 
-    def tried(*args):
-        try:
-            return run("gh", "release", *args)
-        except (Stop, OSError, KeyboardInterrupt):
-            return None
+    def look():
+        for again in (AGAIN, AGAIN, 0):
+            try:
+                return releases(tag)
+            except NO_ANSWER:
+                time.sleep(again)
+        return []
 
-    for f in signed:
-        tried("delete-asset", tag, f, "--repo", REPO, "--yes")
-    back = tried("upload", tag, "--repo", REPO, str(built), "--clobber")
-    there = tried("view", tag, "--repo", REPO, "--json", "assets")
-    if there is None:
-        say(f"What the draft holds now is not known. Look: https://github.com/{REPO}/releases")
-        return
-    left = sorted({a["name"] for a in json.loads(there)["assets"]} & set(signed))
-    if left:
-        say(f"LEFT in the draft, signed: {', '.join(left)}. Delete them at GitHub before anything else.")
-    if back is None:
-        say(f"The app may be gone from the draft. If so: scripts/release-macos.sh {tag}, then start again.")
+    def change(*args, unless=lambda files: False):
+        # Each time anew: somebody can publish it between two steps.
+        now = look()
+        if now and all(is_draft and not unless(files) for is_draft, files in now):
+            with contextlib.suppress(*NO_ANSWER):
+                run("gh", "release", *args)
+
+    # One more Ctrl-C or a closing terminal must not end this half way; `gh` inherits those two.
+    before = [(n, signal.signal(n, signal.SIG_IGN)) for n in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)]
+    try:
+        say(f"Putting the draft back. If this does not end and it is a draft still, delete {' and '.join(signed)} there: {url}")
+        for f in signed:
+            change("delete-asset", tag, f, "--repo", REPO, "--yes")
+        # Only into a gap, or over what this script has put there: a newer build stays.
+        change("upload", tag, "--repo", REPO, str(built), "--clobber", unless=lambda files: files.get(name) not in (None, whole[name][0]))
+        now = look()
+        if not now:
+            say(f"What GitHub holds now is not known. Look: if it is a draft, delete {' and '.join(signed)} there: {url}")
+        if len(now) > 1:
+            say(f"GitHub has {len(now)} releases of {tag}. Delete the one that is not yours, then start again: {url}")
+        for is_draft, files in now:
+            if not is_draft:
+                say(f"IT IS PUBLIC, though something went wrong. Look at once: {url}/tag/{tag}")
+                say("  " + ("; ".join(differences(files, whole)) or "its files are those you looked at"))
+                continue
+            if left := sorted(files.keys() & {*signed}):
+                say(f"LEFT in the draft, signed: {', '.join(left)}. Delete them at GitHub before anything else.")
+            if name in files and files[name] not in (digests(built)[0], whole[name][0]):
+                say("The app in the draft is not known to be the one you looked at. It stays there; the next start shows it.")
+            elif name not in files and len(now) == 1:
+                say(f"The app is gone from the draft: scripts/release-macos.sh {tag}, then start again.")
+    finally:
+        for n, handler in before:
+            signal.signal(n, handler)
 
 
 def unchanged(tag, sums, scratch):
@@ -587,7 +681,7 @@ def unchanged(tag, sums, scratch):
     changed = sorted(n for n in {*now, *sums} if now.get(n) != sums.get(n))
     if changed:
         raise Stop(
-            f"the draft changed while you were looking: {', '.join(changed)}. It is not published. "
+            f"the draft changed while you were looking: {', '.join(changed)}. "
             "If that is a file the Linux build brings later, start again; if you do not know it, ask"
         )
 
@@ -600,8 +694,8 @@ def asked(sign):
         done = sign(message)
         if time.monotonic() - start < QUICK:
             raise Stop(
-                "1Password signed faster than a person can answer, so it did not ask you. Set Settings, Developer, SSH agent, "
-                "'Ask for approval' to every time, lock 1Password once, and start again. Nothing was uploaded"
+                "1Password signed faster than a person can answer, so it did not ask you for this signature. "
+                "Set Settings, Developer, SSH agent, 'Ask for approval' to every time, lock 1Password once, and start again. Nothing was uploaded"
             )
         return done
 
@@ -635,7 +729,8 @@ def main():
         if what == "try":
             digest = hashlib.blake2b(b"keeper: a trial, no release", digest_size=64).digest()
             signature(asked(agent.signer(public)), key_id(public), public, digest, "a trial")
-            say("Signing works here: 1Password asked twice, and the signature fits. Nothing was uploaded.")
+            # Who was asked, and how often, only the owner has seen.
+            say("Signing works here, if 1Password asked you exactly twice just now. If not, stop. Nothing was uploaded.")
         else:
             say("Its public half, for plugins.updater.pubkey (no secret):")
             say(public_line(public))
@@ -647,7 +742,7 @@ if __name__ == "__main__":
     try:
         main()
     except (Stop, KeyboardInterrupt, EOFError) as e:
-        print(plain(f"STOP: {e or 'interrupted'}"), file=sys.stderr)
+        print(plain(f"STOP: {str(e) or 'interrupted'}"), file=sys.stderr)
         sys.exit(1)
     except (OSError, ValueError, LookupError, tarfile.TarError, zlib.error) as e:
         print(plain(f"STOP: {type(e).__name__}: {e}"), file=sys.stderr)
