@@ -44,6 +44,8 @@ export interface PageHeaderProps {
   readonly people: readonly Person[];
   readonly menu: PageMenu | null;
   onShelf?(): void;
+  /** `onShelf` leads to the river map. */
+  readonly fromRiver?: boolean;
   onMenu(menu: PageMenu, button: HTMLElement): void;
   onUndo(): void;
   onRedo(): void;
@@ -84,8 +86,13 @@ export function PageHeader(props: PageHeaderProps) {
       )}
     >
       {props.onShelf !== undefined && (
-        <ChromeButton label="Shelf" className="shrink-0" onClick={props.onShelf}>
-          <Icon name="shelf" />
+        <ChromeButton
+          label={props.fromRiver ? "Back to the river" : "Shelf"}
+          className="shrink-0"
+          onClick={props.onShelf}
+        >
+          <Icon name={props.fromRiver ? "back" : "shelf"} />
+          {props.fromRiver && "River"}
         </ChromeButton>
       )}
       {room === "wide" && notebookName !== null && (

@@ -209,6 +209,8 @@ it("over a tablet's map Android's Back leads to the map, and a new page stays ov
   act(() => view.getState().setView("journey" as never));
   act(() => book.getState().openOverMap({ ...TARGET, entryId: "p1", title: "One" }));
   expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Back to the river" })).toHaveTextContent("River");
+  expect(screen.queryByRole("button", { name: "Shelf" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "More" }));
   fireEvent.click(await screen.findByRole("button", { name: "New page" }));
   await waitFor(() => expect(book.getState().page?.title).toBe("Untitled 1"));

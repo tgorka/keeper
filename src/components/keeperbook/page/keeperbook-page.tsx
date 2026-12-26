@@ -130,6 +130,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
+  /** `onClose` leads to the river map, and not to the shelf. */
+  readonly fromRiver?: boolean;
   /** Makes another page in this one's notebook. Absent where nobody may write in that, or the page lies in none. */
   onNewPage?(next: NextPage): void | Promise<void>;
   /** It is only shown: it has no tools, no paper to choose and no name to give. One that may only be read has them, disabled. */
@@ -1179,6 +1181,7 @@ function OpenPage(props: KeeperbookPageProps) {
               people={people}
               menu={menu}
               onShelf={onClose === undefined ? undefined : close}
+              fromRiver={props.fromRiver}
               onMenu={openMenu}
               onUndo={() => undo(true)}
               onRedo={() => undo(false)}

@@ -117,6 +117,8 @@ import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
 import { useHiddenViews } from "@/lib/stores/home";
 import { pageOverMap as isOverMap, keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { setMapBarSlot } from "@/lib/stores/map-bar";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore, useSearchSurfaceStore } from "@/lib/stores/search-surface";
@@ -310,6 +312,7 @@ export function PhoneShell() {
   const detailOpen = useDetailStore((s) => s.open);
   const toggleDetail = useDetailStore((s) => s.toggleDetail);
   const reducedMotion = useReducedMotion();
+  const tablet = usePlatformStore((s) => s.tablet);
 
   // Keyboard avoidance (Story 13.5, UX-DR25): only the phone tier drives the
   // `--kb-inset` var — the visualViewport listener never runs on desktop/tablet,
@@ -1116,7 +1119,11 @@ export function PhoneShell() {
                 backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : rootTitle}
                 onBack={onBack}
                 backRef={surfaceBack1Ref}
-              />
+              >
+                {tablet && shownSurface === "river" && (
+                  <div ref={setMapBarSlot} className="ml-auto flex shrink-0" />
+                )}
+              </PhoneBackBar>
             )}
             <div
               className={cn(
