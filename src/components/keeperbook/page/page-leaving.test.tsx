@@ -180,6 +180,33 @@ describe("leaving a page", () => {
     }
   });
 
+  it("stays, and gives up nothing, when the system's Back comes under a pen that writes", async () => {
+    const onClose = vi.fn();
+    const handle = createRef<PageHandle>();
+    render(
+      <KeeperbookPage
+        ref={handle}
+        session={fakeSession()}
+        notebookName={null}
+        onClose={onClose}
+        onNewPage={vi.fn()}
+      />,
+    );
+    press("More");
+    Object.assign(surface, { pen: true, gesture: true });
+    for (let i = 0; i < 2; i += 1) expect(handle.current?.back()).toBe(true);
+    await settle();
+    expect(surface.gesture).toBe(true);
+    expect(screen.getByRole("button", { name: "Left-handed" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    // The pen has lifted: Back is Back again.
+    Object.assign(surface, { pen: false, gesture: false });
+    act(() => void handle.current?.back());
+    expect(screen.queryByRole("button", { name: "Left-handed" })).toBeNull();
+    act(() => void handle.current?.back());
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
   it("does not wait for ever: a save that does not end is told, and leaving is still possible", async () => {
     vi.useFakeTimers();
     const { session, onClose } = open();

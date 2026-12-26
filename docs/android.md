@@ -207,6 +207,10 @@ Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.
   that begins now would show, with a number that rises: the page believes the higher one,
   and draws the wet stroke itself while the layer is off.
 
+- **Back under the pen.** The hand that holds the pen can cause Android's Back. While the pen lies on
+  the paper Back does nothing at all, and what is being written stays; after the lift it closes what
+  the page has open, then the page. Escape still gives up what is under way.
+
 ## Sign and sideload
 
 The signing keystore is the owner's and never enters this repository. Create
