@@ -37,30 +37,77 @@ pub fn tell(args: &[std::ffi::OsString]) -> Result<(), keeper_keyed::Failed> {
     untold.without_a_key(&places(args)).map(drop)
 }
 
-/// The app's data directory, and every directory an argument names, alone or
-/// behind an option's `=`.
+/// Root-directory flags whose value must be checked even when the directory
+/// itself does not exist yet (a surviving `<dir>.latch` sibling still locks it).
+const ROOT_FLAGS: [&[u8]; 3] = [b"--state", b"--data-dir", b"--data"];
+
+/// The app's data directory, every root directory named by `--state`,
+/// `--data-dir`, or `--data` (whether or not it exists yet), and any other
+/// existing directory named by an argument.
 fn places(args: &[std::ffi::OsString]) -> Vec<keeper_keyed::Device> {
     use std::os::unix::ffi::OsStrExt as _;
-    let named = args.iter().skip(1).map(|arg| {
+    let mut dirs: Vec<PathBuf> = app_data_dir().into_iter().collect();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
         let bytes = arg.as_bytes();
-        let value = bytes
+        if ROOT_FLAGS.contains(&bytes) {
+            if let Some(next) = iter.next().filter(|value| !value.is_empty()) {
+                dirs.push(PathBuf::from(next));
+            }
+            continue;
+        }
+        if let Some(at) = bytes
             .iter()
             .position(|byte| *byte == b'=')
             .filter(|_| bytes.starts_with(b"-"))
-            .map_or(bytes, |at| &bytes[at + 1..]);
-        PathBuf::from(std::ffi::OsStr::from_bytes(value))
-    });
-    app_data_dir()
-        .into_iter()
-        .chain(named.filter(|path| path.is_dir()))
+        {
+            let flag = &bytes[..at];
+            let value = &bytes[at + 1..];
+            if !value.is_empty() {
+                let path = PathBuf::from(std::ffi::OsStr::from_bytes(value));
+                if ROOT_FLAGS.contains(&flag) || path.is_dir() {
+                    dirs.push(path);
+                }
+            }
+            continue;
+        }
+        let path = PathBuf::from(arg);
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.into_iter()
         .map(|dir| keeper_keyed::Device::new(dir, &[]))
         .collect()
 }
 
+/// Non-mutating check that `path` does not lie at or under `app` once links
+/// and `..` are resolved.
+fn refuse_app_dir_beside(path: &Path, app: Option<&Path>) -> Result<(), String> {
+    if let Some(app) = app {
+        let resolve = |p: &Path| resolved(p).map_err(|e| format!("{}: {e}", p.display()));
+        if resolve(path)?.starts_with(resolve(app)?) {
+            return Err(NOT_OURS.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Non-mutating guard for `debug app-start`: refuses any directory at or under
+/// the app's data directory and any directory locked by protection, without
+/// creating directories or writing `.keeper-cli`.
+pub fn check_debug_dir(dir: &Path) -> Result<(), String> {
+    refuse_app_dir_beside(dir, app_data_dir().as_deref())?;
+    if keeper_keyed::is_dir_shut(dir) {
+        return Err(keeper_keyed::Why::Locked.sentence().to_owned());
+    }
+    Ok(())
+}
+
 /// Claim `state` for keeper-cli: create it (mode 0700) when absent, accept
 /// it when it carries the marker, refuse it when it lies in the app's data
-/// directory or holds the app's layout without a marker, and otherwise
-/// write the marker.
+/// directory, is locked by protection, or holds the app's layout without a
+/// marker, and otherwise write the marker.
 pub fn claim(state: &Path) -> Result<(), String> {
     claim_beside(state, app_data_dir().as_deref())
 }
@@ -69,11 +116,9 @@ pub fn claim(state: &Path) -> Result<(), String> {
 /// has none).
 fn claim_beside(state: &Path, app: Option<&Path>) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt as _;
-    if let Some(app) = app {
-        let resolve = |p: &Path| resolved(p).map_err(|e| format!("{}: {e}", p.display()));
-        if resolve(state)?.starts_with(resolve(app)?) {
-            return Err(NOT_OURS.to_owned());
-        }
+    refuse_app_dir_beside(state, app)?;
+    if keeper_keyed::is_dir_shut(state) {
+        return Err(keeper_keyed::Why::Locked.sentence().to_owned());
     }
     if !state.exists() {
         std::fs::DirBuilder::new()
@@ -93,25 +138,47 @@ fn claim_beside(state: &Path, app: Option<&Path>) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", marker.display()))
 }
 
-/// `path` with every symbolic link of its existing part resolved and its
-/// missing part (which holds no link) normalised by its words, so `..` or a
-/// link cannot lead a path into the app's data directory unseen. Only
-/// metadata is read; nothing is opened.
+/// `path` with every symbolic link of its existing part resolved (including
+/// dangling links) and its missing part (which holds no link) normalised by
+/// its words, so `..` or a link cannot lead a path into the app's data
+/// directory unseen. Only metadata is read; nothing is opened.
 fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    resolved_depth(path, 0)
+}
+
+fn resolved_depth(path: &Path, depth: u8) -> std::io::Result<PathBuf> {
+    if depth > 40 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many levels of symbolic links",
+        ));
+    }
     let absolute = std::path::absolute(path)?;
     let mut base = absolute.as_path();
     let mut missing = Vec::new();
     let mut out = loop {
         match base.canonicalize() {
             Ok(real) => break real,
-            Err(_) => match (base.components().next_back(), base.parent()) {
-                (Some(last), Some(parent)) => {
-                    missing.push(last);
-                    base = parent;
+            Err(_) => {
+                // Follow a dangling symlink instead of treating it as a plain
+                // missing name, so a link into a not-yet-created app dir is caught.
+                if let Ok(target) = std::fs::read_link(base) {
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        base.parent().unwrap_or(Path::new("/")).join(target)
+                    };
+                    break resolved_depth(&next, depth + 1)?;
                 }
-                // Nothing of it exists, not even the root.
-                _ => break PathBuf::new(),
-            },
+                match (base.components().next_back(), base.parent()) {
+                    (Some(last), Some(parent)) => {
+                        missing.push(last);
+                        base = parent;
+                    }
+                    // Nothing of it exists, not even the root.
+                    _ => break PathBuf::new(),
+                }
+            }
         }
     };
     for component in missing.into_iter().rev() {
@@ -130,11 +197,14 @@ fn resolved(path: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Every directory an argument names is asked about, however it is given.
+    /// Every directory an argument names is asked about, however it is given,
+    /// including absent roots passed to `--state`, `--data-dir`, or `--data`.
     #[test]
     fn a_directory_is_found_in_any_argument() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_str().expect("text");
+        let absent = dir.path().join("absent-root");
+        let absent_str = absent.to_str().expect("text");
         let args = |words: &[&str]| -> Vec<std::ffi::OsString> {
             words.iter().map(std::ffi::OsString::from).collect()
         };
@@ -143,6 +213,30 @@ mod tests {
         assert_eq!(found(&["keeper-cli", "serve", "--state", path]), 1);
         assert_eq!(
             found(&["keeper-cli", "serve", &format!("--state={path}")]),
+            1
+        );
+        assert_eq!(found(&["keeper-cli", "serve", "--state", absent_str]), 1);
+        assert_eq!(
+            found(&["keeper-cli", "serve", &format!("--state={absent_str}")]),
+            1
+        );
+        assert_eq!(
+            found(&[
+                "keeper-cli",
+                "accounts",
+                "domains",
+                "--data-dir",
+                absent_str
+            ]),
+            1
+        );
+        assert_eq!(
+            found(&[
+                "keeper-cli",
+                "debug",
+                "app-start",
+                &format!("--data={absent_str}")
+            ]),
             1
         );
         assert_eq!(found(&["keeper-cli", "files", "ls", "a=b", "--json"]), 0);
