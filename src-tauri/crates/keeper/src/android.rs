@@ -7,9 +7,10 @@
 //! plugin to ask — and on Android `run()` starts from `Rust.create()`, which
 //! the activity's `super.onCreate` triggers. So `MainActivity.onCreate`
 //! (`gen/android/app/src/main/java/dev/tgorka/keeper/MainActivity.kt`) writes
-//! the three facts keeper needs that early into the process environment with
+//! the four facts keeper needs that early into the process environment with
 //! `android.system.Os.setenv` *before* `super.onCreate`: the app's private
-//! files directory, the device class and the model. They are not secrets.
+//! files directory, the device class, the model and the device's name. They
+//! are not secrets.
 //!
 //! # The data key
 //!
@@ -39,6 +40,8 @@ const FILES_DIR_ENV: &str = "KEEPER_ANDROID_FILES_DIR";
 const DEVICE_CLASS_ENV: &str = "KEEPER_ANDROID_DEVICE_CLASS";
 /// `Build.MODEL`.
 const MODEL_ENV: &str = "KEEPER_ANDROID_MODEL";
+/// `Settings.Global.DEVICE_NAME`: what the person called the device in Android.
+const NAME_ENV: &str = "KEEPER_ANDROID_DEVICE_NAME";
 
 /// The data directory: the app's private files directory, which Android
 /// removes with the app and which the manifest keeps out of every backup and
@@ -64,6 +67,12 @@ pub fn device_model() -> String {
         .ok()
         .filter(|model| !model.trim().is_empty())
         .unwrap_or_else(|| "android".to_owned())
+}
+
+/// What Android calls this device ([`keeper_core::device_name::android_name`]).
+pub fn device_name() -> String {
+    let given = std::env::var(NAME_ENV).ok();
+    keeper_core::device_name::android_name(given.as_deref(), &device_model())
 }
 
 /// The registered `KeystorePlugin`, set once by [`keystore_plugin`]'s setup.

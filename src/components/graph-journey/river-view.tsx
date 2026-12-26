@@ -126,7 +126,7 @@ import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from ".
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
 import { maybeNotebook } from "./page-parts";
-import { Pager } from "./pager";
+import { Pager, pagerPlace } from "./pager";
 import type {
   Opened,
   Pin,
@@ -1483,10 +1483,7 @@ function JourneyMap(
                       top: writing.side.top + writing.side.height + 6,
                     }
                   : bankMetrics !== null && size.width > 630
-                    ? {
-                        top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
-                        left: (bankMetrics.left + bankMetrics.right) / 2,
-                      }
+                    ? pagerPlace(bankMetrics, size, bottomReserve)
                     : undefined
               }
             >
@@ -1871,10 +1868,11 @@ export default function RiverView({
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
+  const covered = shell?.useCovered?.() === true;
   const ambience = useAmbience(
     frame === null ? null : landscapeFor(depth),
     frame?.focus ?? null,
-    search.unfolded || contextMenu !== null || modalOpen,
+    search.unfolded || contextMenu !== null || modalOpen || covered,
   );
   // A mistake in a query is said in the panel while that is open, and stands on no stone.
   const answered =
@@ -1891,7 +1889,7 @@ export default function RiverView({
     hidden: shown.hidden,
     searches: kept,
     tick: river.tick,
-    active: frame !== null,
+    active: frame !== null && !covered,
   });
   /** The kept search whose answer stands. */
   const keptHere = answered === null ? null : keptOf(kept, askedFor(answered));
@@ -3780,7 +3778,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, the menu key, and I / Esc. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (modalOpen || file.owns(event.nativeEvent)) return;
+    if (covered || modalOpen || file.owns(event.nativeEvent)) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -3831,7 +3829,8 @@ export default function RiverView({
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
     const { target } = event;
-    if (modalOpen || (target !== document.body && target !== document.documentElement)) return;
+    if (covered || modalOpen) return;
+    if (target !== document.body && target !== document.documentElement) return;
     if (file.owns(event)) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
     const key = placeKey(event);

@@ -128,7 +128,8 @@ export function forgetSentence(name: string): string {
  * second sentence is absent when every count is (AD-27).
  */
 export function accountSyncLine(vm: OrgAccountVm): string {
-  const synced = "Your settings sync with this account.";
+  // Without that server none of them can come, and the status above says so.
+  const synced = vm.needsServer ? "" : "Your settings sync with this account.";
   const counts = [
     [vm.offers.providers.length, "model provider", "model providers"],
     [vm.offers.matrix.length, "Matrix account", "Matrix accounts"],
@@ -136,7 +137,9 @@ export function accountSyncLine(vm: OrgAccountVm): string {
   const offered = counts
     .filter(([n]) => n > 0)
     .map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
-  return offered.length === 0 ? synced : `${synced} On your other devices: ${offered.join(", ")}.`;
+  return offered.length === 0
+    ? synced
+    : `${synced} On your other devices: ${offered.join(", ")}.`.trimStart();
 }
 
 export function AccountSection({ open }: { open: boolean }) {
@@ -398,9 +401,10 @@ function ConfiguredAccount({ vm }: { vm: OrgAccountVm }) {
       )}
       {/* Only where settings do travel: a blocked directory or a dead grant is
           exactly when they do not, and the status above says so. */}
-      {(vm.state === "ready" || vm.state === "syncing" || vm.state === "offline") && (
-        <p className="text-muted-foreground">{accountSyncLine(vm)}</p>
-      )}
+      {(vm.state === "ready" || vm.state === "syncing" || vm.state === "offline") &&
+        accountSyncLine(vm) !== "" && (
+          <p className="text-muted-foreground">{accountSyncLine(vm)}</p>
+        )}
       <Faults faults={vm.faults} />
       {vm.signInLink !== undefined && <SignInLink link={vm.signInLink} />}
       {error !== null && (

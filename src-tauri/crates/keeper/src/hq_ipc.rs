@@ -626,6 +626,30 @@ pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError>
     Ok(Relayed::Here(status))
 }
 
+/// Set the agents server a setup link named, unless this device has one by now
+/// (it may have got one while the setup's sheet was open). Whether it was set.
+pub(crate) async fn server_offered(
+    server: &keeper_ports::server::ServerUrl,
+) -> Result<bool, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let args = serde_json::json!({"url": server.as_str()});
+        let set: bool = crate::relay::call_as("hq_server_offer", args).await?;
+        if set {
+            keep_here("agents.server_url", |dir| {
+                keeper_core::registry::set_agents_server_url(dir, Some(server))
+                    .map_err(|error| error.to_string())
+            });
+        }
+        return Ok(set);
+    }
+    let set = hq()?.offer_server(server).await.map_err(error)?;
+    if set {
+        mirror_server_url();
+    }
+    Ok(set)
+}
+
 /// `agents.server_url` may have changed: `keeperd`'s mirror follows when
 /// this is its window (KD/AD-18, story E02 S3, E02-REQ-31).
 fn mirror_server_url() {

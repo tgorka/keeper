@@ -5,10 +5,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parsePage } from "../format";
 import { type FakeDrive, TARGET } from "./fake-drive";
-import type { FollowLink } from "./link";
+import { type FollowLink, type Link, OFFLINE_AFTER_MS } from "./link";
 import { pageFiles } from "./page-files";
 import { band, page, pid, stroke, words } from "./page-fixture";
 import { LIVE_MAX_BYTES, TIMES } from "./page-session";
+import { lampWords } from "./sentences";
 import { Device, pass, type Window, write } from "./windows";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -103,6 +104,48 @@ describe("this device", () => {
     await pass(3000);
     expect(onDrive()).toContain(stroke("s2"));
     expect(again.state.save).toBe("saved");
+  });
+
+  it("says that it is saved here, and never offline, while the drive is still being read", async () => {
+    // The core has no answer for the page either: its own words for that are the ones of a lost connection.
+    drive.offline = true;
+    let tell: (linked: Link) => void = () => {};
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell("reading");
+      return () => {};
+    };
+    const session = await window.open("p1", { follow });
+    write(session, "s2");
+    await pass(20_000);
+    expect(session.state).toMatchObject({ save: "offline", waits: true, notice: null });
+    expect(lampWords(session.state)).toBe("Saved on this device");
+    // Now the server is silent, and then it answers again.
+    tell(false);
+    await pass(OFFLINE_AFTER_MS + 100);
+    expect(lampWords(session.state)).toBe("Offline · Saved on this device");
+    tell("reading");
+    expect(lampWords(session.state)).toBe("Saved on this device");
+    drive.back();
+    tell(true);
+    await pass(5_000);
+    expect(session.state.save).toBe("saved");
+    expect(liveText() + onDrive()).toContain(stroke("s2"));
+  });
+
+  it("does not say that it saves for as long as no server is asked", async () => {
+    drive.knowsLive = false;
+    const session = await window.open("p1", {
+      follow: (told) => {
+        told(() => "apart");
+        return () => {};
+      },
+    });
+    await pass(100);
+    drive.offline = true;
+    write(session, "s2");
+    await pass(4_000);
+    expect(lampWords(session.state)).toBe("Saved on this device");
   });
 
   it("says nothing of a start or of a moment without the link, and offline once that lasts", async () => {

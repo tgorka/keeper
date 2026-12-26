@@ -17,6 +17,7 @@ import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
 import { inkColor } from "@/lib/keeperbook/page-style";
+import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type {
   PageView,
@@ -129,6 +130,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
+  /** `onClose` leads to the river map, and not to the shelf. */
+  readonly fromRiver?: boolean;
   /** Makes another page in this one's notebook. Absent where nobody may write in that, or the page lies in none. */
   onNewPage?(next: NextPage): void | Promise<void>;
   /** It is only shown: it has no tools, no paper to choose and no name to give. One that may only be read has them, disabled. */
@@ -687,6 +690,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<NoticeAction>>(new Set());
   const { save: saveState } = state;
+  const hereWords = saveState === "offline" ? lampWords(state) : null;
   // What the session has to tell comes first; the page's own waits behind it.
   const said = pageNotice(state);
   const told =
@@ -706,8 +710,8 @@ function OpenPage(props: KeeperbookPageProps) {
       : { ...found, actions: found.actions.filter(can) };
 
   useEffect(() => {
-    if (saveState === "offline") say("Offline · Saved on this device");
-  }, [saveState, say]);
+    if (hereWords !== null) say(hereWords);
+  }, [hereWords, say]);
 
   /** Runs what a button promises; when it fails, the page says so and stays as it is. */
   const attempt = async (work: () => void | Promise<void>) => {
@@ -1177,6 +1181,7 @@ function OpenPage(props: KeeperbookPageProps) {
               people={people}
               menu={menu}
               onShelf={onClose === undefined ? undefined : close}
+              fromRiver={props.fromRiver}
               onMenu={openMenu}
               onUndo={() => undo(true)}
               onRedo={() => undo(false)}
