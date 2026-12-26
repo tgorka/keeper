@@ -9,7 +9,7 @@
  */
 import type {
   CompanionInsideLeave,
-  CompanionInsidePlace,
+  CompanionInsideRect,
   CompanionInsideVm,
   CompanionTarget,
 } from "@/lib/ipc/companion-inside";
@@ -24,7 +24,7 @@ export interface InsideFake {
   calls: { command: string; input: unknown }[];
   /** How often the client's page was loaded: going to the map and back adds none. */
   loads(): number;
-  place(): CompanionInsidePlace | null;
+  place(): CompanionInsideRect | null;
   focused(): boolean;
   say(change: Partial<CompanionInsideVm>): void;
   leave(leave?: Partial<CompanionInsideLeave>): void;
@@ -49,7 +49,7 @@ export function insideFake(
     threadId: null,
     environmentId: null,
   };
-  let place: CompanionInsidePlace | null = null;
+  let place: CompanionInsideRect | null = null;
   let focused = false;
   let loads = 0;
   const calls: InsideFake["calls"] = [];
@@ -96,7 +96,7 @@ export function insideFake(
         return true;
       }),
       companion_inside_place: on("place", (input) => {
-        place = input as unknown as CompanionInsidePlace;
+        place = input as unknown as CompanionInsideRect;
         if (!place.shown) focused = false;
         emit("fixture://placed", null);
         return null;

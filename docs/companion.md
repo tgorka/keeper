@@ -40,6 +40,37 @@ below switches the usage counts off.
 The window from the map starts with T3 Code's list of threads folded, so a conversation's details (lineage, servers,
 git) stand docked beside it; what you fold or unfold there stays.
 
+## In keeper's window, or in its own
+
+On Linux T3 Code's client can stand **inside keeper's window** (D-119). keeper lays T3 Code's own page over a rectangle of its own and draws
+nothing on it; a page of keeper's never learns its address, a code or a title from it. Where keeper cannot do that (a Mac, for now) the
+separate window opens as before.
+
+- **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
+  the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other place. What
+  you chose last is what a plain press does next.
+- **Beside it** stands the list of conversations: new, search over titles, projects, groups and tags on every shelf, who needs you, who
+  works, pinned, the projects with T3 Code's groups, machines, workflows, saved, settled and archived. A right click, or Shift+F10 on a
+  line, opens all about one: open, pin, snooze, settle, archive, save. Settle and Archive can be undone for 8 seconds.
+  **What an agent asks you is answered in the conversation alone**, never in the list.
+- **Shrink to map** (Shift+F11) goes back to exactly where you were, the map or another view. The agents work on, and the conversation,
+  its scroll and its draft stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
+- **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
+- **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.
+- The list is this device's. Conversations of machines you linked in T3 Code are in T3 Code's own list.
+
+| Key | |
+| --- | --- |
+| F6, Shift+F6 | From the menu to the list, into T3 Code, and round again; back |
+| Shift+F11 | Shrink to map, and back to the conversation |
+| Alt+B | Show or fold the list |
+| Alt+T, Alt+/, Alt+J | New conversation, search, who needs you |
+| Alt+O | Separate window |
+| Arrows, Home, End, Enter | Through the list; Right and Left open and fold; Enter opens and leaves the keyboard in the list |
+| Shift+F10, Escape | All about a line; one step back in the list |
+
+While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
+
 ## You already have T3 Code
 
 Then there is nothing to install. keeper finds a T3 Code server that runs on this

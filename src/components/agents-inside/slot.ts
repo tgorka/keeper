@@ -5,14 +5,14 @@
  */
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
-import { type CompanionInsidePlace, companionInsidePlace } from "@/lib/ipc/companion-inside";
+import { type CompanionInsideRect, companionInsidePlace } from "@/lib/ipc/companion-inside";
 import { covered, floating } from "./covers";
 
-type Say = (place: CompanionInsidePlace) => Promise<void>;
+type Say = (place: CompanionInsideRect) => Promise<void>;
 
 /** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
-export function inTurn(say: Say): (place: CompanionInsidePlace) => void {
-  let next: CompanionInsidePlace | null = null;
+export function inTurn(say: Say): (place: CompanionInsideRect) => void {
+  let next: CompanionInsideRect | null = null;
   let saying = false;
   const run = async () => {
     saying = true;
@@ -35,7 +35,7 @@ export function inTurn(say: Say): (place: CompanionInsidePlace) => void {
 
 const HUNDREDTH = 100;
 const px = (value: number) => Math.round(value * HUNDREDTH) / HUNDREDTH;
-const same = (a: CompanionInsidePlace | null, b: CompanionInsidePlace) =>
+const same = (a: CompanionInsideRect | null, b: CompanionInsideRect) =>
   a !== null &&
   a.x === b.x &&
   a.y === b.y &&
@@ -53,14 +53,14 @@ export interface SlotFollower {
 /** Follow `slot`; `onPlace` hears each place as it is said. */
 export function followSlot(
   slot: HTMLElement,
-  say: (place: CompanionInsidePlace) => void,
-  onPlace: (place: CompanionInsidePlace) => void = () => {},
+  say: (place: CompanionInsideRect) => void,
+  onPlace: (place: CompanionInsideRect) => void = () => {},
 ): SlotFollower {
   const root = document.getElementById("root") ?? slot.closest("body > *");
   let wanted = false;
-  let last: CompanionInsidePlace | null = null;
+  let last: CompanionInsideRect | null = null;
   let frame = 0;
-  const tell = (place: CompanionInsidePlace) => {
+  const tell = (place: CompanionInsideRect) => {
     if (same(last, place)) return;
     last = place;
     say(place);

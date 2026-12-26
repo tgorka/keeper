@@ -5,7 +5,7 @@
  * where the companion can stand in this window, and while it is switched on.
  */
 import { Bot, ChevronRight } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
@@ -45,6 +45,11 @@ export function CompanionEntry({ collapsed }: { collapsed: boolean }) {
   );
   const current = usePrimaryView() === COMPANION_VIEW;
   const { folded, narrow } = useListFolded();
+  // A low window scrolls the rail: the way back to the list is in sight there, too.
+  const line = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (current) line.current?.scrollIntoView({ block: "nearest" });
+  }, [current]);
   if (!here || on !== true) return null;
 
   const count = connected ? needs : 0;
@@ -73,7 +78,7 @@ export function CompanionEntry({ collapsed }: { collapsed: boolean }) {
     </span>
   );
   return (
-    <li>
+    <li ref={line}>
       <IconHint label={hint} side="right">
         <Button
           type="button"

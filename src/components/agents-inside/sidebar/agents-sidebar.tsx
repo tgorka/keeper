@@ -177,6 +177,7 @@ function Quick({
   hint,
   className,
   current,
+  off = false,
   onPress,
 }: {
   id: string;
@@ -186,6 +187,8 @@ function Quick({
   hint?: string;
   className?: string;
   current?: boolean;
+  /** Nothing comes of it while T3 Code does not answer. */
+  off?: boolean;
   onPress(): void;
 }) {
   return (
@@ -194,8 +197,16 @@ function Quick({
       data-item={id}
       aria-current={current ? "true" : undefined}
       aria-label={count == null ? label : `${label}, ${count.toLocaleString()}`}
-      className={cn(ROW, "h-8", current && "bg-secondary font-semibold", className)}
-      onClick={onPress}
+      aria-disabled={off || undefined}
+      className={cn(
+        ROW,
+        "h-8 aria-disabled:opacity-50",
+        current && "bg-secondary font-semibold",
+        className,
+      )}
+      onClick={() => {
+        if (!off) onPress();
+      }}
     >
       <Icon aria-hidden="true" className="size-4" />
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -444,6 +455,7 @@ export function AgentsSidebar({
   const page = useCompanion((s) => s.active);
   const current = useCompanionInside((s) => s.vm.threadId);
   const pinnedFolded = useCompanionInside((s) => s.pinnedFolded);
+  const inClient = useCompanionInside((s) => s.vm.state === "ready" && s.vm.place === "inside");
   const connected = status?.connected === true;
   // Whom they belong to is not known while keeper has no access: then none is shown.
   const private_ = status?.reason === "not_connected" || status?.reason === "revoked";
@@ -485,11 +497,15 @@ export function AgentsSidebar({
   const working = useMemo(() => workingRows(rows).length, [rows]);
   const running = workflows.vm?.runs.filter(({ endedAtMs }) => endedAtMs === null).length ?? null;
 
-  const onOpen = useCallback(
-    (row: ThreadRowVm, byKey: boolean) => open({ threadId: row.id }, { enters: !byKey }),
-    [],
-  );
   const onMore = useCallback((row: ThreadRowVm) => openPanel({ kind: "thread", id: row.id }), []);
+  // While T3 Code does not answer a line leads to what keeper has of it, and to no refusal.
+  const onOpen = useCallback(
+    (row: ThreadRowVm, byKey: boolean) => {
+      if (connected) open({ threadId: row.id }, { enters: !byKey });
+      else onMore(row);
+    },
+    [connected, onMore],
+  );
   const list = { now, current, cursor, onOpen, onMore };
 
   // A list that comes in the tree's place takes the focus along, and gives it back to the line it left.
@@ -625,6 +641,7 @@ export function AgentsSidebar({
           label="New conversation"
           hint={linuxChords() ? "Alt T" : undefined}
           className="font-semibold text-primary"
+          off={!connected}
           onPress={startNew}
         />
         <div className="mt-1.5 mb-2.5 flex h-8 items-center gap-2.5 rounded-md border border-input bg-background px-2.5 text-muted-foreground focus-within:inset-ring-2 focus-within:inset-ring-ring">
@@ -669,7 +686,7 @@ export function AgentsSidebar({
           label="Needs you"
           count={needs}
           current={panel?.kind === "needs"}
-          className={needs > 0 ? "text-held" : "text-muted-foreground"}
+          className={needs > 0 && live ? "text-held" : "text-muted-foreground"}
           onPress={() => showList({ kind: "needs" })}
         />
         <Quick
@@ -678,7 +695,7 @@ export function AgentsSidebar({
           label="Working"
           count={working}
           current={panel?.kind === "working"}
-          className={working > 0 ? "text-bridge-healthy" : "text-muted-foreground"}
+          className={working > 0 && live ? "text-bridge-healthy" : "text-muted-foreground"}
           onPress={() => showList({ kind: "working" })}
         />
       </div>
@@ -687,7 +704,8 @@ export function AgentsSidebar({
         className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 pb-1.5 [scrollbar-color:var(--input)_transparent] [scrollbar-width:thin]"
         onScroll={(event) => listStore.setState({ scroll: event.currentTarget.scrollTop })}
       >
-        {status !== null && !connected && <Say>{status.sentence}</Say>}
+        {/* Without the client in sight, what stands in its place says this. */}
+        {status !== null && !connected && inClient && <Say>{status.sentence}</Say>}
         {page !== null && !live && !private_ && (
           <Say>Last updated {formatDraftAge(page.asOfMs, now)}.</Say>
         )}

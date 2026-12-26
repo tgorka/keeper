@@ -29,7 +29,7 @@ export interface CompanionInsideVm {
 }
 
 /** In CSS pixels of this page. `shown: false` hides the view and keeps its page. */
-export interface CompanionInsidePlace {
+export interface CompanionInsideRect {
   x: number;
   y: number;
   width: number;
@@ -80,7 +80,7 @@ export async function companionInsideOpen(target: CompanionTarget = {}): Promise
   return await invoke<boolean>("companion_inside_open", { ...target });
 }
 
-export async function companionInsidePlace(place: CompanionInsidePlace): Promise<void> {
+export async function companionInsidePlace(place: CompanionInsideRect): Promise<void> {
   await invoke<void>("companion_inside_place", { ...place });
 }
 

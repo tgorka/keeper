@@ -36,7 +36,7 @@ function unwell({ on, status }: Pick<CompanionState, "on" | "status">): SlotSays
     case "revoked":
       return {
         title: "Your access was taken back",
-        why: "keeper’s access was taken back in T3 Code. Connect again to open your conversations.",
+        why: "Connect keeper to T3 Code again to open your conversations.",
         act: SETTINGS,
       };
     case "not_connected":

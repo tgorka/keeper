@@ -25,6 +25,12 @@ nav[data-companion-menu] [data-slot="companion-count"] {
   color: var(--river-on-lantern);
   background: var(--river-lantern-pane);
 }
+/* A low window has room for the rail's buttons, not for its name (design.md, state 6). */
+@media (max-height: 785px) {
+  nav[data-companion-menu] [data-slot="fold-name"] {
+    display: none;
+  }
+}
 
 /* The painting is the same in both themes, and so is what is written on it. */
 .agents-banner {
