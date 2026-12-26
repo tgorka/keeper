@@ -298,7 +298,10 @@ pub(crate) fn run_dialog(mut context: tauri::Context<tauri::Wry>, message: &'sta
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            offer_restart(app.handle(), message);
+            // An app of nothing but this question: it holds nothing that may stay.
+            offer_restart(app.handle(), message, |_| {
+                crate::shell_mode::service_manager(true);
+            });
             Ok(())
         })
         .build(context);
@@ -337,9 +340,13 @@ pub(crate) fn run_notice(mut context: tauri::Context<tauri::Wry>, message: &'sta
 }
 
 /// Offer Restart or Quit for keeper's background service, off the main
-/// thread; either way the app then exits.
+/// thread; either way the app then exits. `restarts` sees to the restart.
 #[cfg(desktop)]
-pub(crate) fn offer_restart(app: &tauri::AppHandle, message: &'static str) {
+pub(crate) fn offer_restart(
+    app: &tauri::AppHandle,
+    message: &'static str,
+    restarts: fn(&tauri::AppHandle),
+) {
     let handle = app.clone();
     std::thread::spawn(move || {
         let restart = handle
@@ -352,7 +359,7 @@ pub(crate) fn offer_restart(app: &tauri::AppHandle, message: &'static str) {
             ))
             .blocking_show();
         if restart {
-            crate::shell_mode::service_manager(true);
+            restarts(&handle);
         }
         handle.exit(0);
     });

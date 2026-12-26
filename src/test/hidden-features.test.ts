@@ -250,7 +250,7 @@ describe("a control inside another view", () => {
     vi.mocked(client.recordingStatus).mockResolvedValue(IDLE_RECORDING_STATUS);
     hide("recording", "recordings");
     const { result } = renderHook(() => useRecordingSession());
-    await act(async () => expect(await result.current.start()).toBe(false));
+    await act(async () => expect(await result.current.start()).toBeNull());
     expect(client.recordingStart).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledTimes(1);
   });

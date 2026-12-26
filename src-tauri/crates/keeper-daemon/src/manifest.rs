@@ -1,150 +1,348 @@
 //! The store ownership manifest (KD/AD-4, story E02 S2; E02-REQ-09): which
-//! process owns each store of a data directory, `daemon` (`keeperd`, or the
-//! embedded app as the core's host) or `shell` (keeper's window), and where
-//! each module's handlers run. Moving a store is one line here plus its
-//! module, in one rung (KD/AD-15).
+//! process owns each store of the app data directory, what it can contain,
+//! how it is written and where each module's handlers run.
 //!
 //! [`violations`] is the test that holds the shell to it: shell-crate code
 //! that names a `daemon` store, or calls one of its openers, is a violation,
 //! unless [`EMBEDDED_ONLY`] allows that file the store until a named rung
 //! removes the allowance.
 
-/// Which process owns a store.
+/// The responsible process in desktop daemon mode. Embedded and phone builds host both
+/// Daemon and Shell in the app. Readers can include other processes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-    /// The core's host: `keeperd` in daemon mode, the embedded app under
-    /// `keeper.lock` otherwise.
     Daemon,
-    /// keeper's window (under `shell.lock` in daemon mode).
     Shell,
+    /// Either host may claim the same device state under its file lock.
+    DaemonAndShell,
+    CompanionWindow,
+    GraphWorker,
+    DeviceProgram,
 }
 
-/// One store of the data directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Database,
+    State,
+    Bodies,
+    Log,
+    Lock,
+    Socket,
+    Webview,
+}
+
+/// The strongest requirement of anything the store can contain. Only
+/// Rebuildable may be made anew without losing work or device state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// May hold work the server does not have, including local-only work.
+    Unsent,
+    /// No pending work, but the exact local state cannot be reconstructed.
+    Local,
+    Rebuildable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Write {
+    SqliteWal,
+    SqliteRollback,
+    SqliteMemoryJournal,
+    /// A staged file or directory is renamed into place.
+    Replace,
+    Overwrite,
+    CreateNew,
+    Append,
+    FileLock,
+    Bind,
+    Git,
+    Browser,
+    /// Supplied by the person or a separate program.
+    External,
+    /// Materialised or edited as ordinary files, including by other apps.
+    Files,
+    /// Kept for import or cleanup by an upgrade.
+    Legacy,
+}
+
+/// Planned handling when the device closes its data (D-118). This describes
+/// the target layout. It does not change how any writer works today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    Database,
+    Sealed,
+    /// Planned for Linux. Phones have separate plans for webview state and file bodies.
+    Folder,
+    /// Needed even while closed. State the reason at the declaration.
+    Plain(&'static str),
+}
+
+/// One store relative to the app data directory. A star varies within one
+/// path component. A trailing slash denotes a tree managed as a unit (such
+/// as a webview or a folder of bodies). Other directories are implicit.
+/// SQLite's journal, WAL and shared memory belong to their database.
 #[derive(Clone, Copy, Debug)]
 pub struct Store {
-    /// Its path under the data directory.
     pub path: &'static str,
     pub owner: Owner,
-    /// The module that owns it; `None` for the shell's legacy stores, which
-    /// no module of the catalogue owns yet.
+    pub kind: Kind,
+    pub recovery: Recovery,
+    pub write: Write,
+    pub close: Close,
     pub module: Option<&'static str>,
-    /// The functions and types that open it: a call to one from the shell
-    /// crate is an open.
+    /// Functions and types the shell ownership check treats as an open.
     pub openers: &'static [&'static str],
-    /// A directory of stores (`hq/`: the replicas, their `.jobs` queues and
-    /// `.files` state, the graph's state), reached only through its openers:
-    /// its name is never scanned for, since a short directory name (`hq`) is
-    /// also every identifier of that name.
-    pub directory: bool,
 }
 
-/// Every store of a data directory.
+impl Store {
+    #[must_use]
+    pub const fn may_hold_unsent_work(&self) -> bool {
+        matches!(self.recovery, Recovery::Unsent)
+    }
+
+    #[must_use]
+    pub const fn can_rebuild(&self) -> bool {
+        matches!(self.recovery, Recovery::Rebuildable)
+    }
+
+    const fn opened_by(mut self, openers: &'static [&'static str]) -> Self {
+        self.openers = openers;
+        self
+    }
+
+    const fn by(mut self, owner: Owner) -> Self {
+        self.owner = owner;
+        self
+    }
+}
+
+const fn shell(
+    path: &'static str,
+    kind: Kind,
+    recovery: Recovery,
+    write: Write,
+    close: Close,
+) -> Store {
+    Store {
+        path,
+        owner: Owner::Shell,
+        kind,
+        recovery,
+        write,
+        close,
+        module: None,
+        openers: &[],
+    }
+}
+
+const fn daemon(
+    module: &'static str,
+    path: &'static str,
+    kind: Kind,
+    recovery: Recovery,
+    write: Write,
+    close: Close,
+) -> Store {
+    Store {
+        owner: Owner::Daemon,
+        module: Some(module),
+        ..shell(path, kind, recovery, write, close)
+    }
+}
+
+use keeper_daemon_api::MODULE as WIRE;
+use Close::{Folder, Plain, Sealed};
+use Kind::{Bodies, Database, Lock, Log, Socket, State, Webview};
+use Recovery::{Local, Rebuildable, Unsent};
+use Write::{
+    Append, Bind, Browser, CreateNew, External, FileLock, Files, Git, Legacy, Overwrite, Replace,
+    SqliteMemoryJournal, SqliteRollback, SqliteWal,
+};
+
+pub(crate) const HQ_REPLICA: &str = "hq/servers/*/*/*.sqlite";
+
+/// App data only. User-selected drive folders, exports, platform logs,
+/// credential services, the CLI state and the context installation have
+/// their own roots. A phone's private drive folders are inside this one.
+#[rustfmt::skip] // Keep each path together with its policy on one line.
 pub static STORES: &[Store] = &[
-    Store {
-        path: crate::state::STATE_DB,
-        owner: Owner::Daemon,
-        module: Some(keeper_daemon_api::MODULE),
-        openers: &["StateStore"],
-        directory: false,
-    },
-    Store {
-        path: "wire/proposals.jsonl",
-        owner: Owner::Daemon,
-        module: Some(keeper_daemon_api::MODULE),
-        openers: &[
-            "record_path",
-            "read_record",
-            "record_proposal",
-            "note_approval",
-            "wire_proposals",
-        ],
-        directory: false,
-    },
-    Store {
-        path: "a2ui/a2ui.db",
-        owner: Owner::Daemon,
-        module: Some("a2ui"),
-        openers: &[
-            "a2ui_store::open",
-            "keeper_a2ui::compose",
-            "LocalSqliteBackend",
-        ],
-        directory: false,
-    },
-    Store {
-        path: "keeper.db",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "archive.db",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "matrix",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: true,
-    },
-    // CO/AD-8: the companion window's own web data (its sign-in), a directory a
-    // connection, which keeper's window makes for that window's process and
-    // removes when the person disconnects; which of them is in use; and how
-    // that window stood last.
-    Store {
-        path: "companion/window",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: true,
-    },
-    Store {
-        path: "companion/window.current",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    Store {
-        path: "companion/window.json",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    // AA A4-REQ-01: digests of the agents' requests the person was told of.
-    Store {
-        path: "companion/told",
-        owner: Owner::Shell,
-        module: None,
-        openers: &[],
-        directory: false,
-    },
-    // Story E05 S1 (D-1): keeper-core's one `Hq` — every replica, its
-    // Syncular link and the device credential — is `keeperd`'s in daemon
-    // mode; the embedded app builds it under `keeper.lock` otherwise.
-    Store {
-        path: "hq",
-        owner: Owner::Daemon,
-        module: Some("hq"),
-        // The `Hq`, its opener, a replica opened or named directly
-        // (security review, finding 4), and the search index beside it.
-        openers: &[
-            "SyncularOpener",
-            "Hq::new",
-            "SyncularReplica::open",
-            "open_pull_only",
-            "databases::replica",
-            "local_replica",
-            "Indexes::open",
-        ],
-        directory: true,
-    },
+    daemon(WIRE, crate::state::STATE_DB, Database, Unsent, SqliteRollback, Close::Database).opened_by(&["StateStore"]),
+    daemon(WIRE, "wire/proposals.jsonl", Log, Local, Append, Folder).opened_by(&[
+        "record_path",
+        "read_record",
+        "record_proposal",
+        "note_approval",
+        "wire_proposals",
+    ]),
+    daemon("a2ui", "a2ui/a2ui.db", Database, Unsent, SqliteWal, Close::Database).opened_by(&[
+        "a2ui_store::open",
+        "keeper_a2ui::compose",
+        "LocalSqliteBackend",
+    ]),
+    daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
+    daemon(WIRE, "keeper.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    shell("shell.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    shell("keeper.db", Database, Unsent, SqliteWal, Close::Database),
+    shell("archive.db", Database, Unsent, SqliteWal, Close::Database),
+    shell("sync.db", Database, Local, Legacy, Close::Database),
+    shell("config.json", State, Local, External, Sealed),
+    shell("account.toml", State, Local, Replace, Sealed),
+    shell(".account.toml.*.tmp", State, Local, Overwrite, Sealed),
+    shell("account/session.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")).by(Owner::DaemonAndShell),
+    shell("account/forge.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    shell("account/*/repo/", Bodies, Unsent, Git, Folder),
+    shell("keeper-log-upload.log", Log, Rebuildable, Overwrite, Plain("content-free diagnostics")),
+    shell("accounts/*/sdk/", Database, Unsent, SqliteWal, Close::Database),
+    shell("agents/*/sdk/", Database, Local, Legacy, Close::Database),
+    shell(".agents-matrix-cleaned", State, Rebuildable, Overwrite, Sealed),
+    shell("outbox-files/", Bodies, Unsent, Overwrite, Folder),
+    shell("thread-files/", Bodies, Unsent, Overwrite, Folder),
+    shell("sealed-files/", Bodies, Unsent, Replace, Folder),
+    shell("bots/attachments/", Bodies, Unsent, Overwrite, Folder),
+    // One unsaved text per file. Each recording entry holds its folder and retry state.
+    shell("unsaved-files/unknown-*.json", State, Unsent, Replace, Sealed),
+    shell("unsaved-files/unknown-*.tmp", State, Unsent, CreateNew, Sealed),
+    shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
+    shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
+    shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),
+    shell("transcription-arrivals.json", State, Local, Replace, Sealed),
+    shell("models/", Bodies, Rebuildable, Replace, Folder),
+    shell("settings-device-id", State, Local, Replace, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell("settings-device-id.recovered", State, Local, Legacy, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell("settings-device-id.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")).by(Owner::DaemonAndShell),
+    shell("telemetry-consent-v1.json", State, Local, Replace, Plain("honour consent at startup")),
+
+    // Staged files that can remain after an interrupted write.
+    shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell(".telemetry-*.tmp", State, Local, CreateNew, Plain("honour consent at startup")),
+    shell(".keeper.*.tmp", State, Local, Overwrite, Sealed),
+
+    // Mobile platform state and the files of a phone's drives.
+    shell(".keeper-moving", State, Local, Overwrite, Sealed),
+    shell(".keeper-moved", State, Local, Overwrite, Sealed),
+    shell("secrets.bin", State, Local, Replace, Sealed),
+    shell("secrets.bin.tmp", State, Local, Overwrite, Sealed),
+    shell("unifiedpush-endpoint", State, Rebuildable, Overwrite, Sealed),
+    shell("unifiedpush-distributor", State, Local, Overwrite, Sealed),
+    shell("files/*/", Bodies, Unsent, Files, Folder),
+
+    // Hand-offs in opposite directions between the window and the core.
+    shell("shell/attach/", Bodies, Unsent, CreateNew, Folder),
+    daemon("window", "shell/blobs/", Bodies, Rebuildable, Replace, Folder),
+    daemon("window", "device-source.json", State, Local, External, Sealed),
+    daemon("window", "device-source/notes.json", State, Local, Replace, Sealed),
+    daemon("window", "device-source/notes.part", State, Local, Overwrite, Sealed),
+    // Includes raw sound kept by the device program before delivery.
+    shell("device-source/program/", Bodies, Unsent, External, Folder).by(Owner::DeviceProgram),
+
+    // WebKitGTK shares the app data root. Drafts and the journal live in
+    // local storage and IndexedDB. Other platforms can put these elsewhere.
+    shell("localstorage/", Webview, Unsent, Browser, Folder),
+    shell("databases/indexeddb/", Webview, Unsent, Browser, Folder),
+    shell("storage/", Webview, Unsent, Browser, Folder),
+    shell("WebKitCache/", Webview, Rebuildable, Browser, Folder),
+    shell("CacheStorage/", Webview, Rebuildable, Browser, Folder),
+    shell("serviceworkers/", Webview, Unsent, Browser, Folder),
+    shell("deviceidhashsalts/", Webview, Local, Browser, Folder),
+    shell("mediakeyshashsalts/", Webview, Local, Browser, Folder),
+    shell("itp/", Webview, Local, Browser, Folder),
+    shell("applications/", Webview, Unsent, Browser, Folder),
+    shell("resourcemonitorthrottler/", Webview, Rebuildable, Browser, Folder),
+    shell("icondatabase/", Webview, Rebuildable, Browser, Folder),
+    shell("mediakeys/", Webview, Local, Browser, Folder),
+    shell("cookies", Webview, Local, Browser, Folder),
+    shell("hsts-storage.sqlite", Webview, Rebuildable, Browser, Folder),
+    shell("companion/window/", Webview, Unsent, Browser, Folder).by(Owner::CompanionWindow),
+    // Digests of requests already shown on this device.
+    shell("companion/told", State, Local, Replace, Sealed),
+    shell("companion/told.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.current", State, Local, Replace, Sealed),
+    shell("companion/window.json", State, Local, Replace, Sealed),
+    shell("companion/window.current.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.json.new", State, Local, CreateNew, Sealed),
+
+    // Hq opens the replica family under keeper.lock. Its local replica
+    // has no server. The server layout is server/domain/actor.
+    daemon("hq", HQ_REPLICA, Database, Unsent, SqliteWal, Close::Database).opened_by(&[
+        "SyncularOpener",
+        "Hq::new",
+        "SyncularReplica::open",
+        "open_pull_only",
+        "databases::replica",
+        "local_replica",
+        "Indexes::open",
+    ]),
+    daemon("hq", "hq/local/local.sqlite", Database, Unsent, SqliteWal, Close::Database),
+    daemon("hq", "hq/local/local.blob-access.sqlite", Database, Unsent, SqliteRollback, Close::Database),
+    daemon("hq", "hq/local/local.sqlite.prev-context", Database, Unsent, SqliteRollback, Close::Database),
+    daemon("hq", "hq/last-server.json", State, Local, Replace, Sealed),
+    daemon("hq", "hq/servers/*/authorization.json", State, Local, Replace, Plain("read by the extension and the closed service")),
+    daemon("accounts", "hq/servers/*/domains.json", State, Rebuildable, Replace, Plain("read by the extension and the closed service")),
+    daemon("hq", "hq/decisions.json", State, Unsent, Overwrite, Sealed),
+    daemon("sessions", "hq/choices.json", State, Local, Overwrite, Sealed),
+    daemon("hq", "hq/focus-withheld.json", State, Local, Overwrite, Sealed),
+    daemon("hq", "hq/drive-ticks-seen.json", State, Local, Replace, Sealed),
+    daemon("hq", "hq/drive-settings.json", State, Rebuildable, Replace, Sealed),
+    daemon("hq", "hq/servers/*/*/*.blob-access.sqlite", Database, Unsent, SqliteRollback, Close::Database),
+    daemon("hq", "hq/servers/*/*/*.sqlite.prev-context", Database, Unsent, SqliteRollback, Close::Database),
+    daemon("hq", "hq/servers/*/*/.syncular-image-*.tmp", Bodies, Rebuildable, CreateNew, Folder),
+    daemon("hq", "hq/servers/*/*/*.sqlite.pull-only.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    daemon("hq", "hq/servers/*/*/*.search", Database, Rebuildable, SqliteWal, Close::Database),
+    daemon("hq", "hq/servers/*/*/*.settings/", State, Unsent, Replace, Sealed),
+    daemon("jobs", "hq/servers/*/*/*.jobs/jobs-queue.json", State, Unsent, Replace, Sealed),
+    daemon("calendar", "hq/servers/*/*/*.days/", Bodies, Unsent, Overwrite, Folder),
+    daemon("calendar", "hq/servers/*/*/*.recordings.json", State, Local, Replace, Sealed),
+
+    // A queued put can refer to the only body in the cache.
+    daemon("files", "hq/servers/*/*/*.files/files.sqlite", Database, Local, SqliteWal, Close::Database),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.handoff", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/plans/", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.json", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.copy", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.words", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    daemon("files", "hq/servers/*/*/*.files/cache/sha256/", Bodies, Unsent, Replace, Folder),
+    daemon("files", "hq/servers/*/*/*.files/cache/sha256/.evicting/.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+
+    // Intermediate files of the queue and metadata writers.
+    daemon("hq", "hq/last-server.json.new", State, Local, Overwrite, Sealed),
+    daemon("hq", "hq/drive-settings.json.new", State, Rebuildable, Overwrite, Sealed),
+    daemon("hq", "hq/drive-ticks-seen.json.new", State, Local, Overwrite, Sealed),
+    daemon("hq", "hq/servers/*/authorization.json.new", State, Local, Overwrite, Plain("read by the extension and the closed service")),
+    daemon("accounts", "hq/servers/*/domains.json.new", State, Rebuildable, Overwrite, Plain("read by the extension and the closed service")),
+    daemon("calendar", "hq/servers/*/*/*.recordings.tmp", State, Local, Overwrite, Sealed),
+    daemon("jobs", "hq/servers/*/*/*.jobs/jobs-queue.json.tmp", State, Unsent, Overwrite, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.tmp", State, Unsent, Overwrite, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.json.tmp", State, Unsent, Overwrite, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.tmp", State, Unsent, Overwrite, Sealed),
+
+    // The graph UI uses a domain stem. Per-replica callers use an actor
+    // stem. The worker writes staging, the host publishes each generation.
+    daemon("graph", "hq/servers/*/*.projection/current.tmp", State, Rebuildable, Overwrite, Folder),
+    daemon("graph", "hq/servers/*/*/*.projection/current.tmp", State, Rebuildable, Overwrite, Folder),
+    daemon("graph", "hq/servers/*/*.graph-queue", Database, Unsent, SqliteWal, Close::Database),
+    daemon("graph", "hq/servers/*/*/*.graph-queue", Database, Unsent, SqliteWal, Close::Database),
+    daemon("graph", "hq/servers/*/*.projection/*.staging", Database, Rebuildable, SqliteMemoryJournal, Folder)
+        .by(Owner::GraphWorker),
+    daemon("graph", "hq/servers/*/*/*.projection/*.staging", Database, Rebuildable, SqliteMemoryJournal, Folder)
+        .by(Owner::GraphWorker),
+    daemon("graph", "hq/servers/*/*.projection/*.db", Database, Rebuildable, Replace, Folder),
+    daemon("graph", "hq/servers/*/*/*.projection/*.db", Database, Rebuildable, Replace, Folder),
+    daemon("graph", "hq/servers/*/*.projection/current", State, Rebuildable, Replace, Folder),
+    daemon("graph", "hq/servers/*/*/*.projection/current", State, Rebuildable, Replace, Folder),
+    daemon("graph", "hq/servers/*/*.projection/prefix.export", Bodies, Rebuildable, Overwrite, Folder),
+    daemon("graph", "hq/servers/*/*/*.projection/prefix.export", Bodies, Rebuildable, Overwrite, Folder),
+    daemon("graph", "hq/servers/*/*.projection/.projection.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+    daemon("graph", "hq/servers/*/*/*.projection/.projection.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
+];
+
+/// Two managed trees with their own configurable roots. Keep them separate
+/// so neither pattern can admit an unrelated path in the app data directory.
+/// A recording destination can also be a folder inside a drive.
+#[rustfmt::skip]
+pub static OTHER_ROOTS: &[Store] = &[
+    shell("<recordings>/", Bodies, Unsent, Files, Folder),
+    daemon("hq", "$KEEPER_CONTEXT_DIR/state-*/", Database, Rebuildable, Replace, Folder),
 ];
 
 /// Where a module's handlers run (KD/AD-5).
@@ -259,7 +457,7 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     },
     Allowance {
         file: "hq_ipc.rs",
-        store: "hq",
+        store: HQ_REPLICA,
         why: "`hq_ipc::ensure` builds the embedded app's one `Hq` under keeper.lock; in daemon \
               mode `init` builds none (`builds_here`), every Hq-backed command answers \
               DAEMON_REFUSAL, and the window's fd table holds no file under hq/: \
@@ -267,7 +465,7 @@ pub static EMBEDDED_ONLY: &[Allowance] = &[
     },
     Allowance {
         file: "files_readonly_ipc.rs",
-        store: "hq",
+        store: HQ_REPLICA,
         why: "its tests build an `Hq` of their own over a temporary directory, as the embedded \
               app does; the window in daemon mode builds none: keeperd/tests/shell_e2e.rs \
               `the_shell_attaches_and_opens_no_daemon_store`",
@@ -311,25 +509,26 @@ pub fn violations_with(
     shell_src: &[(String, String)],
 ) -> Vec<Violation> {
     let mut found = Vec::new();
-    for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
-        let name = store.path.rsplit('/').next().unwrap_or(store.path);
-        let name = (!store.directory).then_some(name);
-        let tokens = name.into_iter().chain(store.openers.iter().copied());
-        let tokens: Vec<&str> = tokens.collect();
-        for (file, source) in shell_src {
+    for (file, source) in shell_src {
+        let code = without_comments(source);
+        for store in stores.iter().filter(|store| store.owner == Owner::Daemon) {
+            // The launcher also takes the lock and talks to the socket.
+            // Directories and varying names are checked by their openers.
+            let name = store.path.rsplit('/').next().filter(|name| {
+                name.contains('.') && !name.contains('*') && !matches!(store.kind, Lock | Socket)
+            });
             let skip = allowed
                 .iter()
                 .any(|allowance| allowance.file == file && allowance.store == store.path);
             if skip {
                 continue;
             }
-            let code = without_comments(source);
-            for token in &tokens {
+            for token in name.into_iter().chain(store.openers.iter().copied()) {
                 if names(&code, token) {
                     found.push(Violation {
                         file: file.clone(),
                         store: store.path,
-                        token: (*token).to_owned(),
+                        token: token.to_owned(),
                     });
                 }
             }

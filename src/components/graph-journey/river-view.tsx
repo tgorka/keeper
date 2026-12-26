@@ -221,7 +221,7 @@ import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
-import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
+import { type SearchAnswer, type SearchState, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 import { writingBounds, writingLayout } from "./writing-layout";
@@ -1900,9 +1900,6 @@ export default function RiverView({
   /** What the search stone shows: all of the answer, or what is new in it. */
   const found = fresh.shown;
   const cypher = search.question.how === "cypher";
-  // For the query that is written, and for the questions offered before a word is.
-  const asking = cypher || search.question.text.trim() === "";
-  const help = useCypherHelp(atlas, shown.hidden, search.unfolded && asking, search.question);
   /** The result picked on the search stone: the map's own selection waits for the search to end. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const picked =
@@ -3456,8 +3453,8 @@ export default function RiverView({
     if (found === null) return;
     const next = { ...found.question, ...part };
     // A query is run; words are asked by being there.
-    if (next.how === "cypher") search.run(next);
-    else search.change(next);
+    if (next.how === "cypher") search.run(next, true);
+    else search.change(next, { external: true });
   };
 
   // An agent surface's NodeRef focuses the journey as a pick does (E03-REQ-06): read through a
@@ -4421,10 +4418,14 @@ export default function RiverView({
                   }
                   within={within}
                   motion={ambience.motion}
-                  help={help}
+                  atlas={atlas}
+                  hidden={shown.hidden}
                   commands={shell?.commands}
                   saved={{ places, go: goCommand }}
                   onOpenPlace={(id) => void goPlace(id)}
+                  onTyping={() => {
+                    openedNode.current = null;
+                  }}
                   onLeave={leaveBar}
                 />
                 <button

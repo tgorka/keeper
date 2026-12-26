@@ -5242,9 +5242,11 @@ dependencies = [
  "futures-core",
  "hex",
  "keeper-paths",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -5277,6 +5279,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -5371,6 +5374,17 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-sealed"
+version = "0.14.4"
+dependencies = [
+ "keeper-ports",
+ "keeper-vault",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -5557,6 +5571,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-vault"
+version = "0.14.4"
+dependencies = [
+ "chacha20poly1305 0.11.0",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "p256",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.1",
+ "static_assertions",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-web-host"
 version = "0.14.4"
 dependencies = [
@@ -5626,6 +5660,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.118",
  "tempfile",
  "tokio",
  "tracing",
@@ -5633,6 +5668,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]

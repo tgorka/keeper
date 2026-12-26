@@ -239,6 +239,7 @@ pub async fn attach_pair(
     let (link_tx, link_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (conn_done, mut conn_ended) = watch::channel(false);
 
+    let mut stops = shutdown.clone();
     let mut tasks = tokio::task::JoinSet::new();
     // keeper-wire's connection: the shell's requests, as the person.
     tasks.spawn(keeper_wire::serve_channel(
@@ -307,7 +308,14 @@ pub async fn attach_pair(
         let _ = to_conn.shutdown().await;
     });
 
-    match link.attach_lines(reservation, link_rx, out, within).await {
+    let attached = tokio::select! {
+        biased;
+        attached = link.attach_lines(reservation, link_rx, out, within) => attached,
+        // keeperd stops before the window attached: the pair closes, which is all that
+        // window can hear of it. A sender that is gone ends nothing, as ever.
+        Ok(_) = stops.wait_for(|stops| *stops) => Err(AttachError::Stopping),
+    };
+    match attached {
         Ok(()) => {
             // The tasks run on detached: they end with the pair.
             tasks.detach_all();

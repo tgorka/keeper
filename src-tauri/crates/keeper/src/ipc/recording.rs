@@ -1,9 +1,9 @@
 //! Thin Tauri IPC commands and shell glue for screen & audio recording,
 //! delegating capture ports and Tauri-free session logic to `keeper-recorder`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -60,13 +60,13 @@ use keeper_recorder::session::{
     is_same_directory, manifest_summary, recording_session_live_error, scan_recovered_sessions,
     session_acknowledgement_key, session_relative_key,
 };
-#[cfg(desktop)]
-use keeper_recorder::status::LiveFolderReservation;
 use keeper_recorder::status::{
-    apply_disk_guard_action, fail_recording_snapshot, finalize_within, fold_recording_event,
-    resolve_capture_target, FinalizeOutcome, DISK_GUARD_POLL, QUIT_FINALIZE_POLL,
-    QUIT_FINALIZE_TIMEOUT, QUIT_KILL_JOIN_TIMEOUT,
+    apply_disk_guard_action, fail_recording_snapshot, fold_recording_event, resolve_capture_target,
+    LiveFolderReservation, DISK_GUARD_POLL,
 };
+#[cfg(desktop)]
+use keeper_recorder::status::{QUIT_FINALIZE_TIMEOUT, QUIT_KILL_JOIN_TIMEOUT};
+use keeper_recorder::writers::Writers;
 use keeper_recorder::PauseControl;
 #[cfg(desktop)]
 use keeper_recordings::archive_recordings::recordings::relative_session_path;
@@ -75,16 +75,22 @@ use keeper_recordings::archive_recordings::RecordingsArchiveExt as _;
 use keeper_recordings::recording::path_template::PathTemplate;
 use keeper_recordings::recording::{
     evaluate_destination, plan_disk_guard_action, recover_orphaned_sessions,
-    resolve_recording_permission, resolve_screen_recording_access, resolve_source_access,
-    CameraSelection, DiskGuardLatch, ManifestStatus, MicSelection, Recorder, RecordingEvent,
-    RecordingSession, SessionDevices, SessionManifest, SessionParams, SessionState,
-    RECORDING_MIN_FREE_BYTES, RECORDING_WARN_FREE_BYTES,
+    resolve_recording_permission, resolve_screen_recording_access, resolve_source_access, Asked,
+    CameraSelection, DiskGuardLatch, HeldSession, ManifestStatus, MicSelection, Recorder,
+    RecordingEvent, RecordingSession, SessionDevices, SessionManifest, SessionParams, SessionState,
+    Unfinished, Writer, RECORDING_MIN_FREE_BYTES, RECORDING_WARN_FREE_BYTES,
 };
+use keeper_recordings::session_lock::SessionLock;
 use keeper_telemetry::MicLossCause;
 use serde::Serialize;
 use tauri::State;
+use ts_rs::TS;
 
-use super::state::{now_ms, off_async_runtime, slot_lock, to_ipc_error, AppState, RecordingRun};
+#[cfg(desktop)]
+use super::state::Ended;
+use super::state::{
+    in_place, now_ms, off_async_runtime, slot_lock, to_ipc_error, AppState, Driver, RecordingRun,
+};
 use crate::recording_audio::SessionClock;
 
 /// Open the sync half of a session, wiring `keeper-files` drives through [`FilesRecordingSync`].
@@ -946,21 +952,22 @@ pub async fn request_camera_permission(
 /// **terminal** slot (`finalized`/`recovered`/`failed`) is cleared back to the
 /// idle snapshot — dropping `error`/`warning`, which releases the held error
 /// tray/banner surfaces on the next tick/poll — while a **live** slot is left
-/// strictly untouched (acknowledge must never be a silent stop). Returns whether
+/// strictly untouched (acknowledge must never be a silent stop), and so is one whose
+/// manifest is still being written. Returns whether
 /// the slot was cleared. Shared by the [`recording_acknowledge`] command and the
 /// tray's **Dismiss Error** item.
 pub(crate) fn acknowledge_recording_slot(slot: &Mutex<Option<RecordingRun>>) -> bool {
     let mut guard = slot_lock(slot);
-    let terminal = guard
+    // A session that is still being put away stays: a quit has to find it.
+    let over = guard
         .as_ref()
-        .is_some_and(|run| status_lock(&run.status).state.is_terminal());
-    if terminal {
-        // Dropping the run drops the spent stop trigger and (detached) driver
-        // handle of a session that already reached its terminal state — the
-        // next `recording_snapshot` read is the honest idle default.
+        .is_some_and(|run| status_lock(&run.status).state.is_terminal() && run.driver.has_ended());
+    if over {
+        // Dropping the run drops the spent stop trigger of a session that is over —
+        // the next `recording_snapshot` read is the honest idle default.
         *guard = None;
     }
-    terminal
+    over
 }
 
 /// Follow a retitled session's folder in the kept status snapshot (Story 40.4):
@@ -1168,6 +1175,10 @@ pub(crate) struct RecordingSink {
     pub(crate) mic_lost_reported: [bool; 3],
     /// The recorded time the snapshot carries, pauses left out.
     pub(crate) clock: SessionClock,
+    /// Who can still write its files, where this process knows it.
+    pub(crate) writers: Option<Writers>,
+    /// The session's lock, where it could be made.
+    pub(crate) lock: Option<Arc<SessionLock>>,
 }
 
 impl RecordingSink {
@@ -1273,6 +1284,22 @@ impl RecordingSink {
         sync.port.note_finished(&sync.profile_id, path);
     }
 
+    /// Close the session as its recorder left it, or `None`: then it is unfinished, on the
+    /// disk as well, and the rule for a crash takes it up.
+    fn close(&self) -> Option<HeldSession> {
+        if !self.writers.as_ref().is_none_or(Writers::are_through) {
+            return None;
+        }
+        let writer = Writer::IsDone(self.lock.clone());
+        let id = self.manifest.session_id();
+        let mut held = HeldSession::open(self.manifest.folder(), id, &writer)
+            .inspect_err(|why| tracing::warn!(?why, "the session is not where it was recorded"))
+            .ok()?;
+        let state = ManifestStatus::from_state(self.machine.state());
+        let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        held.close(&self.manifest, state, Some(now)).then_some(held)
+    }
+
     /// The end of the session: the ONE `manifest.json` write, then the policy's
     /// push (Story 41.5, FR-146).
     ///
@@ -1293,43 +1320,33 @@ impl RecordingSink {
     /// It must never change `machine` state or force the snapshot to `Failed`,
     /// because the single-child start-guard keys off that snapshot and a false
     /// `Failed` would let a second `keeper-rec` child spawn.
+    ///
+    /// **Not while a file of it may still be written, or has its in-progress name.** Then
+    /// the folder stays as a crash would leave it, and is closed by the rule for one: once
+    /// the recorder is gone, or by the next start of keeper.
     pub(crate) fn finalize(&mut self) {
-        self.manifest
-            .set_status(ManifestStatus::from_state(self.machine.state()));
         // Story 21.5: the wall-clock end stamp rides the terminal manifest write
-        // (ISO-8601 with offset, host-owned clock).
-        self.manifest
-            .set_ended_at(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
-        // EVERY terminal rebuilds the segment list from disk — disk is
-        // authoritative (final segment, DW-992 backfill, real sizes) — before the
-        // final write.
-        if let Err(error) = self.manifest.reconcile_from_dir() {
-            tracing::warn!(
-                %error,
-                "recording manifest: terminal disk reconcile failed; \
-                 writing the event-fed view instead"
-            );
-        }
-        if let Err(error) = self.manifest.write() {
-            tracing::warn!(
-                %error,
-                "recording manifest: the terminal atomic write failed; the folder stays \
-                 exactly as the recovery pass will find it (session unaffected)"
-            );
-        }
+        // (ISO-8601 with offset, host-owned clock). EVERY terminal rebuilds the
+        // segment list from disk — disk is authoritative (final segment, DW-992
+        // backfill, real sizes) — before that write.
+        let Some(closed) = self.close() else {
+            tracing::warn!("recording manifest: this session is not finished yet");
+            crate::note_recording_ipc::finish(&self.manifest, false);
+            return;
+        };
+        self.manifest = closed.manifest().clone();
         // Story 42.1: the session's row is completed here, from the manifest that
         // was just reconciled and written — so the row and the folder say the
         // same thing about the same session, and the row's `ended_ts` is the
         // stamp the manifest carries rather than a second clock read.
         //
         // `INSERT OR REPLACE` on the session id, so this REPLACES the start row
-        // rather than adding a second. That also makes a duplicate finalize
-        // harmless, but it is not a licence to send two: the sink cannot produce
-        // one (the machine rejects a second terminal event, so `handle` returns
-        // before reaching here), and this is the only call site.
+        // rather than adding a second. A duplicate finalize sends none: a session
+        // that is closed is not opened again.
         if let Some(archive) = self.archive.as_ref() {
-            archive.finalized(&self.manifest);
+            archive.finalized(&closed);
         }
+        drop(closed);
         // The session's own push, whatever the policy says: `SessionEnd`
         // publishes here and only here, `Immediate` has published every segment
         // already and this publishes the manifest's commit, `Window` waits for
@@ -1489,7 +1506,7 @@ pub async fn recording_start(
     // session is linked to it and the note is tagged while it records; the
     // block names the session itself, from the webview, once this answers.
     note: Option<keeper_recordings::recording::LinkedNote>,
-) -> Result<RecordingStatusVm, IpcError> {
+) -> Result<RecordingStartedVm, IpcError> {
     let start = SessionStart {
         target,
         system_audio,
@@ -1506,9 +1523,27 @@ pub async fn recording_start(
         destination: None,
         audio_extension: "m4a",
         pause: None,
+        writers: None,
     };
     let recorder = Arc::clone(&state.recorder);
-    start_recording_session(app, &state, telemetry.inner(), start, recorder)
+    let recorder = move |lock| Arc::new(recorder.for_session(lock));
+    start_recording_session(app, &state, telemetry.inner(), start, recorder).await
+}
+
+/// A recording that has begun.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RecordingStartedVm {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub status: RecordingStatusVm,
+    /// Its identity: what a note's block names it by.
+    pub session_id: String,
+    /// Whether the note it was started from says already that it records. `false` for a
+    /// start from no note, and where the note could not be written, or not in time: the
+    /// recording goes on without that.
+    pub linked: bool,
 }
 
 /// What one start asks for: [`recording_start`]'s arguments, and what only an audio
@@ -1532,16 +1567,239 @@ pub(crate) struct SessionStart {
     pub audio_extension: &'static str,
     /// How it is paused, when its recorder can.
     pub pause: Option<PauseControl>,
+    /// Who can write the session's files, where its recorder runs in this process.
+    pub writers: Option<Writers>,
 }
 
+/// One session at a time, and the next one only once the last one's files are written.
+pub(crate) fn refuse_a_second_session(run: Option<&RecordingRun>) -> Result<(), IpcError> {
+    let Some(run) = run else {
+        return Ok(());
+    };
+    let (message, retriable) = if !status_lock(&run.status).state.is_terminal() {
+        ("a recording is already running", false)
+    } else if !run.driver.has_ended() {
+        ("the last recording is still being saved", true)
+    } else {
+        return Ok(());
+    };
+    Err(IpcError {
+        code: IpcErrorCode::Internal,
+        message: message.to_owned(),
+        account_id: None,
+        retriable,
+    })
+}
+
+#[cfg(desktop)]
+fn keeper_ends() -> IpcError {
+    IpcError {
+        code: IpcErrorCode::Internal,
+        message: "keeper is closing".to_owned(),
+        account_id: None,
+        retriable: false,
+    }
+}
+
+/// Before anything is made: a start that is refused here leaves no trace.
+fn refuse_while_keeper_ends() -> Result<(), IpcError> {
+    #[cfg(desktop)]
+    if crate::quitting::stopping() {
+        return Err(keeper_ends());
+    }
+    Ok(())
+}
+
+/// Run `launch`, unless keeper ends: one step, so no stop comes in between
+/// ([`crate::quitting::unless_stopping`]).
+fn launch_unless_keeper_ends<T>(launch: impl FnOnce() -> T) -> Result<T, IpcError> {
+    #[cfg(desktop)]
+    return crate::quitting::unless_stopping(launch).ok_or_else(keeper_ends);
+    #[cfg(not(desktop))]
+    Ok(launch())
+}
+
+/// How long a start waits for its note to be tagged. It records without that then.
+const LINKED_WITHIN: Duration = Duration::from_secs(3);
+
+/// Tag the note a session was started from, before it records and off the runtime: that
+/// waits for a lock and for a disk. Whether it is tagged; `None` where the `stop` came
+/// first: then nothing records, and the note is let go of again, however late the tags
+/// come.
+async fn linked_before_a_stop(
+    note: Option<keeper_recordings::recording::LinkedNote>,
+    session_id: String,
+    manifest: &SessionManifest,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<bool> {
+    let tags = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(all(desktop, debug_assertions))]
+        if crate::quitting::stalls("link") {
+            std::thread::sleep(Duration::from_secs(12));
+        }
+        note.is_some_and(|note| crate::note_recording_ipc::tag(&note, &session_id))
+    });
+    let linked = tokio::select! {
+        biased;
+        _ = stop => None,
+        tagged = tokio::time::timeout(LINKED_WITHIN, tags) => {
+            Some(matches!(tagged, Ok(Ok(true))))
+        }
+    };
+    if linked.is_none() {
+        let_go_of_the_note(manifest);
+    }
+    linked
+}
+
+/// The session never began: its note is no longer the one that records.
+fn let_go_of_the_note(manifest: &SessionManifest) {
+    let session = manifest.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::note_recording_ipc::finish(&session, false);
+    });
+}
+
+/// A session's folder, claimed for as long as anything of it can still be written: past
+/// the end of the driver, however that ends, where a writer outlives it.
+struct Claimed {
+    reservation: Option<LiveFolderReservation>,
+    writers: Option<Writers>,
+    /// What says the same to another keeper, and to this one of a recorder that is a
+    /// program of its own.
+    lock: Option<Arc<SessionLock>>,
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        let Some(writers) = self.writers.take().filter(Writers::any) else {
+            return;
+        };
+        let held = (self.reservation.take(), self.lock.take());
+        tauri::async_runtime::spawn(async move {
+            writers.ended().await;
+            drop(held);
+        });
+    }
+}
+
+/// What a start made on the disk.
+pub(crate) struct Made {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) session_id: String,
+    pub(crate) folder: PathBuf,
+    /// The folders above it that were not there before, from the root down.
+    pub(crate) above: Vec<PathBuf>,
+    pub(crate) lock: Option<Arc<SessionLock>>,
+}
+
+impl Made {
+    /// The session itself, once its recorder has done with it: not another one that has
+    /// come to lie there.
+    fn hold(&self) -> Result<HeldSession, Unfinished> {
+        let writer = Writer::IsDone(self.lock.clone());
+        HeldSession::open(&self.folder, Some(&self.session_id), &writer)
+    }
+
+    /// Take it back, because nothing was recorded. Whether nothing of it is left to be
+    /// finished.
+    pub(crate) fn take_back(&self) -> bool {
+        let is_gone = match self.hold() {
+            Ok(held) => held.take_back(&self.above),
+            Err(why) => why == Unfinished::Missing,
+        };
+        if is_gone {
+            crate::unfinished_recordings::forget(&self.data_dir, &self.session_id);
+        }
+        is_gone
+    }
+
+    /// The session never began to record: nothing of it is kept, neither its folder nor
+    /// its id. Where there is something in it all the same, that is finished.
+    fn never_began(&self, archive: Option<&RecordingArchiveSession>) {
+        if !self.take_back() {
+            self.close_what_is_left(archive);
+        }
+    }
+
+    /// The recorder is gone, and its last word did not close the session: do so by the rule
+    /// for a crash, now. Nothing happens to one that is over.
+    fn close_what_is_left(&self, archive: Option<&RecordingArchiveSession>) {
+        let Ok(mut held) = self.hold() else { return };
+        if held.finish() != Unfinished::Finished {
+            return;
+        }
+        if let Some(archive) = archive {
+            archive.finalized(&held);
+        }
+        drop(held);
+        finish_recovered_notes(std::slice::from_ref(&self.folder), false);
+    }
+}
+
+const NEVER_BEGAN: &str = "Stopped before anything was recorded";
+
 /// The whole start, for whichever recorder records it ([`recording_start`]'s contract).
-pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
+/// `recorder` is handed the lock of the session, for a recorder that is a program of its
+/// own.
+///
+/// Answers that a recording has begun once it has: its recorder hears, and it is settled
+/// whether the note it was started from is tagged. Until then the session may be taken
+/// back, so nobody is told its id; the slot is free meanwhile, so the status is there to
+/// be read and a stop is heard, and is the answer.
+pub(crate) async fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     app: tauri::AppHandle,
     state: &AppState,
     telemetry: &Arc<keeper_telemetry::Telemetry>,
     start: SessionStart,
-    recorder: Arc<R>,
-) -> Result<RecordingStatusVm, IpcError> {
+    recorder: impl FnOnce(Option<Arc<SessionLock>>) -> Arc<R> + Send,
+) -> Result<RecordingStartedVm, IpcError> {
+    // It asks the disk of the destination, which may take long.
+    let begun = in_place(|| begin_recording_session(app, state, telemetry, start, recorder))?;
+    let answer = begun.began.await;
+    let linked = answer
+        .unwrap_or_else(|_| Err(NEVER_BEGAN.to_owned()))
+        .map_err(|message| IpcError {
+            code: IpcErrorCode::Internal,
+            message,
+            account_id: None,
+            retriable: true,
+        })?;
+    let status = status_lock(&begun.status).clone();
+    Ok(RecordingStartedVm {
+        status,
+        session_id: begun.session_id,
+        linked,
+    })
+}
+
+/// A session whose driver runs.
+struct Begun {
+    session_id: String,
+    status: Arc<Mutex<RecordingStatusVm>>,
+    /// Once it records: whether its note is tagged. Else why it did not begin; gone
+    /// without a word where it was stopped before.
+    began: tokio::sync::oneshot::Receiver<Result<bool, String>>,
+}
+
+/// The one answer to a start, given by whoever comes first to know it.
+type Answer = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<bool, String>>>>>;
+
+fn answer_with(answer: &Answer, began: Result<bool, String>) {
+    if let Some(answer) = plain_lock(answer).take() {
+        // Nobody may be there to hear it.
+        let _ = answer.send(began);
+    }
+}
+
+/// [`start_recording_session`] up to the driver in its slot.
+fn begin_recording_session<R: Recorder + Send + Sync + 'static>(
+    app: tauri::AppHandle,
+    state: &AppState,
+    telemetry: &Arc<keeper_telemetry::Telemetry>,
+    start: SessionStart,
+    recorder: impl FnOnce(Option<Arc<SessionLock>>) -> Arc<R>,
+) -> Result<Begun, IpcError> {
     let SessionStart {
         target,
         system_audio,
@@ -1558,6 +1816,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         destination,
         audio_extension,
         pause,
+        writers,
     } = start;
     // Tags a crash or a failed stop left behind go first, while nothing that
     // could be tagged is recording; a live session keeps its own.
@@ -1594,49 +1853,26 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         effective_recording_destination(&data_dir, &|| destination_profile_table(&state.platform))
     });
     let directory = destination.root.clone();
-    // Best-effort pre-record recovery of any session a prior crash left stale
-    // (Story 17.3, FR-73, AD-37): reconcile every orphaned `recording` manifest
-    // under the recovery-scan lock (serialized against the detached startup pass
-    // — both `write` the same fixed `.manifest.json.tmp` per folder); the
-    // `is_active` predicate skips any reserved live folder. Since Story 40.3 the
-    // template nests, so this is no longer a scan of the root's children but a
-    // descendant walk — bounded by `RECOVERY_MAX_DEPTH` levels and
-    // `RECOVERY_MAX_VISITS` directories, because the root is a folder the USER
-    // chose. It runs BEFORE the `recording_run` start-guard is acquired, so that
-    // bounded-but-real blocking `read_dir`/`stat` work never stalls
-    // stop/quit/tray, which contend on that slot (recording_snapshot's
-    // invariant: the slot is never held across blocking `read_dir`/`stat`). The
-    // new session's own folder does not exist yet, so the scan cannot see it; a
-    // recovery failure is logged in the core pass and must NEVER fail the start.
-    let recovered = {
-        let _scan = plain_lock(&state.recovery_scan);
-        let is_active =
-            |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
-        let recovered = recover_orphaned_sessions(&directory, &is_active);
-        if !recovered.is_empty() {
-            tracing::info!(
-                count = recovered.len(),
-                "pre-record recovery marked orphaned session(s) recovered"
-            );
-        }
-        recovered
-    };
-    finish_recovered_notes(&recovered, false);
+    // Best-effort recovery of any session a prior crash left stale under the folder that
+    // is recorded into (Story 17.3, FR-73, AD-37): the startup's own pass
+    // ([`recover_orphaned_recordings_impl`]), for a destination that was not there then.
+    // Beside the start and never before it: another folder's files may be large and its
+    // drive slow, and nothing of it concerns this session, whose own folder is reserved
+    // before it has a manifest. A failure is logged in the core pass.
+    let (repairs, below) = (app.clone(), directory.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager as _;
+        repair_below(&repairs.state::<AppState>(), &below);
+    });
 
     let mut guard = slot_lock(&state.recording_run);
-    if let Some(run) = guard.as_ref() {
-        let live = !matches!(
-            status_lock(&run.status).state,
-            RecordingUiState::Finalized | RecordingUiState::Recovered | RecordingUiState::Failed
-        );
-        if live {
-            return Err(IpcError {
-                code: IpcErrorCode::Internal,
-                message: "a recording is already running".to_owned(),
-                account_id: None,
-                retriable: false,
-            });
-        }
+    refuse_a_second_session(guard.as_ref())?;
+    // Under the lock: a stop of keeper that comes later waits for it, and finds this
+    // session to finish.
+    refuse_while_keeper_ends()?;
+    #[cfg(all(desktop, debug_assertions))]
+    if crate::quitting::stalls("start") {
+        std::thread::sleep(Duration::from_secs(60));
     }
 
     // The destination pre-flight gate (Story 19.5, AD-33): the user-chosen (or
@@ -1772,8 +2008,11 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // blank" and "where does one tag end" is how a field starts round-tripping
     // differently depending on which surface last saved it.
     let session_id = mint_session_id(&data_dir)?;
+    // Before there is a folder: what is in it says from the first whether it has a lock.
+    let lock = crate::unfinished_recordings::lock_session(&data_dir, &session_id).map(Arc::new);
     let session_meta = keeper_recordings::recording::SessionMeta {
         linked_note: note.clone(),
+        unlocked: lock.is_none(),
         ..keeper_recordings::recording::SessionMeta::from_input(
             Some(session_id.clone()),
             &keeper_recordings::recording::SessionMetaInput {
@@ -1801,22 +2040,28 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         camera: camera_on,
     };
     let started_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    let (manifest, folder, reservation) = create_session_folder(
-        &state.reserved_recording_folders,
-        &directory,
-        &template,
-        &now,
-        title.as_deref(),
-        |folder| {
-            SessionManifest::create_with_meta(
-                folder,
-                capture_target.clone(),
-                devices,
-                Some(session_meta.clone()),
-                Some(started_at.clone()),
-            )
-        },
-    )?;
+    // All above may have waited for a disk, and so may what comes next: asked again below.
+    let created = refuse_while_keeper_ends().and_then(|()| {
+        create_session_folder(
+            &state.reserved_recording_folders,
+            &directory,
+            &template,
+            &now,
+            title.as_deref(),
+            |folder| {
+                SessionManifest::create_with_meta(
+                    folder,
+                    capture_target.clone(),
+                    devices,
+                    Some(session_meta.clone()),
+                    Some(started_at.clone()),
+                )
+            },
+        )
+    });
+    let (manifest, folder, reservation) = created.inspect_err(|_| {
+        crate::unfinished_recordings::forget(&data_dir, &session_id);
+    })?;
     // Story 21.3: an audio-only session seeds `audio-0000.m4a`; the classic video
     // session keeps `screen-0000.mov` (17.1's `nextSegmentPath` then numbers
     // rotations either way). The extension beside it is this session's media
@@ -1828,7 +2073,11 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // plain folder and for a machine with no engine: both record to disk and
     // commit nothing, which is the degrade this epic is built around (NFR-34).
     let sync = open_recording_sync(&destination, media_extension, None);
-    // Story 42.1: open this session's archive half and insert its row. HERE,
+    #[cfg(all(desktop, debug_assertions))]
+    if crate::quitting::stalls("made") {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    // Story 42.1: open this session's archive half; its row is inserted by the driver. HERE,
     // because a row needs both halves of what has just become true: the folder
     // exists (so there is a path to describe) and the destination is resolved (so
     // there is a root to describe it RELATIVE to, which is what lets the row
@@ -1841,7 +2090,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // must be sent before the driver task and the durability reader are built,
     // and both of them take the archive half.
     let archive = recording_archive_port(state).map(|port| {
-        let archive = Arc::new(
+        Arc::new(
             RecordingArchiveSession::open(
                 port,
                 session_id.clone(),
@@ -1855,13 +2104,7 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
                 #[cfg(not(desktop))]
                 let _ = (session_id, tags);
             })),
-        );
-        // The row is built from the manifest `create_with_meta` just wrote, not
-        // from the pieces it was built out of, so the row and the folder say the
-        // same thing about the same session — and so the row a rebuild would
-        // derive from that file is the row written here.
-        archive.started(&manifest);
-        archive
+        )
     });
     // Story 41.6: the same seam, asked the other way round. The sink pushes
     // facts INTO the engine as it records; this reads one fact back out on the
@@ -1944,16 +2187,62 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // trigger deferred while this session recorded (the archive follows every
     // recordings root) — cloned out now, because the task outlives this call.
     let index_handles = RecordingsIndexHandles::of(state);
-    // Story 88.9: nothing below can fail the start, and the driver's finalize
-    // clears what this holds, so the note is linked before the driver exists.
-    if let Some(note) = note {
-        crate::note_recording_ipc::started(note, session_id);
-    }
     let clock = SessionClock::new(pause.is_some());
     let task_clock = clock.clone();
     // The handle is stored into the run slot below (Story 18.2): aborting it is
     // the quit kill-timeout's force-kill lever (see `RecordingRun::driver`).
-    let driver = tauri::async_runtime::spawn(async move {
+    let task_writers = writers.clone();
+    let recorder = recorder(lock.clone());
+    let made = Arc::new(Made {
+        above: reservation.made_above.clone(),
+        data_dir,
+        session_id: session_id.clone(),
+        folder,
+        lock: lock.clone(),
+    });
+    let unmade = Arc::clone(&made);
+    crate::unfinished_recordings::remember(&made.data_dir, &session_id, &made.folder);
+    let (tells, began) = tokio::sync::oneshot::channel();
+    let answer: Answer = Arc::new(Mutex::new(Some(tells)));
+    let (held_note, held_session) = (note.clone(), session_id.clone());
+    let mut stop_rx = stop_rx;
+    let session = async move {
+        let claimed = Claimed {
+            reservation: Some(reservation),
+            writers: task_writers.clone(),
+            lock,
+        };
+        let left_archive = task_archive.clone();
+        // It ends before it records anything, because `why`.
+        let never_began = {
+            let (status, platform) = (task_status.clone(), task_platform.clone());
+            let (made, archive) = (Arc::clone(&made), left_archive.clone());
+            let writers = task_writers.clone();
+            move |why: String| async move {
+                // Not while its recorder may still make a file: then it is for the next start.
+                if !writers.as_ref().is_some_and(Writers::any) {
+                    let took = move || made.never_began(archive.as_deref());
+                    let _ = tauri::async_runtime::spawn_blocking(took).await;
+                    status_lock(&status).output_path = None;
+                }
+                fail_recording_snapshot(&status, platform.as_ref(), why);
+            }
+        };
+        // Story 88.9: the note is tagged before anything records, and the finalize
+        // takes the tags away.
+        let linked =
+            linked_before_a_stop(note, made.session_id.clone(), &manifest, &mut stop_rx).await;
+        let Some(linked) = linked else {
+            never_began(NEVER_BEGAN.to_owned()).await;
+            drop(claimed);
+            // `answer` goes with this, and that is the answer.
+            return release_deferred_recordings_index_rebuild(index_handles);
+        };
+        // Whether it records or did, and why it did not begin.
+        let began = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(Mutex::new(None));
+        let (begins, answers, fails) = (began.clone(), answer.clone(), failed.clone());
+        let session_manifest = manifest.clone();
         // Fold sidecar events through the platform-free machine into the shared
         // snapshot as they arrive (live — unlike `drive_session`'s buffered
         // replay), and hand every closed segment to the destination profile.
@@ -1967,27 +2256,92 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
             mic_lost: Box::new(move |cause| task_telemetry.capture_mic_lost(cause)),
             mic_lost_reported: [false; 3],
             clock: task_clock,
+            writers: task_writers.clone(),
+            lock: made.lock.clone(),
         };
-        let sink = Box::new(move |event: RecordingEvent| sink_state.handle(event))
-            as Box<dyn FnMut(RecordingEvent) + Send>;
+        let sink = Box::new(move |event: RecordingEvent| {
+            let has_begun = begins.load(Ordering::SeqCst);
+            if !has_begun {
+                match &event {
+                    RecordingEvent::Failed { message } => {
+                        *plain_lock(&fails) = Some(message.clone());
+                        return;
+                    }
+                    // How it ended, before it began: there is nothing to finish.
+                    RecordingEvent::Stopping | RecordingEvent::Finalized => return,
+                    _ => {}
+                }
+            }
+            let hears = matches!(event, RecordingEvent::CaptureStarted);
+            if hears && !has_begun {
+                begins.store(true, Ordering::SeqCst);
+                // Its row in the index, from the manifest `create_with_meta` wrote, not
+                // from the pieces it was built out of: so the row a rebuild would derive
+                // from that file is the row written here. Once there is a recording, and
+                // before its first segment.
+                if let Some(archive) = &sink_state.archive {
+                    archive.started(&sink_state.manifest);
+                }
+            }
+            sink_state.handle(event);
+            if hears {
+                // It records from here on, and not before: whoever started it is told now.
+                answer_with(&answers, Ok(linked));
+            }
+        }) as Box<dyn FnMut(RecordingEvent) + Send>;
 
+        let stall_writers = task_writers.clone();
         let outcome = recorder
             .run_session(
                 params,
                 async move {
                     // A dropped sender (stop after terminal) must also resolve.
                     let _ = stop_rx.await;
+                    #[cfg(not(all(desktop, debug_assertions)))]
+                    drop(stall_writers);
+                    #[cfg(all(desktop, debug_assertions))]
+                    if ["recorder", "writer"]
+                        .into_iter()
+                        .any(crate::quitting::stalls)
+                    {
+                        // The second one leaves a thread behind that never lets go.
+                        if let Some(writers) =
+                            stall_writers.filter(|_| crate::quitting::stalls("writer"))
+                        {
+                            writers.begins().never_ended();
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    #[cfg(all(desktop, debug_assertions))]
+                    if crate::quitting::stalls("panic") {
+                        panic!("a debug build's seam");
+                    }
                 },
                 sink,
             )
             .await;
+        // The sidecar's own hold on the lock is over; this process has it still.
+        drop(recorder);
 
         // A run failure (spawn fault, non-zero exit, unsupported) that did not
         // already surface as a terminal event becomes an honest failed snapshot —
         // with the Story 18.4 fault notification fired on onset (deduped against
         // the sink path inside `fail_recording_snapshot`).
-        if let Err(error) = outcome {
-            fail_recording_snapshot(&task_status, task_platform.as_ref(), error.to_string());
+        let fault = outcome.err().map(|error| error.to_string());
+        if !began.load(Ordering::SeqCst) {
+            // Stopped before anything played, or nothing could be opened. What was made is
+            // taken back, and that is all: whatever lies in its place by now is not this
+            // session's.
+            let why = plain_lock(&failed).take().or(fault);
+            let why = why.unwrap_or_else(|| NEVER_BEGAN.to_owned());
+            answer_with(&answer, Err(why.clone()));
+            let_go_of_the_note(&session_manifest);
+            never_began(why).await;
+            drop(claimed);
+            return release_deferred_recordings_index_rebuild(index_handles);
+        }
+        if let Some(why) = fault {
+            fail_recording_snapshot(&task_status, task_platform.as_ref(), why);
         }
 
         // The session can no longer write anything: release the live-folder
@@ -1997,13 +2351,54 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
         // the terminal reconcile+write in the sink above always completes
         // before the folder becomes recoverable. An aborted driver (quit
         // kill-timeout) drops the future, which drops this guard the same way.
-        drop(reservation);
+        if !task_writers.as_ref().is_some_and(Writers::any) {
+            let left = Arc::clone(&made);
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                left.close_what_is_left(left_archive.as_deref());
+            })
+            .await;
+        }
+        // Nobody waits for this: what keeper does not come to now the next start does.
+        let platform = Arc::clone(&index_handles.platform);
+        tauri::async_runtime::spawn_blocking(move || forget_once_archived(&platform, &made));
+        drop(claimed);
         // The folder is released, so a recordings-index refresh that waited
         // for this session may run now (the archive follows every recordings
         // root). An aborted driver never gets here; the next trigger, or the
         // next start, runs whatever was deferred.
         release_deferred_recordings_index_rebuild(index_handles);
+    };
+
+    // The one step from which there is a recording: nothing slow stands between the
+    // question whether keeper ends and the driver in its slot, where a stop finds it.
+    let launched = launch_unless_keeper_ends(|| {
+        // Whoever asks from here on which note records is told, tagged or not.
+        if let Some(note) = held_note {
+            crate::note_recording_ipc::hold(note, held_session);
+        }
+        *guard = Some(RecordingRun {
+            session_id: session_id.clone(),
+            stop_tx: Some(stop_tx),
+            status: status.clone(),
+            driver: Driver::spawn(session),
+            // The meter denominator, captured from this session's settings read
+            // (Story 18.3) — never re-read from the mutable store while live.
+            segment_cap_mb: segment_mb,
+            // The volume the disk guard probes (Story 18.5) — the resolved
+            // destination the pre-start gate just validated.
+            destination_dir: directory,
+            // The session's durability reading (Story 41.6) — `None` for a plain
+            // folder, which never asks the engine anything.
+            durability,
+            pause,
+            writers,
+            clock,
+        });
     });
+    if let Err(refused) = launched {
+        unmade.take_back();
+        return Err(refused);
+    }
 
     // Story 18.5: the live disk-space guard. A ~1 Hz task probes the
     // destination volume's free space (the same `fs4` probe as the pre-start
@@ -2056,29 +2451,21 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
                 // The identical idempotent trigger the tray Stop / ⌘Q use —
                 // the session finalizes on the normal graceful path, and a
                 // racing user stop simply finds the one-shot already taken.
-                stop_active_recording(&guard_app.state::<AppState>());
+                // The question for the space may have taken long: a session
+                // that came meanwhile is not the one it was asked for.
+                let app_state = guard_app.state::<AppState>();
+                stop_run(&app_state.recording_run, |run| {
+                    Arc::ptr_eq(&run.status, &guard_status)
+                });
             });
         }
     });
 
-    let snapshot = status_lock(&status).clone();
-    *guard = Some(RecordingRun {
-        stop_tx: Some(stop_tx),
+    Ok(Begun {
+        session_id,
         status,
-        driver: Some(driver),
-        // The meter denominator, captured from this session's settings read
-        // (Story 18.3) — never re-read from the mutable store while live.
-        segment_cap_mb: segment_mb,
-        // The volume the disk guard probes (Story 18.5) — the resolved
-        // destination the pre-start gate just validated.
-        destination_dir: directory,
-        // The session's durability reading (Story 41.6) — `None` for a plain
-        // folder, which never asks the engine anything.
-        durability,
-        pause,
-        clock,
-    });
-    Ok(snapshot)
+        began,
+    })
 }
 
 /// How the live session is paused: `None` with nothing live, `Some(None)` when its
@@ -2096,8 +2483,16 @@ pub(crate) fn live_pause_control(state: &AppState) -> Option<Option<PauseControl
 /// item, so both fire the identical idempotent trigger — a second stop (or a
 /// stop after the session ended) is a no-op, never an error, never a kill.
 pub(crate) fn stop_active_recording(state: &AppState) {
-    let mut guard = slot_lock(&state.recording_run);
-    if let Some(run) = guard.as_mut() {
+    stop_run(&state.recording_run, |_| true);
+}
+
+/// Stop the session in `slot` if it is the one that is meant: asked and done in one step.
+pub(crate) fn stop_run(
+    slot: &Mutex<Option<RecordingRun>>,
+    is_meant: impl FnOnce(&RecordingRun) -> bool,
+) {
+    let mut guard = slot_lock(slot);
+    if let Some(run) = guard.as_mut().filter(|run| is_meant(run)) {
         if let Some(tx) = run.stop_tx.take() {
             // A send failure means the driver task already ended — nothing to stop.
             let _ = tx.send(());
@@ -2175,48 +2570,78 @@ pub(crate) fn live_snapshot(
     Some((snapshot, run.segment_cap_mb, run.durability.clone()))
 }
 
-/// Stop and finalize the live recording session for a confirmed quit (Story
-/// 18.2): fire the graceful `stop` trigger (the same idempotent one-shot as
-/// Stop everywhere else), then await the session reaching a terminal state
-/// under [`QUIT_FINALIZE_TIMEOUT`]. On timeout, abort the stored driver task —
-/// dropping `run_session` drops the sidecar child, whose `kill_on_drop(true)`
-/// force-terminates it — then block (bounded by [`QUIT_KILL_JOIN_TIMEOUT`]) on
-/// the handle so that drop, and thus the kill, actually completes before quit
-/// proceeds — so quit is never hung and `keeper-rec` is never orphaned. A quit
-/// with no (or an already-terminal) session returns at once; force-kill fires
-/// ONLY on the quit kill-timeout, never on a normal Stop.
-pub(crate) fn finalize_recording_for_quit(state: &AppState) {
-    stop_active_recording(state);
-    let taken = {
-        let mut guard = slot_lock(&state.recording_run);
-        guard
-            .as_mut()
-            .map(|run| (run.status.clone(), run.driver.take()))
+/// Settles once nothing can write into a cut-off session's files any more. This process
+/// knows it of its own recorder's threads. A sidecar is told to die, and nobody hears
+/// that it did: then this never settles.
+#[cfg(desktop)]
+async fn nobody_writes(writers: Option<Writers>) {
+    match writers {
+        Some(writers) => writers.ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Finish the recording session there is, as keeper ends (Story 18.2): fire the same
+/// graceful trigger as every other Stop, then wait for the driver's own end, which comes
+/// after the manifest's, for [`QUIT_FINALIZE_TIMEOUT`]. A driver that hangs is aborted,
+/// which force-terminates a sidecar. What one that did not come through left open is
+/// closed by the rule for a crash: here where it is certain that nobody writes in it any
+/// more, else by the next start. At once with no session, or one that is over.
+///
+/// Every wait is bounded, also the one for the slot: a start holds it over whatever its
+/// destination takes, and is refused before it makes anything once keeper ends.
+#[cfg(desktop)]
+pub(crate) async fn finish_recording(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+
+    let within = crate::quitting::left(QUIT_FINALIZE_TIMEOUT);
+    let by = tokio::time::Instant::now() + within;
+    let stops = app.clone();
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        let state = stops.state::<AppState>();
+        stop_active_recording(&state);
+        let guard = slot_lock(&state.recording_run);
+        guard.as_ref().map(|run| {
+            let folder = status_lock(&run.status).output_path.clone();
+            let folder = folder.map(PathBuf::from);
+            let session = folder.map(|folder| (run.session_id.clone(), folder));
+            (run.driver.clone(), run.writers.clone(), session)
+        })
+    });
+    let (driver, writers, session) = match tokio::time::timeout_at(by, session).await {
+        Ok(Ok(Some(session))) => session,
+        Ok(Ok(None)) => return,
+        Ok(Err(error)) => return tracing::error!(%error, "quit: the recording was not stopped"),
+        Err(_) => return tracing::warn!("quit: a recording that is being started hangs"),
     };
-    let Some((status, driver)) = taken else {
-        return;
-    };
-    let outcome = tauri::async_runtime::block_on(finalize_within(
-        &status,
-        QUIT_FINALIZE_TIMEOUT,
-        QUIT_FINALIZE_POLL,
-    ));
-    if outcome == FinalizeOutcome::TimedOut {
-        tracing::warn!(
-            timeout_secs = QUIT_FINALIZE_TIMEOUT.as_secs(),
-            "quit: recording did not finalize within the kill-timeout; \
-             aborting the driver task (sidecar force-terminated via kill_on_drop)"
-        );
-        if let Some(driver) = driver {
+    match tokio::time::timeout_at(by, driver.ended()).await {
+        Ok(Ended::Through) if writers.as_ref().is_none_or(Writers::are_through) => return,
+        Ok(Ended::Through) => tracing::warn!("quit: a file of the recording is not finished"),
+        Ok(Ended::CutOff) => tracing::error!("quit: the recording broke off"),
+        Err(_) => {
+            tracing::warn!("quit: the recording did not finish in time; it is ended");
             driver.abort();
-            // `abort()` only schedules cancellation — block (bounded) on the
-            // handle so the `run_session` future is actually dropped (and its
-            // `kill_on_drop` child SIGKILLed) before we let the process exit,
-            // rather than racing process teardown and orphaning the sidecar.
-            let _ = tauri::async_runtime::block_on(async {
-                tokio::time::timeout(QUIT_KILL_JOIN_TIMEOUT, driver).await
-            });
         }
+    }
+    // `abort()` only schedules the end; the kill of a sidecar comes with it.
+    let killed = crate::quitting::left(QUIT_KILL_JOIN_TIMEOUT);
+    let still = async {
+        driver.ended().await;
+        nobody_writes(writers).await;
+    };
+    if tokio::time::timeout(killed, still).await.is_err() {
+        return tracing::warn!(
+            "quit: the recorder may still write; the next start closes its files"
+        );
+    }
+    let Some((id, folder)) = session else { return };
+    let closed = tauri::async_runtime::spawn_blocking(move || {
+        HeldSession::open(&folder, Some(&id), &Writer::IsDone(None))
+            .is_ok_and(|mut held| held.finish() == Unfinished::Finished)
+    });
+    match tokio::time::timeout(crate::quitting::left(QUIT_KILL_JOIN_TIMEOUT), closed).await {
+        Ok(Ok(true)) => tracing::info!("quit: what the recorder left open is closed"),
+        _ => tracing::warn!("quit: the next start closes what the recorder left open"),
     }
 }
 
@@ -2385,27 +2810,10 @@ fn destination_profile_table(_platform: &Arc<dyn Platform>) -> DestinationProfil
 /// never rewritten to `recovered` mid-capture.
 pub(crate) fn recover_orphaned_recordings_impl(state: &AppState) {
     let handles = RecordingsIndexHandles::of(state);
-    let Some(plans) = recordings_index_plans(&handles.platform) else {
+    let Ok(data_dir) = handles.platform.data_dir() else {
         return;
     };
-    let mut recovered_all = Vec::new();
-    {
-        let _scan = plain_lock(&state.recovery_scan);
-        let is_active =
-            |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
-        for plan in &plans {
-            let recovered = recover_orphaned_sessions(&plan.root, &is_active);
-            if !recovered.is_empty() {
-                tracing::info!(
-                    count = recovered.len(),
-                    root_kind = %plan.root_kind(),
-                    profile = plan.profile_id.as_deref().unwrap_or("-"),
-                    "startup recovery marked orphaned session(s) recovered"
-                );
-            }
-            recovered_all.extend(recovered);
-        }
-    }
+    let looked = repair(state, &data_dir, Repair::Start, &BTreeSet::new());
     // Story 42.1: the same pass, for the index — and since the archive followed
     // every recordings root, for EVERY root, not only the one recordings land
     // in today. The recovery walk above has just reconciled every manifest
@@ -2416,12 +2824,194 @@ pub(crate) fn recover_orphaned_recordings_impl(state: &AppState) {
     // skip set exactly as a triggered one does, and goes through the same
     // gate, so a settings save that lands during boot coalesces with it.
     run_recordings_index_rebuild(&handles, RecordingsIndexTrigger::because("keeper started"));
-    // Story 88.9: last, because it may wait for the notes registry to list a
-    // recovered session's note — the index must not wait with it. Then every
-    // open vault is swept of tags a crash left, once the registry has listed
-    // and indexed them.
-    finish_recovered_notes(&recovered_all, true);
-    crate::note_recording_ipc::sweep_stale_tags(crate::note_recording_ipc::VAULT_WAIT);
+    std::thread::scope(|threads| {
+        // Beside the notes: they may be waited for longer than a recorder still writes.
+        let hindered = looked.hindered.clone();
+        let (handles, data_dir) = (&handles, &data_dir);
+        threads.spawn(move || {
+            // The archive has them now: what was finished above goes from the list.
+            let mut later = repair_and_tell(state, handles, data_dir, Repair::Listed, &hindered);
+            later.waits |= looked.waits;
+            later.hindered.extend(hindered);
+            come_back_to_the_unfinished(state, handles, data_dir, later);
+        });
+        // Story 88.9: it may wait for the notes registry to list a recovered session's
+        // note — the index must not wait with it. Then every open vault is swept of tags a
+        // crash left, once the registry has listed and indexed them.
+        finish_recovered_notes(&looked.finished, true);
+        crate::note_recording_ipc::sweep_stale_tags(crate::note_recording_ipc::VAULT_WAIT);
+    });
+}
+
+/// The same for the one folder that is recorded into from now on.
+fn repair_below(state: &AppState, below: &Path) {
+    let handles = RecordingsIndexHandles::of(state);
+    let Ok(data_dir) = handles.platform.data_dir() else {
+        return;
+    };
+    let nothing = BTreeSet::new();
+    let looked = repair_and_tell(state, &handles, &data_dir, Repair::Below(below), &nothing);
+    come_back_to_the_unfinished(state, &handles, &data_dir, looked);
+}
+
+/// Which unfinished sessions a repair looks for.
+#[derive(Clone, Copy)]
+enum Repair<'a> {
+    /// All there are, once at each start of keeper: a try of each is counted by it.
+    Start,
+    /// Those below one folder.
+    Below(&'a Path),
+    /// Those that are written down.
+    Listed,
+}
+
+/// Finish what can be finished now. Whatever stays is written down, to be looked at again;
+/// one that was tried often enough for now is left alone by all of them.
+fn repair(
+    state: &AppState,
+    data_dir: &Path,
+    which: Repair<'_>,
+    skip: &BTreeSet<String>,
+) -> crate::unfinished_recordings::Look {
+    let _scan = plain_lock(&state.recovery_scan);
+    let now = now_ms();
+    let locks = crate::unfinished_recordings::locks(data_dir);
+    let resting = crate::unfinished_recordings::resting(data_dir, now);
+    let records = |folder: &Path| plain_lock(&state.reserved_recording_folders).contains(folder);
+    let left_alone = |folder: &Path| resting.contains(folder) || records(folder);
+    let asked = |records| Asked {
+        locks: &locks,
+        records,
+        // The Mac's recorder is a program of its own.
+        outlives: cfg!(target_os = "macos"),
+    };
+    let mut looked = crate::unfinished_recordings::Look::default();
+    // First those that are known by their own folders, wherever they are.
+    if !matches!(which, Repair::Below(_)) {
+        let about = crate::unfinished_recordings::About {
+            now,
+            first: matches!(which, Repair::Start),
+            skip,
+            asked: asked(&records),
+            archived: &|folder| is_archived(&state.platform, folder),
+        };
+        looked = crate::unfinished_recordings::look(data_dir, &about);
+    }
+    let roots = match which {
+        Repair::Start => recordings_index_plans(&state.platform).map_or_else(Vec::new, |plans| {
+            plans.into_iter().map(|plan| plan.root).collect()
+        }),
+        Repair::Below(folder) => vec![folder.to_path_buf()],
+        Repair::Listed => Vec::new(),
+    };
+    for root in roots {
+        let found = recover_orphaned_sessions(&root, asked(&left_alone));
+        if !found.finished.is_empty() {
+            tracing::info!(
+                count = found.finished.len(),
+                "recovery marked orphaned session(s) recovered"
+            );
+        }
+        looked.finished.extend(found.finished);
+        for folder in &found.hindered {
+            let id = crate::unfinished_recordings::write_down(data_dir, folder, Some(now));
+            looked.hindered.extend(id);
+        }
+        for folder in found.live.iter().filter(|folder| !records(folder)) {
+            crate::unfinished_recordings::write_down(data_dir, folder, None);
+            looked.waits = true;
+        }
+    }
+    looked
+}
+
+/// [`repair`], and tell of whatever it finished, the archive and the notes, until there is
+/// no more of it: nothing that a repair came to is known only to itself.
+fn repair_and_tell(
+    state: &AppState,
+    handles: &RecordingsIndexHandles,
+    data_dir: &Path,
+    which: Repair<'_>,
+    skip: &BTreeSet<String>,
+) -> crate::unfinished_recordings::Look {
+    let mut all = repair(state, data_dir, which, skip);
+    let mut finished = all.finished.clone();
+    while !finished.is_empty() {
+        let trigger = RecordingsIndexTrigger::because("an unfinished recording was finished");
+        run_recordings_index_rebuild(handles, trigger);
+        finish_recovered_notes(&finished, true);
+        // The archive has them now, so they go from the list; and more may have come to
+        // its end meanwhile.
+        let skip = skip.union(&all.hindered).cloned().collect();
+        let more = repair(state, data_dir, Repair::Listed, &skip);
+        all.waits |= more.waits;
+        all.hindered.extend(more.hindered);
+        finished = more.finished;
+        all.finished.extend_from_slice(&finished);
+    }
+    all
+}
+
+/// Look again, later in this run, at what this keeper could not finish: a session whose
+/// recorder outlived the last keeper as soon as that ends, and one of which something did
+/// not read once more, after a minute.
+fn come_back_to_the_unfinished(
+    state: &AppState,
+    handles: &RecordingsIndexHandles,
+    data_dir: &Path,
+    looked: crate::unfinished_recordings::Look,
+) {
+    let nothing = BTreeSet::new();
+    let mut hindered = looked.hindered;
+    let mut waits = looked.waits;
+    for round in 1_u32.. {
+        let once_more = round <= 6 && !hindered.is_empty();
+        if !waits && !once_more {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(if round <= 6 { 10 } else { 60 }));
+        #[cfg(desktop)]
+        if crate::quitting::stopping() {
+            return;
+        }
+        let skip = if round == 6 { &nothing } else { &hindered };
+        let looked = repair_and_tell(state, handles, data_dir, Repair::Listed, skip);
+        waits = looked.waits;
+        hindered.extend(looked.hindered);
+    }
+}
+
+/// Whether the archive has the finished session in `folder`, or never will: it follows no
+/// root that holds this folder, or there is none.
+fn is_archived(platform: &Arc<dyn Platform>, folder: &Path) -> bool {
+    let (Ok(data_dir), Some(plans)) = (platform.data_dir(), recordings_index_plans(platform))
+    else {
+        return false;
+    };
+    let followed = plans.iter().any(|plan| folder.starts_with(&plan.root));
+    if !followed || !keeper_core::archive::db::db_path(&data_dir).exists() {
+        return true;
+    }
+    let holds = || {
+        let conn = keeper_core::archive::db::open_readonly_archive_db(&data_dir).ok()?;
+        let manifest = SessionManifest::load(folder).ok()?;
+        keeper_recordings::archive_recordings::recordings::holds_session(&conn, &manifest).ok()
+    };
+    holds().unwrap_or(false)
+}
+
+/// Take a session off the list of unfinished ones: its manifest says that it is over, on
+/// the disk, and the archive has it. Its rows are on their way when this begins.
+fn forget_once_archived(platform: &Arc<dyn Platform>, made: &Made) {
+    if !keeper_recordings::recording::session_is_over(&made.folder, &made.session_id) {
+        return;
+    }
+    for _ in 0..20 {
+        if is_archived(platform, &made.folder) {
+            return crate::unfinished_recordings::forget(&made.data_dir, &made.session_id);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// The handles a refresh needs, cloned out of [`AppState`] so a detached

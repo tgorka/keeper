@@ -132,17 +132,17 @@ pub struct AppState {
 /// the process-facing pieces (the stop trigger and the polled status snapshot);
 /// the platform-free state machine lives inside the driver task.
 pub struct RecordingRun {
+    /// The session's identity.
+    #[cfg_attr(mobile, allow(dead_code))]
+    pub(crate) session_id: String,
     /// Fires the graceful `stop` request into the session task (one-shot;
     /// `None` after a stop was requested).
     pub(crate) stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     /// The status snapshot shared with (and kept current by) the driver task.
     pub(crate) status: Arc<Mutex<RecordingStatusVm>>,
-    /// The driver-task handle (Story 18.2). Aborting it drops the
-    /// `run_session` future, whose `kill_on_drop(true)` child then
-    /// force-terminates the `keeper-rec` sidecar — the quit kill-timeout's
-    /// only force-kill lever (the child is a local inside `run_session`).
-    /// `None` after [`finalize_recording_for_quit`] took it.
-    pub(crate) driver: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// The driver task (Story 18.2), here until the slot goes to another
+    /// session, and it goes to none before the driver has ended.
+    pub(crate) driver: Driver,
     /// The segment-size cap (decimal MB) captured from the segmentation settings
     /// at `recording_start` (Story 18.3) — the segment meter's denominator,
     /// surfaced as `RecordingStatusVm::segment_cap_mb` by [`recording_snapshot`].
@@ -167,18 +167,121 @@ pub struct RecordingRun {
     pub(crate) durability: Option<Arc<RecordingDurabilityReader>>,
     /// How this session is paused, or `None` when its recorder cannot.
     pub(crate) pause: Option<PauseControl>,
+    /// What of its recorder can still write its files, where that is a thread of this
+    /// process; `None` for a sidecar.
+    #[cfg_attr(mobile, allow(dead_code))]
+    pub(crate) writers: Option<keeper_recorder::writers::Writers>,
     /// The session's recorded time, the sink's own: read with each snapshot, because the
     /// computer may have slept since the last event.
     pub(crate) clock: SessionClock,
 }
 
+/// The task that drives one recording session. Its end comes after everything it does:
+/// the snapshot says how a session ended before the manifest and the note are written.
+/// Aborting it drops the `run_session` future, whose `kill_on_drop(true)` child then
+/// force-terminates the `keeper-rec` sidecar — the only force-kill lever there is (the
+/// child is a local inside `run_session`).
+#[derive(Clone)]
+pub(crate) struct Driver {
+    #[cfg_attr(mobile, allow(dead_code))]
+    abort: Option<tokio::task::AbortHandle>,
+    ended: tokio::sync::watch::Receiver<Option<Ended>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// It did all it had to: the manifest and the note are written.
+    Through,
+    /// It was aborted, or it panicked: what it had open is as it was then, and another
+    /// thread or process may still be writing in it.
+    CutOff,
+}
+
+/// Says how its task ended: cut off, unless that said otherwise before.
+struct Ends(tokio::sync::watch::Sender<Option<Ended>>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|ended| {
+            let cut = ended.is_none();
+            ended.get_or_insert(Ended::CutOff);
+            cut
+        });
+    }
+}
+
+impl Driver {
+    pub(crate) fn spawn(session: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
+        let (said, ended) = tokio::sync::watch::channel(None);
+        let ends = Ends(said);
+        let task = tauri::async_runtime::spawn(async move {
+            let ends = ends;
+            session.await;
+            ends.0.send_replace(Some(Ended::Through));
+        });
+        Self {
+            abort: Some(task.inner().abort_handle()),
+            ended,
+        }
+    }
+
+    /// One that has ended, for a slot whose session a test makes up.
+    #[cfg(test)]
+    pub(crate) fn over() -> Self {
+        Self {
+            abort: None,
+            ended: tokio::sync::watch::channel(Some(Ended::Through)).1,
+        }
+    }
+
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some()
+    }
+
+    #[cfg(desktop)]
+    pub(crate) async fn ended(&self) -> Ended {
+        let mut ended = self.ended.clone();
+        // An error is a sender that is gone without a word, which none is.
+        let said = ended.wait_for(Option::is_some).await;
+        said.ok().and_then(|said| *said).unwrap_or(Ended::CutOff)
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn abort(&self) {
+        if let Some(abort) = &self.abort {
+            abort.abort();
+        }
+    }
+}
+
 /// Lock an optional-slot mutex, recovering a poisoned lock instead of propagating —
 /// these slots hold plain data (a timestamp, a nav selection) with no invariant a
 /// mid-write panic could break, and a resume/nav concern must never panic the app.
+///
+/// A recording that starts holds its slot for as long as its destination takes, so whoever
+/// finds one taken waits beside the runtime ([`in_place`]).
 pub(crate) fn slot_lock<T>(slot: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
-    match slot.lock() {
+    match slot.try_lock() {
         Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            in_place(|| slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        }
+    }
+}
+
+/// Run `waits`, which may wait for a lock or a disk, where it is, and let the runtime's
+/// other tasks go on meanwhile. A worker that waits without saying so may be the one that
+/// drives the runtime's clock: then no time limit is over for as long as it waits, and an
+/// end of keeper has several.
+pub(crate) fn in_place<T>(waits: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let on_workers = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if on_workers {
+        tokio::task::block_in_place(waits)
+    } else {
+        waits()
     }
 }
 

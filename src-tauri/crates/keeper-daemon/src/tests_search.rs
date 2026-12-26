@@ -689,7 +689,10 @@ async fn a_stop_during_a_build_is_short_and_the_next_start_goes_on() {
     let began = Instant::now();
     let World { dir, hq, keeperd } = w;
     let stopped = keeperd.stop_reporting().await;
-    println!("keeperd stopped in {} ms", began.elapsed().as_millis());
+    let took = began.elapsed();
+    println!("keeperd stopped in {} ms", took.as_millis());
+    // Every task that keeperd runs hears the stop: none is waited for until its bound.
+    assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(!stopped.lock_kept);
     drop((stopped, hq));
     let counted = {

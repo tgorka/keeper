@@ -280,19 +280,15 @@ function RecorderControls({
       noteLink === null ? undefined : { title: noteLink },
       { profileId, path: at },
     );
-    if (!started) return;
-    // Either read failing leaves the block unnamed, which the block then says.
-    const now = await recordingLinkedNote().catch((error: unknown) => {
-      logFailure("mediaBlock.linkedNote")(error);
-      return null;
-    });
-    const named =
-      now === null || now.profileId !== profileId || now.path !== at
-        ? null
-        : await mediaBlockRecordStarted(source, now.sessionId).catch((error: unknown) => {
-            logFailure("mediaBlock.recordStarted")(error);
-            return null;
-          });
+    if (started === null) return;
+    // By the answer's own word: the recording is there, whether or not Rust could tag the
+    // note by now. A failure leaves the block unnamed, which the block then says.
+    const named = await mediaBlockRecordStarted(source, started.sessionId).catch(
+      (error: unknown) => {
+        logFailure("mediaBlock.recordStarted")(error);
+        return null;
+      },
+    );
     if (named !== null && replaceSource(named)) {
       saveNote();
     } else {

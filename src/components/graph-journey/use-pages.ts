@@ -10,7 +10,7 @@
  * A first page may be told in part before it lands, when a drive takes long: that part stands as
  * long as nothing else of the question does, and nothing is read after it until the page is whole.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useRef, useState } from "react";
 import { sentenceOf } from "./core-sentence";
 
 /** One page as an atlas answers it. */
@@ -55,6 +55,8 @@ export interface PagesOptions<H> {
    * list whose later pages would stand among the first.
    */
   whole?: number;
+  /** Lay incoming pages in via `startTransition` so typing stays uninterrupted. */
+  transition?: boolean;
   idOf(hit: H): string;
   /** What to say of a failure that carries no sentence of its own. */
   failure: string;
@@ -88,6 +90,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   const [results, setResults] = useState<Results<H, P>>(empty);
   const generation = useRef(0);
   const pending = useRef(false);
+  /** Cursor already fetched in this generation, cleared once `results` commits or retires. */
+  const requestedAfter = useRef<{ page: number; after: string } | null>(null);
   /** A refresh came while the same question was being read: read it once more after that. */
   const behind = useRef(false);
   /** What is read now: a refresh of anything else is a new reading. */
@@ -108,19 +112,26 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       if (ask === null) return;
       pending.current = true;
       const { idOf } = given.current;
+      const apply = (update: (previous: Results<H, P>) => Results<H, P>) => {
+        if (given.current.transition === true) startTransition(() => setResults(update));
+        else setResults(update);
+      };
       const soFar = (part: P) => {
         if (generation.current !== page || !pending.current) return;
         const hits = [...new Map(part.hits.map((hit) => [idOf(hit), hit])).values()];
-        setResults({
-          status: "ready",
-          hits,
-          count: part.count,
-          next: null,
-          error: null,
-          partial: null,
-          slow: part.slow ?? [],
-          key,
-          first: part,
+        apply((previous) => {
+          if (generation.current !== page || !pending.current) return previous;
+          return {
+            status: "ready",
+            hits,
+            count: part.count,
+            next: null,
+            error: null,
+            partial: null,
+            slow: part.slow ?? [],
+            key,
+            first: part,
+          };
         });
       };
       try {
@@ -134,7 +145,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         }
         if (generation.current !== page) return;
         pending.current = false;
-        setResults((previous) => {
+        apply((previous) => {
+          if (generation.current !== page) return previous;
           if (input.after != null && (previous.key !== key || previous.next !== input.after))
             return previous;
           const items = input.after == null ? [] : previous.hits;
@@ -164,7 +176,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
         if (generation.current !== page) return;
         pending.current = false;
         const sentence = sentenceOf(error, given.current.failure);
-        setResults((previous) => {
+        apply((previous) => {
+          if (generation.current !== page) return previous;
           // What is on screen still answers the question: say what went wrong beside it.
           if (input.after == null && previous.key === key && previous.status === "ready")
             return { ...previous, partial: sentence, slow: [] };
@@ -183,6 +196,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   const retire = useCallback(() => {
     generation.current += 1;
     pending.current = false;
+    requestedAfter.current = null;
     behind.current = false;
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
@@ -237,6 +251,7 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
   // Whatever landed, a page more or a failure too, is behind what changed meanwhile.
   // biome-ignore lint/correctness/useExhaustiveDependencies: every landing is a new `results`.
   useEffect(() => {
+    if (!pending.current) requestedAfter.current = null;
     if (behind.current && !pending.current) start.current();
   }, [results]);
 
@@ -246,9 +261,12 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       question === null ||
       results.key !== key ||
       results.next === null ||
-      results.status !== "ready"
+      results.status !== "ready" ||
+      (requestedAfter.current?.page === generation.current &&
+        requestedAfter.current.after === results.next)
     )
       return;
+    requestedAfter.current = { page: generation.current, after: results.next };
     void read({ ...question, after: results.next }, generation.current);
   }, [read, key, question, results.key, results.next, results.status]);
 
@@ -258,6 +276,8 @@ export function usePages<H, Q extends { after?: string | null }, P extends Page<
       return;
     }
     if (pending.current || question === null || results.key !== key) return;
+    requestedAfter.current =
+      results.next === null ? null : { page: generation.current, after: results.next };
     setResults({ ...results, status: "loading", error: null });
     void read(
       results.next === null ? question : { ...question, after: results.next },

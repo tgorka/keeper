@@ -26,6 +26,7 @@ use tokio::sync::watch;
 pub mod companion;
 pub mod layout;
 pub mod outside;
+pub mod sealed;
 pub mod server;
 pub mod transfer;
 pub mod written;

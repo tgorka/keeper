@@ -72,6 +72,28 @@ numbering, so a recording made here opens there.
   finished segment that cannot take its name stays under its `.partial` one, and the
   message names it.
 - **A computer that sleeps** records nothing meanwhile, and the clock leaves it out.
+- **A stop by the system** (a signal, keeper's background service stopping, a session
+  that ends) finishes the recording as *Finish and save* does and asks nobody
+  (`docs/linux.md`). A person who quits keeper while it records is asked first.
+- **A file whose writer does not stop** within that time is left as it is, with the
+  manifest, and the next start of keeper finishes both. It finds every unfinished
+  recording by its own folder, also where another one is recorded into by then
+  (`unfinished-recordings/` in keeper's data directory lists them). A recorder that is a
+  program of its own, as on a Mac, may outlive keeper: it holds a lock there as long as it
+  lives, and its recording is finished once it is gone, in the same run. One without a lock
+  (an older keeper's on a Mac, or where the lock could not be made) is left until none of
+  its files has changed for ten minutes.
+- **A start that does not come to record**, because it was stopped, nothing could be
+  opened, or no sound came (four seconds on Linux, fifteen on a Mac), leaves nothing:
+  keeper answers that it did not begin, and takes back its folder and its id. A note's
+  block that asked for it stays as it was.
+- **A recording is finished only whole**, at its ordinary end too: its folder and every
+  segment in it was read, and each file with a `.partial` name was given its own name or
+  found to hold nothing. Only names exactly as the recorder gives them count. Where one does
+  not read, cannot be renamed, or two could be the same segment, the recording stays
+  unfinished with what it has, and keeper tries again a minute later and at the next four
+  starts, then once a week. A folder that is not there (a drive that is away) is looked for
+  for ninety days.
 - **A crash** (or a kill) costs the last two or three seconds: every segment is
   written through under its `.partial` name with its index renewed every two
   seconds, and the next start or launch finishes it or, if it holds no sound yet,

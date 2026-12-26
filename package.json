@@ -74,6 +74,7 @@
     "check:decisions": "python3 scripts/check-decisions.py && python3 scripts/check-decisions-test.py",
     "check:measure-levels": "python3 scripts/measure-levels-test.py",
     "check:locator-parsers": "python3 scripts/check-locator-parsers.py",
+    "check:vault-free": "python3 scripts/check-module-edges.py --rule vault-free",
     "check:one-sqlite": "python3 scripts/check-module-edges.py --rule one-sqlite",
     "check:companion-not-shipped": "python3 scripts/check-companion-not-shipped.py && python3 scripts/check-companion-not-shipped-test.py",
     "check:sign-release": "python3 scripts/sign-release-test.py",

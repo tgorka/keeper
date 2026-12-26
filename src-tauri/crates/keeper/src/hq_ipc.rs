@@ -304,7 +304,10 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         std::sync::Arc::new(crate::files_readonly_ipc::open_here),
         move |_| {
             let _ = ds_app.emit(CONFIG_LAYERS_CHANGED_EVENT, ());
+            std::future::ready(())
         },
+        // As long as keeper runs.
+        std::future::pending(),
     ));
     let started = Arc::clone(&hq);
     let pending = PUSH_TARGET
@@ -413,23 +416,29 @@ const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// answered and kept first, bounded, and nothing more is sent (D-102). A lost
 /// answer costs a sign-in, or this device its place at the agents server.
 pub fn settle_for_quit() {
+    tauri::async_runtime::block_on(settle());
+}
+
+/// [`settle_for_quit`], for whoever ends keeper off its event loop.
+pub(crate) async fn settle() {
     use keeper_core::org_account::session;
 
-    let settled = async {
-        if in_daemon_mode() {
-            // The device's sign-in is keeperd's, which waits for its own.
-            tokio::time::timeout(SETTLE_WITHIN, session::settle()).await
-        } else {
-            tokio::time::timeout(SETTLE_WITHIN, async {
-                match service() {
-                    Some(hq) => hq.settle().await,
-                    None => session::settle().await,
-                }
-            })
-            .await
-        }
+    let within = SETTLE_WITHIN;
+    #[cfg(desktop)]
+    let within = crate::quitting::left(within);
+    let settled = if in_daemon_mode() {
+        // The device's sign-in is keeperd's, which waits for its own.
+        tokio::time::timeout(within, session::settle()).await
+    } else {
+        tokio::time::timeout(within, async {
+            match service() {
+                Some(hq) => hq.settle().await,
+                None => session::settle().await,
+            }
+        })
+        .await
     };
-    if tauri::async_runtime::block_on(settled).is_err() {
+    if settled.is_err() {
         tracing::warn!("what keeper sent to sign in was not answered within the quit's bound; the person may have to sign in again");
     }
 }

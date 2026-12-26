@@ -67,9 +67,11 @@ pub const START_WITHIN: Duration = Duration::from_secs(30);
 /// How long [`Headless::stop`] waits, after ending the pair, for the windows
 /// it started to exit on their own (story E03 S1): under a service manager
 /// they live in keeperd's unit, and what is left when keeperd exits is
-/// killed (`KillMode=mixed`), so keeperd outlives them when it can. Well
-/// inside the unit's `TimeoutStopSec=45`.
-pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(10);
+/// killed (`KillMode=mixed`), so keeperd outlives them when it can. More
+/// than the window's own bound for such a stop (`quitting.rs` in the shell),
+/// in which a recording may take 12 seconds to be finished. The stores close
+/// meanwhile.
+pub const WINDOW_EXIT_WITHIN: Duration = Duration::from_secs(15);
 
 /// The reapers of the windows keeperd started: each ends when its window
 /// has exited.
@@ -657,19 +659,19 @@ struct A2uiOwned {
     stopping: watch::Sender<bool>,
 }
 
-/// The whole stop's bound (the re-check of story E05 S2): the socket's
-/// drain, the window's wait ([`WINDOW_EXIT_WITHIN`]), the inner core and
-/// the A2UI opening ([`A2UI_STOP_WAIT`]), [`A2UI_FLUSH`], the window's
-/// uploads with the drives' drivers ([`UPLOAD_STOP_WAIT`]) and
-/// [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`] each wait for their own bound or what is left of
-/// this one, first come. Inside the unit's `TimeoutStopSec=45` (story E03
-/// S1), with room to exit: a stage cut short only keeps the lock.
+/// The whole stop's bound (the re-check of story E05 S2), inside the unit's
+/// `TimeoutStopSec=45` (story E03 S1) with room to exit. Three parts, and none can eat
+/// into another: what is asked of keeperd ends within [`FRONT_WITHIN`]; then, side by
+/// side, the windows keeperd started have [`WINDOW_EXIT_WITHIN`], and the stores close.
+/// Of those the inner core and the A2UI opening ([`A2UI_STOP_WAIT`]) with
+/// [`A2UI_FLUSH`] behind them go beside the uploads, the drives and the index
+/// ([`UPLOAD_STOP_WAIT`]); then come [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`]. A stage
+/// cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
 
-/// The socket's drain's share of [`STOP_WITHIN`] (Neon round 3): what a
-/// stalled wire command may hold the stop for, leaving the rest to the
-/// stages that close the stores.
-const DRAIN_WITHIN: Duration = Duration::from_secs(15);
+/// What a switch being followed and a stalled wire command may hold the stop for
+/// together (Neon round 3): the stages that close the stores have the rest.
+const FRONT_WITHIN: Duration = Duration::from_secs(12);
 
 /// How the stop's A2UI flush ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -1359,6 +1361,7 @@ impl Headless {
             let ds_hq = hq.hq();
             let ds_host = Arc::clone(&window_host);
             let ds_reconcile = hq.hq();
+            let mut quit = inner_quit.subscribe();
             inner_tasks.push(tokio::spawn(keeper_hq_client::drive_settings::follow(
                 ds_hq,
                 keeper_core::org_account::layout::DeviceClass::Desktop,
@@ -1366,12 +1369,16 @@ impl Headless {
                 Arc::new(crate::ports::open_files_here),
                 move |layers| {
                     ds_host.set_drive_settings(layers.clone());
+                    // The follower's own, so that it ends with keeperd's stop.
                     let reconcile = Arc::clone(&ds_reconcile);
-                    tokio::spawn(async move {
+                    async move {
                         if let Err(error) = reconcile.reconcile().await {
                             tracing::warn!(target: "keeper::daemon", %error, "the agents server did not follow drive settings");
                         }
-                    });
+                    }
+                },
+                async move {
+                    let _ = quit.wait_for(|quit| *quit).await;
                 },
             )));
         }
@@ -1511,7 +1518,7 @@ impl Headless {
     /// each stage waits for its own bound or what is left of it.
     pub async fn stop_reporting(self) -> Stopped {
         let deadline = tokio::time::Instant::now() + STOP_WITHIN;
-        let within = |bound: Duration| deadline.min(tokio::time::Instant::now() + bound);
+        let within = |bound| until(deadline, bound);
         let Self {
             server,
             lock,
@@ -1531,137 +1538,42 @@ impl Headless {
             ..
         } = self;
         quit.send_replace(true);
-        let _ = tokio::time::timeout_at(deadline, follow).await;
-        // The drain has its own share of the deadline (Neon round 3): a
-        // stalled wire command never eats the stages that close the stores.
-        if tokio::time::timeout_at(within(DRAIN_WITHIN), server.drain())
-            .await
-            .is_ok()
-        {
+        let front = within(FRONT_WITHIN);
+        let _ = tokio::time::timeout_at(front, follow).await;
+        let drained = tokio::time::timeout_at(front, server.drain()).await.is_ok();
+        if drained {
             tracing::info!(target: "keeper::daemon", "keeper's socket drained");
         } else {
-            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound");
+            tracing::warn!(target: "keeper::daemon", "keeper's socket did not drain within the stop's bound; keeperd keeps the data directory's lock until it exits");
         }
         // Relayed calls have been answered; a stream still relayed from the
         // window (one keeperd's own code opened, not a socket's) ends
         // `stopping`, and the window is told `cancel` for it. The shell's
-        // pair ends now, and keeper's window exits with it. keeperd waits
-        // for the windows it started (story E03 S1): under the service
-        // manager they share its unit, and whatever outlives keeperd there
-        // is killed, not closed.
+        // pair ends now, and keeper's window exits with it: from here on
+        // neither asks the other for anything, so keeperd closes its stores
+        // while it waits for the windows it started (story E03 S1). Under the
+        // service manager they share its unit, and whatever outlives keeperd
+        // there is killed, not closed.
         link.end_streams(stopping());
         pair_quit.send_replace(true);
-        let started: Vec<_> =
-            std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
-        if !started.is_empty() {
-            let exited = tokio::time::timeout_at(within(WINDOW_EXIT_WITHIN), async {
-                for reaper in started {
-                    let _ = reaper.await;
-                }
-            })
-            .await;
-            if exited.is_err() {
-                tracing::warn!(
-                    target: "keeper::daemon",
-                    within_s = WINDOW_EXIT_WITHIN.as_secs(),
-                    "keeper's window did not exit after its channel closed; keeperd stops without it"
-                );
-            }
-        }
-        // Story E05 S1: the inner core stops binding, the A2UI store's sync
-        // loop ends, and the `Hq` closes every replica before the lock goes.
-        inner_quit.send_replace(true);
-        let task = a2ui
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        a2ui.stopping.send_replace(true);
-        // One bound for the inner tasks and the A2UI opening together.
-        let until = within(A2UI_STOP_WAIT);
-        for mut task in inner_tasks {
-            if tokio::time::timeout_at(until, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        if let Some(mut task) = task {
-            if tokio::time::timeout_at(until, &mut task).await.is_err() {
-                tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
-                task.abort();
-                let _ = task.await;
-            }
-        }
-        let backend = a2ui
-            .backend
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // Something cut short past here may still run over a store on a
-        // thread the runtime cannot stop: the lock is then kept until keeperd
-        // exits (INV-1), and keeperd lets its runtime go at once.
-        let mut keep_lock = false;
-        if let Some(backend) = backend {
-            match flush_a2ui(deadline, within(A2UI_FLUSH), move || backend.flush_all()).await {
-                Flushed::Written => {}
-                Flushed::NotWritten => {
-                    tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
-                }
-                Flushed::StillRunning => {
-                    keep_lock = true;
-                    tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
-                }
-            }
-        }
-        // Story E05 S2 (the security review): the window's subscriptions end,
-        // every upload is asked to stop before its next file, and keeperd
-        // waits for them before the replicas close. One still running past
-        // the bound keeps the data directory's lock until keeperd exits.
-        // The drives' drivers and the search index end alongside, within the
-        // same bound. What the index has not written it reads again at the
-        // next start, so it never keeps the lock.
-        subscriptions.end_all();
-        window_host.uploads().cancel_all();
-        let search = tokio::task::spawn_blocking(move || inner.stop_search());
-        let (uploads_stopped, drives_stopped, _) =
-            tokio::time::timeout_at(within(UPLOAD_STOP_WAIT), async {
-                tokio::join!(
-                    window_host.uploads().wait(UPLOAD_STOP_WAIT),
-                    drives.stop(),
-                    search
-                )
-            })
-            .await
-            .unwrap_or((false, false, Ok(())));
-        if !uploads_stopped {
-            tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
-        }
-        if !drives_stopped {
-            tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
-        }
-        keep_lock |= !uploads_stopped || !drives_stopped;
-        if let Some(hq) = hq {
-            if tokio::time::timeout_at(within(HQ_STOP_WITHIN), hq.shutdown())
-                .await
-                .is_ok()
-            {
-                tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
-            } else {
-                // A replica's owner may still hold its SQLite file on a
-                // thread of its own that keeperd's runtime does not wait
-                // for: the lock is kept until this process exits (the
-                // kernel lets go of it with the descriptor), never handed
-                // back while a replica may be open (INV-1).
-                keep_lock = true;
-                tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
-            }
-            if tokio::time::timeout_at(within(SETTLE_WITHIN), hq.settle())
-                .await
-                .is_err()
-            {
-                tracing::warn!(target: "keeper::daemon", within_s = SETTLE_WITHIN.as_secs(), "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
-            }
-        }
+        let stores = async {
+            // Story E05 S1: the inner core stops binding, the A2UI store's sync
+            // loop ends, and the `Hq` closes every replica before the lock goes.
+            // Something cut short, here or in the drain, may still run over a store on
+            // a thread the runtime cannot stop: the lock is then kept until keeperd
+            // exits (INV-1), and keeperd lets its runtime go at once.
+            inner_quit.send_replace(true);
+            let panels = stop_panels(deadline, inner_tasks, &a2ui);
+            let drivers = stop_drivers(deadline, inner, drives, &window_host, &subscriptions);
+            let (panels_run, drivers_run) = tokio::join!(panels, drivers);
+            let replicas_run = match hq {
+                Some(hq) => close_replicas(deadline, &hq).await,
+                None => false,
+            };
+            panels_run || drivers_run || replicas_run
+        };
+        let (stores_run, ()) = tokio::join!(stores, windows_exit(deadline, &windows));
+        let keep_lock = stores_run || !drained;
         if keep_lock {
             std::mem::forget(Arc::clone(&lock));
         }
@@ -1670,6 +1582,145 @@ impl Headless {
             lock_kept: keep_lock,
         }
     }
+}
+
+fn until(deadline: tokio::time::Instant, bound: Duration) -> tokio::time::Instant {
+    deadline.min(tokio::time::Instant::now() + bound)
+}
+
+/// Wait for the windows keeperd started to exit on their own.
+async fn windows_exit(deadline: tokio::time::Instant, windows: &Windows) {
+    let started: Vec<_> =
+        std::mem::take(&mut *windows.lock().unwrap_or_else(PoisonError::into_inner));
+    let exited = tokio::time::timeout_at(until(deadline, WINDOW_EXIT_WITHIN), async {
+        for reaper in started {
+            let _ = reaper.await;
+        }
+    });
+    if exited.await.is_err() {
+        tracing::warn!(
+            target: "keeper::daemon",
+            within_s = WINDOW_EXIT_WITHIN.as_secs(),
+            "keeper's window did not exit after its channel closed; keeperd stops without it"
+        );
+    }
+}
+
+/// Wait for `task` until `by`, else cut it off. Whether something of it may still run:
+/// one that is cut off ends where it waits next, which may be never, and what it began on
+/// a thread goes on. So nobody waits for that.
+async fn cut_off_at(by: tokio::time::Instant, mut task: tokio::task::JoinHandle<()>) -> bool {
+    let ended = tokio::time::timeout_at(by, &mut task).await.is_ok();
+    if !ended {
+        task.abort();
+    }
+    !ended
+}
+
+/// End the inner core's tasks and the A2UI store's, and write the store's last rows.
+/// Whether something still runs over it.
+async fn stop_panels(
+    deadline: tokio::time::Instant,
+    inner_tasks: Vec<tokio::task::JoinHandle<()>>,
+    a2ui: &A2uiOwned,
+) -> bool {
+    let task = a2ui
+        .task
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    a2ui.stopping.send_replace(true);
+    // One bound for the inner tasks and the A2UI opening together.
+    let by = until(deadline, A2UI_STOP_WAIT);
+    let mut runs = false;
+    for task in inner_tasks {
+        runs |= cut_off_at(by, task).await;
+    }
+    if let Some(task) = task {
+        if cut_off_at(by, task).await {
+            runs = true;
+            tracing::warn!(target: "keeper::daemon", "a2ui: the store's opening did not end within the stop's bound");
+        }
+    }
+    let backend = a2ui
+        .backend
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some(backend) = backend else {
+        return runs;
+    };
+    let by = until(deadline, A2UI_FLUSH);
+    match flush_a2ui(deadline, by, move || backend.flush_all()).await {
+        Flushed::Written => runs,
+        Flushed::NotWritten => {
+            tracing::warn!(target: "keeper::daemon", "a2ui: rows were not all written at the stop; the next start sends them");
+            runs
+        }
+        Flushed::StillRunning => {
+            tracing::warn!(target: "keeper::daemon", "a2ui: the flush was still running at the stop's bound; keeperd keeps the data directory's lock until it exits");
+            true
+        }
+    }
+}
+
+/// Story E05 S2 (the security review): the window's subscriptions end, every upload is
+/// asked to stop before its next file, and keeperd waits for them before the replicas
+/// close. One still running past the bound keeps the data directory's lock until keeperd
+/// exits. The drives' drivers and the search index end alongside, within the same bound.
+/// What the index has not written it reads again at the next start, so it never keeps the
+/// lock.
+async fn stop_drivers(
+    deadline: tokio::time::Instant,
+    inner: Arc<Core>,
+    drives: Arc<Drives>,
+    window_host: &WindowHost,
+    subscriptions: &Subscriptions,
+) -> bool {
+    subscriptions.end_all();
+    window_host.uploads().cancel_all();
+    let search = tokio::task::spawn_blocking(move || inner.stop_search());
+    let (uploads_stopped, drives_stopped, _) =
+        tokio::time::timeout_at(until(deadline, UPLOAD_STOP_WAIT), async {
+            tokio::join!(
+                window_host.uploads().wait(UPLOAD_STOP_WAIT),
+                drives.stop(),
+                search
+            )
+        })
+        .await
+        .unwrap_or((false, false, Ok(())));
+    if !uploads_stopped {
+        tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
+    }
+    if !drives_stopped {
+        tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
+    }
+    !uploads_stopped || !drives_stopped
+}
+
+/// Close every replica, then wait for what was sent to sign this device in. Whether a
+/// replica may still be open.
+async fn close_replicas(deadline: tokio::time::Instant, hq: &DaemonHq) -> bool {
+    let closed = tokio::time::timeout_at(until(deadline, HQ_STOP_WITHIN), hq.shutdown())
+        .await
+        .is_ok();
+    if closed {
+        tracing::info!(target: "keeper::daemon", "keeper's agents server closed its replicas");
+    } else {
+        // A replica's owner may still hold its SQLite file on a thread of its own that
+        // keeperd's runtime does not wait for: the lock is kept until this process exits
+        // (the kernel lets go of it with the descriptor), never handed back while a
+        // replica may be open (INV-1).
+        tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
+    }
+    if tokio::time::timeout_at(until(deadline, SETTLE_WITHIN), hq.settle())
+        .await
+        .is_err()
+    {
+        tracing::warn!(target: "keeper::daemon", within_s = SETTLE_WITHIN.as_secs(), "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
+    }
+    !closed
 }
 
 /// What [`Headless::stop_reporting`] hands back.
@@ -1818,11 +1869,21 @@ fn stopping() -> OpError {
 /// The stores the manifest gives `keeperd`.
 #[must_use]
 pub fn owned_stores() -> Vec<&'static str> {
-    STORES
+    // Keep the diagnostic concise. domain_stores adds the actual held
+    // paths, so list their common root once instead of every pattern.
+    let mut stores: Vec<_> = STORES
         .iter()
         .filter(|store| store.owner == Owner::Daemon)
-        .map(|store| store.path)
-        .collect()
+        .map(|store| {
+            if store.path.starts_with("hq/") {
+                "hq"
+            } else {
+                store.path
+            }
+        })
+        .collect();
+    stores.dedup();
+    stores
 }
 
 #[cfg(test)]
@@ -1970,6 +2031,39 @@ mod stop_tests {
             started.elapsed()
         );
     }
+
+    /// A window that never goes, two of the inner core's tasks and the opening of the
+    /// panels' store that cannot be cut off, all in one stop: each has its own time and
+    /// takes none of the others', the stop ends, and the lock stays with this process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_stages_neither_add_up_nor_give_the_lock_away() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let mut headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, None)
+                .unwrap();
+        // Work on a thread: nothing but its own end stops it.
+        let (over, _) = tokio::sync::broadcast::channel::<()>(1);
+        let work = || {
+            let mut over = over.subscribe();
+            tokio::task::spawn_blocking(move || drop(over.blocking_recv()))
+        };
+        headless.inner_tasks.extend([work(), work()]);
+        *headless.a2ui.task.lock().unwrap() = Some(work());
+        headless.windows.lock().unwrap().push(work());
+        let began = Instant::now();
+        let stopped = headless.stop_reporting().await;
+        let took = began.elapsed();
+        assert!(stopped.lock_kept);
+        // The slowest stage there is, and a little: not one after the other.
+        let slowest = super::WINDOW_EXIT_WITHIN;
+        assert!(took >= slowest && took < slowest * 2, "{took:?}");
+        assert!(took < super::STOP_WITHIN);
+        drop(stopped);
+        DataLock::acquire(dir.path(), "the next keeperd").expect_err("still held");
+        drop(over);
+    }
 }
 
 #[cfg(test)]
@@ -1981,15 +2075,17 @@ mod flush_tests {
     use std::time::Duration;
 
     use super::{
-        flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, SETTLE_WITHIN, STOP_WITHIN,
-        UPLOAD_STOP_WAIT,
+        flush_a2ui, Flushed, A2UI_FLUSH, A2UI_STOP_WAIT, FRONT_WITHIN, HQ_STOP_WITHIN,
+        SETTLE_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT, WINDOW_EXIT_WITHIN,
     };
 
-    /// Neon round 3: a drain that uses all of its share still leaves the
-    /// stop the time to wait for the uploads and to close the replicas.
+    /// Every stage at its longest, in the order the stop runs them, is inside the whole
+    /// bound: none is left without its time because another took all of its own.
     #[test]
-    fn a_stalled_drain_leaves_the_stores_their_stages() {
-        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN + SETTLE_WITHIN);
+    fn every_stage_of_a_stop_has_its_time_whatever_the_others_take() {
+        let before_the_replicas = (A2UI_STOP_WAIT + A2UI_FLUSH).max(UPLOAD_STOP_WAIT);
+        let stores = before_the_replicas + HQ_STOP_WITHIN + SETTLE_WITHIN;
+        assert!(FRONT_WITHIN + stores.max(WINDOW_EXIT_WITHIN) <= STOP_WITHIN);
     }
 
     /// Neon round 3: the stop's A2UI flush. Written; ended without writing;

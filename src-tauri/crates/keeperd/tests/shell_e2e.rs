@@ -5,11 +5,14 @@
 //!
 //! Runs only with `KEEPER_SHELL_E2E=1` and a `keeper` built beside
 //! `keeperd` (`cargo build -p keeper -p keeperd`), because it maps a window
-//! on the host; otherwise each test prints `skipped: …` and passes. Linux
+//! on the host; the Linux shell CI job selects the required tests under Xvfb. Linux
 //! only: it reads `/proc` and `systemctl`; macOS's leg (a `keeper.app`
 //! bundle, a LaunchAgent) is `scripts/check-macos.sh`'s and the HITL run's.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[path = "support/stores.rs"]
+mod stores;
 
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,6 +23,9 @@ use std::time::{Duration, Instant};
 use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, Door};
 use serde_json::json;
+
+#[path = "shell_e2e/stop.rs"]
+mod stop;
 
 /// The `keeper` beside `keeperd`, when this run should drive it.
 fn keeper() -> Option<PathBuf> {
@@ -37,6 +43,11 @@ fn keeper() -> Option<PathBuf> {
         return None;
     }
     Some(keeper)
+}
+
+/// Required by the Linux shell job, separate from the headless test job.
+fn required_keeper() -> PathBuf {
+    keeper().expect("build keeper and keeperd, then set KEEPER_SHELL_E2E=1 (see docs/linux.md)")
 }
 
 /// A temporary home whose data directory is the app's (`$XDG_DATA_HOME`).
@@ -124,6 +135,8 @@ impl Home {
 struct Running {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Nobody reads what it says while this holds.
+    deaf: Arc<Mutex<()>>,
 }
 
 impl Running {
@@ -132,13 +145,16 @@ impl Running {
         let stderr = child.stderr.take().unwrap();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&lines);
+        let deaf = Arc::new(Mutex::new(()));
+        let hears = Arc::clone(&deaf);
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { return };
+                drop(hears.lock());
                 kept.lock().unwrap().push(line);
             }
         });
-        Self { child, lines }
+        Self { child, lines, deaf }
     }
 
     fn said(&self, text: &str) -> bool {
@@ -250,6 +266,40 @@ fn keeperd_with(home: &Home, seam: bool) -> Running {
         keeperd.lines()
     );
     keeperd
+}
+
+/// Open a fresh app with its own core and exercise the socket as a client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run under Xvfb with KEEPER_SHELL_E2E=1 (docs/linux.md)"]
+async fn store_manifest_covers_the_embedded_app() {
+    let keeper = required_keeper();
+    let home = Home::new();
+    home.settings(&[("wire.enabled", "1")]);
+    let mut command = home.command(&keeper);
+    command.env_remove("KEEPER_TEST_DUMPABLE");
+    let app = Running::spawn(command);
+    let data = home.data();
+    assert!(
+        until(Duration::from_secs(60), || {
+            [
+                "wire/wire.sock",
+                "hq/local/local.sqlite",
+                "archive.db",
+                "a2ui/a2ui.db",
+            ]
+            .iter()
+            .all(|name| data.join(name).exists())
+        }),
+        "stores did not open: {:?}",
+        app.lines()
+    );
+    let client = Client::connect(&data, "store-manifest").await.unwrap();
+    assert_eq!(
+        client.open_window(None).await.unwrap(),
+        json!({"window": "focused"})
+    );
+    client.close().await;
+    stores::check(&data);
 }
 
 /// E02-REQ-13, E02-REQ-14, E02-REQ-15, E02-REQ-16, INV-1, INV-3: a launch
