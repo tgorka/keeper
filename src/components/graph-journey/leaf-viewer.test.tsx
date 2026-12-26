@@ -470,11 +470,11 @@ describe("which viewer (E02-REQ-33)", () => {
   it("resolves a media block in the file's own drive where its player may stand, and nowhere else", async () => {
     const text = '# A meeting\n\n```keeper-media\nsession = "S1"\n```\n';
     const meta = { name: "a.md", media_type: null, size_bytes: 9, fetched: false };
-    const see = (driveId: string | null, playsMedia: boolean) => {
+    const see = async (driveId: string | null, playsMedia: boolean) => {
       mediaDrives.length = 0;
       vi.mocked(filesReadonlyText).mockResolvedValue({ text } as never);
       vi.mocked(filesReadonlyGet).mockResolvedValue({ ...meta, drive_id: driveId });
-      return render(
+      const seen = render(
         <LeafViewer
           domain={RIVER_DOMAIN}
           node={rowNode("f-2026-0")}
@@ -484,8 +484,11 @@ describe("which viewer (E02-REQ-33)", () => {
           playsMedia={playsMedia}
         />,
       );
+      // The view chosen last is remembered, and the source draws no block.
+      fireEvent.click(await screen.findByRole("tab", { name: "Preview" }));
+      return seen;
     };
-    const first = see("files-1", true);
+    const first = await see("files-1", true);
     await waitFor(() => expect(mediaDrives).toEqual(["files-1"]));
     first.unmount();
     // A window of its own may not ask, and a drive with no folder here has nothing to ask about.
@@ -493,7 +496,7 @@ describe("which viewer (E02-REQ-33)", () => {
       ["files-1", false],
       [null, true],
     ] as const) {
-      const one = see(drive, plays);
+      const one = await see(drive, plays);
       expect(await screen.findByText(MEDIA_BLOCK_NO_DRIVE)).toBeInTheDocument();
       expect(mediaDrives).toEqual([]);
       one.unmount();
