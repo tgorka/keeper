@@ -214,7 +214,13 @@ fn files_cmd(state: &Path, url: &str, token: &str) -> Command {
 fn ls_and_drives_answer_from_the_replica_offline() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state = dir.path().join("state");
-    let ids = seed(&state, DEAD_URL, &[("a.txt", b"offline payload")]);
+    // A non-taggable file answers offline from the replica; an uncached text
+    // file cannot be judged offline and is omitted with `unread: 1`.
+    let ids = seed(
+        &state,
+        DEAD_URL,
+        &[("a.bin", b"offline payload"), ("unread.txt", b"not cached")],
+    );
 
     let drives_out = files_cmd(&state, DEAD_URL, "t")
         .arg("drives")
@@ -246,6 +252,7 @@ fn ls_and_drives_answer_from_the_replica_offline() {
         json!({"server": DEAD_URL, "domain": "alpha"})
     );
 
+    assert_eq!(ls_json["unread"], 1);
     let entries = ls_json["entries"].as_array().expect("entries array");
     assert_eq!(entries.len(), 1);
     let entry = entries[0].as_object().expect("entry object");
@@ -274,7 +281,7 @@ fn ls_and_drives_answer_from_the_replica_offline() {
     );
     assert_eq!(entry["id"], ids.files[0]);
     assert_eq!(entry["parent_id"], ids.docs);
-    assert_eq!(entry["path"], "Docs/a.txt");
+    assert_eq!(entry["path"], "Docs/a.bin");
     assert_eq!(entry["at"], json!({"server": DEAD_URL, "domain": "alpha"}));
 }
 

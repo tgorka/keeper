@@ -38,7 +38,6 @@ pub const CALL: &str = "call_operation";
 /// What each tool of a door does about what is marked private, by the operations it
 /// calls: the tools of this surface, the atlas card's, and those of the context
 /// servers ([`super::context`], and `keeper_context`'s from its own snapshot).
-#[cfg(test)]
 pub const PRIVATE: &[(&str, keeper_runtime_api::Private)] = &[
     (SEARCH, keeper_runtime_api::Private::CarriesNone),
     (DESCRIBE, keeper_runtime_api::Private::CarriesNone),
@@ -65,7 +64,6 @@ pub const PRIVATE: &[(&str, keeper_runtime_api::Private)] = &[
 ];
 
 /// What the tool `name` does about what is marked private.
-#[cfg(test)]
 #[must_use]
 pub fn treats(name: &str) -> keeper_runtime_api::Private {
     let mut all = PRIVATE.iter();
@@ -73,6 +71,15 @@ pub fn treats(name: &str) -> keeper_runtime_api::Private {
         .map_or(keeper_runtime_api::Private::Undeclared, |(_, private)| {
             *private
         })
+}
+
+/// Fail closed at runtime if an MCP tool does not declare how it treats private notes.
+pub fn ensure_declared(name: &str) -> Result<keeper_runtime_api::Private, &'static str> {
+    let policy = treats(name);
+    if policy == keeper_runtime_api::Private::Undeclared {
+        return Err(keeper_private::SENTENCE);
+    }
+    Ok(policy)
 }
 
 pub(super) fn object(value: Value) -> Arc<JsonObject> {
@@ -313,5 +320,15 @@ mod tests {
             declared, offered,
             "surface::PRIVATE must match all MCP tools"
         );
+    }
+
+    #[test]
+    fn undeclared_mcp_tool_fails_closed_at_runtime() {
+        assert_eq!(
+            treats("undeclared_tool"),
+            keeper_runtime_api::Private::Undeclared
+        );
+        assert!(ensure_declared("undeclared_tool").is_err());
+        assert!(ensure_declared(SEARCH).is_ok());
     }
 }

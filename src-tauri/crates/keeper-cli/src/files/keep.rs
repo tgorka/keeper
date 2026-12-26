@@ -132,11 +132,44 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
         // The transfer is asked for again on every pass until the server
         // answers: a start while it cannot be reached is not for good.
         let mut transfer = None;
+        let shared_transfer: std::sync::Arc<
+            std::sync::Mutex<
+                Option<std::sync::Arc<dyn keeper_ports::transfer::ScopedFileTransfer>>,
+            >,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut files: Option<Files> = None;
         // What is marked private is no file of the kept folder, and one that is
-        // marked later leaves it.
-        let sources = std::slice::from_ref(&source);
-        let door = crate::shut::door_over(&args.state, url, sources, Some(&token));
+        // marked later leaves it. Share keep's own layout and transfer so
+        // judged bytes stay in `<state>/cache` and no extra units are subscribed.
+        let keep_binding = keeper_files::module::FilesBinding {
+            server: url.to_owned(),
+            domain: args.database.clone(),
+            open: {
+                let (url, source, shared, layout, state, cache_bytes) = (
+                    url.to_owned(),
+                    source.clone(),
+                    std::sync::Arc::clone(&shared_transfer),
+                    Layout::under(&args.state),
+                    args.state.clone(),
+                    args.opening.cache_bytes,
+                );
+                std::sync::Arc::new(move || {
+                    let held = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    super::opener(
+                        url.clone(),
+                        source.clone(),
+                        held,
+                        layout.clone(),
+                        state.clone(),
+                        cache_bytes,
+                    )()
+                })
+            },
+        };
+        let door = crate::shut::door(&args.state, vec![keep_binding]);
         loop {
             if transfer.is_none() {
                 match super::transfer(
@@ -147,6 +180,10 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                     Some(&args.opening),
                 ) {
                     Ok(Some(found)) => {
+                        *shared_transfer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(std::sync::Arc::clone(&found));
                         transfer = Some(found);
                         files = None;
                     }
@@ -178,8 +215,8 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                 },
             };
             settle_on(&source, &current, args.opening.wait, &held);
-            // A pass goes over the whole drive: its texts are read first.
-            if let Err(error) = door.read_all(url, &source, READS) {
+            // A pass goes over the kept drive: its unlabelled texts are read first.
+            if let Err(error) = door.read_drive(url, &source, &rule.drive, READS) {
                 tracing::warn!(%error, "files keep: which files are private is not known");
             }
             let pass = match current.keep(&rule) {

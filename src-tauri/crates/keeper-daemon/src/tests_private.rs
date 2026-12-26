@@ -130,7 +130,7 @@ fn five() -> Tables {
         "folder",
         "Collection",
         "folder",
-        json!({"okf:directory": folder}),
+        json!({"okf:directory": folder, "okf:generator": "model", "okf:summary": "secret-folder-summary"}),
     );
     tables.put(
         "kg_file_refs",
@@ -280,6 +280,9 @@ impl NotesVaults for Vault {
             source: String::new(),
             subject: format!("wrote {path}"),
         }])
+    }
+    fn revision_text(&self, vault: &str, path: &str, _: &str) -> Option<String> {
+        self.source(vault, path)
     }
     fn siblings(&self, _: &str, _: &str) -> Result<Vec<String>, VaultError> {
         Ok(Vec::new())
@@ -772,6 +775,53 @@ async fn whatever_leaves_private_notes_out_says_nothing_of_them() {
         listed["unread"], 1,
         "and one is not listed for being unread"
     );
+    // Veiled folder loses its model-generated description and summary in graph.inspect.
+    *world
+        .tables
+        .remote
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = vec![json!({
+        "id": node("folder"),
+        "kind": "Collection",
+        "title": "title-folder",
+        "description": "words-folder",
+        "description_source_id": null,
+        "properties": {
+            "okf:summary": "secret-folder-summary",
+            "okf:generated_title": "secret-folder-title"
+        },
+        "lifecycle": "active",
+        "merged_into_id": null,
+        "revision": "1",
+        "lifecycle_revision": "1",
+        "tags": []
+    })
+    .as_object()
+    .expect("node row")
+    .clone()];
+    let inspected = world
+        .call(
+            "graph.inspect",
+            of(json!({"entity": "node", "id": node("folder")})),
+        )
+        .await
+        .expect("inspect veiled folder");
+    assert_eq!(inspected["rows"]["image"]["id"], node("folder"));
+    assert!(
+        inspected["rows"]["image"]["description"].is_null(),
+        "veiled folder description must be nulled: {inspected}"
+    );
+    assert!(
+        inspected["generated"].is_null(),
+        "veiled folder generated reading must be nulled: {inspected}"
+    );
+    let inspect_str = inspected.to_string();
+    assert!(
+        !inspect_str.contains("words-folder")
+            && !inspect_str.contains("secret-folder-summary")
+            && !inspect_str.contains("secret-folder-title"),
+        "graph.inspect included veiled folder description: {inspect_str}"
+    );
 }
 
 /// Who asks for one by its path, entry or node hears one sentence, whichever way it is
@@ -865,10 +915,49 @@ async fn a_change_of_a_private_note_never_happens_at_once() {
                 "notes.rename",
                 json!({"vault": vault(), "note": note, "title": "other"}),
             ),
+            (
+                "notes.create",
+                json!({"vault": vault(), "title": "Copy", "template": format!("{name}.md")}),
+            ),
         ] {
             let refused = world.call(operation, input).await.expect_err(operation);
             assert_eq!(refused.reason, "private", "{operation} {name}: {refused}");
         }
+    }
+    // Creating a note inside a private folder (or nested subfolder) is refused.
+    world.tables.put(
+        "files_entries",
+        json!({"id": id("privdir"), "parent_id": id("root"), "name": "secret-dir",
+            "name_fold": "secret-dir", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "revision": "1", "updated_seq": "1", "mode": "normal",
+            "mtime_ms": 1, "kind": "dir"}),
+    );
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": node("privdir"), "graph": DOMAIN, "kind": "Collection",
+            "title": "secret-dir", "description": "",
+            "properties": {"okf:directory": format!("files:{DOMAIN}/{}", id("privdir"))},
+            "lifecycle": "active", "revision": "1", "lifecycle_revision": "1"}),
+    );
+    world.tables.put(
+        "kg_file_refs",
+        json!({"entry_id": id("privdir"), "graph": DOMAIN, "node_id": node("privdir"),
+            "node_kind": "Collection"}),
+    );
+    world.tables.put(
+        "kg_node_tags",
+        json!({"id": "privdir/private", "graph": DOMAIN, "node_id": node("privdir"),
+            "tag_id": id("tprivate")}),
+    );
+    for dest in ["secret-dir", "secret-dir/nested"] {
+        let refused = world
+            .call(
+                "notes.create",
+                json!({"vault": vault(), "title": "New", "dest": dest}),
+            )
+            .await
+            .expect_err(dest);
+        assert_eq!(refused.reason, "private", "notes.create {dest}: {refused}");
     }
     // Each that has a proposal form went that way: nothing was committed here.
     for (operation, input) in [
@@ -900,7 +989,7 @@ async fn a_change_of_a_private_note_never_happens_at_once() {
     let entries = world
         .tables
         .query("SELECT count(*) AS many FROM files_entries", &[]);
-    assert_eq!(entries.expect("entries")[0]["many"], 7);
+    assert_eq!(entries.expect("entries")[0]["many"], 8);
 }
 
 /// A stream says nothing before it is known whether it may, and each event is looked

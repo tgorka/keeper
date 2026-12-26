@@ -884,7 +884,7 @@ impl WireDispatcher {
         // present-rate reservation and idempotency insert.
         let defer_reach = spec.id == crate::WINDOW_SHOW_OP;
         let show_begun = defer_reach.then(std::time::Instant::now);
-        if matches!(spec.private, Private::Undeclared | Private::Refuses) {
+        if spec.private == Private::Undeclared {
             return Err(refused(reason::READS_PRIVATE));
         }
         // 6. The reach.
@@ -893,6 +893,9 @@ impl WireDispatcher {
         } else {
             self.reach(&policy, spec, &input)?
         };
+        if spec.private == Private::Refuses {
+            return Err(refused(reason::READS_PRIVATE));
+        }
         // A group's domain is read, never changed, and no proposal is made
         // to it either (D-52).
         if spec.effect == Effect::Write && domain.as_ref().is_some_and(|d| !self.own(&policy, d)) {
@@ -1460,7 +1463,7 @@ impl WireDispatcher {
         if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
             return stream_error(window_closed());
         }
-        if matches!(spec.private, Private::Undeclared | Private::Refuses) {
+        if spec.private == Private::Undeclared {
             return stream_error(refused(reason::READS_PRIVATE));
         }
         let place = match self.reach(&policy, spec, &input) {
@@ -1468,6 +1471,9 @@ impl WireDispatcher {
                 .filter(|_| spec.private == Private::LeavesOut),
             Err(error) => return stream_error(error),
         };
+        if spec.private == Private::Refuses {
+            return stream_error(refused(reason::READS_PRIVATE));
+        }
         let Some(Handler::Stream(handler)) = self
             .runtime
             .inner

@@ -1752,13 +1752,37 @@ pub(crate) fn bindings_over(
     sources: &[Source],
     token: Option<&str>,
 ) -> Vec<FilesBinding> {
+    bindings_with(state, url, sources, token, true)
+}
+
+/// Like [`bindings_over`], without subscribing units on `sources`: for a
+/// read-only [`keeper_private::Door`] that reads already-subscribed files and
+/// never alters replica subscriptions on unlisted or pull-only domains.
+pub(crate) fn door_bindings(
+    state: &Path,
+    url: &str,
+    sources: &[Source],
+    token: Option<&str>,
+) -> Vec<FilesBinding> {
+    bindings_with(state, url, sources, token, false)
+}
+
+fn bindings_with(
+    state: &Path,
+    url: &str,
+    sources: &[Source],
+    token: Option<&str>,
+    subscribe: bool,
+) -> Vec<FilesBinding> {
     let base = url.trim_end_matches('/');
     sources
         .iter()
         .map(|source| {
-            for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
-                if let Err(error) = source.replica.subscribe(unit) {
-                    tracing::info!(domain = %source.database, %error, "files: a domain's files are not subscribed");
+            if subscribe {
+                for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+                    if let Err(error) = source.replica.subscribe(unit) {
+                        tracing::info!(domain = %source.database, %error, "files: a domain's files are not subscribed");
+                    }
                 }
             }
             let dir = state.join(format!("{}.files", source.database));

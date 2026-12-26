@@ -33,7 +33,7 @@ pub(crate) fn door(state: &Path, bindings: Vec<FilesBinding>) -> Door {
 pub(crate) fn door_over(state: &Path, url: &str, sources: &[Source], token: Option<&str>) -> Door {
     door(
         state,
-        crate::files::bindings_over(state, url, sources, token),
+        crate::files::door_bindings(state, url, sources, token),
     )
 }
 
@@ -44,7 +44,7 @@ pub(crate) fn refused() -> OpError {
 
 /// Reads that go over a whole graph, whose completeness they prove: they run over
 /// it as it is, and only where that says nothing private.
-const WHOLE: [&str; 2] = ["graph.query", "graph.inspect"];
+const WHOLE: [&str; 1] = ["graph.query"];
 
 /// One verb's way through the door.
 pub(crate) struct Shut {
@@ -67,6 +67,9 @@ impl Shut {
         let Some(spec) = spec else {
             return dispatcher.call(id, input).await;
         };
+        if spec.private == Private::Undeclared {
+            return Err(refused());
+        }
         let source = self.source(spec, &input);
         let Some(source) = source.filter(|_| spec.private != Private::CarriesNone) else {
             return dispatcher.call(id, input).await;
@@ -74,7 +77,8 @@ impl Shut {
         let (this, asked, of) = (Arc::clone(&self), input.clone(), source.clone());
         blocking(move || this.admit(spec, &of, &asked)).await?;
         let reads = spec.effect == Effect::Read;
-        let answer = if reads && !WHOLE.contains(&id) {
+        let relay = (reads && !WHOLE.contains(&id)) || id == "files.restore";
+        let answer = if relay {
             let caller = Relayed::Wire(WireDoor::Cli);
             dispatcher.relayed(caller, id, input).await?
         } else {
@@ -109,6 +113,8 @@ impl Shut {
         };
         let (server, door) = (self.server.as_str(), &self.door);
         let shut = match spec.private {
+            Private::Undeclared => return Err(refused()),
+            Private::CarriesNone => false,
             Private::Refuses => !known(door.leaves_out_nothing(server, source))?,
             Private::NotReached => {
                 known(door.names(server, source, input, true))?
@@ -117,7 +123,7 @@ impl Shut {
             // A proposal is for the person to decide, whatever it is about.
             Private::Proposes if spec.proposal == ProposalForm::Itself => false,
             Private::Proposes => known(door.names(server, source, input, true))?,
-            _ => known(door.names(server, source, input, false))?,
+            Private::LeavesOut => known(door.names(server, source, input, false))?,
         };
         if shut {
             return Err(refused());
@@ -137,4 +143,54 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| OpError::new(ErrorCode::Internal, "client.error", error.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undeclared_operation_is_refused_at_runtime() {
+        use keeper_runtime_api::{CliHint, Kind, Schema};
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: tables,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let shut = Shut {
+            door: Door::unread(),
+            server: "https://hq.example".to_owned(),
+            sources: vec![source.clone()],
+        };
+        let spec = OperationSpec {
+            id: "test.undeclared",
+            kind: Kind::Query,
+            effect: Effect::Read,
+            summary: "undeclared",
+            scope: Scope::Domain("/target"),
+            private: Private::Undeclared,
+            proposal: ProposalForm::None,
+            input: Schema::default,
+            output: Schema::default,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &["test"],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        };
+        let err = shut
+            .admit(&spec, &source, &json!({}))
+            .expect_err("undeclared must fail closed");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+    }
 }

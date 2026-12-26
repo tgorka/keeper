@@ -224,10 +224,25 @@ pub const CONTEXT_OPERATIONS: [ContextOperation; 6] = [
     },
 ];
 
+fn context_op(door: Door, operation: &str) -> Option<&'static ContextOperation> {
+    CONTEXT_OPERATIONS
+        .iter()
+        .find(|one| one.door == door && one.id == operation)
+}
+
 fn context_kind(door: Door, operation: &str) -> Option<Kind> {
-    let mut all = CONTEXT_OPERATIONS.iter();
-    all.find(|one| one.door == door && one.id == operation)
-        .map(|one| one.kind)
+    context_op(door, operation).map(|one| one.kind)
+}
+
+fn check_context_private(op: &ContextOperation) -> Result<(), OpError> {
+    if op.private == Private::Undeclared {
+        return Err(OpError::new(
+            keeper_runtime_api::ErrorCode::Refused,
+            "private",
+            keeper_wire_api::sentence(keeper_wire_api::Code::Refused, "private"),
+        ));
+    }
+    Ok(())
 }
 
 impl Dispatch for ContextDispatch {
@@ -251,7 +266,8 @@ impl Dispatch for ContextDispatch {
         self.base.door_open(door)
     }
     fn door_reach(&self, door: Door, op: &str) -> Result<(), OpError> {
-        if context_kind(door, op).is_some() {
+        if let Some(spec) = context_op(door, op) {
+            check_context_private(spec)?;
             self.base.door_open(door)
         } else {
             self.base.door_reach(door, op)
@@ -270,8 +286,11 @@ impl Dispatch for ContextDispatch {
         operation: &str,
         input: Value,
     ) -> BoxFuture<'static, Reply> {
-        if context_kind(door, operation).is_none() {
+        let Some(spec) = context_op(door, operation) else {
             return self.base.call(door, id, operation, input);
+        };
+        if let Err(error) = check_context_private(spec) {
+            return Box::pin(async move { Err(error) });
         }
         let peer = self.peer.clone();
         let op = operation.to_owned();
@@ -311,5 +330,18 @@ mod context_tests {
             assert!(context_kind(Door::Cli, name).is_none());
             assert!(context_kind(Door::Web, name).is_none());
         }
+    }
+
+    #[test]
+    fn undeclared_context_operation_is_refused_at_runtime() {
+        let op = ContextOperation {
+            door: Door::Mcp,
+            id: "kce.undeclared",
+            kind: Kind::Query,
+            private: Private::Undeclared,
+        };
+        let err = check_context_private(&op).expect_err("undeclared must fail closed");
+        assert_eq!(err.code, keeper_runtime_api::ErrorCode::Refused);
+        assert_eq!(err.reason, "private");
     }
 }

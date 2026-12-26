@@ -207,12 +207,16 @@ impl Session<'_> {
                 list
             }
             "tools/call" => {
-                let operation = match fields.get("name").and_then(Value::as_str) {
-                    Some("memory_propose") => "kce.propose",
-                    Some(
-                        "context_map" | "context_focus" | "context_query" | "context_search"
-                        | "context_read" | "context_assemble" | "context_expand",
-                    ) => "kce.read",
+                let Some(tool_name) = fields.get("name").and_then(Value::as_str) else {
+                    return Some(error(id, -32602, "Invalid params"));
+                };
+                if super::surface::ensure_declared(tool_name).is_err() {
+                    return Some(error(id, -32602, "Invalid params"));
+                }
+                let operation = match tool_name {
+                    "memory_propose" => "kce.propose",
+                    "context_map" | "context_focus" | "context_query" | "context_search"
+                    | "context_read" | "context_assemble" | "context_expand" => "kce.read",
                     _ => return Some(error(id, -32602, "Invalid params")),
                 };
                 fields.remove("_meta");

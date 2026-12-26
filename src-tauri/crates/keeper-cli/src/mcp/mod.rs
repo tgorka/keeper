@@ -561,7 +561,8 @@ impl McpDoor {
 
     async fn tool(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         let args = request.arguments.unwrap_or_default();
-        let outcome = match request.name.as_ref() {
+        let name = request.name.as_ref();
+        let outcome = match name {
             SEARCH => self.search(&args).await,
             DESCRIBE => self.describe(&args).await,
             CALL => self.call(&args).await,
@@ -570,11 +571,22 @@ impl McpDoor {
                 atlas::open_in_atlas(&self.door, &args).await
             }
             name => match self.surface.pinned_operation(name) {
-                Some(entry) => self.pinned(entry, args).await,
+                Some(entry) => {
+                    if let Err(detail) = surface::ensure_declared(name) {
+                        Err(ToolError::new(Code::Refused, detail))
+                    } else {
+                        self.pinned(entry, args).await
+                    }
+                }
                 // Only an unknown tool is a protocol error.
                 None => return Err(McpError::invalid_params("unknown tool", None)),
             },
         };
+        if outcome.is_ok() {
+            if let Err(detail) = surface::ensure_declared(name) {
+                return Ok(failed(&ToolError::new(Code::Refused, detail)));
+            }
+        }
         Ok(match outcome {
             Ok(structured) => answer(structured),
             Err(error) => failed(&error),

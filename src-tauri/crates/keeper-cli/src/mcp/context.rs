@@ -153,6 +153,9 @@ impl ContextDoor {
     }
 
     async fn read(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
+        if super::surface::ensure_declared(request.name.as_ref()).is_err() {
+            return None;
+        }
         self.current()?;
         match self.binding.surface {
             Surface::Graph => return self.graph(request).await,
