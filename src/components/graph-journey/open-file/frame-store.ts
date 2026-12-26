@@ -42,6 +42,11 @@ export interface HostFrame {
   say(said: HostSaid | null): void;
   /** For the viewer in it. */
   readonly viewer: FileFrame;
+  /**
+   * Asks what is in the frame, as at any way out, and then goes, the file staying open: to read it anew, or to where its host
+   * leads. Of all the ways that were pressed meanwhile, here and in the frame, the last one is taken.
+   */
+  ask(go: () => void): void;
   /** Closes the window whose map this is, where that is the page's to do. */
   readonly closeWindow?: () => void;
 }
@@ -67,6 +72,7 @@ const NOWHERE: HostStand = { room: "full", rooms: ["full"], tools: null, bar: fa
 export function createFrameStore(on: {
   requestRoom(room: FileRoom): void;
   openFile(at: FilePlace): void;
+  ask(go: () => void): void;
   closeWindow?(): void;
 }): FrameStore {
   let stand = NOWHERE;
@@ -113,6 +119,7 @@ export function createFrameStore(on: {
         told();
       },
       viewer,
+      ask: on.ask,
       closeWindow: on.closeWindow,
     },
     speaks: () => fromViewer !== null,

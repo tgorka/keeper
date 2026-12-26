@@ -97,11 +97,40 @@ describe("this device", () => {
     tell(null);
     expect(again.state.save).not.toBe("offline");
     tell(false);
+    await pass(3_100);
     drive.back();
     tell(true);
     await pass(3000);
     expect(onDrive()).toContain(stroke("s2"));
     expect(again.state.save).toBe("saved");
+  });
+
+  it("says nothing of a start or of a moment without the link, and offline once that lasts", async () => {
+    drive.knowsLive = false;
+    let tell: (linked: boolean) => void = () => {};
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell(false);
+      return () => {};
+    };
+    const session = await window.open("p1", { follow });
+    await pass(2_000);
+    expect(session.state.save).not.toBe("offline");
+    tell(true);
+    await pass(5_000);
+    expect(session.state.save).not.toBe("offline");
+    // Told again and again while it lasts: the first word counts.
+    tell(false);
+    await pass(2_000);
+    tell(false);
+    await pass(1_100);
+    expect(session.state.save).toBe("offline");
+    tell(true);
+    expect(session.state.save).not.toBe("offline");
+    // Closed before the span is over, it says nothing more.
+    tell(false);
+    void session.close();
+    await pass(5_000);
   });
 
   it("12: found again over an older file, what the live page had already stays", async () => {

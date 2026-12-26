@@ -99,8 +99,9 @@ function Frame(props: OpenFileProps) {
 
   // ── The way out ──
 
-  /** The way out pressed last, while the viewer is asked. */
-  const way = useRef<(() => void) | null>(null);
+  /** The way pressed last, while the viewer is asked; `stays`: the file itself stays open. */
+  const way = useRef<{ go: () => void; stays: boolean } | null>(null);
+  const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
   /** The file goes, and nobody is asked any more. */
   const pass = useCallback((go: () => void) => {
@@ -162,15 +163,16 @@ function Frame(props: OpenFileProps) {
     return createFrameStore({
       requestRoom: (room) => latest.current.file.want(room),
       openFile: (at) => void openFile(at).catch(logFile),
+      ask: (go) => ask.current(go),
       ...(props.detached && props.shell.closeWindow !== undefined
         ? { closeWindow: () => void latest.current.shell.closeWindow?.().catch(logFile) }
         : {}),
     });
   });
   const leave = useCallback(
-    (go: () => void) => {
+    (go: () => void, stays = false) => {
       const under = way.current !== null;
-      way.current = go;
+      way.current = { go, stays };
       if (under) return;
       const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
       store
@@ -186,11 +188,14 @@ function Frame(props: OpenFileProps) {
           way.current = null;
           if (!mounted.current) return;
           setAsking(false);
-          if (may && taken !== null) pass(taken);
+          if (!may || taken === null) return;
+          if (taken.stays) taken.go();
+          else pass(taken.go);
         });
     },
     [store, pass],
   );
+  ask.current = (go) => leave(go, true);
   const back = useCallback(() => {
     const { room, want } = latest.current.file;
     if (room === "full" && store.host.stand().rooms.includes("stone")) want("stone");

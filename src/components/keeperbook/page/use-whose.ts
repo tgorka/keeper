@@ -24,23 +24,31 @@ export function useWhose(
     const places = box === null ? [root, ...(rock === null ? [] : [rock])] : [box];
     const leave = new AbortController();
     const { signal } = leave;
-    const within = () => {
-      pointing.current = true;
+    const inside = ({ target }: Event) =>
+      target instanceof Node && places.some((place) => place.contains(target));
+    // Where the pointer is, or was last: a finger or a pen that is lifted leaves the file, and nobody has gone anywhere. Where
+    // a button takes no focus when it is pressed, nothing else would tell that the next key is the file's.
+    const at = (event: Event) => {
+      pointing.current = inside(event);
     };
-    const without = () => {
-      pointing.current = false;
-    };
+    const passive = { signal, passive: true, capture: true };
+    for (const name of ["pointerdown", "pointermove"] as const) {
+      document.addEventListener(name, at, passive);
+    }
     for (const place of places) {
-      for (const name of ["pointerdown", "pointermove"] as const) {
-        place.addEventListener(name, within, { signal, passive: true, capture: true });
-      }
-      place.addEventListener("pointerleave", without, { signal });
+      place.addEventListener(
+        "pointerleave",
+        ({ pointerType }) => {
+          if (pointerType === "mouse") pointing.current = false;
+        },
+        { signal },
+      );
     }
     // Somebody who goes on by the keyboard has left it, wherever the pointer lies.
     document.addEventListener(
       "focusin",
-      ({ target }) => {
-        if (target instanceof Node && !places.some((place) => place.contains(target))) without();
+      (event) => {
+        if (!inside(event)) pointing.current = false;
       },
       { signal },
     );

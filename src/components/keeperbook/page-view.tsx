@@ -22,9 +22,9 @@ import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
 import { placeOfEntry } from "./place-of-entry";
-import { openMade, toWriteIn } from "./river/made-page";
+import { openMade } from "./river/made-page";
 import { keeperbookShelf } from "./shelf-host";
-import { useOwnNotebook } from "./use-own-notebook";
+import { newPagePlace, useNewPagePlace } from "./use-new-page-place";
 import { usePageSession } from "./use-page-session";
 
 export type PageViewProps = {
@@ -145,7 +145,7 @@ function Page({
       ? null
       : { server, domain, drive: at.drive };
 
-  const notebook = useOwnNotebook(reading ? null : place, () => lies()?.path);
+  const beside = useNewPagePlace(reading ? null : place, () => lies()?.path);
 
   // A copy may go to another page of the same account and domain, and nowhere else (INV-2).
   const clipboard = useMemo((): PageClipboard | null => {
@@ -206,13 +206,18 @@ function Page({
           reading={reading}
           onHolds={onHolds}
           onNewPage={
-            notebook === null || reading
+            beside === null || reading
               ? undefined
               : async ({ template, title }) => {
                   const shelf = keeperbookShelf();
                   // The right may have gone since it was offered.
-                  const book = await toWriteIn(shelf, notebook);
-                  await show(await shelf.createPage(book, book, template, title ?? undefined));
+                  const now = await newPagePlace(shelf, beside.place, lies()?.path ?? "");
+                  if (now === null) {
+                    throw new ShelfFailure("failed", "You can only read this notebook.");
+                  }
+                  const { place, notebook } = now;
+                  const name = title ?? undefined;
+                  await show(await shelf.createPage(notebook ?? place, notebook, template, name));
                 }
           }
           onRename={

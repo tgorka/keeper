@@ -1352,14 +1352,22 @@ export function LeafViewer({
     holds.current = next;
     setUnkept(next?.unkept ?? false);
   }, []);
-  const askViewer = useCallback((go: () => void) => {
-    const asked = holds.current?.canLeave;
-    if (asked === undefined) return go();
-    asked().then((may) => {
-      // Gone another way meanwhile: this one is nobody's any more.
-      if (may && holds.current?.canLeave === asked) go();
-    }, logLeafFailure);
-  }, []);
+  /** The way that was pressed last, while the viewer is asked. */
+  const wayOut = useRef<(() => void) | null>(null);
+  const askViewer = useCallback(
+    (go: () => void) => {
+      const asked = holds.current?.canLeave;
+      if (asked === undefined) return go();
+      // The frame has ways of its own beside these, and takes the last of all.
+      if (frame !== undefined) return frame.ask(go);
+      wayOut.current = go;
+      asked().then((may) => {
+        // Another one was pressed, or it has gone another way meanwhile.
+        if (may && wayOut.current === go && holds.current?.canLeave === asked) go();
+      }, logLeafFailure);
+    },
+    [frame],
+  );
 
   // In standalone OS windows, and in a node's own window with its map, intercept the window close
   // button / Cmd+W while edits are unsaved or the viewer has what is kept nowhere, and only then: while the page holds the close it is the

@@ -4,6 +4,9 @@ import { hqStatusSubscribe, hqStatusUnsubscribe } from "@/lib/ipc/client";
 
 const logLink = logFailure("keeperbook.link");
 
+/** A start and a change of network pass by without a word: only after this long is anybody told that they are offline. */
+export const OFFLINE_AFTER_MS = 3_000;
+
 /** Whether a domain is linked with its server now; `null` while nobody knows. */
 export type Linked = (domain: string) => boolean | null;
 /** Follows the link: tells it at once and at every change, until the returned function is called. */

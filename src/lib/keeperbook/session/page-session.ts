@@ -36,7 +36,7 @@ import {
 } from "../types";
 import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
-import { type FollowLink, followStatus } from "./link";
+import { type FollowLink, followStatus, OFFLINE_AFTER_MS } from "./link";
 import { pageMap } from "./on-the-map";
 import {
   type CacheReads,
@@ -246,6 +246,7 @@ export class Page {
   /** Whether this device is linked with the page's server, as keeper says; `null` while nobody knows. */
   private linked: boolean | null = null;
   private unfollow: (() => void) | null = null;
+  private linkGone: ReturnType<typeof setTimeout> | null = null;
   private overLive = false;
   /** Whether the server has live files for this page, as far as it was asked. */
   private liveHere = true;
@@ -1509,13 +1510,24 @@ export class Page {
     if (this.unfollow !== null || this.closed) return;
     this.unfollow = follow((linked) => {
       const now = linked(this.target.domain);
-      if (now === this.linked || this.closed) return;
-      const back = this.linked === false && now === true;
-      this.linked = now;
-      if (now === false && this.hasUnsent) this.wasOffline = true;
-      this.tell();
-      if (back) void this.look();
+      if (now === false) {
+        // Told again and again while it lasts: the first word counts.
+        this.linkGone ??= setTimeout(() => this.hearLink(false), OFFLINE_AFTER_MS);
+        return;
+      }
+      if (this.linkGone !== null) clearTimeout(this.linkGone);
+      this.linkGone = null;
+      this.hearLink(now);
     });
+  }
+
+  private hearLink(now: boolean | null): void {
+    if (now === this.linked || this.closed) return;
+    const back = this.linked === false && now === true;
+    this.linked = now;
+    if (now === false && this.hasUnsent) this.wasOffline = true;
+    this.tell();
+    if (back) void this.look();
   }
 
   private get isOffline(): boolean {
@@ -1734,6 +1746,7 @@ export class Page {
     window.removeEventListener("pagehide", this.onHidden);
     window.removeEventListener("online", this.onOnline);
     this.unfollow?.();
+    if (this.linkGone !== null) clearTimeout(this.linkGone);
     this.pictures.close();
     this.tell();
     this.listeners.clear();

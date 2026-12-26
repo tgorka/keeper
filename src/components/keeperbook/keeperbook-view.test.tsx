@@ -294,13 +294,28 @@ it("offers New page beside a page that may only be read, in the same notebook", 
 });
 
 it.each([
-  ["whose notebook may only be read", "p1", false],
-  ["that lies in no notebook", "loose", true],
-])("offers none beside a page %s, and makes none in another notebook", async (_, entryId, writable) => {
-  shell.writable = writable;
+  ["whose notebook may only be read", "p1"],
+  ["in no notebook, on a drive that may only be read", "loose"],
+])("offers none beside a page %s, and makes none in another notebook", async (_, entryId) => {
+  shell.writable = false;
   loose();
   expect((await offered(entryId)).newPage).toBeNull();
-  expect([...drive.folders].some((one) => one.endsWith("My notebook"))).toBe(false);
+});
+
+it("makes a page beside one in no notebook where the shelf chooses, and says in which", async () => {
+  loose();
+  const { onOpen, newPage } = await offered("loose");
+  fireEvent.click(newPage as HTMLElement);
+  await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(paths().filter((one) => one.includes("Untitled"))).toEqual([
+      expect.stringMatching(/^wiki\/notebooks\/Work\/Untitled \d+\.page\.html$/),
+    ]),
+  );
+  cleanup();
+  const { PageView } = await import("./page-view");
+  render(<PageView location={onOpen.mock.calls[0][0]} onBack={() => {}} />);
+  expect(await screen.findByText("Work")).toBeInTheDocument();
 });
 
 it("makes none when the right went after it was offered", async () => {

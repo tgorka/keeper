@@ -233,6 +233,33 @@ describe("a page beside what else there is", () => {
     await waitFor(() => expect(strokes()).toHaveLength(0));
   }, 20_000);
 
+  it("answers them after a finger pressed a button and was lifted, until somebody touches the map", async () => {
+    await atBook();
+    await openPage();
+    draw(1);
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    nowhere("map");
+    const finger = (name: string, on: Element) => {
+      const event = new MouseEvent(name, { bubbles: name !== "pointerleave", cancelable: true });
+      Object.defineProperty(event, "pointerType", { value: "touch" });
+      act(() => void on.dispatchEvent(event));
+    };
+    const undo = () => fireEvent.keyDown(document.body, { key: "z", ctrlKey: true });
+    finger("pointerdown", inBar("More"));
+    finger("pointerup", inBar("More"));
+    finger("pointerleave", box() as HTMLElement);
+    // Where the button takes no focus, it is nowhere still.
+    expect(document.activeElement).toBe(document.body);
+    undo();
+    await waitFor(() => expect(strokes()).toHaveLength(0));
+    fireEvent.keyDown(document.body, { key: "z", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(strokes()).toHaveLength(1));
+    finger("pointerdown", document.querySelector('[data-place="parent"]') as Element);
+    undo();
+    await settle(400);
+    expect(strokes()).toHaveLength(1);
+  }, 20_000);
+
   it("does not take the focus from where somebody went while it opened", async () => {
     await atBook();
     fireEvent.click(row(idOf("north")) as HTMLElement);
@@ -272,6 +299,39 @@ describe("a page beside what else there is", () => {
     expect(strokes()).toHaveLength(1);
   }, 30_000);
 
+  it.each([
+    ["Open in a window", "Back to list"],
+    ["Back to list", "Reload file"],
+  ])(
+    "takes the way that was pressed last, and no other: %s, then %s",
+    async (first, last) => {
+      const openWindow = vi.fn(async () => {});
+      await atBook({ openWindow });
+      await openPage();
+      const press = async (name: string) =>
+        name === "Back to list" ? fireEvent.click(inBar(name)) : more(name);
+      lose();
+      draw(1);
+      await settle(100);
+      vi.mocked(filesReadonlyGet).mockClear();
+      await press(first);
+      // Before the question stands, which covers the bar: it is asked once for both.
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await press(last);
+      await settle(100);
+      fireEvent.click(await screen.findByRole("button", { name: "Leave anyway" }));
+      if (last === "Reload file") {
+        await waitFor(() => expect(filesReadonlyGet).toHaveBeenCalled());
+        expect(room()).toBe("stone");
+      } else {
+        await waitFor(() => expect(box()).toBeNull());
+        expect(openWindow).not.toHaveBeenCalled();
+      }
+      find();
+    },
+    30_000,
+  );
+
   it("goes by those ways without a word when everything is kept", async () => {
     await atBook();
     await openPage();
@@ -304,7 +364,6 @@ describe("a page beside what else there is", () => {
         name: "Stay",
       }),
     );
-    await settle(100);
     expect(closeWindow).not.toHaveBeenCalled();
     act(() => close());
     fireEvent.click(
