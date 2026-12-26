@@ -725,12 +725,17 @@ fn publish(vm: &AccountVm) {
 
 /// Change the state, then tell every subscriber what it now reads as.
 fn update(change: impl FnOnce(&mut Inner)) -> AccountVm {
-    let vm = {
+    let (vm, signed_in) = {
         let mut inner = lock(&RUNTIME.inner);
         change(&mut inner);
-        state::vm(&facts(&inner))
+        // One whose sign-in is over is about to see the sign-in page: the question comes after it.
+        let signed_in = inner.descriptor.is_some() && inner.identity.is_some() && !inner.grant_dead;
+        (state::vm(&facts(&inner)), signed_in)
     };
     publish(&vm);
+    if signed_in {
+        crate::notify_permission::needed();
+    }
     vm
 }
 
@@ -1945,6 +1950,7 @@ fn start_matrix_sign_in(data_dir: &Path, account_id: &str, waiting: &[MatrixStat
 /// networks — are applied before `added` is answered, it stops waiting, and
 /// the account travels in the person's files.
 pub fn matrix_account_added(state: &AppState, added: &mut keeper_core::vm::AccountVm) {
+    crate::notify_permission::needed();
     let Some(account_id) = account_id() else {
         return;
     };
