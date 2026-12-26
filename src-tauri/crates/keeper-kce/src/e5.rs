@@ -10,8 +10,12 @@ use std::sync::Mutex;
 use anyhow::{anyhow, ensure, Context, Result};
 use lru::LruCache;
 use ort::{logging::LogLevel, session::Session, value::Tensor};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokenizers::Tokenizer;
+use tokenizers::{
+    AddedToken, DecoderWrapper, ModelWrapper, NormalizerWrapper, PostProcessorWrapper,
+    PreTokenizerWrapper, Tokenizer, TokenizerBuilder,
+};
 
 mod server;
 #[cfg(test)]
@@ -94,6 +98,73 @@ fn session(model: &[u8]) -> ort::Result<Session> {
         .commit_from_memory(model)
 }
 
+#[derive(Deserialize)]
+struct RawAddedToken {
+    id: u32,
+    #[serde(flatten)]
+    token: AddedToken,
+}
+
+#[derive(Deserialize)]
+struct RawTokenizer {
+    version: String,
+    #[serde(default)]
+    added_tokens: Vec<RawAddedToken>,
+    #[serde(default)]
+    normalizer: Option<NormalizerWrapper>,
+    #[serde(default)]
+    pre_tokenizer: Option<PreTokenizerWrapper>,
+    #[serde(default)]
+    post_processor: Option<PostProcessorWrapper>,
+    #[serde(default)]
+    decoder: Option<DecoderWrapper>,
+    model: ModelWrapper,
+}
+
+/// Deserialize a tokenizer JSON and disable its Unigram word cache in place.
+/// `Tokenizer` only exposes `&ModelWrapper` after construction, so disabling
+/// the cache via `get_model().clone()` would duplicate the entire 250k-token
+/// Unigram trie while the first copy is still live.
+fn load_tokenizer(bytes: &[u8]) -> Result<Tokenizer> {
+    let mut raw: RawTokenizer =
+        serde_json::from_slice(bytes).map_err(|_| anyhow!("invalid E5 tokenizer"))?;
+    ensure!(raw.version == "1.0", "unsupported E5 tokenizer version");
+    // Unigram otherwise retains pieces of the source text in its word cache.
+    raw.model.resize_cache(0);
+    let mut tokenizer: Tokenizer = TokenizerBuilder::new()
+        .with_model(raw.model)
+        .with_normalizer(raw.normalizer)
+        .with_pre_tokenizer(raw.pre_tokenizer)
+        .with_post_processor(raw.post_processor)
+        .with_decoder(raw.decoder)
+        .build()
+        .map_err(|_| anyhow!("invalid E5 tokenizer"))?
+        .into();
+    tokenizer
+        .with_truncation(None)
+        .map_err(|_| anyhow!("invalid E5 truncation"))?;
+    tokenizer.with_padding(None);
+    let mut expected_ids = Vec::with_capacity(raw.added_tokens.len());
+    let mut added_tokens = Vec::with_capacity(raw.added_tokens.len());
+    for entry in raw.added_tokens {
+        if let Some(existing) = tokenizer.token_to_id(&entry.token.content) {
+            ensure!(existing == entry.id, "unexpected E5 added token id");
+        }
+        expected_ids.push(entry.id);
+        added_tokens.push(entry.token);
+    }
+    if !added_tokens.is_empty() {
+        tokenizer.add_tokens(&added_tokens);
+        for (token, expected_id) in added_tokens.iter().zip(expected_ids) {
+            ensure!(
+                tokenizer.token_to_id(&token.content) == Some(expected_id),
+                "unexpected E5 added token id"
+            );
+        }
+    }
+    Ok(tokenizer)
+}
+
 /// A single-owner CPU session. Only passage embeddings are memoized.
 pub struct Encoder {
     tokenizer: Tokenizer,
@@ -106,18 +177,11 @@ impl Encoder {
     /// Load the two pinned artifacts and an explicitly selected, trusted local
     /// runtime. Deserialize the checked bytes directly, without model sidecars.
     pub fn load(model_dir: &Path, lib: &Path) -> Result<Self> {
-        let bytes = verified(model_dir, "tokenizer.json", 17_082_730, TOKENIZER_SHA256)?;
         tokenizers::utils::parallelism::set_parallelism(false);
-        let mut tokenizer =
-            Tokenizer::from_bytes(bytes).map_err(|_| anyhow!("invalid E5 tokenizer"))?;
-        tokenizer
-            .with_truncation(None)
-            .map_err(|_| anyhow!("invalid E5 truncation"))?;
-        tokenizer.with_padding(None);
-        // Unigram otherwise retains pieces of the source text in its word cache.
-        let mut model = tokenizer.get_model().clone();
-        model.resize_cache(0);
-        tokenizer.with_model(model);
+        let tokenizer = {
+            let bytes = verified(model_dir, "tokenizer.json", 17_082_730, TOKENIZER_SHA256)?;
+            load_tokenizer(&bytes)?
+        };
 
         initialize_runtime(lib)?;
         let session = session(&verified(
