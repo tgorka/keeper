@@ -99,6 +99,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "docked conversation view over AG-UI, loaded only when a file's chat opens (CV/AD-3, CV/AD-8)",
   },
+  {
+    name: "Keeperbook's session",
+    module: /\/src\/lib\/keeperbook\/(session\/made|page-model)\.ts$/,
+    reason:
+      "what Keeperbook's own view keeps, reads and sends pages with; the map's parts share it",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
@@ -114,6 +120,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Sync", module: /\/src\/lib\/places\/sync\.tsx$/ },
   { name: "Jobs", module: /\/src\/lib\/places\/jobs\.tsx$/ },
   { name: "Workflows", module: /\/src\/lib\/places\/workflows\.tsx$/ },
+  { name: "Windows", module: /\/src\/lib\/places\/windows\.tsx$/ },
   { name: "Devices", module: /\/src\/lib\/places\/devices\.tsx$/ },
   { name: "Tokens", module: /\/src\/lib\/places\/tokens\.tsx$/ },
   { name: "Logs", module: /\/src\/lib\/places\/logs\.tsx$/ },
@@ -137,10 +144,14 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/places\/(recordings|logs|sync|old-versions|rooms)-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
+  // T3 Code's client on the river's stone, under keeper's bar (D-122).
+  /\/src\/components\/agents-inside\/stone-face\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).
   /\/src\/components\/workspace\/(file-workspace|open-file-workspace|file-rooms-aside)\.tsx$/,
+  // What Keeperbook draws on the map (story 3.4): a page's preview and facts, a notebook's bar and shelf.
+  /\/src\/components\/keeperbook\/river\/(page-preview|page-facts|notebook-on-stone|notebook-shelf)\.tsx$/,
 ];
 
 const KB = 1024;

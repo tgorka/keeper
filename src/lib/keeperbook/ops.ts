@@ -8,7 +8,9 @@ import {
   boxLetters,
   CLOSING,
   COPY,
+  type Found,
   HUSK,
+  type Husk,
   keepUnmodelled,
   type Line,
   type LineToken,
@@ -355,6 +357,19 @@ function settle(state: PageState, element: PageElement, context: OpContext): Pag
   return next;
 }
 
+/** Whether an element of the page is what stands on this line, or on this one before others of the same id. */
+const isLineOf = (token: LineToken, element: PageElement): token is Found | Husk =>
+  (token.t === "element" || token.t === "husk") &&
+  (token.placed === element || token.joined === element);
+
+/** Splices that give the line of a box other attributes behind its id. */
+function attributeSplices(starts: readonly number[], { line, token }: Place, insert: string) {
+  if (token.t !== "element" && token.t !== "husk") return [];
+  const [from, to] = token.attributes;
+  const id = token.foreign ? ` id="${token.lineId}"` : "";
+  return [{ from: starts[line] + from, to: starts[line] + to, insert: id + insert }];
+}
+
 const position = (element: PageElement) => `${element.band} ${element.x} ${element.y}`;
 
 /** Splices that give an element on the page the look and place of `next`; the words of a box stay as they are. */
@@ -367,10 +382,8 @@ function changeElement(
   next: PageElement,
   context: OpContext,
 ): TextSplice[] {
-  const mine = places.find(
-    ({ token }) => token.t === "element" && (token.placed === current || token.joined === current),
-  );
-  if (mine === undefined || mine.token.t !== "element") return [];
+  const mine = places.find(({ token }) => isLineOf(token, current));
+  if (mine === undefined || !isLineOf(mine.token, current)) return [];
   let rev = current.rev;
   for (const { token } of places) if (token.t === "element") rev = Math.max(rev, token.rev);
   const raised = withRev(next, rev + 1);
@@ -390,12 +403,7 @@ function changeElement(
   }
   // Someone may be typing in this box right now, so none of its lines is taken away: the one it moves from becomes a
   // husk that catches their letters, other copies are hidden and keep their words.
-  const attributes = ({ line, token }: Place, insert: string): TextSplice[] => {
-    if (token.t !== "element") return [];
-    const [from, to] = token.attributes;
-    const id = token.foreign ? ` id="${token.lineId}"` : "";
-    return [{ from: starts[line] + from, to: starts[line] + to, insert: id + insert }];
-  };
+  const attributes = (place: Place, insert: string) => attributeSplices(starts, place, insert);
   const copies = others.flatMap((place) =>
     place.token.t === "element" && !place.token.copy ? attributes(place, COPY) : [],
   );
@@ -454,13 +462,11 @@ function spellWords(
     }
     return [{ line, token, letters, offsets }];
   });
-  const own = lines.find(
-    ({ token }) => token.t === "element" && (token.placed === current || token.joined === current),
-  );
-  if (own === undefined || own.token.t !== "element") return [];
+  const own = lines.find(({ token }) => isLineOf(token, current));
+  if (own === undefined) return [];
   const others = [
     ...lines.filter((it) => it !== own && it.token.t === "element"),
-    ...lines.filter((it) => it.token.t === "husk"),
+    ...lines.filter((it) => it !== own && it.token.t === "husk"),
   ];
   const copies = others.filter((it) => it.token.t === "element").length;
   const letters = boxLetters(
@@ -582,7 +588,12 @@ function textSplices(state: PageState, id: string, html: string): TextSplice[] {
   const words = sanitizeHtml(html);
   if (words === current.html) return [];
   const places = placesOf(state, new Set([id])).get(id) ?? [];
-  return spellWords(state, lineStarts(state.lines), places, current, words);
+  const starts = lineStarts(state.lines);
+  const spelt = spellWords(state, starts, places, current, words);
+  // Whoever writes in a husk makes a box of it again, or it would be gone with its last letter.
+  const husk = places.find(({ token }) => token.t === "husk" && isLineOf(token, current));
+  if (husk === undefined) return spelt;
+  return [...attributeSplices(starts, husk, writeAttributes(current)), ...spelt];
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ import { placeOfFile } from "@/lib/keeperbook/open-place";
 import { stillPage } from "@/lib/keeperbook/session/still-page";
 import type { PageSession } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { useLeadToPage } from "@/lib/viewers/leads-to-pages";
 import { useMayChange } from "@/lib/viewers/may-change";
 import type { ViewerProps } from "@/lib/viewers/types";
 import { PageView } from "./page-view";
@@ -26,8 +27,9 @@ type Found =
   | { readonly kind: "place"; readonly place: PagePlace }
   | { readonly kind: "still"; readonly session: PageSession };
 
-export default function PageViewer({ file }: ViewerProps) {
+export default function PageViewer({ file, fileFrame, onHolds }: ViewerProps) {
   const mayChange = useMayChange();
+  const lead = useLeadToPage();
   const [found, setFound] = useState<Found>({ kind: "looking" });
   const [attempt, setAttempt] = useState(0);
   const { name, profileId, relativePath, drive } = file;
@@ -61,13 +63,20 @@ export default function PageViewer({ file }: ViewerProps) {
     };
   }, [name, profileId, relativePath, server, domain, entryId, contentId, attempt]);
 
+  const place = found.kind === "place" ? found.place : null;
+  useEffect(() => {
+    if (place !== null) lead?.(place);
+  }, [place, lead]);
+
+  // A page that is led to is on its way to where it is written in.
+  if (found.kind === "looking" || (found.kind === "place" && lead !== null)) {
+    return (
+      <p role="status" className="p-4 text-muted-foreground text-xs">
+        Opening the page…
+      </p>
+    );
+  }
   switch (found.kind) {
-    case "looking":
-      return (
-        <p role="status" className="p-4 text-muted-foreground text-xs">
-          Opening the page…
-        </p>
-      );
     case "none":
       return (
         <div role="alert" className="flex flex-col items-start gap-3 p-4 text-sm">
@@ -84,9 +93,15 @@ export default function PageViewer({ file }: ViewerProps) {
       );
     case "place":
       return (
-        <PageView location={found.place} readOnly={file.writeRefusal !== null} shown={!mayChange} />
+        <PageView
+          location={found.place}
+          readOnly={file.writeRefusal !== null}
+          shown={!mayChange}
+          fileFrame={fileFrame}
+          onHolds={onHolds}
+        />
       );
     case "still":
-      return <PageView session={found.session} />;
+      return <PageView session={found.session} fileFrame={fileFrame} />;
   }
 }

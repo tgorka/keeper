@@ -11,7 +11,7 @@
  *   keeper's other agent views); user messages and tool lines render as plain
  *   React text nodes.
  * - A pending approval or question is shown ONLY with a link into T3's own
- *   window (`companionOpen({ threadId })`) — NEVER with an Approve/Decline
+ *   window (`openCompanion({ threadId })`) — NEVER with an Approve/Decline
  *   button here.
  * - No draft (initial, restored across restart, or edited) is ever sent
  *   automatically: only the person's explicit Send / Retry action dispatches
@@ -50,9 +50,9 @@ import {
 } from "@/components/voice/dictation-mic";
 import { coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { companionOpen } from "@/lib/ipc/client";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import { useCompanion } from "@/lib/stores/companion";
+import { openCompanion } from "@/lib/stores/companion-inside";
 import { cn } from "@/lib/utils";
 import {
   type ChatEntry,
@@ -139,7 +139,7 @@ export interface CompanionChatProps {
    */
   audience?: string;
   /**
-   * Opens this conversation in T3's own window. Defaults to `companionOpen({ threadId })`.
+   * Opens this conversation in T3's own window. Defaults to `openCompanion({ threadId })`.
    */
   onOpenInCompanion?: (threadId: string) => void | Promise<void>;
   /**
@@ -734,7 +734,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         void Promise.resolve(onOpenInCompanion(threadId)).catch(logFailure("companion.open"));
         return;
       }
-      void companionOpen({ threadId }).catch(logFailure("companion.open"));
+      void openCompanion({ threadId }).catch(logFailure("companion.open"));
     }, [onOpenInCompanion, threadId]);
 
     const handleDraftChange = useCallback(

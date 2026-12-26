@@ -177,7 +177,7 @@ impl Desk {
             // As the companion module says it.
             fresh: self.first.swap(false, Ordering::SeqCst),
         };
-        let opened = self.windows.open(&self.shell, &place).await;
+        let opened = self.windows.open(&self.shell, &place, false).await;
         assert_eq!(opened.map_err(|error| error.reason), Ok(true));
     }
 
@@ -801,11 +801,19 @@ fn what_leaves(desk: &Desk, elsewhere: &str) {
     desk.answer(None, false);
     assert_eq!(desk.browsed(), to("/first"));
 
+    // A yes opens it.
+    desk.page("(window.open('http://yes.invalid/', '_blank'), 1)");
+    desk.answer(None, true);
+    assert_eq!(desk.browsed(), ["http://yes.invalid/"]);
+
     // A script, a click on something else, a click on another link and a
-    // redirect are asked about; a no opens nothing and holds for a while.
+    // redirect are asked about; a no opens nothing and holds for a while: for
+    // that host, and for all when the page asked by itself.
     desk.page("(location.href = 'http://script.invalid/secret?q=1', 1)");
     desk.answer(Some("companion-asks-first"), false);
     desk.page("(location.href = 'http://script.invalid/again', 1)");
+    assert_eq!((desk.browsed(), desk.questions()), (vec![], 0));
+    desk.page("(window.open('http://another.invalid/', '_blank'), 1)");
     assert_eq!((desk.browsed(), desk.questions()), (vec![], 0));
     desk.click("unrelated");
     desk.answer(None, false);
@@ -814,10 +822,6 @@ fn what_leaves(desk: &Desk, elsewhere: &str) {
     desk.click("redirect");
     desk.answer(None, false);
     assert_eq!(desk.browsed(), Vec::<String>::new());
-    // A yes opens it.
-    desk.page("(window.open('http://yes.invalid/', '_blank'), 1)");
-    desk.answer(None, true);
-    assert_eq!(desk.browsed(), ["http://yes.invalid/"]);
 
     // What is no web address goes nowhere.
     for address in [

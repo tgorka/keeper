@@ -4,6 +4,9 @@
  */
 import { PAGE_SUFFIX } from "./types";
 
+/** What the map calls a page's file, where another has its extension; `graph.find` is to answer it so. */
+export const PAGE_EXTENSION = "page";
+
 /** A copy keeper kept of a page two versions of which clashed (`keeper-paths`' conflict names). */
 export const CONFLICT = /^(.+)\.page\.sync-conflict-[^/]*\.html$/i;
 

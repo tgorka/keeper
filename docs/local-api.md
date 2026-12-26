@@ -201,7 +201,7 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   launch embeds.
 - **Stop**: on SIGTERM or SIGINT it stops accepting, ends every open stream with `end` (`UNAVAILABLE`, `stopping`),
   refuses every new frame `stopping`, lets each call in flight finish within its deadline (a command past it is
-  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 10 s for
+  answered `DEADLINE_EXCEEDED` and runs on), then closes each connection and the window's pair, waits up to 15 s for
   the windows it started to exit (story E03 S1: under the service manager they share its unit, and what outlives
   keeperd there is killed), unlinks the socket, releases the lock and exits `0`.
 
@@ -841,7 +841,8 @@ it asks for the text itself ([D-98](decisions.md)):
   Every program reaching that node's socket gets this text, not one workflow alone; everything else in the group's domain, and every
   other host or door, stays refused. The logs of your devices are not found, as everywhere.
 - `outside_content` is true for what came from outside: a file in `inbox` that is not a note you wrote in keeper yourself, one in the
-  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted. Then
+  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted; and a
+  saved panel (`Trip.panel.json`, `Trip.panel.md` and their copies) in any folder, for you saved it and an agent wrote what is in it. Then
   `read_as` says so in words. What cannot be judged on this device counts as such.
 - It sends nothing, proposes nothing and is the same in every write mode. `keeper-cli files text` does it on the command line.
 - Through the MCP door a `concise` page holds 7,000 bytes. Where a page of yours is longer, `next_cursor` gives the rest of it first,

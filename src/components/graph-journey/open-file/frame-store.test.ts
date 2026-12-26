@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createFrameStore } from "./frame-store";
 
 const make = () => {
-  const on = { requestRoom: vi.fn(), openFile: vi.fn() };
+  const on = { requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() };
   return { on, store: createFrameStore(on) };
 };
 const control = (id: string) => ({ id, label: id, run: () => {} });

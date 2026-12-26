@@ -665,6 +665,37 @@
   white-space: nowrap;
 }
 
+/* A long name in two: the start gives way, the end stays. */
+.journey-title-text[data-start] {
+  position: relative;
+  display: flex;
+}
+
+.journey-title-text[data-start]::before {
+  content: attr(data-start);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.journey-title-text[data-start]::after {
+  content: attr(data-end);
+  flex: none;
+  white-space: pre;
+}
+
+/* Not read aloud beside the name itself. A WebKit before 17.4 cannot be told so, and only draws them. */
+@supports (content: "a" / "") {
+  .journey-title-text[data-start]::before {
+    content: attr(data-start) / "";
+  }
+
+  .journey-title-text[data-start]::after {
+    content: attr(data-end) / "";
+  }
+}
+
 .journey-names,
 .journey-counts {
   overflow: hidden;
@@ -1202,6 +1233,7 @@
   .journey-calico-pose,
   .journey-spike-heart,
   .journey-plane,
+  [data-going],
   .journey-search-veil,
   .journey-search-how,
   .journey-search-sheet,
@@ -1226,6 +1258,7 @@
       .journey-calico-pose,
       .journey-spike-heart,
       .journey-plane,
+      [data-going],
       .journey-search-veil,
       .journey-search-how,
       .journey-search-sheet,
@@ -1918,6 +1951,27 @@
   }
 }
 
+/* Upright, or on a small map, a stone on the bank is narrow: where the drives have marks on it, its name comes first
+ * on a line of its own, and they go under it. */
+@container (max-width: 940px) {
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button:has(.journey-drive-marks) {
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 0;
+  }
+
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button:has(.journey-drive-marks)
+    .journey-title-text {
+    flex: 0 0 100%;
+    order: -2;
+    justify-content: center;
+  }
+}
+
 /* ── Blended in-map scrollable leaf & filter stone face (0.14.2 Astra 6.3 xhigh design) ──── */
 
 .journey-stone-expanded {
@@ -2383,6 +2437,19 @@
   background: color-mix(in srgb, var(--river-edge-contains) 3.92%, transparent);
 }
 
+/* Pressed, and its stone is still being read. */
+.journey-map [data-going] {
+  cursor: progress;
+  animation: journey-going 700ms ease-in-out 250ms infinite alternate;
+}
+.journey-face-row[data-going] {
+  background: var(--river-row-selected);
+}
+@keyframes journey-going {
+  to {
+    opacity: 0.55;
+  }
+}
 .journey-face-row-selected {
   background:
     linear-gradient(
@@ -2731,7 +2798,7 @@
   position: fixed;
   z-index: 60;
   width: min(324px, calc(100vw - 16px));
-  max-height: calc(100dvh - 16px);
+  max-height: calc(100dvh - 16px - var(--safe-top) - var(--safe-bottom));
   overflow-y: auto;
   padding: 5px;
   border: 1px solid color-mix(in srgb, var(--river-edge-contains) 28%, transparent);
@@ -2852,7 +2919,11 @@
 .journey-bank-pager {
   position: absolute;
   z-index: 5;
-  transform: translateX(-50%);
+  /* In the middle of its place, and as far left and up as it takes to be whole (`pagerPlace`). */
+  transform: translate(
+    min(-50%, calc(var(--pager-beside, 100vw) - 100%)),
+    min(0px, calc(var(--pager-below, 100vh) - 100%))
+  );
   border-radius: 9px;
   padding: 3px 6px;
   background: color-mix(in srgb, var(--river-pill) 92%, transparent);

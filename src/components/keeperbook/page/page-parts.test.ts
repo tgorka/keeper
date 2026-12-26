@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { writeCookie } from "@/components/ui/cookie-writer";
 import type { PagePeer } from "@/lib/keeperbook/types";
-import { DEFAULT_PREFERENCES, parsePreferences } from "@/lib/keeperbook/ui/preferences";
+import { DEFAULT_PREFERENCES, readPreferences } from "@/lib/keeperbook/ui/preferences";
+import { keepChoices } from "@/lib/pen-only";
 import { barPlace } from "./floating-bar";
 import { headerRoom } from "./page-header";
 import { peopleOf } from "./people";
@@ -16,13 +18,15 @@ const peer = (actorId: string, name: string, clientId = actorId): PagePeer => ({
 
 describe("the parts of a page's window", () => {
   it("reads what the device remembers piece by piece, whatever stands there", () => {
-    expect(parsePreferences(null)).toEqual(DEFAULT_PREFERENCES);
-    expect(parsePreferences("{")).toEqual(DEFAULT_PREFERENCES);
+    expect(readPreferences("nobody")).toEqual(DEFAULT_PREFERENCES);
+    writeCookie("keeper_keeperbook_torn=%7B; path=/");
+    expect(readPreferences("torn")).toEqual(DEFAULT_PREFERENCES);
     const pens = [
       { ink: "violet", width: 2.4 },
       { ink: "teal", width: 8 },
     ];
-    const read = parsePreferences(JSON.stringify({ pens, pen: 7, leftHanded: true }));
+    keepChoices("mia", { pens, pen: 7, leftHanded: true });
+    const read = readPreferences("mia");
     expect(read.pens).toEqual([
       DEFAULT_PREFERENCES.pens[0],
       { ink: "teal", width: 8 },
@@ -63,6 +67,14 @@ describe("the parts of a page's window", () => {
     expect(at(300, 300, 100, 40)).toEqual({ left: 250, top: 236 });
     expect(at(0, 80, 100, 40)).toEqual({ left: 12, top: 132 });
     expect(at(780, 0, 20, 600)).toEqual({ left: 588, top: 536 });
+  });
+
+  it("covers nothing that stands at the page's foot", () => {
+    const box = { x: 0, y: 0, width: 300, height: 390 };
+    const area = { width: 852, height: 393 };
+    const bar = { width: 200, height: 52 };
+    expect(barPlace(box, bar, area, 64).top).toBe(393 - 52 - 12);
+    expect(barPlace(box, bar, area, 64, 98).top).toBe(393 - 52 - 12 - 98);
   });
 
   it("puts a picture inside the page", () => {

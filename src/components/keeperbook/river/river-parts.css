@@ -1,0 +1,222 @@
+/*
+ * Keeperbook's parts on the river (story 3.4), on the river's own dark rock: its colours are the map's (`--river-*`), its
+ * sizes the stone's list. The paper in a picture is the page's own.
+ */
+.kb-ink {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 3 / 2;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 5px;
+  color: color-mix(in srgb, var(--river-edge-contains) 82%, var(--river-jade));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
+}
+.kb-ink[data-empty] {
+  background: color-mix(in srgb, var(--river-edge-contains) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-edge-contains) 22%, transparent);
+}
+.kb-ink img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+.kb-ink-words {
+  padding: 8px;
+}
+
+/* On the preview stone, whose height bounds it: title, words and buttons stay under it. */
+.kb-preview {
+  flex-shrink: 0;
+  height: clamp(64px, 36cqh, 132px);
+  aspect-ratio: 3 / 2;
+  max-width: 100%;
+}
+
+.kb-bar {
+  display: flex;
+  flex-shrink: 0;
+  gap: 7px;
+  margin-inline-start: auto;
+}
+.kb-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid color-mix(in srgb, var(--river-edge-contains) 22%, transparent);
+  border-radius: 8px;
+  color: var(--river-edge-contains);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.kb-bar button[data-first] {
+  color: var(--river-lantern-pane);
+}
+.kb-bar button:hover {
+  border-color: color-mix(in srgb, var(--river-lantern) 48%, transparent);
+  background: color-mix(in srgb, var(--river-edge-contains) 10%, transparent);
+}
+.kb-bar svg {
+  width: 15px;
+  height: 15px;
+}
+@container (max-width: 480px) {
+  .kb-bar button[data-first] {
+    padding: 0 8px;
+  }
+  .kb-bar button {
+    padding: 0 8px;
+    font-size: 12px;
+  }
+}
+
+.kb-shelf {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  padding: 10px var(--face-side) 14px;
+  scroll-padding-block: 14px;
+  /* What scrolls away fades within the padding, as the rows of the river's list do. */
+  mask-image: linear-gradient(transparent, black 10px calc(100% - 14px), transparent);
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--face-mist) 45%, transparent) transparent;
+  pointer-events: auto;
+}
+.kb-shelf-none {
+  padding: 18px 8px;
+  color: var(--face-mist);
+  font-size: 13px;
+  text-align: center;
+}
+.kb-tiles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px clamp(14px, 7cqw, 40px);
+  padding-inline: clamp(0px, 1.9cqw, 11px);
+}
+.kb-tile {
+  position: relative;
+  min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
+  /* What stands out of a tile that may be skipped is cut: its frame has its room within. */
+  padding: 4px;
+}
+.kb-tile-pick {
+  display: block;
+  width: 100%;
+  text-align: left;
+}
+.kb-tile-title,
+.kb-tile-words {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-inline-end: 30px;
+}
+.kb-tile-title {
+  margin-top: 6px;
+  font-size: var(--face-text);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.kb-tile-words {
+  color: var(--face-mist);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.kb-tile-pick:hover .kb-ink {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--river-edge-contains) 60%, transparent);
+}
+.journey-map .kb-tile-pick:focus-visible {
+  outline: none;
+}
+.kb-tile-pick:focus-visible .kb-ink {
+  outline: 2px solid var(--river-edge-contains);
+  outline-offset: 1px;
+}
+.kb-tile[data-selected] .kb-ink {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: 2px;
+}
+.kb-tile[data-selected] .kb-tile-title {
+  color: var(--river-lantern-pane);
+}
+.kb-tile-open {
+  position: absolute;
+  right: 2px;
+  bottom: 5px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  color: var(--face-mist);
+}
+.kb-tile-open svg {
+  width: 16px;
+  height: 16px;
+}
+.kb-tile-open:hover {
+  background: color-mix(in srgb, var(--river-pill) 80%, transparent);
+  color: var(--river-lantern);
+}
+.journey-map .kb-tile-open:focus-visible {
+  outline-offset: -2px;
+}
+/* With a pointer that hovers the arrow waits until it is wanted; a finger has it always. */
+@media (hover: hover) {
+  .kb-tile:not([data-selected], :hover, :focus-within) .kb-tile-open {
+    opacity: 0;
+  }
+}
+.kb-rest {
+  margin-top: 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--face-rule);
+}
+.kb-rest > li {
+  height: 36px;
+}
+@media (forced-colors: active) {
+  .kb-shelf {
+    mask: none;
+  }
+  .kb-tile[data-selected] .kb-ink {
+    outline-color: Highlight;
+  }
+}
+@media (pointer: coarse) {
+  .kb-bar button,
+  .kb-tile-open {
+    min-height: 44px;
+  }
+  .kb-tile-open {
+    width: 44px;
+  }
+}
+/* In the wide Inspector the page's facts have a column to themselves: a third row would be taken from the paper above. */
+@container (min-width: 961px) {
+  .journey-node-summary .journey-water-facts:has([data-fact="paper"]) {
+    /* Four hold a date or as much; a paper's name is short. */
+    grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 0.7fr);
+    column-gap: 10px;
+  }
+  .journey-node-summary .journey-water-fact[data-fact="paper"] {
+    grid-area: 1 / 5;
+  }
+  .journey-node-summary .journey-water-fact[data-fact="pictures"] {
+    grid-area: 2 / 5;
+  }
+}

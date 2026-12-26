@@ -152,6 +152,8 @@ export interface FileControl {
   readonly opens?: "menu" | "dialog";
   /** Neighbours of one group stay together: all of them in the bar, or all of them under More. */
   readonly group?: string;
+  /** It goes under More rather than have the title cut, also out of its group. */
+  readonly spare?: boolean;
   /** One sentence under its name, under More. */
   readonly hint?: string;
   /**

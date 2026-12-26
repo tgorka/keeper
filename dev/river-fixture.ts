@@ -63,6 +63,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { programScheme } from "@/lib/sources/program";
 import { openingOf } from "@/lib/sources/resolvers";
+import { KELLY_SESSION } from "./media-block-fixture";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
 /**
@@ -1260,6 +1261,9 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
   };
 }
 
+/** The year's record that is the page of a recording. */
+export const RECORDING_PAGE = "f-2026-8";
+
 /**
  * The leaves the viewer opens (journey E02 S4): each 2026 record a drive file of one format — the
  * Markdown, HTML (with a script and an iframe the inert allowlist drops), PDF and TOML of the
@@ -1276,6 +1280,11 @@ const LEAF_FORMATS: Record<string, { format: string; text: string | null }> = {
   },
   "f-2026-2": { format: "pdf", text: null },
   "f-2026-3": { format: "toml", text: '[jetty]\nrepairs = "11 Dec"\n' },
+  // A recording's page: the session of `media-block-fixture.ts`.
+  [RECORDING_PAGE]: {
+    format: "markdown",
+    text: `# Kelly sync\n\nWhat we agreed on.\n\n\`\`\`keeper-media\nsession = "${KELLY_SESSION}"\ntitle = "Kelly sync"\n\n# A comment is the person's, and keeper keeps it.\n[[marker]]\nname = "The price we agreed"\nat = "00:00:15"\n\`\`\`\n\nFollow-ups: send the quote.\n`,
+  },
 };
 
 /** The drive entry id of leaf `id`: the fixture's locator. */

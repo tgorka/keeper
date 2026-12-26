@@ -34,7 +34,7 @@
  * cap is 0 (defensive — no NaN/∞ fraction).
  *
  * The durability line (Story 41.6, UX-DR48): one quiet line under the live row
- * naming what has happened to what is already recorded — "on this Mac" →
+ * naming what has happened to what is already recorded — "on this device" →
  * "committed" → "on the drive" — in the recorder's words, never git's. It is a
  * pure projection of the Rust-owned `status.durability`, which is the session's
  * never-regressing FLOOR: no high-water mark is kept here, because a second
@@ -72,7 +72,7 @@ export const BANNER_DISMISS_LABEL = "Dismiss";
 
 /** Durability, plain folder or nothing committed yet: the bytes exist here and
  * nowhere else, and the line promises nothing further (Story 41.6). */
-export const DURABILITY_LOCAL_LABEL = "on this Mac";
+export const DURABILITY_LOCAL_LABEL = "on this device";
 
 /** Durability, the segments are in a commit — local, cheap, already survived
  * the app. The recorder's word for it, not a repo's. */
@@ -236,7 +236,7 @@ export function ActiveRecordingBanner({
   // Read through {@link PolledDurability} so the absent case is a value the
   // compiler tracks: `recording_status` is polled at ~1 Hz, so a snapshot
   // serialized before this field existed can still be in flight across an
-  // update. No field, no line — never a guessed "on this Mac".
+  // update. No field, no line — never a guessed "on this device".
   const { durability }: PolledDurability = status;
   const durabilityWord = durability === undefined ? null : durabilityLabel(durability);
   // The Rust-authored reason a push was refused, printed verbatim (the UI has no

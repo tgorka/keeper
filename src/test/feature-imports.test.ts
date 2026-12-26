@@ -71,6 +71,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the one editor: quick capture mounts it so there are not two (G2 §4.6); its title rule with it",
   "graph/entry-node-button":
     "a drive entry's way into its graph node, mounted by every Files listing row",
+  "graph-journey/places/contract":
+    "what a place gives the map and is given by it, types alone: a face its feature draws is written to them (D-122)",
   "graph/note-graph-panel": "a note's node on its drive, the Graph tab the note editor mounts",
   "tags/tag-match": "the tag matching rule every tag filter applies",
   "tags/tag-vocabulary-input": "the tag input every tagged surface offers",
@@ -86,6 +88,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/version-body": "one version of a file, whole and read only, in the viewer the file has",
   "viewers/html-view":
     "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
+  "keeperbook/river/page-mark":
+    "a Keeperbook page's icon and its PAGE in a row of the map, beside every other file's (story 3.4)",
+  "keeperbook/river/river-parts":
+    "the lazy doors to what Keeperbook draws on the map; the map names their types, keeper's shell brings them (story 3.4)",
   "viewers/live/live-colors":
     "each person's one colour in a live file: the bar of an open file on the map shows them as their cursor does (D-115)",
   "viewers/live/live-file":
@@ -276,7 +282,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(53);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(56);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

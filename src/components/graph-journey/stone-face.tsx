@@ -12,7 +12,9 @@ import {
   Link2,
 } from "lucide-react";
 import {
+  type ElementType,
   type MouseEvent,
+  type ReactElement,
   type ReactNode,
   useCallback,
   useEffect,
@@ -21,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { pageFileType } from "@/components/keeperbook/river/page-mark";
 import { cn } from "@/lib/utils";
 import { VIEWER_ICON } from "@/lib/viewers/icons";
 import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
@@ -41,8 +44,10 @@ export function fileType(thing: {
   collection: boolean;
   extension?: string | null;
   source?: string;
-}) {
+}): { Icon: ElementType; tone: string; badge: string | ReactElement | null; title?: string } {
   if (thing.collection) return { Icon: FolderOpen, tone: "collection", badge: null };
+  const page = thing.source === undefined ? pageFileType(thing.title, thing.extension) : null;
+  if (page !== null) return page;
   if (thing.source !== undefined)
     return { Icon: thing.source === "https" ? Globe : Link2, tone: "source", badge: null };
   const ext = thing.extension?.replace(/^\./, "").toLowerCase() || extensionOf(thing.title);

@@ -1339,9 +1339,9 @@ fn the_shell_opens_no_store_the_daemon_owns() {
     // Story E05 S1: the embedded app's `Hq` is the one opener of `hq/` in the
     // shell crate.
     assert!(
-        found
-            .iter()
-            .any(|v| v.file == "hq_ipc.rs" && v.store == "hq" && v.token == "Hq::new"),
+        found.iter().any(|v| v.file == "hq_ipc.rs"
+            && v.store == manifest::HQ_REPLICA
+            && v.token == "Hq::new"),
         "{found:?}"
     );
     for allowance in manifest::EMBEDDED_ONLY {
@@ -1376,7 +1376,7 @@ fn a_foreign_opener_of_hq_is_a_violation() {
     assert!(
         found
             .iter()
-            .any(|v| v.store == "hq" && v.token == "SyncularOpener"),
+            .any(|v| v.store == manifest::HQ_REPLICA && v.token == "SyncularOpener"),
         "{found:?}"
     );
     let built = fixture(
@@ -1385,7 +1385,7 @@ fn a_foreign_opener_of_hq_is_a_violation() {
     );
     assert!(manifest::violations(STORES, &built)
         .iter()
-        .any(|v| v.store == "hq" && v.token == "Hq::new"));
+        .any(|v| v.store == manifest::HQ_REPLICA && v.token == "Hq::new"));
     let named = fixture(
         "status.rs",
         "fn hq() -> Option<u8> { let hq = crate::hq_ipc::service(); None } // Hq::new\n",
@@ -1399,6 +1399,54 @@ fn a_foreign_opener_of_hq_is_a_violation() {
     assert!(!manifest::violations(STORES, &elsewhere).is_empty());
     let allowed = fixture("hq_ipc.rs", "let hq = Hq::new(a, b, c, d, e, f);\n");
     assert!(manifest::violations(STORES, &allowed).is_empty());
+}
+
+#[test]
+fn store_manifest_preserves_pending_work_and_device_state() {
+    let store = |path: &str| STORES.iter().find(|s| s.path == path).expect("listed");
+    let mut paths = std::collections::BTreeSet::new();
+    for entry in STORES {
+        assert!(paths.insert(entry.path), "duplicate {}", entry.path);
+    }
+    for path in [
+        "a2ui/a2ui.db",
+        "accounts/*/sdk/",
+        "hq/local/local.sqlite",
+        "hq/servers/*/*/*.files/cache/sha256/",
+        "hq/servers/*/*/*.files/live-drafts/*.json",
+        "databases/indexeddb/",
+        "localstorage/",
+    ] {
+        assert!(store(path).may_hold_unsent_work(), "{path}");
+        assert!(!store(path).can_rebuild(), "{path}");
+    }
+    use manifest::Close;
+    for entry in STORES.iter().chain(manifest::OTHER_ROOTS) {
+        if let Close::Plain(reason) = entry.close {
+            assert!(!reason.is_empty(), "{}", entry.path);
+            assert!(!entry.may_hold_unsent_work(), "{}", entry.path);
+        }
+        if matches!(entry.kind, manifest::Kind::Bodies | manifest::Kind::Webview)
+            || entry.path.contains(".projection/") && entry.kind != manifest::Kind::Lock
+        {
+            assert_eq!(entry.close, Close::Folder, "{}", entry.path);
+        }
+    }
+    for path in ["<recordings>/", "$KEEPER_CONTEXT_DIR/state-*/"] {
+        let entry = manifest::OTHER_ROOTS
+            .iter()
+            .find(|s| s.path == path)
+            .expect("separate root");
+        assert_eq!(entry.close, Close::Folder);
+    }
+    assert_eq!(store("account.toml").write, manifest::Write::Replace);
+    assert_eq!(store("account.toml").close, Close::Sealed);
+    assert_eq!(store("wire/state.db").close, Close::Database);
+    assert_eq!(store("a2ui/a2ui.db").close, Close::Database);
+    assert_eq!(store("wire/proposals.jsonl").close, Close::Folder);
+    assert_eq!(store("device-source/program/").close, Close::Folder);
+    assert!(!store("settings-device-id").can_rebuild());
+    assert!(store("hq/servers/*/*/*.search").can_rebuild());
 }
 
 /// E02-REQ-09: every store's module is a module of the manifest, every
@@ -1431,6 +1479,12 @@ fn every_daemon_store_belongs_to_a_daemon_hosted_module() {
             "wire/state.db",
             "wire/proposals.jsonl",
             "a2ui/a2ui.db",
+            "wire/wire.sock",
+            "keeper.lock",
+            "shell/blobs/",
+            "device-source.json",
+            "device-source/notes.json",
+            "device-source/notes.part",
             "hq"
         ]
     );

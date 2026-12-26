@@ -20,6 +20,7 @@ import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { CompanionKeep } from "./companion-keep";
 import { CompanionPinned } from "./companion-pinned";
+import { CompanionTell } from "./companion-tell";
 import {
   COMPANION_CHECK,
   COMPANION_CONNECT,
@@ -214,6 +215,7 @@ export function CompanionSection({ open }: { open: boolean }) {
           </>
         )}
       </div>
+      {connected && <CompanionTell />}
       {/* A yes can be taken back whatever T3 Code does, with the switch off too. */}
       {settings !== null && (connected || settings.choices.length > 0) && (
         <CompanionKeep settings={settings} connected={connected} busy={busy} act={act} />

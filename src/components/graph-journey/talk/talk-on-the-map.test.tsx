@@ -79,7 +79,10 @@ describe("the conversation on the map", () => {
   it("is asked from its line by name, stands in the preview's place and folds back to it", async () => {
     await open([...others(), COMPANION]);
     await waitFor(() => expect(line()).toHaveAccessibleName("Ask Nixi"));
-    expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
+    // The preview comes after the map, in a part of its own.
+    await waitFor(() =>
+      expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0),
+    );
     fireEvent.click(line() as HTMLElement);
     await waitFor(() => expect(panel()).toBeInTheDocument());
     expect(line()).toBeNull();
@@ -90,7 +93,9 @@ describe("the conversation on the map", () => {
     act(() => fold.focus());
     fireEvent.click(fold);
     await waitFor(() => expect(line()).toHaveFocus());
-    expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0);
+    await waitFor(() =>
+      expect(document.querySelectorAll('[data-place="right"]')).not.toHaveLength(0),
+    );
   });
 
   it("goes along where the person walks, and is about what is before them", async () => {

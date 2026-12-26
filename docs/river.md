@@ -32,7 +32,7 @@ around it: the stone above it, the flags, the search, the Inspector, the light a
 you wrote is kept and who else is in the file, and has `Save`, `Versions` and `Full screen`; the three dots hold the rest:
 comments, `Reload file`, a window of its own, `Rename…` and `Delete…`. `Full screen` gives the file the whole view, and
 `Back to the stone` or `Escape` brings it back: it is the same file all the while, with its cursor and its place. On a
-map too small for the writing stone a file has the whole view from the start, and so has a page of Keeperbook for now.
+map too small for the writing stone a file has the whole view from the start.
 
 A Markdown page begins with its own words. The properties at its head stand in one line over them in Preview and Note,
 `Meeting · 12 properties`, which opens and shows each by its name; `Source` has the file as it is, and that is where they are
@@ -43,6 +43,11 @@ closes it, Forward opens it again, and Back leads to it from wherever you went. 
 way off it, a stone, a flag, the path, a link, Back, or another file: save it, let it go, or keep editing. Nobody is asked
 who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
+
+**A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
+`New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
+A page opens on the writing stone with its pens on the rock beside it, and its paper keeps the light of keeper, not the map's.
+A page you make without a connection opens in Keeperbook itself, to be written on at once, and comes to the map later.
 
 The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
 On wide maps a smaller **Pins** flag follows them and counts all pins, including those without flags.
@@ -56,6 +61,7 @@ together on the right bank.
 | Calendar | the drives' module `calendar` | how many events are today | the days of every drive's calendars: a day, a week or a month, and the way from them; a day opens with its journal, an event with what is tied to it. Only where a drive has the module ([calendar.md](calendar.md)) |
 | Inbox | the drives' module `inbox`, whatever each calls it | how many wait, or are to be reviewed | what is new, in progress and to review in every drive, newest first, each with its drive and the place it is meant for; `Work on it` moves one to progress, `File` puts it into its place, and `Undo` takes that back. Only where a drive has an `inbox` |
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
+| Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
@@ -303,10 +309,32 @@ disk every variant is the file it is. A drive whose graph has a profile older th
 
 **On a phone and a tablet** the map is in the menu too, under River, and is only read there: it shows the folders and files this
 device already holds, also without a connection. Nothing on it creates, renames, moves or deletes, and a file opened from it is
-shown, not written in; a Keeperbook page is written in Keeperbook. Pins, saved searches and the way back are the device’s
+shown, not written in. A Keeperbook page is written in Keeperbook: on a tablet one press on it opens it there over the map, and
+the way back leads to the same place on the map; on a phone it is shown. A tablet starts on the River, unless
+**Settings → Notifications & dock** names another start view, there or on another device of the account. Pins, saved searches and the way back are the device’s
 own and work as on a computer. The search finds names, descriptions and properties, and no words in a file’s text. Cypher does
 not work there: a query kept on this device says so when it is opened. Link counts, conversations and
 separate windows are a computer’s alone (D-116).
+
+While no server answers the map says **Offline** under the breadcrumb, and names a drive that does not answer when the others
+do. What it shows then is what the device has.
+
+On a tablet held sideways the map has the whole screen, where that is at least 940 by 772 points; a smaller one keeps the
+bar with the way back. Under the breadcrumb are the way to the menu and **New page**,
+which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
+stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
+shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu, **Pen settings** and **Pen only** are there.
+Held upright, or on a smaller screen, the same is **New page** at the end of the bar.
+
+**Pen only** beside it, on a tablet, is for whoever writes with a pen and rests the hand on the glass: fingers and palms then do
+nothing on the stones, the rows and the flags, and the pen presses, scrolls and holds as before. The bars, the menus, the
+dialogs, the light, the pager, a preview's buttons and the Inspector still answer a finger, and so does the switch itself. It is
+the same setting as in Keeperbook, one for each account on this device. A hand beside a pen is refused also while it is off.
+
+**Pen settings** beside it, on a tablet, opens the panel a page opens from its pen: the three pens with their inks and widths,
+Hold for shapes, Left-handed, Hide tools while writing and Pen only. They are the page's own, one set for each account on this
+device: an open page follows at once, and another window with its next focus. **Draw with finger** is on the page's panel alone,
+for it is not kept. A finger always opens and closes the panel; a press beside it only closes it.
 
 ## For whoever adds a feature to it
 
@@ -395,6 +423,20 @@ keeper asks each drive's graph for the nodes when the map is opened, without hol
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
 
+### A place that draws its own face
+
+What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the stone asks for it when somebody stands there
+([D-122](decisions/D-122-a-place-may-draw-its-own-face-and-a-conversation-is-one.md)). The conversation of the companion is the one that does
+(`src/lib/places/conversation.tsx`, drawn by `src/components/agents-inside/stone-face.tsx`).
+
+- It is given its title, its links, `onTarget`, and which conversation stood there when a step back brings somebody (`kept`, `onKept`).
+- It puts `data-focus-home` on what has the keyboard when somebody comes, and leaves Escape to the map: that leads off the stone.
+  `{to: "under"}` is the same for a button.
+- The rock is wider under it where the map has the room (`wide` in `places/place-stone.tsx`, its numbers in `src/lib/places/stone-room.ts`).
+- It has no pin and no line in the kept history, and the map's own conversation gives way to it.
+- Its face is named in `PRESSED_PLACES` of the chunk check, and imports nothing of the map's own: what both use would leave the map's first
+  chunk for one of its own. The stone hands it `Glyph` for that reason.
+
 ### An open file
 
 A file stands in one frame, `src/components/graph-journey/open-file/`, whatever draws it ([D-115](decisions/D-115-an-open-file-has-one-frame-and-two-rooms.md)).
@@ -414,6 +456,16 @@ To let a viewer of the registry say more than its picture, take `fileFrame` from
 2. Answer `canLeave` when you know that what you hold is kept, or ask the person yourself. It is asked at every way off the
    file, not when keeper shows another view and unmounts you: keep what you have then, as ever.
 3. Draw your tools into `stand.tools` with `createPortal`, and inside the page while that is `null`.
+
+A viewer that keeps its file by itself says what it holds with `onHolds` (`src/lib/viewers/types.ts`), in a frame or without
+one: its host asks before it reloads the file or takes it to another window, and holds the closing of a window while
+something is kept nowhere else. A listener on the window has to leave alone what is the map's: with the focus nowhere a key or
+a paste is the file's only while the pointer is in it, and never while it stands hidden under an answer
+(`src/components/keeperbook/page/use-whose.ts`).
+
+Keeperbook is the example (`src/components/keeperbook/page/keeperbook-page.tsx`). Its other parts reach the map through the
+shell (`JourneyShell.keeperbook`, the loaders of `src/components/keeperbook/river/river-parts.ts`), each a chunk of its own; a
+shell that does not bring them shows its folders as any other.
 
 **Something new that leads somewhere on the map** has to ask the open file first: wrap its handler in `file.first`, as
 `activate` and `jump` are, unless it goes through one that is. Back and Forward ask by themselves (`use-walk.ts`). What only

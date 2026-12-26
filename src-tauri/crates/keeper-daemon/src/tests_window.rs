@@ -340,6 +340,28 @@ fn keeper_db(dir: &Path) -> (Vec<u8>, std::time::SystemTime) {
     )
 }
 
+/// The server a setup link names, beside keeperd: stored and followed only where none
+/// is by now, and never one a link may not name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offered_server_never_takes_the_place_of_one() {
+    let (_dir, headless, server, channel) = attached(report()).await;
+    let offer = |url: &'static str| call(&channel, "hq_server_offer", json!({"url": url}));
+    let stored_now = || stored(&headless, "agents.server_url");
+    assert_eq!(offer("https://other.example.org").await, Ok(json!(false)));
+    assert_eq!(stored_now().as_deref(), Some(server.as_str()));
+
+    call(&channel, "hq_server_set", json!({"url": ""}))
+        .await
+        .expect("cleared");
+    assert_eq!(offer("http://192.168.1.5:8790").await, Ok(json!(false)));
+    assert_eq!(stored_now(), None);
+    let named = "http://127.0.0.1:8";
+    assert_eq!(offer(named).await, Ok(json!(true)));
+    assert_eq!(stored_now().as_deref(), Some(named));
+    assert_eq!(offer("https://other.example.org").await, Ok(json!(false)));
+    assert_eq!(stored_now().as_deref(), Some(named));
+}
+
 /// D-3: each setting the window changes is written to `wire/state.db` and
 /// read by keeper-core at once — the agents server follows its address, its
 /// view preference and the device's name — and keeperd never writes

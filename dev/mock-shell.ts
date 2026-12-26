@@ -44,7 +44,7 @@
  * is present, so `tauri dev` is never quietly served fixtures.
  */
 
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import {
   TRIAGE_COMPONENTS,
@@ -196,6 +196,7 @@ import IOS_DOC from "../docs/ios.md?raw";
 import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
+import { drawInside, insideFake, manyThreads } from "./companion-inside-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
 import { deviceSourceCommands } from "./device-source-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
@@ -206,7 +207,10 @@ import {
   keeperbookEntries,
   keeperbookGet,
   keeperbookHas,
+  keeperbookNode,
+  keeperbookOnRiver,
   keeperbookText,
+  keeperbookView,
   keeperbookWatch,
 } from "./keeperbook-fixture";
 import { leftOutMockHandlers } from "./left-out-fixture";
@@ -225,6 +229,7 @@ import { messagesCall, messengerHandlers } from "./messenger";
 import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
+  MOCK_INSIDE,
   MOCK_LINUX,
   MOCK_LINUX_FACTS,
   MOCK_LINUX_UPDATE_HOW,
@@ -253,7 +258,9 @@ import {
   growRiver,
   holdPrivate,
   layAgents,
+  leafEntryId,
   MODULE_IDS,
+  RECORDING_PAGE,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   RIVER_IDS,
@@ -1508,6 +1515,7 @@ const ANSWERS: Record<string, unknown> = {
         transcription: !MOCK_LINUX,
         notes: true,
         overlayTitleBar: !MOCK_LINUX,
+        companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
       } satisfies CapabilitiesVm),
   /**
    * No agent drafts wait for approval. Without it the Approvals view's
@@ -4816,6 +4824,12 @@ function hqFixture(): HqStatusVm {
       return hqPairedStatus("connected");
     case "notopen":
       return hqPairedStatus("notOpen");
+    // ?hq=offline — the server of every drive on the river does not answer.
+    case "offline":
+      return {
+        ...hqPairedStatus("offline"),
+        databases: ["tgdrive", "neuradrive", "makidrive"].map((name) => hqDb(name, "offline")),
+      };
     case "removed":
       return {
         server: HQ_SERVER,
@@ -10143,15 +10157,23 @@ const WIRE_SERVER = "https://agents.example.org";
  * The person's coding-agent server (`companion-fixture.ts`): `?companion=on` is connected, `off` (the
  * default) waits for the switch and then for Connect. A viewing aid; it never looks for a real one.
  */
+const threadsParam = Number(new URLSearchParams(window.location.search).get("threads"));
 const companion = companionFake(
   new URLSearchParams(window.location.search).get("companion") ?? "off",
+  Date.now(),
+  threadsParam > 0 ? manyThreads(Date.now(), threadsParam) : undefined,
 );
+const inside = insideFake((event, payload) => void emit(event, payload), {
+  scene: MOCK_INSIDE ?? "1",
+  startsMs: MOCK_INSIDE === "slow" ? 4_000 : 250,
+});
 /**
  * Story 2.3 pinned companion conversation for the mock shell: populated by default
  * so the sidebar button, map stone, Companion row, Settings › Companion and
  * Settings › Shortcuts can be inspected immediately (`?pinned=none|linked|unpaired|asleep`).
  */
 const pinnedParam = new URLSearchParams(window.location.search).get("pinned") ?? "default";
+let mockTellNeeds = true;
 let mockPinnedConversation: PinnedConversationVm | null =
   pinnedParam === "none"
     ? null
@@ -11008,8 +11030,24 @@ function riverCall(operation: string, input: unknown): Promise<unknown> {
       });
     }
   }
+  if (operation === "graph.view_node") {
+    const node = String((input as { node?: unknown } | null)?.node ?? "");
+    return riverFake.call(operation, input).then((model) => keeperbookView(node, model));
+  }
   return riverFake.call(operation, input);
 }
+if (new URLSearchParams(window.location.search).has("keeperbook")) {
+  keeperbookOnRiver(() => riverFake.emit());
+}
+const graphHandlers = graphMockHandlers();
+/** With Keeperbook on the river its pages have their nodes there. */
+const mockGraphHandlers: typeof graphHandlers = {
+  ...graphHandlers,
+  graph_node_of_entry: (payload: Record<string, unknown>) => {
+    const node = keeperbookNode(String(payload.entryId ?? ""));
+    return node === null ? graphHandlers.graph_node_of_entry(payload) : { node: { id: node } };
+  },
+} as typeof graphHandlers;
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
 let coreWatchSeq = 0;
@@ -11329,7 +11367,14 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     }
     return true;
   },
+  ...inside.handlers,
   companion_pinned_get: () => mockPinnedConversation,
+  companion_tell_get: () => mockTellNeeds,
+  companion_tell_set: (payload) => {
+    mockTellNeeds = payload.on === true;
+    return null;
+  },
+  companion_forward: () => null,
   // Linux dictation: a second of quiet sound; `companion.transcribe` answers its words.
   dictation_start: () => 1,
   dictation_stop: () => new ArrayBuffer(32_000),
@@ -11703,7 +11748,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...homeHandlers,
   ...wireHandlers,
   ...a2uiHandlers,
-  ...graphMockHandlers(),
+  ...mockGraphHandlers,
   ...placesMockHandlers(),
   ...logsHandlers,
   ...leftOutMockHandlers,
@@ -13076,6 +13121,15 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       });
     }
     if (isOfRecording(id)) return fetchOfRecording(id);
+    if (id === leafEntryId(RECORDING_PAGE)) {
+      return {
+        name: "2026-01-15-kelly-sync.md",
+        media_type: "text/markdown",
+        size_bytes: 320,
+        fetched: false,
+        drive_id: "files-mock",
+      };
+    }
     if (id === MOCK_HTML_ENTRY_ID) {
       mockOpenLeafEntryId = id;
       const body = mockLeafTexts.get(id) ?? MOCK_HTML_INITIAL;
@@ -13646,5 +13700,11 @@ export function installMockShell(): void {
   ).__keeperMockRemoveFromRoom = (roomId: string) => {
     mockRemoveSelfFromRoom(roomId);
   };
+  if (MOCK_INSIDE !== null) {
+    const draw = drawInside(inside);
+    void listen("companion://inside", draw);
+    void listen("fixture://placed", draw);
+    (window as unknown as { __keeperInside: typeof inside }).__keeperInside = inside;
+  }
   document.documentElement.dataset.mockShell = "on";
 }

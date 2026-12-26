@@ -46,14 +46,17 @@ export const shownPress = (keys: string): string =>
 
 /**
  * From the first on, as long as there is `room` in pixels. What does not fit ends the bar: a later one
- * would stand out of its order. Neighbours of one group come and go together.
+ * would stand out of its order. Neighbours of one group come and go together. With `spared` those that may
+ * go for the title's sake have gone: they stand first under More.
  */
 export function fitControls(
   controls: readonly FileControl[],
   room: number,
+  spared = false,
 ): { bar: FileControl[]; more: FileControl[] } {
   const more = controls.filter(({ at }) => at === "more");
-  const wanted = controls.filter(({ at }) => at !== "more");
+  const goes = ({ at, spare }: FileControl) => spared && spare === true && at !== "more";
+  const wanted = controls.filter((one) => one.at !== "more" && !goes(one));
   const bar: FileControl[] = [];
   let left = room;
   let at = 0;
@@ -67,5 +70,5 @@ export function fitControls(
     bar.push(...together);
     at = end;
   }
-  return { bar, more: [...wanted.slice(at), ...more] };
+  return { bar, more: [...controls.filter(goes), ...wanted.slice(at), ...more] };
 }

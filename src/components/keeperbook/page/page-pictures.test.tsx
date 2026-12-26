@@ -106,6 +106,34 @@ describe("pictures", () => {
     expect(session.model.doc.elements.size).toBe(0);
   });
 
+  it("tells its host that something is kept nowhere for as long as the picture is being stored", async () => {
+    URL.revokeObjectURL = vi.fn();
+    opened(100, 50);
+    const onHolds = vi.fn();
+    const { session, unmount } = open([], { onHolds });
+    expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: false }));
+    let stored: (src: string) => void = () => undefined;
+    vi.spyOn(session, "addImage").mockReturnValue(
+      new Promise((resolve) => {
+        stored = resolve;
+      }),
+    );
+    fireEvent.paste(document.body, { clipboardData: { files: [PNG], getData: () => "" } });
+    await waitFor(() =>
+      expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: true })),
+    );
+    // Whoever asks waits for it, and hears yes once it is there.
+    const may = vi.fn();
+    void onHolds.mock.lastCall?.[0].canLeave().then(may);
+    await act(async () => {});
+    expect(may).not.toHaveBeenCalled();
+    await act(async () => stored("assets/late.png"));
+    await waitFor(() => expect(may).toHaveBeenCalledWith(true));
+    expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: false }));
+    unmount();
+    expect(onHolds).toHaveBeenLastCalledWith(null);
+  });
+
   it("adds nothing to a page that was closed while the picture was stored", async () => {
     URL.revokeObjectURL = vi.fn();
     opened(100, 50);

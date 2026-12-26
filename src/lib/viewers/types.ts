@@ -427,6 +427,18 @@ export interface ViewerProps {
    * its bar. Absent everywhere else, and then the viewer is on its own as ever.
    */
   readonly fileFrame?: FileFrame;
+  /**
+   * For a viewer that keeps its file by itself: told what it holds, again whenever that changes, and `null` once it is gone.
+   * Its host asks `canLeave` before it takes the viewer away or loads the file anew, and holds the closing of a window while
+   * something is `unkept`: nowhere but in this viewer. Whoever does not say it can always be left.
+   */
+  readonly onHolds?: (holds: ViewerHolds | null) => void;
+}
+
+export interface ViewerHolds {
+  /** Whether it may go; it may first keep what it has, and then ask the person itself. */
+  canLeave(): Promise<boolean>;
+  readonly unkept: boolean;
 }
 
 /** A viewer component: {@link ViewerProps} in, a rendered file out. */

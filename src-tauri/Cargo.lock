@@ -4230,6 +4230,7 @@ dependencies = [
  "fluidaudio-rs",
  "fs4",
  "futures-core",
+ "gdkwayland-sys",
  "gtk",
  "jni 0.22.4",
  "keeper-a2ui",
@@ -4316,6 +4317,7 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
+ "wry",
  "zbus",
 ]
 
@@ -4580,6 +4582,7 @@ version = "0.14.4"
 dependencies = [
  "block2",
  "dirs 6.0.0",
+ "futures-util",
  "gtk",
  "javascriptcore-rs",
  "keeper-companion-api",
@@ -4591,6 +4594,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-web-kit",
+ "percent-encoding",
  "rfd",
  "rustix",
  "serde",
@@ -4603,6 +4607,7 @@ dependencies = [
  "url",
  "webkit2gtk",
  "wry",
+ "zbus",
 ]
 
 [[package]]
@@ -5237,9 +5242,11 @@ dependencies = [
  "futures-core",
  "hex",
  "keeper-paths",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -5272,6 +5279,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -5366,6 +5374,17 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-sealed"
+version = "0.14.4"
+dependencies = [
+ "keeper-ports",
+ "keeper-vault",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -5552,6 +5571,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-vault"
+version = "0.14.4"
+dependencies = [
+ "chacha20poly1305 0.11.0",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "p256",
+ "rustix",
+ "serde_json",
+ "sha2 0.11.1",
+ "static_assertions",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-web-host"
 version = "0.14.4"
 dependencies = [
@@ -5621,6 +5660,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.118",
  "tempfile",
  "tokio",
  "tracing",
@@ -5628,6 +5668,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]
@@ -11979,8 +12020,6 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 [[package]]
 name = "wry"
 version = "0.55.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "186f9871daa55fd9c016578b810d149de58367113db7fb72b462d2323ce19514"
 dependencies = [
  "base64 0.22.1",
  "block2",

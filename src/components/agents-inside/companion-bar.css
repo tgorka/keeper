@@ -1,0 +1,39 @@
+@import "../graph-journey/bridge.css";
+
+/* keeper's bar over the client continues the rail; folded, it shows a little of the river. */
+.companion-bar {
+  color: var(--river-edge-contains);
+  border-color: color-mix(in srgb, var(--river-edge-contains) 18%, transparent);
+  background: color-mix(in srgb, var(--river-jade-deep) 34%, black);
+}
+.companion-bar-art {
+  position: absolute;
+  inset-block: 0;
+  left: 22%;
+  z-index: -1;
+  width: 68%;
+  height: 100%;
+  background-position: 50% 22%;
+  opacity: 0.75;
+  mask-image: linear-gradient(90deg, transparent, black 34% 62%, transparent);
+}
+.companion-bar button {
+  border-color: color-mix(in srgb, var(--river-edge-contains) 18%, transparent);
+  background: var(--river-pill);
+}
+.companion-bar button[data-slot="companion-conversations"] {
+  border-color: transparent;
+  background: none;
+}
+.companion-bar button:is([data-slot="companion-shrink"], [data-slot="companion-fill"]) {
+  color: var(--river-lantern-pane);
+  border-color: var(--river-edge-links-to);
+}
+.companion-bar button:hover {
+  color: var(--river-lantern-pane);
+  background: var(--river-scrim-strong);
+}
+.companion-bar button:focus-visible {
+  outline: 2px solid var(--river-lantern-pane);
+  outline-offset: -2px;
+}

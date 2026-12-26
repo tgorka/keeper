@@ -13,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { QUITTING_EVENT, useQuitting } from "@/hooks/use-quitting";
+import { useQuitting } from "@/hooks/use-quitting";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   filesDelete,
@@ -105,6 +105,7 @@ function setupDrive() {
       media_type: entryId === leafEntryId("f-2026-3") ? "application/toml" : "text/markdown",
       size_bytes: 42,
       fetched: false,
+      drive_id: null,
     }));
   vi.mocked(filesReadonlyText)
     .mockReset()
@@ -422,7 +423,6 @@ describe("unsaved file drafts survive view switches, second files, and external 
   });
 
   it("reports unsaved file names to Rust for the quit guard and clears them when saved or discarded", async () => {
-    expect(QUITTING_EVENT).toBe("keeper://quitting");
     renderHook(() => useQuitting());
 
     act(() => {

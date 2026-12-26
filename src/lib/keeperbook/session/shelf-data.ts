@@ -6,9 +6,11 @@
  * those of the account at work: signed out there are none, and no drive.
  */
 import type { CoreClient } from "@/lib/core";
+import type { GraphNoteVm } from "@/lib/core/gen/modules/graph";
 import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { latestFirst } from "@/lib/notes/one/latest";
 import { newElementId, parsePage, readLines, writeTitle } from "../format";
 import { isConflictCopy, isPageName, pageTitle } from "../page-name";
 import { foldName, safeName } from "../page-naming";
@@ -33,6 +35,8 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
+import { type FollowLink, followStatus } from "./link";
+import { pageMap } from "./on-the-map";
 import {
   editedHere,
   onPagesChanged,
@@ -84,6 +88,12 @@ export interface ShelfOptions {
   readonly newText?: (page: { title: string; template: PageTemplate }) => string;
   /** Where the last notebook and ruling are remembered; `null` for nowhere. */
   readonly memory?: Pick<Storage, "getItem" | "setItem"> | null;
+  readonly follow?: FollowLink;
+  /** Tags those of a drive's notes that the notes index knows to be private; the map does not know of all (`withPrivacy`). */
+  readonly markPrivate?: (
+    notes: readonly OrdinaryNote[],
+    place: ShelfPlace,
+  ) => Promise<readonly OrdinaryNote[]>;
 }
 
 async function shellRoots(): Promise<readonly DriveRoot[]> {
@@ -126,8 +136,6 @@ function numbered(title: string, names: ReadonlySet<string>): string {
 }
 
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
-const latestFirst = <T extends { changedMs: number; id: string }>(rows: T[]): T[] =>
-  rows.sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /** What a refused act is told as. */
 function failure(error: unknown): ShelfFailure {
@@ -164,6 +172,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   const locks = options.locks ?? journalLocks();
   const roots = options.roots ?? shellRoots;
   const memory = options.memory === undefined ? localMemory() : options.memory;
+  const map = pageMap(client, options.follow);
   /** For whom an act is done, from its beginning to its end, and the drive as it is asked for them alone. */
   const begun = (): Own => {
     const owner = ownerNow(options.principal);
@@ -199,6 +208,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
+      follow: options.follow,
     });
 
   const remember = (key: string, value: string): void => {
@@ -338,6 +348,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         revision: head === undefined ? revision : `${revision}+${head.changedMs}`,
         state: head === undefined && !waiting.has(file.id) ? "saved" : "unsaved",
         conflictCopy: isConflictCopy(file.name),
+        nodeId: file.node?.lifecycle === "active" ? file.node.id : null,
       };
     };
     try {
@@ -347,10 +358,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const listed = await Promise.all(
         folders.map((path) => own.files(place).list({ drive, path })),
       );
-      const found = listed
+      const files = listed
         .flatMap((one) => one ?? [])
-        .filter((one) => !one.dir && isPageName(one.name))
-        .map(entry);
+        .filter((one) => !one.dir && isPageName(one.name));
+      // The computer that meets a page without a node adds it: a tablet has no map to put it on.
+      if (books.some((one) => one.writable)) void map.met(place, files);
+      const found = files.map(entry);
       const [paths, ids] = [found.map((one) => one.path), found.map((one) => one.id)];
       for (const { unborn, gone, place: lies, entryId, title, changedMs } of unsent) {
         // What no folder has: a page still to be made, or one that was deleted while work of it was here.
@@ -382,10 +395,16 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     }
   }
 
-  const noteOf = (place: ShelfPlace, id: string, path: string, changedMs: number): OrdinaryNote => {
-    const { server, domain, drive } = place;
+  const noteOf = (
+    { server, domain, drive }: ShelfPlace,
+    id: string,
+    path: string,
+    changedMs: number,
+    node?: GraphNoteVm["node"],
+  ): OrdinaryNote => {
     const title = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
-    return { server, domain, drive, id, title, path, changedMs };
+    const note = { server, domain, drive, id, title, path, changedMs };
+    return node == null ? note : { ...note, tags: node.tags, nodeId: node.id };
   };
 
   /** The domains this device has no map of (a phone, a tablet): asked once. */
@@ -403,7 +422,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           notes,
           next,
         }: {
-          notes: { entry: string; path: string; changed_ms?: number | null }[];
+          notes: Pick<GraphNoteVm, "entry" | "path" | "changed_ms" | "node">[];
           next?: string | null;
         } = await client.call("graph.notes", {
           target,
@@ -411,8 +430,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           limit: 2000,
           ...(after === null ? {} : { after }),
         });
-        for (const one of notes) {
-          found.push(noteOf(place, one.entry, one.path, one.changed_ms ?? 0));
+        for (const { entry, path, changed_ms, node } of notes) {
+          found.push(noteOf(place, entry, path, changed_ms ?? 0, node));
         }
         after = next ?? null;
       } while (after !== null);
@@ -441,7 +460,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   async function notes(own: Own, place: ShelfPlace): Promise<readonly OrdinaryNote[]> {
     try {
-      return latestFirst((await mapped(place)) ?? (await walked(own, place)));
+      const found = (await mapped(place)) ?? (await walked(own, place));
+      return latestFirst((await options.markPrivate?.(found, place)) ?? found);
     } catch (error: unknown) {
       throw failure(error);
     }
@@ -471,6 +491,28 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       if (stat !== null && text !== null) file = { ...stat, text };
     }
     return recovered(file, kept)?.text ?? null;
+  }
+
+  /** The page without asking the network, not even for a newer one. */
+  async function pageHere(
+    own: Own,
+    page: Pick<PageEntry, "server" | "domain" | "id">,
+  ): Promise<string | null> {
+    const id = presentId(page, page.id, own.principal);
+    const open = await openedText(page, id, own.principal);
+    if (open !== null) return open;
+    const kept = await journalsOf(own, { ...page, drive: "" }, id).catch(orNull(logShelf));
+    // With work that waits here, the page is as it was when that was done.
+    const waiting = kept === null ? null : recovered(null, kept);
+    if (waiting !== null) return waiting.text;
+    try {
+      return await own.files(page).text(id);
+    } catch (error: unknown) {
+      const refusal = refusalOf(error);
+      // "Not cached" is an answer, not a failure.
+      if (refusal.kind !== "offline") logShelf(refusal);
+      return null;
+    }
   }
 
   /** A picture of a page as this device has it: waiting beside its journal, or in the cache. */
@@ -730,6 +772,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     notes: act(notes),
     pageText: act(pageText),
     pageImage: act(pageImage),
+    pageHere: act(pageHere),
     noteText: act((own, note: OrdinaryNote) => textOf(own, note, note.id)),
     createNotebook: act(createNotebook),
     createPage: act(createPage),
@@ -758,6 +801,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       });
       return session;
     },
+    watchLink: ({ domain }, told) =>
+      (options.follow ?? followStatus)((linked) => told(linked(domain) !== false)),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;

@@ -98,6 +98,8 @@ describe("LeadingDrawer", () => {
   it("renders the reused SidebarPane verbatim (sections + account footer) when open", async () => {
     renderDrawer();
     await openDrawer();
+    // It fills the drawer: at its width beside a computer's panes half of the drawer would be empty.
+    expect(screen.getByRole("navigation", { name: "Views" })).toHaveClass("w-full");
     // The primary views, rendered from the exact SidebarPane, are present.
     expect(screen.getByRole("button", { name: /^Chats/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Approvals/ })).toBeInTheDocument();

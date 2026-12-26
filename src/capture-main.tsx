@@ -56,6 +56,7 @@ import {
   useCaptureWindowTitleBar,
 } from "@/components/capture/capture-window";
 import { SystemTheme } from "@/components/system-theme";
+import { useLastWords } from "@/hooks/use-last-words";
 import { captureTargetFromSearch, DRAFT_CAPTURE_KEY } from "@/lib/capture-target";
 import { logFailure } from "@/lib/failure";
 import "./index.css";
@@ -129,6 +130,8 @@ function DeferredCaptureDraftWindow() {
 }
 
 export function CapturePanel({ search }: { search: string }) {
+  // The note it holds is written before keeper ends.
+  useLastWords();
   const target = captureTargetFromSearch(search);
   return (
     <SystemTheme>

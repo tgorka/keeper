@@ -121,8 +121,14 @@ export interface JourneyConversationShell {
   localEnvironment(): string | null;
   /** Whether keeper's own chat view can talk to local T3 right now. */
   canChat(): boolean;
+  /**
+   * Begin a new conversation with one line in its draft that names `subject`, by title and link and nothing
+   * more; the person writes on and sends it. Absent where there is no new one to begin.
+   */
+  ask?(subject: TalkSubject): Promise<boolean>;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
   chat?(): Promise<ComponentType<ConversationChatProps>>;
 }
@@ -156,7 +162,24 @@ export interface TalkPort {
   dictates(): boolean;
 }
 
+/** What the shell draws over the map's corner, under the breadcrumb. */
+export interface MapCornerProps {
+  /** The domains of the drives on the map. */
+  drives: readonly string[];
+  /** The folder the person stands on, in each drive that has it; none for all drives together. */
+  at: readonly { server: string; domain: string; node: string }[];
+  /** Say on the map why something did not go through. */
+  onRefuse(sentence: string): void;
+}
+
 export interface JourneyShell {
+  /**
+   * Whether something of the shell's lies over the whole map now, which stands still under it: nothing moves and nothing is
+   * asked by itself. A hook, and the same one for as long as the map stands.
+   */
+  useCovered?(): boolean;
+  /** Given where the map has the whole screen and no bar beside it: a tablet held sideways. */
+  Corner?: ComponentType<MapCornerProps>;
   /**
    * Whether anything may be changed from the map; `true` where nothing is said. `false` on a phone and a
    * tablet, whose graph module binds its reads alone (D-116). Asked through `lib/viewers/may-change.ts`.
@@ -220,8 +243,15 @@ export interface JourneyShell {
   sources?: SourcesPort;
   /** The node of a drive's entry on this device's map, or `null` while it has none (`FileFrame.openFile`). */
   nodeOfEntry?(domain: string, entryId: string): Promise<string | null>;
+  /** What Keeperbook draws on the map, each part loaded when it is wanted (`page-parts.ts`). */
+  keeperbook?: typeof import("@/components/keeperbook/river/river-parts");
   /** Close the window this map stands in; only a node's own window can. */
   closeWindow?(): Promise<void>;
+  /**
+   * A `keeper-media` block in a text is drawn with its player. The app window alone: `window_gate.rs`
+   * keeps what the player asks for from a node's own window. Absent on the web.
+   */
+  playsMedia?: boolean;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

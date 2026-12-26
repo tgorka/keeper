@@ -75,6 +75,7 @@ export function PageSurface(
     native,
     holes,
     clipboard,
+    isMine: props.isMine,
     peers: props.peers ?? NOBODY,
     railSide: props.railSide ?? "left",
     onSheet: setSheet,

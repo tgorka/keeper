@@ -66,6 +66,22 @@ pub fn write_verdict(writes: Option<Writes>) -> WriteVerdict {
     }
 }
 
+/// What a person reads where a file's content is neither here nor to be had now.
+pub const NOT_HERE_SENTENCE: &str =
+    "This file is not on this device yet, and its server cannot be reached.";
+
+/// Why a file could not be brought here, in words for its reader.
+#[must_use]
+pub fn not_brought(error: &FilesError) -> String {
+    match error {
+        FilesError::Offline(_) => NOT_HERE_SENTENCE.to_owned(),
+        FilesError::Replica(error) if crate::command::unreachable(error) => {
+            NOT_HERE_SENTENCE.to_owned()
+        }
+        error => error.to_string(),
+    }
+}
+
 /// One cadence period in milliseconds; a copy is stale after two (NFR-E118-3).
 pub const PERIOD_MS: i64 = 24 * 3600 * 1000;
 
@@ -719,10 +735,6 @@ impl Files {
             })
             .collect();
         let open = writes == Some(Writes::Open);
-        let folder_bound = self
-            .local_store()
-            .drive(drive)?
-            .is_some_and(|row| row.folder.is_some());
         let empty = entries.is_empty() && after.is_none() && page.next.is_none();
         let root = listing.folder.path.is_empty();
         Ok(ReadOnlyListingVm {
@@ -735,7 +747,7 @@ impl Files {
             folder_local: listing.folder.local,
             collection: listing.collection,
             card: self.drive_card(drive)?,
-            edit_id: (open && folder_bound).then(|| self.reference(drive).drive_id()),
+            edit_id: if open { self.folder_id(drive)? } else { None },
             queued: queued_sentence(&waiting),
             pick_upload: open && crate::organise::PICKER_GIVES_PATHS,
             drop_upload: open && crate::organise::DROP_GIVES_PATHS,

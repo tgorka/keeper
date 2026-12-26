@@ -54,7 +54,9 @@ NON_WASM_TARGET_CFG = 'cfg(not(all(target_family = "wasm", target_os = "unknown"
 
 @dataclass(frozen=True)
 class BoundaryCheck:
-    packages: tuple[str, ...]
+    # Whom it holds for: these, or with `every_member_but` all others.
+    packages: tuple[str, ...] = ()
+    every_member_but: frozenset[str] | None = None
     edges: str = "normal,build"
     all_features: bool = False
     targets: tuple[str, ...] = ("all",)
@@ -363,6 +365,19 @@ BOUNDARY_RULES: dict[str, RuleSpec] = {
             targets=("all",),
             forbidden=r"keeper-a2ui(-api)?",
             detail="an A2UI crate in keeper-cli's normal tree",
+        ),
+    ),
+    # The keys of a device's local data stay with the programs that ask a person for them. Every
+    # other member, a new one too, knows the port alone (keeper-ports' `sealed`). A name is added
+    # here by a decision of its own.
+    "vault-free": (
+        BoundaryCheck(
+            every_member_but=frozenset({"keeper-vault", "keeper-sealed", "keeperd", "keeper"}),
+            edges="normal,build",
+            all_features=True,
+            targets=("all",),
+            forbidden=r"keeper-vault|keeper-sealed",
+            detail="links the vault",
         ),
     ),
     "one-sqlite": SingletonCheck(
@@ -676,7 +691,10 @@ def check_boundary_check(ctx: GraphContext, rule_name: str, check: BoundaryCheck
     superset = ctx.superset()
     errors: list[str] = []
 
-    for pkg in check.packages:
+    packages = check.packages
+    if check.every_member_but is not None:
+        packages = tuple(sorted(superset.members - check.every_member_but))
+    for pkg in packages:
         if pkg not in superset.members:
             errors.append(f"check:{rule_name}: workspace member {pkg} not found")
             continue

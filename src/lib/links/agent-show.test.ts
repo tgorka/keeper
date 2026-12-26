@@ -8,9 +8,16 @@ import {
   resetAgentShowForTest,
   type WindowShowEvent,
 } from "@/lib/links/agent-show";
+import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { filesTargetStore } from "@/lib/stores/files-target";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { registerRiverShowHost } from "./agent-show-river";
+import { findInDrives } from "./open-link";
+
+vi.mock("./open-link", async (original) => ({
+  ...(await original<typeof import("./open-link")>()),
+  findInDrives: vi.fn(),
+}));
 
 function nodeEvent(
   overrides: Partial<Extract<WindowShowEvent, { kind: "node" }>> = {},
@@ -46,6 +53,20 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     expect(agentShowByLabel("mcp")).toBe("an agent (MCP)");
     expect(agentShowByLabel("cli")).toBe("a local program (CLI)");
     expect(agentShowSummary(nodeEvent())).toBe("an item in alpha");
+  });
+
+  it("waits while the person may be writing in the companion's client, which has no focus here", () => {
+    const vm = { state: "ready", place: "inside", threadId: "t-1", environmentId: "e" } as const;
+    resetCompanionInsideForTest({ main: true, vm });
+    primaryViewStore.setState({ view: COMPANION_VIEW });
+    agentShowStore.getState().receive(nodeEvent());
+    expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
+    expect(agentShowStore.getState()).toMatchObject({ waiting: nodeEvent(), active: null });
+    // In a window of its own nothing of keeper's takes the keyboard from it.
+    resetCompanionInsideForTest({ main: true, vm: { ...vm, place: "window" } });
+    agentShowStore.getState().receive(nodeEvent({ seq: 2 }));
+    expect(primaryViewStore.getState().view).toBe("journey");
+    resetCompanionInsideForTest();
   });
 
   it("keeps original place across several calls in a row and returns in one press", () => {
@@ -99,6 +120,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       drive: "notes",
       folder: "docs",
       entryId: "e-1",
+      open: true,
     });
     // Original snapshot was taken only once, before the first agent show.
     expect(snapshots).toHaveLength(1);
@@ -109,6 +131,28 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     expect(agentShowStore.getState().active).toBeNull();
     expect(restored).toEqual([{ focus: "person-stone", selection: "row-42" }]);
     unreg();
+  });
+
+  it("opens a file known only by its path, and gives back the one that was asked for before", async () => {
+    const before = { domain: "alpha", drive: "notes", folder: "", entryId: "e-0", open: true };
+    primaryViewStore.setState({ view: "files" });
+    filesTargetStore.getState().show(before);
+    const place = { domain: "alpha", drive: "notes", folder: "docs", entryId: "e-1" };
+    vi.mocked(findInDrives).mockResolvedValueOnce(place);
+    agentShowStore.getState().receive({
+      seq: 1,
+      server: "https://hq.example",
+      domain: "alpha",
+      by: "mcp",
+      bringForward: true,
+      kind: "path",
+      path: "docs/plan.md",
+    });
+    await vi.waitFor(() =>
+      expect(filesTargetStore.getState().target).toMatchObject({ ...place, open: true }),
+    );
+    agentShowStore.getState().goBack();
+    expect(filesTargetStore.getState().target).toMatchObject(before);
   });
 
   it("never interrupts someone typing: waits quietly with a sign and keeps focus", () => {

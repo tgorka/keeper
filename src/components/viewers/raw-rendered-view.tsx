@@ -841,7 +841,7 @@ function previewShape(options: MarkdownPreviewOptions | undefined): string {
     (options?.listFolder === undefined ? "" : "f") +
     (options?.mountWidget === undefined ? "" : "w");
   // The vault id last, so nothing it can hold looks like one of the answers.
-  return `${answers}:${options?.vaultId ?? ""}`;
+  return `${answers}:${options?.mediaDrive ?? ""}:${options?.vaultId ?? ""}`;
 }
 
 /**

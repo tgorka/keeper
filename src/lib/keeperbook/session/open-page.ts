@@ -128,7 +128,8 @@ async function openPage(
     // What this device named itself is on no drive.
     if (begun === undefined || !entryId.startsWith("new-")) {
       try {
-        await files.bring(entryId);
+        // Its refusal names no reason; the drive's own answer, which also needs the file here, does.
+        await files.bring(entryId).catch(logPage);
         stat = await files.stat(entryId);
         const { revision, contentId } = stat;
         const text = await files.text(entryId);
@@ -331,6 +332,8 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
     throw error;
   }
   if (!still()) throw new PageOpenFailure("not_held");
+  // What only passes by to send says nothing to anybody.
+  if (asked.passing !== true) page.followLink(options.follow);
   const reads = asked.readOnly === true;
   if (!reads) page.admitWriter();
   let [told, read] = [page.state, asRead(page.state)];

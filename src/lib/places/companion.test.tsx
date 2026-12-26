@@ -151,6 +151,44 @@ describe("what Companion says", () => {
     expect(here({ active: null }).reading.text).toBe("Not read yet");
   });
 
+  it("put away, counts both on its flag, and a press on that leads back to it", () => {
+    const active = companionPage([
+      companionThread("a", { state: "working" }),
+      companionThread("b", { state: "working" }),
+      companionThread("w", { state: "needs_you", needs: "question" }),
+    ]);
+    const go = { ...deeds(), companion: vi.fn(async () => null) };
+    const place = here({ active, go, shrunk: true });
+    // One target: nothing in it leads to the list alone.
+    expect(place.reading).toEqual({
+      tone: "warn",
+      text: "2 working · 1 needs you",
+      icon: "agent",
+      press: expect.any(Function),
+    });
+    primaryViewStore.setState({ view: "files" });
+    place.reading.press?.();
+    expect(primaryViewStore.getState().view).toBe("companion");
+    expect(place.face.acts.map(({ label }) => label)).toContain("Open Companion");
+    // Quiet, too, it is one press off; not put away, the flag leads to its stone as before.
+    expect(here({ go, shrunk: true }).reading.press).toBeDefined();
+    expect(here({ active }).reading.press).toBeUndefined();
+    primaryViewStore.setState({ view: "inbox" });
+  });
+
+  it("offers the other place for a conversation only where there are two", () => {
+    const active = companionPage([companionThread("a")]);
+    const elsewhere = {
+      label: "Open in a separate window",
+      icon: "computer" as const,
+      open: vi.fn(async () => null),
+    };
+    expect(labels(here({ active }))).not.toContain("Open in a separate window");
+    const place = here({ active, go: { ...deeds(), elsewhere } });
+    void place.face.rows[0].acts?.find(({ id }) => id === "elsewhere")?.run();
+    expect(elsewhere.open).toHaveBeenCalledWith("a");
+  });
+
   it("says in words what each conversation does, never by its colour alone", () => {
     const place = here({
       active: companionPage([

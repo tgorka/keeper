@@ -129,6 +129,8 @@ export interface RiverState {
   shown: RiverRequest;
   /** The last request asked: what Retry asks again. */
   asked: RiverRequest;
+  /** Where a step on its way goes, until it has landed or failed. */
+  going: string | null;
   /** The error bar's sentence, or `null`. */
   error: string | null;
   /** The last `graph.watch` event and how many have arrived: the panels re-read on it. */
@@ -198,6 +200,7 @@ const INITIAL: RiverState = {
   frame: null,
   shown: FIRST_REQUEST,
   asked: FIRST_REQUEST,
+  going: null,
   error: null,
   tick: { seq: 0, event: null, recent: [] },
   bankOffset: 0,
@@ -273,7 +276,9 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       // A watch re-read that overtakes a step reads the step's input and paints for it.
       const stepId = pending.current?.step ?? null;
       // A re-read of what is asked already changes nothing: no render for it.
-      setState((s) => (s.asked === request ? s : { ...s, asked: request }));
+      setState((s) =>
+        s.asked === request ? s : { ...s, asked: request, going: step ? request.focus : s.going },
+      );
       try {
         let settled = request;
         let frame = await frameOf(atlas, settled);
@@ -320,6 +325,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
             frame,
             shown: settled,
             asked: settled,
+            going: null,
             error: missingSentence(frame.failed),
             bankOffset: nextOffset,
             bankKey: nextBankKey,
@@ -337,14 +343,15 @@ export function useRiver(start?: RiverFocus, queries = true): River {
         if (latest.current.frame !== null) failures.current += 1;
         if (at !== undefined && isGone(error)) {
           // A step back to a stone that is gone: whoever asked goes one further, or says so.
-          setState((s) => ({ ...s, asked: s.shown }));
+          setState((s) => ({ ...s, asked: s.shown, going: null }));
           return "gone";
         }
         setState((s) => {
           if (s.frame === null && notHere(error)) {
             return { ...s, status: "unavailable", error: null };
           }
-          return { ...s, status: s.frame === null ? "failed" : "ready", error: sentence(error) };
+          const status = s.frame === null ? "failed" : "ready";
+          return { ...s, status, going: null, error: sentence(error) };
         });
         return "failed";
       }
@@ -741,7 +748,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       seq.current += 1;
       pending.current = null;
       recalling.current = 0;
-      setState((s) => (s.asked === s.shown ? s : { ...s, asked: s.shown }));
+      setState((s) => (s.asked === s.shown ? s : { ...s, asked: s.shown, going: null }));
     }, []),
     setBankShown: useCallback((count) => {
       bankShown.current = count;

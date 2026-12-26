@@ -93,7 +93,9 @@ function Keeping(ways: WaysBackProps) {
     const { stand, title } = here;
     if (stand.at === "answer") return { at: "answer", question: stand.question, title };
     if (stand.at === "place") {
-      return byId.has(stand.id) ? { at: "place", id: stand.id, title } : null;
+      const place = byId.get(stand.id);
+      // What a drawn face is called is not the map's to write down.
+      return place === undefined || place.face.draw ? null : { at: "place", id: stand.id, title };
     }
     const { focus } = here.request;
     const [link] = focus === null ? [] : linksOf(atlas, focus);

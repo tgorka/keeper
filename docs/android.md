@@ -36,9 +36,9 @@ On the machine that builds:
 - The Android SDK (`ANDROID_HOME`) with `platforms;android-36`, a recent
   `build-tools` (for `zipalign` and `apksigner`) and `platform-tools` (`adb`).
 - The Android NDK (`NDK_HOME`), r27 or newer.
-- The Rust target: `rustup target add aarch64-linux-android` (add
-  `armv7-linux-androideabi`, `i686-linux-android` and `x86_64-linux-android` for
-  an emulator or an older device).
+- The Rust targets `aarch64-linux-android` and, for an emulator, `x86_64-linux-android`: rustup installs
+  them on first use in-tree (`rust-toolchain.toml`). For an older device, in the checkout:
+  `rustup target add armv7-linux-androideabi`.
 - `bun install` at the repository root.
 
 ## The Android project
@@ -78,8 +78,8 @@ a Gradle `processUniversalReleaseMainManifest` run on 2026-10-12) asks for:
 - `INTERNET` — needed: Matrix, sync, sign-in.
 - `POST_NOTIFICATIONS` (the notification plugin) — needed: keeper's
   notifications. On Android 13 and later it is a runtime permission, which
-  keeper asks for at start whenever it is not granted yet (the same startup
-  thread that asks on every other target).
+  keeper asks for once an account is on the device: at start with one there, or
+  after signing in or pairing (`notify_permission.rs`), never on the first screen.
 - `RECEIVE_BOOT_COMPLETED` and `WAKE_LOCK` (the notification plugin) — idle:
   the plugin's `LocalNotificationRestoreReceiver` (`BOOT_COMPLETED`,
   `LOCKED_BOOT_COMPLETED`, `QUICKBOOT_POWERON`, not exported) puts back
@@ -150,6 +150,12 @@ scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
 `KeeperbookDeviceTest` runs on an emulator or a device `adb` sees. Its pen events go
 in through Android's input, as a digitiser's do, and it reads the real page and the
 real screen. Each case has a process of its own. It is not a CI job.
+
+keeper draws to the screen's edges, and Android draws its bars over them: the strip of the
+gestures, the three buttons, or the taskbar a large screen keeps. The page hears how high they
+are (`env(safe-area-inset-*)`, `--safe-*` in `src/index.css`), and whatever a person presses
+stands off them. Two cases walk from the first start to the shelf, one with the gestures and one
+with a taskbar, and find no button under the bar on any step.
 
 With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
 instead: one person's way from a keeper nobody has used, started by that link and paired

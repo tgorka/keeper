@@ -42,6 +42,26 @@ interface IntlWithSegmenter {
 const RUNTIME_INTL = globalThis.Intl as unknown as IntlWithSegmenter;
 
 /**
+ * The user-perceived characters of `text`, one by one.
+ *
+ * `Intl.Segmenter` is the only correct answer — it knows that ZWJ sequences
+ * and combining marks belong to the cluster before them. Where it is missing,
+ * iterating code points is still strictly better than code units: it cannot
+ * split a surrogate pair, only a cluster, which degrades to a visible glyph
+ * rather than a broken one.
+ */
+export function* graphemes(text: string): Generator<string> {
+  const Segmenter = RUNTIME_INTL.Segmenter;
+  if (Segmenter === undefined) {
+    yield* text;
+    return;
+  }
+  for (const { segment } of new Segmenter(undefined, { granularity: "grapheme" }).segment(text)) {
+    yield segment;
+  }
+}
+
+/**
  * `text` cut to at most `limit` user-perceived characters, ending in `…` when
  * anything was removed. Returns the input unchanged when it already fits, so a
  * short value never grows an ellipsis it did not earn.
@@ -53,18 +73,8 @@ export function truncateGraphemes(text: string, limit: number): string {
     return text;
   }
   const clusters: string[] = [];
-  // `Intl.Segmenter` is the only correct answer — it knows that ZWJ sequences
-  // and combining marks belong to the cluster before them. Where it is missing,
-  // iterating code points is still strictly better than code units: it cannot
-  // split a surrogate pair, only a cluster, which degrades to a visible glyph
-  // rather than a broken one.
-  const Segmenter = RUNTIME_INTL.Segmenter;
-  const source: Iterable<string | { segment: string }> =
-    Segmenter === undefined
-      ? text
-      : new Segmenter(undefined, { granularity: "grapheme" }).segment(text);
-  for (const piece of source) {
-    clusters.push(typeof piece === "string" ? piece : piece.segment);
+  for (const piece of graphemes(text)) {
+    clusters.push(piece);
     // One past the limit is all it takes to know truncation is needed; reading
     // the rest of a large note to count clusters we are about to discard is
     // work with no consumer.

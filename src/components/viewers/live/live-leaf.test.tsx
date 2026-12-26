@@ -65,6 +65,7 @@ beforeEach(() => {
     media_type: "text/markdown",
     size_bytes: 128,
     fetched: false,
+    drive_id: null,
   }));
   vi.mocked(filesReadonlyText).mockImplementation(async (_domain, entryId) => ({
     text: riverLeafText(entryId) ?? "# Initial\n\nBody text.\n",

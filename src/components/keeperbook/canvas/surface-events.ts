@@ -250,7 +250,10 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     "keydown",
     (e) => {
       const { target } = e;
-      const here = target === document.body || (target instanceof Node && root.contains(target));
+      // With the focus nowhere it may be somebody else's: the page around the surface knows.
+      const here =
+        (target instanceof Node && root.contains(target)) ||
+        (target === document.body && (stage.input.isMine?.(target) ?? true));
       const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.defaultPrevented;
       if (here && plain && !isEditing(target) && pointers.roomKey(e.key)) {
         e.preventDefault();

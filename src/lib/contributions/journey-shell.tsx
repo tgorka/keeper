@@ -7,14 +7,18 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
-import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
+import type {
+  JourneyConversationShell,
+  JourneyShell,
+  WindowFileDropEvent,
+} from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
+import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
-  companionOpen,
   connectionChange,
   connectionsSubscribe,
   connectionsUnsubscribe,
@@ -38,10 +42,13 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
+import { openCompanion } from "@/lib/stores/companion-inside";
+import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
@@ -58,6 +65,7 @@ provideDictationCapture(async (options) =>
   (await import("@/components/voice/dictation-capture")).startDictationCapture(options),
 );
 
+const MapCorner = lazy(() => import("./map-corner"));
 const OpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
 
 const LazyStandaloneFileWindow = lazy(
@@ -141,12 +149,25 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
 }
 
 /**
- * What a row and the main act of the Conversations place do (CO/AD-10): the companion window, opened
- * by keeper's own native code, in the app window and in a detached one alike (`window_gate.rs`
- * grants both `companion_open`). The place's feed takes it from here, so no feed holds a shell
- * command of its own.
+ * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
+ * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
+ * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
+ * of its own.
  */
-export const companionShell = { open: companionOpen };
+export const companionShell = { open: openCompanion };
+
+/** A node and the conversations: those saved in it, and a new one about it. */
+const desktopConversation: JourneyConversationShell = {
+  localEnvironment: companionLocalEnvironment,
+  canChat: () => companionStore.getState().status?.connected === true,
+  ask: async (subject) => {
+    const { aboutSubject } = await import("@/components/companion-chat/subject");
+    return await openCompanion({ prompt: aboutSubject(subject) });
+  },
+  openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
+  elsewhere: companionElsewhere,
+  chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
+};
 
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
@@ -180,11 +201,13 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   nodeOfEntry: async (domain, entryId) =>
     (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
+  keeperbook: riverParts,
+  playsMedia: true,
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
-    openCompanion: companionOpen,
+    openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];
@@ -208,12 +231,7 @@ export const desktopJourneyShell: JourneyShell = {
     target: sessionsPromoteTarget,
     panel: async () => (await import("@/components/sessions/promote-panel")).PromotePanel,
   },
-  conversation: {
-    localEnvironment: companionLocalEnvironment,
-    canChat: () => companionStore.getState().status?.connected === true,
-    openInT3: ({ threadId, environmentId }) => companionOpen({ threadId, environmentId }),
-    chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
-  },
+  conversation: desktopConversation,
 };
 
 /**
@@ -225,6 +243,11 @@ export const phoneJourneyShell: JourneyShell = {
   changes: false,
   queries: false,
   touch: true,
+  Corner: (props) => (
+    <Suspense fallback={null}>
+      <MapCorner {...props} />
+    </Suspense>
+  ),
   // There is one window, and a file opens over the map with no conversation beside it.
   openWindow: undefined,
   FileWorkspace: undefined,
@@ -237,6 +260,15 @@ export const phoneJourneyShell: JourneyShell = {
   talk: undefined,
   promote: undefined,
   conversation: undefined,
+};
+
+const TabletLeafViewer = lazy(() => import("./tablet-leaf-viewer"));
+
+/** A tablet's: one press on a page of Keeperbook leads to Keeperbook's own view over the map, to be written in. */
+export const tabletJourneyShell: JourneyShell = {
+  ...phoneJourneyShell,
+  LeafViewer: TabletLeafViewer,
+  useCovered: () => useKeeperbook(pageOverMap),
 };
 
 /** Whether this is a phone's or a tablet's build: Rust says so before the bundle runs. */
@@ -255,12 +287,20 @@ const detachedJourneyShell: JourneyShell = {
   pickFolder: undefined,
   openLink: undefined,
   nodeOfEntry: undefined,
+  // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
+  keeperbook: undefined,
+  playsMedia: undefined,
   closeWindow: journeyClose,
   pictures: { read: readFile },
   nodeOpen: undefined,
   promote: undefined,
   talk: undefined,
-  commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
+  // A conversation is begun beside the map it is about: in the app window.
+  conversation: { ...desktopConversation, ask: undefined },
+  commands: {
+    openCompanion: (target) => openCompanion(target),
+    pinnedCompanion: ensurePinnedCompanion,
+  },
 };
 
 /**
@@ -284,7 +324,9 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
   const shell = props.detached
     ? detachedJourneyShell
     : phone
-      ? phoneJourneyShell
+      ? platformStore.getState().tablet
+        ? tabletJourneyShell
+        : phoneJourneyShell
       : desktopJourneyShell;
   return (
     <>

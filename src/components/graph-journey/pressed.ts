@@ -88,6 +88,10 @@ export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
 export const OPEN_FILE = pressedPart("this file", () =>
   import("./open-file/open-file").then((module) => module.OpenFile),
 );
+/** What opens a file that was made this moment, once the map has it. */
+export const OPEN_MADE = pressedPart("this file", () =>
+  import("./open-file/open-made").then((module) => module.openMade),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );
@@ -105,6 +109,9 @@ export const WAYS_BACK = pressedPart("the lists", () => import("./places/ways-ba
 
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
 export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));
+
+/** The chips a stone is filtered with: its magnifier loads them. */
+export const FACE_FILTER = pressedPart("the filters", () => import("./face-filter"));
 
 /** A topic's list by module: the first topic somebody goes to loads it. */
 export const TOPIC_LIST = pressedPart("this topic's groups", () =>

@@ -6,7 +6,11 @@ import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -299,6 +303,352 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
   }
 
+  /**
+   * The device changes under an open page, each time just after the pen lifted: the window stays the
+   * one it was, the page too, and the new line, and the next one draws.
+   */
+  @Test
+  fun f1_theDeviceChangesUnderThePage() {
+    assumeNotNull(link)
+    openThePage()
+    js("window.mark = 'the same page'")
+    val native = shell("wm density").substringAfter("Physical density: ").substringBefore('\n').trim().toInt()
+    val report = StringBuilder("text zoom ${zoom()}\n")
+    val changes =
+      listOf(
+        "a larger font" to ("settings put system font_scale 1.3" to "settings put system font_scale 1.0"),
+        "a bolder font" to
+          ("settings put secure font_weight_adjustment 300" to "settings put secure font_weight_adjustment 0"),
+        "a larger display" to ("wm density ${native * 5 / 4}" to "wm density reset"),
+        "dark mode" to ("cmd uimode night yes" to "cmd uimode night no"),
+        "other colours" to
+          ("settings put secure theme_customization_overlay_packages $COLOURS" to
+            "settings delete secure theme_customization_overlay_packages"),
+      )
+    try {
+      for ((at, change) in changes.withIndex()) {
+        report.append(underAChange(change.first, 0.72f - at * 0.1f) { shell(change.second.first) })
+        shell(change.second.second)
+        SystemClock.sleep(1_500)
+      }
+      report.append(underAChange("a keyboard", 0.22f) { plugged("keyboard", KEYBOARD) })
+      report.append(underAChange("a mouse", 0.12f) { plugged("mouse", MOUSE) })
+      report.append(underAChange("another screen", 0.02f) { anotherScreen() })
+    } finally {
+      changes.forEach { shell(it.second.second) }
+      shell("settings delete global overlay_display_devices")
+      File(app.getExternalFilesDir(null), "device-test/changes.txt").writeText(report.toString())
+    }
+    // With no way to it from the start the page would say so; a connection that stood lives on.
+    until("saved, here or there") { savedHere() || saved() }
+  }
+
+  /** Everything written in between was sent once the server was there, and is there in a new keeper. */
+  @Test
+  fun f2_whatWasWrittenUnderTheChangesIsThere() {
+    assumeNotNull(link)
+    openThePage()
+    until("saved", 60_000) { saved() }
+    picture("change-all")
+    val paper = paper()
+    // The view may lie a little elsewhere after so many changes, so the lines are counted.
+    val shot = screen()
+    val rows =
+      (paper.top.toInt() until paper.bottom.toInt()).filter { y ->
+        (0..20).count { reddish(shot.getPixel((paper.left + paper.width() * 0.94f).toInt() + it, y)) } > 10
+      }
+    val lines = rows.zipWithNext().count { (a, b) -> b - a > 20 } + if (rows.isEmpty()) 0 else 1
+    assertEquals("eight lines, in the rows $rows", 8, lines)
+  }
+
+  /**
+   * keeper's main thread stands still `freezeAfter` milliseconds after the pen lifted, as in the
+   * freeze wry had, until somebody ends the app. This case never answers: `scripts/test-android.sh`
+   * runs it with several times and `g2` looks for the lines.
+   */
+  @Test
+  fun g1_keeperStandsStillAfterALine() {
+    assumeNotNull(link)
+    val given = InstrumentationRegistry.getArguments()
+    val after = given.getString("freezeAfter")
+    assumeNotNull(after)
+    openThePage()
+    drawAt(paper(), given.getString("line")!!.toFloat(), left = true)
+    SystemClock.sleep(after!!.toLong())
+    Handler(Looper.getMainLooper()).postAtFrontOfQueue { while (true) SystemClock.sleep(1_000) }
+    // A person waits a moment before they close it.
+    SystemClock.sleep(5_000)
+    Process.killProcess(Process.myPid())
+  }
+
+  @Test
+  fun g2_whatWasWrittenBeforeTheFreezeIsThere() {
+    assumeNotNull(link)
+    val lines = InstrumentationRegistry.getArguments().getString("lines")
+    assumeNotNull(lines)
+    openThePage()
+    SystemClock.sleep(3_000)
+    picture("after-the-freezes")
+    val paper = paper()
+    val gone = lines!!.split(',').filterNot { isAtTheLeft(paper, it.toFloat()) }
+    assertEquals("lines that are gone", emptyList<String>(), gone)
+  }
+
+  /**
+   * keeper starts with no server within reach (`scripts/test-android.sh` cuts the way for `h1`, each
+   * `h2` and `h5`): the shelf shows what the device holds and says so, an old page and a new one are written.
+   */
+  @Test
+  fun h1_startedWithoutAServerOneWrites() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { tiles() == 1 }
+    until("the shelf says that it is offline", 20_000) { says(OFFLINE_SHELF) }
+    picture("train-1-shelf")
+    openFromTheShelf("Untitled 1")
+    until("the page says where its words are") { savedHere() }
+    drawAt(paper(), 0.6f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-2-old-page")
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    touch("New page")
+    until("a new page", 30_000) { has("Pen only") && savedHere() }
+    touch("Pen 3, ")
+    drawAt(paper(), 0.3f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-3-new-page")
+    touch("Shelf")
+    until("both on the shelf", 30_000) { tiles() == 2 }
+    SystemClock.sleep(2_000)
+    picture("train-4-shelf")
+  }
+
+  /** keeper was killed and starts again, still without a server: all of it is there, and goes on. */
+  @Test
+  fun h2_stillWithoutAServerAllOfItIsThere() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    SystemClock.sleep(2_000)
+    picture("train-5-shelf-again")
+    openFromTheShelf("Untitled 2")
+    SystemClock.sleep(1_000)
+    picture("train-6-new-page-again")
+    assertTrue("the new page's line", isAtTheLeft(paper(), 0.3f))
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    openFromTheShelf("Untitled 1")
+    assertTrue("the old page's new line", isAtTheLeft(paper(), 0.6f))
+    drawAt(paper(), 0.7f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-7-old-page-again")
+  }
+
+  /**
+   * Still without a server: two strokes and a box of text one right after the other, and keeper's
+   * process is killed `killAfter` milliseconds after the last letter: a letter is safe once the disk has
+   * it, which took up to 45 ms on an emulator. This case never answers; `h2l` looks for all three.
+   */
+  @Test
+  fun h2k_keeperIsKilledWithTheLastLetter() {
+    assumeNotNull(link)
+    val after = InstrumentationRegistry.getArguments().getString("killAfter")?.toLong() ?: 100
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    if (penOnly() == "\"true\"") touch("Pen only")
+    val paper = paper()
+    val tool = of("document.querySelector('[data-tool=text]')")
+    drawAt(paper, 0.5f, left = true)
+    drawAt(paper, 0.6f, left = true)
+    // The tools step aside while the pen writes.
+    until("the tools are back", 5_000) {
+      js("getComputedStyle(document.querySelector('[data-tool=text]').closest('[role=toolbar]')).pointerEvents") != "\"none\""
+    }
+    touch(tool)
+    val y = paper.top + paper.height() * 0.4f
+    // With the pen: a finger this soon after it is a palm.
+    Pen(PEN).run {
+      down(paper.centerX(), y)
+      up()
+    }
+    until("a box", 5_000) { js("document.activeElement?.matches('$BOX')") == "true" }
+    instrumentation.sendStringSync(quick)
+    until("the last letter", 5_000) { js("document.querySelector('$BOX')?.innerText.includes('$quick')") == "true" }
+    if (after > 0) SystemClock.sleep(after)
+    Process.killProcess(Process.myPid())
+  }
+
+  @Test
+  fun h2l_bothStrokesAndTheTextAreThere() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    SystemClock.sleep(1_500)
+    picture("killed-1-started-again")
+    quickWorkIsThere()
+  }
+
+  /** The word that is written, another one where the case is run again on the same page. */
+  private val quick get() = InstrumentationRegistry.getArguments().getString("word") ?: "quick"
+
+  private fun quickWorkIsThere() {
+    val paper = paper()
+    val found = listOf(0.5f, 0.6f).map { "stroke at $it: ${isAtTheLeft(paper, it)}" } + "text: ${says(quick)}"
+    assertTrue("$found", found.all { it.endsWith("true") })
+  }
+
+  /** The server is back, and nobody opens anything: what waited goes by itself. */
+  @Test
+  fun h3_withTheServerBackItGoesByItself() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    until("nothing waits here any more", 120_000) { !says("on this device") }
+    SystemClock.sleep(3_000)
+    picture("train-8-server-back")
+  }
+
+  /** Another device of the same person, which has it all from the server alone. */
+  @Test
+  fun h4_anotherDeviceHasItAll() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 90_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    assertTrue("the new page's line", isAtTheLeft(paper(), 0.3f))
+    picture("killed-2-another-device")
+    quickWorkIsThere()
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    openFromTheShelf("Untitled 1")
+    SystemClock.sleep(1_000)
+    picture("train-9-another-device")
+    for (line in listOf(0.6f, 0.7f)) assertTrue("the line at $line", isAtTheLeft(paper(), line))
+  }
+
+  /** The device knows the page and lost its content, as when it made room: with no server it says so. */
+  @Test
+  fun h5_aPageWhoseContentIsNotHereSaysSo() {
+    assumeNotNull(link)
+    val bodies =
+      app.filesDir.walkTopDown().filter { it.isFile && it.name.matches(Regex("[0-9a-f]{64}")) }.toList()
+    assertTrue("bodies of files lie on the device", bodies.isNotEmpty())
+    bodies.forEach { it.delete() }
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    SystemClock.sleep(3_000)
+    picture("train-a-shelf-without-contents")
+    touch(of(tile("Untitled 1")))
+    until("plain words", 30_000) { says("isn’t on this device yet") }
+    picture("train-b-not-here")
+  }
+
+  private fun tiles() = js("document.querySelectorAll('[data-page-tile]').length").toInt()
+
+  private fun tile(title: String) =
+    "[...document.querySelectorAll('[data-page-tile]')].find((t) => t.innerText.includes('$title'))"
+
+  private fun savedHere() =
+    js("[...document.querySelectorAll('[title]')].some((e) => /on this device/.test(e.title))") == "true"
+
+  private fun openFromTheShelf(title: String) {
+    until("$title on the shelf", 10_000) { js("!!${tile(title)}") == "true" }
+    touch(of(tile(title)))
+    until("the page $title", 60_000) { has("Pen only") }
+    SystemClock.sleep(1_500)
+    touch("Pen 3, ")
+    SystemClock.sleep(300)
+  }
+
+  private fun openThePage() {
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    touch(of("document.querySelector('[data-page-tile]')"))
+    until("the page", 60_000) { has("Pen only") }
+    SystemClock.sleep(1_500)
+    touch("Pen 3, ")
+    SystemClock.sleep(300)
+  }
+
+  /** A short line beside what the walk wrote: at the right edge, or for the freezes at the left. */
+  private fun drawAt(paper: RectF, line: Float, left: Boolean = false) {
+    val y = paper.top + paper.height() * line
+    val from = if (left) paper.left + 20 else paper.left + paper.width() * 0.9f
+    val pen = Pen(PEN)
+    pen.down(from, y)
+    pen.to(from + paper.width() * 0.08f, y)
+    pen.up()
+  }
+
+  /** Whether a line of [drawAt] lies at the left edge there. */
+  private fun isAtTheLeft(paper: RectF, line: Float): Boolean {
+    val y = (paper.top + paper.height() * line).toInt()
+    val x = (paper.left + paper.width() * 0.05f).toInt()
+    val shot = screen()
+    return (y - 25..y + 25).any { row -> reddish(shot.getPixel(x, row)) }
+  }
+
+  private fun zoom(): Int {
+    var zoom = 0
+    instrumentation.runOnMainSync { zoom = web()!!.settings.textZoom }
+    return zoom
+  }
+
+  /** Draws, changes the device at once, and looks: the same window, the same page, the line. */
+  private fun underAChange(what: String, line: Float, change: () -> Unit): String {
+    val paper = paper()
+    val before = app.resources.configuration.toString()
+    drawAt(paper, line)
+    change()
+    SystemClock.sleep(3_000)
+    picture("change-$line")
+    val now = "$what: windows ${made.size}, mark ${js("window.mark")}, text zoom ${zoom()}, " +
+      "ratio ${js("devicePixelRatio")}, told ${front!!.resources.configuration.toString() != before}\n"
+    assertEquals("one window. $now", 1, made.size)
+    assertEquals("one page. $now", "\"the same page\"", js("window.mark"))
+    assertTrue("the ink is there. $now", ink(paper()) > 0)
+    return now
+  }
+
+  /** Android's `uinput` keeps a made-up device plugged in for as long as it runs. */
+  private fun plugged(kind: String, bits: String) {
+    val register =
+      "{\"id\":1,\"command\":\"register\",\"name\":\"walk $kind\"," +
+        "\"vid\":4660,\"pid\":22136,\"bus\":\"usb\",$bits}"
+    val pipes = instrumentation.uiAutomation.executeShellCommandRw("uinput -")
+    android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipes[1]).use {
+      it.write((register + "\n{\"id\":1,\"command\":\"delay\",\"duration\":2500}\n").toByteArray())
+      it.flush()
+      SystemClock.sleep(2_800)
+    }
+    pipes[0].close()
+  }
+
+  /** A second screen is there, keeper goes over to it and comes back. */
+  private fun anotherScreen() {
+    shell("settings put global overlay_display_devices 1920x1080/240")
+    SystemClock.sleep(1_500)
+    val other =
+      app.getSystemService(DisplayManager::class.java).displays.map { it.displayId }.filter { it != 0 }
+    assertTrue("a second screen", other.isNotEmpty())
+    val task = front!!.taskId
+    shell("am display move-stack $task ${other.last()}")
+    SystemClock.sleep(2_500)
+    shell("am display move-stack $task 0")
+    SystemClock.sleep(1_500)
+  }
+
   /** How high the on-screen keyboard is, in the screen's pixels. */
   private fun keys(): Int {
     var high = 0
@@ -441,6 +791,14 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val OFFLINE_SHELF = "Offline · Showing what is on this device"
+    const val COLOURS =
+      "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"
+    // Linux's own numbers: UI_SET_EVBIT 100, UI_SET_KEYBIT 101, UI_SET_RELBIT 102.
+    val KEYBOARD =
+      "\"configuration\":[{\"type\":100,\"data\":[1]},{\"type\":101,\"data\":[${(1..88).joinToString(",")}]}]"
+    const val MOUSE =
+      "\"configuration\":[{\"type\":100,\"data\":[1,2]},{\"type\":101,\"data\":[272,273]},{\"type\":102,\"data\":[0,1]}]"
     const val PAIR = "Pair this device"
     const val BOX = "[role=textbox]"
     const val BUTTONS = "[...document.querySelectorAll('button')]"

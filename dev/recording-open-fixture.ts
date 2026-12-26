@@ -76,7 +76,7 @@ export async function fetchOfRecording(id: string): Promise<ReadOnlyGetVm> {
     throw { code: "internal", message: "the server did not answer in time", retriable: true };
   }
   cached.add(id);
-  return { name: id, media_type: null, size_bytes: null, fetched: true };
+  return { name: id, media_type: null, size_bytes: null, fetched: true, drive_id: null };
 }
 
 /** `files_readonly_text` of a sound: refused as no text once it is here, else as not here. */

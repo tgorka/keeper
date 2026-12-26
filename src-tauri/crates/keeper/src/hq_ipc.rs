@@ -304,7 +304,10 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         std::sync::Arc::new(crate::files_readonly_ipc::open_here),
         move |_| {
             let _ = ds_app.emit(CONFIG_LAYERS_CHANGED_EVENT, ());
+            std::future::ready(())
         },
+        // As long as keeper runs.
+        std::future::pending(),
     ));
     let started = Arc::clone(&hq);
     let pending = PUSH_TARGET
@@ -413,23 +416,29 @@ const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// answered and kept first, bounded, and nothing more is sent (D-102). A lost
 /// answer costs a sign-in, or this device its place at the agents server.
 pub fn settle_for_quit() {
+    tauri::async_runtime::block_on(settle());
+}
+
+/// [`settle_for_quit`], for whoever ends keeper off its event loop.
+pub(crate) async fn settle() {
     use keeper_core::org_account::session;
 
-    let settled = async {
-        if in_daemon_mode() {
-            // The device's sign-in is keeperd's, which waits for its own.
-            tokio::time::timeout(SETTLE_WITHIN, session::settle()).await
-        } else {
-            tokio::time::timeout(SETTLE_WITHIN, async {
-                match service() {
-                    Some(hq) => hq.settle().await,
-                    None => session::settle().await,
-                }
-            })
-            .await
-        }
+    let within = SETTLE_WITHIN;
+    #[cfg(desktop)]
+    let within = crate::quitting::left(within);
+    let settled = if in_daemon_mode() {
+        // The device's sign-in is keeperd's, which waits for its own.
+        tokio::time::timeout(within, session::settle()).await
+    } else {
+        tokio::time::timeout(within, async {
+            match service() {
+                Some(hq) => hq.settle().await,
+                None => session::settle().await,
+            }
+        })
+        .await
     };
-    if tauri::async_runtime::block_on(settled).is_err() {
+    if settled.is_err() {
         tracing::warn!("what keeper sent to sign in was not answered within the quit's bound; the person may have to sign in again");
     }
 }
@@ -621,7 +630,33 @@ pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError>
     }
     let status = hq()?.set_server(&url).await.map_err(error)?;
     mirror_server_url();
+    // This device may hold a pairing with that server from before.
+    crate::notify_permission::look();
     Ok(Relayed::Here(status))
+}
+
+/// Set the agents server a setup link named, unless this device has one by now
+/// (it may have got one while the setup's sheet was open). Whether it was set.
+pub(crate) async fn server_offered(
+    server: &keeper_ports::server::ServerUrl,
+) -> Result<bool, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let args = serde_json::json!({"url": server.as_str()});
+        let set: bool = crate::relay::call_as("hq_server_offer", args).await?;
+        if set {
+            keep_here("agents.server_url", |dir| {
+                keeper_core::registry::set_agents_server_url(dir, Some(server))
+                    .map_err(|error| error.to_string())
+            });
+        }
+        return Ok(set);
+    }
+    let set = hq()?.offer_server(server).await.map_err(error)?;
+    if set {
+        mirror_server_url();
+    }
+    Ok(set)
 }
 
 /// `agents.server_url` may have changed: `keeperd`'s mirror follows when
@@ -671,7 +706,10 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.pair_redeem(&code).await.map_err(error)?;
+    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }
@@ -682,7 +720,10 @@ pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.accept_offer().await.map_err(error)?;
+    let paired = hq()?.accept_offer().await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }

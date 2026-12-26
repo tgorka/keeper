@@ -23,6 +23,7 @@ import { logFailure, sayFailure } from "@/lib/failure";
 import { viewIsThere } from "@/lib/go-to-view";
 import type {
   RecordingNoteLink,
+  RecordingStartedVm,
   RecordingStatusVm,
   RecordingSummaryVm,
   RecordingTargetVm,
@@ -34,6 +35,9 @@ import {
   recordingStop,
 } from "@/lib/ipc/client";
 import type { RecordingMetaWire } from "@/lib/stores/recording-meta";
+
+/** How often a session that is still starting is looked for. */
+const STARTING_LOOK_MS = 500;
 
 /** The states with a session worth polling (anything non-terminal, non-idle). */
 const LIVE_STATES: ReadonlyArray<RecordingStatusVm["state"]> = [
@@ -135,7 +139,7 @@ export interface UseRecordingSession {
    * and the Webcam card's camera selection (Story 20.1); omit for the
    * camera-off default (`cameraDeviceId` null = system default camera).
    * `note` links the session to the note whose record block started it.
-   * Resolves `true` when Rust started the session, `false` when it refused, or
+   * Resolves the session when Rust started it, `null` when it refused, or
    * when the Recording view is hidden, which is said. */
   start: (
     target?: RecordingTargetVm,
@@ -146,7 +150,7 @@ export interface UseRecordingSession {
     cameraDeviceId?: string | null,
     meta?: RecordingMetaWire,
     note?: RecordingNoteLink,
-  ) => Promise<boolean>;
+  ) => Promise<RecordingStartedVm | null>;
   /** Request the graceful stop-and-finalize (idempotent). */
   stop: () => Promise<void>;
   /** Acknowledge (dismiss) a terminal session's outcome via
@@ -274,11 +278,26 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
       note?: RecordingNoteLink,
     ) => {
       if (!viewIsThere("recording")) {
-        return false;
+        return null;
       }
       // A new session owns its own folder — the previous session's rename is
       // no longer anything a snapshot needs projecting through.
       sessionMove = null;
+      // Rust answers once the capture has begun, which may take a while. The session is
+      // there before that, starting, and can be stopped: its status is looked for beside.
+      let answered = false;
+      const starting = setInterval(() => {
+        if (pollInFlight.current) return;
+        pollInFlight.current = true;
+        void recordingStatus()
+          .then((vm) => {
+            if (!answered && isLiveRecording(vm)) adopt(vm);
+          })
+          .catch(logFailure("recording.status"))
+          .finally(() => {
+            pollInFlight.current = false;
+          });
+      }, STARTING_LOOK_MS);
       try {
         const vm = await recordingStart(
           target,
@@ -295,7 +314,7 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
         if (mounted.current) {
           setStatus(vm);
         }
-        return true;
+        return vm;
       } catch (raw) {
         logFailure("recording.start")(raw);
         // An honest failed snapshot — never a crash, never a silent no-op.
@@ -310,10 +329,13 @@ export function useRecordingSession(idlePollMs?: number, watched = true): UseRec
             error: message,
           });
         }
-        return false;
+        return null;
+      } finally {
+        answered = true;
+        clearInterval(starting);
       }
     },
-    [],
+    [adopt],
   );
 
   const stop = useCallback(async () => {

@@ -207,33 +207,35 @@ mod desktop {
         };
         let (code, held) = runtime.block_on(serve(lock, service, notifier.as_ref()));
         let lock_kept = held.as_ref().is_some_and(|stopped| stopped.lock_kept);
-        finish(runtime, lock_kept);
+        let ended = finish(runtime);
         if let Some(stopped) = held {
-            drop(stopped.lock);
+            if lock_kept || !ended {
+                // Something may still write: the kernel takes the lock back with the
+                // process, and nobody has it before that.
+                std::mem::forget(stopped.lock);
+            } else {
+                drop(stopped.lock);
+            }
             tracing::info!(target: "keeper::daemon", lock_kept, "keeperd stopped");
         }
         code
     }
 
-    /// How long keeperd waits for its runtime's blocking threads once its
-    /// stop kept the lock (the re-check of story E05 S2): they cannot be
-    /// stopped, and the process exits past it.
+    /// How long keeperd waits for its runtime's threads after its stop (the
+    /// re-check of story E05 S2): they cannot be stopped, and the process
+    /// exits past it.
     pub(super) const RUNTIME_LET_GO: std::time::Duration = std::time::Duration::from_secs(2);
 
-    /// Let the runtime go. A command answered `DEADLINE_EXCEEDED` runs on in
-    /// its task and may still write the ledger: with the lock to hand back,
-    /// it is released only once the runtime, and every task on it, is gone
-    /// (INV-1). With the lock kept (a pass still running over the replicas
-    /// on a blocking thread past the stop's bound), waiting for that thread
-    /// could hold `keeper.lock` for ever: the runtime is shut down within
-    /// [`RUNTIME_LET_GO`] and keeperd exits, and the kernel releases the
-    /// lock with the process.
-    pub(super) fn finish(runtime: tokio::runtime::Runtime, lock_kept: bool) {
-        if lock_kept {
-            runtime.shutdown_timeout(RUNTIME_LET_GO);
-        } else {
-            drop(runtime);
-        }
+    /// Let the runtime go, and say whether every task and thread of it ended. A
+    /// command answered `DEADLINE_EXCEEDED` runs on in its task and may still
+    /// write the ledger, and a thread may still join a replica: the lock is
+    /// handed back only where nothing is left of either (INV-1). Nothing is
+    /// waited for past [`RUNTIME_LET_GO`], whatever the stop said of the lock:
+    /// what the stop does not know of could hold keeperd for ever.
+    pub(super) fn finish(runtime: tokio::runtime::Runtime) -> bool {
+        let began = std::time::Instant::now();
+        runtime.shutdown_timeout(RUNTIME_LET_GO);
+        began.elapsed() < RUNTIME_LET_GO
     }
 
     /// Serve until a signal: the exit code, and the lock once the socket
@@ -300,6 +302,13 @@ mod desktop {
             notifier.notify("STOPPING=1");
         }
         tracing::info!(target: "keeper::daemon", "keeperd is stopping");
+        #[cfg(debug_assertions)]
+        if std::env::var("KEEPER_TEST_STALL").is_ok_and(|stalls| stalls == "job") {
+            // Nobody waits for this one, and nobody knows of it.
+            drop(tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_secs(300));
+            }));
+        }
         let stopped = headless.stop_reporting().await;
         (EXIT_OK, Some(stopped))
     }
@@ -320,15 +329,16 @@ mod desktop {
             runtime
         }
 
-        /// The re-check of story E05 S2: with the lock kept, a blocking job
-        /// still running does not hold keeperd (and its lock) past the
-        /// let-go bound.
+        /// The re-check of story E05 S2: a blocking job still running does not
+        /// hold keeperd past the let-go bound, and keeperd knows of it.
         #[test]
-        fn a_stuck_blocking_job_does_not_hold_keeperd_once_the_lock_is_kept() {
+        fn a_stuck_blocking_job_does_not_hold_keeperd() {
             let runtime = runtime_with_a_stuck_job();
             let began = Instant::now();
-            finish(runtime, true);
+            assert!(!finish(runtime), "it says that something runs on");
             assert!(began.elapsed() < RUNTIME_LET_GO + Duration::from_secs(2));
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            assert!(finish(runtime));
         }
 
         /// The stop's one deadline fits the shipped unit's `TimeoutStopSec`,

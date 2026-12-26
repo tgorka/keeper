@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { logFailure } from "@/lib/failure";
+import { driveUsedLast, placeKey, rememberDrive } from "@/lib/keeperbook/last-drive";
 import {
   type Notebook,
   type OrdinaryNote,
@@ -9,6 +9,7 @@ import {
   ShelfFailure,
   type ShelfPlace,
 } from "@/lib/keeperbook/shelf";
+import { latestFirst } from "@/lib/notes/one/latest";
 
 /** What was read of one drive. */
 interface Contents {
@@ -37,28 +38,6 @@ function memoryOf(shelf: Shelf): Remembered {
   }
   return memory;
 }
-
-export const placeKey = (place: ShelfPlace) =>
-  JSON.stringify([place.server, place.domain, place.drive]);
-
-const DRIVE_COOKIE = "keeper_keeperbook_drive";
-const YEAR = 60 * 60 * 24 * 365;
-
-function driveUsedLast(): string | null {
-  const pair = readCookies()
-    .split("; ")
-    .find((one) => one.startsWith(`${DRIVE_COOKIE}=`));
-  try {
-    return pair === undefined ? null : decodeURIComponent(pair.slice(DRIVE_COOKIE.length + 1));
-  } catch {
-    return null;
-  }
-}
-
-const latestFirst = <T extends { readonly changedMs: number; readonly id: string }>(
-  items: readonly T[],
-): T[] =>
-  [...items].sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /** `next`, but every entry that did not change stays the object it was, and is not drawn again. */
 function keepSame<T extends { readonly id: string }>(
@@ -217,9 +196,7 @@ export function useShelf(shelf: Shelf): ShelfView {
 
   const choosePlace = useCallback(
     (next: ShelfPlace) => {
-      writeCookie(
-        `${DRIVE_COOKIE}=${encodeURIComponent(placeKey(next))}; path=/; max-age=${YEAR}; samesite=lax`,
-      );
+      rememberDrive(next);
       memory.place = next;
       setPlace(next);
       foundNotes.current = [];

@@ -7,7 +7,7 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   GraphEditInput,
@@ -21,7 +21,10 @@ import {
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
+import { FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
+
+beforeAll(() => FACE_FILTER.load());
 
 const TARGET = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
 

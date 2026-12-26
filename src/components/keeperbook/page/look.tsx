@@ -30,6 +30,15 @@ export function lookOf(dark: boolean): PageLook {
   return { dark, style };
 }
 
+/** The dark ground of the River, whatever keeper's day is, and on it the night samples of the inks. */
+export const NIGHT = {
+  ...lookOf(true).style,
+  "--card": "color-mix(in srgb, var(--river-jade-deep) 25%, var(--place-dark))",
+  "--secondary": "color-mix(in srgb, var(--foreground) 14%, var(--card))",
+  "--accent": "var(--secondary)",
+  "--border": "color-mix(in srgb, var(--foreground) 18%, transparent)",
+} as CSSProperties;
+
 const Look = createContext<PageLook>(lookOf(false));
 export const PageLookProvider = Look.Provider;
 export const usePageLook = (): PageLook => useContext(Look);

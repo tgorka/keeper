@@ -313,6 +313,9 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
             server.fail_next(method, error);
         }
         process.sign_in();
+        // Which requests the person was told of, in digests: gone as well.
+        let told = process.data_dir.path().join("companion/told");
+        std::fs::write(&told, "0".repeat(32)).expect("written");
         let answer = page(process, "main", DISCONNECT).await;
         match (&answer, reason) {
             (Ok(status), None) => assert_eq!(status["connected"], false, "{status}"),
@@ -320,6 +323,7 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
             _ => panic!("{reason:?}: {answer:?}"),
         }
         assert!(process.forgotten(), "{reason:?}");
+        assert!(!told.exists(), "{reason:?}");
         if reason.is_none() {
             // Whatever is left on this device: a keeper started later is told
             // that its window is a first one.
@@ -419,6 +423,47 @@ fn the_opener_is_the_main_windows_and_the_atlass() {
     assert_eq!(admitted, LABELS[..2]);
 }
 
+/// The view inside keeper's window is the main window's alone (AA/AD-7): to
+/// every other the gate refuses each of its commands, and so does the command
+/// itself, with the refusal `companion_open` gives; and where no room was made
+/// for it the main window is told so.
+#[test]
+fn the_view_inside_is_the_main_windows_alone() {
+    let source = include_str!("companion_ipc.rs");
+    for name in [
+        "companion_inside_open",
+        "companion_inside_place",
+        "companion_inside_focus",
+        "companion_inside_detach",
+        "companion_inside_state",
+    ] {
+        for label in LABELS {
+            assert_eq!(admits(label, name), label == "main", "{label} {name}");
+        }
+        let from = source.find(&format!("fn {name}(")).expect(name);
+        let body = &source[from..];
+        let first = body[body.find("CoreError> {\n").expect("its body")..]
+            .lines()
+            .nth(1)
+            .expect("a line")
+            .trim();
+        let asks = [
+            "admit_inside(webview.label())?;",
+            "crate::core_ipc::admit_main(webview.label())?;",
+        ];
+        assert!(asks.contains(&first), "{name}: {first}");
+    }
+    let refused = crate::core_ipc::admit("nobody").expect_err("refused");
+    for label in LABELS {
+        let error = super::admit_inside(label).expect_err("no room was made");
+        if label == "main" {
+            assert_eq!(error.code, "UNSUPPORTED");
+        } else {
+            assert_eq!(error, refused, "{label}");
+        }
+    }
+}
+
 /// The commands' own bodies: `core_call` answers a page what the dispatch
 /// above does and nothing else, and `companion_open`'s answer is a `bool` by
 /// its type.
@@ -477,5 +522,16 @@ fn only_the_opener_calls_what_no_page_may() {
             "window_gate/mod.rs",
             "window_gate_tests.rs",
         ]
+    );
+}
+
+/// A phone, which links nothing of the companion's, says "no view" in the words
+/// the contract has for it.
+#[test]
+fn a_phone_says_that_there_is_no_view_as_a_computer_does() {
+    let computers = keeper_companion_api::CompanionInsideVm::default();
+    assert_eq!(
+        serde_json::to_value(computers).expect("the contract's own"),
+        super::no_view()
     );
 }

@@ -5,4 +5,9 @@
  * the device cache (0.14.2 E04-REQ-02, E04-REQ-03): the drive entry's real
  * name, media type, size and whether bytes were fetched from remote storage.
  */
-export type ReadOnlyGetVm = { name: string, media_type: string | null, size_bytes: number | null, fetched: boolean, };
+export type ReadOnlyGetVm = { name: string, media_type: string | null, size_bytes: number | null, fetched: boolean, 
+/**
+ * The id a media block in the file resolves its names against (`Files::folder_id`): `None` while
+ * its drive has no folder on this device, and from a keeperd that does not say it yet.
+ */
+drive_id: string | null, };

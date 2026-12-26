@@ -8,6 +8,10 @@
 import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  MEDIA_BLOCK_NO_DRIVE,
+  type MediaBlockMountArgs,
+} from "@/components/notes/editor/media-block";
 import { DOCUMENT_PDF_TESTID } from "@/components/viewers/document-viewer";
 import {
   MEDIA_VIEWER_ELEMENT_TESTID,
@@ -28,6 +32,7 @@ import {
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { MayChange } from "@/lib/viewers/may-change";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
@@ -70,6 +75,15 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   settingsPublication: vi.fn(async () => null),
   settingsPublish: vi.fn(async () => null),
   journeyHoldClose: vi.fn(async () => {}),
+}));
+
+/** The drive each media block's panel was given; the panel itself has tests of its own. */
+const mediaDrives = vi.hoisted((): string[] => []);
+vi.mock("@/components/notes/editor/media-block-host", () => ({
+  mountMediaBlock: (_: HTMLElement, args: MediaBlockMountArgs) => {
+    mediaDrives.push(args.profileId);
+    return { unmount: () => {}, update: () => {} };
+  },
 }));
 
 const views: ViewNode[] = [];
@@ -440,6 +454,9 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
+    // it is handed over when keeper ends (`last-words.ts`).
+    const [kept] = leafDraftsStore.getState().listDrafts();
+    expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.
     const asked = vi.mocked(journeyHoldClose).mock.lastCall?.[0];
     act(() => asked?.());
@@ -452,6 +469,42 @@ describe("which viewer (E02-REQ-33)", () => {
     unmount();
     expect(vi.mocked(journeyHoldClose).mock.lastCall).toEqual([null]);
     vi.unstubAllGlobals();
+  });
+
+  it("resolves a media block in the file's own drive where its player may stand, and nowhere else", async () => {
+    const text = '# A meeting\n\n```keeper-media\nsession = "S1"\n```\n';
+    const meta = { name: "a.md", media_type: null, size_bytes: 9, fetched: false };
+    const see = async (driveId: string | null, playsMedia: boolean) => {
+      mediaDrives.length = 0;
+      vi.mocked(filesReadonlyText).mockResolvedValue({ text } as never);
+      vi.mocked(filesReadonlyGet).mockResolvedValue({ ...meta, drive_id: driveId });
+      const seen = render(
+        <LeafViewer
+          domain={RIVER_DOMAIN}
+          node={rowNode("f-2026-0")}
+          path={year().path}
+          onClose={() => {}}
+          onJump={() => {}}
+          playsMedia={playsMedia}
+        />,
+      );
+      // The view chosen last is remembered, and the source draws no block.
+      fireEvent.click(await screen.findByRole("tab", { name: "Preview" }));
+      return seen;
+    };
+    const first = await see("files-1", true);
+    await waitFor(() => expect(mediaDrives).toEqual(["files-1"]));
+    first.unmount();
+    // A window of its own may not ask, and a drive with no folder here has nothing to ask about.
+    for (const [drive, plays] of [
+      ["files-1", false],
+      [null, true],
+    ] as const) {
+      const one = await see(drive, plays);
+      expect(await screen.findByText(MEDIA_BLOCK_NO_DRIVE)).toBeInTheDocument();
+      expect(mediaDrives).toEqual([]);
+      one.unmount();
+    }
   });
 
   it("renders HTML through the inert allowlist: no script, no iframe, no request", async () => {
@@ -510,6 +563,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: "image/png",
       size_bytes: 24576,
       fetched: true,
+      drive_id: null,
     });
 
     render(
@@ -593,6 +647,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: "text/markdown",
       size_bytes: 9,
       fetched: true,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText)
       .mockResolvedValueOnce({ text: "old bytes", truncated: false })
@@ -629,6 +684,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: 24,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: "fn main() {}\n",
@@ -682,6 +738,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: 12,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: "<p>literal</p>",
@@ -723,6 +780,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: null,
       size_bytes: body.length,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValueOnce({
       text: body,
@@ -763,6 +821,7 @@ describe("which viewer (E02-REQ-33)", () => {
       media_type: "application/zip",
       size_bytes: 512,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockRejectedValueOnce({
       code: "INVALID_ARGUMENT",
@@ -996,6 +1055,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: null,
       size_bytes: 120,
       fetched: false,
+      drive_id: null,
     });
     render(
       <LeafViewer
@@ -1028,6 +1088,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
@@ -1070,6 +1131,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
@@ -1078,9 +1140,7 @@ describe("what the viewer offers when it cannot show a file", () => {
     open("f-2026-0", { fixed: true });
     expect(await screen.findByText(/Words of the page/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Rename page/ })).toBeDisabled();
-    for (const tool of ["Eraser", "Text"]) {
-      expect(screen.getByRole("button", { name: tool })).toBeDisabled();
-    }
+    expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
     // A new page would lie beside this one, and be written in.
     fireEvent.click(screen.getAllByRole("button", { name: /^More/ })[0]);
     expect(await screen.findByRole("button", { name: "Page contents" })).toBeInTheDocument();
@@ -1106,6 +1166,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       media_type: "text/html",
       size_bytes: 900,
       fetched: false,
+      drive_id: null,
     });
     vi.mocked(filesReadonlyText).mockResolvedValue({
       text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),

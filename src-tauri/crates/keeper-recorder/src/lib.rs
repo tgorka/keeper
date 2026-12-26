@@ -25,6 +25,7 @@ pub mod roots;
 pub mod session;
 pub mod sidecar;
 pub mod status;
+pub mod writers;
 
 pub use error::{epoch_ms_now, plain_lock, recording_core_error_to_ipc, status_lock};
 pub use pause::{Loudness, PauseCommand, PauseControl, PauseRequests};

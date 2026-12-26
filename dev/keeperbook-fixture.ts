@@ -11,6 +11,13 @@ import { createPageModel } from "@/lib/keeperbook/page-model";
 import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
 import { lineOfElement } from "@/lib/keeperbook/session/page-lines";
 import type { InkName, PageDoc, PageTemplate, StrokeElement } from "@/lib/keeperbook/types";
+import { lakeAtNoon, northRidge } from "./keeperbook-handwriting";
+import {
+  entryName,
+  mapStrings,
+  pagesOnTheRiver,
+  type RiverPages,
+} from "./keeperbook-river-fixture";
 import { MOCK_OWN_NAME } from "./recording-fixture";
 
 const how = new URLSearchParams(window.location.search).get("keeperbook");
@@ -56,11 +63,15 @@ function written(
   title: string,
   template: PageTemplate,
   words: string,
-  lines: number,
+  lines: number | ((bands: PageDoc["bands"], newId: () => string) => StrokeElement[]),
 ): string {
   const newId = idsOf(entryId);
   const model = createPageModel(newPageText({ title, template }, newId));
   const { bands } = model.doc;
+  if (typeof lines === "function") {
+    model.apply({ kind: "add", elements: lines(bands, newId) });
+    return model.text;
+  }
   model.apply({
     kind: "add",
     elements: [
@@ -95,9 +106,9 @@ function seed(): void {
   for (const folder of ["wiki", BOOKS]) drive.folders.add(folder);
   if (how === "empty") return;
   for (const book of ["Fieldwork", "Meetings"]) drive.folders.add(`${BOOKS}/${book}`);
-  const pages: [string, string, PageTemplate, string, number][] = [
-    ["kb-north", "Fieldwork/North ridge", "dots", "North ridge, the way up", 9],
-    ["kb-lake", "Fieldwork/Lake at noon", "ruled", "What the lake looked like at noon", 5],
+  const pages: [string, string, PageTemplate, string, Parameters<typeof written>[4]][] = [
+    ["kb-north", "Fieldwork/North ridge", "dots", "", northRidge],
+    ["kb-lake", "Fieldwork/Lake at noon", "ruled", "", lakeAtNoon],
     ["kb-week", "Meetings/Week 52", "meeting", "Week 52", 4],
     ["kb-plan", "Meetings/Plan on the board", "board", "The plan", 12],
   ];
@@ -154,13 +165,33 @@ function ours(input: Record<string, unknown>): boolean {
   return path === "wiki" || path.startsWith("wiki/");
 }
 
+const ask = (operation: string, input: unknown) =>
+  (drive.client.call as (id: string, input: unknown) => Promise<unknown>)(operation, input);
+
+/** The notebooks on the river, where Keeperbook is asked for; what changes there is told by the function set last. */
+let riverChanged = () => {};
+let river: RiverPages | null = null;
+export function keeperbookOnRiver(changed: () => void): void {
+  riverChanged = changed;
+  drive.graph = true;
+  river = pagesOnTheRiver(drive, () => riverChanged());
+}
+export const keeperbookNode = (entry: string): string | null => river?.nodeOf(entry) ?? null;
+export const keeperbookView = (node: string, model: unknown): unknown =>
+  river?.view(node, model) ?? model;
+
 /** The drive's answer to a `files.*` operation, `undefined` for what is not Keeperbook's. */
 export function keeperbookCall(operation: string, raw: unknown): Promise<unknown> | undefined {
+  const onRiver = river?.call(operation, raw, ask);
+  if (onRiver !== undefined) return onRiver;
   const input = (raw ?? {}) as Record<string, unknown>;
   const { domain } = (input.target ?? {}) as { domain?: string };
   const mine = domain === KEEPERBOOK_AT.domain && ours(input);
   if (!operation.startsWith("files.") || !mine) return undefined;
-  return (drive.client.call as (id: string, input: unknown) => Promise<unknown>)(operation, input);
+  const answer = ask(operation, input);
+  return river === null || operation !== "files.ls"
+    ? answer
+    : answer.then((listed) => mapStrings(listed, entryName));
 }
 
 /** Follows a live page; `undefined` for any other file. */

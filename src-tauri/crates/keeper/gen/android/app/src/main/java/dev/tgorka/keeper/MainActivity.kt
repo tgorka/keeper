@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.system.Os
 import android.view.MotionEvent
 import android.webkit.CookieManager
@@ -21,7 +22,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     // keeper's Rust half starts inside super.onCreate (WryActivity's lifecycle
     // observer calls Rust.create, which runs `run()` and `AppState::new`) —
-    // before it has an app handle or a plugin to ask. So the three facts it
+    // before it has an app handle or a plugin to ask. So the four facts it
     // needs that early go into the process environment first. None is a
     // secret. Read by src-tauri/crates/keeper/src/android.rs (story 98.3).
     Os.setenv("KEEPER_ANDROID_FILES_DIR", filesDir.absolutePath, true)
@@ -31,6 +32,9 @@ class MainActivity : TauriActivity() {
       true,
     )
     Os.setenv("KEEPER_ANDROID_MODEL", Build.MODEL ?: "", true)
+    // What the person called the device in Android's settings; its host name is "localhost".
+    val name = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+    Os.setenv("KEEPER_ANDROID_DEVICE_NAME", name ?: "", true)
     // Before the first HTTPS call, which keeper's Rust half may make at once.
     Tls.start(applicationContext)
     // Before super.onCreate: the deep-link plugin reads the activity's intent

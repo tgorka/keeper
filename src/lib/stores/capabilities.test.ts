@@ -19,6 +19,7 @@ const desktopCapabilities: CapabilitiesVm = {
   recording: true,
   notes: true,
   overlayTitleBar: true,
+  companionInside: false,
   transcription: true,
 };
 
@@ -43,6 +44,7 @@ describe("capabilitiesStore", () => {
       recording: false,
       notes: false,
       overlayTitleBar: false,
+      companionInside: false,
       transcription: false,
     });
   });

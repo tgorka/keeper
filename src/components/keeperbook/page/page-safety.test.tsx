@@ -22,6 +22,7 @@ describe("what is safe to leave", () => {
       [{ save: "saved" }, "Saved", "live"],
       [{ save: "saving" }, "Saving…", "working"],
       [{ save: "offline" }, "Offline · Saved on this device", "idle"],
+      [{ save: "offline", waits: true }, "Saved on this device", "idle"],
       [{ save: "saving", notice: "syncing" }, "Syncing…", "working"],
       [{ save: "saved", notice: null, live: false }, "Only you are editing", "idle"],
     ];
@@ -106,7 +107,7 @@ describe("what is safe to leave", () => {
   });
 
   it("tells whoever is only shown the page nothing that is for whoever writes", () => {
-    const { session } = open([], { onNewPage: undefined });
+    const { session } = open([], { reading: true });
     for (const notice of ["nearly_full", "full", "busy", "too_large", "role_lost"] as const) {
       act(() => session.tell({ writable: false, save: "read_only", notice }));
       for (const name of ["New page", "Continue on a new page", "Keep writing", "Save a copy"]) {

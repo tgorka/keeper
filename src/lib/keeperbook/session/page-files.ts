@@ -26,6 +26,15 @@ export interface FileEntry {
   readonly changedMs: number;
   /** In bytes, where the drive says. */
   readonly size: number | null;
+  /** The node that stands for it on the map of its domain; `null` where it has none, or this device has no map. */
+  readonly node: NodeOnMap | null;
+}
+
+export interface NodeOnMap {
+  readonly id: string;
+  readonly title: string;
+  /** `active`, `archived`, `merged`. */
+  readonly lifecycle: string;
 }
 
 /** Why the drive did not do what it was asked. */
@@ -111,6 +120,12 @@ const textIn = (bag: Bag, key: string): string | null => {
   return typeof value === "string" && value !== "" ? value : null;
 };
 
+function nodeOf(raw: unknown): NodeOnMap | null {
+  const id = isBag(raw) ? textIn(raw, "id") : null;
+  if (!isBag(raw) || id === null) return null;
+  return { id, title: textIn(raw, "title") ?? "", lifecycle: textIn(raw, "lifecycle") ?? "" };
+}
+
 function entryOf(raw: unknown): FileEntry | null {
   if (!isBag(raw)) return null;
   const [id, name, drive] = [textIn(raw, "id"), textIn(raw, "name"), textIn(raw, "drive")];
@@ -125,6 +140,7 @@ function entryOf(raw: unknown): FileEntry | null {
     contentId: textIn(raw, "content_id"),
     changedMs: typeof raw.mtime_ms === "number" ? raw.mtime_ms : 0,
     size: typeof raw.size === "number" ? raw.size : null,
+    node: nodeOf(raw.node),
   };
 }
 

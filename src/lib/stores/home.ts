@@ -13,8 +13,9 @@
  * through `go-to-view.ts` first, which says so instead.
  */
 import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { opensHere } from "@/lib/stores/companion-inside";
 import { hiddenViews, homeStore } from "@/lib/stores/hidden-views";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export * from "@/lib/stores/hidden-views";
@@ -23,7 +24,8 @@ export * from "@/lib/stores/hidden-views";
  * Leave a view that is not present, when it or the Inbox is hidden: for `from`,
  * the view the person was on, while that one is present, else for the first
  * that is. With neither hidden this does nothing: a view a capability leaves
- * out draws the chat windows, as it always has.
+ * out draws the chat windows, as it always has. The companion is the shell's own and in no registry: it
+ * is present while it can stand in this window.
  */
 function leaveHiddenView(from?: PrimaryView): void {
   const hidden = hiddenViews();
@@ -36,6 +38,7 @@ function leaveHiddenView(from?: PrimaryView): void {
     capabilitiesStore.getState(),
     hidden,
   ).map((entry) => entry.id as PrimaryView);
+  if (opensHere()) present.push(COMPANION_VIEW);
   if (present.length > 0 && !present.includes(view)) {
     setView(from !== undefined && present.includes(from) ? from : present[0]);
   }

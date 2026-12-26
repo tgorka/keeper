@@ -1,9 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
+import { AddAccountOverlay } from "@/components/auth/add-account-overlay";
 import { LoginScreen } from "@/components/auth/login-screen";
 import { AppShell } from "@/components/layout/app-shell";
+import { AppToaster } from "@/components/layout/app-toaster";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
-import { Toaster } from "@/components/ui/sonner";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
 import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
 import { useAccountMirror } from "@/hooks/use-account-mirror";
@@ -16,6 +17,7 @@ import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
+import { useLastWords } from "@/hooks/use-last-words";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
@@ -32,7 +34,6 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
-import { useAddAccountStore } from "@/lib/stores/add-account";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
@@ -78,6 +79,8 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
 function App() {
+  // What was typed a moment ago is written before keeper ends.
+  useLastWords();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
     // Retry stale disclosure only here, never before the study's synchronous network fence.
@@ -177,8 +180,6 @@ function App() {
   useA2uiSurfaces();
   const hydrated = useAccountsStore((s) => s.hydrated);
   const hasAccount = useAccountsStore((s) => s.accounts.length > 0);
-  const addAccountOpen = useAddAccountStore((s) => s.open);
-  const closeAddAccount = useAddAccountStore((s) => s.closeAddAccount);
   const reducedPlatform = useIsReducedCapabilityPlatform();
   const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
   const accountEntryOpen = useAccountStore((s) => s.entryOpen);
@@ -365,7 +366,7 @@ function App() {
 
   return (
     <>
-      <Toaster />
+      <AppToaster />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
           the content gate, like the Toaster, only when reduced-tier gates open so
           closed-at-boot dialog chunks stay unmounted on desktop and before restore. */}
@@ -476,11 +477,7 @@ function App() {
     return (
       <>
         <AppShell />
-        {addAccountOpen && (
-          <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm">
-            <LoginScreen addMode onDone={closeAddAccount} />
-          </div>
-        )}
+        <AddAccountOverlay />
       </>
     );
   }

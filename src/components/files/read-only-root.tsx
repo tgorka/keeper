@@ -289,7 +289,13 @@ export function ReadOnlyRootBrowser({
   // The entry "Open in Files" asked for, marked until the folder changes.
   const [selected, setSelected] = useState<string | null>(null);
   // The entry still to select once its folder lists; dropped when the person goes elsewhere.
-  const [seeking, setSeeking] = useState<{ folder: string; entryId: string } | null>(null);
+  const [seeking, setSeeking] = useState<{
+    folder: string;
+    entryId: string;
+    open: boolean;
+  } | null>(null);
+  /** The file that was found and is to be open, until it is asked for. */
+  const [found, setFound] = useState<ReadOnlyEntryVm | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new folder clears the selection.
   useEffect(() => {
     setSelected(null);
@@ -380,7 +386,8 @@ export function ReadOnlyRootBrowser({
     setOpen(null);
     setPath(target.folder);
     seekingPagesRef.current = 0;
-    setSeeking({ folder: target.folder, entryId: target.entryId });
+    setFound(null);
+    setSeeking({ folder: target.folder, entryId: target.entryId, open: target.open === true });
     filesTargetStore.getState().take(target.seq);
   }, [target]);
 
@@ -437,6 +444,7 @@ export function ReadOnlyRootBrowser({
     if (entry) {
       setSelected(entry.id);
       pendingFocusRef.current = { to: "row", path: entry.path };
+      if (seeking.open && entry.kind !== "folder") setFound(entry);
       setSeeking(null);
       return;
     }
@@ -555,6 +563,13 @@ export function ReadOnlyRootBrowser({
       }
     }
   }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: opened once, as a press on its row would.
+  useEffect(() => {
+    if (found === null) return;
+    setFound(null);
+    void handleOpenFile(found);
+  }, [found]);
 
   return (
     <section

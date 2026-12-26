@@ -109,7 +109,7 @@ function both(base: string, mine: string, theirs: string): string {
   );
 }
 
-class FakeServer {
+export class FakeServer {
   readonly files = new Map<string, FakeFile>();
   readonly folders = new Set([""]);
   /** What was put, byte for byte, by its content: a picture is no text. */
@@ -117,6 +117,14 @@ class FakeServer {
   readonly live = new Map<string, LiveRow>();
   readonly devices = new Set<FakeDrive>();
   made = 0;
+  /** The nodes of files, by entry: one active node each, whoever asks (`file-refs.ts` of the server). */
+  readonly nodes = new Map<string, FakeNode>();
+}
+
+export interface FakeNode {
+  readonly id: string;
+  title: string;
+  lifecycle: "active" | "archived";
 }
 
 export class FakeDrive {
@@ -141,6 +149,12 @@ export class FakeDrive {
   held = true;
   mayWrite = true;
   noWriter = false;
+  /** Whether this device has the graph: a computer has, a tablet has not. */
+  graph = false;
+  /** The tags of a file's node, by its entry. */
+  readonly tags = new Map<string, string[]>();
+  /** What this device's copy of the graph has; behind the server while it lags. */
+  private readonly mapped = new Map<string, FakeNode>();
   /** This device's copy hears of nothing until {@link replicate}. */
   lagging = false;
   /** What a put is answered instead of being done at once: it waits in the queue. */
@@ -466,6 +480,7 @@ export class FakeDrive {
       content_id: contentOf(known.text),
       mtime_ms: file.writtenMs ?? known.revision,
       size: known.text.length,
+      ...(this.graph ? { node: this.nodeHere(file.id) } : {}),
     };
   }
 
@@ -478,6 +493,9 @@ export class FakeDrive {
     const id = String(input.entry ?? input.entry_id ?? "");
     switch (operation) {
       case "files.get":
+        if (this.offline && this.files.has(id) && !this.copy.has(id)) {
+          throw refusal("UNAVAILABLE", "offline");
+        }
         return { entry: this.entry(this.need(id)), file: "/cache", fetched: false };
       case "files.drives":
         return { drives: [{ name: this.name, root_id: "root" }] };
@@ -505,6 +523,10 @@ export class FakeDrive {
           ],
         };
       }
+      case "graph.notes":
+        return this.notesOnMap(input);
+      case "graph.edit":
+        return this.editGraph(input.edit as Bag);
       case "files.mkdir": {
         this.connected();
         const path = String(input.path);
@@ -668,6 +690,85 @@ export class FakeDrive {
         ? { applied: Object.fromEntries(this.forgetsWriters ? [] : local.applied) }
         : {}),
     };
+  }
+
+  /** `graph.notes` as `keeper-graph` answers it: every Markdown file of the drive, a page of them at a time. */
+  private notesOnMap(input: Bag): unknown {
+    if (!this.graph) throw refusal("NOT_FOUND", "not_held");
+    const after = String(input.after ?? "");
+    const files = [...this.files.values()]
+      .filter(({ path, id }) => /\.md$/i.test(path) && id > after)
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    const answer = files.slice(0, Number(input.limit ?? 1000)).map(({ id, path }) => ({
+      entry: id,
+      path,
+      changed_ms: this.entry(this.need(id)).mtime_ms,
+      here: true,
+      node: this.tags.has(id) ? { id: `node-${id}`, title: path, tags: this.tags.get(id) } : null,
+    }));
+    const next = files.length > answer.length ? answer[answer.length - 1]?.entry : null;
+    return { ok: true, mark: "", unchanged: false, placed: true, notes: answer, next };
+  }
+
+  get nodes(): Map<string, FakeNode> {
+    return this.server.nodes;
+  }
+
+  private nodeHere(entry: string): FakeNode | undefined {
+    const node = this.nodes.get(entry);
+    if (!this.lagging && node !== undefined) this.mapped.set(entry, { ...node });
+    return this.mapped.get(entry);
+  }
+
+  /** `graph.edit` as `keeper-graph` answers it in keeper's own window: what is refused is a sentence, no error. */
+  private editGraph(edit: Bag): unknown {
+    if (!this.graph) throw refusal("NOT_FOUND", "not_held");
+    const refused = (sentence: string) => ({ ok: false, kept: false, sentence });
+    const saved = (node: string | null) => ({
+      ok: true,
+      kept: true,
+      sentence: "Saved.",
+      created_node: node,
+    });
+    if (edit.kind === "add_entry") {
+      const entry = String(edit.entry_id);
+      const file = this.files.get(entry);
+      if (file === undefined) {
+        return refused(
+          "This item is not in this device's copy of the drive yet: try again in a moment.",
+        );
+      }
+      const said = (edit.said as Bag | undefined)?.title;
+      const here = this.nodeHere(entry);
+      if (here !== undefined) {
+        const node = this.nodes.get(entry);
+        if (here.lifecycle === "archived" && node !== undefined) {
+          node.lifecycle = "active";
+          return saved(null);
+        }
+        // Over the plain name of the file alone does it go; a title somebody gave stays.
+        if (node === undefined || here.title !== nameOf(file.path) || typeof said !== "string") {
+          return refused("The map already says what this file says.");
+        }
+        node.title = said;
+        return saved(null);
+      }
+      if (this.nodes.has(entry)) {
+        return refused("Changed elsewhere before this edit arrived: reload and make it again.");
+      }
+      const id = `node-${this.nodes.size + 1}`;
+      const title = typeof said === "string" ? said : nameOf(file.path);
+      this.nodes.set(entry, { id, title, lifecycle: "active" });
+      return saved(id);
+    }
+    if (edit.kind === "set_title") {
+      const node = [...this.nodes.values()].find(({ id }) => id === edit.node_id);
+      if (node === undefined) return refused("This node is not in the graph on this device.");
+      if (node.title === edit.title) return refused("That is already its title.");
+      node.title = String(edit.title);
+      return saved(null);
+    }
+    throw new Error(`the fake graph knows no ${String(edit.kind)}`);
   }
 
   private liveCall(operation: string, id: string, input: Bag): unknown {
@@ -872,7 +973,10 @@ export class FakeDrive {
       get: async (_domain, id) => {
         if (!this.held) throw refusal("NOT_FOUND", "not_held");
         this.need(id);
-        if (this.offline && !this.copy.has(id)) throw refusal("UNAVAILABLE", "offline");
+        // The shell's own refusal: words, and no reason a page could go by.
+        if (this.offline && !this.copy.has(id)) {
+          throw { code: "internal", message: "sha256:0 is not cached", accountId: null };
+        }
       },
       text: async (_domain, id, contentId) => {
         if (contentId === undefined) return { text: this.known(id).text };

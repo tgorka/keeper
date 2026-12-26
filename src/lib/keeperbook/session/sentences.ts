@@ -22,9 +22,13 @@ export const NOTICE_SENTENCE: Record<PageNotice, string | null> = {
 
 const HERE = "Your changes are on this device.";
 
-/** The words of a notice. That this device has the changes is said only when it has them (`kept`). */
-export function noticeSentence(notice: PageNotice, kept: boolean): string | null {
+/**
+ * The words of a notice. That this device has the changes is said only when it has them (`kept`), and of
+ * a deleted page only to whoever may have written in it (`wrote`).
+ */
+export function noticeSentence(notice: PageNotice, kept: boolean, wrote = true): string | null {
   const words = NOTICE_SENTENCE[notice];
+  if (notice === "deleted" && !wrote) return "This page was deleted.";
   return kept ? words : (words?.replace(HERE, "Keep this page open.") ?? null);
 }
 
@@ -36,7 +40,7 @@ export function lampWords(state: PageSessionState): string | null {
     case "unsaved":
       return "Saving…";
     case "offline":
-      return "Offline · Saved on this device";
+      return state.waits === true ? "Saved on this device" : "Offline · Saved on this device";
     case "read_only":
       return "Read only";
     case "saved":

@@ -21,6 +21,7 @@ import { docFixture } from "../../../dev/river-places-fixture";
 import {
   ACTION_DIALOG,
   came,
+  FACE_FILTER,
   FEATURE_STONE,
   type PressedPart,
   pressedPart,
@@ -264,6 +265,54 @@ describe("the inspector of a saved thing that comes late", () => {
     await late.fail();
     expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the inspector.");
     expect(panel()).toBeNull();
+  });
+});
+
+describe("the filter whose chips come late", () => {
+  const field = () => screen.queryByRole("textbox", { name: "Filter Notes" });
+  const magnifier = () => river().querySelector("[data-filter-toggle]") as HTMLElement;
+  const chips = () => screen.queryByRole("group", { name: "Filters" });
+  const light = () => document.querySelector(".journey-view")?.getAttribute("data-light");
+
+  it.each([
+    "the first press",
+    "a later one",
+  ])("has its field and the focus at once, so that no letter is a key of the map: %s", async (when) => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = when === "the first press" ? slow(FACE_FILTER) : null;
+    if (late === null) await FACE_FILTER.load();
+    const was = light();
+    act(() => magnifier().focus());
+    fireEvent.click(magnifier());
+    expect(field()).toHaveFocus();
+    fireEvent.keyDown(field() as HTMLElement, { key: "l" });
+    fireEvent.change(field() as HTMLElement, { target: { value: "l" } });
+    await settle();
+    expect(light()).toBe(was);
+    expect(chips() === null).toBe(late !== null);
+    await late?.come();
+    expect(chips()).toBeInTheDocument();
+    expect(field()).toHaveValue("l");
+    expect(field()).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(field()).toBeNull();
+    await waitFor(() => expect(magnifier()).toHaveFocus());
+  });
+
+  it("filters by words when the chips do not come, and says so", async () => {
+    rig();
+    await opened();
+    await enter("Notes");
+    const late = slow(FACE_FILTER);
+    fireEvent.click(magnifier());
+    await late.fail();
+    expect(screen.getByRole("alert")).toHaveTextContent("keeper could not open the filters.");
+    expect(field()).toHaveFocus();
+    pressEscape();
+    expect(field()).toBeNull();
+    expect(magnifier()).toHaveAttribute("aria-expanded", "false");
   });
 });
 

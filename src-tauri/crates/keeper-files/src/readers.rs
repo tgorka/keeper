@@ -139,6 +139,16 @@ impl Files {
         FilesRef::new(&self.at().server, &self.at().domain, drive)
     }
 
+    /// The id keeper's path readers know `drive` by (a note's embeds, `keeper-file://<id>/…`), or
+    /// `None` while the drive has no folder on this device: then nothing resolves a path in it.
+    pub fn folder_id(&self, drive: &str) -> Result<Option<String>, FilesError> {
+        let bound = self
+            .local_store()
+            .drive(drive)?
+            .is_some_and(|row| row.folder.is_some());
+        Ok(bound.then(|| self.reference(drive).drive_id()))
+    }
+
     /// Whether this device holds the drive `reference` names: same server
     /// and domain, and the domain's head lists the drive. A setting naming a
     /// drive this device does not hold stays unapplied until it does.

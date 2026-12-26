@@ -61,6 +61,145 @@ pub async fn companion_open(
     }
 }
 
+/// The view inside keeper's main window (AA/AD-7), whose five commands follow:
+/// the main window's alone. `Err` to any other window, and where keeper
+/// cannot lay it.
+fn admit_inside(label: &str) -> Result<(), CoreError> {
+    crate::core_ipc::admit_main(label)?;
+    if inside_there() {
+        return Ok(());
+    }
+    Err(CoreError {
+        code: "UNSUPPORTED".to_owned(),
+        reason: "inside_unsupported".to_owned(),
+        message: "keeper cannot show the companion inside its own window here".to_owned(),
+        retryable: false,
+    })
+}
+
+/// Whether the companion's page can stand inside keeper's main window: the
+/// capability `companion_inside`.
+#[must_use]
+pub(crate) fn inside_there() -> bool {
+    #[cfg(target_os = "linux")]
+    return keeper_companion_host::companion_window::can_lay();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Show the companion's page inside the main window, at what `companion_open`
+/// takes or as it was: answers whether it is open. From its own window it comes
+/// back at the same conversation, with what nobody sent.
+#[tauri::command]
+pub async fn companion_inside_open(
+    webview: tauri::Webview,
+    thread_id: Option<String>,
+    environment_id: Option<String>,
+    prompt: Option<String>,
+    workflow_run_id: Option<String>,
+    workflow_question_id: Option<String>,
+) -> Result<bool, CoreError> {
+    admit_inside(webview.label())?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            &thread_id,
+            &environment_id,
+            &prompt,
+            &workflow_run_id,
+            &workflow_question_id,
+        );
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager as _;
+        let place = linked::place(
+            thread_id,
+            environment_id,
+            prompt,
+            workflow_run_id,
+            workflow_question_id,
+        )
+        .await?;
+        crate::companion_window::open_inside(webview.app_handle(), place).await
+    }
+}
+
+/// The view stands at this rectangle of the main window's page, in its CSS
+/// pixels, never beyond it; not `shown`, it is hidden and keeps its page.
+#[tauri::command]
+pub fn companion_inside_place(
+    webview: tauri::Webview,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    shown: bool,
+) -> Result<(), CoreError> {
+    admit_inside(webview.label())?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (x, y, width, height, shown);
+    #[cfg(target_os = "linux")]
+    {
+        let rect = keeper_companion_host::companion_window::Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        keeper_companion_host::companion_window::place_inside(rect, shown);
+    }
+    Ok(())
+}
+
+/// The keyboard goes into the view, once it is on the screen.
+#[tauri::command]
+pub fn companion_inside_focus(webview: tauri::Webview) -> Result<(), CoreError> {
+    admit_inside(webview.label())?;
+    #[cfg(target_os = "linux")]
+    keeper_companion_host::companion_window::focus_inside();
+    Ok(())
+}
+
+/// The view, as it is, goes on in a window of its own: whether there was one.
+#[tauri::command]
+pub async fn companion_inside_detach(webview: tauri::Webview) -> Result<bool, CoreError> {
+    admit_inside(webview.label())?;
+    #[cfg(not(target_os = "linux"))]
+    return Ok(false);
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager as _;
+        crate::companion_window::detach(webview.app_handle()).await
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type Inside = keeper_companion_api::CompanionInsideVm;
+/// A phone links nothing of the companion's (`check:ios-graph`,
+/// `check:android-graph`): it says "no view" in the same words.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+type Inside = serde_json::Value;
+
+/// How the view is now; no view where there cannot be one.
+#[tauri::command]
+pub fn companion_inside_state(webview: tauri::Webview) -> Result<Inside, CoreError> {
+    crate::core_ipc::admit_main(webview.label())?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    return Ok(keeper_companion_host::companion_window::inside());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Ok(no_view())
+}
+
+/// What a computer without a view answers, for a phone.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+fn no_view() -> serde_json::Value {
+    serde_json::json!({
+        "state": "none", "place": "inside", "threadId": null, "environmentId": null,
+    })
+}
+
 /// Open the companion window at a local or linked target from keeper's own
 /// process (used by `companion_open` and `pinned_companion`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -112,7 +251,7 @@ pub(crate) async fn tried(_: &tauri::AppHandle, _: &str, _: bool) -> Result<(), 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use linked::loopback;
+pub(crate) use linked::{loopback, needs};
 // The window asks for them when its page stands on the server's sign-in page
 // (`companion_window::pairing`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -123,8 +262,8 @@ pub(crate) use linked::sign_in;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod linked {
     use keeper_companion_api::{
-        CompanionNoInput, CompanionSettingsVm, WindowInput, WindowPlaceVm, WindowSignInInput,
-        ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
+        CompanionNeedsVm, CompanionNoInput, CompanionSettingsVm, NeedsInput, WindowInput,
+        WindowPlaceVm, WindowSignInInput, ASK_FIRST, NEEDS, SETTINGS, WINDOW, WINDOW_SIGN_IN,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -170,6 +309,12 @@ mod linked {
             Err(refused) if refused.reason == ASK_FIRST => Ok(SignIn::AskFirst),
             Err(refused) => Err(refused),
         }
+    }
+
+    /// Which conversations wait for the person, once that is not what `seen`
+    /// names: for keeper's own notices (`crate::companion_needs`).
+    pub(crate) async fn needs(seen: Option<String>) -> Result<CompanionNeedsVm, CoreError> {
+        native_call(NEEDS, sent(NeedsInput { seen })).await?.read()
     }
 
     /// The loopback origin keeper speaks to the companion server on now, for

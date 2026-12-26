@@ -5,9 +5,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parsePage } from "../format";
 import { type FakeDrive, TARGET } from "./fake-drive";
+import { type FollowLink, type Link, OFFLINE_AFTER_MS } from "./link";
 import { pageFiles } from "./page-files";
 import { band, page, pid, stroke, words } from "./page-fixture";
 import { LIVE_MAX_BYTES, TIMES } from "./page-session";
+import { lampWords } from "./sentences";
 import { Device, pass, type Window, write } from "./windows";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -67,6 +69,111 @@ describe("this device", () => {
     device.kill();
     device.disk.slowMs = 0;
     expect((await (await device.window()).open()).model.text).toContain(stroke("one"));
+  });
+
+  it("says offline of a page that was opened with its work in this device's queue already", async () => {
+    // Without a live service nothing that is asked of the drive tells of the connection then: the link itself does.
+    drive.knowsLive = false;
+    let tell: (linked: boolean | null) => void = () => {};
+    const stopped = vi.fn();
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell(!drive.offline);
+      return stopped;
+    };
+    const first = await window.open("p1", { follow });
+    await pass(100);
+    drive.offline = true;
+    tell(false);
+    write(first, "s2");
+    await pass(4000);
+    expect(first.state.save).toBe("offline");
+    void first.close();
+    await pass(2000);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    const again = await window.open("p1", { follow });
+    await pass(4000);
+    expect([again.state.save, again.state.notice]).toEqual(["offline", null]);
+    // Nobody knows: then it says what it knows by itself, and never that it is offline.
+    tell(null);
+    expect(again.state.save).not.toBe("offline");
+    tell(false);
+    await pass(3_100);
+    drive.back();
+    tell(true);
+    await pass(3000);
+    expect(onDrive()).toContain(stroke("s2"));
+    expect(again.state.save).toBe("saved");
+  });
+
+  it("says that it is saved here, and never offline, while the drive is still being read", async () => {
+    // The core has no answer for the page either: its own words for that are the ones of a lost connection.
+    drive.offline = true;
+    let tell: (linked: Link) => void = () => {};
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell("reading");
+      return () => {};
+    };
+    const session = await window.open("p1", { follow });
+    write(session, "s2");
+    await pass(20_000);
+    expect(session.state).toMatchObject({ save: "offline", waits: true, notice: null });
+    expect(lampWords(session.state)).toBe("Saved on this device");
+    // Now the server is silent, and then it answers again.
+    tell(false);
+    await pass(OFFLINE_AFTER_MS + 100);
+    expect(lampWords(session.state)).toBe("Offline · Saved on this device");
+    tell("reading");
+    expect(lampWords(session.state)).toBe("Saved on this device");
+    drive.back();
+    tell(true);
+    await pass(5_000);
+    expect(session.state.save).toBe("saved");
+    expect(liveText() + onDrive()).toContain(stroke("s2"));
+  });
+
+  it("does not say that it saves for as long as no server is asked", async () => {
+    drive.knowsLive = false;
+    const session = await window.open("p1", {
+      follow: (told) => {
+        told(() => "apart");
+        return () => {};
+      },
+    });
+    await pass(100);
+    drive.offline = true;
+    write(session, "s2");
+    await pass(4_000);
+    expect(lampWords(session.state)).toBe("Saved on this device");
+  });
+
+  it("says nothing of a start or of a moment without the link, and offline once that lasts", async () => {
+    drive.knowsLive = false;
+    let tell: (linked: boolean) => void = () => {};
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell(false);
+      return () => {};
+    };
+    const session = await window.open("p1", { follow });
+    await pass(2_000);
+    expect(session.state.save).not.toBe("offline");
+    tell(true);
+    await pass(5_000);
+    expect(session.state.save).not.toBe("offline");
+    // Told again and again while it lasts: the first word counts.
+    tell(false);
+    await pass(2_000);
+    tell(false);
+    await pass(1_100);
+    expect(session.state.save).toBe("offline");
+    tell(true);
+    expect(session.state.save).not.toBe("offline");
+    // Closed before the span is over, it says nothing more.
+    tell(false);
+    void session.close();
+    await pass(5_000);
   });
 
   it("12: found again over an older file, what the live page had already stays", async () => {

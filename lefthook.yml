@@ -36,6 +36,7 @@ pre-push:
       # workspace gate on a macOS host, and CI builds the shell on macOS too.
       run: |
         export PATH="$HOME/.cargo/bin:$PATH"
+        bash ../scripts/check-rust-version.sh || exit 1
         if pkg-config --exists glib-2.0 2>/dev/null; then
           cargo clippy --workspace --all-targets -- -D warnings
         else

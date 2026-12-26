@@ -4,7 +4,7 @@
  */
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import type { DomainVm, GraphFindInput, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { back, enter, opened, rig, river } from "@/test/river-map-rig";
@@ -17,8 +17,10 @@ import {
 } from "../../../dev/river-fixture";
 import type { RiverTransportOptions } from "../../../dev/river-transport";
 import type { FinderHit } from "./atlas";
-import { TOPIC_LIST } from "./pressed";
+import { FACE_FILTER, TOPIC_LIST } from "./pressed";
 import { byModule, ELSEWHERE } from "./topic-list";
+
+beforeAll(() => FACE_FILTER.load());
 
 vi.mock("@/lib/failure", async (original) => ({
   ...(await original<typeof import("@/lib/failure")>()),

@@ -128,6 +128,11 @@ export interface MarkdownPreviewOptions {
    * target on it — is the correct rendering of a link keeper cannot follow.
    */
   vaultId: string | null;
+  /**
+   * The drive a `keeper-media` block's names are resolved in, where it is known without the file being
+   * a vault's: a file of the map (its other embeds still have no vault). Absent, it is `vaultId`.
+   */
+  mediaDrive?: string | null;
   /** A vault-relative asset path as a URL keeper is allowed to load. Absent, an
    *  embedded image renders as its alt text and the path it looked for. */
   assetUrl?: (relPath: string) => string;
@@ -391,6 +396,7 @@ export async function mountMarkdownPreview(
         // the empty string is what every embed branch treats as "not found" —
         // which renders the wikilink with its target, the correct degrade.
         vaultId: options.vaultId ?? "",
+        mediaDrive: options.mediaDrive ?? undefined,
         assetUrl: options.assetUrl ?? ((relPath) => relPath),
         onOpenLink: options.onOpenLink,
         onOpenUrl: options.onOpenUrl,

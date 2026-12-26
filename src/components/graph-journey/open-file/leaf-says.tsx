@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { peerColorFor } from "@/components/viewers/live/live-colors";
 import type { LiveFileState } from "@/components/viewers/live/live-file";
+import { isPageName, PAGE_EXTENSION } from "@/lib/keeperbook/page-name";
 import type { FileControl, FilePerson, FileState } from "@/lib/viewers/file-frame";
 import { extensionOf } from "@/lib/viewers/registry";
 import type { HostSaid } from "./frame-store";
@@ -24,6 +25,8 @@ export interface LeafNow {
   /** What the map calls it, and the file's own name. */
   title: string;
   fileName: string;
+  /** A page of Keeperbook, one too that lost the ending of its name. */
+  page: boolean;
   /** It is a text, and here to be read. */
   text: boolean;
   /** This person may write it here; `canSave` while something is to be kept. */
@@ -165,7 +168,8 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
         run: acts.remove,
       },
     );
-  const badge = extensionOf(now.fileName);
+  // As in its row: what lies in a page's file is no matter of the person's.
+  const badge = now.page || isPageName(now.fileName) ? PAGE_EXTENSION : extensionOf(now.fileName);
   return {
     title: { text: now.title },
     fileName: now.fileName,

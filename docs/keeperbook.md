@@ -62,7 +62,8 @@ A picture is `assets/<name>` with a plain name; any other address is not shown.
 - Words are changed letter by letter where they stand; no tag and no entity is cut. `data-r` stays.
 - A text box that changes its look or moves within its band has only its attributes replaced. When it moves to another band, a new line is written there,
   with an id of its own behind a dot (`id="k0c7r5m2ab.x3f9a1"`), and the old line stays as an empty **husk** (`class="u"`, not shown):
-  what somebody types into the old line at that moment lands in the husk and belongs to the box.
+  what somebody types into the old line at that moment lands in the husk and belongs to the box. `u` may have the look and the place of a box behind
+  it, as `t` has.
 - Only a band without an element and without an unread line is closed. The last band stays.
 
 ## Reading a merged file
@@ -72,6 +73,8 @@ A merge can leave traces, and none may cost a stroke:
 - Two lines with one id: the higher `data-r` counts, then the later line. The next change of a stroke or picture removes the other; the other line of a text box
   becomes a hidden copy (`class="v"`), because its words count.
 - The words of a box are those of its line, joined with what only its copies hold, then with what its husks hold.
+- **A husk with letters and no box of its id** is a box itself: somebody typed into it while it went. It stands where its line says, or at the left margin of its
+  band where the line says nothing, and shows the letters of all husks of its id. The next change of it makes it `t` again. An empty husk is nothing.
 - Every element of a line is read, whatever stands around it. What is left between the elements is one of three things:
   - **A remnant**: attributes without their tag, in the form keeper writes them (`class`, `data-r`, `id`, `style` with places and sizes). One person changed
     a text box while another removed it. It is nobody's work: it is not told, and the next act that changes an element of that band takes it away.

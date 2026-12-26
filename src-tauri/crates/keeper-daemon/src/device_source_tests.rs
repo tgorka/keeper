@@ -448,6 +448,121 @@ async fn how_much_fits_is_said_and_a_run_that_did_not_ask_leaves_it() {
     assert_eq!(rig.device().warnings.len(), 1);
 }
 
+#[tokio::test]
+async fn what_the_device_said_of_itself_stands_while_it_is_away() {
+    let rig = Rig::new(
+        r#"echo '{"event":"look","signal_dbm":-62,"device":{"battery_pct":81,"stored_minutes":120,"model":"R1","firmware":"3.0","hardware":"5.0","charging":true,"stored_seconds":7200,"free_seconds":100800,"capacity_seconds":108000}}'"#,
+    );
+    rig.define(&serde_json::json!({ "take": false }));
+    let run = rig.sync().await;
+    assert!(run
+        .sentence
+        .starts_with("Looked only: about 120 minutes wait on Omi. "));
+    let device = rig.device();
+    assert!(!device.take);
+    // A look is no fetch.
+    assert_eq!(device.fetched, None);
+    let said = device.said.unwrap();
+    assert_eq!(said.waiting_seconds, Some(7_200));
+    assert_eq!((said.charging, said.signal_dbm), (Some(true), Some(-62)));
+    assert_eq!(said.firmware.as_deref(), Some("3.0"));
+
+    rig.define(&serde_json::json!({}));
+    rig.script(&done(
+        "complete",
+        r#","firmware":"3.0","charging":false,"stored_seconds":7200,"free_seconds":108000,"capacity_seconds":108000"#,
+    ));
+    let fetched = rig.sync().await;
+    // It is out of reach then: what it said, and the fetch, stand with their times.
+    rig.script(AWAY);
+    rig.sync().await;
+    let device = rig.device();
+    assert_eq!(device.fetched, Some(fetched.clone()));
+    let said = device.said.unwrap();
+    assert_eq!(said.at_ms, fetched.ended_ms);
+    assert_eq!(said.waiting_seconds, Some(0));
+    // Only the look said the model.
+    assert_eq!(said.model.as_deref(), Some("R1"));
+    assert_eq!(device.last.unwrap().end, DeviceRunEnd::Failed);
+
+    // One that failed after it had asked knows how much waits, and nothing else is forgotten for it.
+    rig.script(
+        r#"echo '{"event":"failed","code":"link_lost","stored_seconds":3600,"free_seconds":106200,"capacity_seconds":108000}'; exit 1"#,
+    );
+    let ended = rig.sync().await.ended_ms;
+    let said = rig.device().said.unwrap();
+    assert_eq!((said.at_ms, said.waiting_seconds), (ended, Some(1_800)));
+    assert_eq!(said.firmware.as_deref(), Some("3.0"));
+}
+
+#[tokio::test]
+async fn the_last_fetch_of_notes_from_before_is_their_last_run() {
+    let rig = Rig::new(AWAY);
+    let kept = |end: &str| {
+        let folder = rig.path("data").join(FOLDER);
+        std::fs::create_dir_all(&folder).unwrap();
+        let run = serde_json::json!({ "endedMs": 5, "end": end, "recordings": 2, "sentence": "x" });
+        let notes = serde_json::json!({ "last": run }).to_string();
+        std::fs::write(folder.join(NOTES), notes).unwrap();
+        Notes::read(&rig.path("data"))
+            .fetched
+            .map(|run| run.ended_ms)
+    };
+    assert_eq!(kept("done"), Some(5));
+    assert_eq!(kept("partly"), Some(5));
+    assert_eq!(kept("looked"), None);
+    assert_eq!(kept("failed"), None);
+}
+
+#[tokio::test]
+async fn a_run_says_when_it_is_connected_and_how_much_came() {
+    let rig = Rig::new(DONE);
+    let mut heard = Heard::default();
+    let mut hear = |line: &str| {
+        let line = serde_json::from_str(line).unwrap();
+        rig.source.heard("Omi", line, &mut heard);
+        let running = rig.device().running.unwrap();
+        (running.words, running.percent, running.connected)
+    };
+    let phase = |name: &str| format!(r#"{{"event":"phase","phase":"{name}"}}"#);
+    assert_eq!(hear(&phase("connecting")).2, Some(false));
+    let (words, _, connected) = hear(&phase("connected"));
+    assert_eq!(
+        (words.as_str(), connected),
+        ("Connected to Omi", Some(true))
+    );
+    assert_eq!(hear(&phase("downloading")).2, Some(true));
+    let (words, percent, connected) = hear(
+        r#"{"event":"progress","bytes_done":250,"bytes_total":1000,"seconds_done":1500,"seconds_total":6000}"#,
+    );
+    assert_eq!(words, "25 of 100 minutes copied");
+    assert_eq!((percent, connected), (Some(25), Some(true)));
+    // A program from before counts bytes alone, and its words stand.
+    hear(&phase("downloading"));
+    let (words, percent, _) = hear(r#"{"event":"progress","bytes_done":500,"bytes_total":1000}"#);
+    assert_eq!((words.as_str(), percent), ("Copying from Omi", Some(50)));
+    // It has let go of the device by then, or is about to.
+    assert_eq!(hear(&phase("saving")), ("Saving".to_owned(), None, None));
+}
+
+#[test]
+fn how_long_a_copy_takes_is_said_once_it_can_be_told() {
+    let secs = Duration::from_secs;
+    // A quarter came in 100 seconds, so the rest takes 300.
+    assert_eq!(left(secs(100), 1_500, 4_500), Some(300));
+    assert_eq!(left(secs(9), 100, 8_000), None);
+    assert_eq!(left(secs(60), 0, 8_000), None);
+    assert_eq!(copied(1_800, 7_200, None), "30 of 120 minutes copied");
+    assert_eq!(
+        copied(1_800, 7_200, Some(300)),
+        "30 of 120 minutes copied, about 5 minutes left"
+    );
+    assert_eq!(
+        copied(7_100, 7_200, Some(6)),
+        "118 of 120 minutes copied, less than a minute left"
+    );
+}
+
 #[test]
 fn a_length_is_said_as_a_person_would() {
     assert_eq!(
@@ -686,7 +801,7 @@ async fn without_leave_to_take_it_only_looks() {
     let run = rig.sync().await;
     assert_eq!(run.end, DeviceRunEnd::Looked);
     assert!(
-        run.sentence.contains("about 39 minutes") && run.sentence.contains("nothing was taken")
+        run.sentence.contains("about 39 minutes") && run.sentence.contains("Nothing was taken")
     );
     assert!(!rig.asked()[0].contains("--take"));
     assert_eq!(rig.device().battery_pct, Some(70));

@@ -156,6 +156,13 @@ pub struct DeviceRunVm {
     pub sentence: String,
 }
 
+impl DeviceRunVm {
+    /// It took something off the device, or could have.
+    fn fetched(&self) -> bool {
+        matches!(self.end, DeviceRunEnd::Done | DeviceRunEnd::Partly)
+    }
+}
+
 /// What a run that is under way does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +171,26 @@ pub struct DeviceProgressVm {
     pub words: String,
     /// 0 to 100, once it is known how much there is.
     pub percent: Option<u8>,
+    /// Whether the device is connected now; `null` where the program does not say so.
+    pub connected: Option<bool>,
+}
+
+/// What the device said of itself when it was connected last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct DeviceSaidVm {
+    #[ts(type = "number")]
+    pub at_ms: i64,
+    /// Seconds of sound on it that are not here, as the run left it.
+    #[ts(type = "number | null")]
+    pub waiting_seconds: Option<u64>,
+    pub model: Option<String>,
+    pub firmware: Option<String>,
+    pub hardware: Option<String>,
+    pub charging: Option<bool>,
+    /// How strong it was heard before it was connected, in dBm.
+    pub signal_dbm: Option<i32>,
 }
 
 /// What a warning is of.
@@ -216,8 +243,14 @@ pub struct DeviceSourceVm {
     pub page: String,
     pub automatic: bool,
     pub every_minutes: u32,
+    /// Whether a run may take recordings off it; else a run only looks.
+    pub take: bool,
     pub running: Option<DeviceProgressVm>,
     pub last: Option<DeviceRunVm>,
+    /// The last run that took something off it, or could have.
+    pub fetched: Option<DeviceRunVm>,
+    /// `null` until it was connected once.
+    pub said: Option<DeviceSaidVm>,
     /// When the next run by itself is due; `null` while automatic is off.
     #[ts(type = "number | null")]
     pub next_ms: Option<i64>,
@@ -244,6 +277,8 @@ pub struct DeviceSourceAnswerVm {
 struct Notes {
     automatic: bool,
     last: Option<DeviceRunVm>,
+    fetched: Option<DeviceRunVm>,
+    said: Option<DeviceSaidVm>,
     /// Failures in a row.
     failures: u32,
     battery: Option<(u8, i64)>,
@@ -379,13 +414,18 @@ impl Notes {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         };
-        read.unwrap_or_else(|error| {
+        let mut notes = read.unwrap_or_else(|error| {
             tracing::warn!(%error, "what was kept of the device was not read");
             Self {
                 unsure: true,
                 ..Self::default()
             }
-        })
+        });
+        // Notes from before it was kept apart have it as their last run alone.
+        if notes.fetched.is_none() {
+            notes.fetched = notes.last.clone().filter(DeviceRunVm::fetched);
+        }
+        notes
     }
 
     fn write(&self, data: &Path) -> std::io::Result<()> {
@@ -458,6 +498,20 @@ struct Told {
     capacity_seconds: Option<u64>,
 }
 
+/// What a program says of the device itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+struct Itself {
+    #[serde(deserialize_with = "lenient")]
+    model: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    firmware: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    hardware: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    charging: Option<bool>,
+}
+
 /// One line of the program, as far as keeper reads it. Any other is passed over.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -468,11 +522,17 @@ enum Line {
     Progress {
         bytes_done: u64,
         bytes_total: Option<u64>,
+        #[serde(default, deserialize_with = "whole")]
+        seconds_done: Option<u64>,
+        #[serde(default, deserialize_with = "whole")]
+        seconds_total: Option<u64>,
     },
     /// One recording was handed over.
     Recording {},
     Look {
         device: Looked,
+        #[serde(default, deserialize_with = "lenient")]
+        signal_dbm: Option<i32>,
         #[serde(default, deserialize_with = "lenient")]
         still_connected: Option<bool>,
     },
@@ -490,8 +550,12 @@ enum Line {
         not_arrived_seconds: Option<u64>,
         #[serde(default, deserialize_with = "lenient")]
         still_connected: Option<bool>,
+        #[serde(default, deserialize_with = "lenient")]
+        signal_dbm: Option<i32>,
         #[serde(flatten)]
         memory: Told,
+        #[serde(flatten)]
+        itself: Itself,
     },
     Failed {
         code: String,
@@ -520,6 +584,8 @@ struct Looked {
     stored_minutes: Option<u64>,
     #[serde(flatten)]
     memory: Told,
+    #[serde(flatten)]
+    itself: Itself,
 }
 
 /// `1 new recording`, `3 new recordings`.
@@ -645,10 +711,69 @@ fn why(name: &str, code: &str, waiting: bool, recordings: u32) -> String {
     said
 }
 
+/// What is known of the device after a run, for its rows; `before` where the run did not reach it.
+fn said(ended: &Line, before: Option<DeviceSaidVm>, now_ms: i64) -> Option<DeviceSaidVm> {
+    let waits = |memory: &Told| {
+        let known = memory.capacity_seconds.zip(memory.free_seconds);
+        known.map(|(capacity, free)| capacity.saturating_sub(free))
+    };
+    let (itself, waiting, signal_dbm) = match ended {
+        Line::Look {
+            device, signal_dbm, ..
+        } => {
+            let minutes = device.stored_minutes;
+            let waiting = waits(&device.memory).or(minutes.map(|n| n.saturating_mul(60)));
+            (&device.itself, waiting, *signal_dbm)
+        }
+        Line::Done {
+            itself,
+            memory,
+            signal_dbm,
+            ..
+        } => (itself, waits(memory), *signal_dbm),
+        // It failed after it had asked how much there is.
+        Line::Failed { memory, .. } if waits(memory).is_some() => {
+            return Some(DeviceSaidVm {
+                at_ms: now_ms,
+                waiting_seconds: waits(memory),
+                ..before.unwrap_or_default()
+            });
+        }
+        _ => return before,
+    };
+    let before = before.unwrap_or_default();
+    Some(DeviceSaidVm {
+        at_ms: now_ms,
+        waiting_seconds: waiting,
+        model: itself.model.clone().or(before.model),
+        firmware: itself.firmware.clone().or(before.firmware),
+        hardware: itself.hardware.clone().or(before.hardware),
+        charging: itself.charging,
+        signal_dbm,
+    })
+}
+
+/// How long copying `rest` more seconds of sound takes, as the `came` before took; `None` while it is too
+/// early to tell.
+fn left(took: Duration, came: u64, rest: u64) -> Option<u64> {
+    let took = took.as_secs();
+    (took >= 10 && came > 0).then(|| rest.saturating_mul(took).div_ceil(came))
+}
+
+/// `48 of 120 minutes copied, about 4 minutes left`.
+fn copied(done: u64, total: u64, left: Option<u64>) -> String {
+    let words = format!("{} of {} minutes copied", done / 60, total.div_ceil(60));
+    match left {
+        Some(left) => format!("{words}, {} left", about(left).to_lowercase()),
+        None => words,
+    }
+}
+
 fn phase_words(name: &str, phase: &str) -> String {
     match phase {
         "downloading" => format!("Copying from {name}"),
         "saving" | "finishing" => "Saving".to_owned(),
+        "connected" => format!("Connected to {name}"),
         _ => format!("Connecting to {name}"),
     }
 }
@@ -811,8 +936,11 @@ impl DeviceSource {
                 page: definition.page,
                 automatic: notes.automatic,
                 every_minutes: definition.every_minutes,
+                take: definition.take,
                 running: lock(&self.running).clone(),
                 last: notes.last,
+                fetched: notes.fetched,
+                said: notes.said,
                 battery_pct: notes.battery.map(|(pct, _)| pct),
                 battery_ms: notes.battery.map(|(_, at)| at),
                 room: notes.room.map(|room| DeviceRoomVm {
@@ -895,6 +1023,7 @@ impl DeviceSource {
         self.show(Some(DeviceProgressVm {
             words: phase_words(&definition.name, ""),
             percent: None,
+            connected: Some(false),
         }));
         let me = Arc::clone(self);
         Ok(tokio::spawn(async move {
@@ -1034,15 +1163,33 @@ impl DeviceSource {
                 *running = Some(DeviceProgressVm {
                     words,
                     percent: None,
+                    connected: match phase.as_str() {
+                        "connecting" => Some(false),
+                        "connected" | "downloading" => Some(true),
+                        // Some of these the program does after it let the device go.
+                        _ => None,
+                    },
                 });
             }
             Line::Progress {
                 bytes_done,
                 bytes_total,
+                seconds_done,
+                seconds_total,
             } => {
                 let of = bytes_total.filter(|total| *total > 0);
                 let percent = of.map(|total| bytes_done.saturating_mul(100) / total);
                 if let Some(running) = running.as_mut() {
+                    if let (Some(done), Some(total)) = (seconds_done, seconds_total) {
+                        let now = std::time::Instant::now();
+                        let (began, from) = *heard.copying.get_or_insert((now, done));
+                        let left = left(
+                            now.duration_since(began),
+                            done.saturating_sub(from),
+                            total.saturating_sub(done),
+                        );
+                        running.words = copied(done, total, left);
+                    }
                     running.percent = percent.and_then(|n| u8::try_from(n.min(100)).ok());
                 }
             }
@@ -1094,9 +1241,12 @@ impl DeviceSource {
             Line::Look {
                 still_connected,
                 device,
+                ..
             } => (0, 0, None, *still_connected, device.memory),
             _ => (0, 0, None, None, Told::default()),
         };
+        let before = lock(&self.held).said.clone();
+        let said = said(&ended, before, now);
         let (end, mut sentence, battery) = match ended {
             Line::Done {
                 outcome,
@@ -1129,7 +1279,7 @@ impl DeviceSource {
             Line::Look { device, .. } => {
                 let said = match device.stored_minutes {
                     Some(minutes) => format!(
-                        "{name} holds about {minutes} minutes. It is set up here to be looked at only, so nothing was taken off it."
+                        "Looked only: about {minutes} minutes wait on {name}. Nothing was taken off it, for it is set up here to be looked at only."
                     ),
                     None => format!("{name} answered. Nothing was taken off it."),
                 };
@@ -1185,12 +1335,17 @@ impl DeviceSource {
                 let since = notes.outstanding.map_or(now, |(_, since)| since);
                 notes.outstanding = (seconds > 0).then_some((seconds, since));
             }
-            notes.last = Some(DeviceRunVm {
+            let run = DeviceRunVm {
                 ended_ms: now,
                 end,
                 recordings,
                 sentence,
-            });
+            };
+            if run.fetched() {
+                notes.fetched = Some(run.clone());
+            }
+            notes.last = Some(run);
+            notes.said = said;
             notes.battery = battery.map(|pct| (pct, now)).or(notes.battery);
         });
         if let Err(error) = kept {
@@ -1318,6 +1473,8 @@ impl DeviceSource {
 struct Heard {
     last: Option<Line>,
     recordings: u32,
+    /// When the first sound was heard of, and how many seconds of it there were.
+    copying: Option<(std::time::Instant, u64)>,
 }
 
 fn private_folder(folder: &Path) -> std::io::Result<()> {

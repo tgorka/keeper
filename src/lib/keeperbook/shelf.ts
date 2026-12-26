@@ -36,6 +36,8 @@ export interface PageEntry extends ShelfPlace {
   readonly state: PageSaveState;
   /** A copy keeper kept because two versions of the page clashed. */
   readonly conflictCopy: boolean;
+  /** Its node on the map of its domain; `null` or left out where it has none, or this device has no map. */
+  readonly nodeId?: string | null;
 }
 
 export interface OrdinaryNote extends ShelfPlace {
@@ -43,6 +45,10 @@ export interface OrdinaryNote extends ShelfPlace {
   readonly title: string;
   readonly path: string;
   readonly changedMs: number;
+  /** As the map has them; left out where it has none of the note, or this device no map. */
+  readonly tags?: readonly string[];
+  /** Its node on the map; left out as `tags` is. */
+  readonly nodeId?: string;
 }
 
 export type ShelfError = "name_taken" | "name_invalid" | "no_drive" | "offline" | "failed";
@@ -62,7 +68,12 @@ export interface Shelf {
    * A picture of the page (`assets/<name>`) for its thumbnail, `null` when it is not on this device. Never fetches
    * one. Without this method thumbnails leave an empty place for pictures.
    */
-  pageImage?(page: PageEntry, src: string): Promise<Blob | null>;
+  pageImage?(page: ShelfPlace & Pick<PageEntry, "id" | "path">, src: string): Promise<Blob | null>;
+  /**
+   * The page's text as this device has it: open in this window, with work that waits here, or the last copy. `null`
+   * where there is none. Unlike {@link Shelf.pageText} it never brings the page here.
+   */
+  pageHere?(page: Pick<PageEntry, "server" | "domain" | "id">): Promise<string | null>;
   /** The note's Markdown, `null` while it is not on this device. */
   noteText(note: OrdinaryNote): Promise<string | null>;
   createNotebook(place: ShelfPlace, name: string): Promise<Notebook>;
@@ -91,6 +102,8 @@ export interface Shelf {
   open(page: PageEntry): Promise<PageSession>;
   /** Something on the shelf changed: read again. */
   subscribe(listener: () => void): () => void;
+  /** Tells `false` while the drive's server does not answer, and again whenever that may have changed. */
+  watchLink?(place: ShelfPlace, told: (answers: boolean) => void): () => void;
 }
 
 /** Thrown by the shelf's acts. */
