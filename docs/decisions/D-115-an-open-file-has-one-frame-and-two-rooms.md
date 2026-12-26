@@ -22,6 +22,9 @@ face of the writing stone.
 - **The frame is for any viewer.** It draws the bar from data and knows no kind of file. The contract is
   `src/lib/viewers/file-frame.ts`, agreed with Keeperbook, whose canvas stands on the same frame. Its tools go into an element on the
   rock by a portal, so that they keep their own state.
+- **The title is cut last.** Where the bar has no room for all of it, first the badge goes, then the controls a viewer calls `spare`
+  (`FileControl.spare`, also out of their group: a page's − and +, while the zoom's number stays); they stand under More. What gives way
+  follows from the bar's own width and what is said in it, never from what giving way changes, and nothing in the bar moves under a pen.
 - **The file is asked before it goes**, at every way off it, in one place (`FileDoor`). For text that is today's question over unsaved
   text. It is not asked of somebody who wrote nothing: what others wrote in a live file is kept as a draft that says so.
 - **An open file is a step** of Back and Forward, on the stone. On a map without the writing stone it is none, as before.
