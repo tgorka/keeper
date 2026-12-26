@@ -29,6 +29,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
         0,
         shell.drives,
       ),
+    notesVaults: async () => [{ id: "v", profileId: "p", subfolder: "wiki", indexed: true }],
+    filesDriveOf: async () => ({ domain: "alpha", drive: "main" }),
+    notesWidget: async () => [{ path: "Diary.md" }],
     hqStatusSubscribe: async (told: (vm: unknown) => void) => {
       told({ phase: shell.phase, databases: [] });
       return "s1";
@@ -105,6 +108,16 @@ it("opens a page from the shelf and goes back to it", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Shelf" }));
   await waitFor(() => expect(book.getState().page).toBeNull());
   expect(await screen.findByRole("button", { name: /^One/ })).toBeInTheDocument();
+});
+
+it("names no note that its own text alone calls private: the window asks the notes index", async () => {
+  drive.graph = true;
+  drive.file("n1", "wiki/Diary.md", "#private");
+  drive.file("n2", "wiki/Route.md", "");
+  await show();
+  expect(await screen.findByText("Route")).toBeInTheDocument();
+  expect(screen.getByText("1 private")).toBeInTheDocument();
+  expect(screen.queryByText("Diary")).toBeNull();
 });
 
 it("renames the page's file from the page", async () => {
