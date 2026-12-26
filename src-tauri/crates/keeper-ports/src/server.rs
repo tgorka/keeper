@@ -54,6 +54,31 @@ impl ServerUrl {
         &self.base
     }
 
+    /// Whether a setup link may name this server ([`Self::parse`] takes more: what a
+    /// person types is their own word). A link may be anybody's, and this device
+    /// signs in there, so the way has to be encrypted: `https`, or plain `http`
+    /// within this device or to a tailnet, whose line is encrypted already.
+    pub fn may_come_by_link(&self) -> bool {
+        let Ok(url) = url::Url::parse(&self.base) else {
+            return false;
+        };
+        if url.scheme() == "https" {
+            return true;
+        }
+        match url.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                let [a, b, ..] = ip.octets();
+                ip.is_loopback() || (a == 100 && (64..128).contains(&b))
+            }
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".ts.net")
+            }
+            None => false,
+        }
+    }
+
     /// `host` or `host:port` — the egress row, never a path.
     pub fn host(&self) -> &str {
         &self.host
@@ -160,6 +185,39 @@ mod tests {
         assert_eq!(proxied.host(), "100.64.0.7:8790");
         assert_eq!(proxied.mount("n"), "http://100.64.0.7:8790/hq/n");
         assert!(proxied.dir_name().starts_with("100.64.0.7_8790-"));
+    }
+
+    #[test]
+    fn a_link_names_a_server_only_where_the_way_there_is_encrypted() {
+        let may = |raw: &str| {
+            let server = ServerUrl::parse(raw).expect("parses").expect("an address");
+            server.may_come_by_link()
+        };
+        for yes in [
+            "https://agents.example.org",
+            "https://192.168.1.5:8443/hq",
+            "http://127.0.0.1:8790",
+            "http://localhost:8790",
+            "http://[::1]:8790",
+            "http://100.64.0.7:8790/hq",
+            "http://100.127.255.254",
+            "http://Box.tail1234.ts.net:8790",
+            "http://box.tail1234.ts.net.",
+        ] {
+            assert!(may(yes), "{yes}");
+        }
+        for no in [
+            "http://agents.example.org",
+            "http://192.168.1.5:8790",
+            "http://100.63.255.255",
+            "http://100.128.0.1",
+            "http://ts.net",
+            "http://box.ts.net.example.org",
+            "http://notts.net",
+            "http://localhost.example.org",
+        ] {
+            assert!(!may(no), "{no}");
+        }
     }
 
     #[test]

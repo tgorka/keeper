@@ -9,7 +9,10 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import {
   AccountSetupSheet,
+  deviceNameProblem,
   SETUP_AGENTS_SERVER_LABEL,
+  SETUP_AGENTS_SERVER_SENTENCE,
+  SETUP_AGENTS_SERVER_UNUSABLE,
   SETUP_BROKER_LABEL,
   SETUP_CANCEL_SIGN_IN_LABEL,
   SETUP_CONTINUE_LABEL,
@@ -120,19 +123,51 @@ describe("AccountSetupSheet", () => {
     expect(screen.queryByText(SETUP_BROKER_LABEL)).not.toBeInTheDocument();
   });
 
-  it("names the agents server the link would set, before Continue, and only then", async () => {
-    mockResolve.mockResolvedValue(setupVm({ agentsServer: "https://agents.acme.dev" }));
+  it("shows the agents server the link names alone and whole, and what it means", async () => {
+    const address = "https://agents.acme.dev:8443/a/rather/long/path/on/that/server";
+    mockResolve.mockResolvedValue(setupVm({ agentsServer: address }));
     const { unmount } = render(<AccountSetupSheet />);
     act(() => accountStore.getState().openSetup("keeper://setup?a"));
-    expect(await screen.findByText("https://agents.acme.dev")).toBeInTheDocument();
-    expect(screen.getByText(SETUP_AGENTS_SERVER_LABEL)).toBeInTheDocument();
+    const server = await screen.findByRole("region", { name: SETUP_AGENTS_SERVER_LABEL });
+    expect(within(server).getByText(address).tagName).toBe("BDI");
+    expect(within(server).getByText(SETUP_AGENTS_SERVER_SENTENCE)).toBeInTheDocument();
+    expect(mockConfirm).not.toHaveBeenCalled();
     unmount();
     act(() => accountStore.getState().closeSetup());
 
     mockResolve.mockResolvedValue(setupVm());
     open("keeper://setup?b");
     await screen.findByText("git.acme.dev");
-    expect(screen.queryByText(SETUP_AGENTS_SERVER_LABEL)).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: SETUP_AGENTS_SERVER_LABEL })).toBeNull();
+    expect(screen.queryByText(SETUP_AGENTS_SERVER_UNUSABLE)).toBeNull();
+  });
+
+  it("says that a link's server cannot be used, and goes on without it", async () => {
+    mockResolve.mockResolvedValue(setupVm({ agentsServerUnusable: true }));
+    open();
+    expect(await screen.findByText(SETUP_AGENTS_SERVER_UNUSABLE)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: SETUP_CONTINUE_LABEL })).toBeEnabled();
+  });
+
+  it("isolates the account's own words from the sheet's", async () => {
+    mockResolve.mockResolvedValue(setupVm({ name: "\u202eemcA" }));
+    open();
+    await screen.findByText("git.acme.dev");
+    const names = screen.getAllByText("\u202eemcA");
+    expect(names.map((name) => name.tagName)).toEqual(["BDI", "BDI"]);
+  });
+
+  it("says at once why a name cannot be the device's", async () => {
+    mockResolve.mockResolvedValue(setupVm());
+    open();
+    const device = await screen.findByLabelText(SETUP_DEVICE_LABEL);
+    fireEvent.change(device, { target: { value: "x".repeat(201) } });
+    expect(screen.getByRole("alert")).toHaveTextContent("at most 200 characters; this one has 201");
+    expect(screen.getByRole("button", { name: SETUP_CONTINUE_LABEL })).toBeDisabled();
+    fireEvent.change(device, { target: { value: "x".repeat(200) } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(deviceNameProblem("Tab\u0007")).toBe("A device's name is one line of plain text.");
+    expect(deviceNameProblem("Zażółć 🖋")).toBeNull();
   });
 
   it("lists every other host a repository token would go to, one per line, before Continue", async () => {

@@ -75,8 +75,15 @@ export const SETUP_BROKER_LABEL = "Gets GitHub access from";
  * else's server would show that server here, before anything is written.
  */
 export const SETUP_FORGE_HOSTS_LABEL = "Also sends repository tokens to";
-/** Where the person's settings and drives lie; Continue sets it, where the device has none. */
-export const SETUP_AGENTS_SERVER_LABEL = "Gets your settings and drives from";
+/**
+ * The agents server the link names, for a device that has none; Continue and the sign-in after
+ * it set it. A link may be anybody's, so its address stands alone and whole, with what it means.
+ */
+export const SETUP_AGENTS_SERVER_LABEL = "Agents server";
+export const SETUP_AGENTS_SERVER_SENTENCE =
+  "Your settings and drives will be exchanged with this server.";
+export const SETUP_AGENTS_SERVER_UNUSABLE =
+  "This link names no agents server keeper can use: only an https address is taken from a link. You can set yours after the sign-in, in Settings › Agents & voice.";
 export const SETUP_DEVICE_LABEL = "This device's name";
 export const SETUP_DEVICE_NOTE =
   "Your other devices and your agents server see it. You can change it later in Settings.";
@@ -138,6 +145,18 @@ function outcomeOf(
     default:
       return { sentence: vm.sentence, tone: "failed" };
   }
+}
+
+/** Rust's limit, in the units it counts (`device_name::MAX_HOST_UNITS`). */
+const NAME_MAX = 200;
+
+/** Why Rust would refuse `name` for this device, said while it is typed; `null` for one it takes. */
+export function deviceNameProblem(name: string): string | null {
+  const typed = name.trim();
+  if (typed.length > NAME_MAX) {
+    return `A device's name is at most ${NAME_MAX} characters; this one has ${typed.length}. Shorten it.`;
+  }
+  return /\p{Cc}/u.test(typed) ? "A device's name is one line of plain text." : null;
 }
 
 /** How each class reads. The wire word stays the wire word everywhere else. */
@@ -343,12 +362,21 @@ function SetupFlow({ link }: { link: string }) {
   // Rust's progress, once Rust has published anything since Continue.
   const progress = phase.kind === "working" && live !== phase.before ? live : null;
 
+  const nameProblem = deviceNameProblem(deviceName);
   const setup = phase.kind === "resolving" || phase.kind === "refused" ? null : phase.setup;
 
   return (
     <>
       <SheetHeader>
-        <SheetTitle>{setup === null ? SETUP_SHEET_TITLE : `Set up ${setup.name}`}</SheetTitle>
+        <SheetTitle>
+          {setup === null ? (
+            SETUP_SHEET_TITLE
+          ) : (
+            <>
+              Set up <bdi>{setup.name}</bdi>
+            </>
+          )}
+        </SheetTitle>
         <SheetDescription>{SETUP_DISCLOSURE}</SheetDescription>
       </SheetHeader>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4 text-sm">
@@ -372,7 +400,7 @@ function SetupFlow({ link }: { link: string }) {
             className="flex flex-col gap-4"
             onSubmit={(event) => {
               event.preventDefault();
-              if (deviceName.trim() !== "") {
+              if (deviceName.trim() !== "" && nameProblem === null) {
                 confirm(phase.setup);
               }
             }}
@@ -391,16 +419,25 @@ function SetupFlow({ link }: { link: string }) {
                   className="font-mono"
                   autoComplete="off"
                   value={deviceName}
+                  aria-invalid={nameProblem !== null}
+                  aria-describedby="account-setup-device-note"
                   onChange={(event) => setDeviceName(event.target.value)}
                 />
-                <p className="text-muted-foreground text-xs">{SETUP_DEVICE_NOTE}</p>
+                {nameProblem !== null && (
+                  <p role="alert" className="text-destructive text-xs">
+                    {nameProblem}
+                  </p>
+                )}
+                <p id="account-setup-device-note" className="text-muted-foreground text-xs">
+                  {SETUP_DEVICE_NOTE}
+                </p>
               </div>
             )}
             {phase.setup.replaces !== null && (
               <p className="text-sm">{setupReplacesSentence(phase.setup.replaces)}</p>
             )}
             <div className="flex gap-2">
-              <Button type="submit" disabled={deviceName.trim() === ""}>
+              <Button type="submit" disabled={deviceName.trim() === "" || nameProblem !== null}>
                 {SETUP_CONTINUE_LABEL}
               </Button>
               <Button type="button" variant="outline" onClick={close}>
@@ -450,42 +487,50 @@ function SetupFlow({ link }: { link: string }) {
 /** The facts a person is asked to check, as a definition list. */
 function SetupFacts({ setup }: { setup: AccountSetupVm }) {
   return (
-    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
-      <dt className="text-muted-foreground">{SETUP_ACCOUNT_LABEL}</dt>
-      <dd>{setup.name}</dd>
-      <dt className="text-muted-foreground">{SETUP_ISSUER_LABEL}</dt>
-      <dd className="break-all font-mono">{setup.issuerHost}</dd>
-      <dt className="text-muted-foreground">{SETUP_REPO_LABEL}</dt>
-      <dd className="break-all font-mono">{setup.repoHost}</dd>
-      {setup.brokerHost !== null && (
-        <>
-          <dt className="text-muted-foreground">{SETUP_BROKER_LABEL}</dt>
-          <dd className="break-all font-mono">{setup.brokerHost}</dd>
-        </>
-      )}
-      {setup.forgeHosts.length > 0 && (
-        <>
-          <dt className="text-muted-foreground">{SETUP_FORGE_HOSTS_LABEL}</dt>
-          <dd>
-            <ul aria-label={SETUP_FORGE_HOSTS_LABEL} className="flex flex-col gap-0.5">
-              {setup.forgeHosts.map((host) => (
-                <li key={host} className="break-all font-mono">
-                  {host}
-                </li>
-              ))}
-            </ul>
-          </dd>
-        </>
-      )}
+    <>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
+        <dt className="text-muted-foreground">{SETUP_ACCOUNT_LABEL}</dt>
+        <dd>
+          <bdi>{setup.name}</bdi>
+        </dd>
+        <dt className="text-muted-foreground">{SETUP_ISSUER_LABEL}</dt>
+        <dd className="break-all font-mono">{setup.issuerHost}</dd>
+        <dt className="text-muted-foreground">{SETUP_REPO_LABEL}</dt>
+        <dd className="break-all font-mono">{setup.repoHost}</dd>
+        {setup.brokerHost !== null && (
+          <>
+            <dt className="text-muted-foreground">{SETUP_BROKER_LABEL}</dt>
+            <dd className="break-all font-mono">{setup.brokerHost}</dd>
+          </>
+        )}
+        {setup.forgeHosts.length > 0 && (
+          <>
+            <dt className="text-muted-foreground">{SETUP_FORGE_HOSTS_LABEL}</dt>
+            <dd>
+              <ul aria-label={SETUP_FORGE_HOSTS_LABEL} className="flex flex-col gap-0.5">
+                {setup.forgeHosts.map((host) => (
+                  <li key={host} className="break-all font-mono">
+                    {host}
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        )}
+        <dt className="text-muted-foreground">{SETUP_CLASS_LABEL}</dt>
+        <dd>{DEVICE_CLASS_LABEL[setup.deviceClass]}</dd>
+      </dl>
       {setup.agentsServer !== undefined && (
-        <>
-          <dt className="text-muted-foreground">{SETUP_AGENTS_SERVER_LABEL}</dt>
-          <dd className="break-all font-mono">{setup.agentsServer}</dd>
-        </>
+        <section aria-label={SETUP_AGENTS_SERVER_LABEL} className="flex flex-col gap-1">
+          <p className="text-muted-foreground">{SETUP_AGENTS_SERVER_LABEL}</p>
+          <p className="break-all font-mono">
+            <bdi>{setup.agentsServer}</bdi>
+          </p>
+          <p>{SETUP_AGENTS_SERVER_SENTENCE}</p>
+        </section>
       )}
-      <dt className="text-muted-foreground">{SETUP_CLASS_LABEL}</dt>
-      <dd>{DEVICE_CLASS_LABEL[setup.deviceClass]}</dd>
-    </dl>
+      {setup.agentsServerUnusable && <p>{SETUP_AGENTS_SERVER_UNUSABLE}</p>}
+    </>
   );
 }
 

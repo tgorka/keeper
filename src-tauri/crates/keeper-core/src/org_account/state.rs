@@ -8,7 +8,7 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::descriptor::AccountDescriptor;
+use super::descriptor::{AccountDescriptor, LinkedServer};
 use super::layout::{DeviceClass, DeviceEntry};
 use super::AccountError;
 
@@ -228,6 +228,11 @@ pub struct AccountSetupVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub agents_server: Option<String>,
+    /// The link names a server keeper does not take from a link, and this
+    /// device has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub agents_server_unusable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -441,6 +446,9 @@ pub struct AccountFacts {
     pub moved: Option<MovedFacts>,
     /// See [`AccountVm::needs_server`].
     pub needs_server: bool,
+    /// None of the person's settings has come to this device yet: it has not
+    /// reached their domain on the agents server.
+    pub waits_for_settings: bool,
 }
 
 /// What a moved device knows (story 121.2): the domain its settings live in
@@ -816,6 +824,7 @@ fn compose(facts: &AccountFacts, name: &str) -> (AccountStateVm, String, bool) {
         ),
         // Nothing was fetched, and nothing can be: not "Up to date."
         _ if facts.needs_server => (S::Ready, NEEDS_SERVER.to_owned(), false),
+        _ if facts.waits_for_settings => (S::Ready, WAITS.to_owned(), false),
         _ => (S::Ready, "Up to date.".to_owned(), false),
     }
 }
@@ -823,6 +832,10 @@ fn compose(facts: &AccountFacts, name: &str) -> (AccountStateVm, String, bool) {
 /// Signed in where nothing more can come: said in place of "Up to date."
 const NEEDS_SERVER: &str = "Signed in. Your settings and drives come from your agents server, \
      and this device does not know its address.";
+
+/// The same while that server is known and was not reached yet.
+const WAITS: &str = "Signed in. Your settings come as soon as this device has reached \
+     your agents server.";
 
 /// `14:02` today, `22 Sep, 14:02` before today — local time.
 fn clock(at_ms: i64, now_ms: i64) -> String {
@@ -848,7 +861,7 @@ pub fn setup_vm(
     device_name: String,
     device_class: DeviceClass,
     registered: bool,
-    agents_server: Option<String>,
+    agents: &LinkedServer,
 ) -> AccountSetupVm {
     AccountSetupVm {
         setup_id,
@@ -864,7 +877,11 @@ pub fn setup_vm(
             .map(|previous| previous.name.clone()),
         broker_host: d.github_broker.as_ref().map(|broker| broker.host()),
         forge_hosts: forge_hosts(d),
-        agents_server,
+        agents_server: match agents {
+            LinkedServer::Named(server) => Some(server.as_str().to_owned()),
+            _ => None,
+        },
+        agents_server_unusable: *agents == LinkedServer::Unusable,
     }
 }
 
@@ -1124,6 +1141,11 @@ mod tests {
         assert_eq!(said.state, AccountStateVm::Ready);
         assert_eq!(said.sentence.as_deref(), Some(NEEDS_SERVER));
         assert!(said.needs_server);
+        // Told its address, it still has nothing before it was there.
+        facts.needs_server = false;
+        facts.waits_for_settings = true;
+        assert_eq!(vm(&facts).sentence.as_deref(), Some(WAITS));
+        facts.needs_server = true;
         // Whatever else is wrong is said first.
         facts.problem = Some(AccountProblem::Failed("disk full".to_owned()));
         assert_ne!(vm(&facts).sentence.as_deref(), Some(NEEDS_SERVER));
@@ -1210,7 +1232,7 @@ mod tests {
             "mac".to_owned(),
             DeviceClass::Desktop,
             false,
-            None,
+            &LinkedServer::Unnamed,
         )
     }
 

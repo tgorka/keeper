@@ -31,4 +31,9 @@ forgeHosts: Array<string>,
  * The agents server the link names and Continue would set: only while
  * this device has none.
  */
-agentsServer?: string, };
+agentsServer?: string, 
+/**
+ * The link names a server keeper does not take from a link, and this
+ * device has none.
+ */
+agentsServerUnusable?: boolean, };

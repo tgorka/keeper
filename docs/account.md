@@ -323,7 +323,11 @@ confirmation.
 
    Either link may also say `&agents=<url-encoded URL>`: the agents server your settings and
    drives lie on. The link a device makes (*Adding a device or a person*) says it when that
-   device knows one. A keeper from before 0.14.5 reads past it.
+   device knows one. Only an address with an encrypted way there is taken: `https`, or `http` to
+   this device itself or to a tailnet (`100.64.0.0/10`, `*.ts.net`). For any other the sheet says
+   that the link names no server keeper can use. A keeper from before 0.14.5 reads past the word.
+   **Trust this address as far as you trust whoever made the link**: nothing your organisation
+   says vouches for it yet. It is meant for a link you make on your own device.
 3. **A paste or a scan.** Paste either link, or a bare `https://…json` URL, into the setup
    field, or choose *Scan a QR code* beside it and hold the code up to the camera. The field
    is in three places, and they behave the same: Settings › Account, the first-run step
@@ -345,8 +349,8 @@ confirmation.
 keeper then shows **one confirmation sheet**:
 - the account's name;
 - **the sign-in host and the repository host**, in full;
-- **the agents server**, when the link names one and this device has none: *Continue* sets it,
-  and nothing sets it over one you already use;
+- **the agents server**, in full, when the link names one and this device has none. It is set
+  once you are signed in, unless this device got one meanwhile; closing the sign-in leaves nothing;
 - this device's name, which you can edit until the device is registered, and its class. A name
   you type here is **This device's name** from then on, everywhere; the one offered is only a
   file name in the repository.

@@ -1106,17 +1106,34 @@ pub fn parse_setup_input(text: &str) -> Result<SetupInput, DescriptorError> {
     }
 }
 
-/// The agents server's address a setup link carries beside the descriptor
-/// ([`setup_link`]): a new device's settings and drives lie on that server, so
-/// it can fetch none of them, this address included, before it knows it.
-/// `None` for any other input, and for an address keeper would not contact.
-pub fn setup_agents_server(text: &str) -> Option<ServerUrl> {
-    let url = url::Url::parse(text.trim()).ok()?;
-    if url.scheme() != "keeper" || url.host_str() != Some("setup") {
-        return None;
+/// The agents server a setup link names beside the descriptor ([`setup_link`]):
+/// a new device's settings and drives lie on that server, so it can fetch none
+/// of them, this address included, before it knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkedServer {
+    /// None, as in every link from before 0.14.5 and every bare address.
+    #[default]
+    Unnamed,
+    /// One keeper does not take from a link ([`ServerUrl::may_come_by_link`]),
+    /// or no address at all.
+    Unusable,
+    Named(ServerUrl),
+}
+
+/// See [`LinkedServer`].
+pub fn setup_agents_server(text: &str) -> LinkedServer {
+    let named = url::Url::parse(text.trim())
+        .ok()
+        .filter(|url| url.scheme() == "keeper" && url.host_str() == Some("setup"))
+        .and_then(|url| {
+            let mut words = url.query_pairs();
+            words.find_map(|(key, address)| (key == AGENTS).then(|| address.into_owned()))
+        });
+    match named.as_deref().map(ServerUrl::parse) {
+        None | Some(Ok(None)) => LinkedServer::Unnamed,
+        Some(Ok(Some(server))) if server.may_come_by_link() => LinkedServer::Named(server),
+        Some(_) => LinkedServer::Unusable,
     }
-    let (_, address) = url.query_pairs().find(|(key, _)| key == AGENTS)?;
-    ServerUrl::parse(&address).ok().flatten()
 }
 
 fn https_only(url: url::Url) -> Result<url::Url, DescriptorError> {
@@ -1145,8 +1162,8 @@ fn decode_inline(encoded: &str) -> Result<AccountDescriptor, DescriptorError> {
 
 /// The link another device or person opens: `descriptor=` when keeper knows
 /// where the descriptor is served, else the whole descriptor inline; and the
-/// agents server this device uses, if any. A keeper from before 0.14.5 reads
-/// past that one.
+/// agents server this device uses, if a link may name it. A keeper from before
+/// 0.14.5 reads past that one.
 pub fn setup_link(
     d: &AccountDescriptor,
     source: Option<&url::Url>,
@@ -1161,7 +1178,7 @@ pub fn setup_link(
             &URL_SAFE_NO_PAD.encode(serde_json::to_vec(d).unwrap_or_default()),
         ),
     };
-    if let Some(agents) = agents {
+    if let Some(agents) = agents.filter(|agents| agents.may_come_by_link()) {
         query.append_pair(AGENTS, agents.as_str());
     }
     format!("keeper://setup?{}", query.finish())
@@ -1918,21 +1935,43 @@ mod tests {
             .expect("an address");
         for source in [None, Some(&source)] {
             let link = setup_link(&d, source, Some(&agents));
-            assert_eq!(setup_agents_server(&link), Some(agents.clone()), "{link}");
+            assert_eq!(
+                setup_agents_server(&link),
+                LinkedServer::Named(agents.clone()),
+                "{link}"
+            );
             let without = setup_link(&d, source, None);
-            assert_eq!(setup_agents_server(&without), None, "{without}");
+            assert_eq!(
+                setup_agents_server(&without),
+                LinkedServer::Unnamed,
+                "{without}"
+            );
             assert_eq!(parse_setup_input(&link), parse_setup_input(&without));
         }
-        for none in [
+        for unnamed in [
             "https://id.acme.dev/a.json?agents=https%3A%2F%2Fx.dev",
+            "keeper://setup?d=e30",
             "keeper://setup?d=e30&agents=",
-            "keeper://setup?d=e30&agents=ftp%3A%2F%2Fx.dev",
-            "keeper://setup?d=e30&agents=https%3A%2F%2Fme%3Apw%40x.dev",
             "keeper://agents/pair?agents=https%3A%2F%2Fx.dev",
             "not a link",
         ] {
-            assert_eq!(setup_agents_server(none), None, "{none}");
+            let read = setup_agents_server(unnamed);
+            assert_eq!(read, LinkedServer::Unnamed, "{unnamed}");
         }
+        for unusable in [
+            "keeper://setup?d=e30&agents=x.dev",
+            "keeper://setup?d=e30&agents=ftp%3A%2F%2Fx.dev",
+            "keeper://setup?d=e30&agents=http%3A%2F%2Fx.dev",
+            "keeper://setup?d=e30&agents=http%3A%2F%2F192.168.1.5",
+            "keeper://setup?d=e30&agents=https%3A%2F%2Fme%3Apw%40x.dev",
+        ] {
+            let read = setup_agents_server(unusable);
+            assert_eq!(read, LinkedServer::Unusable, "{unusable}");
+        }
+        // A server in the house, over plain http: this device uses it, no link says it.
+        let at_home = ServerUrl::parse("http://192.168.1.5:8790").expect("parses");
+        let link = setup_link(&d, None, at_home.as_ref());
+        assert_eq!(link, setup_link(&d, None, None));
     }
 
     #[test]
