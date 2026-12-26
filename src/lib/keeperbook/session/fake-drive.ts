@@ -491,6 +491,9 @@ export class FakeDrive {
     const id = String(input.entry ?? input.entry_id ?? "");
     switch (operation) {
       case "files.get":
+        if (this.offline && this.files.has(id) && !this.copy.has(id)) {
+          throw refusal("UNAVAILABLE", "offline");
+        }
         return { entry: this.entry(this.need(id)), file: "/cache", fetched: false };
       case "files.drives":
         return { drives: [{ name: this.name, root_id: "root" }] };
@@ -948,7 +951,10 @@ export class FakeDrive {
       get: async (_domain, id) => {
         if (!this.held) throw refusal("NOT_FOUND", "not_held");
         this.need(id);
-        if (this.offline && !this.copy.has(id)) throw refusal("UNAVAILABLE", "offline");
+        // The shell's own refusal: words, and no reason a page could go by.
+        if (this.offline && !this.copy.has(id)) {
+          throw { code: "internal", message: "sha256:0 is not cached", accountId: null };
+        }
       },
       text: async (_domain, id, contentId) => {
         if (contentId === undefined) return { text: this.known(id).text };

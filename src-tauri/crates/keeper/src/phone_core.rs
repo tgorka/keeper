@@ -27,7 +27,7 @@ impl keeper_daemon::Phone for PhonePorts {
     fn open_files(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
         or_from_here(
             crate::files_readonly_ipc::open(hq, domain, true),
-            hq.removed(),
+            hq.domain_here(domain).is_none(),
             || crate::files_readonly_ipc::open_here(hq, domain),
         )
     }
@@ -35,15 +35,16 @@ impl keeper_daemon::Phone for PhonePorts {
 
 /// `linked`, or the domain as it lies on this device while its server was not reached since the
 /// start: a tablet is opened on a train. What is on the device reads, and a put waits in the
-/// queue. A server that no longer knows this device is no absence, and gets no copy read.
+/// queue. A server whose last word was no (it knows this device no longer, or the person left the
+/// domain) is no absence, and gets no copy read.
 #[cfg_attr(desktop, allow(dead_code))]
 fn or_from_here<T>(
     linked: Result<T, String>,
-    removed: bool,
+    refused: bool,
     here: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     match linked {
-        Err(error) if !removed => here().map_err(|_| error),
+        Err(error) if !refused => here().map_err(|_| error),
         linked => linked,
     }
 }
@@ -116,7 +117,7 @@ mod tests {
         assert_eq!(
             or_from_here(away(), true, || Ok("here")),
             Err("not linked".to_owned()),
-            "a removed device reads no copy"
+            "a removed device reads no copy, and nobody one of a domain they left"
         );
         assert_eq!(
             or_from_here(away(), false, || Err("nothing here".to_owned())),

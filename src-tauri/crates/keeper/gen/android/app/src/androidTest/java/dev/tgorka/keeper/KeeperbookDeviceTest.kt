@@ -71,6 +71,8 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
     until("a second activity") { made.size == 2 && front === made[1] }
     assertEquals(Intent.ACTION_MAIN, made[1].intent.action)
     assertEquals(null, made[1].intent.data)
+    page()
+    assertTrue("keeper goes on", ask("dnd_get_global", "{}") in listOf("true", "false"))
   }
 
   @Test
@@ -188,6 +190,8 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
         cover.addEventListener(type, (e) => seen.push([type, e.pointerType, e.buttons].join()));
       """
     )
+    // Until it is on the screen the browser knows nothing of its `touch-action`, and scrolls.
+    painted()
     // Should the page hear nothing, this says how far the events came.
     val came = StringBuilder()
     val window = front!!.window

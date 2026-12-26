@@ -98,6 +98,8 @@ export interface Shelf {
   open(page: PageEntry): Promise<PageSession>;
   /** Something on the shelf changed: read again. */
   subscribe(listener: () => void): () => void;
+  /** Tells whether the drive's server is within reach, where that is known, and again whenever it may have changed. */
+  watchLink?(place: ShelfPlace, told: (connected: boolean) => void): () => void;
 }
 
 /** Thrown by the shelf's acts. */

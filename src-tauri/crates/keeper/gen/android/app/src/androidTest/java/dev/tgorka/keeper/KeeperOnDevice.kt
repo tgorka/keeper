@@ -182,6 +182,20 @@ abstract class KeeperOnDevice {
     }
   }
 
+  /** Until the page has drawn what it holds now. */
+  protected fun painted() {
+    js("window.drawn = 0; requestAnimationFrame(() => requestAnimationFrame(() => { drawn = 1 }))")
+    until("a drawn page") { js("window.drawn") == "1" }
+    SystemClock.sleep(100)
+  }
+
+  /** One of Android's own commands, as `adb shell` has them; what it said. */
+  protected fun shell(command: String): String =
+    android.os.ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(command)
+      )
+      .use { it.readBytes().decodeToString().trim() }
+
   /** Waits long, and writes down how long it was. */
   protected fun timed(what: String, holds: () -> Boolean) {
     val began = SystemClock.uptimeMillis()

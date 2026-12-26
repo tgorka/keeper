@@ -544,14 +544,17 @@ panic = "abort"
 # tools/tao/NOTICE. Retire it when upstream has both: delete this table and the
 # directory.
 #
-# Two vendored copies more (decision D-39). Each directory's VENDORED.md holds the
+# Three vendored copies more (decision D-39). Each directory's VENDORED.md holds the
 # exact diff and the condition that retires it.
 #
 # syncular-client 0.97.0 with one type annotation that keeper's graph needs (story
 # 115.6), and matrix-sdk-ui 0.20.1, whose room list asks the server for every room's
 # bridge state too (companion E05 S6): upstream names the state it asks for in a
-# constant and lets nobody add to it.
+# constant and lets nobody add to it. And wry 0.55.1 with a queue without a bound to
+# Android's main thread, which otherwise waits for itself for good when Android makes
+# the window again (Keeperbook 4.2).
 [patch.crates-io]
 tao = { path = "../tools/tao" }
 matrix-sdk-ui = { path = "../tools/matrix-sdk-ui" }
 syncular-client = { path = "../tools/syncular-client" }
+wry = { path = "../tools/wry" }
