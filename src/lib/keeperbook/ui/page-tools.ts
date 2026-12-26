@@ -1,4 +1,5 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { isPenOnly, onPenOnly, setPenOnly } from "@/lib/pen-only";
 import { isPhone } from "@/lib/stores/platform";
 import type { PenPreset, ToolId, ToolState } from "../tools";
 import {
@@ -23,6 +24,11 @@ export interface PageToolsState {
   /** A finger draws, or does nothing at all: one switches the other off. */
   setFingerDraws(on: boolean): void;
   setPenOnly(on: boolean): void;
+  /**
+   * The preferences are `account`'s from now on, and "Pen only" is taken over as it is set elsewhere, until the returned function is
+   * called.
+   */
+  follow(account: string): () => void;
 }
 
 export type PageTools = StoreApi<PageToolsState>;
@@ -31,7 +37,8 @@ export type PageTools = StoreApi<PageToolsState>;
  * The tools of one open page. A page always opens with the pen in hand. On a phone the finger is that
  * pen, until a real one is seen (the page switches it off then) or "Pen only" was left on.
  */
-export function createPageTools(account: string): PageTools {
+export function createPageTools(whose: string): PageTools {
+  let account = whose;
   const kept = readPreferences(account);
   /** A phone's finger is its pen, until a real one came or the person switched it off. */
   let fingerIsPen = isPhone();
@@ -44,6 +51,15 @@ export function createPageTools(account: string): PageTools {
     const choose = (tool: ToolId) => {
       const { tool: present } = get();
       if (tool !== present) set({ tool, before: present });
+    };
+    const takePenOnly = (penOnly: boolean) => {
+      set({
+        fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen),
+        preferences: { ...get().preferences, penOnly },
+      });
+      // The rail has no "Move page" any more, and a finger moves the page again.
+      const { tool, before } = get();
+      if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
     };
     return {
       tool: "pen",
@@ -67,11 +83,20 @@ export function createPageTools(account: string): PageTools {
         if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
       },
       setPenOnly: (penOnly) => {
-        set({ fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen) });
-        prefer({ penOnly });
-        // The rail has no "Move page" any more, and a finger moves the page again.
-        const { tool, before } = get();
-        if (!penOnly && tool === "hand") choose(before === "hand" ? "pen" : before);
+        setPenOnly(penOnly, account);
+        takePenOnly(penOnly);
+      },
+      follow: (now) => {
+        if (now !== account) {
+          account = now;
+          set({ preferences: { ...readPreferences(now), penOnly: get().preferences.penOnly } });
+        }
+        const look = () => {
+          const penOnly = isPenOnly(account);
+          if (penOnly !== get().preferences.penOnly) takePenOnly(penOnly);
+        };
+        look();
+        return onPenOnly(look);
       },
     };
   });
