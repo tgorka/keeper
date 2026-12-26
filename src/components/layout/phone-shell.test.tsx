@@ -20,7 +20,7 @@ import { favoritesRoomsStore } from "@/lib/stores/favorites-rooms";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { pinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { platformStore } from "@/lib/stores/platform";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 import { accountVm } from "@/test/account-fixture";
@@ -1813,6 +1813,21 @@ describe("PhoneShell on an Android tablet", () => {
     render(<Phone />);
     expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
     expect(screen.queryByText(TABLET_NO_ROOM_SENTENCE)).toBeNull();
+  });
+
+  it("gives the river map the whole screen on its side, and keeps its bar upright", () => {
+    const viewport = mockViewportWidth(1280, { height: 800 });
+    onDevice(true);
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    const back = () => within(stackLevel(1)).queryByRole("button", { name: "Back to Inbox" });
+    expect(back()).toBeNull();
+    // The way back by the edge stays, and Escape.
+    expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
+    act(() => viewport.resize(800, 1280));
+    expect(back()).not.toBeNull();
+    fireEvent.keyDown(stackLevel(1), { key: "Escape" });
+    expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
   it("on its side, keeps the rooms list live beside the open room and offers the dock", async () => {

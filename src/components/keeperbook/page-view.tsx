@@ -43,7 +43,15 @@ export function PageView(props: PageViewProps) {
   );
   if (location === null) {
     const { session } = props as { session: PageSession };
-    return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;
+    return (
+      <Page
+        session={session}
+        location={null}
+        onBack={props.onBack}
+        onOpen={setOther}
+        shown={props.shown}
+      />
+    );
   }
   if (opening.kind === "open") {
     return (

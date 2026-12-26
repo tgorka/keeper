@@ -156,7 +156,17 @@ export interface TalkPort {
   dictates(): boolean;
 }
 
+/** What the shell draws over the map's corner, under the breadcrumb. */
+export interface MapCornerProps {
+  /** The folder the person stands on, in each drive that has it; none for all drives together. */
+  at: readonly { server: string; domain: string; node: string }[];
+  /** Say on the map why something did not go through. */
+  onRefuse(sentence: string): void;
+}
+
 export interface JourneyShell {
+  /** Given where the map has the whole screen and no bar beside it: a tablet held sideways. */
+  Corner?: ComponentType<MapCornerProps>;
   /**
    * Whether anything may be changed from the map; `true` where nothing is said. `false` on a phone and a
    * tablet, whose graph module binds its reads alone (D-116). Asked through `lib/viewers/may-change.ts`.

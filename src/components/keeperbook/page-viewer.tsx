@@ -87,6 +87,6 @@ export default function PageViewer({ file }: ViewerProps) {
         <PageView location={found.place} readOnly={file.writeRefusal !== null} shown={!mayChange} />
       );
     case "still":
-      return <PageView session={found.session} />;
+      return <PageView session={found.session} shown />;
   }
 }

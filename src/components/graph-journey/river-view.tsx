@@ -4375,6 +4375,15 @@ export default function RiverView({
                   <span>Options</span>
                 </button>
               </div>
+              {shell?.Corner !== undefined && (
+                <shell.Corner
+                  at={(current === null || (atlas?.several && atlas.isRoot(current.node.id))
+                    ? []
+                    : (atlas?.placesOf(current.node.id) ?? [])
+                  ).map(({ drive: { server, domain }, id: node }) => ({ server, domain, node }))}
+                  onRefuse={setRefusal}
+                />
+              )}
               {status === "no-domain" && (
                 <Absent sentence="No drive is on this device." settings={!detached} />
               )}
