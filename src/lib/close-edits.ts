@@ -1,7 +1,7 @@
 /** Per webview. Only counts and the quit question's fixed categories leave it. */
 import { useLayoutEffect, useRef } from "react";
 import type { Unsaved } from "@/lib/kept-drafts";
-import { isUntouched } from "@/lib/kept-texts";
+import { followTexts, isUntouched } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
 export type EditKind =
@@ -117,8 +117,11 @@ export function editCounts() {
 export function followEdits(listener: () => void) {
   listeners.add(listener);
   const stop = leafDraftsStore.subscribe(listener);
+  // Also a text that is in no store here: one that came late, or that was let go of.
+  const stopTexts = followTexts(listener);
   return () => {
     stop();
+    stopTexts();
     listeners.delete(listener);
   };
 }

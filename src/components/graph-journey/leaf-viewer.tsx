@@ -75,7 +75,7 @@ import {
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
-import { draftOfNow, keptTextsStore, type Turn, turnOf } from "@/lib/kept-texts";
+import { type HeldFile, holdFile, keptTextsStore } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -126,6 +126,9 @@ export const RESTORED_UNDER_EDIT =
 /** Over unsaved text that came back to a file someone else changed meanwhile (INV-3). */
 export const CHANGED_MEANWHILE =
   "This file changed while you were away. Here is your unsaved text, not the file's: save again to replace the file, or reload to see the newer version.";
+/** The person typed on while a save ran that was to be the last thing here: nothing goes on over that. */
+export const TYPED_MEANWHILE =
+  "Saved, and you typed more meanwhile. That is not saved yet, so the file stays open.";
 /** Over unsaved text when the open file changed on disk or by an agent (story 1.5, C1-REQ-18). */
 export const CHANGED_ON_DISK =
   "This file changed while you have unsaved edits. Your edits are still here.";
@@ -852,16 +855,14 @@ export function LeafViewer({
   const refreshingRef = useRef(false);
   const loadGenRef = useRef(0);
   const dirtyRef = useRef(false);
-  /** The person wrote here since it was last kept: what others write in a live file is not theirs to save. */
-  const wroteRef = useRef(false);
+  /** The text of the file as this viewer has it: all that is said of it is said to this (`kept-texts.ts`). */
+  const heldRef = useRef<HeldFile | null>(null);
   const draftRef = useRef("");
   const savedTextRef = useRef("");
   const baseTextRef = useRef("");
   const overChangedRef = useRef(false);
-  const openedEntryRef = useRef<string | null>(null);
   const shownRef = useRef<Shown>(shown);
   shownRef.current = shown;
-  const nameRef = useRef(node.title);
   const nodeRef = useRef(node);
   nodeRef.current = node;
   const onFileResolvedRef = useRef(onFileResolved);
@@ -881,24 +882,6 @@ export function LeafViewer({
         ? recreatedRef.current.id
         : nodeRef.current.id,
     [],
-  );
-
-  /** What is typed here is of the turn it began in, however late it is said (`kept-texts.ts`). */
-  const turnRef = useRef<Turn | null>(null);
-  const keepDraft = useCallback(
-    (entryId: string, text: string, baseText: string) => {
-      leafDraftsStore.getState().setDraft({
-        domain: domain.domain,
-        entryId,
-        nodeId: nodeId(),
-        name: nameRef.current,
-        draft: text,
-        baseText,
-        others: !wroteRef.current,
-        turn: turnOf(turnRef),
-      });
-    },
-    [domain.domain, nodeId],
   );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset display name override when opening a different node.
@@ -947,7 +930,6 @@ export function LeafViewer({
   useEffect(() => {
     let live = true;
     loadGenRef.current += 1;
-    wroteRef.current = false;
     setShown({ kind: "loading", phase: "resolving" });
     setSaveMessage(null);
     setSaveError(null);
@@ -964,14 +946,14 @@ export function LeafViewer({
         const before = restoredOverRef.current;
         restoredOverRef.current = null;
         if (next.kind === "text") {
-          openedEntryRef.current = next.entryId;
           onFileResolvedRef.current?.({ entryId: next.entryId, fileName: next.file.name });
-          const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
+          const held = holdFile(domain.domain, next.entryId, nodeId(), next.file.name);
+          heldRef.current = held;
+          const keptComments = held.comments;
           setComments(keptComments);
           if (keptComments.length > 0) setCommentsOpen(true);
-          const kept = standalone ? null : draftOfNow(domain.domain, next.entryId);
+          const kept = held.draft;
           if (kept !== null && kept.draft !== next.text) {
-            wroteRef.current = kept.others !== true;
             baseTextRef.current = kept.baseText;
             overChangedRef.current = kept.baseText !== next.text;
             draftRef.current = kept.draft;
@@ -980,9 +962,7 @@ export function LeafViewer({
             setSavedText(next.text);
             if (overChangedRef.current) setSaveError(CHANGED_MEANWHILE);
           } else {
-            if (kept !== null) {
-              leafDraftsStore.getState().clearDraft(domain.domain, next.entryId);
-            }
+            held.saved(next.text);
             baseTextRef.current = next.text;
             overChangedRef.current = false;
             draftRef.current = next.text;
@@ -997,7 +977,7 @@ export function LeafViewer({
             }, logLeafFailure);
           }
         } else {
-          openedEntryRef.current = "entryId" in next ? next.entryId : null;
+          heldRef.current = null;
           onFileResolvedRef.current?.({
             entryId: "entryId" in next ? next.entryId : null,
             fileName: "file" in next ? next.file.name : undefined,
@@ -1088,7 +1068,7 @@ export function LeafViewer({
       if (nextText === savedTextRef.current) return;
 
       if (entryId !== current.entryId) {
-        openedEntryRef.current = entryId;
+        heldRef.current?.moved(entryId, nodeId());
         setShown((prev) => (prev.kind === "text" ? { ...prev, entryId } : prev));
       }
 
@@ -1101,6 +1081,7 @@ export function LeafViewer({
         return;
       }
 
+      heldRef.current?.saved(nextText);
       savedTextRef.current = nextText;
       baseTextRef.current = nextText;
       overChangedRef.current = false;
@@ -1159,6 +1140,8 @@ export function LeafViewer({
       return;
     }
     let cancelled = false;
+    // Whatever comes late is said of this text, and not of the one that is open by then.
+    const held = heldRef.current;
     const target = { server: domain.server, domain: domain.domain };
     const callRaw = client.call as (op: string, input: unknown) => Promise<unknown>;
     const unsaved =
@@ -1225,14 +1208,7 @@ export function LeafViewer({
             // Keep passage comment line anchors aligned across remote edits (Finding 1).
             setComments((prev) => {
               const next = collabMod.remapPassageComments(prev, prevText, change);
-              if (next !== prev && openedEntryRef.current !== null) {
-                leafDraftsStore.getState().setComments({
-                  domain: domain.domain,
-                  entryId: openedEntryRef.current,
-                  nodeId: nodeId(),
-                  items: next,
-                });
-              }
+              if (next !== prev && held !== null) held.comments = next;
               return next;
             });
           },
@@ -1275,9 +1251,7 @@ export function LeafViewer({
       if (s !== null) {
         void s.flushNow();
       }
-      if (!standalone && localText !== savedTextRef.current) {
-        keepDraft(textEntryId, localText, savedTextRef.current);
-      }
+      if (localText !== savedTextRef.current) held?.write(localText, savedTextRef.current);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") persistAndFlush();
@@ -1297,9 +1271,7 @@ export function LeafViewer({
       const fallbackSaved = savedTextRef.current;
       if (activeSession !== null) {
         const persistDraft = (text: string, savedBase: string) => {
-          if (!standalone && text !== savedBase) {
-            keepDraft(textEntryId, text, savedBase);
-          }
+          if (text !== savedBase) held?.write(text, savedBase);
         };
         void activeSession
           .leave(true, fallbackSaved)
@@ -1317,7 +1289,7 @@ export function LeafViewer({
           });
       }
     };
-  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange, nodeId, keepDraft]);
+  }, [client, domain.server, domain.domain, textEntryId, standalone, mayChange]);
 
   const liveActive = liveState?.active === true;
   // Readers watch live read-only; editors whose role was removed (roleLost) MAY keep editing
@@ -1333,7 +1305,7 @@ export function LeafViewer({
       ...bridge,
       // Told of what is written here alone; the editor's `onChange` hears of everybody's.
       onEditChange: (change) => {
-        wroteRef.current = true;
+        if (heldRef.current !== null) heldRef.current.wrote = true;
         bridge.onEditChange(change);
       },
     };
@@ -1397,22 +1369,13 @@ export function LeafViewer({
     [frame],
   );
 
-  // A window of the file's own reads no kept draft, and tells of its text all the same: keeper keeps it when the
-  // system ends it (`kept-texts.ts`).
-  useEffect(() => {
-    if (!standalone || textEntryId === null) return;
-    if (!dirty) return leafDraftsStore.getState().clearDraft(domain.domain, textEntryId);
-    keepDraft(textEntryId, draft, baseTextRef.current);
-  }, [standalone, textEntryId, dirty, draft, domain.domain, keepDraft]);
-
   /** Whether an earlier run kept a text that is in no editor: of this file or another. */
   const offered = useStore(keptTextsStore, ({ offers }) => offers.length > 0);
   /** The person goes on with it here; `false` where they wrote here meanwhile, or went to another file. */
-  const goOnWith = (kept: KeptTextVm, turn: Turn): boolean => {
-    if (dirtyRef.current || openedEntryRef.current !== kept.entryId) return false;
+  const goOnWith = (kept: KeptTextVm): boolean => {
+    if (dirtyRef.current || heldRef.current?.entryId !== kept.entryId) return false;
     // The person said so: from here on it is their draft, as if they had typed it.
-    wroteRef.current = true;
-    turnRef.current = turn;
+    if (!heldRef.current.putBack(kept)) return false;
     draftRef.current = kept.text;
     setDraft(kept.text);
     return true;
@@ -1459,7 +1422,7 @@ export function LeafViewer({
     if (leaving === null || saving) return;
     setLeaving(null);
     // Only read while others wrote in it live: their words go on there, and the draft keeps them too.
-    const theirs = liveActive && !wroteRef.current;
+    const theirs = liveActive && heldRef.current?.wrote !== true;
     if (dirty && !theirs) setPendingNav({ kind: "leave", answer: leaving.answer });
     else leaving.answer(true);
   }, [leaving, saving, dirty, liveActive, setPendingNav]);
@@ -1478,7 +1441,6 @@ export function LeafViewer({
       ? shown.file.name
       : node.title;
   const name = displayNameOverride ?? baseName;
-  nameRef.current = name;
 
   useEffect(() => {
     onResolvedName?.(name);
@@ -1486,7 +1448,14 @@ export function LeafViewer({
 
   const save = useCallback(
     async (nextText: string): Promise<boolean> => {
-      if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      const held = heldRef.current;
+      if (shown.kind !== "text" || held === null || !savable || savingRef.current) return false;
+      /** Whether the file has all that stands here. The person may go on typing while it is saved. */
+      const isAll = (text: string) => {
+        if (draftRef.current === text) return true;
+        if (navRef.current !== null) setSaveError(TYPED_MEANWHILE);
+        return false;
+      };
       // While a file is live, Save checkpoints through `files.live_checkpoint` (`files.put`),
       // never creating a conflict copy (story 6.6, C6-REQ-15).
       if (liveSessionRef.current !== null && liveStateRef.current?.active) {
@@ -1503,21 +1472,16 @@ export function LeafViewer({
           savedTextRef.current = res.text;
           // Preserve any letters typed while `checkpoint()` was in flight (Finding 3)!
           draftRef.current = res.viewText;
-          wroteRef.current = res.viewText !== res.text;
+          if (held.wrote || res.viewText !== res.text) held.write(res.viewText, res.text);
+          held.saved(res.text);
+          held.wrote = res.viewText !== res.text;
           overChangedRef.current = false;
           setDiskConflict(null);
           setSavedText(res.text);
           setDraft(res.viewText);
-          if (!standalone) {
-            if (res.viewText === res.text) {
-              leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
-            } else {
-              keepDraft(shown.entryId, res.viewText, res.text);
-            }
-          }
           setSaveMessage(res.mergedOutside ? "Saved and merged outside changes." : "Saved.");
           if (edited !== null) await saved(edited, res.text);
-          return true;
+          return isAll(res.text);
         } catch (error: unknown) {
           if (loadGenRef.current !== gen) return false;
           logLeafFailure(error);
@@ -1543,14 +1507,14 @@ export function LeafViewer({
           nodeId: nodeId(),
           before: savedText,
         });
+        // Said of the text that was saved, whoever is here and whatever is open by now.
+        if (!res.conflictCopy) held.saved(nextText);
+        if (res.recreated && res.entryId !== shown.entryId) {
+          held.moved(res.entryId, res.nodeId ?? held.nodeId);
+        }
         if (loadGenRef.current !== gen) return false;
         if (res.recreated && res.entryId !== shown.entryId) {
           if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
-          leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
-          leafDraftsStore
-            .getState()
-            .moveComments(domain.domain, shown.entryId, res.entryId, nodeId());
-          openedEntryRef.current = res.entryId;
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
         if (res.conflictCopy) {
@@ -1562,23 +1526,18 @@ export function LeafViewer({
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         baseTextRef.current = nextText;
         savedTextRef.current = nextText;
-        wroteRef.current = draftRef.current !== nextText;
+        held.wrote = draftRef.current !== nextText;
+        // What was typed meanwhile is unsaved over the file as it is now.
+        if (held.wrote) held.write(draftRef.current, nextText);
         overChangedRef.current = false;
         setDiskConflict(null);
         setSavedText(nextText);
-        if (!standalone) {
-          if (draftRef.current === nextText) {
-            leafDraftsStore.getState().clearDraft(domain.domain, res.entryId);
-          } else {
-            keepDraft(res.entryId, draftRef.current, nextText);
-          }
-        }
         setSaveMessage(res.sentence);
         if (res.notice !== undefined) setSaveError(res.notice);
         // The one place here a document is published: the person's Save wrote the file. A
         // proposal wrote nothing yet, and accepting it later publishes nothing either.
         if (edited !== null && res.outcome !== "proposed") await saved(edited, nextText);
-        return true;
+        return isAll(nextText);
       } catch (error: unknown) {
         if (loadGenRef.current !== gen) return false;
         logLeafFailure(error);
@@ -1589,14 +1548,11 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId, keepDraft, standalone],
+    [client, domain, shown, savable, savedText, edited, saved, nodeId],
   );
 
   const runNav = useCallback(
     (nav: PendingNav) => {
-      if (openedEntryRef.current !== null && (dirtyRef.current || nav.kind === "reload")) {
-        leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
-      }
       overChangedRef.current = false;
       dirtyRef.current = false;
       if (navRef.current === nav) navRef.current = null;
@@ -1618,7 +1574,7 @@ export function LeafViewer({
         onKeeperLink?.(nav.link);
       }
     },
-    [domain.domain, onClose, onJump, onKeeperLink, onOpenInWindow, standalone, shut, setPendingNav],
+    [onClose, onJump, onKeeperLink, onOpenInWindow, standalone, shut, setPendingNav],
   );
 
   const guardNav = useCallback(
@@ -1648,18 +1604,11 @@ export function LeafViewer({
     (updater: (prev: readonly PassageComment[]) => readonly PassageComment[]) => {
       setComments((prev) => {
         const next = updater(prev);
-        if (openedEntryRef.current !== null) {
-          leafDraftsStore.getState().setComments({
-            domain: domain.domain,
-            entryId: openedEntryRef.current,
-            nodeId: nodeId(),
-            items: next,
-          });
-        }
+        if (heldRef.current !== null) heldRef.current.comments = next;
         return next;
       });
     },
-    [domain.domain, nodeId],
+    [],
   );
 
   const putCommentsInChat = useCallback<PutCommentsInChat>(
@@ -2232,7 +2181,10 @@ export function LeafViewer({
             type="button"
             className="journey-viewer-button"
             disabled={saving}
-            onClick={() => runNav(pendingNav)}
+            onClick={() => {
+              heldRef.current?.discard();
+              runNav(pendingNav);
+            }}
           >
             Discard
           </button>
@@ -2298,9 +2250,7 @@ export function LeafViewer({
                 className="journey-viewer-button"
                 onClick={() => {
                   const newer = diskConflict.text;
-                  if (!standalone && openedEntryRef.current !== null) {
-                    leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
-                  }
+                  heldRef.current?.discard();
                   savedTextRef.current = newer;
                   baseTextRef.current = newer;
                   overChangedRef.current = false;
@@ -2399,7 +2349,8 @@ export function LeafViewer({
                 live={liveBridge}
                 liveReadOnly={liveReadOnly}
                 onChange={(next) => {
-                  if (liveBridge === null) wroteRef.current = true;
+                  const held = heldRef.current;
+                  if (liveBridge === null && held !== null) held.wrote = true;
                   draftRef.current = next;
                   setDraft(next);
                   setSaveMessage(null);
@@ -2410,13 +2361,9 @@ export function LeafViewer({
                         ? CHANGED_MEANWHILE
                         : null,
                   );
-                  if (!standalone && shown.kind === "text") {
-                    if (next !== savedText) {
-                      keepDraft(shown.entryId, next, baseTextRef.current);
-                    } else if (!overChangedRef.current) {
-                      leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
-                    }
-                  }
+                  // Typed back to what the file has, there is nothing of it to keep.
+                  if (next !== savedText) held?.write(next, baseTextRef.current);
+                  else if (!overChangedRef.current) held?.discard();
                 }}
                 onSave={async (next) => {
                   await save(next);
@@ -2480,10 +2427,8 @@ export function LeafViewer({
               const nextExt = extensionOf(outcome.name);
               if (!outcome.proposed) {
                 setDisplayNameOverride(outcome.name);
-                if (!standalone && openedEntryRef.current !== null) {
-                  leafDraftsStore
-                    .getState()
-                    .renameDraft(domain.domain, openedEntryRef.current, outcome.name);
+                heldRef.current?.renamed(outcome.name);
+                if (!standalone) {
                   leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
                 }
                 setSaveMessage(`Renamed to “${outcome.name}”.`);
@@ -2501,11 +2446,12 @@ export function LeafViewer({
               if (outcome.proposed) {
                 setSaveMessage("Delete saved as a proposal awaiting review.");
               } else {
-                if (!standalone && openedEntryRef.current !== null) {
-                  leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
-                  leafDraftsStore.getState().clearComments(domain.domain, openedEntryRef.current);
-                  leafDraftsStore.getState().setOpenLeaf(null);
+                const held = heldRef.current;
+                if (held !== null) {
+                  held.discard();
+                  held.comments = [];
                 }
+                leafDraftsStore.getState().setOpenLeaf(null);
                 dirtyRef.current = false;
                 onClose();
               }

@@ -5,6 +5,10 @@
  * One report is under way at a time, so none overtakes another. A file that joins or leaves is told at
  * once; words are told after a pause in the typing, and while it goes on without one every
  * {@link WORDS_AT_LEAST_MS}. What the disk does not take is said to the person and tried again.
+ *
+ * No answer is waited for longer than {@link ANSWERED_WITHIN_MS}: one that never comes holds up nothing
+ * that is typed after it. What it was asked with is sent again, by the same id and version, which Rust
+ * takes twice as it takes it once.
  */
 import { toast } from "sonner";
 import { editCounts, followEdits } from "@/lib/close-edits";
@@ -34,6 +38,7 @@ import {
 
 export const WORDS_AFTER_MS = 400;
 export const WORDS_AT_LEAST_MS = 1_500;
+export const ANSWERED_WITHIN_MS = 5_000;
 const AGAIN_MS = 250;
 const AGAIN_LATER_MS = 5_000;
 /** How long the last turn has to write what waits, before its editors go down. */
@@ -42,9 +47,31 @@ const KEPT_TOAST = "kept-text";
 const UNREAD_TOAST = "kept-text-unread";
 const STRANGERS_TOAST = "kept-text-strangers";
 
-type Counts = ReturnType<typeof editCounts>;
+/** What a page holds, in one turn: another turn's counts are other ones, whatever they are. */
+type Counts = ReturnType<typeof editCounts> & { turn: Turn };
+const countsNow = (): Counts => ({ ...editCounts(), turn: turnNow() });
 const same = (a: Counts | null, b: Counts) =>
-  a !== null && a.files === b.files && a.drafts === b.drafts && a.kinds.join() === b.kinds.join();
+  a !== null &&
+  a.turn === b.turn &&
+  a.files === b.files &&
+  a.drafts === b.drafts &&
+  a.kinds.join() === b.kinds.join();
+
+/** `answer`, or a failure once it is not there in time. */
+function inTime<T>(answer: Promise<T>): Promise<T> {
+  let late: ReturnType<typeof setTimeout>;
+  const over = new Promise<never>((_, fail) => {
+    late = setTimeout(
+      () =>
+        fail({
+          message:
+            "keeper cannot keep your unsaved text on this computer: the disk does not answer. Save the file, or copy your text.",
+        }),
+      ANSWERED_WITHIN_MS,
+    );
+  });
+  return Promise.race([answer, over]).finally(() => clearTimeout(late));
+}
 
 export interface CloseReport {
   /** Everything there is to tell, told: settles once Rust has it, or could not take it. */
@@ -76,18 +103,34 @@ export function startCloseReport(): CloseReport {
     opening ??= (async () => {
       const asked = nextAnswer();
       try {
-        const answer = await windowEditsOpen((said) => {
+        const opens = windowEditsOpen((said) => {
           word(said).catch(logFailure("closeReport.word"));
         });
-        page ??= answer.page;
+        const answer = await inTime(opens).catch((error: unknown) => {
+          // The newest number Rust gave is the one it knows this page by, also where it comes late. What
+          // it said of the turn may be over by then, and is asked for anew.
+          opens.then((late) => {
+            numbered(late);
+            return look();
+          }, logFailure("closeReport.open"));
+          throw error;
+        });
+        numbered(answer);
         take(answer, asked);
-        return page;
+        return page ?? answer.page;
       } finally {
         // One that failed is not remembered: whoever needs the number next asks again.
         opening = null;
       }
     })();
     return opening;
+  };
+
+  const numbered = ({ page: given }: { page: number }) => {
+    if (page !== null && given <= page) return;
+    page = given;
+    // This number has said nothing yet, whatever was told under another.
+    last = null;
   };
 
   /** Answers may overtake each other. The one asked for last is how things are. */
@@ -97,9 +140,8 @@ export function startCloseReport(): CloseReport {
     return answers;
   };
   const take = (answer: OpenedEditsVm, asked: number) => {
-    if (stopped || asked !== answers) return;
-    // What was told of another turn Rust has forgotten: it hears the counts again, whatever they are.
-    if (answer.turn !== keptTextsStore.getState().turn) last = null;
+    // Turns only grow: one of an earlier turn was on its way when the next began.
+    if (stopped || asked !== answers || answer.turn < turnNow()) return;
     setOffers(answer);
     if (answer.strangers) strangers();
     else toast.dismiss(STRANGERS_TOAST);
@@ -109,30 +151,50 @@ export function startCloseReport(): CloseReport {
       return;
     }
     toast.error(answer.unread, { id: UNREAD_TOAST, duration: Number.POSITIVE_INFINITY });
-    again = setTimeout(() => {
-      look().catch(logFailure("closeReport.look"));
-    }, AGAIN_LATER_MS);
+    lookLater();
   };
+  const lookLater = (after = AGAIN_LATER_MS) => {
+    clearTimeout(again);
+    if (!stopped) again = setTimeout(look, after);
+  };
+  /** Ask what waits here; asked again until it is answered. */
   const look = async () => {
-    const of = await number();
-    const asked = nextAnswer();
-    const answer = await windowEditsLook(of);
-    if (answer.turn !== keptTextsStore.getState().turn) {
-      // The editors go down with this answer. What they still wait to write is written before, and told
-      // as their own turn's: a disk that hangs holds them no longer than this.
-      await Promise.race([
-        Promise.allSettled([writeAllNow().then(draftsWritten), tell()]).then(tell),
-        new Promise((done) => setTimeout(done, WRITTEN_WITHIN_MS)),
-      ]).catch(logFailure("closeReport.turn"));
+    try {
+      const of = await number();
+      const asked = nextAnswer();
+      const answer = await inTime(windowEditsLook(of));
+      await turnTo(answer.turn);
+      take(answer, asked);
+    } catch (error) {
+      logFailure("closeReport.look")(error);
+      lookLater();
     }
-    take(answer, asked);
-    await tell();
+    await tell().catch(logFailure("closeReport.tell"));
+  };
+
+  /**
+   * It is `turn` now. The last one's editors go down whatever becomes of any answer: whose turn it is, is
+   * known. What they still wait to write is written before, and told as their own turn's: a disk that hangs
+   * holds them no longer than this.
+   */
+  const turnTo = async (turn: Turn) => {
+    const { turn: before } = keptTextsStore.getState();
+    if (before === null || turn <= before) return;
+    await Promise.race([
+      Promise.allSettled([writeAllNow().then(draftsWritten), tell()]).then(tell),
+      new Promise((done) => setTimeout(done, WRITTEN_WITHIN_MS)),
+    ]).catch(logFailure("closeReport.turn"));
+    if (stopped || turn <= turnNow()) return;
+    setOffers({ turn, texts: [] });
   };
 
   const word = async (said: EditsWordVm) => {
     if (stopped) return;
-    if (said.kind === "look") return await look();
-    page ??= said.page;
+    if (said.kind === "look") {
+      await turnTo(said.turn);
+      return await look();
+    }
+    numbered(said);
     // Every write is waited for, and none hangs on another: keeper ends once this page has said that it is
     // done. Whether all of it was written Rust hears too, and a person who quits is asked where not.
     const [drafts] = await Promise.allSettled([writeAllNow().then(draftsWritten), tell()]);
@@ -142,31 +204,43 @@ export function startCloseReport(): CloseReport {
     await windowEditsTold(said.page, said.token, all);
   };
 
+  /** What was not taken is told once more: soon, and then now and again. */
+  const tellAgain = () => {
+    failures += 1;
+    clearTimeout(retry);
+    if (!stopped) retry = setTimeout(tellSoon, failures === 1 ? AGAIN_MS : AGAIN_LATER_MS);
+  };
+
   const one = async (page: number) => {
     lookAtTexts();
-    const counts = editCounts();
-    const turn = turnNow();
+    const counts = countsNow();
+    const { turn } = counts;
     const told = untold();
     if (!same(last, counts) && !told.some((of) => of.turn === turn)) {
-      told.push({ turn, texts: [], ended: [], refused: [] });
+      told.push({ turn, texts: [], ended: [], refused: [], loose: [] });
     }
+    // Whoever is here now first, and what is refused of one turn holds up no other's.
+    told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
+    let isAll = true;
     for (const of of told) {
       seq += 1;
       // Rust goes by the counts of the present turn alone.
       const report = { page, seq, ...counts, ...of };
       const anything = of.texts.length + of.ended.length + of.refused.length > 0;
       try {
-        await windowReportEdits(report);
+        await inTime(windowReportEdits(report));
       } catch (error) {
         logFailure("closeReport.report")(error);
-        failures += 1;
         if (anything) notKept(error);
-        if (!stopped) retry = setTimeout(tell, failures === 1 ? AGAIN_MS : AGAIN_LATER_MS);
-        return;
+        isAll = false;
+        continue;
       }
       if (of.turn === turn) last = counts;
       heard(of);
+      // They may be of whoever is here again, and are to be offered as they are now.
+      if (of.turn !== turn && of.texts.length > 0) lookLater(0);
     }
+    if (!isAll) return tellAgain();
     failures = 0;
     if (told.length > 0 && keptTextsStore.getState().failure !== null) {
       keptTextsStore.setState({ failure: null });
@@ -188,7 +262,7 @@ export function startCloseReport(): CloseReport {
         }
       } catch (error) {
         // Not even a number yet: what there is to tell waits here, and is tried again.
-        if (!stopped) retry = setTimeout(tellSoon, AGAIN_LATER_MS);
+        tellAgain();
         throw error;
       } finally {
         running = null;
@@ -213,7 +287,7 @@ export function startCloseReport(): CloseReport {
       scheduled = false;
       if (stopped) return;
       const changed = lookAtTexts();
-      if (changed === "files" || !same(last, editCounts())) {
+      if (changed === "files" || !same(last, countsNow())) {
         tellSoon();
         return;
       }
@@ -224,21 +298,18 @@ export function startCloseReport(): CloseReport {
     });
   });
 
-  // What the person discards of what waits is in no editor, and is told at once too.
-  const unfollowOffers = keptTextsStore.subscribe((now, before) => {
-    if (now.offers !== before.offers && untold().length > 0) tellSoon();
-  });
-
   return {
     tell,
-    claim: async ({ id, version }, turn) =>
-      await windowClaimText(await number(), turn, id, version),
+    claim: async ({ id, version }, turn) => {
+      // It may be one of this page's own that Rust has not heard of yet.
+      if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
+      return await inTime(windowClaimText(await number(), turn, id, version));
+    },
     unclaim: async ({ id }, turn) => await windowUnclaimText(await number(), turn, id),
     stop: () => {
       stopped = true;
       for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
       unfollow();
-      unfollowOffers();
     },
   };
 }

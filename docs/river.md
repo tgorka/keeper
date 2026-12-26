@@ -449,6 +449,13 @@ It comes with the press that opens a file (`OPEN_FILE` in `pressed.ts`); the map
 | the file's host (`leaf-viewer.tsx`) | reading, saving, live editing, versions, comments; what it says in the bar is `leaf-says.tsx` |
 | the viewer | the file, and nothing else |
 
+What the host says of unsaved text (kept, saved, discarded, moved, the comments beside it) it says to the one value it took with the file
+(`holdFile` in `src/lib/kept-texts.ts`), never by the file's name: `src/test/one-value.test.ts` holds it to that.
+
+A file's own window (`standalone-file-window.tsx`) loads almost all of its 30 KB (`check:journey-chunks`). Whoever has to put more into it
+begins with `drive-actions.ts`: the viewer needs its saving (`saveFileText`, `describeAnew`, `actionErrorSentence`) and gets with it what makes,
+renames and deletes files, `drive-inbox.ts` and `use-inspector.ts`, about 10 KB in all. Saving in a module of its own leaves that out.
+
 To let a viewer of the registry say more than its picture, take `fileFrame` from its props. The contract is
 `src/lib/viewers/file-frame.ts`, types alone; its comment says what the frame promises. Three things to hold to:
 

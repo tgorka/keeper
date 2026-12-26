@@ -175,7 +175,13 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
     () =>
       stub === null || outcome !== null || draft === committedBody.current
         ? null
-        : { key: draftKey(stub.sessionId), text: draft, base: base.current, device: true },
+        : {
+            key: draftKey(stub.sessionId),
+            kind: "note",
+            text: draft,
+            base: base.current,
+            device: true,
+          },
     true,
   );
 
@@ -210,7 +216,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
       const foreign = before !== null && before.sessionId !== resolved.sessionId;
       if (foreign && words.current !== committedBody.current) {
         const key = draftKey(before.sessionId);
-        keepDraft({ key, text: words.current, base: base.current, device: true });
+        keepDraft({ key, kind: "note", text: words.current, base: base.current, device: true });
       }
       const kept = takeDraft(draftKey(resolved.sessionId));
       if (foreign || !touched.current) {

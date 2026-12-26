@@ -94,6 +94,7 @@ const text = (more: Partial<KeptTextVm> = {}): KeptTextVm => ({
   name: "jetty.toml",
   text: MINE,
   baseText: FILE,
+  at: 0,
   ...more,
 });
 
@@ -130,7 +131,7 @@ const type = (insert: string) =>
   EditorView.findFromDOM(document.querySelector(".cm-content") as HTMLElement)?.dispatch({
     changes: { from: 0, insert },
   });
-const offer = () => screen.queryByRole("region", { name: "Your unsaved text of this file" });
+const offer = () => screen.queryByRole("region", { name: "Unsaved text of this file" });
 const button = (name: string) => screen.queryByRole("button", { name });
 
 beforeEach(() => {
@@ -157,8 +158,8 @@ it.each([
   await waitFor(() => expect(offer()).not.toBeNull());
   expect(editor()).toBe(FILE);
   expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
-  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
-  fireEvent.click(button("Go on with my text") as HTMLElement);
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   await waitFor(() => expect(editor()).toBe(MINE));
   expect(offer()).toBeNull();
   lookAtTexts();
@@ -179,9 +180,9 @@ it("never puts a text into a file that others write in live", async () => {
   await waitFor(() => expect(joined).toHaveLength(1));
   await waitFor(() => expect(offer()).toHaveTextContent("copy what you need"));
   expect(JSON.stringify(joined)).not.toContain("typed before the stop");
-  expect(button("Go on with my text")).toBeNull();
+  expect(button("Go on with the unsaved text")).toBeNull();
   expect(editor()).toBe(FILE);
-  fireEvent.click(button("Show my text") as HTMLElement);
+  fireEvent.click(button("Show the unsaved text") as HTMLElement);
   expect(offer()).toHaveTextContent("typed before the stop");
   expect(untold()).toEqual([]);
 });
@@ -190,14 +191,25 @@ it("shows a text beside a file that changed since, and lets it go in two steps",
   answer(ANA, [text({ baseText: "an older file" })]);
   await open(true);
   await waitFor(() => expect(offer()).toHaveTextContent("The file has changed since"));
-  expect(button("Go on with my text")).toBeNull();
-  fireEvent.click(button("Discard my text") as HTMLElement);
+  expect(button("Go on with the unsaved text")).toBeNull();
+  fireEvent.click(button("Discard the unsaved text") as HTMLElement);
   expect(untold()).toEqual([]);
   fireEvent.click(button("Keep it") as HTMLElement);
-  fireEvent.click(button("Discard my text") as HTMLElement);
+  fireEvent.click(button("Discard the unsaved text") as HTMLElement);
   fireEvent.click(button("Discard for good") as HTMLElement);
   expect(of(ANA).refused).toEqual([{ id: "t", version: 3 }]);
   expect(offer()).toBeNull();
+});
+
+it("says of a text of nobody known no more than that, and not that it is yours", async () => {
+  setOffers({ turn: ANA, texts: [text()], ofNobody: true });
+  await open();
+  await waitFor(() => expect(offer()).toHaveTextContent("typed before anybody was signed in"));
+  expect(offer()).toHaveTextContent("keeper does not know whose it is");
+  expect(offer()?.textContent).not.toMatch(/you typed|\byour\b|\bmy\b/i);
+  // To whoever wrote it, it is theirs.
+  act(() => answer(ANA, [text()]));
+  expect(offer()).toHaveTextContent("What you typed is kept.");
 });
 
 it("offers nothing where the file has every word of it", async () => {
@@ -213,8 +225,8 @@ it.each([
 ])("shows the next person neither the text nor what was typed here, %s", async (_, standalone) => {
   answer(ANA, [text()]);
   await open(standalone);
-  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
-  fireEvent.click(button("Go on with my text") as HTMLElement);
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   await waitFor(() => expect(editor()).toBe(MINE));
   act(() => type("# hers\n"));
   await waitFor(() => expect(leafDraftsStore.getState().listDrafts()).toHaveLength(1));
@@ -249,9 +261,9 @@ it.each([
 it("leaves the file as it is where another window has the text", async () => {
   answer(ANA, [text()]);
   await open(true);
-  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
   vi.mocked(claimText).mockResolvedValueOnce(null);
-  fireEvent.click(button("Go on with my text") as HTMLElement);
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   await waitFor(() => expect(toast.info).toHaveBeenCalledWith(ELSEWHERE_SENTENCE));
   expect(editor()).toBe(FILE);
   expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
@@ -260,10 +272,10 @@ it("leaves the file as it is where another window has the text", async () => {
 it("keeps what is typed while the text is asked for, and offers the text again", async () => {
   answer(ANA, [text()]);
   await open(true);
-  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
   let claimed = (_: KeptTextVm) => {};
   vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
-  fireEvent.click(button("Go on with my text") as HTMLElement);
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   act(() => type("# typed meanwhile\n"));
   await act(async () => claimed(text()));
   await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
@@ -273,10 +285,10 @@ it("keeps what is typed while the text is asked for, and offers the text again",
 it("puts a text that was claimed in one turn into no editor of the next", async () => {
   answer(ANA, [text()]);
   await open();
-  await waitFor(() => expect(button("Go on with my text")).toBeEnabled());
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
   let claimed = (_: KeptTextVm) => {};
   vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (claimed = done)));
-  fireEvent.click(button("Go on with my text") as HTMLElement);
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
   act(() => answer(BO));
   await act(async () => claimed(text()));
   // It goes back to where it was asked from, or nobody would be offered it again.

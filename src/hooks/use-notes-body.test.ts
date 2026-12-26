@@ -149,3 +149,64 @@ it("keeps a failed save as the words of whoever typed them, also where the next 
   await vi.waitFor(() => expect(untold()).toHaveLength(1));
   expect(untold()).toMatchObject([{ turn: 3, texts: [{ text: "hers" }] }]);
 });
+
+/** Open the note as an editor does, with a subscription of its own. */
+function opens(text: string, subscription: string) {
+  const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
+  applyBodyBatch(VAULT, NOTE, {
+    kind: "reset",
+    rev: `rev-${subscription}`,
+    path: "n1.md",
+    frontmatter: "",
+    text,
+    cursor: null,
+  });
+  const { generation } = readNoteDocument(VAULT, NOTE);
+  adoptBodySubscription(VAULT, NOTE, generation, subscription);
+  return unmount;
+}
+
+it("keeps what one opening of a note could not write, whatever the next one saves", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  dropNoteDocument(VAULT, NOTE);
+  notesClose.mockRejectedValueOnce(new Error("no"));
+  const leaves = opens("old", "sub-x");
+  editBuffer(VAULT, NOTE, "old X");
+  leaves();
+  await vi.waitFor(() => expect(untold()).toMatchObject([{ texts: [{ text: "old X" }] }]));
+  // Opened again from what is on the disk, and changed as often as the first time.
+  const again = opens("old", "sub-y");
+  editBuffer(VAULT, NOTE, "old Y");
+  notesSave.mockResolvedValue(written("rev-2"));
+  expect(await saveNote(VAULT, NOTE)).toBe(true);
+  expect(untold()).toMatchObject([{ texts: [{ text: "old X" }], ended: [] }]);
+  // The next words of this one are not written either: both are kept, and told apart.
+  editBuffer(VAULT, NOTE, "old Y, and more");
+  notesClose.mockRejectedValueOnce(new Error("no"));
+  again();
+  await vi.waitFor(() => expect(untold()[0].texts).toHaveLength(2));
+  const [x, y] = untold()[0].texts;
+  expect([x.text, y.text]).toEqual(["old X", "old Y, and more"]);
+  expect(x.id).not.toBe(y.id);
+});
+
+it("says to a note that is open now nothing of an earlier opening's late save", async () => {
+  dropNoteDocument(VAULT, NOTE);
+  const leaves = opens("old", "sub-x");
+  editBuffer(VAULT, NOTE, "old X");
+  let land: (write: NoteWriteVm) => void = () => {};
+  notesSave.mockReturnValueOnce(new Promise((done) => (land = done)));
+  const saving = saveNote(VAULT, NOTE);
+  leaves();
+  opens("new", "sub-y");
+  editBuffer(VAULT, NOTE, "new Y");
+  land(written("rev-of-x"));
+  await saving;
+  expect(readNoteDocument(VAULT, NOTE)).toMatchObject({
+    base: "new",
+    rev: "rev-sub-y",
+    text: "new Y",
+    dirty: true,
+  });
+});

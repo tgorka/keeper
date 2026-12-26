@@ -16,6 +16,7 @@ import { CHANGED_ON_DISK, LeafViewer } from "@/components/graph-journey/leaf-vie
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { holdFile } from "@/lib/kept-texts";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import {
   leafEntryId,
@@ -262,14 +263,9 @@ describe("LeafViewer live co-editing integration", () => {
     const keptUnsaved = `${baseText}\n[unsaved before live]`;
 
     // Pre-populate kept unsaved draft before opening (ordinary -> live hand-over).
-    leafDraftsStore.getState().setDraft({
-      domain: RIVER_DOMAIN.domain,
-      entryId,
-      nodeId: "f-2026-0",
-      name: "roadmap.md",
-      draft: keptUnsaved,
-      baseText,
-    });
+    const held = holdFile(RIVER_DOMAIN.domain, entryId, "f-2026-0", "roadmap.md");
+    held.wrote = true;
+    held.write(keptUnsaved, baseText);
 
     let capturedJoinInput: unknown = null;
     let leaveCalled = false;

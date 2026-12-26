@@ -29,7 +29,7 @@ const HOLDS_WORDS = [
   "components/viewers/use-text-file.ts",
 ];
 const HOLDS =
-  /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useNotesBody|writesWhenAsked|setDraft)\((?!entry)/;
+  /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useNotesBody|writesWhenAsked|holdFile)\(/;
 
 function sources(dir = src): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

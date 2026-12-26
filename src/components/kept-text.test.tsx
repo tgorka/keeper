@@ -39,12 +39,17 @@ it("lists the texts of files an earlier run kept, also where the file is gone", 
     name: "plan.md",
     text: "typed before the stop",
     baseText: "",
+    at: 0,
   };
   act(() => setOffers({ turn: 3, texts: [offer] }));
   render(<KeptText />);
   fireEvent.click(screen.getByRole("button", { name: "Unsaved text (1)" }));
   const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByText("plan.md")).toBeVisible();
+  const ofNobody = /keeper does not know whose they are/;
+  expect(dialog.queryByText(ofNobody)).toBeNull();
+  act(() => setOffers({ turn: 3, texts: [offer], ofNobody: true }));
+  expect(dialog.getByText(ofNobody)).toBeVisible();
+  expect(dialog.getByText("plan.md, typed earlier")).toBeVisible();
   expect(dialog.getByText("typed before the stop")).toBeVisible();
   fireEvent.click(dialog.getByRole("button", { name: "Discard draft" }));
   fireEvent.click(dialog.getByRole("button", { name: "Discard permanently" }));
@@ -61,6 +66,7 @@ it("is there again after the companion's view, also for a file that is gone", ()
     name: "plan.md",
     text: "typed before the stop",
     baseText: "",
+    at: 0,
   };
   act(() => {
     setOffers({ turn: 3, texts: [offer] });

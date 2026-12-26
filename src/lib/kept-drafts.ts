@@ -10,11 +10,12 @@
  * In memory only, and never a second copy of what is on disk: an editor that is left any other way
  * keeps nothing here, unless it asks to (`always`). What is kept must never be worse than its loss,
  * so an editor answers nothing while it loads, saves or sends, and nothing outlives the account or
- * the drive it belongs to ({@link purgeDrafts}).
+ * the drive it belongs to ({@link purgeDrafts}), nor the turn it was typed in ({@link turnIsOver}).
  */
 import { useLayoutEffect, useRef } from "react";
 import { flushSync } from "react-dom";
 import { keptDraftsChanged } from "./close-edits";
+import { HeldWords, turnNow } from "./kept-texts";
 
 /** Unsaved text and what it belongs to: a key no other thing a person edits has. */
 export interface Unsaved {
@@ -27,7 +28,9 @@ export interface Unsaved {
   device?: boolean;
 }
 
-const kept = new Map<string, Unsaved>();
+const kept = new Map<string, Unsaved & { words: HeldWords }>();
+/** What this device kept as its author's when their turn was over, by key: it may be saved yet. */
+const rescued = new Map<string, { text: string; words: HeldWords }>();
 let leaving = false;
 
 /** Runs `go`, which takes the person to another view, without losing what they were typing. */
@@ -49,19 +52,43 @@ export function leaveKeepingDrafts(go: () => void): void {
  */
 export function useKeptDraft(unsaved: () => Unsaved | null, always = false): void {
   const latest = useRef(unsaved);
+  // Of whoever works here as this editor begins, however late it speaks.
+  const words = useRef<HeldWords>(null);
+  words.current ??= wordsFromHere();
   latest.current = unsaved;
   useLayoutEffect(
     () => () => {
       const left = always || leaving ? latest.current() : null;
-      if (left !== null) keepDraft(left);
+      if (left !== null) keepDraft(left, words.current ?? undefined);
     },
     [always],
   );
 }
 
+const wordsFromHere = () => new HeldWords("recording", "note", () => "Recording note");
+
 /** Keeps `unsaved` though its editor stays, because it shows something else from now on. */
-export function keepDraft(unsaved: Unsaved): void {
-  kept.set(unsaved.key, unsaved);
+export function keepDraft(unsaved: Unsaved, words = wordsFromHere()): void {
+  // An editor of a turn that is over speaks last: these are not the next person's to see.
+  if (words.turn !== turnNow()) {
+    rescue({ ...unsaved, words });
+    return;
+  }
+  kept.set(unsaved.key, { ...unsaved, words });
+  keptDraftsChanged(kept.values());
+}
+
+/** What is this device's own is kept on its disk for its author, and what is of a drive or an account goes. */
+function rescue({ key, text, device, words }: Unsaved & { words: HeldWords }) {
+  if (device !== true) return;
+  rescued.set(key, { text, words });
+  words.rescue(text, 1, false);
+}
+
+/** Somebody else may work here from now on: nothing that was kept is shown to them. */
+export function turnIsOver(): void {
+  for (const draft of kept.values()) rescue(draft);
+  kept.clear();
   keptDraftsChanged(kept.values());
 }
 
@@ -81,6 +108,8 @@ export function takeDraft(key: string): Unsaved | null {
 /** `text` of `key` was saved after its editor went away: nothing is unsaved. */
 export function dropDraft(key: string, text: string): void {
   if (kept.get(key)?.text === text && kept.delete(key)) keptDraftsChanged(kept.values());
+  const late = rescued.get(key);
+  if (late?.text === text && rescued.delete(key)) late.words.saved(1);
 }
 
 /**

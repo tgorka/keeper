@@ -12,7 +12,7 @@ import {
 import { followEdits, keptDrafts } from "@/lib/close-edits";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import { dropDraft, type Unsaved } from "@/lib/kept-drafts";
-import { keptTextsStore, letGo } from "@/lib/kept-texts";
+import { keptTextsStore, letGo, typedAt } from "@/lib/kept-texts";
 import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 
@@ -28,19 +28,22 @@ export function KeptText() {
   const drafts = useSyncExternalStore(followEdits, keptDrafts);
   // What an earlier run left here: its file may be gone, and this is where it is read then.
   const offers = useStore(keptTextsStore, (state) => state.offers);
+  const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
   // Nothing of keeper's lies over the companion's client (AA/AD-5): it is there again on any other view.
   const onCompanion = usePrimaryView() === COMPANION_VIEW;
   const besideClient = useOpensHere() && onCompanion;
   if (besideClient || drafts.length + offers.length === 0) return null;
-  return <Recovery drafts={drafts} offers={offers} />;
+  return <Recovery drafts={drafts} offers={offers} ofNobody={ofNobody} />;
 }
 
 function Recovery({
   drafts,
   offers,
+  ofNobody,
 }: {
   drafts: readonly Unsaved[];
   offers: readonly KeptTextVm[];
+  ofNobody: boolean;
 }) {
   const [confirm, setConfirm] = useState<Unsaved | KeptTextVm | null>(null);
   return (
@@ -57,7 +60,10 @@ function Recovery({
             {drafts.length > 0 &&
               "Only this window has the drafts. Copy any text you want to keep before quitting. "}
             {offers.length > 0 &&
-              "The texts of files and notes are kept on this computer: open a file to go on with its text."}
+              "The texts of files and notes are kept on this computer: open a file to go on with its text. "}
+            {offers.length > 0 &&
+              ofNobody &&
+              "They were typed here before anybody was signed in, so keeper does not know whose they are."}
           </DialogDescription>
         </DialogHeader>
         {[
@@ -70,7 +76,7 @@ function Recovery({
           ...offers.map((offer) => ({
             draft: offer,
             key: offer.id,
-            title: offer.name,
+            title: `${offer.name}, typed ${typedAt(offer)}`,
             discard: () => letGo(offer),
           })),
         ].map(({ draft, key, title, discard }) => (

@@ -64,7 +64,6 @@ import {
   notesOpen,
   notesSave,
 } from "@/lib/ipc/client";
-import { keepNote, noteSaved, UNKNOWN } from "@/lib/kept-texts";
 import type { NoteDocument, NotePending } from "@/lib/stores/notes-editor";
 import {
   adoptBodySubscription,
@@ -124,17 +123,19 @@ function mayDiscard(vaultId: string, noteId: string): boolean {
 
 /**
  * Hand one subscription back to Rust, and follow a removal out of every panel. Words that ride it and that
- * the note does not take are kept as those of the turn their buffer began in.
+ * the note does not take are kept, as those of the opening they were typed in: `closed`, if there was one.
  */
 function release(
   vaultId: string,
   noteId: string,
   subscriptionId: string,
   request: NoteReleaseReq,
-  { turn, edit }: Pick<NoteDocument, "turn" | "edit">,
+  closed: NoteDocument | null,
 ) {
   notesClose(subscriptionId, request)
     .then((removed) => {
+      // The note has them, also those that an earlier write did not bring there.
+      closed?.held?.saved(closed.edit);
       if (removed) {
         // Nobody wrote in a new note, so Rust removed it. Back onto it
         // would open nothing, and words typed there would go nowhere.
@@ -147,7 +148,7 @@ function release(
     // the editor.
     .catch((error: unknown) => {
       if (request.text === null) return logFailure("notes.release")(error);
-      keepNote(turn, vaultId, noteId, request.text, edit);
+      closed?.held?.rescue(request.text, closed.edit, false);
       sayFailure("notes.release", "keeper couldn't save the note. Its text is kept.")(error);
     });
 }
@@ -217,21 +218,18 @@ async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
     // being held back by any buffer in this webview.
     return true;
   }
-  const written = document.text;
-  beginSave(vaultId, noteId);
+  const { text: written, generation } = document;
+  beginSave(vaultId, noteId, generation);
   try {
-    markSaved(
-      vaultId,
-      noteId,
-      written,
-      await notesSave(document.subscriptionId, written, document.rev),
-    );
-    noteSaved(document.turn, vaultId, noteId, document.edit);
+    const write = await notesSave(document.subscriptionId, written, document.rev);
+    markSaved(vaultId, noteId, written, write, generation);
+    document.held?.saved(document.edit);
     return true;
   } catch (error: unknown) {
     // The editor says it inline (the save bar); the log says it too (R387).
     logFailure("notes.save")(error);
-    markSaveFailed(vaultId, noteId, isIpcError(error) ? error.message : String(error));
+    const why = isIpcError(error) ? error.message : String(error);
+    markSaveFailed(vaultId, noteId, why, generation);
     return false;
   }
 }
@@ -278,8 +276,8 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       writesWhenAsked(async () => {
         await save();
         if (vaultId === null || noteId === null) return;
-        const { dirty, text, turn, edit } = readNoteDocument(vaultId, noteId);
-        if (dirty) keepNote(turn, vaultId, noteId, text, edit);
+        const { dirty, text, held, edit } = readNoteDocument(vaultId, noteId);
+        if (dirty) held?.rescue(text, edit, true);
       }),
     [save, vaultId, noteId],
   );
@@ -321,7 +319,7 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     const opening = openNoteDocument(vaultId, noteId);
     const generation = readNoteDocument(vaultId, noteId).generation;
     if (opening) {
-      void notesOpen(vaultId, noteId, (batch) => applyBodyBatch(vaultId, noteId, batch))
+      void notesOpen(vaultId, noteId, (batch) => applyBodyBatch(vaultId, noteId, batch, generation))
         .then((subscriptionId) => {
           if (adoptBodySubscription(vaultId, noteId, generation, subscriptionId)) {
             return;
@@ -335,14 +333,15 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
           // like any other.
           if (readNoteDocument(vaultId, noteId).views === 0) {
             const request = { text: null, baseRev: "", discard: mayDiscard(vaultId, noteId) };
-            release(vaultId, noteId, subscriptionId, request, { turn: UNKNOWN, edit: 0 });
+            release(vaultId, noteId, subscriptionId, request, null);
           } else {
             notesClose(subscriptionId, null).catch(logFailure("notes.close"));
           }
         })
         .catch((error: unknown) => {
           logFailure("notes.open")(error);
-          markSaveFailed(vaultId, noteId, isIpcError(error) ? error.message : String(error));
+          const why = isIpcError(error) ? error.message : String(error);
+          markSaveFailed(vaultId, noteId, why, generation);
           if (isNoteNotFound(error)) {
             // A panel onto a note that is not there has nothing to offer:
             // typing into it would write nowhere.
@@ -364,7 +363,7 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
       if (closed === null) return;
       if (closed.subscriptionId === null) {
         // The channel never opened: there is nothing to give back, and no note to write in.
-        if (closed.dirty) keepNote(closed.turn, vaultId, noteId, closed.text, closed.edit);
+        if (closed.dirty) closed.held?.rescue(closed.text, closed.edit, false);
         return;
       }
       // Switching notes — or switching vaults, which hands this hook a null

@@ -1,6 +1,11 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { tellBeforeClosing, WORDS_AFTER_MS, WORDS_AT_LEAST_MS } from "@/lib/close-report";
+import {
+  ANSWERED_WITHIN_MS,
+  tellBeforeClosing,
+  WORDS_AFTER_MS,
+  WORDS_AT_LEAST_MS,
+} from "@/lib/close-report";
 import { saveDraft, writesWhenAsked } from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
 import {
@@ -14,12 +19,14 @@ import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import { dropDraft, keepDraft } from "@/lib/kept-drafts";
 import {
-  keepNote,
+  type HeldFile,
+  HeldWords,
+  holdFile,
   keptTextsStore,
   letGo,
-  noteSaved,
   resetKeptTextsForTest,
   UNKNOWN,
+  untold,
 } from "@/lib/kept-texts";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { useCloseReport } from "./use-close-report";
@@ -42,18 +49,31 @@ const reports = () => send.mock.calls.map(([report]) => report);
 const lastReport = () => send.mock.lastCall?.[0];
 const counts = () => reports().map(({ files, drafts, kinds }) => [files, drafts, kinds]);
 const file = { domain: "private", entryId: "a", nodeId: "node" };
-const draft = { ...file, name: "private", baseText: "" };
 const store = leafDraftsStore.getState();
+/** The editors of files, by entry: each has its text through one value, also when it speaks late. */
+const editors = new Map<string, HeldFile>();
+const editor = (entryId = "a") => {
+  const held = editors.get(entryId) ?? holdFile(file.domain, entryId, file.nodeId, "private");
+  editors.set(entryId, held);
+  return held;
+};
+const write = (words: string, entryId?: string) => {
+  editor(entryId).wrote = true;
+  editor(entryId).write(words, "");
+};
 const opened = (more: Partial<OpenedEditsVm> = {}): OpenedEditsVm => ({
   page: 7,
   turn: ANA,
   texts: [],
+  ofNobody: false,
   strangers: false,
   unread: null,
   ...more,
 });
-const kept = { ...file, id: "t", version: 1, name: "a", text: "kept", baseText: "" };
+const kept = { ...file, id: "t", version: 1, name: "a", text: "kept", baseText: "", at: 0 };
 let say: (word: EditsWordVm) => void;
+/** What waits is another now, or whoever is here. */
+const look = (turn: number) => say({ kind: "look", turn });
 /** Let everything that waits for an answer have it. */
 const settle = async () => {
   for (let turn = 0; turn < 5; turn += 1) await act(() => vi.advanceTimersByTimeAsync(0));
@@ -64,6 +84,7 @@ beforeEach(() => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   resetLeafDraftsForTest();
   resetKeptTextsForTest();
+  editors.clear();
   toast.error.mockClear();
   toast.info.mockClear();
   toast.dismiss.mockClear();
@@ -88,30 +109,27 @@ it("reports counts, including comments and an initial zero, without repeating on
   const { unmount } = renderHook(useCloseReport);
   await settle();
   const session = { key: "session", text: "private" };
-  await act(async () =>
-    store.setComments({
-      ...file,
-      items: [
-        {
-          id: "one",
-          fileLink: "private",
-          fileName: "private",
-          quote: "private",
-          note: "private",
-          anchor: { kind: "line", line: 1 },
-        },
-      ],
-    }),
-  );
+  await act(async () => {
+    editor().comments = [
+      {
+        id: "one",
+        fileLink: "private",
+        fileName: "private",
+        quote: "private",
+        note: "private",
+        anchor: { kind: "line", line: 1 },
+      },
+    ];
+  });
   await settle();
   await act(async () => {
-    store.setDraft({ ...draft, draft: "first" });
-    store.clearComments(file.domain, file.entryId);
+    write("first");
+    editor().comments = [];
   });
   await settle();
   // In one render from the file to the composer: the zero between them is told to nobody.
   await act(async () => {
-    store.clearDraft(file.domain, file.entryId);
+    editor().discard();
     keepDraft(session);
   });
   await settle();
@@ -133,9 +151,9 @@ it("has one report under way at a time, so none overtakes another", async () => 
   send.mockImplementation(() => new Promise((done) => answers.push(done)));
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  await act(async () => store.setDraft({ ...draft, draft: "a" }));
+  await act(async () => write("a"));
   await settle();
-  await act(async () => store.setDraft({ ...draft, entryId: "b", draft: "b" }));
+  await act(async () => write("b", "b"));
   await settle();
   expect(send).toHaveBeenCalledTimes(1);
   answers.shift()?.();
@@ -152,17 +170,17 @@ it("has one report under way at a time, so none overtakes another", async () => 
 it("tells the words after a pause, and of a typing without one in time", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   await settle();
   expect(lastReport()?.texts[0]).toMatchObject({ text: "w", version: 1 });
   const before = send.mock.calls.length;
-  await act(async () => store.setDraft({ ...draft, draft: "wo" }));
+  await act(async () => write("wo"));
   await act(() => vi.advanceTimersByTimeAsync(WORDS_AFTER_MS - 1));
   expect(send).toHaveBeenCalledTimes(before);
   await act(() => vi.advanceTimersByTimeAsync(1));
   expect(lastReport()?.texts[0].text).toBe("wo");
   for (let at = 0; at < WORDS_AT_LEAST_MS; at += 100) {
-    await act(async () => store.setDraft({ ...draft, draft: `wo${at}` }));
+    await act(async () => write(`wo${at}`));
     await act(() => vi.advanceTimersByTimeAsync(100));
   }
   expect(send).toHaveBeenCalledTimes(before + 2);
@@ -174,7 +192,7 @@ it("says that the disk takes nothing while the person can act, and tries again",
   await settle();
   const full = { code: "internal", message: "this computer's disk is full. Save the file." };
   send.mockRejectedValue(full);
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   await settle();
   expect(toast.error).toHaveBeenCalledWith(full.message, expect.anything());
   expect(keptTextsStore.getState().failure).toBe(full.message);
@@ -199,9 +217,9 @@ it("says that it is ready only once the notes and the texts are written", async 
   await settle();
   let saved = () => {};
   const forget = writesWhenAsked(() => new Promise<void>((done) => (saved = done)));
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   await settle();
-  await act(async () => store.setDraft({ ...draft, draft: "the last word" }));
+  await act(async () => write("the last word"));
   let onDisk = () => {};
   send.mockImplementation(() => new Promise((done) => (onDisk = done)));
   say({ kind: "quitting", page: 7, token: 3 });
@@ -228,7 +246,7 @@ it("shows what waits for the person here, and for the next one something else", 
   expect(keptTextsStore.getState().offers).toEqual([kept]);
   expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
   vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 8, turn: BO }));
-  say({ kind: "look" });
+  look(BO);
   await settle();
   expect(windowEditsLook).toHaveBeenCalledWith(8);
   expect(keptTextsStore.getState()).toMatchObject({ turn: BO, offers: [] });
@@ -238,11 +256,11 @@ it("shows what waits for the person here, and for the next one something else", 
 it("ends a discarded text before its window closes, and waits for no Rust that is gone", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   await settle();
   let taken = () => {};
   send.mockImplementationOnce(() => new Promise((done) => (taken = done)));
-  store.clearDraft(file.domain, file.entryId);
+  editor().discard();
   let told = false;
   void tellBeforeClosing().then(() => {
     told = true;
@@ -255,7 +273,7 @@ it("ends a discarded text before its window closes, and waits for no Rust that i
   const last = lastReport() as EditReport;
   expect(last.ended).toMatchObject([{ version: 1 }]);
   send.mockImplementation(() => new Promise(() => {}));
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   let closes = false;
   void tellBeforeClosing(1_000).then(() => {
     closes = true;
@@ -274,7 +292,7 @@ it("stops with the page, and is one report however often it is mounted", async (
   other.unmount();
   await settle();
   const before = send.mock.calls.length;
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   await act(() => vi.advanceTimersByTimeAsync(10_000));
   expect(send).toHaveBeenCalledTimes(before);
 });
@@ -284,8 +302,8 @@ it("goes by the answer it asked for last, whichever comes last", async () => {
   vi.mocked(windowEditsLook).mockImplementation(() => new Promise((done) => answers.push(done)));
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  say({ kind: "look" });
-  say({ kind: "look" });
+  look(ANA);
+  look(ANA);
   await settle();
   expect(answers).toHaveLength(2);
   answers[1](opened({ turn: BO }));
@@ -303,19 +321,19 @@ it("tells the last turn's words as that one's, and holds none of them", async ()
   vi.mocked(windowEditsLook).mockResolvedValue(opened({ turn: BO }));
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  await act(async () => store.setDraft({ ...draft, turn: ANA, draft: "hers" }));
+  await act(async () => write("hers"));
   // A word that waits for its pause as somebody else comes is told before the editors go down.
-  await act(async () => store.setDraft({ ...draft, turn: ANA, draft: "hers, on" }));
+  await act(async () => write("hers, on"));
   const order: string[] = [];
   send.mockImplementation(async ({ turn, texts }) => {
     for (const { text } of texts) order.push(`${turn} ${text}, ${keptTextsStore.getState().turn}`);
   });
-  say({ kind: "look" });
+  look(BO);
   await settle();
   expect(order).toEqual([`${ANA} hers, on, ${ANA}`]);
   const { id } = reports().flatMap(({ texts }) => texts)[0];
   // Her editor closes late, and says its last word.
-  await act(async () => store.setDraft({ ...draft, turn: ANA, draft: "hers, and more" }));
+  await act(async () => write("hers, and more"));
   await settle();
   const last = { id, text: "hers, and more", version: 3 };
   expect(lastReport()).toMatchObject({ turn: ANA, texts: [last], ended: [] });
@@ -331,11 +349,119 @@ it("goes down though the last turn's words cannot be written", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
   send.mockImplementation(() => new Promise(() => {}));
-  await act(async () => store.setDraft({ ...draft, turn: ANA, draft: "hers" }));
-  say({ kind: "look" });
+  await act(async () => write("hers"));
+  look(BO);
   await act(() => vi.advanceTimersByTimeAsync(2_000));
   expect(keptTextsStore.getState().turn).toBe(BO);
   expect(store.listDrafts()).toEqual([]);
+  // That report is never answered. What he types is told all the same, and hers once more: Rust takes the
+  // same id and version twice as it takes them once.
+  const [{ id, version }] = reports().flatMap(({ texts }) => texts);
+  send.mockResolvedValue(undefined);
+  editors.clear();
+  await act(async () => write("his"));
+  await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
+  const after = reports().slice(-3);
+  expect(after).toContainEqual(
+    expect.objectContaining({ turn: BO, texts: [expect.objectContaining({ text: "his" })] }),
+  );
+  expect(after.find(({ turn }) => turn === ANA)?.texts).toMatchObject([{ id, version }]);
+  expect(untold()).toEqual([]);
+  unmount();
+});
+
+it.each([
+  ["is refused", () => Promise.reject(new Error("no"))],
+  ["is never answered", () => new Promise<never>(() => {})],
+])("takes the last person's editors down at once where the look %s, and looks again", async (_, answer) => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  await act(async () => write("hers"));
+  await settle();
+  vi.mocked(windowEditsLook).mockClear().mockImplementation(answer);
+  look(BO);
+  await settle();
+  expect(keptTextsStore.getState()).toMatchObject({ turn: BO, editors: 1, offers: [] });
+  expect(store.listDrafts()).toEqual([]);
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ turn: BO, texts: [kept] }));
+  await act(() => vi.advanceTimersByTimeAsync(2 * ANSWERED_WITHIN_MS));
+  expect(keptTextsStore.getState().offers).toEqual([kept]);
+  unmount();
+});
+
+it("goes on without an opening that is never answered, and by the newest number it hears of", async () => {
+  let late = (_: OpenedEditsVm) => {};
+  vi.mocked(windowEditsLook)
+    .mockReset()
+    .mockResolvedValue(opened({ page: 9 }));
+  vi.mocked(windowEditsOpen)
+    .mockReturnValueOnce(new Promise((done) => (late = done)))
+    .mockImplementation(async (hears) => {
+      say = hears;
+      return opened({ page: 9 });
+    });
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  await act(async () => write("typed while nothing answers"));
+  await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS + 500));
+  // The words are told, and as nobody's: whose turn it was, nobody could say.
+  const told = reports().find(({ texts }) => texts.length > 0);
+  expect(told).toMatchObject({ page: 9, turn: UNKNOWN });
+  // The first one answers after all: that page is no more.
+  late(opened({ page: 7, turn: ANA, texts: [kept] }));
+  await settle();
+  expect(keptTextsStore.getState().offers).toEqual([]);
+  editors.clear();
+  await act(async () => write("on"));
+  await settle();
+  expect(lastReport()).toMatchObject({ page: 9, turn: ANA, texts: [{ text: "on" }] });
+  unmount();
+});
+
+it("tells everybody else's words though those of one turn are refused", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const no = { code: "internal", message: "no" };
+  send.mockRejectedValue(no);
+  // Three people, and the disk takes nothing for as long as the first two are here.
+  await act(async () => write("hers"));
+  for (const [turn, words] of [
+    [BO, "his"],
+    [BO + 1, "theirs"],
+  ] as const) {
+    vi.mocked(windowEditsLook).mockResolvedValue(opened({ turn }));
+    look(turn);
+    await settle();
+    editors.clear();
+    await act(async () => write(words));
+    await settle();
+  }
+  expect(untold()).toHaveLength(3);
+  // Then all but the first one's.
+  send.mockImplementation(async ({ turn, texts }) => {
+    if (turn === ANA && texts.length > 0) throw no;
+  });
+  await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
+  expect(untold()).toMatchObject([{ turn: ANA, texts: [{ text: "hers" }] }]);
+  unmount();
+});
+
+it("takes no report's late answer for that of newer words", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let late = () => {};
+  send.mockImplementationOnce(() => new Promise((done) => (late = () => done(undefined))));
+  await act(async () => write("one"));
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  send.mockRejectedValue({ code: "internal", message: "the disk is full" });
+  await act(async () => write("one two"));
+  await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
+  late();
+  await settle();
+  expect(untold()).toMatchObject([{ turn: ANA, texts: [{ text: "one two", version: 2 }] }]);
+  send.mockResolvedValue(undefined);
+  await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
+  expect(untold()).toEqual([]);
   unmount();
 });
 
@@ -345,7 +471,7 @@ it("tells the counts again after another turn, though the same person is back wi
   const before = send.mock.calls.length;
   // Signed out and in again before this page heard of the first: Rust forgot what was told.
   vi.mocked(windowEditsLook).mockResolvedValue(opened({ turn: ANA + 2 }));
-  say({ kind: "look" });
+  look(ANA + 2);
   await settle();
   expect(send.mock.calls.length).toBe(before + 1);
   expect(lastReport()).toMatchObject({ turn: ANA + 2, files: 0 });
@@ -368,7 +494,7 @@ it("tells of a text that is discarded or was saved after all at once", async () 
   const { unmount } = renderHook(useCloseReport);
   await settle();
   vi.mocked(windowEditsLook).mockResolvedValue(opened({ texts: [kept] }));
-  say({ kind: "look" });
+  look(ANA);
   await settle();
   const before = send.mock.calls.length;
   const why = { code: "internal", message: "keeper cannot delete the copy it kept." };
@@ -390,7 +516,7 @@ it("keeps what is typed, and is asked again, where nothing answers at first", as
   vi.mocked(windowEditsOpen).mockRejectedValueOnce(new Error("no"));
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  await act(async () => store.setDraft({ ...draft, draft: "typed between" }));
+  await act(async () => write("typed between"));
   await settle();
   // The very next word asks again, and has its text with it.
   expect(windowEditsOpen).toHaveBeenCalledTimes(2);
@@ -412,7 +538,7 @@ it("writes and tells whatever cannot be read, and says so until it can", async (
   expect(toast.error).toHaveBeenCalledWith(unread, expect.anything());
   const saved = vi.fn(async () => {});
   const forget = writesWhenAsked(saved);
-  await act(async () => store.setDraft({ ...draft, draft: "typed now" }));
+  await act(async () => write("typed now"));
   say({ kind: "quitting", page: 7, token: 4 });
   await settle();
   expect(saved).toHaveBeenCalled();
@@ -431,7 +557,7 @@ it("says that not all is written where a write is refused, and that it waits now
   const { unmount } = renderHook(useCloseReport);
   await settle();
   send.mockRejectedValue({ code: "internal", message: "the disk is full" });
-  await act(async () => store.setDraft({ ...draft, draft: "w" }));
+  await act(async () => write("w"));
   say({ kind: "quitting", page: 7, token: 5 });
   await settle();
   expect(windowEditsTold).toHaveBeenLastCalledWith(7, 5, false);
@@ -456,9 +582,8 @@ it("says that not all is written where a write is refused, and that it waits now
 it("keeps the words of a note that takes none as keeper ends, until it has them", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
-  const forget = writesWhenAsked(async () =>
-    keepNote(ANA, "vault", "note", "# Pier\nthe last word", 2),
-  );
+  const note = new HeldWords("note:vault", "note", () => "Note: Pier");
+  const forget = writesWhenAsked(async () => note.rescue("# Pier\nthe last word", 2, true));
   say({ kind: "quitting", page: 7, token: 8 });
   await settle();
   const text = { name: "Note: Pier", text: "# Pier\nthe last word" };
@@ -466,9 +591,9 @@ it("keeps the words of a note that takes none as keeper ends, until it has them"
   expect(told).toMatchObject(text);
   expect(windowEditsTold).toHaveBeenLastCalledWith(7, 8, true);
   // The person stayed, and the next save went through.
-  noteSaved(ANA, "vault", "note", 2);
+  note.saved(2);
   await settle();
-  expect(lastReport()?.ended).toEqual([{ id: told.id, version: 1 }]);
+  expect(lastReport()?.ended).toEqual([{ id: told.id, version: 2 }]);
   forget();
   unmount();
 });

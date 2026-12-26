@@ -10,10 +10,13 @@ import { useStore } from "zustand";
 import { claimText, unclaimText } from "@/lib/close-report";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
-import { keptTextsStore, letGo, putBack, type Turn, turnNow } from "@/lib/kept-texts";
+import { keptTextsStore, letGo, turnNow, typedAt } from "@/lib/kept-texts";
 
 export const ELSEWHERE_SENTENCE =
-  "Your text is open in another window of keeper: go on with it there.";
+  "This text is open in another window of keeper: go on with it there.";
+/** Nobody is signed in, and keeper does not know who typed what it kept: it says no more than that. */
+export const OF_NOBODY_SENTENCE =
+  "An unsaved text of this file is kept here. It was typed before anybody was signed in, so keeper does not know whose it is.";
 
 export interface KeptOfferProps {
   domain: string;
@@ -24,8 +27,8 @@ export interface KeptOfferProps {
   live: boolean;
   /** Something unsaved is in its editor, or it cannot be written. */
   busy: boolean;
-  /** The text is this window's alone now, in the turn it was asked for. Whether the editor took it. */
-  onPutBack(text: KeptTextVm, turn: Turn): boolean;
+  /** The text is this window's alone now. Whether the editor took it. */
+  onPutBack(text: KeptTextVm): boolean;
 }
 
 /** What an earlier run kept of the file, and is in no editor, if there is such a text. */
@@ -45,6 +48,7 @@ function Offer({
 }: Omit<KeptOfferProps, "domain" | "entryId"> & { offer: KeptTextVm }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
   // Two windows may show one offer: Rust gives it to one of them, before any editor changes.
   const goOn = () => {
     const turn = turnNow();
@@ -52,11 +56,11 @@ function Offer({
       (text) => {
         if (text === null) toast.info(ELSEWHERE_SENTENCE);
         // While Rust was asked the person may be another one, or do something else here by now.
-        else if (turn === turnNow() && onPutBack(text, turn)) putBack(text, turn);
-        // It is offered again, to whoever may have it.
-        else unclaimText(text, turn).catch(logFailure("journey.keptText"));
+        // Else it is offered again, to whoever may have it.
+        else if (turn !== turnNow() || !onPutBack(text))
+          unclaimText(text, turn).catch(logFailure("journey.keptText"));
       },
-      sayFailure("journey.keptText", "keeper could not open your text. It is still kept."),
+      sayFailure("journey.keptText", "keeper could not open the text. It is still kept."),
     );
   };
   const there = offer.text === current;
@@ -73,13 +77,15 @@ function Offer({
       : null;
   return (
     <section
-      aria-label="Your unsaved text of this file"
+      aria-label="Unsaved text of this file"
       className="flex max-h-1/2 shrink-0 flex-col border-b bg-muted/40 text-xs"
     >
       <div className="flex flex-wrap items-center gap-2 px-3 py-2">
         <span role="status">
-          keeper was closed before you saved this file. What you typed is kept.
-          {why !== null && ` ${why}`}
+          {ofNobody
+            ? OF_NOBODY_SENTENCE
+            : "keeper was closed before you saved this file. What you typed is kept."}{" "}
+          Typed {typedAt(offer)}.{why !== null && ` ${why}`}
         </span>
         <span className="ml-auto flex flex-wrap gap-1.5">
           <button
@@ -88,11 +94,11 @@ function Offer({
             aria-expanded={open}
             onClick={() => setOpen((shown) => !shown)}
           >
-            {open ? "Hide my text" : "Show my text"}
+            {open ? "Hide the unsaved text" : "Show the unsaved text"}
           </button>
           {why === null && (
             <button type="button" className="journey-viewer-button" disabled={busy} onClick={goOn}>
-              Go on with my text
+              Go on with the unsaved text
             </button>
           )}
           <button
@@ -100,7 +106,7 @@ function Offer({
             className="journey-viewer-button"
             onClick={() => (leaving ? letGo(offer) : setLeaving(true))}
           >
-            {leaving ? "Discard for good" : "Discard my text"}
+            {leaving ? "Discard for good" : "Discard the unsaved text"}
           </button>
           {leaving && (
             <button
