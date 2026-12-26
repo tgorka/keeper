@@ -357,7 +357,7 @@ impl Held {
                 self.spent.borrow_mut().add(click, Instant::now());
                 self.browser(to);
             }
-            Verdict::Ask => self.ask_person(to),
+            Verdict::Ask => self.ask_person(to, saw.clicked(after)),
             Verdict::Nothing => {}
             Verdict::WhoseWindow => return true,
         }
@@ -370,11 +370,15 @@ impl Held {
         });
     }
 
-    /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago.
-    fn ask_person(&self, to: &Url) {
+    /// Ask the person about `to`: one question at a time, and none that waits
+    /// after a no ([`Refused::waits`]).
+    fn ask_person(&self, to: &Url, clicked: bool) {
         let host = clicks::host(to);
-        if self.asking.get() || self.refused.borrow_mut().holds(&host, Instant::now()) {
+        let waits = self
+            .refused
+            .borrow_mut()
+            .waits(&host, clicked, Instant::now());
+        if self.asking.get() || waits {
             return;
         }
         self.asking.set(true);
@@ -395,7 +399,9 @@ impl Held {
         if yes {
             self.browser(to);
         } else {
-            self.refused.borrow_mut().add(host, Instant::now());
+            self.refused
+                .borrow_mut()
+                .said_no(host, clicked, Instant::now());
         }
     }
 

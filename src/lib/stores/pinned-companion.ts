@@ -98,7 +98,7 @@ const NOT_OPENED = "The companion window did not open.";
 /** Here it is a conversation as any other; in the separate window Rust reads which one it is. */
 async function openPinned(prompt: string | undefined, opening: CompanionOpening): Promise<boolean> {
   const where = opening.where ?? companionWhere();
-  const pinned = where === "here" ? await ensurePinnedCompanion() : null;
+  const pinned = where === "window" ? null : await ensurePinnedCompanion();
   if (pinned === null) {
     return opening.where === "window"
       ? await chooseWindow(() => companionOpenPinned(prompt))

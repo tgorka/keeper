@@ -600,6 +600,115 @@
         "positional": [],
         "words": [
           "companion",
+          "needs"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.needs",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.needs`' input: answer once what waits is not what `seen` names.",
+        "properties": {
+          "seen": {
+            "default": null,
+            "description": "The last answer's `seen`; without it the answer comes at once.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "NeedsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "CompanionNeedVm": {
+            "description": "One request of an agent's that waits for the person, in keeper's own\nprocess only. It says that something is asked, never what: the companion\nis where the person reads and answers it.",
+            "properties": {
+              "environmentId": {
+                "description": "The environment that holds the conversation: this device's own.",
+                "type": "string"
+              },
+              "key": {
+                "description": "This request of this conversation in this environment, and no other:\na digest, from which none of the three can be read.",
+                "type": "string"
+              },
+              "needs": {
+                "$ref": "#/$defs/ThreadNeeds"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "title": {
+                "description": "The conversation's title. It has passed the redactor.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "environmentId",
+              "threadId",
+              "title",
+              "needs"
+            ],
+            "type": "object"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.needs`' answer.",
+        "properties": {
+          "live": {
+            "description": "Whether keeper follows the server now. Without it `needs` is what\nwaited when it was last heard, and may have been answered since.",
+            "type": "boolean"
+          },
+          "needs": {
+            "items": {
+              "$ref": "#/$defs/CompanionNeedVm"
+            },
+            "type": "array"
+          },
+          "seen": {
+            "description": "Names this answer: `companion.needs` waits until another one is due.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seen",
+          "live",
+          "needs"
+        ],
+        "title": "CompanionNeedsVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "which conversations wait for the person now, or a long poll for a change, for the notices keeper's own native code shows; never what is asked",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "next"
         ]
       },

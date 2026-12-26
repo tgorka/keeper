@@ -287,7 +287,7 @@ impl World {
             ));
             rows.push(self.entry(E + n, E + parent, name, None, 1, "dev1"));
         }
-        self.replica.mutate(rows).expect("seeded");
+        self.commit(rows);
     }
 
     /// An entry's row: a file when it holds something.
@@ -327,6 +327,19 @@ impl World {
         self.synced_by(rel, "dev1");
     }
 
+    /// Commits `rows`, and waits until the replica has said so: its state is
+    /// published just after the commit returns, and until then the map answers
+    /// that nothing moved.
+    fn commit(&self, rows: Vec<RowOp>) {
+        let before = self.replica.state().rows;
+        self.replica.mutate(rows).expect("committed");
+        let started = std::time::Instant::now();
+        while self.replica.state().rows == before {
+            assert!(started.elapsed() < Duration::from_secs(10), "published");
+            std::thread::yield_now();
+        }
+    }
+
     /// The file at `rel` is the version device `client` gave the drive.
     fn synced_by(&mut self, rel: &str, client: &str) {
         let bytes = std::fs::read(self.vault().root.join(rel)).expect("the file");
@@ -353,7 +366,7 @@ impl World {
         self.entries.insert(rel.to_owned(), (n, revision));
         let content = content_of(bytes);
         rows.push(self.entry(n, parent, name, Some((&content, at)), revision, client));
-        self.replica.mutate(rows).expect("synced");
+        self.commit(rows);
     }
 
     /// The entry of the folder `rel` of the vault, made with those above it.
@@ -370,7 +383,7 @@ impl World {
         let n = E + self.next;
         self.entries.insert(rel.to_owned(), (n, 1));
         let made = self.entry(n, above, name, None, 1, client);
-        self.replica.mutate(vec![made]).expect("a folder");
+        self.commit(vec![made]);
         n
     }
 

@@ -47,6 +47,8 @@ mod account_move;
 // providers and Matrix accounts as portable records, and where a pulled
 // setting is written. Every target, like the account itself.
 mod account_settings;
+#[cfg(target_os = "linux")]
+mod activation;
 // The app's side of `keeper_agent`'s vault port (AD-367): the sessions
 // board's writes into a notes vault, desktop-only.
 mod agent_ports;
@@ -286,6 +288,7 @@ mod journey_window;
 // only whether it opened, and what keeps the window (CO/AD-8), on macOS and
 // Linux, where keeper's core hosts the companion.
 mod companion_ipc;
+mod companion_needs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
 mod pinned_companion;
@@ -1259,6 +1262,8 @@ pub fn run_with(mode: Mode) {
                 tauri::async_runtime::spawn(async move {
                     companion_window::tidy(&handle).await;
                 });
+                // An agent that needs the person says so.
+                companion_needs::start(app.handle().clone());
             }
 
             // Startup recovery of orphaned segments (Story 17.3, FR-73, AD-37).

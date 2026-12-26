@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_companion_api::{CompanionInsidePlace, CompanionInsideState, CompanionInsideVm};
+use tokio::sync::watch;
 use url::Url;
 
 use super::pairing::{Pairing, Stands};
@@ -24,7 +25,7 @@ struct Told {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Board(Arc<Mutex<Told>>);
+pub(super) struct Board(Arc<Mutex<Told>>, Arc<watch::Sender<CompanionInsideVm>>);
 
 impl Board {
     fn lock(&self) -> std::sync::MutexGuard<'_, Told> {
@@ -33,6 +34,11 @@ impl Board {
 
     pub(super) fn vm(&self) -> CompanionInsideVm {
         self.lock().vm.clone()
+    }
+
+    /// The same, now and at each change.
+    pub(super) fn follow(&self) -> watch::Receiver<CompanionInsideVm> {
+        self.1.subscribe()
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -73,6 +79,7 @@ impl Board {
         crate::companion_process::inside::ready(vm.state == CompanionInsideState::Ready);
         tracing::debug!(state = ?vm.state, place = ?vm.place, "companion: the view inside keeper");
         host.inside(&vm);
+        self.1.send_replace(vm);
     }
 }
 

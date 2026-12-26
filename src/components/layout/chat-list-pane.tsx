@@ -60,9 +60,10 @@ import { spacesStore, useSpacesStore } from "@/lib/stores/spaces";
  * lets it be dragged.
  */
 // `shrink-0` on purpose — see the note on `FILES_COLUMN_CLASS`. Story 55.1
-// changed the Notes columns only.
+// changed the Notes columns only. In a narrow box of its own the list stands at its floor (240px):
+// at 648 the message field beside it is 100px otherwise.
 const CHAT_LIST_COLUMN_CLASS =
-  "flex h-full shrink-0 flex-col border-border border-r bg-background outline-none last:border-r-0";
+  "flex h-full shrink-0 flex-col border-border border-r bg-background outline-none last:border-r-0 @max-[768px]/pane:max-w-60";
 
 /** How long after this window came forward the drafts are read: a keystroke elsewhere is saved by then. */
 const DRAFTS_SETTLE_MS = 400;

@@ -1279,6 +1279,7 @@ mod daemon_mode {
             ("companion.settings", false),
             ("companion.window", false),
             ("companion.window_sign_in", false),
+            ("companion.needs", false),
         ] {
             let effect = listed_effect(&transport, id)
                 .await

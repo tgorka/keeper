@@ -62,7 +62,7 @@ function Leaves({
       disabled={disabled}
       onValueChange={(next) => onChange(next as SearchLeaves)}
     >
-      <SelectTrigger size="sm" aria-label={label} className="w-full sm:w-72">
+      <SelectTrigger size="sm" aria-label={label} className="w-full pane-sm:w-72">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>

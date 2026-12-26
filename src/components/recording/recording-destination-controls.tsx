@@ -539,7 +539,7 @@ export function RecordingDestinationControls({
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-4">
           <Label htmlFor={templateFieldId}>{DESTINATION_TEMPLATE_LABEL}</Label>
-          <div className="flex items-center gap-1">
+          <div className="flex min-w-0 items-center gap-1">
             <Input
               id={templateFieldId}
               className="w-64 font-mono text-xs"
