@@ -55,6 +55,18 @@ keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-matrix = { path = "../keeper-matrix" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-replica = { path = "../keeper-replica" }
+# `tests/closed_stores.rs`: every store by its own code on protected data, and the
+# image a server sends, over syncular's own messages (both in the lock already).
+keeper-a2ui = { path = "../keeper-a2ui" }
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+keeper-files = { path = "../keeper-files" }
+keeper-graph = { path = "../keeper-graph" }
+keeper-graph-api = { path = "../keeper-graph-api" }
+keeper-notes = { path = "../keeper-notes" }
+keeper-search = { path = "../keeper-search" }
+keeper-testkit = { path = "../keeper-testkit" }
+syncular-client = { workspace = true }
+ssp2 = { package = "syncular-ssp2", version = "=0.97.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
 # `examples/messages_e2e` (`scripts/messages-e2e.sh`): an account as a client left it
 # that kept keeper's store and never asked for a bridge's state.
