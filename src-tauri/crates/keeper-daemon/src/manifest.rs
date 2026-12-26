@@ -18,6 +18,9 @@ pub enum Owner {
     CompanionWindow,
     GraphWorker,
     DeviceProgram,
+    /// `keeperd --keep-key`: the program that keeps the key on Linux. It holds
+    /// none of keeper's data.
+    KeyKeeper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +182,8 @@ pub static STORES: &[Store] = &[
         "LocalSqliteBackend",
     ]),
     daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
+    shell("wire/key.sock", Socket, Rebuildable, Bind, Plain("hand over the key that opens the rest")).by(Owner::KeyKeeper),
+    shell("key.lock", Lock, Rebuildable, FileLock, Plain("one program keeps the key")).by(Owner::KeyKeeper),
     daemon(WIRE, "keeper.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("shell.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("keeper.db", Database, Unsent, SqliteWal, Close::Database),

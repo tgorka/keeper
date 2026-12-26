@@ -35,6 +35,11 @@ symlinkJoin {
     ln -s ../../share/systemd/user $out/lib/systemd/user
     substitute ${keeper}/${keeper.passthru.keeperdUnit} $units/keeperd.service \
       --replace-fail "ExecStart=${keeper}/bin/keeperd" "ExecStart=$out/bin/keeperd"
+    if [ -e $units/keeper-key.service ]; then
+      rm $units/keeper-key.service
+      substitute ${keeper}/lib/systemd/user/keeper-key.service $units/keeper-key.service \
+        --replace-fail "ExecStart=${keeper}/bin/keeperd" "ExecStart=$out/bin/keeperd"
+    fi
     ln -s ${companion}/lib/systemd/user/keeper-companion.service $units/keeper-companion.service
   '';
 

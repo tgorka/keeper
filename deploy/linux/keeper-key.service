@@ -1,0 +1,33 @@
+# The keeper of the key (D-118): keeperd's program in a unit of its own, which
+# keeps the key of this device's data in its memory while keeperd is restarted
+# or installed anew. It opens no store and speaks to keeperd.service's main
+# process alone.
+#
+# Nothing starts it yet: it has no [Install] section and no unit wants it.
+
+[Unit]
+Description=The keeper of keeper's key
+Documentation=https://github.com/tgorka/keeper/blob/main/docs/linux.md
+StartLimitIntervalSec=0
+# An install restarts keeperd and never this: the key would be gone. After the
+# next full lock it is started anew by itself (RestartForceExitStatus).
+X-RestartIfChanged=false
+X-StopIfChanged=false
+X-SwitchMethod=keep-old
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/keeperd --keep-key
+# After a death it stays away: only a person's key opens keeper again.
+Restart=no
+# After a full lock it ends with 75, and what is installed now is started.
+RestartForceExitStatus=75
+SuccessExitStatus=75
+KillMode=mixed
+# keeperd closes its stores first: the program itself waits 30 s for that.
+TimeoutStopSec=45
+# No core file of a process with a key, and none of its memory on a swap disk.
+LimitCORE=0
+MemorySwapMax=0
+UMask=0077
