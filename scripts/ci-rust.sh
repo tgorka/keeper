@@ -13,11 +13,6 @@ for attempt in 1 2 3; do
   sleep $((attempt * 15))
 done
 
-want="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-have="$(rustc --version | cut -d' ' -f2)"
-if [ "$have" != "$want" ]; then
-  echo "error: rust-toolchain.toml names $want, and rustc here is $have" >&2
-  exit 1
-fi
+bash scripts/check-rust-version.sh
 rustc --version --verbose
 rustup target list --installed

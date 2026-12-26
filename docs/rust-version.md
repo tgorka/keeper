@@ -24,4 +24,9 @@ Raising it is a change of its own, with nothing else in it. Whoever raises it:
 4. Then changes `channel` in `rust-toolchain.toml` and runs the full gate. After the merge, reads the Mac's Rust job, iOS and
    Android on `main`.
 
-The default Rust of a machine (`rustup default`) has no part in it, and no script changes that.
+5. Tells whoever builds for other targets: a target belongs to one toolchain. Those in the file come by themselves; any other
+   (`x86_64-apple-darwin` to lint a Mac's code on Linux, say) needs `rustup target add` in the checkout again.
+
+The default Rust of a machine (`rustup default`) has no part in it, and no script changes that. `RUSTUP_TOOLCHAIN`, or a
+toolchain's own `bin` early in `PATH`, wins over the file; `scripts/check-rust-version.sh` refuses that, before clippy in the
+push hook and in CI.
