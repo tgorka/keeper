@@ -38,6 +38,7 @@ import type { ProposedFoldersVm } from "@/lib/ipc/gen/ProposedFoldersVm";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { isIpcError } from "@/lib/panel-kinds";
+import { isQuiet, onQuiet } from "@/lib/quiet";
 import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/stores/agent-sessions";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { platformStore } from "@/lib/stores/platform";
@@ -148,9 +149,17 @@ export function streamed<T>(
   });
 }
 
+/** While it is quiet something is asked again at the latest this long after the last time. */
+const QUIET_AT_MOST_MS = 60_000;
+/** After it they do not all ask in one moment: each has a turn of its own in the first two seconds. */
+const TURN_MS = 250;
+const TURNS = 8;
+let turns = 0;
+
 /**
  * Ask every `everyMs` while a person can see one of `places` (`null`: the map, whatever it shows) in a
- * window that is not hidden, and at once when that begins. A question still open when its turn comes is not asked twice: `late` hears
+ * window that is not hidden, and at once when that begins. While it is quiet (`quiet.ts`) it waits, for a while; what somebody
+ * has to be told at once does not (`waits`). A question still open when its turn comes is not asked twice: `late` hears
  * of it instead. `ask` handles its own failure.
  */
 export function polled(
@@ -160,16 +169,24 @@ export function polled(
   late: () => void,
   /** Ask once though nobody sees them: the answer decides whether there is a place at all. */
   first = false,
+  waits = true,
 ): () => void {
   let asked = false;
   let asking = false;
   let timer: ReturnType<typeof setInterval> | null = null;
+  /** Its turn came while it was quiet. */
+  let missed = false;
+  let askedAt = Number.NEGATIVE_INFINITY;
   const tick = () => {
+    missed =
+      waits && isQuiet() && performance.now() - askedAt < Math.max(QUIET_AT_MOST_MS, everyMs);
+    if (missed) return;
     if (asking) {
       late();
       return;
     }
     asked = true;
+    askedAt = performance.now();
     asking = true;
     void ask().finally(() => {
       asking = false;
@@ -189,10 +206,22 @@ export function polled(
     if (first && shown && !asked) tick();
   };
   const leave = showingStore.subscribe(follow);
+  const turn = (turns++ % TURNS) * TURN_MS;
+  let after: ReturnType<typeof setTimeout> | undefined;
+  const leaveQuiet = onQuiet(() => {
+    clearTimeout(after);
+    if (!isQuiet() && missed) {
+      after = setTimeout(() => {
+        if (missed && timer !== null) tick();
+      }, turn);
+    }
+  });
   document.addEventListener("visibilitychange", follow);
   follow();
   return () => {
     leave();
+    leaveQuiet();
+    clearTimeout(after);
     document.removeEventListener("visibilitychange", follow);
     if (timer !== null) clearInterval(timer);
   };
@@ -574,7 +603,8 @@ export const recordingsSignal = shared<readonly RecordingMoment[]>([], (say) => 
     }
   };
   say(moments);
-  return polled(["notifications"], RECORDING_EVERY_MS, ask, none);
+  // Somebody writes by hand while they record: a recording that failed is told at once.
+  return polled(["notifications"], RECORDING_EVERY_MS, ask, none, false, false);
 });
 
 /** What the Recordings place calls it too. */

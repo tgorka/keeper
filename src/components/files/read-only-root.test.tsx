@@ -640,6 +640,30 @@ describe("the graph in Files: a row's node, and Open in Files", () => {
     expect(filesTargetStore.getState().target).toBeNull();
   });
 
+  it("opens the file a target asks to be open, and a folder it only selects", async () => {
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    const show = (folder: string, entryId: string) =>
+      act(() =>
+        filesTargetStore
+          .getState()
+          .show({ domain: "tgdrive", drive: "tgdrive", folder, entryId, open: true }),
+      );
+    show("", "e-photos");
+    await waitFor(() =>
+      expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`).closest("li")).toHaveAttribute(
+        "aria-current",
+        "true",
+      ),
+    );
+    expect(filesReadonlyGet).not.toHaveBeenCalled();
+    show("Photos", "e-beach");
+    await waitFor(() => expect(filesReadonlyGet).toHaveBeenCalledWith("tgdrive", "e-beach"));
+    expect(filesReadonlyGet).toHaveBeenCalledTimes(1);
+  });
+
   it("lets a target go at once, so a folder that no longer lists never holds the browser", async () => {
     filesReadonlyList.mockImplementation(async (domain: string, drive: string, path: string) => {
       if (path === "Moved")

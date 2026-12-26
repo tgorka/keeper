@@ -1,12 +1,12 @@
-import { type CSSProperties, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { ToolId } from "@/lib/keeperbook/tools";
 import type { PagePreferences } from "@/lib/keeperbook/ui/preferences";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { Icon, type IconName } from "./icons";
-import { lookOf, pageColor } from "./look";
+import { NIGHT, pageColor } from "./look";
+import { inkTitle, PEN_ONLY, TICK } from "./pen-panel";
 import { useRoving } from "./roving";
-import { inkTitle } from "./tool-panels";
 
 export const TOOL_NAMES: Readonly<Record<ToolId, string>> = {
   pen: "Pen",
@@ -30,11 +30,7 @@ const TOOLS: readonly (ToolId & IconName)[] = [
   "room",
 ];
 
-export const PEN_ONLY = "Pen only";
 export const PEN_ONLY_WORDS = "Fingers do nothing on the page. Use the pen, or Move page.";
-/** The mark of what is in hand, or switched on. */
-const TICK =
-  "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
 
 /**
  * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand, and on a phone. `rock`:
@@ -56,15 +52,6 @@ export const railHeight = ({
   (TOOLS.length + 3 + (penOnly ? 1 : 0) + (hands ? 1 : 0)) * BUTTON +
   (hands ? 2 : 1) * LINE +
   FRAME;
-
-/** The dark ground of the River, whatever keeper's day is, and on it the night samples of the inks. */
-const NIGHT = {
-  ...lookOf(true).style,
-  "--card": "color-mix(in srgb, var(--river-jade-deep) 25%, var(--place-dark))",
-  "--secondary": "color-mix(in srgb, var(--foreground) 14%, var(--card))",
-  "--accent": "var(--secondary)",
-  "--border": "color-mix(in srgb, var(--foreground) 18%, transparent)",
-} as CSSProperties;
 
 export interface RailProps {
   readonly tool: ToolId;

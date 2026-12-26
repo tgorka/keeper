@@ -17,11 +17,13 @@ import {
   type RefCallback,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
+import { isQuiet, onQuiet } from "@/lib/quiet";
 import {
   ambienceCookie,
   insideWater,
@@ -121,6 +123,7 @@ function useDrawsItself(running: boolean): { heavy: boolean; again(): void } {
       port2.postMessage(null);
     };
     port1.onmessage = () => {
+      if (isQuiet()) return;
       held.push(performance.now() - began);
       if (held.length < TIMED) {
         frame = requestAnimationFrame(time);
@@ -129,10 +132,21 @@ function useDrawsItself(running: boolean): { heavy: boolean; again(): void } {
       held.sort((a, b) => a - b);
       setHeavy(held[1] > LIGHT_FRAME_MS);
     };
-    const settled = window.setTimeout(() => {
-      frame = requestAnimationFrame(time);
-    }, SETTLED_MS);
+    let settled: number | undefined;
+    // Nothing moves while it is quiet, and what somebody else does then would be timed: it begins anew after it.
+    const begin = () => {
+      window.clearTimeout(settled);
+      cancelAnimationFrame(frame);
+      held.length = 0;
+      if (isQuiet()) return;
+      settled = window.setTimeout(() => {
+        frame = requestAnimationFrame(time);
+      }, SETTLED_MS);
+    };
+    begin();
+    const leave = onQuiet(begin);
     return () => {
+      leave();
       window.clearTimeout(settled);
       cancelAnimationFrame(frame);
       port1.close();
@@ -302,6 +316,16 @@ export function useAmbience(
     },
     [measure],
   );
+  // While it is quiet it stands still, as it does for typing. Past React on purpose: a state here would draw all of the map at the
+  // very moment somebody asked for the frames. React writes the attribute at a change of its own, so this follows each of them.
+  useLayoutEffect(() => {
+    const show = () => {
+      const view = backdrop.current?.closest<HTMLElement>("[data-ambient]");
+      if (view) view.dataset.ambient = ambient === "running" && isQuiet() ? "held" : ambient;
+    };
+    show();
+    return onQuiet(show);
+  }, [ambient]);
   useEffect(() => {
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);

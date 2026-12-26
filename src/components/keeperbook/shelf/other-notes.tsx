@@ -21,9 +21,12 @@ export const NOTE_ATTRIBUTE = "data-shelf-note";
 /** The drive's ordinary notes: to be found by title and read, never written on. */
 export function OtherNotes({
   notes,
+  hidden,
   onRead,
 }: {
   readonly notes: readonly OrdinaryNote[];
+  /** How many private ones are left out. */
+  readonly hidden: number;
   readonly onRead: (note: OrdinaryNote) => void;
 }) {
   const [query, setQuery] = useState("");
@@ -33,15 +36,18 @@ export function OtherNotes({
     () => (wanted === "" ? notes : notes.filter((note) => titleMatches(note.title, wanted))),
     [notes, wanted],
   );
-  if (notes.length === 0) {
+  if (notes.length === 0 && hidden === 0) {
     return null;
   }
   return (
     <section aria-labelledby="keeperbook-other-notes">
       <div className="mt-7 mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
-        <h2 id="keeperbook-other-notes" className="mr-auto text-title">
+        <h2 id="keeperbook-other-notes" className="text-title">
           Other notes
         </h2>
+        <p className="mr-auto text-meta text-muted-foreground">
+          {hidden > 0 && `${hidden.toLocaleString()} private`}
+        </p>
         {notes.length >= LONG_LIST && (
           <Input
             type="search"
@@ -57,7 +63,7 @@ export function OtherNotes({
         )}
       </div>
       <p role="status" className="text-muted-foreground text-sm empty:hidden">
-        {found.length === 0 ? NO_NOTES_FOUND : ""}
+        {found.length === 0 && notes.length > 0 ? NO_NOTES_FOUND : ""}
       </p>
       <ul>
         {found.slice(0, rows).map((note) => (

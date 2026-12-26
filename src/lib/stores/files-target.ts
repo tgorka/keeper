@@ -5,7 +5,7 @@
  * Every part is Rust's: the domain and drive name as `ReadOnlyRootVm` names a drive, the
  * folder and entry as `GraphFileVm` carries them. Nothing here composes a path. The drive's
  * browser in Files ({@link useFilesTarget}) takes the target that names it as soon as it goes
- * there ({@link filesTargetStore}'s `take`), then selects the entry if that folder lists: a
+ * there ({@link filesTargetStore}'s `take`), then selects the entry, and opens it where that is asked, if that folder lists: a
  * folder that is gone or fails to list never holds the browser. A target no browser took is
  * let go when the person leaves Files, so it never moves a browser on a later visit.
  */
@@ -23,6 +23,8 @@ export interface FilesTarget {
   folder: string;
   /** The entry to select in that folder. */
   entryId: string;
+  /** Open it too, where it is a file: it was asked for itself, not for where it lies. */
+  open?: boolean;
   /** Tells two asks for the same place apart. */
   seq: number;
 }

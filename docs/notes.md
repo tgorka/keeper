@@ -106,6 +106,8 @@ is read from the file and written into it as ever, and the `#tags` in the text s
   was closed, if another device wrote in the file before keeper was open again.
 - **`private` counts wherever it is said.** A note its file calls private is hidden though its node does
   not say so, and such a tag comes off in the file alone: keeper writes no file for a tag.
+  Keeperbook's shelf leaves such notes out as well, but a device without a notes vault knows only what the
+  map says: there it still names a note that only its text calls private, and without a map any private note.
 - **Without a node everything is as before**: a vault in no drive, a drive that is not on the map, a
   phone, which has no graph, a note the import has not placed yet, and a saved space, whose name and
   query its own editor writes into its file.

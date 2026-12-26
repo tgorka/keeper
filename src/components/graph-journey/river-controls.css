@@ -63,6 +63,19 @@
   .journey-corner button + button {
     display: none;
   }
+
+  /* "Pen only" must answer a finger: it lies over the flags, as small as it can be. */
+  .journey-corner {
+    z-index: 7;
+  }
+
+  .journey-corner-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 
 .journey-corner button {
@@ -77,6 +90,11 @@
   background: color-mix(in srgb, var(--river-pill) 80%, transparent);
   color: var(--journey-ink);
   font-size: 13px;
+}
+
+.journey-corner button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--river-row-selected) 70%, var(--river-pill));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 45%, transparent);
 }
 
 .journey-topline > * {
