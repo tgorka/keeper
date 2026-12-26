@@ -590,6 +590,8 @@ def shrunk(world):
 
     def back_there(how):
         world.hidden_now(how)
+        # Its list is read anew; the row is there once it was.
+        wait(f"the map has its list, {how}", lambda: (world.own(where) or [None, None])[1], 20)
         now = world.at_rest(lambda: world.own(where))
         same(now[:2], place[:2], f"the stone and the row, {how}")
         # A chosen row that was cut at the edge comes back whole: less than a row.
