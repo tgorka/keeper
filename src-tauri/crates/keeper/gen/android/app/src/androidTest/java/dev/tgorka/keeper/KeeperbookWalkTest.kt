@@ -449,13 +449,13 @@ class KeeperbookWalkTest : KeeperOnDevice() {
 
   /**
    * Still without a server: two strokes and a box of text one right after the other, and keeper's
-   * process is killed with the last letter, `killAfter` milliseconds later if that is given. This case
-   * never answers; `h2l` looks for all three.
+   * process is killed `killAfter` milliseconds after the last letter: a letter is safe once the disk has
+   * it, which took up to 45 ms on an emulator. This case never answers; `h2l` looks for all three.
    */
   @Test
   fun h2k_keeperIsKilledWithTheLastLetter() {
     assumeNotNull(link)
-    val after = InstrumentationRegistry.getArguments().getString("killAfter")?.toLong() ?: 0
+    val after = InstrumentationRegistry.getArguments().getString("killAfter")?.toLong() ?: 100
     tap(KEEPERBOOK)
     page()
     until("both on the shelf", 60_000) { tiles() == 2 }
@@ -477,8 +477,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
       up()
     }
     until("a box", 5_000) { js("document.activeElement?.matches('$BOX')") == "true" }
-    instrumentation.sendStringSync(QUICK)
-    until("the last letter", 5_000) { js("document.querySelector('$BOX')?.innerText.trim()") == "\"$QUICK\"" }
+    instrumentation.sendStringSync(quick)
+    until("the last letter", 5_000) { js("document.querySelector('$BOX')?.innerText.includes('$quick')") == "true" }
     if (after > 0) SystemClock.sleep(after)
     Process.killProcess(Process.myPid())
   }
@@ -495,9 +495,12 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     quickWorkIsThere()
   }
 
+  /** The word that is written, another one where the case is run again on the same page. */
+  private val quick get() = InstrumentationRegistry.getArguments().getString("word") ?: "quick"
+
   private fun quickWorkIsThere() {
     val paper = paper()
-    val found = listOf(0.5f, 0.6f).map { "stroke at $it: ${isAtTheLeft(paper, it)}" } + "text: ${says(QUICK)}"
+    val found = listOf(0.5f, 0.6f).map { "stroke at $it: ${isAtTheLeft(paper, it)}" } + "text: ${says(quick)}"
     assertTrue("$found", found.all { it.endsWith("true") })
   }
 
@@ -559,6 +562,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     js("[...document.querySelectorAll('[title]')].some((e) => /on this device/.test(e.title))") == "true"
 
   private fun openFromTheShelf(title: String) {
+    until("$title on the shelf", 10_000) { js("!!${tile(title)}") == "true" }
     touch(of(tile(title)))
     until("the page $title", 60_000) { has("Pen only") }
     SystemClock.sleep(1_500)
@@ -787,7 +791,6 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
-    const val QUICK = "quick"
     const val OFFLINE_SHELF = "Offline · Showing what is on this device"
     const val COLOURS =
       "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"

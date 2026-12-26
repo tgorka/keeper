@@ -39,6 +39,8 @@ if [ -n "${WALK_LINK:-}" ]; then
   # The shell on the device reads the line again: the link goes in its quotes.
   RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
 fi
+# The word `h2k` writes, `h2l` and `h4` look for: another one where they run again on the same page.
+[ -z "${WORD:-}" ] || RUNNER="-e word $WORD $RUNNER"
 
 if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
   "$ADB" uninstall dev.tgorka.keeper </dev/null
