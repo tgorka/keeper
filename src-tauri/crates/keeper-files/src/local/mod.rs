@@ -1936,9 +1936,7 @@ impl Files {
     /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
-        if self.transfer.is_some() {
-            self.flush()?;
-        }
+        let _ = self.flush_for_sync(self.transfer.is_some())?;
         self.on_round_after_flush()
     }
 

@@ -2106,11 +2106,13 @@ impl LocalStore {
     }
 
     /// Persist durable mark-cleanup obligations in one transaction before
-    /// sending the command.
+    /// sending the command. Refuses if this `(server, domain)` has already been
+    /// marked left.
     ///
     /// # Errors
     ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
+    /// Returns [`FilesError::Local`] (`Left`) if the domain was left, or
+    /// [`FilesError::Storage`] on SQLite failure.
     pub fn stage_mark_cleanups(&self, items: &[MarkCleanup]) -> Result<(), FilesError> {
         if items.is_empty() {
             return Ok(());
@@ -2119,6 +2121,19 @@ impl LocalStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
+        let left: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.left_key()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if let Some(domain) = left {
+            return Err(FilesError::Local(
+                keeper_files_api::local::LocalRefusal::Left { domain },
+            ));
+        }
         for item in items {
             tx.execute(
                 "INSERT OR REPLACE INTO mark_cleanups \
@@ -2897,6 +2912,21 @@ mod tests {
             assert!(v >= 2);
         }
         let reopened = LocalStore::open(&db, "https://srv.example", "dom").expect("reopen");
-        assert_eq!(reopened.mark_cleanups().expect("still there"), vec![ob]);
+        assert_eq!(
+            reopened.mark_cleanups().expect("still there"),
+            vec![ob.clone()]
+        );
+
+        // Leave fence inside stage_mark_cleanups: after mark_left(), staging
+        // through a retained handle is rejected and writes zero rows.
+        reopened.mark_left().expect("mark left");
+        let err = reopened
+            .stage_mark_cleanups(std::slice::from_ref(&ob))
+            .expect_err("left domain must reject staging");
+        assert!(matches!(
+            err,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. })
+        ));
+        assert!(reopened.mark_cleanups().expect("empty").is_empty());
     }
 }

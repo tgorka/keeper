@@ -1652,6 +1652,571 @@ fn an_unresolved_mark_cleanup_does_not_block_writes_and_recovers_cleanly() {
     );
 }
 
+/// Round-3 Fix 1 (standalone CLI read starvation): `FilesModule::flush_on_read`
+/// reconciles cleanup-only `mark_cleanups` on `files.ls` and `files.drives`
+/// even when `files-queue.json` is completely empty.
+#[cfg(feature = "module")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_cli_flush_on_read_reconciles_cleanup_only_obligations() {
+    use keeper_files::module::{FilesBinding, FilesModule};
+    use keeper_runtime::{AppInfo, Runtime};
+
+    struct ToggleMarks {
+        marked: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl WrittenMarks for ToggleMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.calls.lock().expect("calls").push(entry_id.to_owned());
+            self.marked.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    for verb in ["files.ls", "files.drives"] {
+        let world = Arc::new(World::new());
+        let id = world.file("CliRead.md", &[b"one", b"two"]);
+        let event = world.server.events().last().expect("event").0.id.clone();
+        let marks = Arc::new(ToggleMarks {
+            marked: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(TempDir::new().expect("state"));
+        let layout = Layout::under(state.path());
+
+        // Stage a cleanup-only Unanswered obligation (byte queue stays empty).
+        {
+            let stager = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+            for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+                stager.subscribe(unit).expect("subscribe");
+            }
+            stager.pull();
+            let files = Files::new(
+                "http://stand-in",
+                stager.source(DOMAIN),
+                Some(transfer(&world, state.path())),
+                &layout,
+            )
+            .expect("files")
+            .with_receipt_wait(Duration::from_millis(60))
+            .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+            files.subscribe_drives().expect("drives");
+            stager.pull();
+            stager.step_rounds();
+            assert!(matches!(
+                files.reverse(&event),
+                Err(FilesError::Unanswered(_))
+            ));
+            assert!(files.pending().expect("empty byte queue").is_empty());
+            assert_eq!(files.mark_cleanups().expect("cleanups").len(), 1);
+        }
+
+        // Receipt is now available, and a late concurrent mark stands on id.
+        let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+        for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+        marks.marked.store(true, Ordering::SeqCst);
+
+        let open_world = Arc::clone(&world);
+        let open_replica = Arc::clone(&replica);
+        let open_state = Arc::clone(&state);
+        let open_marks = Arc::clone(&marks);
+        let module = FilesModule::new(vec![FilesBinding {
+            server: "http://stand-in".to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: Arc::new(move || {
+                let xfer = (verb == "files.ls").then(|| transfer(&open_world, open_state.path()));
+                let files = Files::new(
+                    "http://stand-in",
+                    open_replica.source(DOMAIN),
+                    xfer,
+                    &Layout::under(open_state.path()),
+                )
+                .map_err(|e| e.to_string())?
+                .with_receipt_wait(Duration::from_millis(500))
+                .with_marks(Arc::clone(&open_marks) as Arc<dyn WrittenMarks>);
+                let _ = files.subscribe_drives();
+                open_replica.pull();
+                Ok(files)
+            }),
+        }])
+        .flush_on_read();
+        let info = AppInfo {
+            version: "0".into(),
+            build: "test".into(),
+            snapshot_digest: "d".into(),
+            module_digests: std::collections::BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_, dispatch) = Runtime::build(info, vec![Arc::new(module)]).expect("runtime starts");
+        let target = json!({ "server": "http://stand-in", "domain": DOMAIN });
+        let input = if verb == "files.ls" {
+            json!({ "target": target, "drive": DRIVE, "path": "" })
+        } else {
+            json!({ "target": target })
+        };
+        let answer = dispatch.call(verb, input).await.expect("cli read");
+        assert!(
+            answer.get("flush_error").is_none(),
+            "unexpected flush_error on {verb}: {answer}"
+        );
+        assert!(
+            !marks.marked.load(Ordering::SeqCst),
+            "{verb} with flush_on_read must clear cleanup-only late mark"
+        );
+        assert_eq!(
+            marks.calls.lock().expect("calls").as_slice(),
+            &[id.clone(), id.clone()],
+            "{verb} must call take_away for the staged entry"
+        );
+        let check = Files::new(
+            "http://stand-in",
+            replica.source(DOMAIN),
+            None,
+            &Layout::under(state.path()),
+        )
+        .expect("check");
+        assert!(
+            check.mark_cleanups().expect("cleanups").is_empty(),
+            "{verb} must drain mark_cleanups"
+        );
+    }
+}
+
+/// Round-3 Fix 2 (folder sync resilience): a poisoned receipt in
+/// `mark_cleanups` must NOT prevent `write_back` from walking/uploading local
+/// edits or `on_round` from syncing pinned server files, while explicit
+/// `flush()` still surfaces the error.
+#[test]
+fn a_poisoned_mark_cleanup_does_not_suppress_writeback_or_on_round() {
+    struct PerEntryMarks {
+        marked: Mutex<std::collections::HashSet<String>>,
+    }
+    impl WrittenMarks for PerEntryMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.marked.lock().expect("marked").remove(entry_id);
+            Ok(())
+        }
+    }
+
+    let world = World::new();
+    let bad_id = world.file("BadSync.md", &[b"b1", b"b2"]);
+    let bad_event = world.server.events().last().expect("bad").0.id.clone();
+    let good_id = world.file("GoodSync.md", &[b"g1", b"g2"]);
+    let good_event = world.server.events().last().expect("good").0.id.clone();
+    let marks = Arc::new(PerEntryMarks {
+        marked: Mutex::new(std::collections::HashSet::new()),
+    });
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let layout = Layout::under(state.path());
+
+    // Stage one poisoned and one valid Unanswered mark_cleanup.
+    let bad_req = {
+        let stager = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+        for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+            stager.subscribe(unit).expect("subscribe");
+        }
+        stager.pull();
+        let files = Files::new(
+            "http://stand-in",
+            stager.source(DOMAIN),
+            Some(transfer(&world, state.path())),
+            &layout,
+        )
+        .expect("files")
+        .with_receipt_wait(Duration::from_millis(60))
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+        files.subscribe_drives().expect("drives");
+        stager.pull();
+        stager.step_rounds();
+        let bad_req = match files.reverse(&bad_event).expect_err("bad unanswered") {
+            FilesError::Unanswered(req) => req,
+            other => panic!("expected Unanswered, got {other}"),
+        };
+        assert!(matches!(
+            files.reverse(&good_event),
+            Err(FilesError::Unanswered(_))
+        ));
+        bad_req
+    };
+
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+    let now = Arc::new(AtomicI64::new(1_800_000_000_000));
+    let clock = Arc::clone(&now);
+    let files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &layout,
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_probes(Probes {
+        clock: Arc::new(move || clock.load(Ordering::SeqCst)),
+        space: Arc::new(|_| Ok(u64::MAX)),
+        open: Arc::new(|_: &Path| OpenFileState::Closed),
+        ..Probes::default()
+    })
+    .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    files.set_folder(DRIVE, folder.path()).expect("set_folder");
+    files
+        .pin(
+            &Target::Path {
+                drive: DRIVE.to_owned(),
+                path: String::new(),
+            },
+            &mut |_| {},
+        )
+        .expect("pin drive");
+
+    // Poison bad_req's receipt query and set late mark on good_id.
+    marks.marked.lock().expect("marked").insert(good_id.clone());
+    let poisoned = bad_req.clone();
+    replica.listen(move |sql, params| {
+        if sql.contains("files_receipts")
+            && params
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(&poisoned))
+        {
+            return Err(ReplicaError::Client("malformed receipt".to_owned()));
+        }
+        Ok(())
+    });
+
+    // Write a new file in the bound folder: write_back must NOT be suppressed.
+    fs::write(folder.path().join("local-new.txt"), b"from folder").expect("write");
+    let mut wb = WriteBack::new().without_watcher().with_settle_ms(SETTLE);
+    for _ in 0..3 {
+        files
+            .write_back(&mut wb)
+            .expect("write_back proceeds despite poisoned cleanup");
+        now.fetch_add(2 * SETTLE as i64, Ordering::SeqCst);
+    }
+    replica.pull();
+    assert!(
+        world
+            .server
+            .entries()
+            .iter()
+            .any(|e| e.name == "local-new.txt"),
+        "write_back must walk and upload new file despite poisoned cleanup"
+    );
+    assert!(
+        !marks.marked.lock().expect("marked").contains(&good_id),
+        "valid cleanup still reconciled during write_back"
+    );
+
+    // Another device adds a file on the server: on_round must still sync pins!
+    let _remote = world.file("remote-pinned.txt", &[b"from server"]);
+    replica.pull();
+    files
+        .on_round()
+        .expect("on_round proceeds despite poisoned cleanup");
+    assert_eq!(
+        fs::read(folder.path().join("remote-pinned.txt")).expect("materialized by on_round"),
+        b"from server"
+    );
+
+    // sync_now must also proceed despite the poisoned cleanup.
+    let synced = files
+        .sync_now(false)
+        .expect("sync_now proceeds despite poisoned cleanup");
+    assert!(
+        synced.sentence.contains("Pinned files are up to date."),
+        "sync_now must reach on_round: {}",
+        synced.sentence
+    );
+
+    // Explicit flush() still surfaces the poisoned-receipt error.
+    let err = files.flush().expect_err("explicit flush surfaces error");
+    assert!(matches!(err, FilesError::Replica(_)), "{err}");
+    let remaining = files.mark_cleanups().expect("cleanups");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].entry_id, bad_id);
+}
+
+/// Round-3 Fix 3 (leave fence): a retained `Files` handle rejects `reverse`
+/// after `leave()`, and even if `mark_left()` races after `guard_left()`,
+/// `stage_mark_cleanups` rejects inside its SQLite transaction and writes zero
+/// rows.
+#[test]
+fn leave_fence_rejects_reverse_and_mark_cleanup_staging() {
+    struct Counted(AtomicI64);
+    impl WrittenMarks for Counted {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 1. Direct guard_left on Files::reverse through a retained handle.
+    let world = World::new();
+    let id = world.file("Left.md", &[b"one", b"two"]);
+    let marks = Arc::new(Counted(AtomicI64::new(0)));
+    let dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    let event = newest_event(&dev, &id);
+    dev.files.leave().expect("leave");
+    let before_cmds = world.server.commands();
+    let err = dev.files.reverse(&event).expect_err("left domain refused");
+    assert!(
+        matches!(
+            err,
+            FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(world.server.commands(), before_cmds);
+    assert_eq!(marks.0.load(Ordering::SeqCst), 0);
+    assert!(dev.files.mark_cleanups().expect("cleanups").is_empty());
+
+    // 2. Race: mark_left() lands after guard_left() and before
+    // stage_mark_cleanups(). The SQLite transaction itself refuses staging.
+    struct LeaveDuringTakeMark {
+        local_db: std::path::PathBuf,
+    }
+    impl WrittenMarks for LeaveDuringTakeMark {
+        fn take_away(&self, _: &str) -> Result<(), MarkStays> {
+            let store =
+                keeper_files::local::LocalStore::open(&self.local_db, "http://stand-in", DOMAIN)
+                    .expect("open local");
+            store.mark_left().expect("concurrent mark_left");
+            Ok(())
+        }
+    }
+    let world = World::new();
+    let _id = world.file("RaceLeft.md", &[b"one", b"two"]);
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+    let state = TempDir::new().expect("state");
+    let layout = Layout::under(state.path());
+    let files = Files::new(
+        "http://stand-in",
+        replica.source(DOMAIN),
+        Some(transfer(&world, state.path())),
+        &layout,
+    )
+    .expect("files")
+    .with_receipt_wait(Duration::from_millis(500))
+    .with_marks(Arc::new(LeaveDuringTakeMark {
+        local_db: layout.local_db.clone(),
+    }));
+    files.subscribe_drives().expect("drives");
+    replica.pull();
+    let event = world.server.events().last().expect("event").0.id.clone();
+    let before_cmds = world.server.commands();
+    let err = files
+        .reverse(&event)
+        .expect_err("stage_mark_cleanups refused after concurrent leave");
+    assert!(
+        matches!(
+            err,
+            FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(world.server.commands(), before_cmds);
+    assert!(files.mark_cleanups().expect("cleanups").is_empty());
+}
+
+/// Round-3 Fix 4 (coverage gaps): (a) multipage `files.history` recovery (>100
+/// events), (b) truncated/missing history stays conservatively staged, and
+/// (c) `Delivered::NotSent` on `ReplicaError::Closed` retires immediately for
+/// both `reverse` and `restore`.
+#[test]
+fn multipage_history_missing_id_and_closed_not_sent_are_handled_cleanly() {
+    struct ToggleMarks {
+        marked: AtomicBool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl WrittenMarks for ToggleMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.calls.lock().expect("calls").push(entry_id.to_owned());
+            self.marked.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // (a) Multipage history (>100 events) pruned-receipt recovery & superseded
+    // orphan retirement on page 2.
+    let world = World::new();
+    let id = world.file("LongHistory.md", &[b"v1"]);
+    for n in 2..=106 {
+        let body = format!("v{n}");
+        world.save("ana", &id, body.as_bytes());
+    }
+    let rev106_event = world.server.events().last().expect("v106").0.id.clone();
+    let marks = Arc::new(ToggleMarks {
+        marked: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
+    let mut dev = device_with(&world, Some(Arc::clone(&marks) as Arc<dyn WrittenMarks>));
+    dev.files = dev.files.with_receipt_wait(Duration::from_millis(60));
+    dev.replica.step_rounds();
+    assert!(matches!(
+        dev.files.reverse(&rev106_event),
+        Err(FilesError::Unanswered(_))
+    ));
+    assert_eq!(world.holds(&id), b"v105");
+
+    // Reconcile on a fresh replica lacking the original receipt row: entry is
+    // at rev 107 (on page 2 of files.history, past LIMIT_MAX = 100).
+    let fresh = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.page2", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.page2") {
+        fresh.subscribe(unit).expect("subscribe");
+    }
+    fresh.pull();
+    let fresh_files = Files::new(
+        "http://stand-in",
+        fresh.source(DOMAIN),
+        Some(transfer(&world, dev._state.path())),
+        &Layout::under(dev._state.path()),
+    )
+    .expect("fresh files")
+    .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    fresh_files.subscribe_drives().expect("drives");
+    fresh.pull();
+    marks.marked.store(true, Ordering::SeqCst);
+    fresh_files
+        .flush()
+        .expect("multipage history finds page-2 accepted reversal");
+    assert!(!marks.marked.load(Ordering::SeqCst));
+    assert!(fresh_files.mark_cleanups().expect("cleanups").is_empty());
+
+    // Also verify a crash-before-send orphan at rev 107 retires once rev 108
+    // supersedes it on page 2, without stripping rev 108's rightful mark.
+    let local = keeper_files::local::LocalStore::open(
+        &dev._state.path().join("files.sqlite"),
+        "http://stand-in",
+        DOMAIN,
+    )
+    .expect("local");
+    local
+        .stage_mark_cleanups(&[MarkCleanup {
+            id: ulid::Ulid::new().to_string(),
+            entry_id: id.clone(),
+            descriptor: "files.reverse".to_owned(),
+            request_id: ulid::Ulid::new().to_string(),
+            expected_revision: "107".to_owned(),
+            confirmed: false,
+        }])
+        .expect("stage page-2 orphan");
+    world.save("bea", &id, b"v108");
+    fresh.pull();
+    marks.marked.store(true, Ordering::SeqCst);
+    fresh_files
+        .flush()
+        .expect("multipage history retires superseded page-2 orphan");
+    assert!(fresh_files.mark_cleanups().expect("cleanups").is_empty());
+    assert!(
+        marks.marked.load(Ordering::SeqCst),
+        "superseded page-2 orphan must preserve v108 mark"
+    );
+
+    // (b) Missing-request-ID / truncated history stays conservatively staged:
+    // both when history omits the transition altogether (`events: []`) and when
+    // the event consuming `expected_revision` has a blank or missing request_id.
+    let world = World::new();
+    let id = world.file("MissingHist.md", &[b"one", b"two", b"three"]);
+    let rev3_raw = world.server.events().last().expect("rev3").clone();
+    let mut blank_req_event = serde_json::to_value(&rev3_raw.0).expect("event json");
+    blank_req_event["request_id"] = json!("");
+    let blank_req_page = vec![json!({
+        "events": [{
+            "event": blank_req_event,
+            "ops": rev3_raw.1,
+        }],
+        "scanned_through": rev3_raw.0.seq,
+    })
+    .as_object()
+    .expect("obj")
+    .clone()];
+    let empty_page = vec![json!({ "events": [], "scanned_through": "3" })
+        .as_object()
+        .expect("obj")
+        .clone()];
+    for page in [empty_page, blank_req_page] {
+        let marks = Arc::new(ToggleMarks {
+            marked: AtomicBool::new(true),
+            calls: Mutex::new(Vec::new()),
+        });
+        let (files, state) = files_with_override(
+            &world,
+            Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+            move |op, _| (op == "files.history").then(|| Ok(page.clone())),
+            |_, _, _| None,
+        );
+        let local = keeper_files::local::LocalStore::open(
+            &state.path().join("files.sqlite"),
+            "http://stand-in",
+            DOMAIN,
+        )
+        .expect("local");
+        local
+            .stage_mark_cleanups(&[MarkCleanup {
+                id: ulid::Ulid::new().to_string(),
+                entry_id: id.clone(),
+                descriptor: "files.reverse".to_owned(),
+                request_id: ulid::Ulid::new().to_string(),
+                expected_revision: "2".to_owned(),
+                confirmed: false,
+            }])
+            .expect("stage");
+        files
+            .flush()
+            .expect("flush with missing/blank request_id history stays conservative");
+        assert_eq!(
+            files.mark_cleanups().expect("cleanups").len(),
+            1,
+            "missing/blank request_id in history must stay conservatively staged"
+        );
+        assert!(marks.marked.load(Ordering::SeqCst));
+        assert!(marks.calls.lock().expect("calls").is_empty());
+    }
+
+    // (c) `Delivered::NotSent` on `ReplicaError::Closed` retires immediately
+    // for both `reverse` and `restore`.
+    let world = World::new();
+    let id = world.file("Closed.md", &[b"one", b"two"]);
+    let event = world.server.events().last().expect("event").0.id.clone();
+    let marks = Arc::new(ToggleMarks {
+        marked: AtomicBool::new(false),
+        calls: Mutex::new(Vec::new()),
+    });
+    let (files, _state) = files_with_override(
+        &world,
+        Arc::clone(&marks) as Arc<dyn WrittenMarks>,
+        |_, _| None,
+        |op, _, _| matches!(op, "files.reverse" | "files.put").then_some(Err(ReplicaError::Closed)),
+    );
+    assert!(matches!(files.reverse(&event), Err(FilesError::Offline(_))));
+    assert!(
+        files.mark_cleanups().expect("cleanups").is_empty(),
+        "Closed on reverse must retire staged obligation immediately"
+    );
+    assert!(matches!(
+        files.restore(&at(&id), "1", "2"),
+        Err(FilesError::Offline(_))
+    ));
+    assert!(
+        files.mark_cleanups().expect("cleanups").is_empty(),
+        "Closed on restore must retire staged obligation immediately"
+    );
+}
+
 /// Finding 5 (sync_view alignment): pending mark_cleanups are never reported by
 /// `sync_view` as files or bytes awaiting upload.
 #[test]

@@ -594,47 +594,57 @@ impl Files {
         self.flush_locked()
     }
 
+    /// Flush used by folder sync (`write_back`, `on_round`, `sync_now`):
+    /// reconciles mark-cleanup obligations without letting a persistent
+    /// cleanup error suppress walking folders, following moves, syncing pins,
+    /// releasing files, or reporting uploaded puts. Runs queued byte uploads
+    /// when `run_uploads` is true.
+    pub(crate) fn flush_for_sync(&self, run_uploads: bool) -> Result<Vec<PutReport>, FilesError> {
+        self.guard_left()?;
+        let _queue_guard = self.lock_queue();
+        if let Err(error) = self.reconcile_mark_cleanups() {
+            tracing::warn!(%error, "files: mark cleanup reconciliation error; continuing folder sync");
+        }
+        if run_uploads {
+            self.flush_uploads_locked()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         // Reconcile mark-cleanup obligations in their own pass independent of
         // FIFO byte uploads so a blocked upload never starves mark cleanup, and
         // a single cleanup error never blocks unrelated uploads.
         let cleanup_err = self.reconcile_mark_cleanups().err();
-        let mut reports = Vec::new();
-        let mut upload_err = None;
-        match self.queue.load() {
-            Ok(queued) => {
-                for pending in queued {
-                    match self.commit(pending, false, Relies::Nothing) {
-                        Ok(report) => {
-                            if let Err(err) = self.record_accepted(&report) {
-                                upload_err.get_or_insert(err);
-                                break;
-                            }
-                            let unreached = report.outcome == PutOutcome::Queued && !report.held;
-                            reports.push(report);
-                            if unreached {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            upload_err.get_or_insert(err);
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(err) => upload_err = Some(err),
+        match self.flush_uploads_locked() {
+            Ok(reports) => match cleanup_err {
+                Some(err) => Err(err),
+                None => Ok(reports),
+            },
+            Err(upload_err) => Err(cleanup_err.unwrap_or(upload_err)),
         }
-        if let Some(err) = cleanup_err.or(upload_err) {
-            return Err(err);
+    }
+
+    fn flush_uploads_locked(&self) -> Result<Vec<PutReport>, FilesError> {
+        let mut reports = Vec::new();
+        for pending in self.queue.load()? {
+            let report = self.commit(pending, false, Relies::Nothing)?;
+            self.record_accepted(&report)?;
+            let unreached = report.outcome == PutOutcome::Queued && !report.held;
+            reports.push(report);
+            if unreached {
+                break;
+            }
         }
         Ok(reports)
     }
 
     /// Claim the single background flush slot for this domain without blocking.
-    /// Returns `None` when no transfer is attached, the replica is not
-    /// connected, another background flush is already scheduled, an upload or
-    /// flush already holds the queue lock, or no non-refused put waits.
+    /// Returns `None` when the replica is not connected, another background
+    /// flush is already scheduled, an upload or flush already holds the queue
+    /// lock, or neither a non-refused put (with a transfer attached) nor a
+    /// mark-cleanup obligation waits.
     #[cfg(feature = "module")]
     pub(crate) fn claim_background_flush(&self) -> Option<BackgroundFlushGuard> {
         use std::sync::atomic::Ordering;

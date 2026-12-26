@@ -1840,9 +1840,7 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        if self.transfer.is_some() {
-            self.flush()?;
-        }
+        let _ = self.flush_for_sync(self.transfer.is_some())?;
         let held = self.follow(None)?;
         let now = self.now();
         let waiting = self.waiting_places()?;

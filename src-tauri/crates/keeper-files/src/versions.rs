@@ -633,6 +633,15 @@ impl Files {
         self.local.mark_cleanups()
     }
 
+    /// Whether any mark-cleanup obligation waits in the local store.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Storage`] on local store failure.
+    pub fn has_mark_cleanups(&self) -> Result<bool, FilesError> {
+        self.local.has_mark_cleanups()
+    }
+
     fn give_again(
         &self,
         entry: &Entry,
@@ -861,10 +870,12 @@ impl Files {
                 {
                     return Some(true);
                 }
-                if item.ops.iter().any(|op| {
-                    op.entity_id == ob.entry_id
-                        && op.before_revision.as_deref() == Some(ob.expected_revision.as_str())
-                }) {
+                if !item.event.request_id.is_empty()
+                    && item.ops.iter().any(|op| {
+                        op.entity_id == ob.entry_id
+                            && op.before_revision.as_deref() == Some(ob.expected_revision.as_str())
+                    })
+                {
                     superseded = true;
                 }
             }

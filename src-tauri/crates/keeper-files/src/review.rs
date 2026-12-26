@@ -638,6 +638,7 @@ impl Files {
     /// reached, [`FilesError::Unanswered`] when it may have been done, and
     /// [`FilesError::Row`] on a mismatched or empty preview.
     pub fn reverse(&self, event_id: &str) -> Result<Committed, FilesError> {
+        self.guard_left()?;
         let _queue_guard = self.lock_queue();
         // What the server would write says which files get other bytes.
         let preview = self.preview_reversal(event_id)?;
