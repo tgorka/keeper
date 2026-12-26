@@ -140,6 +140,9 @@ fn grown(store: &Store) -> (&'static str, String, Value) {
     let odd = json!({
         "sum": 0.1 + 0.2, "third": 1.0 / 3.0, "whole": 2.0, "small": 5e-324,
         "largest": 1.797_693_134_862_315_7e308, "count": i64::MIN, "below": -0.0,
+        // Ordinary shares, each of which `serde_json` would read back changed
+        // in its last digit without `float_roundtrip`.
+        "shares": [2.0 / 13.0, 12.0 / 13.0, 23.0 / 49.0],
         "list": [1, null, [], {}, "żółw\n\"\u{1}"], "": "no name", "a/b~c": true,
     });
     let mut parts = vec![("/state/odd".to_owned(), odd)];
