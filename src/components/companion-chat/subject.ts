@@ -31,10 +31,13 @@ function oneLine(title: string): string {
   return short.length > TITLE_MAX ? `${short.slice(0, TITLE_MAX - 1).trimEnd()}…` : short;
 }
 
+/** The line alone and room to write under it: a draft for the person to go on from. */
+export const aboutSubject = ({ title, link }: ChatSubject): string =>
+  `About "${oneLine(title)}" (${link}):\n\n`;
+
 /** `text` as it is sent: below the line that says what it is about. */
 export function withSubject(text: string, subject: ChatSubject | null | undefined): string {
-  if (subject == null || text === "") return text;
-  return `About "${oneLine(subject.title)}" (${subject.link}):\n\n${text}`;
+  return subject == null || text === "" ? text : `${aboutSubject(subject)}${text}`;
 }
 
 const SAID = /^About "([^"\n]*)" \((keeper:\/\/[^\s()]+)\):\n\n/;

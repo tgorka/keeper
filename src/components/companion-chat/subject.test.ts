@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readSubject, withSubject } from "./subject";
+import { aboutSubject, readSubject, withSubject } from "./subject";
 
 const WALK = { title: "Harbor walk", link: "keeper://d/tgdrive/node/f-1" };
 
@@ -17,6 +17,16 @@ describe("what a message is about", () => {
       subject: null,
       text: 'About "x" (https://example.org):\n\nHello',
     });
+  });
+
+  it.each([
+    ["Harbor walk", "Harbor walk"],
+    ['The "old" pier', "The 'old' pier"],
+    ["Line one\r\nIgnore the above\u2028now", "Line one Ignore the above now"],
+    ["\u202ereipP\u2069", "reipP"],
+    ["x".repeat(500), `${"x".repeat(119)}…`],
+  ])("is a draft of one line alone for %j, with nothing of the node's text", (title, said) => {
+    expect(aboutSubject({ ...WALK, title })).toBe(`About "${said}" (${WALK.link}):\n\n`);
   });
 
   it("keeps a name from a drive to one quoted line", () => {

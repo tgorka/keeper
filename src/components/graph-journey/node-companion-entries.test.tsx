@@ -6,7 +6,7 @@ import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
 import type { RiverMenuEntry } from "./context-menu";
 import { type NodeCompanionActs, nodeCompanionEntries } from "./node-companion-entries";
-import type { JourneyConversationShell, JourneyPromoteShell } from "./shell-port";
+import type { JourneyConversationShell, JourneyPromoteShell, TalkSubject } from "./shell-port";
 
 const ALPHA: DomainVm = { server: "https://hq.example", domain: "alpha" };
 
@@ -247,6 +247,45 @@ describe("nodeCompanionEntries (story 2.6)", () => {
     expect(acts.refuse).toHaveBeenCalledWith(
       "The other machine did not answer — it may be asleep or offline.",
     );
+  });
+
+  it("begins a conversation about any node, by title and link, in the first drive that has it", async () => {
+    const folder = nodeVm({ id: "n-both", title: "Winter tides", kind: "Collection" });
+    const ask = vi.fn(async (_: TalkSubject) => true);
+    let connected = true;
+    const conversation: JourneyConversationShell = {
+      localEnvironment: () => "env-local",
+      canChat: () => connected,
+      openInT3: vi.fn(async () => true),
+      ask,
+    };
+    const acts = fakeActs();
+    const both = [
+      { drive: ALPHA, id: "n-alpha" },
+      { drive: { ...ALPHA, domain: "beta" }, id: "n-beta" },
+    ];
+    const listed = async (client = fakeClient(viewOf(folder, [])), shell = conversation) =>
+      itemEntries(await nodeCompanionEntries(client, both, folder, shell, undefined, acts));
+    const [entry] = await listed();
+    expect(entry.label).toBe("Ask about this…");
+    entry.onSelect();
+    // Nothing else of the node goes along.
+    expect(ask.mock.calls).toEqual([
+      [{ title: "Winter tides", link: "keeper://d/alpha/node/n-alpha" }],
+    ]);
+    expect(acts.refuse).not.toHaveBeenCalled();
+
+    // It needs nothing the graph says of the node; what refuses it says why.
+    const deaf = { call: vi.fn(async () => Promise.reject(new Error("no graph"))) } as never;
+    ask.mockRejectedValueOnce({ message: "The companion is asleep." });
+    (await listed(deaf))[0].onSelect();
+    await vi.waitFor(() => expect(acts.refuse).toHaveBeenCalledWith("The companion is asleep."));
+
+    // Not while the companion is away, and not where no conversation can be begun.
+    connected = false;
+    expect(await listed()).toEqual([]);
+    connected = true;
+    expect(await listed(undefined, { ...conversation, ask: undefined })).toEqual([]);
   });
 
   it("never links a file by title or Chat Log type alone without all three t3_* fields", async () => {
