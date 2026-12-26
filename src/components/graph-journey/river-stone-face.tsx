@@ -66,8 +66,9 @@ const SEARCH_SORT_OPTIONS = [
  */
 const ENTRY_PITCH: Pitch = { share: 0, least: 34, most: 34 };
 /** The same under a finger. */
-const TOUCH_PITCH: Pitch = { share: 0, least: TOUCH, most: TOUCH };
+const TOUCH_PITCH: Pitch = { share: 0, least: TOUCH, most: TOUCH, touch: true };
 const MATCH_PITCH: Pitch = { share: 0, least: 48, most: 48 };
+const TOUCH_MATCH_PITCH: Pitch = { ...MATCH_PITCH, touch: true };
 const PAGER = { next: "Next files", first: "Back to first file" };
 
 const idOf = (hit: FinderHit) => hit.node.id;
@@ -454,7 +455,15 @@ export function RiverStoneFace({
             failed={results.status === "failed"}
             label={filtering ? `${stone.node.title} filter results` : `${stone.node.title} entries`}
             idOf={idOf}
-            pitch={filtering ? MATCH_PITCH : touch ? TOUCH_PITCH : ENTRY_PITCH}
+            pitch={
+              touch
+                ? filtering
+                  ? TOUCH_MATCH_PITCH
+                  : TOUCH_PITCH
+                : filtering
+                  ? MATCH_PITCH
+                  : ENTRY_PITCH
+            }
             startAt={kept.key === key ? kept.top : 0}
             onTop={onTop}
             onMore={finder.loadMore}

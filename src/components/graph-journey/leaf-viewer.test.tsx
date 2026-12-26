@@ -245,7 +245,14 @@ describe("which viewer (E02-REQ-33)", () => {
     for (const name of ["Save", "Rename file", "Delete file"]) {
       expect(within(dialog()).queryByRole("button", { name }), name).toBeNull();
     }
+    // The editor comes a moment after its tab; then it is there to read alone.
+    await waitFor(() => expect(dialog().querySelector(".cm-content")).not.toBeNull(), {
+      timeout: 8000,
+    });
     expect(dialog().querySelector('[contenteditable="true"]')).toBeNull();
+    for (const name of [/^Comment on selection/, /^Comments/]) {
+      expect(within(dialog()).queryByRole("button", { name }), String(name)).toBeNull();
+    }
     // It joins no live editing either: only its node was asked for.
     expect(new Set(calls)).toEqual(new Set(["graph.view_node"]));
 

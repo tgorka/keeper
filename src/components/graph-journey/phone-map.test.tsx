@@ -4,6 +4,7 @@
  */
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { phoneJourneyShell } from "@/lib/contributions/journey-shell";
 import { resetCoreClientForTest } from "@/lib/core";
 import { applied } from "@/lib/places/kept";
 import { answer, NO_PINS, opened, rig, settle } from "@/test/river-map-rig";
@@ -13,8 +14,10 @@ import type { PlacesDoc } from "./places/contract";
 import { newSearch } from "./places/kept-search";
 import { RIVER_MENU } from "./pressed";
 import { NO_QUESTION } from "./search-question";
+import type { JourneyShell } from "./shell-port";
 
-const PHONE = { changes: false, queries: false, touch: true };
+// The shell a phone gets, but for what its places come from: the rig has its own.
+const { places: _, LeafViewer: __, ...PHONE } = phoneJourneyShell;
 const SAID = "A Cypher query does not work on this device.";
 const query = newSearch(
   { ...NO_QUESTION, how: "cypher", text: "MATCH (n:Collection) RETURN n" },
@@ -38,7 +41,7 @@ const DOC = applied(
 
 const ASKS_QUERIES = ["graph.cypher", "graph.vocabulary"];
 
-async function phone(shell = PHONE) {
+async function phone(shell: Partial<JourneyShell> = PHONE) {
   const transport = rig();
   await opened({ doc: DOC, shell });
   await settle();
@@ -166,20 +169,22 @@ describe("the bar where no query is answered", () => {
 
 describe("the menus of a map that is only read", () => {
   const CHANGES =
-    /^(New |Add |Rules for agents|Rename|Delete|Move|Leave out|Export|Put back|Set |Edit)/;
+    /^(New |Add |Rules for agents|Rename|Delete|Move|Leave out|Export|Put back|Set |Edit)|window/;
   const items = () =>
     [...screen.getByRole("menu").querySelectorAll('[role^="menuitem"]')].map(
       (item) => item.textContent ?? "",
     );
 
-  it("have nothing that changes a drive, on a stone, on a row and in Options", async () => {
+  it("have nothing that changes a drive or opens a window, on a stone, on a row and in Options", async () => {
     await phone();
     const stone = document.querySelector<HTMLElement>(
       '[data-place="right"] [data-stone-button]',
     ) as HTMLElement;
-    const row = document.querySelector<HTMLElement>('[data-place="river"] [data-row]');
+    const row = document.querySelector<HTMLElement>(
+      '[data-place="river"] [data-row]',
+    ) as HTMLElement;
     for (const at of [stone, row]) {
-      if (at === null) continue;
+      expect(at).not.toBeNull();
       fireEvent.contextMenu(at);
       await screen.findByRole("menu");
       expect(items().filter((item) => CHANGES.test(item))).toEqual([]);

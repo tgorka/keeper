@@ -225,6 +225,9 @@ export const phoneJourneyShell: JourneyShell = {
   changes: false,
   queries: false,
   touch: true,
+  // There is one window, and a file opens over the map with no conversation beside it.
+  openWindow: undefined,
+  FileWorkspace: undefined,
   files: undefined,
   connections: undefined,
   leftOut: undefined,

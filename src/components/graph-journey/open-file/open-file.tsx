@@ -331,7 +331,7 @@ function Frame(props: OpenFileProps) {
             windows
               ? () => {
                   pass(closed);
-                  void openFileWindow(leaf.node, shell.openWindow);
+                  void openFileWindow(leaf.node, shell.openWindow ?? null);
                 }
               : undefined
           }

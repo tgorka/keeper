@@ -56,6 +56,7 @@ describe("the rows' height", () => {
   it("stays a height a finger can press and a rock can hold", () => {
     for (const lines of [1, 2] as const) {
       expect(rowHeight(lines, 200)).toBeGreaterThanOrEqual(38);
+      expect(rowHeight(lines, 200, true)).toBeGreaterThanOrEqual(44);
       expect(rowHeight(lines, 2000)).toBeLessThanOrEqual(64);
     }
   });

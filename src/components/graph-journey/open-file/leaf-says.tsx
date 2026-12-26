@@ -102,7 +102,8 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
     disabled: !now.managed,
     run: acts.versions,
   });
-  if (now.text) {
+  // A comment is for a conversation, and there is none where nothing is changed.
+  if (now.text && now.fixed !== true) {
     controls.push(
       {
         id: "comment",

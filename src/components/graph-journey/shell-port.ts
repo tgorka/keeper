@@ -171,9 +171,10 @@ export interface JourneyShell {
   touch?: boolean;
   /**
    * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
-   * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2).
+   * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2). Absent on a
+   * phone and a tablet, which have one window.
    */
-  openWindow(link: string, title: string, mode?: "river" | "file"): Promise<unknown>;
+  openWindow?(link: string, title: string, mode?: "river" | "file"): Promise<unknown>;
   /**
    * Whether this host supports standalone OS file viewer windows (`true` on desktop, `false` on
    * phones where leaves open in the in-app `LeafViewer` dialog instead; 0.14.2 review H1).

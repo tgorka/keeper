@@ -1143,6 +1143,7 @@ function JourneyMap(
         key={place.id}
         place={place}
         bounds={bounds.get(stone.node.id) ?? { left: 0, top: 0, width: 0, height: 0 }}
+        touch={touch}
         cutout={landscape.recordsCutout}
         onlyFresh={props.onlyFresh}
         onOnlyFresh={props.onOnlyFresh}
@@ -3175,7 +3176,7 @@ export default function RiverView({
     if (shell === undefined) return;
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
       fileOpened.current?.(node);
-      void openFileWindow(node, shell.openWindow);
+      void openFileWindow(node, shell.openWindow ?? null);
       return;
     }
     const [place] = atlas.placesOf(node.id);

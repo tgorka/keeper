@@ -628,6 +628,7 @@ function Body({
   views: HTMLElement | null;
   fileFrame?: FileFrame;
 }) {
+  const mayChange = useMayChange();
   switch (shown.kind) {
     case "loading":
       return <LoadingState phase={shown.phase} title={title} />;
@@ -659,7 +660,8 @@ function Body({
     }
     case "text": {
       const isMarkdown = shown.entry.format === "markdown";
-      const savable = !liveReadOnly && shown.entry.writable && !isOversizeForEditing(shown.text);
+      const savable =
+        mayChange && !liveReadOnly && shown.entry.writable && !isOversizeForEditing(shown.text);
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
           <RawRenderedView
@@ -768,6 +770,9 @@ export function LeafViewer({
   const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
   const [comments, setComments] = useState<readonly PassageComment[]>([]);
   const [commentsOpen, setCommentsOpen] = useState(false);
+  /** A comment is for a conversation, and where nothing is changed there is none to put it in. */
+  const commentable = useRef(mayChange);
+  commentable.current = mayChange;
   const [commentComposing, setCommentComposing] = useState(false);
   const [CommentsPanelView, setCommentsPanelView] = useState<CommentsPanelComponent | null>(
     () => cachedCommentsPanel,
@@ -889,7 +894,7 @@ export function LeafViewer({
           onFileResolvedRef.current?.({ entryId: next.entryId, fileName: next.file.name });
           const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
           setComments(keptComments);
-          if (keptComments.length > 0) setCommentsOpen(true);
+          if (keptComments.length > 0 && commentable.current) setCommentsOpen(true);
           const kept = standalone
             ? null
             : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
@@ -1586,6 +1591,7 @@ export function LeafViewer({
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
     if (
+      mayChange &&
       shown.kind === "text" &&
       event.altKey &&
       event.shiftKey &&
@@ -1670,11 +1676,18 @@ export function LeafViewer({
           conflict,
           name: openedFile.file.name,
           kind: openedFile.file.kind,
-          keep: async (side: "here" | "outside") => {
-            const why = await connectionKeep(domain.domain, conflictOf, openedFile.entryId, side);
-            askOrigin();
-            return why;
-          },
+          keep: mayChange
+            ? async (side: "here" | "outside") => {
+                const why = await connectionKeep(
+                  domain.domain,
+                  conflictOf,
+                  openedFile.entryId,
+                  side,
+                );
+                askOrigin();
+                return why;
+              }
+            : undefined,
         }
       : null;
   // A choice that was made is over: what the file holds may be the other text now.
@@ -1706,7 +1719,7 @@ export function LeafViewer({
         onSelect: () => void save(draft),
       });
     }
-    if (shown.kind === "text") {
+    if (shown.kind === "text" && mayChange) {
       entries.push({
         kind: "item",
         id: "comment-selection",
@@ -1925,7 +1938,7 @@ export function LeafViewer({
                 {saving ? "Saving…" : "Save"}
               </button>
             )}
-            {shown.kind === "text" && (
+            {shown.kind === "text" && mayChange && (
               <>
                 <button
                   type="button"
@@ -2263,6 +2276,7 @@ export function LeafViewer({
                     kind: versionsOf.file.kind,
                   },
                   canRestore: mayChange,
+                  canName: mayChange,
                   restoreOff: dirty || saving ? RESTORE_AFTER_SAVE : null,
                   saves,
                   onAnother: (restored) => {
