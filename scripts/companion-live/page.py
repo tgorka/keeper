@@ -65,65 +65,85 @@ class Socket:
                     return json.loads(text)
 
 
-def main():
-    where, origin, expression, *frame = sys.argv[1:]
+def find(where, origin):
+    """The inspector's socket of the page on `origin`, and its target there."""
     with urllib.request.urlopen(f"http://{where}/", timeout=20) as answer:
         listing = answer.read().decode()
-    # One row a page: its address, then the socket it is inspected on.
-    rows = [row for row in re.findall(r"<tr>.*?</tr>", listing, re.S) if origin in row]
+    # One row a page: its address, then the socket it is inspected on. keeper has
+    # its quick note's page beside its own, hidden, and in no fixed order.
+    rows = re.findall(r"<tr>.*?</tr>", listing, re.S)
+    rows = [row for row in rows if origin in row and "capture.html" not in row]
     paths = [m.group(0) for row in rows if (m := re.search(r"/socket/\d+/\d+/\w+", row))]
     if not paths:
         raise SystemExit(f"no page on {origin} is there")
     inspector = Socket(where, paths[0])
-    target = None
-    while target is None:
+    while True:
         said = inspector.receive()
         if said.get("method") == "Target.targetCreated":
             info = said["params"]["targetInfo"]
             if info["type"] == "page" and not info.get("isProvisional"):
-                target = info["targetId"]
+                return inspector, info["targetId"]
 
-    # The script world of each frame, by the frame's id.
-    worlds = {}
 
-    def ask(number, method, params):
+class Page:
+    """One page, asked as often as wanted over one socket."""
+
+    def __init__(self, where, origin):
+        self.inspector, self.target = find(where, origin)
+        self.number = 0
+        # The script world of each frame, by the frame's id.
+        self.worlds = {}
+
+    def ask(self, method, params):
+        self.number += 1
+        number = self.number
         inner = json.dumps({"id": number, "method": method, "params": params})
-        inspector.send(
+        self.inspector.send(
             {
-                "id": 1000 + number,
+                "id": 1000000 + number,
                 "method": "Target.sendMessageToTarget",
-                "params": {"targetId": target, "message": inner},
+                "params": {"targetId": self.target, "message": inner},
             }
         )
         while True:
-            said = inspector.receive()
+            said = self.inspector.receive()
+            if said.get("method") == "Target.targetDestroyed":
+                raise SystemExit("the page went")
             if said.get("method") != "Target.dispatchMessageFromTarget":
                 continue
             answer = json.loads(said["params"]["message"])
             if answer.get("method") == "Runtime.executionContextCreated":
                 context = answer["params"]["context"]
                 if context.get("type", "normal") == "normal":
-                    worlds[context["frameId"]] = context["id"]
+                    self.worlds[context["frameId"]] = context["id"]
             if answer.get("id") == number:
                 if "error" in answer:
                     raise SystemExit(f"the page did not answer: {answer['error']}")
                 return answer["result"]
 
-    wrapped = f"(async () => JSON.stringify(await ({expression})) ?? 'null')()"
-    question = {"expression": wrapped}
-    if frame:
-        ask(3, "Runtime.enable", {})
-        inside = ask(4, "Page.getResourceTree", {})["frameTree"].get("childFrames", [])
-        if len(inside) <= int(frame[0]):
-            raise SystemExit(f"the page has no frame {frame[0]}")
-        question["contextId"] = worlds[inside[int(frame[0])]["frame"]["id"]]
-    promise = ask(1, "Runtime.evaluate", question)["result"]
-    answer = ask(
-        2, "Runtime.awaitPromise", {"promiseObjectId": promise["objectId"], "returnByValue": True}
-    )
-    if answer.get("wasThrown"):
-        raise SystemExit(f"the page threw: {answer['result'].get('description')}")
-    print(answer["result"]["value"])
+    def value(self, expression, frame=None):
+        """The expression's value as JSON."""
+        wrapped = f"(async () => JSON.stringify(await ({expression})) ?? 'null')()"
+        question = {"expression": wrapped}
+        if frame is not None:
+            self.ask("Runtime.enable", {})
+            inside = self.ask("Page.getResourceTree", {})["frameTree"].get("childFrames", [])
+            if len(inside) <= frame:
+                raise SystemExit(f"the page has no frame {frame}")
+            question["contextId"] = self.worlds[inside[frame]["frame"]["id"]]
+        promise = self.ask("Runtime.evaluate", question)["result"]
+        answer = self.ask(
+            "Runtime.awaitPromise",
+            {"promiseObjectId": promise["objectId"], "returnByValue": True},
+        )
+        if answer.get("wasThrown"):
+            raise SystemExit(f"the page threw: {answer['result'].get('description')}")
+        return answer["result"]["value"]
+
+    def close(self):
+        self.inspector.s.close()
 
 
-main()
+if __name__ == "__main__":
+    where, origin, expression, *frame = sys.argv[1:]
+    print(Page(where, origin).value(expression, int(frame[0]) if frame else None))

@@ -118,6 +118,7 @@ export function companionSwitched(on: boolean): void {
   }
   epoch += 1;
   statusAtMs = 0;
+  activeWanted = 0;
   looking = null;
   waiting = null;
   const { settingsSeq } = companionStore.getState();
@@ -256,6 +257,9 @@ const archivedIn = (page: ThreadsPageVm, shelf: Shelf): Partial<CompanionState> 
 const first = (shelf: Shelf, wanted: number) =>
   ask("companion.threads", { shelf, limit: Math.min(PAGE_MOST, wanted) });
 
+/** How many of the active ones the list beside the companion asked for, whatever shelf the map is on. */
+let activeWanted = 0;
+
 /** The readings of the active shelf in their order, and the one that is shown. */
 let activeTurn = 0;
 let activeShown = 0;
@@ -286,8 +290,9 @@ async function keepActive(page: Promise<ThreadsPageVm>, waited = false): Promise
   const { page: active, failed } = await gathered(
     answer,
     "active",
-    shelf === "active" ? wanted : 0,
-    () => current() && companionStore.getState().shelf === shelf,
+    Math.max(shelf === "active" ? wanted : 0, activeWanted),
+    // The map went to another shelf: what was read for it alone is of no use.
+    () => current() && (activeWanted > 0 || companionStore.getState().shelf === shelf),
   );
   if (current()) {
     activeShown = turn;
@@ -453,6 +458,12 @@ export async function showMoreConversations(): Promise<string | null> {
   if (shelf === "active") return await readActive();
   await readOther();
   return companionStore.getState().other?.failed ?? null;
+}
+
+/** Show more of the active ones beside the companion; the shelf the map stands on stays as it is. */
+export async function showMoreActive(): Promise<string | null> {
+  activeWanted = (companionStore.getState().active?.rows.length ?? 0) + SHELF_STEP;
+  return await readActive();
 }
 
 /** Why something is not done with a conversation now: something else is. */

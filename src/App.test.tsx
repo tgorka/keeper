@@ -75,6 +75,7 @@ import { readersStore } from "@/lib/people/readers";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
+import { addAccountStore } from "@/lib/stores/add-account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
@@ -389,6 +390,18 @@ describe("App", () => {
       await waitFor(() => expect(setup()).toBeInTheDocument());
       expect(primaryViewStore.getState().view).toBe("inbox");
     });
+  });
+
+  it("says of the form that adds an account that it covers what lies over the shell (D-120)", async () => {
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    render(<App />);
+    await screen.findByRole("main");
+    act(() => addAccountStore.setState({ open: true }));
+    const over = await screen.findByRole("dialog", { name: "Add account" });
+    expect(over).toHaveAttribute("data-over-view");
+    act(() => addAccountStore.setState({ open: false }));
+    expect(screen.queryByRole("dialog", { name: "Add account" })).toBeNull();
   });
 
   it("renders the shell on a suppressed boot even if nothing records the dismissal", async () => {

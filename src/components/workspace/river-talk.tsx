@@ -19,7 +19,7 @@ import {
 import type { ChatSubject, CompanionChatHandle } from "@/components/companion-chat/lazy";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { companionOpen } from "@/lib/ipc/client";
+import { openCompanion } from "@/lib/stores/companion-inside";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import {
   type CompanionLoadState,
@@ -56,7 +56,7 @@ export interface RiverTalkProps {
 }
 
 const openThread = (target: { threadId?: string; environmentId?: string; prompt?: string }) =>
-  void companionOpen(target).catch(logFailure("journey.talk.open"));
+  void openCompanion(target).catch(logFailure("journey.talk.open"));
 
 export function RiverTalk(props: RiverTalkProps) {
   const { bounds, subject, onSubjectRemoved, dictate, asked, draft = null, onFold } = props;

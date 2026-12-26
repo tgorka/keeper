@@ -402,6 +402,101 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     assert!(again.contacting().is_empty());
 }
 
+/// The server's word before `hq` acts on it: `alpha` and `beta` are open, and
+/// from now on the server says what `then` is.
+async fn told(world: &World, then: Result<Discovery, RouteError>) -> (Arc<Hq>, ServerUrl) {
+    let server = world.paired("https://hq.example.org", &["alpha", "beta"]);
+    *lock(&world.routes.discovery) = Some(Ok(found(&["alpha", "beta"])));
+    let hq = world.hq();
+    hq.rediscovery_ms.store(100, Ordering::Relaxed);
+    hq.start().await.expect("starts");
+    until("both linked", || {
+        linked(&hq, "alpha") && linked(&hq, "beta")
+    })
+    .await;
+    *lock(&world.routes.discovery) = Some(then);
+    (hq, server)
+}
+
+/// Which of the two a start without the server opens by what the disk holds.
+async fn opens_after_a_kill(world: &World) -> Vec<&'static str> {
+    *lock(&world.routes.discovery) = None;
+    let again = world.hq();
+    again.start().await.expect("restarts");
+    let open = ["alpha", "beta"]
+        .into_iter()
+        .filter(|name| again.domain_here(name).is_some())
+        .collect();
+    again.shutdown().await;
+    open
+}
+
+/// The write of the server's word stands still in a pipe nobody reads: until it
+/// is on the disk nothing here goes by it, so no kill leaves an older word behind
+/// a newer deed. The pipe then refuses to be put on a disk, and the word is
+/// written once more by itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_is_on_the_disk_before_it_is_acted_upon() {
+    for (then, open) in [
+        (Err(RouteError::Unauthorized), &[][..]),
+        (Ok(found(&["alpha"])), &["alpha"][..]),
+    ] {
+        let world = World::new();
+        let (hq, server) = told(&world, then).await;
+        let dir = databases::server_dir(&world.data_dir(), &server);
+        let staged = dir.join("authorization.json.new");
+        // Between two answers the name is free.
+        until("a pipe in its way", || {
+            let made = std::process::Command::new("mkfifo").arg(&staged).output();
+            made.expect("mkfifo").status.success()
+        })
+        .await;
+        let asked = world.routes.discovered.load(Ordering::SeqCst);
+        until("the server said it", || {
+            world.routes.discovered.load(Ordering::SeqCst) > asked
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(hq.domain_here("beta").is_some(), "acted upon, and not kept");
+        assert!(world.live("beta").iter().any(|r| r.spec.link.is_some()));
+
+        let pipe = staged.clone();
+        tokio::task::spawn_blocking(move || std::fs::read(pipe))
+            .await
+            .expect("joins")
+            .expect("read");
+        until("acted upon", || hq.domain_here("beta").is_none()).await;
+        until("written at last", || {
+            Authorization::load(&world.data_dir(), &server) == lock(&hq.inner).authorization
+        })
+        .await;
+        hq.shutdown().await;
+        assert_eq!(opens_after_a_kill(&world).await, open);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_that_cannot_be_written_holds_here_and_after_a_kill_and_is_written_later() {
+    for then in [Err(RouteError::Unauthorized), Ok(found(&["alpha"]))] {
+        let world = World::new();
+        let (hq, server) = told(&world, then.clone()).await;
+        let dir = databases::server_dir(&world.data_dir(), &server);
+        let in_its_way = dir.join("authorization.json.new");
+        until("in its way", || std::fs::create_dir(&in_its_way).is_ok()).await;
+        until("refused in this run", || hq.domain_here("beta").is_none()).await;
+        assert_eq!(hq.domain_here("alpha").is_some(), then.is_ok());
+        assert!(!dir.join("authorization.json").exists());
+
+        std::fs::remove_dir(&in_its_way).expect("out of its way");
+        until("written", || {
+            Authorization::load(&world.data_dir(), &server) == lock(&hq.inner).authorization
+        })
+        .await;
+        hq.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn a_refused_database_is_retried_on_a_backoff_that_outlives_its_replica() {
     let world = World::new();

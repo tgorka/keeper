@@ -63,6 +63,18 @@ describe("the page's bars", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("takes the Text tool's hint away when a box opens, and no other words", () => {
+    open();
+    key("t");
+    expect(screen.getByText("Tap where you want to type.")).toBeVisible();
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    expect(screen.getByRole("textbox")).toBeVisible();
+    expect(screen.queryByText("Tap where you want to type.")).toBeNull();
+    act(() => surface.props?.onSay?.("Only empty rows can be removed."));
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 300 }));
+    expect(screen.getByText("Only empty rows can be removed.")).toBeVisible();
+  });
+
   it("moves along a bar with the arrows, with one tab stop", () => {
     open();
     const rail = screen.getByRole("toolbar", { name: "Writing tools" });
@@ -140,6 +152,8 @@ describe("the page's bars", () => {
       expect(penOnly()).toBeNull();
       finger("pen");
       expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+      // With it the bar is wider than the phone: it stays at the end of what is seen.
+      expect(penOnly()).toHaveClass("sticky", "right-0");
       act(() => surface.props?.onPenSeen?.());
       expect(surface.props?.tools.fingerDraws).toBe(false);
     });
@@ -167,6 +181,63 @@ describe("the page's bars", () => {
       press("Pen only");
       press("Pen only");
       expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: false });
+    });
+
+    it("the bar lies at the foot, the paper ends above it, and zoom stays clear of both", () => {
+      device(true);
+      atWidth(430);
+      open();
+      expect(screen.getByRole("toolbar", { name: "Writing tools" })).toHaveAttribute(
+        "aria-orientation",
+        "horizontal",
+      );
+      expect(screen.getByTestId("surface").parentElement).toHaveClass(
+        "bottom-[calc(60px+var(--safe-bottom))]",
+      );
+      expect(screen.getByRole("toolbar", { name: "Writing tools" })).toHaveClass(
+        "[&>button]:min-w-8",
+      );
+      const zoom = () => screen.getByRole("toolbar", { name: "Zoom" });
+      expect(zoom()).toHaveClass("bottom-[calc(68px+var(--safe-bottom))]");
+    });
+
+    it("held sideways zoom stands beside the bar where both fit, and else above it", () => {
+      device(true);
+      const zoom = () => screen.getByRole("toolbar", { name: "Zoom" });
+      const bar = () => screen.getByRole("toolbar", { name: "Writing tools" });
+      // The narrowest with a notch at both sides: ten tools and zoom fit, the bar at its own side.
+      atWidth(812);
+      const { unmount } = open();
+      expect(zoom()).toHaveClass("bottom-[calc(4px+var(--safe-bottom))]");
+      expect(bar()).toHaveClass("mr-auto");
+      // "Pen only" and the way to move the page make it longer than is left beside zoom.
+      finger("pen");
+      press("Pen only");
+      expect(zoom()).toHaveClass("bottom-[calc(68px+var(--safe-bottom))]");
+      expect(bar()).toHaveClass("mx-auto");
+      press("Pen only");
+      unmount();
+    });
+
+    it("a notice and a passing word stand above zoom where that is above the bar", async () => {
+      device(true);
+      atWidth(390);
+      const { session } = open();
+      act(() => session.tell({ save: "failed", notice: "failed" }));
+      expect(screen.getByRole("alert").closest('[class*="132px"]')).not.toBeNull();
+      press("Lasso");
+      const hint = await screen.findByText("Draw around items or tap one.");
+      expect(hint.closest('[class*="132px"]')).not.toBeNull();
+    });
+
+    it("a page that is only shown has no bar, and zoom stands at the foot", () => {
+      device(true);
+      atWidth(390);
+      open([], { reading: true });
+      expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
+      expect(screen.getByRole("toolbar", { name: "Zoom" })).toHaveClass(
+        "bottom-[calc(12px+var(--safe-bottom))]",
+      );
     });
 
     it("a tablet keeps its fingers for moving the page", () => {

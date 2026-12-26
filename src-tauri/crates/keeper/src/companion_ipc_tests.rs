@@ -419,6 +419,47 @@ fn the_opener_is_the_main_windows_and_the_atlass() {
     assert_eq!(admitted, LABELS[..2]);
 }
 
+/// The view inside keeper's window is the main window's alone (AA/AD-7): to
+/// every other the gate refuses each of its commands, and so does the command
+/// itself, with the refusal `companion_open` gives; and where no room was made
+/// for it the main window is told so.
+#[test]
+fn the_view_inside_is_the_main_windows_alone() {
+    let source = include_str!("companion_ipc.rs");
+    for name in [
+        "companion_inside_open",
+        "companion_inside_place",
+        "companion_inside_focus",
+        "companion_inside_detach",
+        "companion_inside_state",
+    ] {
+        for label in LABELS {
+            assert_eq!(admits(label, name), label == "main", "{label} {name}");
+        }
+        let from = source.find(&format!("fn {name}(")).expect(name);
+        let body = &source[from..];
+        let first = body[body.find("CoreError> {\n").expect("its body")..]
+            .lines()
+            .nth(1)
+            .expect("a line")
+            .trim();
+        let asks = [
+            "admit_inside(webview.label())?;",
+            "crate::core_ipc::admit_main(webview.label())?;",
+        ];
+        assert!(asks.contains(&first), "{name}: {first}");
+    }
+    let refused = crate::core_ipc::admit("nobody").expect_err("refused");
+    for label in LABELS {
+        let error = super::admit_inside(label).expect_err("no room was made");
+        if label == "main" {
+            assert_eq!(error.code, "UNSUPPORTED");
+        } else {
+            assert_eq!(error, refused, "{label}");
+        }
+    }
+}
+
 /// The commands' own bodies: `core_call` answers a page what the dispatch
 /// above does and nothing else, and `companion_open`'s answer is a `bool` by
 /// its type.

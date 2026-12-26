@@ -73,6 +73,9 @@ pub(crate) fn way(now: Option<&Url>, to: &Url, broken: bool) -> Way {
             if !broken
                 && same_origin(now, to)
                 && now.path() != "/pair"
+                // The client's first page sends itself on to a new conversation
+                // and would overtake a move in place (measured).
+                && now.path() != "/"
                 && to.path() != "/pair"
                 && to.fragment().is_none() =>
         {
@@ -159,6 +162,10 @@ mod tests {
             (Some("/pair#token=a"), "/pair#token=a", false, Way::Anew),
             (Some("/pair"), "/pair", false, Way::There),
             (Some("/thread/t1"), "/thread/t2", false, Way::Navigate),
+            (Some("/"), "/thread/t1", false, Way::Load),
+            (Some("/?new=1"), "/thread/t1", false, Way::Load),
+            (Some("/draft/d1"), "/thread/t1", false, Way::Navigate),
+            (Some("/thread/t1"), "/", false, Way::Navigate),
             (Some("/thread/t1"), "/thread/t2", true, Way::Load),
             (Some("/thread/t1"), "/thread/t2#m", false, Way::Load),
             (Some("/thread/t1"), "/thread/t1", false, Way::There),
@@ -172,7 +179,7 @@ mod tests {
                 Some("/"),
                 "/linked/env-local/env-remote/t1?connect=true",
                 false,
-                Way::Navigate,
+                Way::Load,
             ),
             (
                 Some("/linked/env-local/env-remote/t1?connect=true"),
