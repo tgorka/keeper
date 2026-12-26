@@ -2,6 +2,7 @@ import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { Select as SelectPrimitive } from "radix-ui";
 import type * as React from "react";
 import { FOCUS_RING, INVALID_RING } from "@/components/ui/focus-ring";
+import { besideTheBars } from "@/lib/safe-area";
 import { cn } from "@/lib/utils";
 
 /**
@@ -94,11 +95,13 @@ function SelectContent({
   children,
   position = "item-aligned",
   align = "center",
+  collisionPadding = 10,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Content>) {
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Content
+        collisionPadding={besideTheBars(collisionPadding)}
         data-slot="select-content"
         data-align-trigger={position === "item-aligned"}
         className={cn(
