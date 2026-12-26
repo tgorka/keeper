@@ -140,7 +140,7 @@ moves it there and brings it forward. Its size and place are not remembered.
 - **Unsent text** is the composer's, the same in both windows ([A text that was not sent](#a-text-that-was-not-sent)).
   Here each change of it goes to Rust as it is made, one write of a chat at a time and then the newest
   (`src/lib/draft-writes.ts`), so nothing waits in the page when the window closes, keeper quits or either crashes. The
-  main window writes 200 ms after the last key, and at once when keeper quits (`src/hooks/use-quitting.ts`): only what was typed in
+  main window writes 200 ms after the last key, and at once when keeper quits (`src/lib/last-words.ts`): only what was typed in
   that time is lost to a crash. It reads the marks of its chats with a draft again when it comes to the front.
 - **What the panes hold.** A thread stands beside the chat, or over it where the window is narrow; the people of the room
   are in its details, with what this account may do there; the sessions that list the room lead to the map, and are

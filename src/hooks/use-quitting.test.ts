@@ -1,30 +1,25 @@
-/** keeper says that it quits, and every composer writes what it waits with. */
+/** The names of files with unsaved text go to Rust, which asks before a quit discards it. */
 import { act, renderHook } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
+import { useQuitting } from "@/hooks/use-quitting";
+import { windowUnsavedFilesSet } from "@/lib/ipc/client";
+import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 
-const heard = vi.hoisted(() => ({ said: new Map<string, () => void>(), left: vi.fn() }));
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (event: string, on: () => void) => {
-    heard.said.set(event, on);
-    return heard.left;
-  }),
+vi.mock("@/lib/ipc/client", async (real) => ({
+  ...(await real<typeof import("@/lib/ipc/client")>()),
+  windowUnsavedFilesSet: vi.fn(async () => {}),
 }));
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { QUITTING_EVENT, useQuitting } from "@/hooks/use-quitting";
-import { writesWhenAsked } from "@/lib/draft-writes";
+beforeEach(resetLeafDraftsForTest);
 
-it("writes on keeper's word, under the name keeper says it by, until the page is left", async () => {
-  const write = vi.fn();
-  writesWhenAsked(write);
+it("names each file once, and says when none is left", () => {
+  const { setDraft, clearDraft } = leafDraftsStore.getState();
+  const file = { domain: "alpha", entryId: "e", nodeId: "n", name: "a.md", baseText: "" };
   const { unmount } = renderHook(() => useQuitting());
-  await act(async () => {});
-  expect(write).not.toHaveBeenCalled();
-  heard.said.get(QUITTING_EVENT)?.();
-  expect(write).toHaveBeenCalledTimes(1);
+  act(() => setDraft({ ...file, draft: "w" }));
+  act(() => setDraft({ ...file, draft: "wo" }));
+  act(() => clearDraft("alpha", "e"));
   unmount();
-  expect(heard.left).toHaveBeenCalledTimes(1);
-  const rust = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/quitting.rs");
-  expect(readFileSync(rust, "utf8")).toContain(`"${QUITTING_EVENT}"`);
+  act(() => setDraft({ ...file, draft: "later" }));
+  expect(vi.mocked(windowUnsavedFilesSet).mock.calls).toEqual([[["a.md"]], [[]]]);
 });

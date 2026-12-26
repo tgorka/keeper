@@ -967,8 +967,12 @@ impl Hq {
     /// Follow the effective settings: the view preferences (a settings file
     /// or another device may have switched them) and the server — a no-op
     /// when it still names what this service runs, a restart otherwise.
+    /// Nothing once this service was stopped: [`Hq::start`] alone begins again.
     pub async fn reconcile(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.reread_view_prefs();
         let stored = keeper_core::registry::get_agents_server_url(&self.data_dir()?)?;
         let wanted = stored.as_deref().map(ServerUrl::parse);

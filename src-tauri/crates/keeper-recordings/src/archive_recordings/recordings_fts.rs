@@ -1375,6 +1375,7 @@ mod tests {
                     value: "Kensington 3B".to_owned(),
                 }]),
                 linked_note: None,
+                unlocked: false,
             }),
             Some("2026-08-08T09:00:00+02:00".to_owned()),
         )

@@ -148,6 +148,20 @@ changes with every lockfile bump, and the Rust build pulls a vendored Swift
 bridge path that only matters on macOS — the cost buys nothing the tarball's
 reproducible inputs (commit, `bun.lock`, `Cargo.lock`, toolchain) do not.
 
+### Test desktop startup and the data directory
+
+The Linux shell CI job runs the real programs in temporary homes under Xvfb.
+The headless suite marks these window tests ignored. Selecting them requires
+`KEEPER_SHELL_E2E=1` and a debug build beside keeperd. Install Xvfb and xauth
+with the build dependencies, then run these commands from the checkout.
+
+```sh
+cd src-tauri
+cargo build -p keeper -p keeperd
+KEEPER_SHELL_E2E=1 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+  xvfb-run -a cargo nextest run -p keeperd --test shell_e2e --run-ignored only
+```
+
 ## Releasing
 
 The release workflow's `linux-app` job builds the tarball on the tag and
@@ -176,14 +190,34 @@ a systemd user unit, `keeperd.service` (the tarball's
 - It is wanted by, ordered after and part of `graphical-session.target`, so it
   starts with the session and takes the environment the session manager (uwsm
   on nixarchy) imports into the user manager, and stops with it. On a stop it
-  drains for up to 45 seconds (`TimeoutStopSec`), closes the channel of the
-  window it started and waits up to 10 seconds for that window to exit on its
-  own (it shares the unit's cgroup); only what is left — WebKit's helper
-  processes of a window already gone — is killed.
+  drains for up to 12 seconds and closes the channel of the window it started.
+  Then it closes its stores and waits, side by side with that, up to 15 seconds
+  for the window to exit on its own (it shares the unit's cgroup); only what is
+  left — WebKit's helper processes of a window already gone — is killed.
   A session that never reaches `graphical-session.target` (Hyprland started
   without uwsm or another session manager) never starts the enabled unit:
   start it from the compositor's autostart instead, e.g. Hyprland's
   `exec-once = systemctl --user start keeperd`.
+- **The window asks nobody when the system ends it.** Closed by `keeperd`, or by
+  `SIGTERM`, `SIGINT` or `SIGHUP`, it has its pages write what waits (drafts,
+  notes), finishes a recording that is under way (the open
+  segment closed, the manifest written) and exits with `0`, mostly in under a second.
+  Whatever hangs in it, it is gone within 14 seconds: then it ends itself by
+  `SIGKILL`, with what is on the disk by that time. Only a person's own quit asks, and
+  a question it left on the screen holds none of this.
+  A script closes keeper by `SIGTERM` to the window, waits up to 15 seconds for that
+  process to be gone, and stops `keeperd` after it; `systemctl --user stop keeperd`
+  alone does both.
+- **The text of a file nobody saved** is put on the disk whenever keeper ends, unless a
+  person who quits was asked about that very file and quits without it (the question
+  speaks of the main window's files, not of another window's): a new file for each text,
+  `~/.local/share/dev.tgorka.keeper/unsaved-files/unknown-<ULID>.json` (below
+  `$XDG_DATA_HOME` where that is set, and on a Mac in
+  `~/Library/Application Support/dev.tgorka.keeper/unsaved-files/`). keeper does not show these files,
+  removes none, and does not know whose text one is (`"owner": null`); inside are the name
+  of the file, its place in the drive, the text, and what the file held when the editing
+  began. The folder is this user's alone, and whoever can read this account's files can
+  read them. A Mac's own Quit and the end of its session leave no time for this.
 - `Environment=MALLOC_…`: glibc keeps freed memory for each thread, and
   keeperd's reading of a large drive's list of files left hundreds of megabytes
   that way. The three settings bound it (`docs/performance.md` § *keeperd's

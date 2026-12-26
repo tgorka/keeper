@@ -165,6 +165,11 @@ jobs:
       # `cfg(target_os = "linux")`, so the macOS job never runs them. The whole
       # crate, because it takes under a second.
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-folder
+      # keeper-vault's folder on a real disk: what a removed folder says is
+      # `cfg(target_os = "linux")`.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-vault
+      # The port over it, on a real disk: the crate is `cfg(unix)`.
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-sealed
       # The tests above export the ts-rs bindings of these crates' VMs.
       - name: Generated IPC bindings match the Rust
         run: |
@@ -189,7 +194,7 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libgstreamer1.0-dev \
             libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav
+            gstreamer1.0-plugins-bad gstreamer1.0-libav xvfb xauth
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -208,6 +213,12 @@ jobs:
         working-directory: src-tauri
       - run: cargo nextest run -p keeper -p keeper-recorder -p keeper-companion-host --no-tests=pass --no-fail-fast
         working-directory: src-tauri
+      - name: Check the real window and embedded stores
+        working-directory: src-tauri
+        run: |
+          cargo build -p keeper -p keeperd
+          KEEPER_SHELL_E2E=1 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+            xvfb-run -a cargo nextest run -p keeperd --test shell_e2e --run-ignored only
       # The test run rewrites the ts-rs bindings of every type it exports; a
       # committed binding that differs from what the Rust says fails here.
       - name: Generated IPC bindings match the Rust
