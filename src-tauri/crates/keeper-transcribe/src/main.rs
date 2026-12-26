@@ -41,6 +41,9 @@ struct Args {
     /// A file that holds what the recording is called; without it, its folder's or file's name.
     #[arg(long)]
     title_file: Option<PathBuf>,
+    /// What the transcript says it was written by: this program's version, for one.
+    #[arg(long)]
+    program: Option<String>,
     /// Where the two files are written.
     #[arg(long, required_unless_present = "check")]
     out: Option<PathBuf>,
@@ -203,6 +206,7 @@ fn run(args: &Args) -> Result<serde_json::Value, Refused> {
     if let Some(told) = args.title_file.as_deref().map(title).transpose()?.flatten() {
         transcript.source.title = Some(told);
     }
+    transcript.engine.program.clone_from(&args.program);
     propose_only(&mut transcript);
 
     let name = |path: &Path| path.file_name().map(PathBuf::from).unwrap_or_default();
@@ -223,6 +227,7 @@ fn run(args: &Args) -> Result<serde_json::Value, Refused> {
         "heard_ms": (transcript.duration * 1_000.0) as u64,
         "speakers": honest::people(&transcript),
         "language": transcript.language.as_wire(),
+        "words": transcript.utterances.iter().map(|u| u.words.len()).sum::<usize>(),
         "left_out_words": left_out,
         "lines": transcript.utterances.len(),
     }))

@@ -40,7 +40,7 @@ use crate::connections::{
 };
 use crate::files;
 use crate::output::Printer;
-use due::{due, Due, Row};
+use due::{due, Due, Look, Row};
 
 /// The job's kind, what a machine that takes it says it can do, and its bounds,
 /// as the server's registry has them.
@@ -125,6 +125,12 @@ enum Verb {
         /// Not this entry: this run tried it already. More than one may be named.
         #[arg(long = "skip")]
         skip: Vec<String>,
+        /// The least bytes of sound a recording of another program must hold.
+        #[arg(long, default_value_t = 0)]
+        least_bytes: u64,
+        /// Hear again, under this word, what --only names and whose transcript was deleted.
+        #[arg(long, requires = "only")]
+        again: Option<String>,
         /// The folder of the drive's voices.
         #[arg(long)]
         voices: Option<String>,
@@ -264,9 +270,18 @@ fn run(args: Args) -> Result<Value, Value> {
             folders,
             only,
             skip,
+            least_bytes,
+            again,
             voices,
             to,
-        } => runner.next(folders, (only, skip), voices.as_deref(), to),
+        } => {
+            let look = Look {
+                least: *least_bytes,
+                again: again.is_some(),
+            };
+            let asked = (look, again.as_deref());
+            runner.next(folders, (only, skip), asked, voices.as_deref(), to)
+        }
         Verb::Hold { run } => run
             .read()
             .and_then(|attempt| runner.hold(&run.job, &attempt)),
@@ -308,8 +323,16 @@ fn subject(job: &Job) -> Option<(String, String)> {
 
 /// What a job for `due` says of why it is there: the recording as it is now. One
 /// whose sound was replaced since is another one, whatever became of the first.
-fn reason(due: &Due) -> String {
-    let digest = Sha256::digest(contents(due).to_string().as_bytes());
+///
+/// One asked for again is another one for each word it is asked under: a program's
+/// version, so that each version hears it once.
+fn reason(due: &Due, again: Option<&str>) -> String {
+    let mut held = contents(due).to_string();
+    if let Some(word) = again {
+        held.push_str("\nagain ");
+        held.push_str(word);
+    }
+    let digest = Sha256::digest(held.as_bytes());
     digest[..8]
         .iter()
         .fold("due ".to_owned(), |text, byte| format!("{text}{byte:02x}"))
@@ -395,6 +418,7 @@ impl Runner {
         &self,
         folders: &[String],
         (only, skip): (&[String], &[String]),
+        (look, again): (Look, Option<&str>),
         voices: Option<&str>,
         to: &Path,
     ) -> Result<Value, Value> {
@@ -426,7 +450,7 @@ impl Runner {
                 })?),
                 None => None,
             };
-        let mut waiting = due(&self.rows(&drive)?, &roots, signed(now));
+        let mut waiting = due(&self.rows(&drive)?, &roots, signed(now), look);
         if !only.is_empty() {
             waiting.retain(|due| only.contains(&due.entry));
         }
@@ -456,7 +480,7 @@ impl Runner {
         self.bring_voices(&drive, voices.as_deref(), to)?;
         let mut away = 0;
         for due in &waiting {
-            let about = (due.entry.clone(), reason(due));
+            let about = (due.entry.clone(), reason(due, again));
             let Some(start) = start(self.domain.name(), &about, &jobs, held, now) else {
                 continue;
             };
@@ -464,7 +488,7 @@ impl Runner {
                 continue;
             };
             let brought = self
-                .remember(&job, due, left)
+                .remember(&job, due, left, again.is_some())
                 .and_then(|()| self.bring(due, to));
             if let Err(refused) = brought {
                 // Said, so that it rests and is not taken for what brought this machine down.
@@ -499,13 +523,20 @@ impl Runner {
             .source
             .replica
             .query(
-                "SELECT id, parent_id, name, kind, lifecycle, mtime_ms, content_id FROM files_entries \
+                "SELECT id, parent_id, name, kind, lifecycle, mtime_ms, content_id, size \
+                 FROM files_entries \
                  WHERE drive_key = ?",
                 &[json!(drive_key(&self.files, drive)?)],
             )
             .map_err(|error| replica_failure(&error))?;
         let text =
             |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
+        // A replica may hold a whole number as its digits.
+        let size = |value: Option<&Value>| {
+            value
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .unwrap_or(0)
+        };
         Ok(rows
             .iter()
             .map(|row| Row {
@@ -516,6 +547,7 @@ impl Runner {
                 live: row.get("lifecycle").and_then(Value::as_str) == Some("live"),
                 mtime_ms: row.get("mtime_ms").and_then(Value::as_i64).unwrap_or(0),
                 content: text(row.get("content_id")),
+                size: size(row.get("size")),
             })
             .collect())
     }
@@ -617,8 +649,8 @@ impl Runner {
     }
 
     /// Writes down what the job is heard from, for `done` to hold the drive against.
-    fn remember(&self, job: &str, due: &Due, left: usize) -> Result<(), Value> {
-        let kept = json!({"job": job, "left": left, "contents": contents(due)});
+    fn remember(&self, job: &str, due: &Due, left: usize, again: bool) -> Result<(), Value> {
+        let kept = json!({"job": job, "left": left, "again": again, "contents": contents(due)});
         std::fs::write(self.domain.state.join(IN_HAND), kept.to_string())
             .map_err(|e| later("storage", &e.to_string()))
     }
@@ -695,10 +727,19 @@ impl Runner {
             .ok_or_else(|| never("stale_attempt", "another attempt has this job"))?;
         // Looked at again: somebody may have transcribed it meanwhile.
         let rows = self.rows(&drive)?;
+        let kept: Value = std::fs::read(self.domain.state.join(IN_HAND))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let look = Look {
+            least: 0,
+            again: kept["again"] == true,
+        };
         let Some(target) = due(
             &rows,
             std::slice::from_ref(&parent_of(&rows, &entry)?),
             i64::MAX / 2,
+            look,
         )
         .into_iter()
         .find(|due| due.entry == entry) else {
@@ -709,10 +750,6 @@ impl Runner {
                 "It has a transcript now, or is gone.",
             );
         };
-        let kept: Value = std::fs::read(self.domain.state.join(IN_HAND))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
         if kept["job"] != json!(job) || kept["contents"] != contents(&target) {
             // Its source wrote another sound meanwhile: this text is the old one's.
             return self.fail(

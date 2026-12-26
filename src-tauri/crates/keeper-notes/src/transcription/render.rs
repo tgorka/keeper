@@ -112,6 +112,7 @@ mod tests {
                 asr: "parakeet-tdt-0.6b-v3".to_owned(),
                 diarizer: "pyannote-community-1".to_owned(),
                 embedding: "wespeaker-256".to_owned(),
+                program: None,
             },
             language: TranscriptionLanguage::Auto,
             duration: 3671.0,

@@ -455,6 +455,7 @@ fn transcript() -> Transcript {
             asr: String::new(),
             diarizer: String::new(),
             embedding: String::new(),
+            program: None,
         },
         language: TranscriptionLanguage::Auto,
         duration: 1_000.0,
