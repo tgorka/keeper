@@ -20,7 +20,6 @@ use serde_json::{json, Map, Value};
 
 use super::{graph_upsert, object, open, upsert, ManualClock, FINDER_SLOT, T0};
 use crate::codec::LoroCodec;
-use crate::store::KEEPS_WHAT_IS_DISMISSED;
 use crate::{A2uiError, Caller, Clock, Code, Store};
 
 const HOUR: u64 = 60 * 60 * 1000;
@@ -242,61 +241,52 @@ fn an_evicted_panel_is_kept() {
     }
 }
 
-/// The switch, as it is built and on: off, a dismissal and a delete leave nothing, as ever; on, each
-/// leaves the last state, of a panel no agent here has a token of too, and the
-/// agent that deleted it learns nothing of that.
+/// What the person dismisses and what an agent deletes leaves the last state, of a
+/// panel no agent here has a token of too, and it is there after a restart. The
+/// agent that deleted it learns nothing of that, and one that was dismissed has
+/// nothing left to keep when its agent deletes it.
 #[test]
-fn a_dismissed_or_deleted_panel_is_kept_once_that_is_switched_on() {
-    for on in [KEEPS_WHAT_IS_DISMISSED, true] {
-        let dir = tempfile::tempdir().expect("dir");
-        let clock = ManualClock::at(T0);
-        let store = open(dir.path(), &clock);
-        if on {
-            store.keep_what_is_dismissed();
-        }
-        let token = draw(&store, "orders", json!({"title": "dismissed"}));
-        let text = export(&store, "orders");
-        dismiss(&store, "orders");
-        let copy = restore_text(&store, &text, None).expect("beside");
-        store
-            .state_patch(
-                Caller::Person,
-                set(&copy.surface_id, None, "/state/title", json!("the copy")),
-            )
-            .expect("patched");
-        dismiss(&store, &copy.surface_id);
-        let gone = draw(&store, "gone", json!({"title": "deleted"}));
-        let deleted = store
-            .surface_delete(Caller::Agent, surface("gone", Some(&gone)))
-            .expect("deleted");
-        assert_eq!(
-            serde_json::to_value(deleted).expect("JSON"),
-            json!({"surface_id": "gone"})
-        );
-        assert_eq!(
-            poll(&store, "orders", &token, None, None).0,
-            [DISMISSED_EVENT]
-        );
-        // A dismissed one that its agent deletes has nothing left to keep.
-        store
-            .surface_delete(Caller::Agent, surface("orders", Some(&token)))
-            .expect("deleted");
-        assert_eq!(count(dir.path(), "surface"), 0);
-        drop(store);
-        let store = open(dir.path(), &clock);
-        if !on {
-            assert!(kept(&store).is_empty());
-            assert_eq!(count(dir.path(), "kept"), 0);
-            continue;
-        }
-        use KeptWhy::{Deleted, Dismissed};
-        assert_eq!(whys(&store), [Deleted, Dismissed, Dismissed]);
-        let titles: Vec<Value> = kept(&store)
-            .iter()
-            .map(|kept| kept_state(&store, &kept.kept_id)["title"].clone())
-            .collect();
-        assert_eq!(titles, ["deleted", "the copy", "dismissed"]);
-    }
+fn a_dismissed_or_deleted_panel_is_kept() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"title": "dismissed"}));
+    let text = export(&store, "orders");
+    dismiss(&store, "orders");
+    let copy = restore_text(&store, &text, None).expect("beside");
+    store
+        .state_patch(
+            Caller::Person,
+            set(&copy.surface_id, None, "/state/title", json!("the copy")),
+        )
+        .expect("patched");
+    dismiss(&store, &copy.surface_id);
+    let gone = draw(&store, "gone", json!({"title": "deleted"}));
+    let deleted = store
+        .surface_delete(Caller::Agent, surface("gone", Some(&gone)))
+        .expect("deleted");
+    assert_eq!(
+        serde_json::to_value(deleted).expect("JSON"),
+        json!({"surface_id": "gone"})
+    );
+    assert_eq!(
+        poll(&store, "orders", &token, None, None).0,
+        [DISMISSED_EVENT]
+    );
+    // A dismissed one that its agent deletes has nothing left to keep.
+    store
+        .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+        .expect("deleted");
+    assert_eq!(count(dir.path(), "surface"), 0);
+    drop(store);
+    let store = open(dir.path(), &clock);
+    use KeptWhy::{Deleted, Dismissed};
+    assert_eq!(whys(&store), [Deleted, Dismissed, Dismissed]);
+    let titles: Vec<Value> = kept(&store)
+        .iter()
+        .map(|kept| kept_state(&store, &kept.kept_id)["title"].clone())
+        .collect();
+    assert_eq!(titles, ["deleted", "the copy", "dismissed"]);
 }
 
 /// What an agent replaces whole, its components or all of `/state`, is kept at
@@ -409,35 +399,29 @@ fn what_the_person_replaces_is_always_kept() {
 }
 
 /// One agent that draws, replaces and deletes twenty times while the clock stands
-/// still pushes out nothing a person's act or a loss left, whether or not what is
-/// deleted is kept.
+/// still pushes out nothing a person's act left, though each deleted panel is kept.
 #[test]
 fn a_busy_agent_pushes_out_nobody() {
-    for on in [KEEPS_WHAT_IS_DISMISSED, true] {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = open(dir.path(), &ManualClock::at(T0));
-        if on {
-            store.keep_what_is_dismissed();
-        }
-        draw(&store, "mine", json!({"n": "of the person"}));
-        let text = export(&store, "mine");
-        let undo = restore_text(&store, &text, Some("mine"))
-            .expect("here")
-            .undo
-            .expect("kept");
-        for n in 0..20 {
-            let token = draw(&store, "busy", json!({"n": n}));
-            let again = with_state("busy", Some(&token), json!({"n": -1}));
-            store.surface_upsert(Caller::Agent, again).expect("again");
-            store
-                .surface_delete(Caller::Agent, surface("busy", Some(&token)))
-                .expect("deleted");
-        }
-        let list = kept(&store);
-        assert!(list.len() > 1, "{on}: the agent's are kept as well");
-        assert!(list.iter().any(|kept| kept.kept_id == undo), "{on}");
-        restore(&store, &undo, Some("mine")).expect("the undo is there");
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    draw(&store, "mine", json!({"n": "of the person"}));
+    let text = export(&store, "mine");
+    let undo = restore_text(&store, &text, Some("mine"))
+        .expect("here")
+        .undo
+        .expect("kept");
+    for n in 0..20 {
+        let token = draw(&store, "busy", json!({"n": n}));
+        let again = with_state("busy", Some(&token), json!({"n": -1}));
+        store.surface_upsert(Caller::Agent, again).expect("again");
+        store
+            .surface_delete(Caller::Agent, surface("busy", Some(&token)))
+            .expect("deleted");
     }
+    let list = kept(&store);
+    assert!(list.len() > 1, "the agent's are kept as well");
+    assert!(list.iter().any(|kept| kept.kept_id == undo));
+    restore(&store, &undo, Some("mine")).expect("the undo is there");
 }
 
 /// The columns of the surface `id` that `sql` answers, as bytes.
@@ -1266,21 +1250,7 @@ fn the_file_is_rewritten_once_a_day_unless_the_person_removed_something() {
     store = open(dir.path(), &clock);
     assert!(!owed(dir.path()), "a day later");
 
-    // The person's dismissal takes the kept states with it: the next start does
-    // not wait for the day.
-    if !KEEPS_WHAT_IS_DISMISSED {
-        busy(&store);
-        dismiss(&store, "orders");
-        assert!(owed(dir.path()));
-        drop(store);
-        store = open(dir.path(), &clock);
-        assert!(!owed(dir.path()));
-        let again = with_state("orders", None, json!({"n": 0}));
-        store
-            .surface_upsert(Caller::Person, again)
-            .expect("drawn again");
-    }
-    // Nor does a removal that could not be finished then.
+    // A removal by the person that could not be finished then does not wait.
     busy(&store);
     let reader = db(dir.path());
     reader
@@ -1351,68 +1321,41 @@ fn what_cannot_be_kept_stays_where_it_lies() {
     }
 }
 
-/// Off, the person's dismissal takes with it what was kept of the panel before,
-/// in the same commit, unless another panel that is shown has the same id; an
-/// agent's delete takes nothing. On, the last state joins the earlier ones.
+/// A dismissal and a delete add the last state to those that were kept before, and
+/// take none of them; where it cannot be kept, the panel stays as well.
 #[test]
-fn a_dismissal_takes_the_kept_states_with_it_until_it_is_switched_on() {
-    for on in [KEEPS_WHAT_IS_DISMISSED, true] {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = open(dir.path(), &ManualClock::at(T0));
-        if on {
-            store.keep_what_is_dismissed();
-        }
-        let earlier = |id: &str| {
-            let token = draw(&store, id, json!({"n": "earlier"}));
-            let patch = set(id, Some(&token), "/state", json!({"n": "last"}));
-            store.state_patch(Caller::Agent, patch).expect("replaced");
-            token
-        };
-        let of = |id: &str| -> Vec<Value> {
-            kept(&store)
-                .iter()
-                .filter(|kept| kept.surface_id == id)
-                .map(|kept| kept_state(&store, &kept.kept_id)["n"].clone())
-                .collect()
-        };
-        earlier("orders");
-        earlier("other");
-        // The commit that cannot take them takes the panel neither.
-        let trigger = |sql: &str| db(dir.path()).execute_batch(sql).expect("a trigger");
-        if !on {
-            trigger(
-                "CREATE TRIGGER fails BEFORE DELETE ON kept \
-                 BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
-            );
-            let failed = store.surface_delete(Caller::Person, surface("orders", None));
-            assert_eq!(failed.expect_err("cut off").code(), Code::Internal);
-            assert_eq!(state(&store, "orders"), json!({"n": "last"}));
-            trigger("DROP TRIGGER fails;");
-        }
-        dismiss(&store, "orders");
-        let last: &[&str] = if on { &["last", "earlier"] } else { &[] };
-        assert_eq!(of("orders"), last);
-        assert_eq!(of("other"), ["earlier"], "another panel's stay");
-
-        let text = export(&store, "other");
-        let copy = restore_text(&store, &text, None)
-            .expect("beside")
-            .surface_id;
-        dismiss(&store, "other");
-        assert!(of("other").contains(&json!("earlier")), "the copy is shown");
-        dismiss(&store, &copy);
-        assert_eq!(of("other").is_empty(), !on, "now no panel of that id is");
-
-        let token = earlier("agents");
-        store
-            .surface_delete(Caller::Agent, surface("agents", Some(&token)))
-            .expect("deleted");
-        let last: &[&str] = if on {
-            &["last", "earlier"]
-        } else {
-            &["earlier"]
-        };
-        assert_eq!(of("agents"), last);
+fn a_dismissal_adds_to_what_was_kept_before() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let of = |id: &str| -> Vec<(KeptWhy, Value)> {
+        kept(&store)
+            .iter()
+            .filter(|kept| kept.surface_id == id)
+            .map(|kept| (kept.why, kept_state(&store, &kept.kept_id)["n"].clone()))
+            .collect()
+    };
+    let trigger = |sql: &str| db(dir.path()).execute_batch(sql).expect("a trigger");
+    for (id, caller, why) in [
+        ("orders", Caller::Person, KeptWhy::Dismissed),
+        ("agents", Caller::Agent, KeptWhy::Deleted),
+    ] {
+        let token = draw(&store, id, json!({"n": "earlier"}));
+        let patch = set(id, Some(&token), "/state", json!({"n": "last"}));
+        store.state_patch(Caller::Agent, patch).expect("replaced");
+        trigger(
+            "CREATE TRIGGER fails BEFORE INSERT ON kept \
+             BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+        );
+        let named = surface(id, (caller == Caller::Agent).then_some(token.as_str()));
+        let failed = store.surface_delete(caller, named.clone());
+        assert_eq!(failed.expect_err("cut off").code(), Code::Internal);
+        assert_eq!(state(&store, id), json!({"n": "last"}));
+        trigger("DROP TRIGGER fails;");
+        store.surface_delete(caller, named).expect("gone");
+        let earlier = (KeptWhy::Replaced, json!("earlier"));
+        let mut both = of(id);
+        both.sort_by_key(|one| one.0 == KeptWhy::Replaced);
+        assert_eq!(both, [(why, json!("last")), earlier], "{id}");
     }
 }
 
@@ -1422,7 +1365,6 @@ fn a_dismissal_takes_the_kept_states_with_it_until_it_is_switched_on() {
 fn a_dismissed_row_is_offered_as_a_place() {
     let dir = tempfile::tempdir().expect("dir");
     let store = open(dir.path(), &ManualClock::at(T0));
-    store.keep_what_is_dismissed();
     let token = draw(&store, "orders", json!({"n": 1}));
     let text = Some(export(&store, "orders"));
     dismiss(&store, "orders");

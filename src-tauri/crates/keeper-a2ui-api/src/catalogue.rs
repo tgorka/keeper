@@ -90,7 +90,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "a2ui.surface_delete",
         (Kind::Command, Effect::Present),
-        "remove an agent surface, its state, its owner token and its action log",
+        "remove an agent surface, its state, its owner token and its action log; its last state is \
+         kept on this device for a while, for the person alone",
         (schema::<SurfaceInput>, schema::<SurfaceDeleteOutput>),
         None,
         &["a2ui", "delete"],

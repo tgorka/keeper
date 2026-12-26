@@ -26,14 +26,6 @@ use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
 
-/// Whether a panel the person dismisses, its agent deletes, or another device
-/// removes (which may be the person's dismissal there) leaves its last state
-/// behind as one that goes any other way does. Off, the person's dismissal takes
-/// what this device kept of the panel before with it, unless another panel that is
-/// shown has the same `panel_id`. The owner has not decided it yet: `true` here
-/// turns it on, no other code has to change, and D-125 says both.
-pub(crate) const KEEPS_WHAT_IS_DISMISSED: bool = false;
-
 /// How deep `/state` may nest to be kept as JSON; `serde_json` reads 127.
 const JSON_DEPTH: usize = 120;
 
@@ -408,38 +400,6 @@ fn let_go_of_old(backend: &dyn StateBackend, now_ms: u64) {
 }
 
 impl Store {
-    /// What becomes of the kept states of `live` as it is taken away by somebody's
-    /// will ([`KEEPS_WHAT_IS_DISMISSED`]). On: its last state is kept beside the
-    /// earlier ones. Off: nothing is, and where the person dismisses it the
-    /// earlier ones go too, for they asked for it to be gone; unless another panel
-    /// that is shown has the same `panel_id`, whose states they are as well.
-    pub(super) fn keep_dismissed(
-        &self,
-        inner: &Inner,
-        live: &Live,
-        why: KeptWhy,
-    ) -> Result<Option<Change>, A2uiError> {
-        if self.keeps_what_is_dismissed.load(Ordering::SeqCst) {
-            return Ok(last_state(live, why, self.clock.now_ms())?.map(Change::KeepState));
-        }
-        let shared = inner.surfaces.values().any(|other| {
-            other.is_live()
-                && other.row.panel_id == live.row.panel_id
-                && other.row.surface_id != live.row.surface_id
-        });
-        Ok(
-            (why == KeptWhy::Dismissed && !shared).then(|| Change::RemoveKeptOf {
-                panel_id: live.row.panel_id.clone(),
-            }),
-        )
-    }
-
-    /// Test seam: the switch as it will be once the owner has said yes.
-    #[cfg(test)]
-    pub(crate) fn keep_what_is_dismissed(&self) {
-        self.keeps_what_is_dismissed.store(true, Ordering::SeqCst);
-    }
-
     /// Test seam: less room for one state than `limits.json` gives.
     #[cfg(test)]
     pub(crate) fn keep_at_most(&self, bytes: u64) {

@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "e15d79621115a6fa2512af9b3682c78451551467b6aa1cd1f0b21c0a1e4355c0";
+export const MODULE_DIGEST = "160a445105f217438cdd0f7eb20663875ce7c7aadd723e088e16746a812da693";
 
 export type { A2uiBatchVm };
 

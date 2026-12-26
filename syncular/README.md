@@ -3052,8 +3052,9 @@ holds the surface's token, its log gains an `a2ui_actions` row with `event` `sur
 `$keeper_chrome` and an empty `context`, as `surface_dismissed` is written. A device that takes a newer document over a
 live surface whose token it holds writes the same event into its own log, and no row.
 
-**Kept states.** Before a panel goes, or is replaced by a newer document, keeper may keep its last state in the device's own
-store (D-125). Such a state is no row, no column and no value of these tables, and no server ever sees that there is one.
+**Kept states.** Before a panel goes, by a dismissal, a delete, a tombstone from another device or an eviction, or is replaced by a
+newer document, keeper keeps its last state for a while in the device's own store (D-125). A tombstone takes the panel from
+every device and not what each of them kept. Such a state is no row, no column and no value of these tables, and no server ever sees that there is one.
 
 To an agent the text of such a file is outside content wherever it lies (*Whose text in `inbox` an agent may
 read*). `a2ui-saved.vectors.json` pins all of this but the bounds of a drawing, which `a2ui.vectors.json` has.

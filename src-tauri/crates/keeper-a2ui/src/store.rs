@@ -44,7 +44,6 @@ use crate::validate::{self, Validators};
 mod kept;
 mod saved;
 
-pub(crate) use kept::KEEPS_WHAT_IS_DISMISSED;
 use kept::{last_state, noted};
 use saved::new_panel_id;
 
@@ -443,8 +442,6 @@ pub struct Store {
     catalogs: &'static Validators,
     clock: Arc<dyn Clock>,
     peer: PeerId,
-    /// [`KEEPS_WHAT_IS_DISMISSED`]; a test turns it on.
-    keeps_what_is_dismissed: AtomicBool,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
     inner: RwLock<Inner>,
@@ -878,7 +875,6 @@ impl Store {
             catalogs,
             clock,
             peer,
-            keeps_what_is_dismissed: AtomicBool::new(KEEPS_WHAT_IS_DISMISSED),
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
             inner: RwLock::new(Inner {
                 surfaces,
@@ -1506,8 +1502,9 @@ impl Store {
     /// state go, the token hash and the action log stay (until eviction),
     /// and the log gains one `surface_dismissed` action from keeper's
     /// chrome; a surface no agent here holds a token of goes whole. An agent
-    /// deletes: row, state, token hash and actions. Whether either leaves the
-    /// panel's last state behind is one switch, [`KEEPS_WHAT_IS_DISMISSED`].
+    /// deletes: row, state, token hash and actions. Either way the panel's last
+    /// state is kept on this device for a while ([`kept`]), and the agent is not
+    /// told.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -1562,9 +1559,9 @@ impl Store {
                     epoch,
                     ..live.row.clone()
                 };
-                let mut changes: Vec<Change> = self
-                    .keep_dismissed(&inner, live, KeptWhy::Dismissed)?
+                let mut changes: Vec<Change> = last_state(live, KeptWhy::Dismissed, now)?
                     .into_iter()
+                    .map(Change::KeepState)
                     .collect();
                 changes.extend([
                     Change::PutSurface(row.clone()),
@@ -1611,6 +1608,7 @@ impl Store {
             .ok_or_else(A2uiError::unknown_surface)?;
         let was_live = live.is_live();
         let revision = live.row.revision + 1;
+        let now = self.clock.now_ms();
         let tombstone = SurfaceRow {
             title: None,
             definition: None,
@@ -1618,7 +1616,10 @@ impl Store {
             epoch: inner.next_epoch(id)?,
             ..live.row.clone()
         };
-        let mut changes: Vec<Change> = self.keep_dismissed(inner, live, why)?.into_iter().collect();
+        let mut changes: Vec<Change> = last_state(live, why, now)?
+            .into_iter()
+            .map(Change::KeepState)
+            .collect();
         changes.push(Change::PutSurface(tombstone.clone()));
         changes.push(Change::DeleteSurface {
             surface_id: id.to_owned(),
@@ -2366,9 +2367,9 @@ impl Store {
         };
         let was_live = live.is_live();
         let revision = live.row.revision + 1;
-        let mut changes: Vec<Change> = self
-            .keep_dismissed(inner, live, KeptWhy::RemovedElsewhere)?
+        let mut changes: Vec<Change> = last_state(live, KeptWhy::RemovedElsewhere, now)?
             .into_iter()
+            .map(Change::KeepState)
             .collect();
         let row = SurfaceRow {
             title: None,

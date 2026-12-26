@@ -100,22 +100,10 @@ fn what_another_device_takes_away_is_kept() {
         .expect("dismissed on A");
     settle(&clock, &[&a, &b]);
     assert!(b.store.state_get(Caller::Person, get("orders")).is_err());
-    // It may be the person's dismissal there, so it is kept here only once such a
-    // one is kept at all.
-    if crate::store::KEEPS_WHAT_IS_DISMISSED {
-        expected.insert(0, (KeptWhy::RemovedElsewhere, json!("fifth")));
-    }
+    expected.insert(0, (KeptWhy::RemovedElsewhere, json!("fifth")));
     assert_eq!(states(&b), expected);
     b.reopen(&clock);
     assert_eq!(states(&b), expected, "after a restart");
-
-    b.store.keep_what_is_dismissed();
-    adopted(&clock, &a, &b, "other", json!({"title": "sixth"}));
-    a.store
-        .surface_delete(Caller::Person, input("other", None))
-        .expect("dismissed on A");
-    settle(&clock, &[&a, &b]);
-    assert_eq!(states(&b)[0], (KeptWhy::RemovedElsewhere, json!("sixth")));
 }
 
 /// Nothing of a kept state is handed to the replica: not from a panel that may
@@ -526,7 +514,7 @@ fn redraws_on_another_device_push_out_no_undo() {
     }
 }
 
-/// The same with the switch on: panels that an agent on A draws and deletes are
+/// Nor do panels that an agent on A draws and deletes one after another: they are
 /// kept on B as removed elsewhere, and push out nothing the person left there.
 #[test]
 fn removals_on_another_device_push_out_no_undo() {
@@ -534,7 +522,6 @@ fn removals_on_another_device_push_out_no_undo() {
     let hub = Hub::new();
     let a = device(&hub, "dev-a", &clock, false, true);
     let b = device(&hub, "dev-b", &clock, false, true);
-    b.store.keep_what_is_dismissed();
     b.store
         .surface_upsert(Caller::Person, upsert("orders"))
         .expect("drawn");
@@ -556,7 +543,7 @@ fn removals_on_another_device_push_out_no_undo() {
 
 /// No sequence of agents' calls, on this device or another, removes what a
 /// person's act left: random draws, replacements, patches and deletes on both
-/// devices, hours apart or at once, with the switch off and on.
+/// devices, hours apart or at once.
 #[test]
 fn no_calls_of_agents_remove_what_a_person_left() {
     for seed in 1..=4_u64 {
@@ -564,10 +551,6 @@ fn no_calls_of_agents_remove_what_a_person_left() {
         let hub = Hub::new();
         let a = device(&hub, "dev-a", &clock, false, true);
         let b = device(&hub, "dev-b", &clock, false, true);
-        if seed % 2 == 0 {
-            a.store.keep_what_is_dismissed();
-            b.store.keep_what_is_dismissed();
-        }
         // The person's panel on B, one an agent drew on A, and a replacement.
         let created = a.store.surface_upsert(Caller::Agent, upsert("orders"));
         let mut tokens = std::collections::BTreeMap::from([(
