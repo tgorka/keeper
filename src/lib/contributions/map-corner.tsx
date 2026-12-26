@@ -1,10 +1,11 @@
 /**
- * What a tablet held sideways has over the map's corner, where the phone shell draws no bar of its own (the owner's
- * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. Where the shell has its bar, held upright or on
- * a smaller screen, the new page is at the end of that. The map stays read only (D-116): the page
- * is made and written in Keeperbook. Beside it are the pen's settings and "Pen only" (`map-pen-only.tsx`).
+ * What a phone and a tablet have over the map's corner: a word while the servers do not answer. On a tablet held
+ * sideways, where the phone shell draws no bar of its own (the owner's yes of 2026-12-25), also the way to the menu,
+ * and a new page in Keeperbook. Where the shell has its bar, held upright or on a smaller screen, the new page is at the
+ * end of that. The map stays read only (D-116): the page is made and written in Keeperbook. Beside it are the pen's
+ * settings and "Pen only" (`map-pen-only.tsx`).
  */
-import { Loader2, Menu, SquarePen } from "lucide-react";
+import { CloudOff, Loader2, Menu, SquarePen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { MapCornerProps } from "@/components/graph-journey/shell-port";
@@ -19,6 +20,7 @@ import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-
 import { useMapBarSlot } from "@/lib/stores/map-bar";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { useMapPenOnly } from "./map-pen-only";
+import { useOfflineWord } from "./offline-word";
 
 const NOT_MADE = "keeper could not make a page.";
 
@@ -62,7 +64,7 @@ function useMenuFocus(there: boolean) {
   return button;
 }
 
-export default function MapCorner({ at, onRefuse }: MapCornerProps) {
+export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
   const wide = useWideMap();
   const bar = useMapBarSlot();
   const menu = useMenuFocus(wide);
@@ -77,6 +79,10 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       here.current = false;
     };
   }, []);
+  const word = useOfflineWord(
+    drives,
+    at.map(({ domain }) => domain),
+  );
   // The level goes a moment after the person has: where they are is the view's to say.
   const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
   const make = async () => {
@@ -98,10 +104,23 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       aria-hidden
     />
   );
+  // There before it says anything, so that a screen reader hears it.
+  const said = (
+    <p role="status">
+      {word !== null && (
+        <span className="journey-corner-word" title="The map shows what this device has.">
+          <CloudOff className="size-3.5" aria-hidden />
+          {word.name !== null && <bdi>{word.name}</bdi>} {word.says}
+        </span>
+      )}
+    </p>
+  );
   if (!wide) {
-    if (bar === null) return null;
+    const corner = <div className="journey-corner">{said}</div>;
+    if (bar === null) return corner;
     return (
       <>
+        {corner}
         {penOnly.mark}
         {createPortal(
           <>
@@ -124,7 +143,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
     );
   }
   return (
-    <div className="journey-corner">
+    <div className="journey-corner" data-wide>
       <button
         ref={menu}
         type="button"
@@ -141,6 +160,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       )}
       {penOnly.mark}
       {penOnly.control}
+      {said}
     </div>
   );
 }
