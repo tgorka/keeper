@@ -137,6 +137,13 @@ export const ROOMS_SIGN = {
   cloth: "blue",
 } as const satisfies PlaceSign;
 
+export const WINDOWS_SIGN = {
+  id: "windows",
+  title: "Windows",
+  icon: "window",
+  cloth: "plum",
+} as const satisfies PlaceSign;
+
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
   ...sign,
   folders: [],
