@@ -187,12 +187,15 @@ export default function RoomOverRiver(props: RoomProps) {
   const onRoomKey = (event: globalThis.KeyboardEvent): boolean => {
     const { key, altKey, ctrlKey, metaKey, shiftKey } = event;
     const plain = !ctrlKey && !metaKey && !shiftKey;
+    // Held down it is one press: it must not run through the field, the size and the view.
     if (key === "Escape" && plain && !altKey) {
+      if (event.repeat) return true;
       if (isField(event.target)) heading.current?.focus({ preventScroll: true });
       else outwards();
       return true;
     }
     if (key === "ArrowLeft" && altKey && plain && !isField(event.target)) {
+      if (event.repeat) return true;
       back();
       return true;
     }

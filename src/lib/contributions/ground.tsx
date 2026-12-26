@@ -7,6 +7,8 @@
  */
 import {
   Component,
+  type ComponentType,
+  type LazyExoticComponent,
   lazy,
   type ReactNode,
   type RefObject,
@@ -18,7 +20,8 @@ import {
   useRef,
   useState,
 } from "react";
-import type { RoomHandle } from "@/components/room/room";
+import type { RoomHandle, RoomProps } from "@/components/room/room";
+import { underDialog } from "@/lib/chord";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
@@ -30,7 +33,23 @@ import { ROOMS, type RoomView, UNDER_FULL_SCREEN, type UnderFullScreen } from "@
 import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { cn } from "@/lib/utils";
 
-const LazyRoom = lazy(() => import("@/components/room/room"));
+type LazyRoom = LazyExoticComponent<ComponentType<RoomProps>>;
+
+/** A `lazy` whose import failed keeps its rejection for good, so a failure starts the next one: the next view asks again. */
+function generation(): LazyRoom {
+  const room: LazyRoom = lazy(() =>
+    import("@/components/room/room").catch((error: unknown) => {
+      if (room === roomOverRiver) roomOverRiver = generation();
+      throw error;
+    }),
+  );
+  return room;
+}
+
+let roomOverRiver = generation();
+
+/** A view that has not answered for this long whether it may go is left by the next press, with what can be kept kept. */
+export const VIEW_THINKS_MS = 3_000;
 
 /** A room that cannot be drawn takes nothing down: its view is drawn without one. */
 class RoomBoundary extends Component<
@@ -93,6 +112,7 @@ function Standing({
   onFailed,
 }: Required<GroundProps> & { onFailed(failed: boolean): void }) {
   const id = view?.id ?? null;
+  const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
@@ -116,17 +136,26 @@ function Standing({
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
   const way = useRef<{ go(): void; toMap: boolean } | null>(null);
-  const pass = useCallback((out: () => void, toMap = false) => {
-    const asking = way.current !== null;
-    way.current = { go: out, toMap };
+  /** Since when the view is asked; another object with each asking. */
+  const asking = useRef<{ since: number } | null>(null);
+  /** `plain`: to the map and nothing more, which a way that is waiting and leads there already knows better. */
+  const pass = useCallback((out: () => void, { toMap = false, plain = false } = {}) => {
     // Whatever was pressed meanwhile, the last of it is taken.
-    if (asking) return;
+    if (!(plain && way.current?.toMap)) way.current = { go: out, toMap };
     const letGo = () => {
       const go = way.current?.go;
       way.current = null;
+      asking.current = null;
       if (go !== undefined)
         leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
     };
+    if (asking.current !== null) {
+      // It may have put a question to the person: that is answered, not passed by.
+      if (performance.now() - asking.current.since >= VIEW_THINKS_MS && !underDialog()) letGo();
+      return;
+    }
+    const mine = { since: performance.now() };
+    asking.current = mine;
     const asked = room.current?.ask("leave") ?? null;
     if (asked === null) letGo();
     else
@@ -137,30 +166,46 @@ function Standing({
           return false;
         })
         .then((may) => {
+          // It was left without an answer, or another view stands there.
+          if (asking.current !== mine) return;
           if (may) letGo();
-          else way.current = null;
+          else {
+            way.current = null;
+            asking.current = null;
+          }
         });
   }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another view is asked anew, whatever became of the one before.
+  useEffect(
+    () => () => {
+      way.current = null;
+      asking.current = null;
+    },
+    [id],
+  );
   useEffect(() => {
     if (id === null) return;
     return holdViewDoor((go, view) => {
-      const toMap = view === RIVER_VIEW;
       // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
-      if (!(toMap && way.current?.toMap)) pass(go, toMap);
+      const toMap = view === RIVER_VIEW;
+      pass(go, { toMap, plain: toMap });
     });
   }, [id, pass]);
 
   /** To the map, and `then` what the person asked of it; without that the focus goes back to where they came from. */
   const leave = useCallback(
     (then?: () => void) =>
-      pass(() => {
-        primaryViewStore.setState({ view: RIVER_VIEW });
-        // Once the map is in reach again, after this drawing.
-        queueMicrotask(() => {
-          if (then !== undefined) then();
-          else findOpener(opener.current, ground.current)?.focus({ preventScroll: true });
-        });
-      }, true),
+      pass(
+        () => {
+          primaryViewStore.setState({ view: RIVER_VIEW });
+          // Once the map is in reach again, after this drawing.
+          queueMicrotask(() => {
+            if (then !== undefined) then();
+            else findOpener(opener.current, ground.current)?.focus({ preventScroll: true });
+          });
+        },
+        { toMap: true, plain: then === undefined },
+      ),
     [pass],
   );
   const onLeave = useCallback(
@@ -220,7 +265,7 @@ function Standing({
       {view !== null && (
         <RoomBoundary key={view.id} onFailed={() => onFailed(true)}>
           <Suspense fallback={null}>
-            <LazyRoom
+            <Room
               view={view.id}
               title={view.title}
               face={face}
@@ -231,7 +276,7 @@ function Standing({
               onNeed={(px) => setNeed({ of: view.id, px })}
             >
               {pane}
-            </LazyRoom>
+            </Room>
           </Suspense>
         </RoomBoundary>
       )}

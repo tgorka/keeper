@@ -159,6 +159,22 @@ describe("the ways out", () => {
     expect(onLeave).toHaveBeenCalledOnce();
   });
 
+  it("takes a key that is held down for one press", () => {
+    const { onLeave } = drawn();
+    fireEvent.click(button("Full screen"));
+    const field = screen.getByRole("textbox", { name: "Filter" });
+    field.focus();
+    fireEvent.keyDown(field, { key: "Escape" });
+    for (let i = 0; i < 4; i += 1) {
+      const at = document.activeElement ?? document.body;
+      expect(fireEvent.keyDown(at, { key: "Escape", repeat: true })).toBe(false);
+      fireEvent.keyDown(at, { key: "ArrowLeft", altKey: true, repeat: true });
+      fireEvent.keyDown(document.body, { key: "Escape", repeat: true });
+    }
+    expect(size()).toBe("full");
+    expect(onLeave).not.toHaveBeenCalled();
+  });
+
   it("leaves an Escape alone that something in the view used, or that a letter is composed with", () => {
     const { onLeave } = drawn();
     const used = (event: Event) => event.preventDefault();

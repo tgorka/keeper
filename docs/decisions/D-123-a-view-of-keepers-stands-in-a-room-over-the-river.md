@@ -23,6 +23,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   away and needs 640 x 320 under the bar, on a map of 700 px at least.
 - **One way out.** The view is asked first (`beforeLeave`), then it is unmounted inside `leaveKeepingDrafts`, whoever asked for another
   view. `setView` waits for that answer only while a view has something to ask.
+  A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
+  view's stands before the person.
 - **A closed room is unmounted.** No view lives unseen, marks a chat read or takes a dropped file.
 - **Full screen covers the map:** it stays mounted, hidden, `inert` and quiet. One constant says so (`UNDER_FULL_SCREEN`); the other way,
   to unmount it, works too, and the measurement of a covered map decides.

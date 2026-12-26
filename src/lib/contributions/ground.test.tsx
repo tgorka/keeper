@@ -4,7 +4,7 @@ import { type ComponentType, useEffect, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/layout/app-shell";
 import { useKeptDraft } from "@/lib/kept-drafts";
-import { openLinkTarget } from "@/lib/links/open-link";
+import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { isQuiet } from "@/lib/quiet";
 import type { RoomOnRiver } from "@/lib/room/ground";
 import { type Room, useRoom } from "@/lib/room/room";
@@ -13,7 +13,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
-import { Ground } from "./ground";
+import { Ground, VIEW_THINKS_MS } from "./ground";
 
 const FACE = { left: 260, top: 160, width: 720, height: 540 };
 const map = vi.hoisted(() => ({
@@ -208,6 +208,72 @@ describe("leaving", () => {
     await act(async () => answer(true));
     expect(view()).toBe("journey");
     expect(went).toHaveBeenCalledOnce();
+  });
+
+  it("does not lose the node of a link that asks for the River in the same breath", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    // The map follows an opened link before the view is set.
+    const off = openedLinkStore.subscribe(() => map.room?.door.leave(went));
+    act(() => void openLinkTarget({ kind: "view", view: "journey", focus: "n" } as never));
+    off();
+    // Nor does a plain way to the map, pressed meanwhile.
+    fireEvent.click(screen.getByRole("button", { name: "Back to river" }));
+    await act(async () => answer(true));
+    expect(view()).toBe("journey");
+    expect(went).toHaveBeenCalledOnce();
+  });
+
+  it("stays with a view that cannot say whether it may go, and asks it again", async () => {
+    await opened();
+    const guard = vi.fn(async (): Promise<boolean> => {
+      throw new Error("no answer");
+    });
+    act(() => void room.beforeLeave(guard));
+    for (const times of [1, 2]) {
+      await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Chats" })));
+      expect(guard).toHaveBeenCalledTimes(times);
+      expect(view()).toBe("sync");
+    }
+  });
+
+  it("lets nobody be shut in by a view that never answers", async () => {
+    await opened();
+    const guard = vi.fn(() => new Promise<boolean>(() => {}));
+    act(() => void room.beforeLeave(guard));
+    const now = vi.spyOn(performance, "now");
+    const press = () => fireEvent.click(screen.getByRole("button", { name: "Chats" }));
+    now.mockReturnValue(1_000);
+    press();
+    now.mockReturnValue(1_000 + VIEW_THINKS_MS - 1);
+    press();
+    expect(view()).toBe("sync");
+    now.mockReturnValue(1_000 + VIEW_THINKS_MS);
+    // A question of the view's that stands before the person is answered, not passed by.
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    press();
+    expect(view()).toBe("sync");
+    dialog.remove();
+    press();
+    expect(view()).toBe("inbox");
+    expect(kept).toEqual(["the words"]);
+    now.mockRestore();
+    // The next one is asked for itself.
+    go("sync");
+    await inRoom();
+    fireEvent.click(screen.getByRole("button", { name: "Back to river" }));
+    expect(view()).toBe("journey");
   });
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
