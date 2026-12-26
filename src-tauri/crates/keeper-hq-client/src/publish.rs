@@ -215,16 +215,19 @@ impl Hq {
     }
 
     /// Forget what waits in `waiting`, and the domain's directory if nothing
-    /// else is in it: its name is not this person's to keep.
-    pub(super) fn drop_waiting_settings(&self, data_dir: &Path, waiting: &Path) {
+    /// else is in it: its name is not this person's to keep. Returns `false`
+    /// when guarded cleanup failed and the waiting directory could not be
+    /// dropped safely.
+    pub(super) fn drop_waiting_settings(&self, data_dir: &Path, waiting: &Path) -> bool {
         let _one = lock(&self.publishing);
         if let Err(error) = drop_waiting_under(data_dir, waiting) {
             tracing::warn!(%error, "a left domain's waiting settings could not be deleted");
-            return;
+            return false;
         }
         if let Some(directory) = waiting.parent() {
             // A copy that is kept, or another actor's, is still there.
             let _ = std::fs::remove_dir(directory);
         }
+        true
     }
 }

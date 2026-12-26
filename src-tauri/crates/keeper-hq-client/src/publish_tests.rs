@@ -1099,8 +1099,10 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             .expect("device removed after departure");
         hq.shutdown().await;
 
-        // Restart as a removed device: `crew` was NOT in `authorization.open`,
-        // so it must stay unopened even though `removed == true`.
+        // Restart as a removed device: `crew` is recorded in
+        // `authorization.waiting_stale`, so it must stay unopened even though
+        // `removed == true`, while healthy domains (`own`, `makidrive`) stay
+        // readable per 114.5-AC4.
         server.online.store(false, Ordering::SeqCst);
         let removed_hq = device(&world, &server, None).await;
         assert!(
@@ -1110,7 +1112,16 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
                 .databases
                 .iter()
                 .any(|db| db.name == "crew"),
-            "removed-device restart must honour previous open list and skip departed crew"
+            "removed-device restart must skip waiting_stale departed crew"
+        );
+        assert!(
+            removed_hq
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "own"),
+            "114.5-AC4: removed-device restart keeps non-departed replicas readable"
         );
         // Re-pairing while still unreadable defers `crew`; once readable it wipes stale waiting.
         let mut repair_auth = Authorization::listed(
@@ -1170,5 +1181,73 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "drop_waiting_settings must not remove_dir an external empty dir through symlinked server ancestor"
         );
         linked_hq.shutdown().await;
+
+        // 12. P1 (#1): re-pairing another server (`other.example.org`) while
+        //     `hq.example.org` is loaded in `inner.dbs` MUST NOT discard
+        //     legitimate offline waiting settings of the other server.
+        let world = World::new();
+        let server_a = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server_a, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        let other_addr = ServerUrl::parse("https://other.example.org")
+            .expect("parses")
+            .expect("an address");
+        Authorization::listed(vec!["own".into(), "crew".into()], &hers())
+            .save(&world.data_dir(), &other_addr)
+            .expect("seed other server auth");
+        let other_waiting =
+            databases::settings_waiting(&world.data_dir(), &other_addr, "crew", "ana");
+        std::fs::create_dir_all(&other_waiting).expect("mkdir other waiting");
+        let other_card = other_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &other_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed legitimate waiting doc on other server");
+        let mut other_auth = Authorization::listed(vec!["own".into(), "crew".into()], &hers());
+        hq.drain_rejoining_before_auth_save(&world.data_dir(), &other_addr, "ana", &mut other_auth);
+        assert!(
+            other_card.exists(),
+            "re-pairing another server must not discard its legitimate offline waiting settings"
+        );
+        hq.shutdown().await;
+
+        // 13. P1 (#2): narrower re-pairing (saving `authorization.json` with
+        //     only `own`, omitting non-stale held `crew`) STILL opens `crew` on
+        //     `restart()` so discovery plans `Fate::Leave` and cleans up its
+        //     replica and waiting files.
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew)
+            .save(&world.data_dir(), &address)
+            .expect("save narrower re-pair auth");
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        std::fs::create_dir_all(&crew_waiting).expect("mkdir crew waiting");
+        let crew_card = crew_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &crew_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed waiting doc for narrowed-out domain");
+        let hq = device(&world, &server, Some(without_crew.clone())).await;
+        until("crew departed and cleaned up", || {
+            !hq.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew")
+        })
+        .await;
+        assert!(
+            !databases::replica(&world.data_dir(), &address, "crew", "ana").exists(),
+            "narrower re-pairing must still let Fate::Leave delete omitted replica"
+        );
+        assert!(
+            !crew_card.exists(),
+            "narrower re-pairing must still let Fate::Leave clean omitted waiting settings"
+        );
+        hq.shutdown().await;
     }
 }

@@ -426,6 +426,11 @@ async fn a_removed_device_stays_removed_across_a_restart_and_asks_nothing() {
     again.start().await.expect("restarts");
     let status = again.status().borrow().clone();
     assert_eq!(status.phase, HqPhase::Removed);
+    assert_eq!(
+        status.databases.len(),
+        2,
+        "114.5-AC4: a removed device keeps its held replicas readable across restart"
+    );
     assert!(status
         .databases
         .iter()

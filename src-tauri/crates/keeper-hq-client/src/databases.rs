@@ -306,6 +306,12 @@ pub struct Authorization {
     /// `delegated_keys` of each entry that names any.
     #[serde(default)]
     pub delegated: BTreeMap<String, Vec<String>>,
+    /// Domains that departed while their `settings_waiting` files could not be
+    /// dropped: kept unopened across restart (even if `domains.json` failed to
+    /// persist or the device was later removed) and drained before reopening or
+    /// re-authorizing (INV-2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_stale: Vec<String>,
 }
 
 /// Put on the disk what was renamed or removed in `server`'s directory.
@@ -323,13 +329,6 @@ fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("authorization.json")
 }
 
-/// Whether the server's last authorization word has been persisted for
-/// `server` (distinguishing "never discovered yet" from "authorized for an
-/// empty list of domains").
-pub fn has_authorization(data_dir: &Path, server: &ServerUrl) -> bool {
-    authorization_file(data_dir, server).is_file()
-}
-
 impl Authorization {
     /// What a successful answer said: `open` are the databases it names.
     pub fn listed(
@@ -344,6 +343,7 @@ impl Authorization {
                 .iter()
                 .filter_map(|entry| Some((entry.name.clone(), entry.delegated_keys.clone()?)))
                 .collect(),
+            waiting_stale: Vec::new(),
         }
     }
 
