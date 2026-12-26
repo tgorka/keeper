@@ -1201,6 +1201,60 @@ impl std::fmt::Debug for WindowPlaceVm {
     }
 }
 
+/// How the companion server's page inside keeper's own window is (AA/AD-7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CompanionInsideState {
+    /// There is no page.
+    #[default]
+    None,
+    /// It loads, or is being signed in: there is nothing to see yet.
+    Starting,
+    /// It is there.
+    Ready,
+    /// It ended, hangs, did not load or is not signed in. Opened again, it
+    /// comes back to the same conversation.
+    Failed,
+}
+
+/// Where that page is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CompanionInsidePlace {
+    /// Over keeper's page, where it says.
+    #[default]
+    Inside,
+    /// In a window of its own.
+    Window,
+}
+
+/// The companion server's page inside keeper's own window, for keeper's page
+/// (AA/AD-7): never an address, a code, an origin, a query or a title.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionInsideVm {
+    pub state: CompanionInsideState,
+    pub place: CompanionInsidePlace,
+    /// The conversation it shows, or goes to; `null` when it is on none.
+    pub thread_id: Option<String>,
+    /// The environment that holds `threadId`, this device's own among them.
+    pub environment_id: Option<String>,
+}
+
+/// The person left that page by a key: keeper's page has the focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionInsideLeaveVm {
+    /// To what comes before the page, not after it.
+    pub back: bool,
+    /// The page is to be made smaller.
+    pub shrink: bool,
+}
+
 /// `companion.window_sign_in`'s input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

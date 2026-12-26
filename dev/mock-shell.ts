@@ -44,7 +44,7 @@
  * is present, so `tauri dev` is never quietly served fixtures.
  */
 
-import { emit } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import {
   TRIAGE_COMPONENTS,
@@ -196,6 +196,7 @@ import IOS_DOC from "../docs/ios.md?raw";
 import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
+import { drawInside, insideFake, manyThreads } from "./companion-inside-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
 import { deviceSourceCommands } from "./device-source-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
@@ -228,6 +229,7 @@ import { messagesCall, messengerHandlers } from "./messenger";
 import { roomsAtFake, roomUrisFake } from "./messenger/addresses";
 import {
   MOCK_ACTIONS,
+  MOCK_INSIDE,
   MOCK_LINUX,
   MOCK_LINUX_FACTS,
   MOCK_LINUX_UPDATE_HOW,
@@ -1513,6 +1515,7 @@ const ANSWERS: Record<string, unknown> = {
         transcription: !MOCK_LINUX,
         notes: true,
         overlayTitleBar: !MOCK_LINUX,
+        companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
       } satisfies CapabilitiesVm),
   /**
    * No agent drafts wait for approval. Without it the Approvals view's
@@ -10148,9 +10151,16 @@ const WIRE_SERVER = "https://agents.example.org";
  * The person's coding-agent server (`companion-fixture.ts`): `?companion=on` is connected, `off` (the
  * default) waits for the switch and then for Connect. A viewing aid; it never looks for a real one.
  */
+const threadsParam = Number(new URLSearchParams(window.location.search).get("threads"));
 const companion = companionFake(
   new URLSearchParams(window.location.search).get("companion") ?? "off",
+  Date.now(),
+  threadsParam > 0 ? manyThreads(Date.now(), threadsParam) : undefined,
 );
+const inside = insideFake((event, payload) => void emit(event, payload), {
+  scene: MOCK_INSIDE ?? "1",
+  startsMs: MOCK_INSIDE === "slow" ? 4_000 : 250,
+});
 /**
  * Story 2.3 pinned companion conversation for the mock shell: populated by default
  * so the sidebar button, map stone, Companion row, Settings › Companion and
@@ -11350,6 +11360,7 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     }
     return true;
   },
+  ...inside.handlers,
   companion_pinned_get: () => mockPinnedConversation,
   // Linux dictation: a second of quiet sound; `companion.transcribe` answers its words.
   dictation_start: () => 1,
@@ -13676,5 +13687,11 @@ export function installMockShell(): void {
   ).__keeperMockRemoveFromRoom = (roomId: string) => {
     mockRemoveSelfFromRoom(roomId);
   };
+  if (MOCK_INSIDE !== null) {
+    const draw = drawInside(inside);
+    void listen("companion://inside", draw);
+    void listen("fixture://placed", draw);
+    (window as unknown as { __keeperInside: typeof inside }).__keeperInside = inside;
+  }
   document.documentElement.dataset.mockShell = "on";
 }

@@ -285,7 +285,7 @@ pub trait MediaLookup {
 
 /// What a block naming a recording says when this Mac's index has no row
 /// for it.
-pub const UNKNOWN_RECORDING_SENTENCE: &str = "keeper does not know this recording on this Mac.";
+pub const UNKNOWN_RECORDING_SENTENCE: &str = "keeper does not know this recording on this device.";
 
 /// What a `record = "new"` block says where only a player could be drawn:
 /// there is nothing recorded to play yet.

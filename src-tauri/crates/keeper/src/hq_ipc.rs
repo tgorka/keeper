@@ -621,7 +621,33 @@ pub async fn hq_server_set(url: String) -> Result<Relayed<HqStatusVm>, IpcError>
     }
     let status = hq()?.set_server(&url).await.map_err(error)?;
     mirror_server_url();
+    // This device may hold a pairing with that server from before.
+    crate::notify_permission::look();
     Ok(Relayed::Here(status))
+}
+
+/// Set the agents server a setup link named, unless this device has one by now
+/// (it may have got one while the setup's sheet was open). Whether it was set.
+pub(crate) async fn server_offered(
+    server: &keeper_ports::server::ServerUrl,
+) -> Result<bool, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        let args = serde_json::json!({"url": server.as_str()});
+        let set: bool = crate::relay::call_as("hq_server_offer", args).await?;
+        if set {
+            keep_here("agents.server_url", |dir| {
+                keeper_core::registry::set_agents_server_url(dir, Some(server))
+                    .map_err(|error| error.to_string())
+            });
+        }
+        return Ok(set);
+    }
+    let set = hq()?.offer_server(server).await.map_err(error)?;
+    if set {
+        mirror_server_url();
+    }
+    Ok(set)
 }
 
 /// `agents.server_url` may have changed: `keeperd`'s mirror follows when
@@ -671,7 +697,10 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.pair_redeem(&code).await.map_err(error)?;
+    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }
@@ -682,7 +711,10 @@ pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let status = hq()?.accept_offer().await.map_err(error)?;
+    let paired = hq()?.accept_offer().await.map_err(error);
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
     mirror_server_url();
     Ok(status)
 }

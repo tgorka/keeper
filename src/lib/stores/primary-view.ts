@@ -62,6 +62,11 @@ export type { PrimaryView };
  */
 export const RIVER_VIEW = "journey" as PrimaryView;
 
+/**
+ * The companion's own view (D-120): the shell draws it, no module contributes it and no home can hide it.
+ */
+export const COMPANION_VIEW = "companion" as PrimaryView;
+
 export interface PrimaryViewState {
   /** The active primary view; initial fallback before the launch rule lands on the River. */
   view: PrimaryView;

@@ -123,6 +123,7 @@ export interface JourneyConversationShell {
   canChat(): boolean;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
   chat?(): Promise<ComponentType<ConversationChatProps>>;
 }
@@ -165,6 +166,11 @@ export interface MapCornerProps {
 }
 
 export interface JourneyShell {
+  /**
+   * Whether something of the shell's lies over the whole map now, which stands still under it: nothing moves and nothing is
+   * asked by itself. A hook, and the same one for as long as the map stands.
+   */
+  useCovered?(): boolean;
   /** Given where the map has the whole screen and no bar beside it: a tablet held sideways. */
   Corner?: ComponentType<MapCornerProps>;
   /**

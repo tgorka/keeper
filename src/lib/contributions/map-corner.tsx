@@ -1,10 +1,12 @@
 /**
  * What a tablet held sideways has over the map's corner, where the phone shell draws no bar of its own (the owner's
- * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. The map stays read only (D-116): the page
+ * yes of 2026-12-25): the way to the menu, and a new page in Keeperbook. Where the shell has its bar, held upright or on
+ * a smaller screen, the new page is at the end of that. The map stays read only (D-116): the page
  * is made and written in Keeperbook.
  */
 import { Loader2, Menu, SquarePen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { MapCornerProps } from "@/components/graph-journey/shell-port";
 import { keeperbookShelf } from "@/components/keeperbook/shelf-host";
 import { useWideMap } from "@/hooks/use-wide-map";
@@ -14,6 +16,7 @@ import { ShelfFailure } from "@/lib/keeperbook/shelf";
 import { phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
+import { useMapBarSlot } from "@/lib/stores/map-bar";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 const NOT_MADE = "keeper could not make a page.";
@@ -60,9 +63,10 @@ function useMenuFocus(there: boolean) {
 
 export default function MapCorner({ at, onRefuse }: MapCornerProps) {
   const wide = useWideMap();
+  const bar = useMapBarSlot();
   const menu = useMenuFocus(wide);
   const shown = useCapabilitiesStore((s) => phoneSurfaceFor("keeperbook", s.capabilities) !== null);
-  const mayWrite = useMayWrite(wide && shown);
+  const mayWrite = useMayWrite((wide || bar !== null) && shown);
   const [making, setMaking] = useState(false);
   const here = useRef(true);
   useEffect(() => {
@@ -71,7 +75,6 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       here.current = false;
     };
   }, []);
-  if (!wide) return null;
   // The level goes a moment after the person has: where they are is the view's to say.
   const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
   const make = async () => {
@@ -86,6 +89,28 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       if (here.current) setMaking(false);
     }
   };
+  const Sign = making ? Loader2 : SquarePen;
+  const sign = (
+    <Sign
+      className={making ? "size-4 animate-spin motion-reduce:animate-none" : "size-4"}
+      aria-hidden
+    />
+  );
+  if (!wide) {
+    if (bar === null || !mayWrite) return null;
+    return createPortal(
+      <button
+        type="button"
+        aria-busy={making}
+        onClick={() => void make()}
+        className="flex h-11 items-center gap-2 rounded-sm px-3 text-foreground text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {sign}
+        New page
+      </button>,
+      bar,
+    );
+  }
   return (
     <div className="journey-corner">
       <button
@@ -98,11 +123,7 @@ export default function MapCorner({ at, onRefuse }: MapCornerProps) {
       </button>
       {mayWrite && (
         <button type="button" aria-busy={making} onClick={() => void make()}>
-          {making ? (
-            <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden />
-          ) : (
-            <SquarePen className="size-4" aria-hidden />
-          )}
+          {sign}
           New Keeperbook page
         </button>
       )}

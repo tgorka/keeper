@@ -7,6 +7,7 @@ let width = 500;
 let top = 0;
 /** Every observer there is: the editor has some of its own. */
 const observers = new Set<() => void>();
+const editors: view.EditorView[] = [];
 beforeEach(() => {
   width = 500;
   top = 0;
@@ -27,6 +28,8 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  // An editor left standing measures once more when the page it was in is gone.
+  for (const made of editors.splice(0)) made.destroy();
   observers.clear();
   document.body.replaceChildren();
   vi.unstubAllGlobals();
@@ -44,6 +47,7 @@ async function editor() {
     doc: Array.from({ length: 40 }, (_, i) => `Line ${i}`).join("\n"),
     extensions: [holdsPlace(view)],
   });
+  editors.push(made);
   vi.spyOn(made, "posAtCoords").mockReturnValue(70);
   // The measuring itself is the editor's; here it is only asked for.
   vi.spyOn(made, "requestMeasure").mockImplementation((asked) => void asked?.read(made));

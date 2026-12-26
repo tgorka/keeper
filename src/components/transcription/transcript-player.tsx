@@ -56,8 +56,16 @@ import { Button } from "@/components/ui/button";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { HoverHint, IconHint } from "@/components/ui/tooltip";
-import { logFailure } from "@/lib/failure";
-import type { MediaRef, TranscriptMediaVm } from "@/lib/ipc/client";
+import { logFailure, sayFailure } from "@/lib/failure";
+import {
+  type MediaRef,
+  recordingNoteTargets,
+  recordingOpenPath,
+  syncOpenEntry,
+  type TranscriptMediaVm,
+} from "@/lib/ipc/client";
+import { giveMedia, whyNotPlayed } from "@/lib/playable-media";
+import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { fileAssetUrl } from "@/lib/viewers/file-asset-url";
 import { locate, sessionLength } from "./session-timeline";
 
@@ -70,7 +78,7 @@ export const PART_UNAVAILABLE_SENTENCE =
   "This part is in no synced folder and among no recordings, so keeper cannot play it here.";
 /** A part whose bytes the sync has not brought to this device yet (an LFS pointer). */
 export const PART_NOT_HERE_SENTENCE =
-  "This part is not on this Mac yet. Once the sync brings it, it plays here.";
+  "This part is not on this device yet. Once the sync brings it, it plays here.";
 
 export interface TranscriptPlayerHandle {
   /** Move to `seconds` on the transcript's timeline; `play` starts it, absent keeps it as it was. */
@@ -90,6 +98,32 @@ function mediaUrl(ref: MediaRef): string {
     ? recordingAssetUrl(ref.sessionId, ref.relativePath)
     : fileAssetUrl(ref.profileId, ref.relativePath);
 }
+/** Why a part does not play, for the person: one sentence each. */
+export const TOO_LARGE_SENTENCE = "This part is too large to play inside keeper on this device.";
+export const UNREAD_SENTENCE = "keeper could not read this part's file.";
+export const NO_DECODER_SENTENCE = "This device has nothing that can play this part's format.";
+export const OPEN_ELSEWHERE_LABEL = "Open in another app";
+interface Refusal {
+  src: string | null;
+  says: string;
+  detail?: string;
+}
+const whyNot = (element: HTMLMediaElement): string => {
+  const why = whyNotPlayed(element);
+  if (why !== null) return why === "too-large" ? TOO_LARGE_SENTENCE : UNREAD_SENTENCE;
+  // `MEDIA_ERR_NETWORK` is 2; what is left is a file or a format that nothing here decodes.
+  return element.error?.code === 2 ? UNREAD_SENTENCE : NO_DECODER_SENTENCE;
+};
+
+/** Hands a part's file to the application the system has for it. */
+async function openElsewhere(ref: MediaRef): Promise<void> {
+  if (ref.via === "file") return syncOpenEntry(ref.profileId, ref.relativePath);
+  const targets = (await recordingNoteTargets(ref.sessionId)) ?? [];
+  const file = targets.find(({ relativePath }) => relativePath === ref.relativePath);
+  if (file === undefined) throw new Error("the recording's file is not on this device");
+  return recordingOpenPath(file.absolutePath);
+}
+
 /**
  * An icon toggle's state must read at a glance: on wears the accent — its ink
  * and its edge on the lifted fill — and off is a quiet outline. Keyed on ARIA,
@@ -178,11 +212,12 @@ interface AudioTracks {
 /**
  * An element that loads `src` when React hands it over and lets it go when
  * React takes it back — the part ends, the camera is hidden, the viewer closes.
+ * `asked` says whether it is wanted at once: a large one waits for that (`giveMedia`).
  * The source is set here rather than as a prop so the two cannot come apart: a
  * prop is set once, and an element that was released and handed back (Strict
  * Mode does exactly that) would come back with nothing to play.
  */
-function useMediaElement<E extends HTMLMediaElement>(src: string | null) {
+function useMediaElement<E extends HTMLMediaElement>(src: string | null, asked: () => boolean) {
   const current = useRef<E | null>(null);
   const attach = useCallback(
     (node: E | null) => {
@@ -192,13 +227,14 @@ function useMediaElement<E extends HTMLMediaElement>(src: string | null) {
       // box; the prime buys the first one. Registered before `src`, which is
       // what starts the load.
       if (node instanceof HTMLVideoElement) primeFirstFrame(node);
-      node.src = src;
+      const letGo = giveMedia(node, src, { pressed: !asked() });
       return () => {
         if (current.current === node) current.current = null;
+        letGo();
         releaseMediaElement(node);
       };
     },
-    [src],
+    [src, asked],
   );
   return [current, attach] as const;
 }
@@ -263,7 +299,9 @@ export function TranscriptPlayer({
   const [index, setIndex] = useState(() => (lo > 0 ? (locate(media.parts, lo)?.index ?? 0) : 0));
   const [time, setTime] = useState(lo);
   const [playing, setPlaying] = useState(false);
-  const [refused, setRefused] = useState<string | null>(null);
+  /** What was said of the part at `src`; of another part it says nothing. */
+  const [refusal, setRefused] = useState<Refusal | null>(null);
+  const canOpen = useCapabilitiesStore((s) => s.capabilities.revealInFileManager);
   const [picture, setPicture] = useState<Picture>(initialPicture);
   const [sound, setSound] = useState<Sound>(initialSound);
   const part = parts[index];
@@ -272,26 +310,40 @@ export function TranscriptPlayer({
   const mainSrc = here && part?.screen ? srcOf(part.screen) : null;
   const video = part?.screen?.kind === "video";
   const cameraSrc = here && part?.camera && picture !== "screen" ? srcOf(part.camera) : null;
-  const [main, attachMain] = useMediaElement<HTMLMediaElement>(mainSrc);
-  const [camera, attachCamera] = useMediaElement<HTMLVideoElement>(cameraSrc);
   // A window's start is where the player first lands.
   const pending = useRef<{ local: number; play: boolean } | null>(
     lo > 0 ? { local: locate(media.parts, lo)?.local ?? 0, play: false } : null,
   );
   const at = useRef({ index, playing, onTime, onJump, onPlayingChange });
   at.current = { index, playing, onTime, onJump, onPlayingChange };
+  const goesOn = useCallback(() => pending.current?.play === true, []);
+  const [main, attachMain] = useMediaElement<HTMLMediaElement>(mainSrc, goesOn);
+  const isPlaying = useCallback(() => at.current.playing || goesOn(), [goesOn]);
+  const [camera, attachCamera] = useMediaElement<HTMLVideoElement>(cameraSrc, isPlaying);
   const showMain = video && (picture !== "camera" || cameraSrc === null);
   const choosePicture = media.hasCamera && media.hasScreen;
   const chooseSound = parts.some((p) => p.audioTracks.length > 1);
   useEffect(() => at.current.onPlayingChange?.(playing), [playing]);
 
-  const start = useCallback((element: HTMLMediaElement) => {
-    setRefused(null);
-    void Promise.resolve(element.play()).catch((cause: unknown) => {
-      logFailure("transcript.play")(cause);
-      setRefused(cause instanceof Error ? cause.message : String(cause));
-    });
-  }, []);
+  const refused = refusal !== null && refusal.src === mainSrc ? refusal : null;
+  const start = useCallback(
+    (element: HTMLMediaElement) => {
+      // It has nothing to play: the engine would wait for it for good, or say less than is known.
+      if (whyNotPlayed(element) !== null || element.error) {
+        setRefused({ src: mainSrc, says: whyNot(element) });
+        return;
+      }
+      setRefused(null);
+      void Promise.resolve(element.play()).catch((cause: unknown) => {
+        // Its bytes came under the press, and it plays by itself (`giveMedia`).
+        if (cause instanceof Error && cause.name === "AbortError") return;
+        logFailure("transcript.play")(cause);
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        setRefused((why) => why ?? { src: mainSrc, says: PLAY_REFUSED_LABEL, detail });
+      });
+    },
+    [mainSrc],
+  );
 
   const applySound = useCallback(
     (element: HTMLMediaElement | null) => {
@@ -328,11 +380,25 @@ export function TranscriptPlayer({
         return;
       }
       pending.current = { local: target.local, play: keep };
+      // Not read yet: a large part is read only for a press, and a press is taken back like one.
+      if (target.index === at.current.index && element) {
+        if (keep) start(element);
+        else element.pause();
+      }
       setIndex(target.index);
     },
     [parts, lo, hi, report, start, main, camera],
   );
-  const pause = useCallback(() => main.current?.pause(), [main]);
+  /** Nothing starts by itself any more once it is there. */
+  const rest = useCallback(() => {
+    if (pending.current) pending.current.play = false;
+  }, []);
+  const pause = useCallback(() => {
+    rest();
+    // A part that has not begun tells of no pause.
+    setPlaying(false);
+    main.current?.pause();
+  }, [main, rest]);
   useImperativeHandle(ref, () => ({ seek, pause }), [seek, pause]);
 
   if (!part) return null;
@@ -377,8 +443,17 @@ export function TranscriptPlayer({
     },
     onPause: (event: React.SyntheticEvent<HTMLMediaElement>) => {
       if (event.currentTarget !== main.current) return;
+      rest();
       setPlaying(false);
       camera.current?.pause();
+    },
+    onError: (event: React.SyntheticEvent<HTMLMediaElement>) => {
+      const element = event.currentTarget;
+      // Letting go of a source is told as an error too.
+      if (element !== main.current) return;
+      logFailure("transcript.media")(element.error ?? new Error(whyNot(element)));
+      setPlaying(false);
+      setRefused({ src: mainSrc, says: whyNot(element), detail: element.error?.message });
     },
     onEnded: () => {
       if (index + 1 < parts.length) {
@@ -409,6 +484,13 @@ export function TranscriptPlayer({
               playsInline
               aria-label={part.camera?.relativePath.split("/").pop()}
               className={VIDEO_BOX}
+              onError={({ currentTarget }) => {
+                // The sound goes on without the picture beside it.
+                if (currentTarget === camera.current)
+                  logFailure("transcript.camera")(
+                    currentTarget.error ?? new Error(whyNot(currentTarget)),
+                  );
+              }}
               onLoadedMetadata={(event) => {
                 const leader = main.current;
                 if (!leader) return;
@@ -431,7 +513,7 @@ export function TranscriptPlayer({
           onClick={() => {
             const element = main.current;
             if (!element) return;
-            if (playing) element.pause();
+            if (playing) pause();
             // Play at a window's end starts the window again.
             else if (window && time >= hi) seek(lo, true);
             else {
@@ -525,9 +607,30 @@ export function TranscriptPlayer({
           .join(" · ")}
       />
       {refused && (
-        <p role="alert" className="break-words text-destructive" title={refused}>
-          {PLAY_REFUSED_LABEL}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="break-words text-destructive" title={refused.detail}>
+            {refused.says}
+          </p>
+          {canOpen &&
+            part.screen &&
+            !(part.screen.via === "file" && part.screen.profileId === "") && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  if (part.screen)
+                    void openElsewhere(part.screen).catch(
+                      sayFailure(
+                        "transcript.open",
+                        "keeper couldn't open this part in another app.",
+                      ),
+                    );
+                }}
+              >
+                {OPEN_ELSEWHERE_LABEL}
+              </Button>
+            )}
+        </div>
       )}
     </section>
   );

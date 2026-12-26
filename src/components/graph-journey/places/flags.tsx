@@ -290,12 +290,14 @@ function PlaceFlag({
 
   const go = (event: MouseEvent<HTMLButtonElement>) => {
     if (away !== null) refuse(event, away);
+    else if (reading.press) reading.press();
     else if (here) event.currentTarget.focus();
     else onGo(slot);
   };
 
   const read = async (event: MouseEvent<HTMLButtonElement>) => {
     if (away !== null) return refuse(event, away);
+    if (reading.press) return reading.press();
     if (act === undefined) return onReading(slot);
     if (act.off) return say(act.off);
     // One at a time: a second press while the first is still on its way would undo it.

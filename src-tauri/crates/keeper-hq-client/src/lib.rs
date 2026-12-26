@@ -1995,6 +1995,17 @@ impl Hq {
         Ok(self.status.borrow().clone())
     }
 
+    /// Set `agents.server_url` to the server a setup link named and follow it,
+    /// unless one is set by now. Whether it was set.
+    pub async fn offer_server(&self, server: &ServerUrl) -> Result<bool, HqError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let set = keeper_core::registry::offer_agents_server_url(&self.data_dir()?, server)?;
+        if set {
+            self.restart().await?;
+        }
+        Ok(set)
+    }
+
     /// Redeem a code (or the link a QR carries) typed on this device. The
     /// token goes into the keychain and nowhere else.
     pub async fn pair_redeem(&self, raw: &str) -> Result<HqStatusVm, HqError> {

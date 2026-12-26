@@ -433,6 +433,7 @@ const DESKTOP_CAPABILITIES = {
   recording: false,
   notes: false,
   overlayTitleBar: false,
+  companionInside: false,
   transcription: false,
 };
 

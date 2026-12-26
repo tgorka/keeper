@@ -232,6 +232,9 @@ installed. Follow the steps in this order and the chicken-and-egg resolves itsel
 6. **Launch.** Re-run `bun run tauri ios dev --open` (or just tap the app icon). With
    Developer Mode on and the certificate trusted, keeper opens.
 
+   keeper asks to send notifications once an account is on the phone, after signing in or pairing, and not on
+   this first screen. iOS asks a single time; later the choice is in **Settings → keeper → Notifications**.
+
 After this first run, subsequent launches are just tapping the icon — until the 7-day
 profile expires (see [The 7-day re-arm ritual](#the-7-day-re-arm-ritual)).
 

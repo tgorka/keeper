@@ -60,6 +60,16 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// Whether the person clicked something a moment ago, `after` which the
+    /// page asked, whatever that click opened: what is asked of them then is
+    /// not the page's own idea alone.
+    pub(crate) fn clicked(&self, after: Duration) -> bool {
+        let after = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        self.click
+            .as_ref()
+            .is_some_and(|click| click.ago_ms.saturating_add(after) <= CLICK_MS)
+    }
+
     /// From what the script answers, `None` when it did not.
     pub(crate) fn parse(answer: &str) -> Option<Self> {
         serde_json::from_str(answer).ok()
@@ -390,6 +400,21 @@ mod tests {
             !spent.holds("old") && spent.holds("new"),
             "none is kept for ever"
         );
+    }
+
+    /// A click counts for a while, spent or not; without one the page asks by
+    /// itself.
+    #[test]
+    fn a_click_a_moment_ago_is_the_persons() {
+        for (ago, after, clicked) in [(20, 0, true), (9_000, 1_000, true), (9_000, 1_001, false)] {
+            let saw = seen(Some((ago, None)), None, 0);
+            assert_eq!(
+                saw.clicked(Duration::from_millis(after)),
+                clicked,
+                "{ago} {after}"
+            );
+        }
+        assert!(!seen(None, Some((9, TO)), 0).clicked(Duration::ZERO));
     }
 
     /// What the script answers is read, and nothing else is.

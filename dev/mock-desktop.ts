@@ -16,6 +16,8 @@ const params = new URLSearchParams(window.location.search);
 
 /** Whether the mock shows the Linux desktop. */
 export const MOCK_LINUX = params.get("platform") === "linux";
+/** `?inside=1` with it: this shell can lay the companion's client in the window (`companion-inside-fixture.ts`). */
+export const MOCK_INSIDE = params.get("inside");
 /** Whether the Linux mock is a Nix store install. */
 export const MOCK_NIX = MOCK_LINUX && params.get("nix") === "1";
 /** Whether the Linux mock found no Secret Service (secrets end with the session). */

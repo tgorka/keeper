@@ -1,0 +1,52 @@
+/**
+ * keeper's main window says that the companion's client can stand in it, and hears the view the shell
+ * lays there (AA/AD-7). Shift+F11 puts the companion away and brings it back; inside its client the shell
+ * hears that key. Where the shell cannot make the view, nothing is asked of it.
+ */
+import { useEffect } from "react";
+import { useMedia } from "@/hooks/use-media";
+import { underDialog } from "@/lib/chord";
+import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import {
+  canBeMade,
+  followCompanionInside,
+  NARROW,
+  toggleCompanion,
+  useCompanionInside,
+} from "@/lib/stores/companion-inside";
+
+export function useCompanionInsideHere(): void {
+  const made = useCapabilitiesStore((s) => canBeMade(s.capabilities));
+  useEffect(() => {
+    if (!made) return;
+    const unfollow = followCompanionInside();
+    const both = (event: KeyboardEvent) => {
+      const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
+      if (
+        key !== "F11" ||
+        !shiftKey ||
+        altKey ||
+        ctrlKey ||
+        metaKey ||
+        isComposing ||
+        underDialog()
+      )
+        return;
+      event.preventDefault();
+      if (!repeat) toggleCompanion();
+    };
+    window.addEventListener("keydown", both);
+    return () => {
+      window.removeEventListener("keydown", both);
+      unfollow();
+    };
+  }, [made]);
+}
+
+/** Whether the list of conversations is away, and whether that is for want of room. */
+export function useListFolded(): { folded: boolean; narrow: boolean } {
+  const narrow = useMedia(NARROW);
+  const kept = useCompanionInside((s) => s.folded);
+  const peek = useCompanionInside((s) => s.peek);
+  return { folded: narrow ? !peek : kept, narrow };
+}

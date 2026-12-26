@@ -36,6 +36,10 @@ export interface Chord {
   option: boolean;
 }
 
+/** Whether a question or a dialog of keeper's is open: the keys behind it wait until it is answered. */
+export const underDialog = (): boolean =>
+  document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null;
+
 /** Whether this build binds keeper's shortcuts the Linux way. */
 export function linuxChords(): boolean {
   return platformStore.getState().desktop?.chord === "linux";
