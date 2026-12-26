@@ -47,6 +47,20 @@ const titles = (visits: Visits) => [
 ];
 
 describe("visits", () => {
+  it("tells one conversation on a drawn face from another, also when what lay between them is gone", () => {
+    const talk = (threadId: string) =>
+      at(threadId, {
+        at: "place",
+        id: "conversation",
+        onlyFresh: false,
+        kept: { row: null, top: 0, at: { environmentId: "env", threadId } },
+      });
+    const visits = [on("Root"), talk("a"), on("Gone")].reduce(leave, NO_VISITS);
+    const left = drop(visits, ({ title }) => title === "Gone", talk("b"));
+    expect(stepBack(left, talk("b")).to?.title).toBe("a");
+    expect(sameVisit(talk("a"), talk("a"))).toBe(true);
+  });
+
   it("walks the owner's detour back as it was, forward again, and forgets it on a new turn", () => {
     const root = on("All drives");
     const file = on("Work", {

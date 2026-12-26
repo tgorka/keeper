@@ -195,21 +195,31 @@ export const ASK_ABOUT = "Ask about this…";
 export const canAskAbout = (conversation: JourneyConversationShell | undefined): boolean =>
   conversation?.ask !== undefined && conversation.canChat();
 
+/** One press at a time: a second one would begin a second conversation. */
+let asking = false;
+
 export function askAbout(
   { title, link }: TalkSubject,
   conversation: JourneyConversationShell | undefined,
   refuse: (sentence: string) => void,
 ): void {
+  if (asking || conversation?.ask === undefined) return;
+  asking = true;
   const why = "The conversation did not open.";
-  conversation?.ask?.({ title, link }).then(
-    (opened) => {
-      if (!opened) refuse(why);
-    },
-    (raw: unknown) => {
-      logCompanionNode(raw);
-      refuse(openRefusal(raw, why));
-    },
-  );
+  conversation
+    .ask({ title, link })
+    .then(
+      (opened) => {
+        if (!opened) refuse(why);
+      },
+      (raw: unknown) => {
+        logCompanionNode(raw);
+        refuse(openRefusal(raw, why));
+      },
+    )
+    .finally(() => {
+      asking = false;
+    });
 }
 
 /** Context-menu entries for a stone or row: saved conversation opener and session promotion door. */

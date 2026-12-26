@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WindowLaunchSettings } from "@/components/settings/window-launch-settings";
+import { SETTINGS_SECTIONS } from "@/lib/contributions/settings";
 import type { StartView } from "@/lib/ipc/client";
 import { configLayersStore } from "@/lib/stores/config-layers";
 import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
+import { platformStore } from "@/lib/stores/platform";
 
 const startViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>());
 const startViewSet = vi.hoisted(() => vi.fn<(view: StartView) => Promise<void>>());
@@ -104,5 +106,31 @@ describe("WindowLaunchSettings (C1-REQ-08, C1-REQ-12)", () => {
     const badge = screen.getByText("Set by settings/keeper.toml");
     expect(badge.getAttribute("aria-label")).toContain("alpha/settings/keeper.toml");
     expect(badge.getAttribute("aria-label")).toContain("applies at the next start");
+  });
+});
+
+describe("the start view on a tablet (D-116)", () => {
+  const draw = (tablet: boolean) => {
+    platformStore.setState({ tablet });
+    const scope = {
+      open: true,
+      onOpenChange: () => {},
+      deviceRevision: 0,
+      deviceRenamed: () => {},
+    };
+    return render(SETTINGS_SECTIONS.notifications?.render(scope));
+  };
+  afterEach(() => platformStore.setState({ tablet: false }));
+
+  it("is chosen among Notifications, without a computer's windows, and on no phone", async () => {
+    const { unmount } = draw(true);
+    const river = await screen.findByRole("radio", { name: "River" });
+    await waitFor(() => expect(river).toBeChecked());
+    expect(screen.queryByRole("switch", { name: "Start full screen" })).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "Chats" }));
+    await waitFor(() => expect(startViewSet).toHaveBeenCalledWith("inbox"));
+    unmount();
+    draw(false);
+    expect(screen.queryByRole("radiogroup", { name: "Start view" })).toBeNull();
   });
 });

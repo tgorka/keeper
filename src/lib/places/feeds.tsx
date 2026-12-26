@@ -22,24 +22,22 @@ import {
 } from "@/lib/contributions/nodes";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
-import { useOpensHere } from "@/lib/stores/companion-inside";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
+import { usePlatformStore } from "@/lib/stores/platform";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
   COMPANION_SIGN,
-  laterCode,
   laterFeed,
   PEOPLE_SIGN,
   PINNED_COMPANION_SIGN,
   ROOMS_SIGN,
+  WINDOWS_SIGN,
   WORKFLOWS_SIGN,
 } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
-import { CONVERSATION_PLACE_ID } from "./requested-place";
 import { SettingsPlace } from "./settings";
-import { WindowsPlace } from "./windows";
 
 /** Whether the companion is on; where the switch could not be read its feed asks on by itself. */
 function useCompanionWanted(): boolean {
@@ -49,13 +47,6 @@ function useCompanionWanted(): boolean {
     if (on === null) void lookAtCompanion().finally(() => setAsked(true));
   }, [on]);
   return on ?? asked;
-}
-
-/** Only where the shell can lay T3 Code's client over the map. */
-function useConversationWanted(): boolean {
-  const here = useOpensHere();
-  const wanted = useCompanionWanted();
-  return here && wanted;
 }
 
 function usePinnedCompanionWanted(): boolean {
@@ -78,13 +69,6 @@ export const LatePinnedCompanionPlace = laterFeed(
   async () => ({ default: (await import("./pinned-companion")).PinnedCompanionPlace }),
   usePinnedCompanionWanted,
 );
-/** It says nothing while it is on its way: there may be no conversation to say anything of. */
-export const LateConversationPlace = laterCode(
-  CONVERSATION_PLACE_ID,
-  async () => ({ default: (await import("./conversation")).ConversationPlace }),
-  () => {},
-  useConversationWanted,
-);
 const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
   default: (await import("./people")).PeoplePlace,
 }));
@@ -94,18 +78,24 @@ const LateRoomsPlace = laterFeed(ROOMS_SIGN, async () => ({
 const LateWorkflowsPlace = laterFeed(WORKFLOWS_SIGN, async () => ({
   default: (await import("./workflows")).WorkflowsPlace,
 }));
+/** Where keeper has windows to list: a phone has one, and no command that lists it. */
+const useHasWindows = (): boolean => usePlatformStore((s) => s.disclosure === null);
+export const LateWindowsPlace = laterFeed(
+  WINDOWS_SIGN,
+  async () => ({ default: (await import("./windows")).WindowsPlace }),
+  useHasWindows,
+);
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", MessagesPlace],
   ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
-  ["conversation", LateConversationPlace],
   ["pinned-companion", LatePinnedCompanionPlace],
   ["workflows", LateWorkflowsPlace],
   ["people", LatePeoplePlace],
   ["settings", SettingsPlace],
-  ["windows", WindowsPlace],
+  ["windows", LateWindowsPlace],
 ];
 
 const NONE: readonly never[] = [];

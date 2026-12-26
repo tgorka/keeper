@@ -7,6 +7,7 @@
 import { Check } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
+import { offTheBars } from "@/lib/safe-area";
 import type { RiverMenuEntry, RiverMenuState } from "./context-menu";
 
 const logLater = logFailure("journey.menu");
@@ -16,10 +17,11 @@ const NONE: Came = {};
 /** The room kept for an entry that comes later: its line above it, and a reason under it. */
 const LATER = 96;
 const PAD = 8;
-/** Where a menu `height` high stands when it is asked for at `y`: all of it in the window. */
+/** Where a menu `height` high stands when it is asked for at `y`: all of it in the window and off the system's bars. */
 const topFor = (y: number, height: number) => {
   const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  return Math.max(PAD, Math.min(y, vh - height - PAD));
+  const { top, bottom } = offTheBars(PAD);
+  return Math.max(top, Math.min(y, vh - height - bottom));
 };
 
 export interface RiverContextMenuProps {

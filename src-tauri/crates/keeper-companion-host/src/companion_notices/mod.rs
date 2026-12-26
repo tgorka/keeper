@@ -4,12 +4,14 @@
 //!
 //! - **Once for a request.** What was told is remembered across restarts
 //!   ([`told`]). More than [`APART`] at once, as after a start, are one notice.
-//! - **Not of what is before the person**: a request that came, or still
-//!   waits, while its conversation is on the screen in the window with the
-//!   focus counts as told, and a notice of it goes.
+//! - **Not of what the person saw**: a request that came, or still waits,
+//!   while its conversation is before them ([`Front`]) counts as told, and a
+//!   notice of it goes. While they may only be passing it, it is held back.
 //! - **Not while the person wants quiet** ([`Rules::tell`]). What waits still
 //!   when that ends is told then.
-//! - **It goes** once the request is answered, wherever that was.
+//! - **It goes** once the request is answered, wherever that was. Of several
+//!   requests in one conversation each has its own.
+//! - **Disconnected, all of it is forgotten** ([`forget`]).
 //! - **It answers nothing.** It says that something is asked and of which
 //!   conversation, never what, and it has no button: what an agent asks is
 //!   answered in the companion alone.
@@ -24,14 +26,29 @@ mod told;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use keeper_companion_api::{CompanionNeedVm, CompanionNeedsVm, CompanionReason, ThreadNeeds};
 use keeper_runtime_api::OpError;
 use tokio::sync::watch;
 
-pub use crate::companion_window::Conversation;
+pub use crate::companion_window::{Conversation, Front};
 use told::Told;
+
+/// Said when the person disconnected the companion.
+static FORGOTTEN: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
+
+/// The person disconnected the companion: nothing of which requests they were
+/// told stays, in `data_dir` or in the teller that runs.
+pub(crate) async fn forget(data_dir: PathBuf) {
+    let removed = tokio::task::spawn_blocking(move || told::remove(&data_dir)).await;
+    if let Err(error) = removed.unwrap_or_else(|error| Err(std::io::Error::other(error))) {
+        tracing::warn!(%error, "companion: which requests were told could not be removed");
+    }
+    // After: what the teller was writing meanwhile it removes itself.
+    FORGOTTEN.send_replace(());
+}
 
 /// The most notices at once: more requests than this are told in one.
 const APART: usize = 3;
@@ -61,7 +78,9 @@ pub trait Desk: Clone + Send + Sync + 'static {
     /// keeper's data directory.
     fn data_dir(&self) -> Option<PathBuf>;
     /// The person pressed a notice: of this conversation, or of several.
-    fn pressed(&self, to: Option<Conversation>);
+    /// `token` is the desktop's leave to bring a window up for it, where it
+    /// gave one.
+    fn pressed(&self, to: Option<Conversation>, token: Option<String>);
 }
 
 /// What a notice says.
@@ -78,21 +97,36 @@ impl std::fmt::Debug for Notice {
     }
 }
 
-/// Shows notices on the desktop.
+/// What became of a notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The person pressed it.
+    Pressed {
+        ticket: u32,
+        /// The desktop's leave to bring a window up (Wayland).
+        token: Option<String>,
+    },
+    /// It was not shown after all.
+    Lost(u32),
+}
+
+/// Shows notices on the desktop. Each is called by a ticket of the teller's.
 pub trait Notifier: Send {
-    /// Show one without taking the focus: what it is called from then on, or
-    /// `None` when it was not shown.
-    fn show(&mut self, notice: &Notice) -> impl Future<Output = Option<u32>> + Send;
+    /// Show one without taking the focus. `false`: it is not shown, and will
+    /// not be. A desktop that was asked and does not answer yet may show it
+    /// later: that is `true`, and [`Heard::Lost`] if it does not.
+    fn show(&mut self, ticket: u32, notice: &Notice) -> impl Future<Output = bool> + Send;
     /// Take one back, when that can be done.
-    fn withdraw(&mut self, id: u32) -> impl Future<Output = ()> + Send;
-    /// The next one the person presses. Dropped unfinished it loses none that
-    /// come later; where no press is heard it never resolves.
-    fn pressed(&mut self) -> impl Future<Output = u32> + Send;
+    fn withdraw(&mut self, ticket: u32) -> impl Future<Output = ()> + Send;
+    /// What becomes of a notice next. Dropped unfinished it loses nothing;
+    /// where nothing is heard it never resolves.
+    fn heard(&mut self) -> impl Future<Output = Heard> + Send;
 }
 
 /// A notice that is there, as far as keeper knows.
 struct Shown {
-    id: u32,
+    ticket: u32,
+    /// The requests it is of that still wait and were not seen.
     keys: Vec<String>,
     to: Option<Conversation>,
 }
@@ -100,19 +134,22 @@ struct Shown {
 struct Teller<D, N> {
     desk: D,
     notifier: N,
-    before: watch::Receiver<Option<Conversation>>,
+    before: watch::Receiver<Option<Front>>,
     needs: CompanionNeedsVm,
     told: Told,
     shown: Vec<Shown>,
+    last_ticket: u32,
 }
 
 /// Tell the person which agents need them, for as long as keeper runs.
-/// `before` is the conversation before them ([`crate::companion_window::eyes`]).
+/// `before` is the conversation before them
+/// ([`crate::companion_window::before_the_person`]).
 pub async fn run<D: Desk>(
     desk: D,
     notifier: impl Notifier,
-    before: watch::Receiver<Option<Conversation>>,
+    before: watch::Receiver<Option<Front>>,
 ) {
+    let mut forgotten = FORGOTTEN.subscribe();
     let data_dir = desk.data_dir();
     let told = tokio::task::spawn_blocking(move || Told::read(data_dir)).await;
     let mut teller = Teller {
@@ -122,6 +159,7 @@ pub async fn run<D: Desk>(
         needs: CompanionNeedsVm::default(),
         told: told.unwrap_or_default(),
         shown: Vec::new(),
+        last_ticket: 0,
     };
     let ask = |seen: Option<String>, after: Duration| {
         let desk = desk.clone();
@@ -156,7 +194,8 @@ pub async fn run<D: Desk>(
                 }
             },
             Ok(()) = teller.before.changed() => teller.look().await,
-            id = teller.notifier.pressed() => teller.press(id),
+            Ok(()) = forgotten.changed() => teller.forget().await,
+            heard = teller.notifier.heard() => teller.hear(heard).await,
         }
     }
 }
@@ -164,42 +203,48 @@ pub async fn run<D: Desk>(
 impl<D: Desk, N: Notifier> Teller<D, N> {
     /// Tell what is new, and take back what is over.
     async fn look(&mut self) {
-        let before = self.before.borrow_and_update().clone();
+        let front = self.before.borrow_and_update().clone();
         let faced = |need: &CompanionNeedVm| {
-            before.as_ref().is_some_and(|before| {
-                before.thread_id == need.thread_id && before.environment_id == need.environment_id
+            front.as_ref().is_some_and(|front| {
+                front.at.thread_id == need.thread_id
+                    && front.at.environment_id == need.environment_id
             })
         };
-        let waiting: BTreeSet<String> = self.needs.needs.iter().map(|n| n.key.clone()).collect();
-        let seen: Vec<String> = self
-            .needs
-            .needs
-            .iter()
-            .filter(|need| faced(need))
-            .map(|need| need.key.clone())
-            .collect();
+        let saw = front.as_ref().is_some_and(|front| front.seen);
+        let needs = &self.needs.needs;
+        let waiting: BTreeSet<String> = needs.iter().map(|need| need.key.clone()).collect();
+        let seen = needs.iter().filter(|need| saw && faced(need));
+        let seen: Vec<String> = seen.map(|need| need.key.clone()).collect();
         let mut news = self.told.add(&seen, &waiting);
 
         let live = self.needs.live;
-        let over = |shown: &Shown| {
-            let opened = shown.to.is_some() && shown.to == before;
+        let opened = front.as_ref().filter(|front| front.seen);
+        let opened = opened.map(|front| &front.at);
+        for shown in &mut self.shown {
             let gone = |key: &String| seen.contains(key) || (live && !waiting.contains(key));
-            opened || shown.keys.iter().all(gone)
-        };
-        let shown = std::mem::take(&mut self.shown);
-        let (over, stays): (Vec<Shown>, Vec<Shown>) = shown.into_iter().partition(over);
-        self.shown = stays;
-        for shown in over {
-            self.notifier.withdraw(shown.id).await;
+            shown.keys.retain(|key| !gone(key));
+            if opened.is_some() && shown.to.as_ref() == opened {
+                shown.keys.clear();
+            }
         }
+        let over: Vec<u32> = self
+            .shown
+            .iter()
+            .filter(|shown| shown.keys.is_empty())
+            .map(|shown| shown.ticket)
+            .collect();
+        self.shown.retain(|shown| !shown.keys.is_empty());
 
-        // What waited when the server was last heard may be answered by now.
-        let untold: Vec<CompanionNeedVm> = if live {
-            let needs = self.needs.needs.iter();
-            needs.filter(|n| !self.told.has(&n.key)).cloned().collect()
-        } else {
-            Vec::new()
-        };
+        // What waited when the server was last heard may be answered by now;
+        // what they may be passing is looked at again when they saw it or left.
+        let untold: Vec<CompanionNeedVm> = needs
+            .iter()
+            .filter(|need| live && !faced(need) && !self.told.has(&need.key))
+            .cloned()
+            .collect();
+        for ticket in over {
+            self.notifier.withdraw(ticket).await;
+        }
         if !untold.is_empty() {
             let rules = self.rules().await;
             if rules.tell {
@@ -236,10 +281,13 @@ impl<D: Desk, N: Notifier> Teller<D, N> {
         };
         let mut news = false;
         for (notice, needs) in notices {
-            let Some(id) = self.notifier.show(&notice).await else {
+            self.last_ticket = self.last_ticket.wrapping_add(1);
+            let ticket = self.last_ticket;
+            if !self.notifier.show(ticket, &notice).await {
+                // Nor would the next one be: all are tried again later.
                 tracing::debug!("companion: a notice could not be shown");
-                continue;
-            };
+                break;
+            }
             let keys: Vec<String> = needs.iter().map(|need| need.key.clone()).collect();
             news |= self.told.add(&keys, waiting);
             let to = match needs {
@@ -250,16 +298,40 @@ impl<D: Desk, N: Notifier> Teller<D, N> {
                 _ => None,
             };
             tracing::debug!(requests = keys.len(), "companion: the person was told");
-            self.shown.push(Shown { id, keys, to });
+            self.shown.push(Shown { ticket, keys, to });
         }
         news
     }
 
-    fn press(&mut self, id: u32) {
-        // The desktop takes a notice away that was pressed.
-        let at = self.shown.iter().position(|shown| shown.id == id);
-        if let Some(at) = at {
-            self.desk.pressed(self.shown.remove(at).to);
+    async fn hear(&mut self, heard: Heard) {
+        let (ticket, pressed) = match heard {
+            Heard::Pressed { ticket, token } => (ticket, Some(token)),
+            Heard::Lost(ticket) => (ticket, None),
+        };
+        let Some(at) = self.shown.iter().position(|shown| shown.ticket == ticket) else {
+            return;
+        };
+        let shown = self.shown.remove(at);
+        if let Some(token) = pressed {
+            self.desk.pressed(shown.to, token);
+            // Some desktops leave one there that was pressed.
+            self.notifier.withdraw(ticket).await;
+        } else {
+            // It is told with the next look, not at once: that one may be lost
+            // as well.
+            self.told.take_back(&shown.keys);
+            self.told.keep().await;
+        }
+    }
+
+    /// The person disconnected the companion. Who waits is asked anew, so
+    /// nothing is told of what was known until now.
+    async fn forget(&mut self) {
+        self.told.clear();
+        self.told.keep().await;
+        self.needs = CompanionNeedsVm::default();
+        for shown in std::mem::take(&mut self.shown) {
+            self.notifier.withdraw(shown.ticket).await;
         }
     }
 }
@@ -296,7 +368,21 @@ fn several(many: usize) -> Notice {
 /// A title as one short line, with nothing in it that is drawn as nothing or
 /// turns the text around it.
 fn line(title: &str) -> String {
-    let hidden = |c: char| matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    // Those of `keeper_calendar_api::agenda::is_hidden`, and what joins letters.
+    let hidden = |c: char| {
+        matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+    };
     let plain: String = title
         .chars()
         .filter(|c| !hidden(*c))

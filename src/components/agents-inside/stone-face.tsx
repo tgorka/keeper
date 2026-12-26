@@ -20,7 +20,6 @@ import type {
   PlaceLink,
   ThreadAt,
 } from "@/components/graph-journey/places/contract";
-import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { underDialog } from "@/lib/chord";
 import { sayFailure } from "@/lib/failure";
 import { LEAST_VIEW } from "@/lib/places/stone-room";
@@ -37,6 +36,7 @@ import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
 import { goRound, RAIL, type Region } from "./regions";
+import { OUT_OF_REACH } from "./slot";
 import "./stone-face.css";
 
 const detach = () =>
@@ -54,9 +54,10 @@ const linksWords = (count: number) => `${count} ${count === 1 ? "link" : "links"
 /** Every neighbour, by the keys of a list; Escape and its first line lead back to the conversation. */
 function Links({
   links,
+  Glyph,
   onTarget,
   onBack,
-}: Pick<DrawnFaceProps, "links" | "onTarget"> & { onBack(): void }) {
+}: Pick<DrawnFaceProps, "links" | "Glyph" | "onTarget"> & { onBack(): void }) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => list.current?.querySelector("button")?.focus({ preventScroll: true }), []);
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -83,7 +84,7 @@ function Links({
         {links.map((link: PlaceLink) => (
           <li key={link.id}>
             <button type="button" className="stone-link" onClick={() => onTarget(link.target)}>
-              <PlaceGlyph icon={link.icon} className="stone-link-icon" />
+              <Glyph icon={link.icon} className="stone-link-icon" />
               <span className="stone-link-verb">{link.verb}</span>{" "}
               <span className="stone-link-title" dir="auto">
                 {link.title}
@@ -97,7 +98,7 @@ function Links({
   );
 }
 
-export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFaceProps) {
+export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
   const hint = useId();
   const [listing, setListing] = useState(false);
   const slot = useRef<CompanionSlotHandle>(null);
@@ -114,7 +115,8 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
   const vm = useCompanionInside((s) => s.vm);
   const opening = useCompanionInside((s) => s.opening);
   const { threadId, environmentId } = vm;
-  const there = vm.state !== "none";
+  // In its own window it is not here: a step back takes it from nobody.
+  const there = vm.state !== "none" && vm.place === "inside";
   useEffect(() => {
     // Until the view is there nobody knows what stands in it.
     if (!there) return;
@@ -132,9 +134,10 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
   useEffect(() => {
     // What is on its way is not there yet, and what it takes the place of is not kept again.
     // Asked of the store: the effect before this one may have sent it on its way just now.
-    if (threadId === null || companionInsideStore.getState().opening !== null) return;
-    keep.current({ threadId, environmentId });
-  }, [threadId, environmentId, opening]);
+    if (!there || companionInsideStore.getState().opening !== null) return;
+    // One the person has just begun is none yet: nothing takes its place when they come back to it.
+    keep.current(threadId === null ? null : { threadId, environmentId });
+  }, [there, threadId, environmentId, opening]);
 
   // Nothing leads anywhere any more: there is no list of it.
   if (listing && links.length === 0) setListing(false);
@@ -169,6 +172,8 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
       const { key, shiftKey, altKey, ctrlKey, metaKey, repeat, isComposing } = event;
       if (key !== "F6" || altKey || ctrlKey || metaKey || isComposing) return;
       if (event.defaultPrevented || underDialog()) return;
+      // Under the unfolded search or an open file nothing of the stone is in reach.
+      if (bar.current?.closest(OUT_OF_REACH) != null) return;
       event.preventDefault();
       if (repeat) return;
       // From elsewhere on the map the bar is the nearest, and the menu the other way.
@@ -193,6 +198,13 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
         >
           {title}
         </h3>
+        <p
+          id={hint}
+          className="stone-hint"
+          title="F6 goes into the conversation and out of it, Escape to the map"
+        >
+          Esc: map · F6: back
+        </p>
         {links.length > 0 && (
           <button
             ref={count}
@@ -205,13 +217,6 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
             {linksWords(links.length)}
           </button>
         )}
-        <p
-          id={hint}
-          className="stone-hint"
-          title="F6 goes into the conversation and out of it, Escape to the map"
-        >
-          Esc: map · F6: back
-        </p>
         <button
           type="button"
           data-slot="stone-away"
@@ -225,7 +230,9 @@ export function StoneFace({ title, links, onTarget, kept, onKept }: DrawnFacePro
       </header>
       <div className="stone-slot">
         <CompanionSlot ref={slot} brings={false} taken={listing} least={LEAST_VIEW} />
-        {listing && <Links links={links} onTarget={onTarget} onBack={toConversation} />}
+        {listing && (
+          <Links links={links} Glyph={Glyph} onTarget={onTarget} onBack={toConversation} />
+        )}
       </div>
     </>
   );

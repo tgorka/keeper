@@ -1,3 +1,5 @@
+import { plain } from "@/lib/people/people";
+
 /**
  * What a message is about: the stone or file a person has before them on the map. `companion.send`
  * carries text alone, so the subject goes in the text, as one line the person can read in the
@@ -27,7 +29,8 @@ function oneLine(title: string): string {
     // The name stands in quotes: one of its own must not end them.
     line += unsafe ? " " : ch === '"' ? "'" : ch;
   }
-  const short = line.replace(/\s+/g, " ").trim();
+  // What else is not seen is drawn as a sign: nobody sends a mark they do not know of.
+  const short = plain(line.replace(/\s+/g, " ").trim());
   return short.length > TITLE_MAX ? `${short.slice(0, TITLE_MAX - 1).trimEnd()}…` : short;
 }
 

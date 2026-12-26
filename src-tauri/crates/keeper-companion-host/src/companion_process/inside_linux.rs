@@ -60,6 +60,9 @@ const NUDGED: Duration = Duration::from_millis(100);
 const SIGNS_WITHIN: Duration = Duration::from_secs(20);
 const LOOKS_AGAIN: Duration = Duration::from_millis(250);
 
+/// How long the desktop may take to bring a window up.
+const COMES_WITHIN: Duration = Duration::from_secs(10);
+
 /// The script world in which keeper's page is asked for its scale.
 const WORLD: &str = "keeper-placement";
 
@@ -85,6 +88,14 @@ static FACED: LazyLock<watch::Sender<bool>> = LazyLock::new(watch::Sender::defau
 /// Whether the view is before the person, now and at each change.
 pub(crate) fn faced() -> watch::Receiver<bool> {
     FACED.subscribe()
+}
+
+/// Said each time the person presses a key or a button in the view.
+static TOUCHED: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
+
+/// Wakes each time the person presses something in the view.
+pub(crate) fn touched() -> watch::Receiver<()> {
+    TOUCHED.subscribe()
 }
 
 /// Whether the view can be laid inside keeper's window.
@@ -140,6 +151,7 @@ pub fn prepare(main: &WebView) -> bool {
         inside: Cell::new(true),
         born: Cell::new(true),
         renewing: Cell::new(false),
+        loads: Cell::new(false),
         leaving: Cell::new(false),
         signs: Cell::new(None),
         looks_again: Cell::new(false),
@@ -149,6 +161,7 @@ pub fn prepare(main: &WebView) -> bool {
         within: Cell::new(false),
         presses: RefCell::default(),
         keys: RefCell::default(),
+        raising: Cell::default(),
     });
     ground.connect();
     GROUND.with(|here| *here.borrow_mut() = Some(ground));
@@ -233,6 +246,23 @@ pub(crate) fn focus() {
     });
 }
 
+/// keeper's window is to come up over another program, which `act` does, on the
+/// GTK thread: what is held or typed there goes into no page, and the keyboard
+/// is in keeper's page, not in a conversation of the view's.
+pub(crate) fn raise(act: impl FnOnce() + Send + 'static) {
+    if !there() {
+        act();
+        return;
+    }
+    on_ground(move |ground| {
+        ground.main.grab_focus();
+        ground.wanted.set(false);
+        ground.raising.set(Some(Instant::now()));
+        ground.keys.borrow_mut().raised(Instant::now());
+        act();
+    });
+}
+
 /// Let the view's page write down what it holds; `written` is called once it
 /// did, or had its time, or when there is none. The page goes on.
 pub(crate) fn write_down(written: impl FnOnce() + Send + 'static) {
@@ -300,6 +330,8 @@ struct Ground {
     born: Cell<bool>,
     /// Another takes its place, and is not there to be seen yet.
     renewing: Cell<bool>,
+    /// The first page of a view is on its way.
+    loads: Cell<bool>,
     /// The one before still writes down what it holds.
     leaving: Cell<bool>,
     /// Since when another waits for it to sign in, and whether that is looked at.
@@ -317,6 +349,8 @@ struct Ground {
     presses: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
     /// The keys that are down, and whose they are.
     keys: RefCell<Keys>,
+    /// When keeper brought up a window that has not had the focus since.
+    raising: Cell<Option<Instant>>,
 }
 
 /// What a key taken before the page does.
@@ -396,7 +430,12 @@ impl Ground {
         self.window
             .connect_unmap(clone!(@weak self as ground => move |_| ground.looked_at()));
         self.window
-            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
+            .connect_is_active_notify(clone!(@weak self as ground => move |window| {
+                if window.is_active() && ground.came() {
+                    ground.keys.borrow_mut().raised(Instant::now());
+                }
+                ground.looked_at();
+            }));
         self.window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();
@@ -410,6 +449,13 @@ impl Ground {
                 Propagation::Proceed
             }),
         );
+    }
+
+    /// The window that has the focus from now on is the one keeper brought up:
+    /// it may take the desktop a while, and only then do keys come here.
+    fn came(&self) -> bool {
+        let since = self.raising.take();
+        since.is_some_and(|since| since.elapsed() < COMES_WITHIN)
     }
 
     fn view(&self) -> Option<WebView> {
@@ -474,6 +520,7 @@ impl Ground {
             return false;
         };
         self.born.set(inside);
+        self.loads.set(true);
         self.attend(view.widget());
         if let Some(laid) = &mut *self.laid.borrow_mut() {
             laid.view = Some(view);
@@ -483,7 +530,8 @@ impl Ground {
         true
     }
 
-    /// Hear the presses in the view before its page does.
+    /// Hear the presses in the view before its page does, and when that page is
+    /// there.
     fn attend(self: &Rc<Self>, view: &WebView) {
         view.connect_button_press_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
@@ -496,6 +544,14 @@ impl Ground {
                 ground.enters();
                 Propagation::Proceed
             }),
+        );
+        view.connect_load_changed(
+            clone!(@weak self as ground => move |page, event| if event == LoadEvent::Finished {
+                ground.is_there(page);
+            }),
+        );
+        view.connect_web_process_terminated(
+            clone!(@weak self as ground => move |page, _| ground.is_there(page)),
         );
     }
 
@@ -550,6 +606,7 @@ impl Ground {
 
     /// The person pressed in the view: the focus may follow, in this event.
     fn enters(self: &Rc<Self>) {
+        TOUCHED.send_replace(());
         self.entering.set(true);
         glib::idle_add_local_once(clone!(@weak self as ground => move || {
             ground.entering.set(false);
@@ -558,8 +615,14 @@ impl Ground {
 
     /// Whether the page on `side`, which has the focus, is to hear the press.
     fn hears(&self, event: &gdk::EventKey, side: Side) -> bool {
-        let code = event.hardware_keycode();
-        self.keys.borrow_mut().pressed(code, side, Instant::now())
+        let (code, now) = (event.hardware_keycode(), Instant::now());
+        let mut keys = self.keys.borrow_mut();
+        // Its own window is up before its page is.
+        let comes = self.renewing.get() || (self.loads.get() && !self.inside.get());
+        if side == Side::View && comes {
+            keys.page_comes(now);
+        }
+        keys.pressed(code, side, now)
     }
 
     fn released(&self, event: &gdk::EventKey, side: Side) -> Propagation {
@@ -575,6 +638,7 @@ impl Ground {
         if !self.hears(event, Side::View) {
             return Propagation::Stop;
         }
+        TOUCHED.send_replace(());
         let act = taken(event.keyval(), event.state());
         // In its own window every key is the page's.
         let Some(act) = act.filter(|_| self.inside.get()) else {
@@ -654,8 +718,13 @@ impl Ground {
             self.on_screen() && up && self.window.is_active()
         } else {
             let own = self.own.borrow();
-            own.as_ref()
-                .is_some_and(|own| own.window.is_visible() && own.window.is_active())
+            // There is something in it to see: not a page on its way, nor one that
+            // was made for the other window.
+            self.ready.get()
+                && self.is_drawn()
+                && own
+                    .as_ref()
+                    .is_some_and(|own| own.window.is_visible() && own.window.is_active())
         };
         FACED.send_if_modified(|was| std::mem::replace(was, faced) != faced);
     }
@@ -873,14 +942,6 @@ impl Ground {
         self.born.set(inside);
         self.signs.set(None);
         self.attend(view.widget());
-        view.widget().connect_load_changed(
-            clone!(@weak self as ground => move |page, event| if event == LoadEvent::Finished {
-                ground.is_there(page);
-            }),
-        );
-        view.widget().connect_web_process_terminated(
-            clone!(@weak self as ground => move |page, _| ground.is_there(page)),
-        );
         let before = self
             .laid
             .borrow_mut()
@@ -899,10 +960,20 @@ impl Ground {
         self.settle();
     }
 
-    /// The `page` that took the place of another loaded, or did not and says so.
+    /// The first `page` of a view, or the one that took the place of another,
+    /// loaded, or did not and says so.
     fn is_there(self: &Rc<Self>, page: &WebView) {
-        let comes = !self.leaving.get() && self.view().as_ref() == Some(page);
-        if comes && self.renewing.replace(false) {
+        if self.view().as_ref() != Some(page) {
+            return;
+        }
+        let first = self.loads.replace(false);
+        let renewed = !self.leaving.get() && self.renewing.replace(false);
+        if (first || renewed) && !self.inside.get() {
+            // Its window came up before it did: what is typed or held since
+            // then was not meant for it.
+            self.keys.borrow_mut().page_comes(Instant::now());
+        }
+        if renewed {
             // It may stand elsewhere again by now.
             self.settle();
         }
@@ -914,6 +985,7 @@ impl Ground {
         if window.is_visible() {
             return;
         }
+        self.raising.set(Some(Instant::now()));
         self.keys.borrow_mut().brought_up(Instant::now());
         let laid = self.laid.borrow();
         let stood = laid
@@ -930,6 +1002,7 @@ impl Ground {
     /// before.
     fn presents(&self, window: &gtk::Window) {
         if !window.is_active() {
+            self.raising.set(Some(Instant::now()));
             self.keys.borrow_mut().brought_up(Instant::now());
         }
         window.present();
@@ -964,8 +1037,12 @@ impl Ground {
             clone!(@weak self as ground => @default-return Propagation::Proceed,
                 move |_, event| ground.released(event, Side::View)),
         );
-        window
-            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
+        window.connect_is_active_notify(clone!(@weak self as ground => move |window| {
+            if window.is_active() && ground.came() {
+                ground.keys.borrow_mut().brought_up(Instant::now());
+            }
+            ground.looked_at();
+        }));
         window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();
@@ -1032,6 +1109,7 @@ impl Ground {
         self.ready.set(false);
         self.wanted.set(false);
         self.renewing.set(false);
+        self.loads.set(false);
         self.leaving.set(false);
         self.signs.set(None);
         self.inside.set(true);

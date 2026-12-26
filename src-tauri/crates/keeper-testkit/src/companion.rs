@@ -892,6 +892,7 @@ impl CompanionServer for FakeCompanionServer {
                 },
                 last_error: row.last_error.clone(),
                 pending: None,
+                waiting: Vec::new(),
                 items,
             }
         } else {

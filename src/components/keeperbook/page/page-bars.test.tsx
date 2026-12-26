@@ -1,6 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { createPageTools } from "@/lib/keeperbook/ui/page-tools";
+import { changePen, changePreferences, readPreferences } from "@/lib/keeperbook/ui/preferences";
+import { isPenOnly, keepChoices, setPenOnly } from "@/lib/pen-only";
 import { platformStore } from "@/lib/stores/platform";
 import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
@@ -34,7 +37,7 @@ describe("the page's bars", () => {
   it("changes the pen in hand from its settings, and the slot and the device keep it", () => {
     const { unmount } = open();
     press("Pen");
-    const menu = screen.getByRole("dialog", { name: "Pen" });
+    const menu = screen.getByRole("dialog", { name: "Pen settings" });
     fireEvent.click(within(menu).getByRole("button", { name: "Green" }));
     fireEvent.click(within(menu).getByRole("button", { name: "Width 5" }));
     expect(surface.props?.tools.pen).toEqual({ ink: "green", width: 5 });
@@ -247,6 +250,93 @@ describe("the page's bars", () => {
       finger();
       expect(penOnly()).not.toBeNull();
     });
+  });
+
+  it("hears Pen only as it is set beside it, and never brings its own old setting back", () => {
+    open();
+    finger();
+    act(() => setPenOnly(true));
+    expect(penOnly()).toHaveAttribute("aria-pressed", "true");
+    expect(surface.props?.tools).toMatchObject({ penOnly: true });
+    // Another of its choices is remembered, and that one alone.
+    press("More");
+    press("Left-handed");
+    expect(readPreferences("device")).toMatchObject({ penOnly: true, leftHanded: true });
+    act(() => setPenOnly(false));
+    expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+    expect(readPreferences("device")).toMatchObject({ penOnly: false, leftHanded: true });
+  });
+
+  it("has the pen's settings in one panel that stays open, in the design's order", () => {
+    open();
+    finger();
+    press("Pen");
+    const menu = screen.getByRole("dialog", { name: "Pen settings" });
+    const inIt = (name: string) => within(menu).getByRole("button", { name });
+    const names = within(menu)
+      .getAllByRole("button")
+      .map((one) => one.getAttribute("aria-label"));
+    const inks = ["Ink", "Blue", "Red", "Green", "Orange", "Ochre", "Teal", "Grey"];
+    expect(names).toEqual([
+      "Close",
+      ...["Pen 1", "Pen 2", "Pen 3"],
+      ...inks,
+      ...[1.2, 1.8, 2.4, 3.2, 5, 8].map((width) => `Width ${width}`),
+      ...["Hold for shapes", "Left-handed", "Hide tools while writing"],
+      ...["Draw with finger", "Pen only"],
+    ]);
+    fireEvent.click(inIt("Pen 3"));
+    fireEvent.click(inIt("Teal"));
+    expect(surface.props?.tools.pen).toEqual({ ink: "teal", width: 2.4 });
+    fireEvent.click(inIt("Draw with finger"));
+    expect(surface.props?.tools).toMatchObject({ fingerDraws: true, penOnly: false });
+    fireEvent.click(inIt("Pen only"));
+    expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: true });
+    expect(inIt("Draw with finger")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(inIt("Left-handed"));
+    expect(readPreferences("device")).toMatchObject({ pen: 2, leftHanded: true, penOnly: true });
+    // The active pen's own button closes it again.
+    press("Pen");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("takes over every choice that is made elsewhere while it is open", () => {
+    open();
+    act(() => void changePen(0, { ink: "green", width: 8 }));
+    expect(surface.props?.tools.pen).toEqual({ ink: "green", width: 8 });
+    act(() => void changePreferences({ pen: 1, shapeHold: false, leftHanded: true }));
+    expect(surface.props?.tools).toMatchObject({ pen: { ink: "blue" }, shapeHold: false });
+    press("Pen");
+    const menu = screen.getByRole("dialog", { name: "Pen settings" });
+    const inIt = (name: string) => within(menu).getByRole("button", { name });
+    expect(inIt("Pen 2")).toHaveAttribute("aria-pressed", "true");
+    expect(inIt("Left-handed")).toHaveAttribute("aria-pressed", "true");
+    // Its own next choice brings nothing old back.
+    fireEvent.click(inIt("Red"));
+    expect(readPreferences("device")).toMatchObject({
+      pens: [
+        { ink: "green", width: 8 },
+        { ink: "red", width: 3.2 },
+        { ink: "red", width: 2.4 },
+      ],
+      pen: 1,
+      shapeHold: false,
+      leftHanded: true,
+    });
+  });
+
+  it("is another account's when the account changes and the page stays", () => {
+    keepChoices("leo", { leftHanded: true, penOnly: true });
+    const tools = createPageTools("mia");
+    const leave = tools.getState().follow("mia");
+    leave();
+    const stop = tools.getState().follow("leo");
+    expect(tools.getState().preferences).toMatchObject({ leftHanded: true, penOnly: true });
+    tools.getState().setPenOnly(false);
+    expect([isPenOnly("leo"), isPenOnly("mia")]).toEqual([false, false]);
+    tools.getState().prefer({ leftHanded: false });
+    expect(readPreferences("leo").leftHanded).toBe(false);
+    stop();
   });
 
   it("Pen only is one press away, gives the pen a way to move the page, and stays on this device", () => {

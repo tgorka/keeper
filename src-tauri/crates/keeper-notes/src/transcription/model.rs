@@ -147,6 +147,11 @@ pub struct EngineStamp {
     pub diarizer: String,
     /// The embedding model id speaker embeddings (and bank matches) belong to.
     pub embedding: String,
+    /// The program that wrote it, where that is not keeper itself: a text of a weak
+    /// version can then be found and heard again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub program: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

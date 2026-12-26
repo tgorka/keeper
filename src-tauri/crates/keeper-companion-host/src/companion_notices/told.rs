@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// The most that are remembered: the oldest is forgotten first, but none that
-/// still waits.
+/// The most that are remembered: the oldest is forgotten first, and the bound
+/// gives way to what still waits.
 pub(super) const MOST: usize = 500;
 
 /// A digest's length.
@@ -55,10 +55,21 @@ impl Told {
         }
         self.keys.extend(new);
         while self.keys.len() > MOST {
-            let oldest = self.keys.iter().position(|key| !waiting.contains(key));
-            self.keys.remove(oldest.unwrap_or(0));
+            let Some(oldest) = self.keys.iter().position(|key| !waiting.contains(key)) else {
+                break;
+            };
+            self.keys.remove(oldest);
         }
         true
+    }
+
+    /// `keys` were not told after all.
+    pub(super) fn take_back(&mut self, keys: &[String]) {
+        self.keys.retain(|key| !keys.contains(key));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.keys.clear();
     }
 
     /// Keep it for the next keeper. Without it a request may be told twice,
@@ -75,6 +86,14 @@ impl Told {
     }
 }
 
+/// Remove what was written in `data_dir`.
+pub(super) fn remove(data_dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(data_dir.join(FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
 fn read(at: &Path) -> io::Result<String> {
     use std::io::Read as _;
     let mut text = String::new();
@@ -88,6 +107,9 @@ fn read(at: &Path) -> io::Result<String> {
 
 fn write(data_dir: &Path, text: &str) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
+    if text.is_empty() {
+        return remove(data_dir);
+    }
     let folder = data_dir.join(FOLDER);
     match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
@@ -124,6 +146,17 @@ mod tests {
         assert_eq!(again.keys.len(), MOST);
         assert!(again.has(&key(0)), "it waits still");
         assert!(!again.has(&key(1)), "the oldest of the others went");
+
+        // The bound gives way to what waits: else each look would tell it anew.
+        let mut full = at();
+        let all: BTreeSet<String> = (0..=MOST).map(key).collect();
+        full.add(&[key(1)], &all);
+        assert!(all.iter().all(|key| full.has(key)));
+        full.take_back(&[key(1)]);
+        assert!(!full.has(&key(1)) && full.has(&key(2)));
+        full.clear();
+        full.keep().await;
+        assert!(!dir.path().join(FILE).exists(), "nothing is left of it");
 
         std::fs::write(dir.path().join(FILE), "a title\n../x\n").expect("written");
         assert_eq!(at().keys.len(), 0);

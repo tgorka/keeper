@@ -23,6 +23,7 @@ export const COMPANION_PLACE_ID = "companion";
 export const CONVERSATION_PLACE_ID = "conversation";
 
 export interface RequestedPlaceState {
+  /** `null` once a map answered it, or the person left the river before one could. */
   placeId: string | null;
   seq: number;
 }
@@ -35,6 +36,13 @@ export const requestedPlaceStore = createStore<RequestedPlaceState>()(() => ({
 /** Request that the river map stand on `placeId` as soon as that place is published. */
 export function requestRiverPlace(placeId: string): void {
   requestedPlaceStore.setState((state) => ({ placeId, seq: state.seq + 1 }));
+}
+
+/** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
+function forgetRequest(): void {
+  requestedPlaceStore.setState(({ placeId, seq }) =>
+    placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+  );
 }
 
 let pendingRiver: (() => void) | null = null;
@@ -126,37 +134,42 @@ registerLegacySessionsRedirect(() => {
   }
 });
 
+const LANDED = { current: null };
+
 /**
- * Follow requested places in the main river window once each requested place is published. `busy`: the map
- * is on its way still, as one that is mounted anew goes back to where it was left; what is asked for waits
- * for that, or the way back would take its place.
+ * Follow requested places in the main river window once each requested place is published. `landing`: the
+ * step the map is on its way with, as one that is mounted anew goes back to where it was left; what is asked
+ * for waits for that, or the way back would take its place. `null`: the map has drawn no frame yet.
+ * Each is answered once, whichever map does it: one that is mounted later stands where it was left.
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
   goPlace: (id: string) => unknown,
   detached: boolean,
-  busy: () => boolean = () => false,
+  landing: { readonly current: unknown } | null = LANDED,
 ): void {
-  const handledSeq = useRef(0);
   const goPlaceRef = useRef(goPlace);
   goPlaceRef.current = goPlace;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
 
   // At every drawing: the map says nothing else when it has come.
   useEffect(() => {
-    if (detached) return;
+    if (detached || landing === null) return;
     const tryOpen = () => {
-      if (busyRef.current()) return;
+      if (landing.current !== null) return;
       const { placeId, seq } = requestedPlaceStore.getState();
-      if (placeId === null || seq <= handledSeq.current) return;
-      if (!placesById.has(placeId)) return;
-      handledSeq.current = seq;
+      if (placeId === null || !placesById.has(placeId)) return;
+      requestedPlaceStore.setState({ placeId: null, seq });
       void goPlaceRef.current(placeId);
     };
     tryOpen();
     return requestedPlaceStore.subscribe(tryOpen);
   });
+  useEffect(() => {
+    if (detached) return;
+    return () => {
+      if (primaryViewStore.getState().view !== RIVER_VIEW) forgetRequest();
+    };
+  }, [detached]);
 }
 
 export function resetRequestedPlaceForTest(): void {

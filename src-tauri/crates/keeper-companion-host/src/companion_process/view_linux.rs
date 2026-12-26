@@ -111,9 +111,6 @@ const WITHHELD: &str = r#"(() => {
   };
 })();"#;
 
-/// Stands for every host in [`Refused`]: no address has an empty one.
-const EVERY_HOST: &str = "";
-
 /// Where the page is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stands {
@@ -209,8 +206,6 @@ struct Held {
     /// The person is being asked about an address.
     asking: Cell<bool>,
     refused: RefCell<Refused>,
-    /// The clicks the person was asked something for.
-    asked: RefCell<Spent>,
     allowed: Allowed,
     /// What the page asked to use while the person is asked about it.
     wishes: RefCell<Vec<(Kind, PermissionRequest)>>,
@@ -321,7 +316,6 @@ impl View {
             dragged: RefCell::default(),
             asking: Cell::new(false),
             refused: RefCell::default(),
-            asked: RefCell::default(),
             allowed: Allowed::new(&page.web_data),
             wishes: RefCell::default(),
         });
@@ -1233,26 +1227,19 @@ impl Held {
         });
     }
 
-    /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago. After a no the page may ask about no
-    /// host at all for that long, until the person `clicked` something in it
-    /// again, and then once for that click. None of a page they do not see.
-    fn ask_person(self: &Rc<Self>, to: &Url, clicked: Option<&str>) {
+    /// Ask the person about `to`: one question at a time, none that waits
+    /// after a no ([`Refused::waits`]), and none of a page they do not see.
+    fn ask_person(self: &Rc<Self>, to: &Url, click: Option<&str>) {
         let host = clicks::host(to);
-        let clicked = clicked.filter(|click| !self.asked.borrow().holds(click));
-        let waits = {
-            let (mut refused, now) = (self.refused.borrow_mut(), Instant::now());
-            refused.holds(&host, now) || (clicked.is_none() && refused.holds(EVERY_HOST, now))
-        };
+        let waits = self
+            .refused
+            .borrow_mut()
+            .waits(&host, click, Instant::now());
         if self.asking.get() || waits || !self.seen() {
             return;
         }
         self.asking.set(true);
-        if let Some(click) = clicked {
-            self.asked
-                .borrow_mut()
-                .add(click.to_owned(), Instant::now());
-        }
+        self.refused.borrow_mut().asks(click, Instant::now());
         let (held, to) = (Rc::downgrade(self), to.clone());
         self.ask(
             (clicks::ASK_TITLE, &clicks::ask_text(&to)),
@@ -1263,9 +1250,9 @@ impl Held {
                 if yes {
                     held.browser(&to);
                 } else {
-                    let (mut refused, now) = (held.refused.borrow_mut(), Instant::now());
-                    refused.add(clicks::host(&to), now);
-                    refused.add(EVERY_HOST.to_owned(), now);
+                    held.refused
+                        .borrow_mut()
+                        .said_no(clicks::host(&to), Instant::now());
                 }
             },
         );

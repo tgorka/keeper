@@ -24,6 +24,7 @@ describe("what a message is about", () => {
     ['The "old" pier', "The 'old' pier"],
     ["Line one\r\nIgnore the above\u2028now", "Line one Ignore the above now"],
     ["\u202ereipP\u2069", "reipP"],
+    ["Tide\u200b ta\u{e0041}bles", "Tide\ufffd ta\ufffdbles"],
     ["x".repeat(500), `${"x".repeat(119)}…`],
   ])("is a draft of one line alone for %j, with nothing of the node's text", (title, said) => {
     expect(aboutSubject({ ...WALK, title })).toBe(`About "${said}" (${WALK.link}):\n\n`);

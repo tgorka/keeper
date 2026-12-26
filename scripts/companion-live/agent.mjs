@@ -3,8 +3,9 @@
 // ACP on standard input and output, contacts no model and no network, and says
 // back what it was told after `SAY:`, goes on saying something for as many seconds
 // as `STREAM:` names, asks the person for leave as many seconds after `ASK:`, or a
-// question after `QUESTION:`, and for a secret after `SECRET`, with the tool that its
-// own T3 Code gives every agent. What the secret is it says nowhere.
+// question after `QUESTION:`, or, after `BOTH:`, a question that many seconds later and
+// leave 4 seconds after it, neither waiting for the other. After `SECRET` it asks for a
+// secret, with the tool that its own T3 Code gives every agent, and says nowhere what it is.
 import readline from "node:readline";
 
 const send = (message) =>
@@ -16,7 +17,7 @@ const say = (sessionId, text) => {
 };
 let asked = 0;
 const waiting = new Map();
-const ask = async (id, sessionId, seconds) => {
+const ask = async (id, sessionId, seconds, ends = true) => {
   await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
   const command = "ls the-garden";
   const toolCall = { toolCallId: `tool-${id}`, title: command, kind: "execute", status: "pending" };
@@ -38,9 +39,9 @@ const ask = async (id, sessionId, seconds) => {
   });
   const answer = await new Promise((resolve) => waiting.set(mine, resolve));
   say(sessionId, `The person said: ${answer?.outcome?.optionId ?? "nothing"}.`);
-  send({ id, result: { stopReason: "end_turn" } });
+  if (ends) send({ id, result: { stopReason: "end_turn" } });
 };
-const question = async (id, sessionId, seconds) => {
+const question = async (id, sessionId, seconds, ends = true) => {
   await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
   asked += 1;
   const mine = `ask-${asked}`;
@@ -54,7 +55,7 @@ const question = async (id, sessionId, seconds) => {
   });
   const answer = await new Promise((resolve) => waiting.set(mine, resolve));
   say(sessionId, `The person said: ${answer?.content?.colour ?? "nothing"}.`);
-  send({ id, result: { stopReason: "end_turn" } });
+  if (ends) send({ id, result: { stopReason: "end_turn" } });
 };
 let tools;
 /** Ask a tool of T3 Code's own MCP server, as an agent does. */
@@ -125,6 +126,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const patience = /ASK:\s*(\d+)/.exec(told)?.[1];
     if (patience !== undefined) {
       void ask(id, params.sessionId, Number(patience));
+      return;
+    }
+    const both = /BOTH:\s*(\d+)/.exec(told)?.[1];
+    if (both !== undefined) {
+      const at = Number(both);
+      const asks = [
+        question(id, params.sessionId, at, false),
+        ask(id, params.sessionId, at + 4, false),
+      ];
+      void Promise.all(asks).then(() => send({ id, result: { stopReason: "end_turn" } }));
       return;
     }
     const thinks = /QUESTION:\s*(\d+)/.exec(told)?.[1];

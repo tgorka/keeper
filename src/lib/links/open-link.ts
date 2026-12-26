@@ -150,7 +150,7 @@ export async function findInDrives(
 
 /**
  * Open a `keeper://` link pressed inside keeper: resolve it as the person, show a `path` target in
- * Files with its entry selected, and hand any other target to {@link openLinkTarget}. Answers
+ * Files with its entry selected and a file opened, and hand any other target to {@link openLinkTarget}. Answers
  * whether it opened; a refused link, a path no drive of its domain holds, or a person who went
  * elsewhere meanwhile changes no view.
  */
@@ -168,7 +168,7 @@ export async function openKeeperLink(link: string): Promise<boolean> {
     if (place === null || primaryViewStore.getState().view !== from) {
       return false;
     }
-    showEntryInFiles(place);
+    showEntryInFiles({ ...place, open: true });
     return true;
   } catch (raw: unknown) {
     logFailure("link.open")(raw);

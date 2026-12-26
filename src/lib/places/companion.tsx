@@ -69,6 +69,7 @@ import {
 import {
   PLACE_WORDS,
   returnToCompanion,
+  useOpensHere,
   useOtherPlaces,
   useShrunk,
 } from "@/lib/stores/companion-inside";
@@ -84,6 +85,7 @@ import {
   type SavedNodeResolution,
   type SavedNodesIndex,
 } from "./companion-saved";
+import { ConversationPlace } from "./conversation";
 import { type DriveFolder, findSessionsFolders, useDriveFolders } from "./drive-folders";
 import { COMPANION_SIGN, loadingPlace } from "./later";
 import { leadTo } from "./leads";
@@ -861,6 +863,7 @@ export function CompanionPlace() {
   const openSeqRef = useRef(0);
   const [otherPlace = null] = useOtherPlaces();
   const shrunk = useShrunk();
+  const inside = useOpensHere();
   const placeGo = useMemo<CompanionGo>(
     () => ({
       ...go,
@@ -936,5 +939,6 @@ export function CompanionPlace() {
   const loading = on === true && !looked;
   useEffect(() => publishPlace(ID, vm ?? (loading ? LOADING : null)), [vm, loading]);
   useEffect(() => () => publishPlace(ID, null), []);
-  return null;
+  // The conversation has a stone of its own, where the shell can lay T3 Code's client over the map.
+  return inside ? <ConversationPlace /> : null;
 }

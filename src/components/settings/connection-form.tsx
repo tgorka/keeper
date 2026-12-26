@@ -334,7 +334,7 @@ export function ConnectionForm({ of, initial, shapes, send, onClose }: Connectio
           From inbox: {kept.address}
         </p>
       )}
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 pane-sm:grid-cols-2">
         {began === null &&
           text("name", "Name", "A short lowercase word, as code or ada-docs.", "code")}
         {choice("provider", "Source", null, PROVIDER_NAME)}
@@ -363,7 +363,7 @@ export function ConnectionForm({ of, initial, shapes, send, onClose }: Connectio
           {provider === "google" && googleIncludeNotice(draft, began?.name ?? null)}
         </>
       )}
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 gap-3 pane-sm:grid-cols-2">
         {provider === "github" &&
           text("branch", "Branch", "default is each repository's own main branch.", "default")}
         {provider === "google" &&

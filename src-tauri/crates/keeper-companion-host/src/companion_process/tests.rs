@@ -125,6 +125,36 @@ fn a_refused_host_is_not_asked_about_again_at_once() {
     assert!(!refused.holds("example.com", start + Duration::from_secs(61)));
 }
 
+/// After a no every host waits, unless the person clicked something in the page
+/// since: each click brings one question, and the host they said no to none.
+#[test]
+fn after_a_no_each_click_brings_one_question() {
+    let start = Instant::now();
+    let soon = start + Duration::from_secs(1);
+    let mut refused = Refused::default();
+    assert!(!refused.waits("example.com", None, start), "the first one");
+    refused.asks(None, start);
+    refused.said_no("example.com".to_owned(), start);
+    assert!(
+        refused.waits("example.org", None, soon),
+        "by the page itself"
+    );
+    assert!(refused.waits("example.com", Some("c1"), soon));
+    assert!(!refused.waits("example.org", Some("c1"), soon));
+
+    refused.asks(Some("c1"), soon);
+    assert!(
+        refused.waits("example.net", Some("c1"), soon),
+        "the same click"
+    );
+    refused.said_no("example.org".to_owned(), soon);
+    assert!(refused.waits("example.net", Some("c1"), soon));
+    assert!(refused.waits("example.net", None, soon));
+    assert!(!refused.waits("example.net", Some("c2"), soon), "a new one");
+    let later = start + Duration::from_secs(62);
+    assert!(!refused.waits("example.org", None, later), "not for ever");
+}
+
 /// keeper's own page is in `inside_linux.rs` alone, which runs one script in it,
 /// for its scale, and hands it to nobody.
 fn keepers_own_page_is_held_in_one_place(module: &Path) {

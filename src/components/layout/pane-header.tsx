@@ -438,7 +438,13 @@ export function PaneHeader({
       // header's and not the next band's. `items-center` then centres a 32px
       // control in what is left, which is what the three callers' `py-1`s and
       // `py-1.5`s were each guessing at separately.
-      className={cn("flex h-10 shrink-0 items-center gap-2 border-border border-b", className)}
+      //
+      // Half the gap in a pane's own box: a note's controls need 268px of a 272px panel then, and
+      // 284 otherwise. The budget goes on spending PANE_HEADER_GAP_PX, which errs towards fewer.
+      className={cn(
+        "flex h-10 shrink-0 items-center gap-2 border-border border-b in-data-[pane-box]:gap-1",
+        className,
+      )}
     >
       {hasLeading ? (
         <div
@@ -498,6 +504,7 @@ export function PaneHeader({
           // is ellipsised, not shortened.
           {...dragRegion}
           title={status.caption === "" ? undefined : status.caption}
+          data-failure={status.unsqueezable === true ? "" : undefined}
           className={cn(
             "figures relative grid justify-items-end text-meta text-muted-foreground",
             titleBar !== null && "[&>*]:pointer-events-none",
@@ -514,6 +521,11 @@ export function PaneHeader({
             // window that will not close while its reason is clipped to nothing
             // is the defect merging the header would otherwise have introduced.
             titleBar === null || urgent ? "shrink-0" : "min-w-0 overflow-hidden",
+            // In a pane's own box (`src/lib/room/pane-width.tsx`) a panel of 272px is an
+            // ordinary one, and there too the caption gives before a control is pushed out of
+            // reach. A failure does not give: the attribute below says which it is.
+            titleBar === null &&
+              "in-data-[pane-box]:not-data-failure:min-w-0 in-data-[pane-box]:not-data-failure:shrink in-data-[pane-box]:not-data-failure:overflow-hidden",
           )}
         >
           {status.sizers.map((sizer) => (

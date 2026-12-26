@@ -109,16 +109,18 @@ afterEach(() => {
 });
 
 describe("its neighbours", () => {
-  it("are the file, the sessions, their rooms and their people, in this order", () => {
+  it("are the file, the sessions and their people, in this order, and no room, which leads out of the river", () => {
     const links = neighboursOf(row("t-a"), SAVED, LINKS);
     expect(links.map(({ verb, title }) => `${verb}: ${title}`)).toEqual([
       "Saved in: Restore map position",
       "Works in: Field guide",
-      "Room: Pier\uFFFDplan",
       "Person: Ana",
     ]);
-    // Each leads to its own place on the map, or into the room.
-    expect(links.map(({ target }) => target.to)).toEqual(["node", "node", "elsewhere", "node"]);
+    // Each leads to its own place on the map.
+    expect(links.map(({ target }) => target.to)).toEqual(["node", "node", "node"]);
+    const hides = { ...SESSION, title: "Pier\u202Eplan", folder: "2026\u200B-pier" };
+    const [link] = neighboursOf(row("t-b"), null, { ...LINKS, sessions: [hides] });
+    expect([link.title, link.detail]).toEqual(["Pier\uFFFDplan", "2026\uFFFD-pier"]);
   });
 
   it("are none where nothing is known: no file that is gone, no person the map has no stone of", () => {
@@ -139,6 +141,12 @@ describe("the place", () => {
     expect(conversationVm({ ...INSIDE, refusal: "It is asleep." }, null, [])).not.toBeNull();
     expect(conversationVm({ ...INSIDE, vm: { ...READY, place: "window" } }, null, [])).toBeNull();
     expect(conversationVm({ ...INSIDE, vm: READY, access: false }, null, [])).toBeNull();
+  });
+
+  it("is not held by a refusal once the conversation is in its own window, but by one on its way", () => {
+    const apart = { ...INSIDE, vm: { ...READY, place: "window" as const }, refusal: "Asleep." };
+    expect(conversationVm(apart, null, [])).toBeNull();
+    expect(conversationVm({ ...apart, opening: { threadId: "t-b" } }, null, [])).not.toBeNull();
   });
 
   it("is called what the row says as plain text, and no more than is known without one", () => {
@@ -162,7 +170,7 @@ describe("the feed", () => {
     expect(sessions.projectLinks).not.toHaveBeenCalled();
     expect(savedNodes.readSavedConversationNodes).not.toHaveBeenCalled();
     act(() => showPlaces(["conversation"]));
-    await waitFor(() => expect(place()?.face.links).toHaveLength(4));
+    await waitFor(() => expect(place()?.face.links).toHaveLength(3));
     expect(sessions.projectLinks).toHaveBeenCalledWith([GUIDE.key]);
   });
 
@@ -172,11 +180,11 @@ describe("the feed", () => {
       showPlaces(["conversation"]);
       lives("t-a");
     });
-    await waitFor(() => expect(place()?.face.links).toHaveLength(4));
+    await waitFor(() => expect(place()?.face.links).toHaveLength(3));
     act(() => lives("t-b"));
     expect(place()?.title).toBe("Untitled conversation");
     // It is saved nowhere; the project is the same one.
-    expect(place()?.face.links.map(({ verb }) => verb)).toEqual(["Works in", "Room", "Person"]);
+    expect(place()?.face.links.map(({ verb }) => verb)).toEqual(["Works in", "Person"]);
   });
 
   it("has no row for another machine's conversation, though the id be one of here", () => {

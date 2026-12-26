@@ -47,6 +47,8 @@ mod account_move;
 // providers and Matrix accounts as portable records, and where a pulled
 // setting is written. Every target, like the account itself.
 mod account_settings;
+#[cfg(target_os = "linux")]
+mod activation;
 // The app's side of `keeper_agent`'s vault port (AD-367): the sessions
 // board's writes into a notes vault, desktop-only.
 mod agent_ports;

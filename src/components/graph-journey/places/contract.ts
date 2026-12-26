@@ -324,11 +324,13 @@ export interface DrawnFaceProps {
   /** The place's own title, which may change while the person stands there. */
   title: string;
   links: readonly PlaceLink[];
+  /** Draws a link's icon as the map does. Given, for a face that imports it splits the map's first load. */
+  Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
   onTarget(target: PlaceTarget): void;
   /** What stood there when the person left it, as a step back or the end of an answer brings them again. */
   kept: ThreadAt | null;
-  /** What stands there now: kept with the visit, in this window's memory alone. */
-  onKept(at: ThreadAt): void;
+  /** What stands there now, `null` for one that is no conversation yet: kept with the visit, in memory alone. */
+  onKept(at: ThreadAt | null): void;
 }
 
 /** What the stone says and does when the person stands on it. */

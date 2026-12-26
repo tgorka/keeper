@@ -151,6 +151,8 @@ export class FakeDrive {
   noWriter = false;
   /** Whether this device has the graph: a computer has, a tablet has not. */
   graph = false;
+  /** The tags of a file's node, by its entry. */
+  readonly tags = new Map<string, string[]>();
   /** What this device's copy of the graph has; behind the server while it lags. */
   private readonly mapped = new Map<string, FakeNode>();
   /** This device's copy hears of nothing until {@link replicate}. */
@@ -521,6 +523,8 @@ export class FakeDrive {
           ],
         };
       }
+      case "graph.notes":
+        return this.notesOnMap(input);
       case "graph.edit":
         return this.editGraph(input.edit as Bag);
       case "files.mkdir": {
@@ -686,6 +690,24 @@ export class FakeDrive {
         ? { applied: Object.fromEntries(this.forgetsWriters ? [] : local.applied) }
         : {}),
     };
+  }
+
+  /** `graph.notes` as `keeper-graph` answers it: every Markdown file of the drive, a page of them at a time. */
+  private notesOnMap(input: Bag): unknown {
+    if (!this.graph) throw refusal("NOT_FOUND", "not_held");
+    const after = String(input.after ?? "");
+    const files = [...this.files.values()]
+      .filter(({ path, id }) => /\.md$/i.test(path) && id > after)
+      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    const answer = files.slice(0, Number(input.limit ?? 1000)).map(({ id, path }) => ({
+      entry: id,
+      path,
+      changed_ms: this.entry(this.need(id)).mtime_ms,
+      here: true,
+      node: this.tags.has(id) ? { id: `node-${id}`, title: path, tags: this.tags.get(id) } : null,
+    }));
+    const next = files.length > answer.length ? answer[answer.length - 1]?.entry : null;
+    return { ok: true, mark: "", unchanged: false, placed: true, notes: answer, next };
   }
 
   get nodes(): Map<string, FakeNode> {

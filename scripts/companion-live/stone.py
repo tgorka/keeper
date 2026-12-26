@@ -44,6 +44,8 @@ class Stone(Whole):
         self.twice(self.map_row(title))
         self.state("ready", threadId=thread, within=40)
         self.on_the_stone(f"from its row {title}")
+        # F6 before that would be a way in, not out.
+        wait("the keyboard is in T3", self.in_view, 15)
 
     def on_the_stone(self, how):
         wait(f"it stands on the stone, {how}", lambda: self.own(STANDS), 15)
@@ -82,13 +84,12 @@ def stone(world):
     """A row on the map puts T3 on the stone at its full size; a draft, a scroll
     and one page go to the whole window and back, by the key inside T3 and by the
     buttons, and are put away and brought back by the flag. Back leads to the list."""
-    first, _ = world.begin(("Plan the picnic", LONG), GARDEN)
+    [first] = world.begin(("Plan the picnic", LONG))
     world.flag_up()
     world.menu(False)
     world.from_the_list("Plan the picnic", first)
     world.shows("Line 89")
     world.exactly("wide", 685, 503)
-    wait("the keyboard is in T3", world.in_view, 15)
     world.still("stone")
     world.keep()
     world.write("Bring the blanket")
@@ -108,8 +109,8 @@ def stone(world):
         if stone:
             world.on_the_stone(how)
         else:
+            wait(f"the whole window, {how}", lambda: world.views() == "Companion")
             world.shown_now(how)
-            same(world.views(), "Companion", f"the whole window, {how}")
         same(world.state()["threadId"], first, f"the same conversation, {how}")
         world.kept(f"loaded once, {how}")
         same(world.view("performance.getEntriesByType('navigation').length"), 1, f"one load, {how}")
@@ -166,7 +167,7 @@ def stone(world):
 
 def stone_menu(world):
     """The same size of window with keeper's menu open beside the map."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.go("River")
     world.menu(True)
     world.from_the_list("Plan the picnic", first)
@@ -176,8 +177,8 @@ def stone_menu(world):
 
 def stone_covered(world):
     """What keeper lays over the stone hides T3 for as long as it is there: the
-    search, its answer, Options, a dialog and the list of links."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    search, its answer and a dialog; what opens beside it leaves it there."""
+    [first] = world.begin(PICNIC)
     world.from_the_list("Plan the picnic", first)
     world.keep()
     world.write("Bring the blanket")
@@ -192,12 +193,13 @@ def stone_covered(world):
     def over(name, opens, stands, closes):
         opens()
         wait(f"{name} is there", lambda: world.own(f"Boolean({stands})"), 10)
-        # A menu beside the stone, as Options where its words are short, hides nothing.
-        x, y, width, height = world.at_rest(world.slot)
-        lies = world.own(
-            f"(() => {{ const r = {stands}.getBoundingClientRect(); return r.left < {x + width} && r.right > {x}"
-            f" && r.top < {y + height} && r.bottom > {y}; }})()"
-        )
+        # What stands beside T3 leaves it where it is.
+        lies = world.at_rest(lambda: world.own(
+            f"(() => {{ const t = {stands}.getBoundingClientRect(), s = document"
+            ".querySelector('[data-slot=companion-inside]').getBoundingClientRect();"
+            " return t.left < s.right && t.right > s.left && t.top < s.bottom && t.bottom > s.top; })()"
+        ))
+        print(f"  {name}: over T3 {lies}")
         if lies:
             world.hidden_now(name)
         else:
@@ -207,18 +209,8 @@ def stone_covered(world):
         wait(f"{name} is gone", lambda: not world.own(f"Boolean({stands})"), 10)
         back(name)
 
-    sunk = "document.querySelector('.journey-plane[data-sunk]')"
-
-    def close_search():
-        # One Escape for each thing that is open; the next one would put the conversation away.
-        for _ in range(3):
-            if not world.own(f"Boolean({sunk})"):
-                break
-            world.key("Escape")
-            time.sleep(0.6)
-
     over("search", lambda: world.tap(world.named("Search Atlas") + " ?? document.querySelector('.journey-search button, .journey-search input')"),
-         sunk, close_search)
+         "document.querySelector('.journey-plane[data-sunk]')", lambda: world.key("Escape"))
     over("options", lambda: world.tap(world.named("Options")), "document.querySelector('[role=menu]')", lambda: world.key("Escape"))
     over("palette", lambda: world.key("alt+n"), "document.querySelector('[role=dialog]')", lambda: world.key("Escape"))
 
@@ -231,16 +223,19 @@ def stone_covered(world):
     wait("the answer", lambda: world.own(f"Boolean({answer})"), 20)
     world.hidden_now("the answer")
     world.still("answer")
-    world.key("Escape", "Escape")
-    if not world.own(STANDS):
+    # One step at a time, and none too many: the next one would lead off the stone.
+    for _ in range(4):
+        if world.own(f"{STANDS} && !document.querySelector('.journey-plane[data-sunk]')"):
+            break
         world.key("Escape")
+        time.sleep(0.6)
     back("the answer")
 
 
 def stone_small(world):
     """The window shrinks and grows: T3 is never shown as a phone's page, and the
     stone says why with one button."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.go("River")
     world.menu(False)
     world.from_the_list("Plan the picnic", first)
@@ -257,8 +252,8 @@ def stone_small(world):
     world.resize(1100, 910)
     wait("the stone says so", lambda: "no room for the conversation" in (world.slot_says() or ""), 8)
     world.tap("[...document.querySelectorAll('[data-slot=companion-inside] button')].find((e) => e.textContent.trim() === 'Full screen')")
+    wait("the whole window", lambda: world.views() == "Companion")
     world.shown_now("the whole window")
-    same(world.views(), "Companion", "the whole window")
     world.kept()
 
 
@@ -285,18 +280,51 @@ def stone_back(world):
     world.still("back")
 
 
+def stone_away(world):
+    """Put away it stays away: from Files, from the whole window and back, the map
+    stands where the person left it, until the flag brings the conversation."""
+    [first] = world.begin(PICNIC)
+    world.flag_up()
+    world.from_the_list("Plan the picnic", first)
+    world.keep()
+    world.tap(world.one(AWAY))
+    world.hidden_now("put away")
+    wait("the map under it", lambda: not world.own(STANDS))
+    under = world.at_rest(lambda: world.own(MAP))
+
+    def stays(how):
+        wait(f"the map is there, {how}", lambda: world.own(MAP) == under, 15)
+        time.sleep(3)
+        same([world.own(MAP), world.own(STANDS), world.on_screen()], [under, False, False], how)
+
+    world.go("Files")
+    wait("Files", lambda: world.views() == "Files")
+    world.go("River")
+    stays("from Files")
+    world.key("shift+F11")
+    wait("the whole window", lambda: world.views() == "Companion")
+    world.shown_now("the whole window")
+    same(world.text(SHRINK).split("\n")[0], "Shrink to map", "the button")
+    world.tap(world.one(SHRINK))
+    stays("from the whole window")
+    world.still("away")
+    world.tap(world.one(f"{world.FLAG} .place-go"))
+    world.shown_now("by the flag")
+    world.kept()
+
+
 def stone_hears(world):
     """T3's own dictation on the stone: keeper asks for the microphone once, and T3
     hears on the stone and in the whole window, and nothing while put away."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     world.from_the_list("Plan the picnic", first)
     speak = "document.querySelector('button[aria-label=\"Start voice input\"]')"
     question = "Let T3 Code use the microphone\\?"
-    # Every stream T3 asks for is noted, with what becomes of its sound: on the prototype,
-    # since the engine may let go of what is written on the object itself.
+    # Every stream T3 asks for is noted, with what becomes of its sound: on the prototype, for WebKit
+    # makes `navigator.mediaDevices` anew when nobody holds it.
     world.view(
-        "(() => { const all = window.sounds = [], media = MediaDevices.prototype, was = media.getUserMedia;"
-        " media.getUserMedia = async function (...a) { const s = await was.apply(this, a), track = s.getAudioTracks()[0];"
+        "(() => { const all = window.sounds = [], proto = MediaDevices.prototype, was = proto.getUserMedia;"
+        " proto.getUserMedia = async function (...a) { const s = await was.apply(this, a), track = s.getAudioTracks()[0];"
         " const one = { track, was: [] }; for (const n of ['mute', 'unmute', 'ended']) track.addEventListener(n, () => one.was.push(n));"
         " all.push(one); return s; }; return 1; })()"
     )
@@ -313,11 +341,16 @@ def stone_hears(world):
     if asked == "T3":
         # Without a model on its server T3 records nothing yet: its page asks as T3's button would.
         world.key("Escape")
-        world.view("(navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 1), 1)")
+        time.sleep(1.5)
+        world.view("(navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 1, (e) => window.refused = String(e)), 1)")
         wait("keeper asks", lambda: world.windows(question))
     world.run("xdotool", "windowactivate", "--sync", world.windows(question)[-1])
+    time.sleep(0.5)
+    world.shot("asks")
     world.key("Tab", "Return")
     hears = lambda: world.view("[sounds.at(-1)?.track.readyState, sounds.at(-1)?.track.muted]") == ["live", False]
+    wait("the person's answer", lambda: world.view("window.refused ?? (sounds.length > 0 && 'given')"), 10)
+    same(world.view("window.refused ?? 'given'"), "given", "what the person answered")
     wait("it hears on the stone", hears, 10)
     world.press_in(world.COMPOSER)
     world.key("shift+F11")
@@ -336,11 +369,12 @@ def stone_hears(world):
 def asked_about(world):
     """A file's menu begins a conversation with one line that names it: it is in
     the composer, and nothing is sent."""
-    first, _ = world.begin(PICNIC, GARDEN)
+    [first] = world.begin(PICNIC)
     # The one drive is the top of its map.
     world.to_folder("Tides")
     row = world.map_row("Tide tables for the winter")
-    x, y, width, height = world.box(row)
+    # The list of the folder comes in place of the one before it: it rests first.
+    x, y, width, height = world.at_rest(lambda: world.box(row))
     world.press(x + 60, y + height / 2, 3)
     world.tap(world.named("Ask about this…", "[role=menuitem]"), within=15)
     world.state("ready", within=40)
@@ -350,9 +384,14 @@ def asked_about(world):
     world.still("asked")
     time.sleep(5)
     assert line in world.draft(), "it is there still"
-    same(world.state()["threadId"] in (None, first), True, "no conversation was made of it")
+    same(world.state()["threadId"], None, "no conversation was made of it")
+    # Nor did it go into the one that was there: its page has no word of it.
+    world.call("companion_inside_open", threadId=first)
+    world.state("ready", threadId=first, within=20)
+    world.shows("Pack the sandwiches.")
+    same(world.view("document.body.innerText.includes('Tide tables')"), False, "nothing was sent")
 
 
-for one in (stone, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
+for one in (stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
     one.world = Stone
-SCENARIOS = [stone, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
+SCENARIOS = [stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]

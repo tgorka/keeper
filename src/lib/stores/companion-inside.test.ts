@@ -375,12 +375,19 @@ describe("the map's stone", () => {
 
   it("tells a press from a step back, once", async () => {
     await follow();
+    // A map that is on screen forgets by itself what it kept of the stone. One nobody came to stand for,
+    // as when an open file was not left, changes no later step back.
     await openCompanion({ threadId: "t-1" });
+    expect(stoneAnew()).toBe(false);
+    // One that is opened with the request stands again where it was first.
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
     expect(stoneAnew()).toBe(true);
     expect(stoneAnew()).toBe(false);
-    stands();
-    // It stands there already: the next one that comes to stand may be a step back.
-    await openCompanion({ threadId: "t-2" });
+    // Left before it was answered, the request is nobody's any more.
+    await openCompanion({ threadId: "t-1" }, { where: "here" });
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
+    requestedPlaceStore.setState(({ seq }) => ({ placeId: null, seq: seq + 1 }));
     expect(stoneAnew()).toBe(false);
   });
 
@@ -427,6 +434,17 @@ describe("what goes wrong", () => {
     expect(state().refusal).toContain("asleep");
     await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
     expect(last(fake.calls)?.input).toEqual(asked);
+  });
+
+  it("forgets a refusal once a conversation opened in the separate window", async () => {
+    shell({ scene: "refused" });
+    await follow();
+    await expect(openCompanion({ threadId: "t-1" })).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().refusal).toContain("asleep");
+    expect(await chooseWindow(async () => false)).toBe(false);
+    expect(state().refusal).toContain("asleep");
+    expect(await chooseWindow(async () => true)).toBe(true);
+    expect(state().refusal).toBeNull();
   });
 
   it("keeps to the live conversation when another one was refused", async () => {

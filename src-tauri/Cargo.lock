@@ -4230,6 +4230,7 @@ dependencies = [
  "fluidaudio-rs",
  "fs4",
  "futures-core",
+ "gdkwayland-sys",
  "gtk",
  "jni 0.22.4",
  "keeper-a2ui",

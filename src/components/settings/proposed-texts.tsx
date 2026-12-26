@@ -225,7 +225,7 @@ function Change({ words }: { words: ProposedWordsVm }) {
   return (
     <div data-level={level} className="space-y-1">
       <h6 className="font-medium text-muted-foreground text-xs">{LEVEL[level]}</h6>
-      <dl className={cn("grid gap-x-4 gap-y-1", beside && "sm:grid-cols-2")}>
+      <dl className={cn("grid gap-x-4 gap-y-1", beside && "pane-sm:grid-cols-2")}>
         <div className="min-w-0">
           <dt className={cn("text-meta text-muted-foreground", !beside && "sr-only")}>New</dt>
           <dd>

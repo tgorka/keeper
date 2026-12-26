@@ -712,18 +712,49 @@ fn follow(window: &Window, look: Look, was: Look) {
 /// Addresses the person said no to, or was not asked about: a page that asks
 /// again and again is not asked for again at once.
 #[derive(Default)]
-struct Refused(Vec<(String, Instant)>);
+struct Refused {
+    hosts: Vec<(String, Instant)>,
+    /// The clicks the person was asked something for.
+    asked: clicks::Spent,
+}
 
 impl Refused {
     const FOR: Duration = Duration::from_secs(60);
+    /// Stands for every host: no address has an empty one.
+    const EVERY: &str = "";
+
+    /// Whether the person is not to be asked about `host` now. They said no to
+    /// it a moment ago; or to another one, and since then clicked nothing in
+    /// the page they were not asked about yet: `click` is their last one, if it
+    /// was a moment ago.
+    fn waits(&mut self, host: &str, click: Option<&str>, now: Instant) -> bool {
+        let anew = click.is_some_and(|click| !self.asked.holds(click));
+        self.holds(host, now) || (!anew && self.holds(Self::EVERY, now))
+    }
+
+    /// The person is asked now, after `click`: that one brings no other
+    /// question past a no.
+    fn asks(&mut self, click: Option<&str>, now: Instant) {
+        if let Some(click) = click {
+            self.asked.add(click.to_owned(), now);
+        }
+    }
+
+    /// The person said no to `host`: no other is asked about either, until they
+    /// click something in the page again.
+    fn said_no(&mut self, host: String, now: Instant) {
+        self.add(host, now);
+        self.add(Self::EVERY.to_owned(), now);
+    }
 
     fn add(&mut self, host: String, now: Instant) {
-        self.0.push((host, now));
+        self.hosts.push((host, now));
     }
 
     fn holds(&mut self, host: &str, now: Instant) -> bool {
-        self.0.retain(|(_, at)| now.duration_since(*at) < Self::FOR);
-        self.0.iter().any(|(refused, _)| refused == host)
+        self.hosts
+            .retain(|(_, at)| now.duration_since(*at) < Self::FOR);
+        self.hosts.iter().any(|(refused, _)| refused == host)
     }
 }
 
