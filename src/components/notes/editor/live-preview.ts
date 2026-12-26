@@ -188,6 +188,8 @@ export interface LivePreviewOptions {
   /** Write the open note now, as ⌘S does: a record block's session name
    *  must reach the disk at once. */
   saveNote?: () => void;
+  /** The drive a media block's names are resolved in, where that is not {@link vaultId}. */
+  mediaDrive?: string;
   /**
    * Whether a media block is the note's own, with every verb (the default),
    * or a preview's: the player, its lines and search, and nothing that
@@ -1804,7 +1806,7 @@ export function livePreview(options: LivePreviewOptions): Extension {
     // The vault's id is its drive's profile id, which is what a media block
     // resolves its names against (AD-353).
     mediaBlockLayer({
-      profileId: options.vaultId,
+      profileId: options.mediaDrive ?? options.vaultId,
       noteLink: options.noteLink,
       notePath: options.notePath,
       saveNote: options.saveNote,
