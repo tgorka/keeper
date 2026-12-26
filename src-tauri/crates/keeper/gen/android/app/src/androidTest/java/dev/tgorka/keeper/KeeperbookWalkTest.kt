@@ -304,9 +304,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   }
 
   /**
-   * The device changes under an open page, each time just after the pen lifted and with no server
-   * within reach (`scripts/test-android.sh` cuts the way for the cases that begin with `f1`): the
-   * window stays the one it was, the page too, and the new line, and the next one draws.
+   * The device changes under an open page, each time just after the pen lifted: the window stays the
+   * one it was, the page too, and the new line, and the next one draws.
    */
   @Test
   fun f1_theDeviceChangesUnderThePage() {
@@ -340,7 +339,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
       shell("settings delete global overlay_display_devices")
       File(app.getExternalFilesDir(null), "device-test/changes.txt").writeText(report.toString())
     }
-    until("saved on the device") { js("[...document.querySelectorAll('[title]')].some((e) => /on this device/.test(e.title))") == "true" }
+    // With no way to it from the start the page would say so; a connection that stood lives on.
+    until("saved, here or there") { savedHere() || saved() }
   }
 
   /** Everything written in between was sent once the server was there, and is there in a new keeper. */
@@ -392,6 +392,122 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     val paper = paper()
     val gone = lines!!.split(',').filterNot { isAtTheLeft(paper, it.toFloat()) }
     assertEquals("lines that are gone", emptyList<String>(), gone)
+  }
+
+  /**
+   * keeper starts with no server within reach (`scripts/test-android.sh` cuts the way for `h1` and
+   * `h2`): the shelf shows what the device holds and says so, an old page and a new one are written.
+   */
+  @Test
+  fun h1_startedWithoutAServerOneWrites() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { tiles() == 1 }
+    until("the shelf says that it is offline", 20_000) { says(OFFLINE_SHELF) }
+    picture("train-1-shelf")
+    openFromTheShelf("Untitled 1")
+    until("the page says where its words are") { savedHere() }
+    drawAt(paper(), 0.6f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-2-old-page")
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    touch("New page")
+    until("a new page", 30_000) { has("Pen only") && savedHere() }
+    touch("Pen 3, ")
+    drawAt(paper(), 0.3f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-3-new-page")
+    touch("Shelf")
+    until("both on the shelf", 30_000) { tiles() == 2 }
+    SystemClock.sleep(2_000)
+    picture("train-4-shelf")
+  }
+
+  /** keeper was killed and starts again, still without a server: all of it is there, and goes on. */
+  @Test
+  fun h2_stillWithoutAServerAllOfItIsThere() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    SystemClock.sleep(2_000)
+    picture("train-5-shelf-again")
+    openFromTheShelf("Untitled 2")
+    SystemClock.sleep(1_000)
+    picture("train-6-new-page-again")
+    assertTrue("the new page's line", isAtTheLeft(paper(), 0.3f))
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    openFromTheShelf("Untitled 1")
+    assertTrue("the old page's new line", isAtTheLeft(paper(), 0.6f))
+    drawAt(paper(), 0.7f, left = true)
+    SystemClock.sleep(1_000)
+    picture("train-7-old-page-again")
+  }
+
+  /** The server is back, and nobody opens anything: what waited goes by itself. */
+  @Test
+  fun h3_withTheServerBackItGoesByItself() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    until("nothing waits here any more", 120_000) { !says("on this device") }
+    SystemClock.sleep(3_000)
+    picture("train-8-server-back")
+  }
+
+  /** Another device of the same person, which has it all from the server alone. */
+  @Test
+  fun h4_anotherDeviceHasItAll() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 90_000) { tiles() == 2 }
+    openFromTheShelf("Untitled 2")
+    assertTrue("the new page's line", isAtTheLeft(paper(), 0.3f))
+    touch("Shelf")
+    until("the shelf") { has("New page", enabled = true) }
+    openFromTheShelf("Untitled 1")
+    SystemClock.sleep(1_000)
+    picture("train-9-another-device")
+    for (line in listOf(0.6f, 0.7f)) assertTrue("the line at $line", isAtTheLeft(paper(), line))
+  }
+
+  /** The device knows the page and lost its content, as when it made room: with no server it says so. */
+  @Test
+  fun h5_aPageWhoseContentIsNotHereSaysSo() {
+    assumeNotNull(link)
+    val bodies =
+      app.filesDir.walkTopDown().filter { it.isFile && it.name.matches(Regex("[0-9a-f]{64}")) }.toList()
+    assertTrue("bodies of files lie on the device", bodies.isNotEmpty())
+    bodies.forEach { it.delete() }
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    SystemClock.sleep(3_000)
+    picture("train-a-shelf-without-contents")
+    touch(of(tile("Untitled 1")))
+    until("plain words", 30_000) { says("isn’t on this device yet") }
+    picture("train-b-not-here")
+  }
+
+  private fun tiles() = js("document.querySelectorAll('[data-page-tile]').length").toInt()
+
+  private fun tile(title: String) =
+    "[...document.querySelectorAll('[data-page-tile]')].find((t) => t.innerText.includes('$title'))"
+
+  private fun savedHere() =
+    js("[...document.querySelectorAll('[title]')].some((e) => /on this device/.test(e.title))") == "true"
+
+  private fun openFromTheShelf(title: String) {
+    touch(of(tile(title)))
+    until("the page $title", 60_000) { has("Pen only") }
+    SystemClock.sleep(1_500)
+    touch("Pen 3, ")
+    SystemClock.sleep(300)
   }
 
   private fun openThePage() {
@@ -615,6 +731,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val OFFLINE_SHELF = "Offline · Showing what is on this device"
     const val COLOURS =
       "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"
     // Linux's own numbers: UI_SET_EVBIT 100, UI_SET_KEYBIT 101, UI_SET_RELBIT 102.

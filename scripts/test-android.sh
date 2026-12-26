@@ -12,6 +12,7 @@
 #   WALK_LINK       a pairing link (keeper://agents/pair?…) of a throwaway agents server
 #                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
 #                   emulator only, because it begins with keeper's data cleared
+#   WALK_LINK_2     a second such link, for the walk's other device (`h4`)
 #   UPDATE_FROM     with WALK_LINK: an earlier keeper APK. It is paired and written with
 #                   first, then <keeper apk> goes over it, and all of it must be there
 #
@@ -110,6 +111,13 @@ for name in "${CASES[@]}"; do
     fi
     continue
   fi
+  if [ "$name" = h4_anotherDeviceHasItAll ]; then
+    # What it is to find comes from the server alone: a new device, paired as the walk paired the first.
+    pictures
+    "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+    "$ADB" shell timeout 100 am instrument -w -r -e older yes -e walkLink "'${WALK_LINK_2:-}'" \
+      -e class "$CLASS#a2_aPairingLinkDuringTheSetupPairs" "${RUNNER##* }" </dev/null >/dev/null || true
+  fi
   case "$name" in
     keeperShowsItsFirstPage | theWayFromTheFirstStartToTheShelf)
       # These want a keeper nobody has used. Its data is cleared only on an emulator.
@@ -136,9 +144,9 @@ for name in "${CASES[@]}"; do
     echo "done  $name, four times ($((SECONDS - started)) s)"
     continue
   fi
-  # Written with no server within reach: the ways to this computer are cut and laid again.
+  # Started with no server within reach: the ways to this computer are cut and laid again.
   ways=""
-  if [ "$name" = f1_theDeviceChangesUnderThePage ]; then
+  if [[ "$name" =~ ^h[125]_ ]]; then
     ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk 'NF == 3 {print $2 "=" $3}')"
     "$ADB" reverse --remove-all </dev/null
   fi
