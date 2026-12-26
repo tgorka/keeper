@@ -281,6 +281,19 @@ package.
   swap disk (`MemorySwapMax=0`). On its way over the line a key lies in the kernel's buffer of
   the socket, which is freed and not wiped; no program of the user can read that. Hibernation writes all memory to the disk: that disk has to be
   encrypted.
+- **One closed folder (`gocryptfs` ≥ 2.7.0, AD-5, AD-24):** active only when
+  `<data dir>/protection/folder.json` exists (`gocryptfs` is not needed when switched off). While
+  closed, the bare mount point stays mode `0000` and holds only `.keeper-closed`; anything else in
+  it — or an empty directory missing its sentinel — refuses the mount. Mounting widens the covered
+  directory descriptor to `0300` only around `fusermount3` (`_FUSE_COMMFD`) and restores `0000`
+  underneath the mount before starting an execute-only (`0111`, non-dumpable) copy of `gocryptfs`
+  with `-fg -q -nosyslog -readdirplus` and the derived folder password on stdin. Both halves of the
+  pair (`protection/pair.kseal` and `<mount>/.keeper-internal/pair`) advance together before
+  `State::Open` is announced; halves from different sessions are refused, naming which half is
+  older. Targeted ciphertext metadata (`gocryptfs.diriv`, `*.name`, directories) is flushed via
+  `-ctlsock` (`EncryptPath`), and unclean restarts scan the ciphertext for orphaned
+  `gocryptfs.longname.*` entries so deletions on affected drives are held. `ExecStopPost` runs
+  `keeperd --keep-key --clean` (a no-op when `folder.json` is absent).
 
 `nix/tests/key-keeper.nix` tries all of this on a machine of its own.
 

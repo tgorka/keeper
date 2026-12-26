@@ -13,7 +13,9 @@ use crate::error::{Bounds, FormatError};
 use crate::folder::{settle, write_beside, Folder, UNFINISHED};
 use crate::keys::FolderId;
 use crate::random::Random;
-use crate::sealed::{Closed, FileName, Name, Reading, Reseal, SealError, SealedFiles, SealingKey};
+use crate::sealed::{
+    Closed, FileName, Name, Purpose, Reading, Reseal, SealError, SealedFiles, SealingKey,
+};
 use crate::secret::Secret;
 
 const MAGIC: &[u8; 4] = b"KPAR";
@@ -155,6 +157,11 @@ impl<T> Found<T> {
         self.opened().ok()
     }
 
+    /// Why no half opened, if [`Self::half`] is `None`.
+    pub fn refusal(&self) -> Option<PairRefused> {
+        self.opened().err()
+    }
+
     pub fn is_missing(&self) -> bool {
         matches!(self.0, State::Missing)
     }
@@ -213,14 +220,7 @@ impl PairKey {
         files: &SealedFiles<F, R>,
         file: FileName,
     ) -> Found<Directory> {
-        match files.read(file, &self.directory, Name::PAIR) {
-            Reading::Absent => Found::missing(),
-            Reading::Open(content) => Directory::read(*self.header(), &content)
-                .map_or(Found::closed(PairRefused::Damaged), Found::opens),
-            Reading::Closed(Closed::OtherRoot) => Found::closed(PairRefused::OtherPair),
-            Reading::Closed(Closed::Unreadable(_)) => Found::closed(PairRefused::Unreadable),
-            Reading::Closed(_) => Found::closed(PairRefused::Damaged),
-        }
+        find_directory(&self.directory, files, file)
     }
 
     /// Looks for the marker in the closed folder. A reading that fails is not
@@ -386,6 +386,26 @@ pub struct PairStart {
     /// Whether the last session was stopped cleanly.
     pub clean: bool,
     pub steps: PairSteps,
+}
+
+/// Looks for the directory's half (`D`) using the root's `Purpose::Pair`
+/// sealing key, before the folder id is known.
+pub fn find_directory<F: Folder, R: Random>(
+    key: &SealingKey,
+    files: &SealedFiles<F, R>,
+    file: FileName,
+) -> Found<Directory> {
+    if key.purpose != Purpose::Pair {
+        return Found::closed(PairRefused::OtherPair);
+    }
+    match files.read(file, key, Name::PAIR) {
+        Reading::Absent => Found::missing(),
+        Reading::Open(content) => Directory::read(key.header, &content)
+            .map_or(Found::closed(PairRefused::Damaged), Found::opens),
+        Reading::Closed(Closed::OtherRoot) => Found::closed(PairRefused::OtherPair),
+        Reading::Closed(Closed::Unreadable(_)) => Found::closed(PairRefused::Unreadable),
+        Reading::Closed(_) => Found::closed(PairRefused::Damaged),
+    }
 }
 
 /// The first steps of the pair of `new`: at the migration, for a new root and

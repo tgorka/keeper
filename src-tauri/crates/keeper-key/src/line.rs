@@ -67,6 +67,12 @@ pub(crate) enum Ask {
     Settled,
     /// keeperd: every store is closed.
     Closed,
+    /// keeperd: flush ciphertext metadata (`diriv`, `.name`, dirs) for a
+    /// relative path inside the closed folder (`Q-9`).
+    FlushCiphertext(String),
+    /// keeperd: query drive prefixes held because of `AD-5` longname orphans
+    /// detected after an unclean stop.
+    UncleanOrphans,
     /// The program that asked a person: the root of the vault it opened.
     Open(RootInHand),
 }
@@ -78,6 +84,7 @@ pub(crate) enum Tell {
     Key(SingleKey),
     Done,
     Refused(Refusal),
+    Orphans(Vec<String>),
 }
 
 /// What came in cannot be what it should be: the line ends.
@@ -214,11 +221,14 @@ const SETTLED: u8 = 4;
 const CLOSED: u8 = 5;
 const OPEN: u8 = 6;
 const AT_WORK: u8 = 7;
+const FLUSH_CIPHERTEXT: u8 = 8;
+const UNCLEAN_ORPHANS: u8 = 9;
 
 const STATE: u8 = 16;
 const KEY_IS: u8 = 17;
 const DONE: u8 = 18;
 const REFUSED: u8 = 19;
+const ORPHANS: u8 = 20;
 
 /// The purposes keeperd may ask a sealing key for. The pair's is not among
 /// them: who runs the closed folder keeps it (story 2.2).
@@ -264,6 +274,7 @@ fn reason_byte(reason: Reason) -> u8 {
         Reason::CutOff => 3,
         Reason::Logout => 4,
         Reason::Stopped => 5,
+        Reason::FolderLost => 6,
     }
 }
 
@@ -274,6 +285,7 @@ fn read_reason(byte: u8) -> io::Result<Reason> {
         3 => Ok(Reason::CutOff),
         4 => Ok(Reason::Logout),
         5 => Ok(Reason::Stopped),
+        6 => Ok(Reason::FolderLost),
         _ => Err(garbled()),
     }
 }
@@ -287,6 +299,8 @@ impl Ask {
             Self::AtWork => frame(AT_WORK, &[]),
             Self::Settled => frame(SETTLED, &[]),
             Self::Closed => frame(CLOSED, &[]),
+            Self::FlushCiphertext(path) => frame(FLUSH_CIPHERTEXT, &[path.as_bytes()]),
+            Self::UncleanOrphans => frame(UNCLEAN_ORPHANS, &[]),
             Self::Open(root) => frame(OPEN, &[root.expose()]),
         }
     }
@@ -305,6 +319,12 @@ impl Ask {
             (AT_WORK, []) => Some(Self::AtWork),
             (SETTLED, []) => Some(Self::Settled),
             (CLOSED, []) => Some(Self::Closed),
+            (FLUSH_CIPHERTEXT, bytes) => {
+                let path = std::str::from_utf8(bytes).ok()?;
+                (!path.is_empty() && !path.contains('\0'))
+                    .then(|| Self::FlushCiphertext(path.to_owned()))
+            }
+            (UNCLEAN_ORPHANS, []) => Some(Self::UncleanOrphans),
             (OPEN, root) => {
                 let root = <&mut [u8; 32]>::try_from(root).ok()?;
                 Some(Self::Open(RootInHand::take(root)))
@@ -326,6 +346,7 @@ pub(crate) enum Answer {
     Key(Frame),
     Done,
     Refused(Refusal),
+    Orphans(Vec<String>),
 }
 
 impl Answer {
@@ -347,6 +368,7 @@ impl Tell {
             Self::Key(key) => frame(KEY_IS, &[&key.header().bytes(), key.expose()]),
             Self::Done => frame(DONE, &[]),
             Self::Refused(refusal) => frame(REFUSED, &[&[refusal_byte(*refusal)]]),
+            Self::Orphans(drives) => orphans_frame(drives),
         }
     }
 }
@@ -358,9 +380,37 @@ impl Told {
             (KEY_IS, _) => Ok(Self::Answer(Answer::Key(body))),
             (DONE, []) => Ok(Self::Answer(Answer::Done)),
             (REFUSED, [why]) => read_refusal(*why).map(|why| Self::Answer(Answer::Refused(why))),
+            (ORPHANS, bytes) => read_orphans(bytes).map(|list| Self::Answer(Answer::Orphans(list))),
             _ => Err(garbled()),
         }
     }
+}
+
+fn orphans_frame(drives: &[String]) -> Frame {
+    let mut body = Vec::new();
+    let count = u32::try_from(drives.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&count.to_be_bytes());
+    for drive in drives {
+        let len = u32::try_from(drive.len()).unwrap_or(u32::MAX);
+        body.extend_from_slice(&len.to_be_bytes());
+        body.extend_from_slice(drive.as_bytes());
+    }
+    frame(ORPHANS, &[&body])
+}
+
+fn read_orphans(body: &[u8]) -> io::Result<Vec<String>> {
+    let mut take = Take(body);
+    let count = usize::try_from(u32::from_be_bytes(take.array()?)).map_err(|_| garbled())?;
+    let mut out = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        let len = usize::try_from(u32::from_be_bytes(take.array()?)).map_err(|_| garbled())?;
+        let (bytes, rest) = take.0.split_at_checked(len).ok_or_else(garbled)?;
+        take.0 = rest;
+        let word = std::str::from_utf8(bytes).map_err(|_| garbled())?;
+        out.push(word.to_owned());
+    }
+    take.end()?;
+    Ok(out)
 }
 
 fn state_frame(state: &State) -> Frame {
@@ -387,7 +437,7 @@ fn read_state(body: &[u8]) -> io::Result<State> {
     }
 }
 
-const REFUSALS: [Refusal; 7] = [
+const REFUSALS: [Refusal; 15] = [
     Refusal::Locked,
     Refusal::Shutting,
     Refusal::NeedsKey,
@@ -395,6 +445,14 @@ const REFUSALS: [Refusal; 7] = [
     Refusal::Envelope,
     Refusal::NoSession,
     Refusal::NotUnderstood,
+    Refusal::BareFolderNotEmpty,
+    Refusal::BareFolderDamaged,
+    Refusal::FolderOlder,
+    Refusal::DirectoryOlder,
+    Refusal::OtherPair,
+    Refusal::PairDamaged,
+    Refusal::GocryptfsTooOld,
+    Refusal::FolderMount,
 ];
 
 fn refusal_byte(refusal: Refusal) -> u8 {
@@ -406,6 +464,14 @@ fn refusal_byte(refusal: Refusal) -> u8 {
         Refusal::Envelope => 5,
         Refusal::NoSession => 6,
         Refusal::NotUnderstood => 7,
+        Refusal::BareFolderNotEmpty => 8,
+        Refusal::BareFolderDamaged => 9,
+        Refusal::FolderOlder => 10,
+        Refusal::DirectoryOlder => 11,
+        Refusal::OtherPair => 12,
+        Refusal::PairDamaged => 13,
+        Refusal::GocryptfsTooOld => 14,
+        Refusal::FolderMount => 15,
     }
 }
 

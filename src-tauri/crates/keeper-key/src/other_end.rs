@@ -278,6 +278,22 @@ impl Line {
             said => said,
         }
     }
+
+    /// Flushes ciphertext metadata (`gocryptfs.diriv`, `*.name`, directory and
+    /// parents) for a relative path inside the closed folder (`Q-9`).
+    pub async fn flush_ciphertext(&self, rel_path: &str) -> Result<(), LineError> {
+        self.say(Ask::FlushCiphertext(rel_path.to_owned())).await
+    }
+
+    /// Returns drive prefixes whose deletions must be held because an unclean
+    /// stop left orphaned `gocryptfs.longname.*` entries (`AD-5`), or `["*"]`
+    /// when all drives must be held.
+    pub async fn unclean_orphans(&self) -> Result<Vec<String>, LineError> {
+        match self.ask(Ask::UncleanOrphans).await? {
+            Answer::Orphans(drives) => Ok(drives),
+            _ => Err(garbled().into()),
+        }
+    }
 }
 
 async fn next(from: &mut OwnedReadHalf) -> io::Result<Option<Told>> {

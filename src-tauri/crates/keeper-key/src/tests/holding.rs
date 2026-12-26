@@ -414,3 +414,63 @@ fn the_limit_is_the_envelopes() {
     let deadline = at(START + 2 * HOUR);
     assert_eq!(holder.state(at(START)), State::Open { deadline });
 }
+
+/// `Reason::FolderLost` outranks `Deadline`/`ByHand`/`Logout`/`CutOff`, cannot
+/// be undone with `given_again`, and `closed_cleanly()` distinguishes clean
+/// `closed()` from a crashed or timed-out `keeperd`.
+#[test]
+fn folder_lost_outranks_other_closings_cannot_be_undone_and_tracks_clean_close() {
+    let (device, mut holder) = open();
+    let now = START + HOUR;
+    holder.lock(Reason::CutOff, at(now));
+    holder.lock(Reason::FolderLost, at(now + SECOND));
+    assert!(matches!(
+        holder.state(at(now + SECOND)),
+        State::Closing {
+            reason: Reason::FolderLost,
+            ..
+        }
+    ));
+    // Weaker reasons cannot downgrade FolderLost.
+    holder.lock(Reason::Logout, at(now + 2 * SECOND));
+    assert!(matches!(
+        holder.state(at(now + 2 * SECOND)),
+        State::Closing {
+            reason: Reason::FolderLost,
+            ..
+        }
+    ));
+    // FolderLost cannot be undone with `given_again` (must lock fully first),
+    // but existing keeperd can still derive keys to seal drafts in data_dir.
+    assert!(holder
+        .key(
+            &keeper_vault::KeyName::Sealing(keeper_vault::Purpose::Draft),
+            at(now + 2 * SECOND)
+        )
+        .is_ok());
+    let root = device.unlock().hand_over();
+    assert_eq!(
+        holder.given_again(&root, at(now + 2 * SECOND)),
+        Err(Refusal::Shutting)
+    );
+
+    // Clean close vs crashed/timed-out keeperd tracking.
+    let (_, mut clean) = open();
+    clean.lock(Reason::ByHand, at(now));
+    clean.settled(at(now + SECOND));
+    clean.closed(at(now + 2 * SECOND));
+    assert!(clean.closed_cleanly());
+
+    let (_, mut crashed) = open();
+    crashed.lock(Reason::ByHand, at(now));
+    crashed.hears(false, at(now + SECOND));
+    assert_eq!(crashed.may_wipe(), Some(Reason::ByHand));
+    assert!(!crashed.closed_cleanly());
+
+    // Never had keeperd attached: still considered clean.
+    let mut fresh = Holder::new();
+    fresh.opened(Device::new().unlock(), at(START));
+    fresh.lock(Reason::ByHand, at(now));
+    assert_eq!(fresh.may_wipe(), Some(Reason::ByHand));
+    assert!(fresh.closed_cleanly());
+}

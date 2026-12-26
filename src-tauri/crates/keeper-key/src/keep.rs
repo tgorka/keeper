@@ -7,8 +7,12 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use keeper_paths::protection::{envelope_folder, latch_folder, real};
-use keeper_vault::{BootNs, Dir, Folders, Platform, Protection, RootInHand, VaultError};
+use keeper_paths::protection::{envelope_folder, latch_folder, real, PAIR_MARKER, PAIR_SEALED};
+use keeper_vault::pair::{self, PairPlace, PairRefused, PairStart};
+use keeper_vault::{
+    BootNs, Dir, FileName, FolderId, Folders, Platform, Protection, Purpose, RootInHand,
+    SealedFiles, Vault, VaultError,
+};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -16,6 +20,8 @@ use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::timeout;
 
 use crate::clock::{Clock, Timer};
+use crate::durability::{self, ALL_DRIVES};
+use crate::folder::{self, FolderConfig, FolderError, MountedFolder};
 use crate::holder::{Holder, Reason, Refusal, State};
 use crate::line::{self, Ask, Frame, Hello, Role, Tell};
 use crate::renewal::Renewal;
@@ -94,6 +100,7 @@ pub(crate) async fn keep_on(
         session: None,
         active_session,
         sessions: 0,
+        folder: None,
         lines: JoinSet::new(),
         cuts: HashMap::new(),
         events,
@@ -148,6 +155,14 @@ impl Drop for Watched {
     }
 }
 
+/// One mounted closed folder bound to the current unlock session.
+struct OpenFolder {
+    mounted: MountedFolder,
+    folder_id: FolderId,
+    /// Drive prefixes held because of `AD-5` longname orphans on an unclean start.
+    unclean_orphans: Vec<String>,
+}
+
 struct Keeping {
     place: Place,
     system: System,
@@ -161,6 +176,7 @@ struct Keeping {
     /// Current bound session for immediate on-demand checks by connection tasks.
     active_session: watch::Sender<Option<(u64, Session)>>,
     sessions: u64,
+    folder: Option<OpenFolder>,
     lines: JoinSet<()>,
     cuts: HashMap<Id, AbortHandle>,
     events: mpsc::Sender<Event>,
@@ -176,13 +192,22 @@ impl Keeping {
     ) -> Result<Ended, KeepError> {
         let mut stop = std::pin::pin!(stop);
         let mut stopping = false;
+        // If a closed folder is configured (`protection/folder.json` present),
+        // clear any dead mount and verify/lock the bare folder before READY=1.
+        match folder::clean_closed_folder(&self.place.data_dir).await {
+            Ok(false) => {}
+            Ok(true) => tracing::info!("bare closed folder verified and locked"),
+            Err(error) => {
+                tracing::warn!(%error, "bare closed folder check failed at startup; staying locked");
+            }
+        }
         report(&self.told);
         loop {
             let now = self.clock.now();
             self.holder.look(now);
             let locked = self.holder.may_wipe();
             if locked.is_some() {
-                // The closed folder is closed here, before the key goes (2.2).
+                self.close_folder().await;
                 self.holder.wipe();
                 self.session = None;
                 self.active_session.send_replace(None);
@@ -205,8 +230,20 @@ impl Keeping {
                     stopping = true;
                     self.holder.stop(self.clock.now());
                 }
+                status = async {
+                    match self.folder.as_mut() {
+                        Some(open) => open.mounted.wait_exit().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::error!(?status, "gocryptfs exited unexpectedly while open; locking session");
+                    if let Some(open) = self.folder.take() {
+                        open.mounted.clean_after_death().await;
+                    }
+                    self.holder.lock(Reason::FolderLost, self.clock.now());
+                }
                 Some(event) = heard.recv() => {
-                    if self.hear(event, &mut report) {
+                    if self.hear(event, &mut report).await {
                         self.farewell().await;
                         return Ok(Ended::Renew);
                     }
@@ -284,7 +321,7 @@ impl Keeping {
     }
 
     /// Whether another program has to take this one's place.
-    fn hear(&mut self, event: Event, report: &mut impl FnMut(&State)) -> bool {
+    async fn hear(&mut self, event: Event, report: &mut impl FnMut(&State)) -> bool {
         let now = self.clock.now();
         match event {
             Event::Speaks { id, role, say } => self.speaks(id, role, say, now),
@@ -294,10 +331,14 @@ impl Keeping {
                     .as_ref()
                     .is_some_and(|keeperd| keeperd.id == id)
                 {
-                    let said = self.asked(ask, now);
-                    // What it changed is told before it is answered.
-                    self.tell(now, report);
-                    let _ = answer.send(said);
+                    if let Ask::FlushCiphertext(rel_path) = ask {
+                        self.flush_ciphertext(rel_path, now, answer);
+                    } else {
+                        let said = self.asked(ask, now);
+                        // What it changed is told before it is answered.
+                        self.tell(now, report);
+                        let _ = answer.send(said);
+                    }
                 }
             }
             Event::Opens {
@@ -305,7 +346,7 @@ impl Keeping {
                 session,
                 answer,
             } => {
-                let said = match self.open(root, session, now) {
+                let said = match self.open(root, session, now).await {
                     Ok(()) => Tell::Done,
                     Err(refusal) => Tell::Refused(refusal),
                 };
@@ -347,12 +388,12 @@ impl Keeping {
             return;
         }
         let state = self.holder.state(now);
-        // Never admit a replacement keeperd line once logout/cut-off closing
-        // or shutting has begun: keep any existing line alive to finish saving
-        // and closing, and refuse the newcomer.
+        // Never admit a replacement keeperd line once logout/cut-off/folder-lost
+        // closing or shutting has begun: keep any existing line alive to finish
+        // saving and closing, and refuse the newcomer.
         match state {
             State::Closing {
-                reason: Reason::Logout | Reason::CutOff,
+                reason: Reason::Logout | Reason::CutOff | Reason::FolderLost,
                 ..
             } => {
                 tracing::info!(?state, "refusing replacement keeperd line during teardown");
@@ -416,15 +457,63 @@ impl Keeping {
             Ask::AtWork => self.holder.at_work(now),
             Ask::Settled => self.holder.settled(now),
             Ask::Closed => self.holder.closed(now),
-            // It comes with a session, or not at all.
-            Ask::Open(_) => return Tell::Refused(Refusal::NotUnderstood),
+            Ask::UncleanOrphans => {
+                self.holder.look(now);
+                if !self.holder.holds_key() {
+                    return Tell::Refused(Refusal::Locked);
+                }
+                let drives = self
+                    .folder
+                    .as_ref()
+                    .map(|open| open.unclean_orphans.clone())
+                    .unwrap_or_default();
+                return Tell::Orphans(drives);
+            }
+            // Handled asynchronously in `hear`, or only via `Event::Opens`.
+            Ask::FlushCiphertext(_) | Ask::Open(_) => {
+                return Tell::Refused(Refusal::NotUnderstood);
+            }
         }
         Tell::Done
     }
 
+    fn flush_ciphertext(&mut self, rel_path: String, now: BootNs, answer: oneshot::Sender<Tell>) {
+        self.holder.look(now);
+        if !self.holder.holds_key() {
+            let _ = answer.send(Tell::Refused(Refusal::Locked));
+            return;
+        }
+        if matches!(self.holder.state(now), State::Shutting { .. }) {
+            let _ = answer.send(Tell::Refused(Refusal::Shutting));
+            return;
+        }
+        let Some(open) = self.folder.as_ref() else {
+            let _ = answer.send(Tell::Refused(Refusal::FolderMount));
+            return;
+        };
+        let cipher_dir = open.mounted.cipher_dir().to_path_buf();
+        let ctl_path = open.mounted.ctl_path().to_path_buf();
+        tokio::spawn(async move {
+            let reply = match durability::flush_ciphertext(&cipher_dir, &ctl_path, &rel_path).await
+            {
+                Ok(()) => Tell::Done,
+                Err(error) => {
+                    tracing::warn!(%error, rel_path, "ciphertext durability flush failed");
+                    Tell::Refused(Refusal::FolderMount)
+                }
+            };
+            let _ = answer.send(reply);
+        });
+    }
+
     /// A person's key. Whoever sent it is not believed: it has to open the
     /// envelope that stands on the disk, or be the one that is held.
-    fn open(&mut self, root: RootInHand, session: Session, now: BootNs) -> Result<(), Refusal> {
+    async fn open(
+        &mut self,
+        root: RootInHand,
+        session: Session,
+        now: BootNs,
+    ) -> Result<(), Refusal> {
         self.holder.look(now);
         if self.holder.holds_key() {
             // The envelope is not read again: the vault that is held is the one
@@ -443,10 +532,192 @@ impl Keeping {
                 }
             })?;
             tracing::info!(?latch, "a person's key opened the envelope");
+            let folder_cfg = FolderConfig::load(&self.place.data_dir).map_err(|error| {
+                tracing::warn!(%error, "closed folder configuration could not be read");
+                map_folder_error(&error)
+            })?;
+            if let Some(cfg) = folder_cfg {
+                let open = self.open_folder(&vault, cfg).await?;
+                self.folder = Some(open);
+            }
             // From when it came, not from when the disk was done.
             self.holder.opened(vault, now);
         }
         self.watch(session);
+        Ok(())
+    }
+
+    /// Opens the closed `gocryptfs` folder, verifies and advances both pair
+    /// halves (`AD-24`, ¶57–62), flushes the pair marker's ciphertext (`Q-9`),
+    /// and scans for longname orphans on unclean starts (`AD-5`).
+    async fn open_folder(&self, vault: &Vault, cfg: FolderConfig) -> Result<OpenFolder, Refusal> {
+        let real_data = real(&self.place.data_dir).map_err(|_| Refusal::Envelope)?;
+        let env_dir = Dir::open(&envelope_folder(&real_data)).map_err(|_| Refusal::Envelope)?;
+        let mut sealed = SealedFiles::new(env_dir);
+        let pair_file = FileName::new(PAIR_SEALED).map_err(|_| Refusal::PairDamaged)?;
+        let pair_sealing = vault
+            .sealing_key(Purpose::Pair)
+            .map_err(|_| Refusal::PairDamaged)?;
+        let found_dir = pair::find_directory(&pair_sealing, &sealed, pair_file);
+        let Some(dir_half) = found_dir.half().copied() else {
+            let why = found_dir.refusal().unwrap_or(PairRefused::Missing);
+            tracing::warn!(%why, "directory pair half could not be opened");
+            return Err(map_pair_refusal(why));
+        };
+        let folder_id = dir_half.folder();
+        let password = vault
+            .folder_password(folder_id)
+            .map_err(|_| Refusal::FolderMount)?;
+        let pair_key = vault
+            .pair_key(folder_id)
+            .map_err(|_| Refusal::PairDamaged)?;
+
+        let runtime_dir = self
+            .place
+            .runtime_dir
+            .as_deref()
+            .ok_or(Refusal::FolderMount)?;
+        let mounted = MountedFolder::mount(cfg, &password, runtime_dir)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "could not mount closed folder");
+                map_folder_error(&error)
+            })?;
+
+        let marker_dir = match Dir::open(&mounted.pair_marker_dir()) {
+            Ok(dir) => dir,
+            Err(error) => {
+                tracing::warn!(%error, "could not open pair marker directory inside closed folder");
+                let _ = mounted.unmount().await;
+                return Err(Refusal::PairDamaged);
+            }
+        };
+        let found_marker = pair_key.find_marker(&marker_dir, PAIR_MARKER);
+        let PairStart { clean, steps } = match pair::start(&found_dir, &found_marker) {
+            Ok(started) => started,
+            Err(refusal) => {
+                tracing::warn!(%refusal, "data directory and closed folder pair refused");
+                let _ = mounted.unmount().await;
+                return Err(map_pair_refusal(refusal));
+            }
+        };
+        let place = PairPlace {
+            files: &mut sealed,
+            file: pair_file,
+            closed: &marker_dir,
+            marker: PAIR_MARKER,
+        };
+        if let Err(error) = pair_key.carry_out(steps, place, None) {
+            tracing::warn!(%error, "could not advance pair halves on open");
+            let _ = mounted.unmount().await;
+            return Err(Refusal::PairDamaged);
+        }
+        if let Err(error) = durability::flush_ciphertext(
+            mounted.cipher_dir(),
+            mounted.ctl_path(),
+            &MountedFolder::pair_marker_rel(),
+        )
+        .await
+        {
+            tracing::warn!(%error, "could not flush pair marker ciphertext");
+            let _ = mounted.unmount().await;
+            return Err(Refusal::FolderMount);
+        }
+
+        let unclean_orphans = if clean {
+            Vec::new()
+        } else {
+            tracing::info!("previous stop was unclean; scanning ciphertext for longname orphans");
+            match durability::scan_orphans_with_ctl(mounted.cipher_dir(), mounted.ctl_path()).await
+            {
+                Ok(scan) => {
+                    if !scan.is_clean() {
+                        tracing::warn!(
+                            orphans = scan.orphans,
+                            held_drives = ?scan.held_drives,
+                            "orphaned longname files found after unclean stop; holding deletions"
+                        );
+                    }
+                    scan.held_drives
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "orphan longname scan failed after unclean stop; holding all drives"
+                    );
+                    vec![ALL_DRIVES.to_owned()]
+                }
+            }
+        };
+        tracing::info!(
+            mount = %mounted.mount_point().display(),
+            clean,
+            orphans = unclean_orphans.len(),
+            "closed folder mounted and paired"
+        );
+        Ok(OpenFolder {
+            mounted,
+            folder_id,
+            unclean_orphans,
+        })
+    }
+
+    /// Runs `pair::stop` (if stores closed cleanly) and unmounts the closed
+    /// folder before `K` is wiped (`AD-5`, `AD-15`, `AD-24` ¶60).
+    async fn close_folder(&mut self) {
+        let Some(open) = self.folder.take() else {
+            return;
+        };
+        if self.holder.closed_cleanly() {
+            if let Some(vault) = self.holder.vault() {
+                if let Err(error) = self.seal_pair_on_stop(vault, &open).await {
+                    tracing::warn!(%error, "could not write clean pair stop before unmount");
+                }
+            }
+        } else {
+            tracing::warn!("stores did not close cleanly; leaving pair open for unclean recovery");
+        }
+        match open.mounted.unmount().await {
+            Ok(busy) => {
+                if !busy.is_empty() {
+                    tracing::warn!(
+                        count = busy.len(),
+                        "closed folder unmounted lazily with busy holders"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "error while unmounting closed folder");
+            }
+        }
+    }
+
+    async fn seal_pair_on_stop(&self, vault: &Vault, open: &OpenFolder) -> Result<(), String> {
+        let real_data = real(&self.place.data_dir).map_err(|e| e.to_string())?;
+        let env_dir = Dir::open(&envelope_folder(&real_data)).map_err(|e| e.to_string())?;
+        let mut sealed = SealedFiles::new(env_dir);
+        let pair_file = FileName::new(PAIR_SEALED).map_err(|e| e.to_string())?;
+        let pair_key = vault.pair_key(open.folder_id).map_err(|e| e.to_string())?;
+        let marker_dir = Dir::open(&open.mounted.pair_marker_dir()).map_err(|e| e.to_string())?;
+        let found_dir = pair_key.find_directory(&sealed, pair_file);
+        let found_marker = pair_key.find_marker(&marker_dir, PAIR_MARKER);
+        let steps = pair::stop(&found_dir, &found_marker).map_err(|e| e.to_string())?;
+        let place = PairPlace {
+            files: &mut sealed,
+            file: pair_file,
+            closed: &marker_dir,
+            marker: PAIR_MARKER,
+        };
+        pair_key
+            .carry_out(steps, place, None)
+            .map_err(|e| e.to_string())?;
+        durability::flush_ciphertext(
+            open.mounted.cipher_dir(),
+            open.mounted.ctl_path(),
+            &MountedFolder::pair_marker_rel(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -639,4 +910,22 @@ async fn opens(root: RootInHand, system: &System, events: &mpsc::Sender<Event>) 
     };
     let _ = events.send(opens).await;
     said.await.ok()
+}
+
+fn map_folder_error(error: &FolderError) -> Refusal {
+    match error {
+        FolderError::BareFolderNotEmpty => Refusal::BareFolderNotEmpty,
+        FolderError::BareFolderDamaged(_) => Refusal::BareFolderDamaged,
+        FolderError::GocryptfsTooOld { .. } => Refusal::GocryptfsTooOld,
+        _ => Refusal::FolderMount,
+    }
+}
+
+fn map_pair_refusal(refusal: PairRefused) -> Refusal {
+    match refusal {
+        PairRefused::FolderOlder => Refusal::FolderOlder,
+        PairRefused::DirectoryOlder => Refusal::DirectoryOlder,
+        PairRefused::OtherPair => Refusal::OtherPair,
+        _ => Refusal::PairDamaged,
+    }
 }

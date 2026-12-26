@@ -184,6 +184,8 @@ pub static STORES: &[Store] = &[
     daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
     shell("wire/key.sock", Socket, Rebuildable, Bind, Plain("hand over the key that opens the rest")).by(Owner::KeyKeeper),
     shell("key.lock", Lock, Rebuildable, FileLock, Plain("one program keeps the key")).by(Owner::KeyKeeper),
+    shell("protection/folder.json", State, Local, Replace, Plain("locate the closed folder before opening")).by(Owner::KeyKeeper),
+    shell("protection/pair.kseal", State, Local, Replace, Sealed).by(Owner::KeyKeeper),
     daemon(WIRE, "keeper.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("shell.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("keeper.db", Database, Unsent, SqliteWal, Close::Database),

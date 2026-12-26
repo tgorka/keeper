@@ -28,27 +28,37 @@ pub(super) const MODE: &str = "--keep-key";
 
 const EXIT_RENEW: u8 = 75;
 
-const USAGE: &str = "usage: keeperd --keep-key [--data-dir <dir>]";
+const USAGE: &str = "usage: keeperd --keep-key [--clean] [--data-dir <dir>]";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    clean: bool,
+    data_dir: PathBuf,
+}
 
 /// What follows [`MODE`]. No key ever stands on a command line.
-fn data_dir(mut rest: impl Iterator<Item = std::ffi::OsString>) -> Result<PathBuf, u8> {
+fn parse_args(mut rest: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, u8> {
     let usage = || {
         tracing::error!("{USAGE}");
         EXIT_USAGE
     };
-    let chosen = match rest.next() {
-        None => None,
-        Some(arg) if arg == "--data-dir" => Some(rest.next().ok_or_else(usage)?.into()),
-        Some(_) => return Err(usage()),
-    };
-    if rest.next().is_some() {
-        return Err(usage());
+    let mut clean = false;
+    let mut chosen: Option<PathBuf> = None;
+    while let Some(arg) = rest.next() {
+        if arg == "--clean" && !clean {
+            clean = true;
+        } else if arg == "--data-dir" && chosen.is_none() {
+            chosen = Some(rest.next().ok_or_else(usage)?.into());
+        } else {
+            return Err(usage());
+        }
     }
     let dir = chosen.or_else(|| dirs::data_dir().map(|base| base.join(APP_DATA_DIR)));
-    dir.ok_or_else(|| {
+    let data_dir = dir.ok_or_else(|| {
         tracing::error!("this platform names no data directory; pass --data-dir");
         EXIT_FAILURE
-    })
+    })?;
+    Ok(Args { clean, data_dir })
 }
 
 /// The unit's own folder (`RuntimeDirectory=`): systemd names it, and several
@@ -65,21 +75,47 @@ pub(super) fn run() -> u8 {
         tracing::error!(%error, "this process cannot be kept from leaving dumps");
         return EXIT_FAILURE;
     }
-    let dir = match data_dir(std::env::args_os().skip(2)) {
-        Ok(dir) => dir,
+    let args = match parse_args(std::env::args_os().skip(2)) {
+        Ok(args) => args,
         Err(code) => return code,
     };
-    if let Err(code) = ensure(&dir) {
+    if args.clean {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        return match runtime {
+            Ok(runtime) => runtime.block_on(clean_only(args.data_dir)),
+            Err(error) => {
+                tracing::error!(%error, "the keeper of the key clean helper did not start");
+                EXIT_FAILURE
+            }
+        };
+    }
+    if let Err(code) = ensure(&args.data_dir) {
         return code;
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     match runtime {
-        Ok(runtime) => runtime.block_on(keep(dir, notifier)),
+        Ok(runtime) => runtime.block_on(keep(args.data_dir, notifier)),
         Err(error) => {
             tracing::error!(%error, "the keeper of the key did not start");
             EXIT_FAILURE
+        }
+    }
+}
+
+async fn clean_only(data_dir: PathBuf) -> u8 {
+    match keeper_key::clean_closed_folder(&data_dir).await {
+        Ok(false) => EXIT_OK,
+        Ok(true) => {
+            tracing::info!("bare closed folder cleaned and locked");
+            EXIT_OK
+        }
+        Err(error) => {
+            tracing::warn!(%error, "bare closed folder cleanup reported an issue");
+            EXIT_OK
         }
     }
 }
@@ -179,6 +215,8 @@ mod tests {
             "Type=notify",
             "NotifyAccess=main",
             &format!("ExecStart=/usr/bin/keeperd {MODE}"),
+            &format!("ExecStopPost=/usr/bin/keeperd {MODE} --clean"),
+            "Environment=GOTRACEBACK=none",
             // Dead it stays away; after a full lock it is started anew.
             "Restart=no",
             &format!("RestartForceExitStatus={EXIT_RENEW}"),
@@ -233,11 +271,25 @@ mod tests {
 
     #[test]
     fn the_command_line_names_a_directory_and_nothing_else() {
-        let read = |words: &[&str]| data_dir(words.iter().map(|word| (*word).into()));
-        assert_eq!(read(&["--data-dir", "/d"]), Ok("/d".into()));
+        let read = |words: &[&str]| parse_args(words.iter().map(|word| (*word).into()));
+        assert_eq!(
+            read(&["--data-dir", "/d"]),
+            Ok(Args {
+                clean: false,
+                data_dir: "/d".into()
+            })
+        );
+        assert_eq!(
+            read(&["--clean", "--data-dir", "/d"]),
+            Ok(Args {
+                clean: true,
+                data_dir: "/d".into()
+            })
+        );
         for wrong in [
             &["--data-dir"][..],
             &["--data-dir", "/d", "x"],
+            &["--clean", "--clean"],
             &["--key", "x"],
             &["--service"],
         ] {

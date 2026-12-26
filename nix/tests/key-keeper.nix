@@ -121,18 +121,28 @@ pkgs.testers.runNixOSTest {
       uid = 1000;
       password = "made up";
     };
-    environment.systemPackages = [ pkgs.procps ];
+    programs.fuse.enable = true;
+    environment.systemPackages = [
+      pkgs.procps
+      pkgs.gocryptfs
+      pkgs.fuse3
+      pkgs.python3
+    ];
     virtualisation.memorySize = 1536;
   };
 
   testScript = ''
     import re
+    import shlex
     import time
 
     AS = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 HOME=/home/alice "
 
     def user(command):
         return machine.succeed(AS + command).strip()
+
+    def user_sh(script):
+        return machine.succeed(AS + "sh -c " + shlex.quote(script)).strip()
 
     def shows(unit, what):
         return user(f"systemctl --user show -P {what} {unit}")
@@ -442,6 +452,236 @@ pkgs.testers.runNixOSTest {
         assert journal().count("there is no login session") >= 2
         assert shows("keeper-key.service", "StatusText") == "locked"
 
+    with subtest("2.2 — closed bare folder, non-empty/empty refusal, non-dumpable gocryptfs, and inode stability"):
+        import base64
+
+        login()
+        mount = "/home/alice/keeper"
+        cipher = "/home/alice/keeper.cipher"
+        user(f"/home/alice/bin/stand_in make-folder ${data} ${entry} {mount} {cipher}")
+        pass_b64 = user("/home/alice/bin/stand_in folder-pass ${data} ${entry}")
+        pass_raw = base64.urlsafe_b64decode(pass_b64 + "=" * (-len(pass_b64) % 4))
+        assert len(pass_raw) == 32
+        root.append(pass_raw.hex())
+
+        user("systemctl --user restart keeper-key.service")
+        user("systemctl --user restart keeperd.service")
+        until("locked with folder", is_locked)
+
+        # E02-REQ-10: closed bare folder refuses search, stat, write, mkdir (EACCES, never ENOENT).
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        for cmd in (
+            f"ls {mount}",
+            f"stat {mount}/drive-a/note.md",
+            f"touch {mount}/stray.txt",
+            f"mkdir -p {mount}/sub/nested",
+        ):
+            code, out = machine.execute(AS + f"{cmd} 2>&1")
+            assert code != 0, (cmd, out)
+            assert "Permission denied" in out, (cmd, out)
+            assert "No such file or directory" not in out, (cmd, out)
+
+        # E02-REQ-11: file laid into bare folder stops the mount and is untouched.
+        user_sh(f"chmod 700 {mount} && echo precious > {mount}/stray.txt && chmod 000 {mount}")
+        assert not person_unlocks()
+        assert "unexpected files" in journal(), journal()
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        assert user_sh(f"chmod 700 {mount} && cat {mount}/stray.txt && rm {mount}/stray.txt && chmod 000 {mount}") == "precious"
+
+        # Missing `.keeper-closed` sentinel (empty `{}` bare folder) also refuses mount.
+        user_sh(f"chmod 700 {mount} && mv {mount}/.keeper-closed /home/alice/saved-sentinel && chmod 000 {mount}")
+        assert not person_unlocks()
+        assert "sentinel" in journal(), journal()
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        user_sh(f"chmod 700 {mount} && mv /home/alice/saved-sentinel {mount}/.keeper-closed && chmod 000 {mount}")
+
+        # E02-REQ-08, 09: unlock opens ~/keeper, gocryptfs is non-dumpable + core 0,
+        # and survives keeperd kill with identical inodes and birth times.
+        holder = main("keeper-key.service")
+        assert person_unlocks()
+        open_state = until("open with folder", is_open)
+        assert mount in machine.succeed("cat /proc/self/mountinfo")
+        gf = int(machine.succeed("pgrep -u alice -f '/gocryptfs'").strip().splitlines()[0])
+        limits = machine.succeed(f"grep -i core /proc/{gf}/limits")
+        assert re.search(r"size\s+0\s+0", limits), limits
+        for look in ("ls /proc/{0}/fd", "head -c 1 /proc/{0}/environ", "head -c 1 /proc/{0}/maps"):
+            machine.fail(AS + look.format(gf))
+
+        user_sh(f"mkdir -p {mount}/drive-a && printf 'hello-2.2\\n' > {mount}/drive-a/hello.md")
+        ident_before = user(f"stat -c '%i|%W' {mount}/drive-a/hello.md")
+        before = main("keeperd.service")
+        before_inv = invocation("keeperd.service")
+        machine.succeed(f"kill -9 {before}")
+        until(
+            "keeperd back with folder open",
+            lambda: main("keeperd.service") not in (0, before)
+            and invocation("keeperd.service") not in ("", before_inv),
+        )
+        assert until("open again with folder", is_open) == open_state
+        assert main("keeper-key.service") == holder
+        assert int(machine.succeed("pgrep -u alice -f '/gocryptfs'").strip().splitlines()[0]) == gf
+        assert user(f"stat -c '%i|%W' {mount}/drive-a/hello.md") == ident_before
+
+    with subtest("2.2 — clean full lock, half-copy refusal, and busy holder lazy unmount"):
+        # Clean full lock -> pair::stop (Sealed), unmount, mode 0000.
+        holder = main("keeper-key.service")
+        machine.succeed(f"kill -USR2 {main('keeperd.service')}")
+        until("full lock with folder", lambda: main("keeper-key.service") not in (0, holder))
+        until("locked after full lock", is_locked)
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        machine.fail(AS + f"ls {mount}")
+
+        # Snapshot day-1 ("yesterday") halves.
+        user_sh("rm -rf /home/alice/snap1 /home/alice/snap2 && mkdir -p /home/alice/snap1 /home/alice/snap2")
+        user_sh(f"cp -a ${data}/protection/pair.kseal /home/alice/snap1/pair.kseal && cp -a {cipher} /home/alice/snap1/cipher")
+
+        # Session 2 -> clean full lock -> snapshot day-2 ("today") halves.
+        assert person_unlocks()
+        until("open day 2", is_open)
+        user_sh(f"printf 'day2\\n' > {mount}/drive-a/day2.md")
+        holder = main("keeper-key.service")
+        machine.succeed(f"kill -USR2 {main('keeperd.service')}")
+        until("full lock day 2", lambda: main("keeper-key.service") not in (0, holder))
+        until("locked day 2", is_locked)
+        user_sh(f"cp -a ${data}/protection/pair.kseal /home/alice/snap2/pair.kseal && cp -a {cipher} /home/alice/snap2/cipher")
+
+        # E02-REQ-13: yesterday's folder + today's data directory -> FolderOlder!
+        user_sh(f"rm -rf {cipher} && cp -a /home/alice/snap1/cipher {cipher}")
+        assert not person_unlocks()
+        assert "closed folder is older than the data directory" in journal(), journal()
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+
+        # E02-REQ-13: today's folder + yesterday's data directory -> DirectoryOlder!
+        user_sh(f"rm -rf {cipher} && cp -a /home/alice/snap2/cipher {cipher}")
+        user_sh("cp -a /home/alice/snap1/pair.kseal ${data}/protection/pair.kseal")
+        assert not person_unlocks()
+        assert "data directory is older than the closed folder" in journal(), journal()
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+
+        # Restore today's pair -> opens cleanly again.
+        user_sh("cp -a /home/alice/snap2/pair.kseal ${data}/protection/pair.kseal")
+        user_sh("rm -rf /home/alice/snap1 /home/alice/snap2")
+        assert person_unlocks()
+        until("open restored", is_open)
+
+        # Busy holder at full lock (cwd + open fd + mmap per AD-24): logged,
+        # lazily unmounted, gocryptfs ended, 0000 restored.
+        busy_code = (
+            f"import mmap, pathlib, time; "
+            f"f = open('{mount}/drive-a/hello.md', 'rb'); "
+            f"m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); "
+            f"pathlib.Path('/home/alice/busy-ready').write_text('ready'); "
+            f"time.sleep(120)"
+        )
+        user_sh("rm -f /home/alice/busy-ready")
+        user(
+            f"systemd-run --user --unit=busy-holder.service "
+            f"-p WorkingDirectory={mount}/drive-a "
+            f"-- python3 -c " + shlex.quote(busy_code)
+        )
+        until("busy holder mapped", lambda: machine.execute("test -f /home/alice/busy-ready")[0] == 0)
+        holder = main("keeper-key.service")
+        machine.succeed(f"kill -USR2 {main('keeperd.service')}")
+        until("busy full lock", lambda: main("keeper-key.service") not in (0, holder), 45)
+        until("locked after busy", is_locked)
+        kk_log = journal("keeper-key.service")
+        assert "holder kept closed folder busy" in kk_log, kk_log
+        for kind in ("WorkingDir", "OpenFile", "MemoryMapped"):
+            assert f"kind={kind}" in kk_log, (kind, kk_log)
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        machine.execute(AS + "systemctl --user stop busy-holder.service")
+        user_sh("rm -f /home/alice/busy-ready")
+
+    with subtest("2.2 — mid-session gocryptfs kill locks session cleanly and recovers"):
+        assert person_unlocks()
+        until("open before gf kill", is_open)
+        holder = main("keeper-key.service")
+        gf = int(machine.succeed("pgrep -u alice -f '/gocryptfs'").strip().splitlines()[0])
+        machine.succeed(f"kill -9 {gf}")
+        until("full lock on folder death", lambda: main("keeper-key.service") not in (0, holder), 45)
+        assert "Closing { reason: FolderLost" in journal(), journal()
+        until("locked after folder death", is_locked)
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+
+        # Next unlock recovers cleanly from the unclean stop.
+        assert person_unlocks()
+        until("open after folder death recovery", is_open)
+        assert user(f"cat {mount}/drive-a/hello.md") == "hello-2.2"
+
+    with subtest("2.2 — Q-9 longname durability across real power cut and AD-5 orphan detection"):
+        # Flush prior test setup to disk so the crash tests ONLY `fsync` + `flush_ciphertext`
+        # on the newly created `drive-cut/sub` and >175-byte longname below.
+        machine.succeed("sync")
+        long_name = "long-" + ("x" * 190) + ".md"
+        write_code = "\n".join([
+            "import os",
+            f"d = {mount + '/drive-cut/sub'!r}",
+            "os.makedirs(d, exist_ok=True)",
+            f"for fn, body in [('note.md', b'survived-cut\\n'), ({long_name!r}, b'longname-survived\\n')]:",
+            "    fd = os.open(os.path.join(d, fn), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+            "    os.write(fd, body)",
+            "    os.fsync(fd)",
+            "    os.close(fd)",
+            "dfd = os.open(d, os.O_RDONLY)",
+            "os.fsync(dfd)",
+            "os.close(dfd)",
+        ])
+        user("python3 -c " + shlex.quote(write_code))
+        # Flush ciphertext metadata (`gocryptfs.diriv`, `*.name`, dirs) through keeper-key (`Q-9`).
+        for rel in ("drive-cut/sub", f"drive-cut/sub/{long_name}"):
+            before_flush = journal().count(f"flushed {rel}: ok")
+            user_sh(f"printf '%s' '{rel}' > ${data}/stand-in-flush")
+            machine.succeed(f"kill -HUP {main('keeperd.service')}")
+            until(f"flush {rel}", lambda r=rel, b=before_flush: journal().count(f"flushed {r}: ok") > b)
+
+        # Real ungraceful power cut (QEMU killed immediately without sync or unmount!).
+        machine.crash()
+        machine.start()
+        machine.wait_for_unit("multi-user.target")
+        login()
+
+        # Before keeper-key starts: bare folder is ALREADY mode 0000 (`EACCES`) on disk!
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        code, out = machine.execute(AS + f"ls {mount} 2>&1")
+        assert code != 0 and "Permission denied" in out, out
+
+        user("systemctl --user start keeper-key.service")
+        user("systemctl --user start keeperd.service")
+        until("locked after power cut", is_locked)
+        assert person_unlocks()
+        until("open after power cut", is_open)
+
+        # Both synced file and >175-byte longname survived the power cut and appear in listings!
+        listing = user(f"ls -1 {mount}/drive-cut/sub").splitlines()
+        assert "note.md" in listing, listing
+        assert long_name in listing, listing
+        assert user(f"cat {mount}/drive-cut/sub/note.md") == "survived-cut"
+        assert user(f"cat {mount}/drive-cut/sub/{long_name}") == "longname-survived"
+
+        # AD-5 orphan detection: SIGKILL keeper-key (unclean stop; ExecStopPost --clean clears
+        # dead mount & locks 0000), truncate the `.name` sidecar to 0 bytes (exact Q-9 failure),
+        # restart & unlock -> keeper-key detects the orphan and holds deletions on `drive-cut`.
+        machine.succeed(f"kill -9 {main('keeper-key.service')}")
+        until("failed after kill", lambda: shows("keeper-key.service", "ActiveState") == "failed")
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        sidecar = user(f"find {cipher} -name 'gocryptfs.longname.*.name'").splitlines()[0]
+        user_sh(f"chmod 600 {shlex.quote(sidecar)} && truncate -s 0 {shlex.quote(sidecar)} && chmod 400 {shlex.quote(sidecar)}")
+
+        user("systemctl --user reset-failed keeper-key.service")
+        user("systemctl --user start keeper-key.service")
+        until("locked before orphan unlock", is_locked)
+        assert person_unlocks()
+        until("open with orphan detected", is_open)
+        until("orphans reported", lambda: "orphans: drive-cut" in since_start())
+
     with subtest("INV-3: no byte of a key on the disk, in a log or in a file in memory"):
         machine.succeed("journalctl --sync; journalctl --flush; sync")
         said = machine.succeed("${search} <<< '" + "\n".join(root) + "'").strip()
@@ -454,6 +694,8 @@ pkgs.testers.runNixOSTest {
     with subtest("it stops as it is told"):
         user("systemctl --user stop keeper-key.service")
         assert shows("keeper-key.service", "Result") == "success"
+        assert mount not in machine.succeed("cat /proc/self/mountinfo")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
         assert not machine.succeed("ls ${data}/wire").strip()
   '';
 }
