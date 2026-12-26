@@ -68,9 +68,13 @@ const TYPED_MS = 1_500;
  * Whether somebody types, in the map or beside it: each letter is to be on the screen before the next
  * leaf is.
  */
-function useTyping(): boolean {
+function useTyping(active: boolean): boolean {
   const [typing, setTyping] = useState(false);
   useEffect(() => {
+    if (!active) {
+      setTyping(false);
+      return;
+    }
     let began: number | undefined;
     let over: number | undefined;
     const onInput = () => {
@@ -87,8 +91,8 @@ function useTyping(): boolean {
       window.clearTimeout(over);
       document.removeEventListener("input", onInput, true);
     };
-  }, []);
-  return typing;
+  }, [active]);
+  return active && typing;
 }
 
 /** The view has come up by then, and what its first frames cost is no longer in them. */
@@ -229,8 +233,8 @@ export function useAmbience(
       window.removeEventListener("blur", onBlur);
     };
   }, []);
-  const typing = useTyping();
   const watched = motion && visible && focused;
+  const typing = useTyping(watched && !covered);
   const moves = watched && !covered && !typing;
   const drawn = useDrawsItself(moves);
   const ambient: AmbientState = !motion
