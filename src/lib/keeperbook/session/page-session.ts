@@ -18,7 +18,8 @@ import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
-import { foldName, isConflictCopy, pageTitle, safeName } from "../page-name";
+import { isConflictCopy, pageTitle } from "../page-name";
+import { foldName, safeName } from "../page-naming";
 import type { PageNames } from "../shelf";
 import {
   PAGE_ROOMY_BYTES,

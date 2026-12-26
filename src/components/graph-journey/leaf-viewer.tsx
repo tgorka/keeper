@@ -72,7 +72,6 @@ import {
   journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
-import { saysPage } from "@/lib/keeperbook/page-name";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import type {
@@ -85,12 +84,7 @@ import type { FileFrame } from "@/lib/viewers/file-frame";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
-import {
-  extensionOf,
-  KEEPERBOOK_ENTRY,
-  PLAIN_TEXT_ENTRY,
-  resolveViewer,
-} from "@/lib/viewers/registry";
+import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
@@ -452,10 +446,9 @@ async function read(
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
     // A page that lost the ending of its name in a rename says itself what it is.
-    if (entry.format === "html" && saysPage(text)) {
-      const { resolveViewerComponent } = await import("@/lib/viewers");
-      const Component = resolveViewerComponent(KEEPERBOOK_ENTRY);
-      return { kind: "asset", entryId, file, entry: KEEPERBOOK_ENTRY, Component };
+    if (entry.format === "html") {
+      const page = (await import("@/lib/viewers/page-by-its-text")).pageByItsText(text);
+      if (page) return { kind: "asset", entryId, file, ...page };
     }
     // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
@@ -1848,7 +1841,7 @@ export function LeafViewer({
       {
         title: displayNameOverride ?? node.title,
         fileName: name,
-        page: shown.kind === "asset" && shown.entry === KEEPERBOOK_ENTRY,
+        page: shown.kind === "asset" && shown.entry.viewer === "keeperbook-page",
         text: shown.kind === "text",
         savable,
         canSave,

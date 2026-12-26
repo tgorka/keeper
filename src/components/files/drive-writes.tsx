@@ -42,7 +42,7 @@ import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
-import { renamedPage } from "@/lib/keeperbook/page-name";
+import { renamedPage } from "@/lib/keeperbook/page-naming";
 import { REVEAL_LABEL as PLATFORM_REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 

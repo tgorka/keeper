@@ -6521,7 +6521,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "One frame of the river map (RJ/AD-3), from the replica.",
+        "description": "One frame of the river map.",
         "properties": {
           "budget": {
             "default": 9,
@@ -6554,7 +6554,7 @@
                 "type": "null"
               }
             ],
-            "description": "A display mode for every stone, over its stored view (Chart's zoom\nstops, E02-REQ-19)."
+            "description": "A display mode for every stone, over its stored view."
           },
           "page": {
             "default": 0,
@@ -6562,7 +6562,7 @@
             "type": "integer"
           },
           "page_size": {
-            "description": "Journey's child stones per page: 1 to 5, the landscape's right-bank\nslots (E02-REQ-47); 4 when absent.",
+            "description": "Journey's child stones per page: 1 to 5; 4 when absent.",
             "type": [
               "integer",
               "null"

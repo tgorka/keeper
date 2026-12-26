@@ -30,7 +30,8 @@ import type {
 } from "@/lib/core/gen/operations";
 import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
-import { isPageName, pageTitle, renamedPage } from "@/lib/keeperbook/page-name";
+import { isPageName, pageTitle } from "@/lib/keeperbook/page-name";
+import { renamedPage } from "@/lib/keeperbook/page-naming";
 import { programScheme } from "@/lib/sources/program";
 import type { JourneyFilesShell } from "./shell-port";
 import { PROPOSED_SENTENCE, verdictOf } from "./use-inspector";

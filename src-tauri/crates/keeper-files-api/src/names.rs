@@ -74,7 +74,7 @@ const PAGE: &str = ".page.html";
 const PAGE_COPY: &str = ".page.sync-conflict-";
 
 /// Where the ending of a page begins in `name`; `None` for any other file. The
-/// window has the same rule (`src/lib/keeperbook/page-name.ts`).
+/// window has the same rule (`src/lib/keeperbook/page-naming.ts`).
 fn page_ending(name: &str) -> Option<usize> {
     let lower = name.to_ascii_lowercase();
     let at = match lower.strip_suffix(PAGE) {
