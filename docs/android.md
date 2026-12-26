@@ -36,9 +36,9 @@ On the machine that builds:
 - The Android SDK (`ANDROID_HOME`) with `platforms;android-36`, a recent
   `build-tools` (for `zipalign` and `apksigner`) and `platform-tools` (`adb`).
 - The Android NDK (`NDK_HOME`), r27 or newer.
-- The Rust target: `rustup target add aarch64-linux-android` (add
-  `armv7-linux-androideabi`, `i686-linux-android` and `x86_64-linux-android` for
-  an emulator or an older device).
+- The Rust targets `aarch64-linux-android` and, for an emulator, `x86_64-linux-android`: rustup installs
+  them on first use in-tree (`rust-toolchain.toml`). For an older device, in the checkout:
+  `rustup target add armv7-linux-androideabi`.
 - `bun install` at the repository root.
 
 ## The Android project

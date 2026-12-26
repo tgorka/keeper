@@ -22,7 +22,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci-rust.sh
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -94,9 +94,7 @@ jobs:
         with:
           path: ~/Library/Caches/org.swift.swiftpm
           key: swiftpm-${{ runner.os }}-${{ hashFiles('tools/fluidaudio-rs/Package.resolved') }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -142,7 +140,7 @@ jobs:
           # These dependencies come from Ubuntu. Ignore unrelated vendor feeds on the runner.
           sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -190,9 +188,7 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -235,7 +231,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -272,9 +268,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -302,9 +296,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -362,7 +354,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci-rust.sh
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
@@ -393,7 +385,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/ci-rust.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri

@@ -39,7 +39,7 @@ See [docs/](docs/) and the BMAD planning artifacts in
 
 ## Development
 
-Prerequisites: [Rust](https://rustup.rs) (stable), [Bun](https://bun.sh), Xcode CLT.
+Prerequisites: [Rust](https://rustup.rs) (rustup fetches the version `rust-toolchain.toml` names), [Bun](https://bun.sh), Xcode CLT.
 
 ```sh
 bun install          # installs deps + git hooks (lefthook)
