@@ -292,7 +292,8 @@ impl LocalStore {
 
     /// Run `write` unless the domain was left, or was since there were `departures`. Leaving, of
     /// this process or of another, waits for its end, and so does every other writer of this
-    /// store: it is for a file or two. `None`: it did not run.
+    /// store: it is for a file or two. `write` itself never asks this store, which it has locked.
+    /// `None`: it did not run.
     pub(crate) fn while_held<T>(
         &self,
         departures_then: i64,

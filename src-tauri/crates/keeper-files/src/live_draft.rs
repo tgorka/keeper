@@ -21,7 +21,7 @@
 //! domain's other files state when the person leaves the domain.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,8 @@ const WORDS: &str = "words";
 pub(crate) struct LiveDrafts {
     dir: PathBuf,
     store: Arc<LocalStore>,
-    membership: Membership,
+    /// `None`: the domain is held again, and since when could not be asked yet.
+    membership: Arc<Mutex<Option<Membership>>>,
 }
 
 impl LiveDrafts {
@@ -143,21 +144,32 @@ impl LiveDrafts {
         Self {
             dir: dir_of(layout),
             store: Arc::clone(store),
-            membership,
+            membership: Arc::new(Mutex::new(Some(membership))),
         }
+    }
+
+    /// Asked again each time until it is known. `None`: the store cannot be asked now.
+    fn membership(&self) -> Option<Membership> {
+        let mut known = self
+            .membership
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if known.is_none() {
+            *known = Membership::now(&self.store).ok();
+        }
+        known.clone()
     }
 
     /// The person left the domain since this began, here or in another process: nothing of it is
     /// written any more. A store that cannot be read says nothing of the kind.
     pub(crate) fn left(&self) -> bool {
-        matches!(self.membership.write(|| ()), Ok(None))
+        self.membership()
+            .is_some_and(|membership| matches!(membership.write(|| ()), Ok(None)))
     }
 
     /// The domain is held again, and what is open in it goes on.
     pub(crate) fn held_again(&mut self) {
-        if let Ok(membership) = Membership::now(&self.store) {
-            self.membership = membership;
-        }
+        self.membership = Arc::new(Mutex::new(Membership::now(&self.store).ok()));
     }
 
     /// An entry id comes from the server, so it is no part of a path.
@@ -269,16 +281,16 @@ impl LiveDrafts {
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
-        match self
-            .membership
-            .write(|| write_whole(&self.dir, path, bytes))
-        {
-            Ok(Some(written)) => written,
-            Ok(None) => Err(FilesError::Storage(
+        let written = self
+            .membership()
+            .map(|membership| membership.write(|| write_whole(&self.dir, path, bytes)));
+        match written {
+            Some(Ok(Some(written))) => written,
+            Some(Ok(None)) => Err(FilesError::Storage(
                 "live draft: the domain was left".into(),
             )),
             // Nobody can say that it was left: the words are not given up for that.
-            Err(_) => write_whole(&self.dir, path, bytes),
+            Some(Err(_)) | None => write_whole(&self.dir, path, bytes),
         }
     }
 
@@ -520,6 +532,41 @@ mod tests {
         drafts.held_again();
         drafts.save(&place, &draft("e")).expect("saved");
         assert!(any_kept(&layout));
+    }
+
+    /// The domain is held again while its store cannot be asked since when: that is asked again, and
+    /// an open file has its drafts.
+    #[test]
+    fn a_domain_held_again_is_asked_for_until_it_is_known() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let mut drafts = drafts_of(&layout);
+        let place = drafts.free_place("e", "ana").expect("free");
+        let at = "https://hq.example/";
+        crate::local::leave(&layout, at, "alpha").expect("left");
+        crate::local::clear_left(&layout, at, "alpha").expect("cleared");
+        let store = rusqlite::Connection::open(&layout.local_db).expect("the store");
+        let rename = |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            store.execute_batch(&sql).expect("renamed");
+        };
+        rename("meta", "away");
+        drafts.held_again();
+        // Nobody can say anything: the words are kept.
+        drafts.save(&place, &draft("e")).expect("saved");
+        rename("away", "meta");
+        drafts.save(&place, &draft("e")).expect("saved");
+        assert!(!drafts.left());
+        // And now it is known: the next leaving is one.
+        crate::local::leave(&layout, at, "alpha").expect("left");
+        assert!(drafts.left() && drafts.save(&place, &draft("e")).is_err());
+        // Held again while the store can be asked: leaving and joining again before any write
+        // still ends it.
+        crate::local::clear_left(&layout, at, "alpha").expect("cleared");
+        drafts.held_again();
+        crate::local::leave(&layout, at, "alpha").expect("left again");
+        crate::local::clear_left(&layout, at, "alpha").expect("cleared again");
+        assert!(drafts.left() && drafts.save(&place, &draft("e")).is_err());
     }
 
     #[test]

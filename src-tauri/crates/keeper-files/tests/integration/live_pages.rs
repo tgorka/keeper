@@ -1626,6 +1626,21 @@ impl Minutes {
         (self.now - self.began) / 1_000
     }
 
+    /// Everybody who is connected has heard of the server's last save. However long that takes on a
+    /// busy machine, before it nobody can know that somebody saved.
+    fn the_save_is_here(&self, people: &mut [&mut LiveSession]) {
+        let state = self.server.state.lock().expect("server");
+        let base = state.live.get(PAGE).expect("open").base_revision.clone();
+        drop(state);
+        until("everybody has the save", || {
+            people.iter_mut().all(|person| {
+                person.source().replica.sync_now();
+                person.source().replica.state().link != LinkState::Connected
+                    || person.sync_from_replica(self.now).base_revision == base
+            })
+        });
+    }
+
     /// `seconds` go by, `each` second something may be done: when one of `people` is told that
     /// nobody can save, in seconds since the beginning, for each of them the first time.
     fn pass(
@@ -1651,16 +1666,7 @@ impl Minutes {
             if self.saves && self.at() % 30 == 0 {
                 let (saved, _) = self.server.sweep();
                 if !saved.is_empty() {
-                    let state = self.server.state.lock().expect("server");
-                    let base = state.live.get(PAGE).expect("open").base_revision.clone();
-                    drop(state);
-                    until("everybody has the save", || {
-                        people.iter_mut().all(|person| {
-                            person.source().replica.sync_now();
-                            person.source().replica.state().link != LinkState::Connected
-                                || person.sync_from_replica(self.now).base_revision == base
-                        })
-                    });
+                    self.the_save_is_here(people);
                 }
             }
             for (person, warned) in people.iter_mut().zip(&mut warned) {
@@ -1754,6 +1760,7 @@ fn a_true_warning(whole: &str) {
         let told = minutes.pass(100, &mut [&mut a, &mut b], |_, _| {});
         assert!(told.iter().all(Option::is_some), "{told:?}");
         assert!(b.checkpoint().expect("saves").checkpointed);
+        minutes.the_save_is_here(&mut [&mut a, &mut b]);
         assert_eq!(
             minutes.pass(20, &mut [&mut a, &mut b], |_, _| {}),
             [None, None]
@@ -5182,4 +5189,59 @@ fn a_draft_without_a_document_has_its_text() {
         "text {:?}, no saved words",
         text(&page)
     );
+}
+
+/// Nobody can say what became of a copy, each time it is asked: what waits behind it goes up all the
+/// same, the rest of the round is done, and the copy is asked again under its own request.
+#[test]
+fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
+    let drive = Drive::new();
+    an_old_draft_becomes_a_copy(&drive, "FIRST");
+    let copy = drive.files.pending().expect("queue").remove(0);
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("ordinary.txt");
+    std::fs::write(&local, "a save of theirs").expect("written");
+    let target = Target::Path {
+        drive: DRIVE.into(),
+        path: "ordinary.txt".into(),
+    };
+    offline.put(&local, &target, &mut |_| {}).expect("queued");
+    let (failing, hits, request) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+        copy.request_id.clone(),
+    );
+    let (fails, seen) = (Arc::clone(&failing), Arc::clone(&hits));
+    drive.replica.listen(move |sql, params| {
+        let its = sql.contains("files_receipts")
+            && params
+                .iter()
+                .any(|one| one.as_str().is_some_and(|id| id.contains(&request)));
+        if its && fails.load(Ordering::SeqCst) {
+            seen.fetch_add(1, Ordering::SeqCst);
+            return Err(ReplicaError::Client(
+                "no answer that can be read".to_owned(),
+            ));
+        }
+        Ok(())
+    });
+    for _ in 0..2 {
+        drive.files.on_round().expect("the round goes on");
+        let waiting = drive.files.pending().expect("queue");
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].request_id, copy.request_id);
+        assert!(waiting[0].refused.is_none());
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 2);
+    let there = |name: &str| {
+        let entries = drive.world.server.entries();
+        entries.iter().any(|entry| entry.name == name)
+    };
+    assert!(there("ordinary.txt"));
+    failing.store(false, Ordering::SeqCst);
+    drive.files.on_round().expect("round");
+    assert!(drive.files.pending().expect("queue").is_empty());
+    assert_eq!(drive.copies().len(), 1);
 }

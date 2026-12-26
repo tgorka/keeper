@@ -135,8 +135,9 @@ pub struct PutReport {
     pub parts_sent: u32,
     /// Parts the store already held (a continued upload).
     pub parts_skipped: u32,
-    /// It waits for its file's mark to go ([`crate::editor`]), not for the
-    /// server: whatever waits behind it need not.
+    /// It waits for its file's mark to go ([`crate::editor`]), or it is a
+    /// conflict copy nobody could say anything of, and not for the server:
+    /// whatever waits behind it need not.
     pub held: bool,
     /// The revision at which the file holds exactly these bytes, once the
     /// server accepted them.
@@ -201,6 +202,22 @@ impl PendingOp {
             },
             (op, _) => op,
         }
+    }
+}
+
+/// What is told of a copy that failed without a word on what became of it.
+fn waits(pending: &Pending) -> PutReport {
+    PutReport {
+        request_id: pending.request_id.clone(),
+        entry_id: pending.entry_id().to_owned(),
+        content_id: pending.content_id.clone(),
+        size: pending.size,
+        outcome: PutOutcome::Queued,
+        bytes_sent: 0,
+        parts_sent: 0,
+        parts_skipped: 0,
+        held: true,
+        revision: None,
     }
 }
 
@@ -628,8 +645,22 @@ impl Files {
 
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
+        // This device's own trouble, told once everybody had their turn.
+        let mut trouble = None;
         for pending in self.queue.load()? {
-            let report = self.commit(pending, false, Relies::Nothing)?;
+            // A copy the person never asked for holds up nobody's saves, however long it fails: it
+            // stays as it is, under its request, and is asked again by the next flush.
+            let copy = pending.conflict_of.is_some().then(|| waits(&pending));
+            let report = match (self.commit(pending, false, Relies::Nothing), copy) {
+                (Err(error), Some(waits)) => {
+                    tracing::warn!(%error, "files: a conflict copy waits, and is asked again");
+                    if matches!(error, FilesError::Storage(_)) {
+                        trouble.get_or_insert(error);
+                    }
+                    waits
+                }
+                (report, _) => report?,
+            };
             self.record_accepted(&report)?;
             let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
@@ -637,7 +668,7 @@ impl Files {
                 break;
             }
         }
-        Ok(reports)
+        trouble.map_or(Ok(reports), Err)
     }
 
     /// Claim the single background flush slot for this domain without blocking.
