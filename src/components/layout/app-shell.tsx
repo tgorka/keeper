@@ -12,6 +12,7 @@ import { readCookies } from "@/components/ui/cookie-writer";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SystemHints, TooltipProvider } from "@/components/ui/tooltip";
 import { useAccountStatuses } from "@/hooks/use-account-statuses";
+import { useAgentNeed } from "@/hooks/use-agent-need";
 import { useApprovalShortcut } from "@/hooks/use-approval-shortcut";
 import { useBridgeHealthSubscription } from "@/hooks/use-bridge-health";
 import { useBridgesShortcut } from "@/hooks/use-bridges-shortcut";
@@ -164,6 +165,8 @@ export function AppShell() {
   usePinnedCompanionSync(!phone);
   // This window is the one the companion's own client can stand in, where the shell can lay it (D-120).
   useCompanionInsideHere();
+  // A press on the notice that an agent needs the person opens its conversation.
+  useAgentNeed(!phone);
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).
