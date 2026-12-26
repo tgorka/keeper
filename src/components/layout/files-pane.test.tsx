@@ -138,7 +138,7 @@ describe("FilesPane — the tree is a column", () => {
 });
 
 describe("FilesPane — dynamic room width", () => {
-  function roomWith(need: ReturnType<typeof vi.fn>): Room {
+  function roomWith(need: (px: number) => void): Room {
     return {
       width: 648,
       height: 500,
@@ -155,7 +155,7 @@ describe("FilesPane — dynamic room width", () => {
   }
 
   it("asks room.need(220 + 280 * openPanels) for 2+ open panels and 0 for 0–1 panels", () => {
-    const need = vi.fn();
+    const need = vi.fn<(px: number) => void>();
     render(
       <RoomContext value={roomWith(need)}>
         <FilesPane />

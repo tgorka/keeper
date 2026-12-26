@@ -173,7 +173,7 @@ describe("in the window, as it always was", () => {
 });
 
 describe("in a room over the river", () => {
-  function roomWith(width: number, need: ReturnType<typeof vi.fn>): Room {
+  function roomWith(width: number, need: (px: number) => void): Room {
     return {
       width,
       height: 500,
@@ -190,7 +190,7 @@ describe("in a room over the river", () => {
   }
 
   it("asks 0 for 1 panel, 840 for 2+ panels, and 1136 when the agent dock is unfolded", () => {
-    const need = vi.fn();
+    const need = vi.fn<(px: number) => void>();
     render(
       <PaneWidthContext value={648}>
         <RoomContext value={roomWith(648, need)}>

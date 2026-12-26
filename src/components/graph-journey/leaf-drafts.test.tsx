@@ -446,21 +446,10 @@ describe("unsaved file drafts survive view switches, second files, and external 
   it("records the resolved locator entryId on openLeaf so Files can match synchronously on Linux and macOS", async () => {
     const fileA = {
       id: "f-2026-0",
-      title: "Harbor walk",
       kind: "Resource" as const,
-      lifecycle: "active" as const,
-      description: null,
-      description_generated: false,
-      title_generated: false,
-      child_count: null,
-      tags: [],
-      priority: null,
-      date: null,
-      created_at: null,
-      updated_at: null,
-      module: null,
-      stands_for: null,
-      outside: null,
+      title: "Harbor walk",
+      priority: "normal" as const,
+      link: `keeper://d/${RIVER_DOMAIN.domain}/node/f-2026-0`,
     };
     const drive = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, drive: "harbor" };
     leafDraftsStore.getState().setOpenLeaf({
@@ -469,10 +458,8 @@ describe("unsaved file drafts survive view switches, second files, and external 
       path: [],
     });
 
-    const client = createCoreClient(riverTransport());
     render(
       <LeafViewer
-        client={client}
         domain={drive}
         node={fileA}
         path={[]}

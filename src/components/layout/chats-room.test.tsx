@@ -112,7 +112,7 @@ function makeRoom(width: number): Room {
   };
 }
 
-const go = (view: PrimaryView) => act(() => primaryViewStore.getState().setView(view));
+const go = (view: string) => act(() => primaryViewStore.getState().setView(view as PrimaryView));
 
 beforeEach(() => {
   Object.assign(map, { mounts: 0, room: null });
