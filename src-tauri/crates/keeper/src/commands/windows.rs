@@ -58,6 +58,7 @@ command_domain! {
         source_ipc::source_open,
         source_ipc::source_ask_again,
         wet_ink_ipc::wet_ink,
+        page_ipc::choices_keep,
     ],
     desktop: [
         quitting::window_relaunch,
