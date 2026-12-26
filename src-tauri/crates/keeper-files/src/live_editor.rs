@@ -4682,7 +4682,7 @@ mod tests {
             }
         };
         let (_lost, second, third) = (put(5, "A"), put(6, "B"), put(0, "C"));
-        assert!(served.with(&[second.clone()]).is_none());
+        assert!(served.with(std::slice::from_ref(&second)).is_none());
         let (_, sent) = served.under(&[second, third]).expect("texts all the same");
         let texts: Vec<_> = sent.iter().map(|sent| sent.text.as_str()).collect();
         // The third leans on nothing that is missing.
