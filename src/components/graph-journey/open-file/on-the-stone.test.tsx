@@ -458,6 +458,57 @@ describe("an answer over an open file", () => {
   });
 });
 
+describe("the focus, once the answer over an open file goes", () => {
+  const ask = async () => {
+    const bar = screen.getByRole("searchbox");
+    act(() => bar.focus());
+    fireEvent.change(bar, { target: { value: "Winter" } });
+    const row = () => document.querySelector<HTMLElement>("[data-search-answer] [data-row]");
+    await waitFor(() => expect(row()).toBeTruthy());
+    return { bar, row: row() as HTMLElement };
+  };
+  const pressEscape = () =>
+    act(() => void fireEvent.keyDown(document.activeElement as Element, { key: "Escape" }));
+  const isBack = () => waitFor(() => expect(box()).not.toHaveAttribute("inert"));
+
+  it("is where it was in the file, out of the answer by Escape", async () => {
+    await atYear();
+    await open();
+    const text = box()?.querySelector<HTMLElement>(".cm-content") as HTMLElement;
+    act(() => text.focus());
+    const { row } = await ask();
+    act(() => row.focus());
+    for (let n = 0; n < 3 && box()?.hasAttribute("inert"); n++) pressEscape();
+    await isBack();
+    await waitFor(() => expect(document.activeElement).toBe(text));
+  });
+
+  it("is where it was in the file, out of the emptied bar by Escape", async () => {
+    await atYear();
+    await open();
+    const text = box()?.querySelector<HTMLElement>(".cm-content") as HTMLElement;
+    act(() => text.focus());
+    await ask();
+    fireEvent.click(document.querySelector('[aria-label="Clear search"]') as Element);
+    pressEscape();
+    await isBack();
+    await waitFor(() => expect(document.activeElement).toBe(text));
+  });
+
+  it("stays with what took it meanwhile", async () => {
+    await atYear();
+    await open();
+    const { row } = await ask();
+    act(() => row.focus());
+    const options = screen.getByRole("button", { name: /options/i });
+    for (let n = 0; n < 3 && box()?.hasAttribute("inert"); n++) pressEscape();
+    act(() => options.focus());
+    await isBack();
+    await settle();
+    expect(document.activeElement).toBe(options);
+  });
+});
+
 describe("the conversation beside an open file", () => {
   /** Stands for the panel the shell brings: what is put into it lands at once. */
   function Panel({ subject, draft }: RiverTalkProps) {
