@@ -1026,7 +1026,8 @@ def told(world):
     world.tap(world.one("[data-slot=companion-shrink]"))
     wait("the same place on the map", lambda: world.text(".place-stone-title") == "Companion")
     same(world.views(), "River", "and nowhere else")
-    world.go("Companion")
+    # Its name in the menu says how many wait.
+    world.tap(world.one("[data-slot=companion-entry]"))
     world.state("ready", threadId=shed)
     world.shown_now("back again")
 

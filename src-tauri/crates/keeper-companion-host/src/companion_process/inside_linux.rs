@@ -953,6 +953,11 @@ impl Ground {
     fn is_there(self: &Rc<Self>, page: &WebView) {
         let comes = !self.leaving.get() && self.view().as_ref() == Some(page);
         if comes && self.renewing.replace(false) {
+            if !self.inside.get() {
+                // Its window came up before it did: what is typed or held since
+                // then was not meant for it.
+                self.keys.borrow_mut().brought_up(Instant::now());
+            }
             // It may stand elsewhere again by now.
             self.settle();
         }
