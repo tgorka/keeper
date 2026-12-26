@@ -26,4 +26,9 @@ brokerHost: string | null,
  * API hosts of each GitHub source the descriptor adds, in the switcher's
  * order, once each. The account's own forge is `repo_host`.
  */
-forgeHosts: Array<string>, };
+forgeHosts: Array<string>, 
+/**
+ * The agents server the link names and Continue would set: only while
+ * this device has none.
+ */
+agentsServer?: string, };

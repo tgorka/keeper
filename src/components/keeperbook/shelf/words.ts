@@ -7,6 +7,10 @@ import type { PageSaveState } from "@/lib/keeperbook/types";
 export const NO_PAGES = "No pages yet. Choose New page to start writing.";
 export const NO_NOTES_FOUND = "No notes found.";
 export const NO_DRIVE = "Choose a drive to start writing.";
+/** No drive can come before this device knows the server they lie on. */
+export const NO_SERVER =
+  "No server is set on this device. Your drives come from your agents server: enter its address to start writing.";
+export const SET_SERVER = "Set the server";
 export const NOTE_NOT_HERE = "This note isn’t on this device yet.";
 export const PAGE_NOT_HERE = "Not on this device yet";
 export const NAME_MISSING = "Enter a name.";

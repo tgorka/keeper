@@ -8,6 +8,7 @@ import { createShelf } from "@/lib/keeperbook/session";
 import type { OrdinaryNote, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { ensureNotesVaultsHydrated, notesVaultsStore } from "@/lib/stores/notes-vaults";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { FILE_HAS_NO_NOTE_SENTENCE, openNoteForFile } from "@/lib/vault-link";
 import { keepSending } from "./keep-sending";
 import { placeOfEntry } from "./place-of-entry";
@@ -27,6 +28,12 @@ export const openShelfPage = (page: PageEntry): void =>
 /** Where the drives of this device are, and what is missing for one. */
 export const chooseDrive = (): void => {
   goToView("sync");
+};
+
+/** Where this device is told its agents server. */
+export const setServer = (): void => {
+  settingsUiStore.getState().revealSection("agents-server");
+  goToView("settings");
 };
 
 /** The note in keeper's own editor, in the vault that is this part of the drive. */

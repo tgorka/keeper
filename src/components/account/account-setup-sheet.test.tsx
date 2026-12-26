@@ -9,6 +9,7 @@ vi.mock("@/lib/ipc/client", () => ({
 
 import {
   AccountSetupSheet,
+  SETUP_AGENTS_SERVER_LABEL,
   SETUP_BROKER_LABEL,
   SETUP_CANCEL_SIGN_IN_LABEL,
   SETUP_CONTINUE_LABEL,
@@ -117,6 +118,21 @@ describe("AccountSetupSheet", () => {
     open("keeper://setup?b");
     await screen.findByText("git.acme.dev");
     expect(screen.queryByText(SETUP_BROKER_LABEL)).not.toBeInTheDocument();
+  });
+
+  it("names the agents server the link would set, before Continue, and only then", async () => {
+    mockResolve.mockResolvedValue(setupVm({ agentsServer: "https://agents.acme.dev" }));
+    const { unmount } = render(<AccountSetupSheet />);
+    act(() => accountStore.getState().openSetup("keeper://setup?a"));
+    expect(await screen.findByText("https://agents.acme.dev")).toBeInTheDocument();
+    expect(screen.getByText(SETUP_AGENTS_SERVER_LABEL)).toBeInTheDocument();
+    unmount();
+    act(() => accountStore.getState().closeSetup());
+
+    mockResolve.mockResolvedValue(setupVm());
+    open("keeper://setup?b");
+    await screen.findByText("git.acme.dev");
+    expect(screen.queryByText(SETUP_AGENTS_SERVER_LABEL)).not.toBeInTheDocument();
   });
 
   it("lists every other host a repository token would go to, one per line, before Continue", async () => {

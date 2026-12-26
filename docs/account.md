@@ -320,6 +320,10 @@ confirmation.
    the link starts it.
 2. **An inline link, for operators without hosting:** `keeper://setup?d=<base64url(JSON)>`.
    The whole descriptor travels in the link.
+
+   Either link may also say `&agents=<url-encoded URL>`: the agents server your settings and
+   drives lie on. The link a device makes (*Adding a device or a person*) says it when that
+   device knows one. A keeper from before 0.14.5 reads past it.
 3. **A paste or a scan.** Paste either link, or a bare `https://…json` URL, into the setup
    field, or choose *Scan a QR code* beside it and hold the code up to the camera. The field
    is in three places, and they behave the same: Settings › Account, the first-run step
@@ -341,7 +345,11 @@ confirmation.
 keeper then shows **one confirmation sheet**:
 - the account's name;
 - **the sign-in host and the repository host**, in full;
-- this device's name, which you can edit until the device is registered, and its class.
+- **the agents server**, when the link names one and this device has none: *Continue* sets it,
+  and nothing sets it over one you already use;
+- this device's name, which you can edit until the device is registered, and its class. A name
+  you type here is **This device's name** from then on, everywhere; the one offered is only a
+  file name in the repository.
 - with a `[github_broker]`, the line **Gets GitHub access from `<host>`**, and with
   repository sources, every host that will receive a repository token, so you see where
   your tokens can go before you continue.
@@ -390,6 +398,12 @@ still scans with the mark covering its centre; a link too long for level H gets 
 code instead. The descriptor is the same for everyone. A new person scans it, signs in as
 themselves, and keeper creates **their** directory from the template. A new device of yours
 scans it, and keeper registers the device in your directory.
+
+The link carries the address of the agents server this device uses, because a new device can
+learn it nowhere else: since your settings moved into your domain on that server, `agents.server_url`
+is one of the settings a device reads only once it is connected there. Without the address (a bare
+`https://…json` URL, or a link from an older keeper), Settings › Account says that the device does
+not know its agents server, never *Up to date*, and Keeperbook's shelf leads to where it is set.
 
 The link carries no secret (see *Security notes*). Sharing it grants nothing: access is
 decided by the identity provider's sign-in and the forge's permissions.
@@ -653,8 +667,9 @@ Settings › Account shows *keeper 0.8.33* beside each device that records one.
 - **The name.** Settings › Account & device › **This device's name** uses the local override,
   or the system name when none is set. The account record uses its slug (lower-cased
   `[a-z0-9-]`, at most 32 characters); on iOS the system-derived account default is the
-  model plus four characters (`iphone-3f2a`). You can also edit it on the confirmation
-  sheet before the device is first registered.
+  model plus four characters (`iphone-3f2a`). Android's system name is the one you gave the device
+  in Android's settings, else its model: its host name is `localhost` on every device, and never
+  used. You can also edit it on the confirmation sheet before the device is first registered.
 - **A reinstall keeps its name.** A device record written by this version of keeper carries
   `machine`, a fingerprint: the SHA-256 of the operating system's machine id together with
   your sign-in's `sub`. It recognises this machine for you and reveals no hardware id. When

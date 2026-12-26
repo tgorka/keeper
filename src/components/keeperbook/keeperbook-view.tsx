@@ -1,11 +1,12 @@
 /** Keeperbook's view: the shelf, or the page that is open over it. */
+import { useNoServer } from "@/hooks/use-no-server";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { goToRootView } from "@/lib/go-to-view";
 import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { usePaperTheme } from "./page";
 import { PageView } from "./page-view";
 import { KeeperbookShelf } from "./shelf";
-import { chooseDrive, editNote, keeperbookShelf, openShelfPage } from "./shelf-host";
+import { chooseDrive, editNote, keeperbookShelf, openShelfPage, setServer } from "./shelf-host";
 import { useSystemBack } from "./use-system-back";
 
 export default function KeeperbookView() {
@@ -14,6 +15,7 @@ export default function KeeperbookView() {
   const { phone } = useShellLayout();
   useSystemBack(phone);
   const { toggle } = usePaperTheme();
+  const noServer = useNoServer();
   if (page !== null) {
     return (
       <PageView
@@ -32,6 +34,7 @@ export default function KeeperbookView() {
       onTheme={toggle}
       onEditNote={editNote}
       onChooseDrive={chooseDrive}
+      onSetServer={noServer ? setServer : null}
     />
   );
 }

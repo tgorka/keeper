@@ -19,6 +19,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use keeper_ports::server::ServerUrl;
+
 use super::AccountError;
 use crate::config::{LayerFault, LayerFaultKind, LayerTier};
 use crate::error::CoreError;
@@ -1058,6 +1060,9 @@ pub enum SetupInput {
     Inline(AccountDescriptor),
 }
 
+/// The setup link's word for the agents server's address.
+const AGENTS: &str = "agents";
+
 const NOT_A_SETUP_LINK: &str =
     "That is not a keeper setup link. Paste a keeper://setup link or an https:// address.";
 
@@ -1101,6 +1106,19 @@ pub fn parse_setup_input(text: &str) -> Result<SetupInput, DescriptorError> {
     }
 }
 
+/// The agents server's address a setup link carries beside the descriptor
+/// ([`setup_link`]): a new device's settings and drives lie on that server, so
+/// it can fetch none of them, this address included, before it knows it.
+/// `None` for any other input, and for an address keeper would not contact.
+pub fn setup_agents_server(text: &str) -> Option<ServerUrl> {
+    let url = url::Url::parse(text.trim()).ok()?;
+    if url.scheme() != "keeper" || url.host_str() != Some("setup") {
+        return None;
+    }
+    let (_, address) = url.query_pairs().find(|(key, _)| key == AGENTS)?;
+    ServerUrl::parse(&address).ok().flatten()
+}
+
 fn https_only(url: url::Url) -> Result<url::Url, DescriptorError> {
     if url.scheme() != "https" || url.host().is_none() {
         return Err(DescriptorError::new(
@@ -1126,8 +1144,14 @@ fn decode_inline(encoded: &str) -> Result<AccountDescriptor, DescriptorError> {
 }
 
 /// The link another device or person opens: `descriptor=` when keeper knows
-/// where the descriptor is served, else the whole descriptor inline.
-pub fn setup_link(d: &AccountDescriptor, source: Option<&url::Url>) -> String {
+/// where the descriptor is served, else the whole descriptor inline; and the
+/// agents server this device uses, if any. A keeper from before 0.14.5 reads
+/// past that one.
+pub fn setup_link(
+    d: &AccountDescriptor,
+    source: Option<&url::Url>,
+    agents: Option<&ServerUrl>,
+) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     match source {
         Some(source) => query.append_pair("descriptor", source.as_str()),
@@ -1137,6 +1161,9 @@ pub fn setup_link(d: &AccountDescriptor, source: Option<&url::Url>) -> String {
             &URL_SAFE_NO_PAD.encode(serde_json::to_vec(d).unwrap_or_default()),
         ),
     };
+    if let Some(agents) = agents {
+        query.append_pair(AGENTS, agents.as_str());
+    }
     format!("keeper://setup?{}", query.finish())
 }
 
@@ -1862,7 +1889,7 @@ mod tests {
     #[test]
     fn setup_links_round_trip_both_forms() {
         let d = parse_json(FORGE).expect("spec example A");
-        let inline = setup_link(&d, None);
+        let inline = setup_link(&d, None, None);
         assert!(inline.starts_with("keeper://setup?d="));
         assert_eq!(
             parse_setup_input(&inline).expect("inline"),
@@ -1871,7 +1898,7 @@ mod tests {
 
         let source = url::Url::parse("https://id.acme.dev/.well-known/keeper-account.json?v=1&x=2")
             .expect("url");
-        let linked = setup_link(&d, Some(&source));
+        let linked = setup_link(&d, Some(&source), None);
         assert_eq!(
             parse_setup_input(&linked).expect("linked"),
             SetupInput::Url(source.clone())
@@ -1880,6 +1907,32 @@ mod tests {
             parse_setup_input(&format!("  {source}\n")).expect("bare"),
             SetupInput::Url(source)
         );
+    }
+
+    #[test]
+    fn a_setup_link_brings_the_agents_server_and_reads_as_before_without_it() {
+        let d = parse_json(FORGE).expect("spec example A");
+        let source = url::Url::parse("https://id.acme.dev/keeper-account.json").expect("url");
+        let agents = ServerUrl::parse("https://agents.acme.dev:8443/hq/")
+            .expect("parses")
+            .expect("an address");
+        for source in [None, Some(&source)] {
+            let link = setup_link(&d, source, Some(&agents));
+            assert_eq!(setup_agents_server(&link), Some(agents.clone()), "{link}");
+            let without = setup_link(&d, source, None);
+            assert_eq!(setup_agents_server(&without), None, "{without}");
+            assert_eq!(parse_setup_input(&link), parse_setup_input(&without));
+        }
+        for none in [
+            "https://id.acme.dev/a.json?agents=https%3A%2F%2Fx.dev",
+            "keeper://setup?d=e30&agents=",
+            "keeper://setup?d=e30&agents=ftp%3A%2F%2Fx.dev",
+            "keeper://setup?d=e30&agents=https%3A%2F%2Fme%3Apw%40x.dev",
+            "keeper://agents/pair?agents=https%3A%2F%2Fx.dev",
+            "not a link",
+        ] {
+            assert_eq!(setup_agents_server(none), None, "{none}");
+        }
     }
 
     #[test]

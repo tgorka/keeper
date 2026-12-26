@@ -109,7 +109,7 @@ struct Inner {
     last_attempt_ms: Option<i64>,
     /// Setups resolved but not yet confirmed, by `setup_id`. Nothing is
     /// written before the person presses Continue.
-    setups: HashMap<String, (AccountDescriptor, Option<url::Url>)>,
+    setups: HashMap<String, Setup>,
     /// Model providers and Matrix accounts the person uses on other devices
     /// and not on this one, from the last sync that read them.
     offers: AccountOffersVm,
@@ -127,6 +127,20 @@ struct Inner {
     /// This device moved its settings into the person's domain (121.2):
     /// the domain, and the devices still on the repository.
     moved: Option<keeper_core::org_account::state::MovedFacts>,
+    /// This device knows no agents server ([`has_server`]), so nothing of the
+    /// person's can come to it.
+    needs_server: bool,
+}
+
+/// A setup resolved and not yet confirmed.
+struct Setup {
+    d: AccountDescriptor,
+    /// Where the descriptor was read, if it did not lie in the link.
+    source: Option<url::Url>,
+    /// The agents server of the link, for a device that has none.
+    agents: Option<keeper_ports::server::ServerUrl>,
+    /// The device's name as the sheet showed it first.
+    offered_name: String,
 }
 
 #[derive(Default)]
@@ -423,9 +437,15 @@ fn system_host() -> String {
         .map_or_else(String::new, |device| device.name.clone())
 }
 
+/// What Android calls this device.
+#[cfg(target_os = "android")]
+fn system_host() -> String {
+    crate::android::device_name()
+}
+
 /// What the system calls this device: the short host name; empty when the
 /// OS does not say.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn system_host() -> String {
     let host = keeper_core::config::read_host_label();
     if host == "unknown-host" {
@@ -692,6 +712,7 @@ fn facts(inner: &Inner) -> AccountFacts {
         restore: inner.restore.clone(),
         sign_in_link: inner.sign_in_link.link().cloned(),
         moved: inner.moved.clone(),
+        needs_server: inner.needs_server,
     }
 }
 
@@ -951,6 +972,7 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
             .unwrap_or_else(|| default_device_name(&data_dir));
         apply_clone(inner, &clone_dir(&data_dir, &d.id), &d, &identity, &device);
     }
+    inner.needs_server = !has_server(&data_dir);
     inner.descriptor = Some(d);
     true
 }
@@ -1140,6 +1162,10 @@ pub fn watch_settings(data_dir: Option<PathBuf>) {
         }
         if matches!(key, "agents.server_url" | "agents.view_mode") {
             crate::hq_ipc::reconcile();
+        }
+        if let ("agents.server_url", Some(data_dir)) = (key, data_dir.as_deref()) {
+            let needs_server = !has_server(data_dir);
+            update(|inner| inner.needs_server = needs_server);
         }
         // Story E05 S2 (D-3): the embedded app's `wire/state.db` follows the
         // agents server's settings, for `keeperd`'s next start.
@@ -1598,9 +1624,11 @@ async fn converge(
     // AD-341: the clone as it now stands may carry newer models; bring the
     // hydrated copy up to date beside it, in the background.
     crate::transcribe_ipc::spawn_models_fetch(Arc::clone(&platform));
+    let needs_server = !has_server(&data_dir);
     update(|inner| {
         apply_clone(inner, &clone, &d, &identity, &device);
         inner.last_synced_ms = Some(synced);
+        inner.needs_server = needs_server;
         if registered.is_none() {
             inner.this_device = Some(device.clone());
             inner.wanted_device = None;
@@ -2207,6 +2235,28 @@ pub fn account_unsubscribe(subscription_id: String) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// The name typed over the one the setup's sheet `offered`: it is this
+/// device's from now on. `None` for the offered one, which is a file name of
+/// the account's repository and nobody's choice.
+fn chosen_name(typed: &str, offered: &str) -> Option<String> {
+    let typed = typed.trim();
+    (!typed.is_empty() && typed != offered).then(|| typed.to_owned())
+}
+
+/// The agents server a setup link brings, where this device has none: a link
+/// never takes it to another one.
+fn server_to_set(data_dir: &Path, input: &str) -> Option<keeper_ports::server::ServerUrl> {
+    descriptor::setup_agents_server(input).filter(|_| !has_server(data_dir))
+}
+
+/// Whether this device knows an agents server. An address that does not read
+/// counts as one: nothing is set over it.
+fn has_server(data_dir: &Path) -> bool {
+    registry::get_agents_server_url(data_dir).map_or(true, |stored| {
+        stored.is_some_and(|url| !url.trim().is_empty())
+    })
+}
+
 /// Read a pasted link, a `keeper://setup` link or a bare `https://` URL,
 /// fetch the descriptor when it is a URL, and describe it for the
 /// confirmation sheet. Nothing is written.
@@ -2238,6 +2288,7 @@ pub async fn account_setup_resolve(
         "this device's registered name; the setup offers a new one",
     )
     .is_some();
+    let agents = server_to_set(&data_dir, &input);
     let setup_id = ulid::Ulid::new().to_string();
     let vm = state::setup_vm(
         setup_id.clone(),
@@ -2246,11 +2297,20 @@ pub async fn account_setup_resolve(
         device_name(&data_dir, &d.id),
         device_class(),
         registered,
+        agents.as_ref().map(|server| server.as_str().to_owned()),
     );
     let mut inner = lock(&RUNTIME.inner);
     // One sheet at a time: a second paste replaces the first.
     inner.setups.clear();
-    inner.setups.insert(setup_id, (d, source));
+    inner.setups.insert(
+        setup_id,
+        Setup {
+            d,
+            source,
+            agents,
+            offered_name: vm.device_name.clone(),
+        },
+    );
     Ok(vm)
 }
 
@@ -2264,9 +2324,15 @@ pub async fn account_setup_confirm(
     device_name: String,
 ) -> Result<AccountVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let Some((d, source)) = lock(&RUNTIME.inner).setups.remove(&setup_id) else {
+    let Some(setup) = lock(&RUNTIME.inner).setups.remove(&setup_id) else {
         return Err(refusal("This setup has expired. Paste the link again."));
     };
+    let Setup {
+        d,
+        source,
+        agents,
+        offered_name,
+    } = setup;
     let slug = layout::device_slug(&device_name);
 
     let gate = stop_running().await;
@@ -2339,6 +2405,18 @@ pub async fn account_setup_confirm(
         inner.grant_dead = true;
     });
     drop(gate);
+    // Before the sign-in, by which the agents server takes this device under
+    // its name.
+    if let Some(name) = chosen_name(&device_name, &offered_name) {
+        if let Err(error) = device_name_set(state.clone(), name).await {
+            tracing::warn!(message = %error.message, "account: the name typed at the setup was not taken");
+        }
+    }
+    if let Some(agents) = agents {
+        if let Err(error) = crate::hq_ipc::hq_server_set(agents.as_str().to_owned()).await {
+            tracing::warn!(message = %error.message, "account: the agents server of the setup link was not set");
+        }
+    }
     Ok(Box::pin(sign_in_and_sync(
         Arc::clone(&state.platform),
         Arc::clone(&state.account_flows),
@@ -2698,15 +2776,28 @@ async fn send_log_now(data_dir: &Path) -> log_upload::LogUploadVm {
     }
 }
 
+/// The setup link as this device gives it away: with the agents server it
+/// uses, where the new device's settings lie, that address among them.
+fn shared_link(
+    data_dir: &Path,
+    d: &AccountDescriptor,
+    source: Option<&url::Url>,
+) -> Result<String, CoreError> {
+    let agents = registry::get_agents_server_url(data_dir)?
+        .and_then(|url| keeper_ports::server::ServerUrl::parse(&url).ok().flatten());
+    Ok(descriptor::setup_link(d, source, agents.as_ref()))
+}
+
 /// The setup link for another device or another person, and its QR code with
 /// the keeper mark in the middle.
 #[tauri::command]
-pub fn account_share() -> Result<AccountShareVm, IpcError> {
+pub fn account_share(state: State<'_, AppState>) -> Result<AccountShareVm, IpcError> {
     let (d, source) = egress_inputs();
     let Some(d) = d else {
         return Err(refusal("No account is set up on this device."));
     };
-    let link = descriptor::setup_link(&d, source.as_ref());
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    let link = shared_link(&data_dir, &d, source.as_ref()).map_err(to_ipc_error)?;
     let qr_svg = keeper_oidc::setup_qr::setup_qr_svg(&link);
     Ok(AccountShareVm { link, qr_svg })
 }
@@ -2972,6 +3063,61 @@ mod tests {
         assert_eq!(files.read("/etc/passwd"), None);
         assert_eq!(files.read("tgorka/../../x"), None);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// What a new device could not know before: everything of the person's lies on
+    /// that server, its own address with it.
+    #[test]
+    fn a_new_device_learns_the_agents_server_from_the_link_and_keeps_the_one_it_has() {
+        let (laptop, tablet) = (tempdir("laptop"), tempdir("tablet"));
+        let d = descriptor::parse_json(
+            r#"{ "version": 1, "id": "acme", "name": "Acme",
+                 "auth": { "issuer": "https://id.acme.dev", "client_id": "keeper" },
+                 "config": { "url": "https://git.acme.dev/people/keeper-config.git" } }"#,
+        )
+        .expect("descriptor");
+        let at = |url: &str| {
+            let parsed = keeper_ports::server::ServerUrl::parse(url).expect("parses");
+            parsed.expect("an address")
+        };
+        let without = shared_link(&laptop, &d, None).expect("a link");
+        assert_eq!(server_to_set(&tablet, &without), None);
+
+        let first = at("https://agents.acme.dev");
+        registry::set_agents_server_url(&laptop, Some(&first)).expect("set");
+        let link = shared_link(&laptop, &d, None).expect("a link");
+        assert!(!has_server(&tablet));
+        assert_eq!(server_to_set(&tablet, &link), Some(first.clone()));
+
+        registry::set_agents_server_url(&tablet, Some(&first)).expect("set");
+        assert!(has_server(&tablet));
+        registry::set_agents_server_url(&laptop, Some(&at("https://other.acme.dev"))).expect("set");
+        let other = shared_link(&laptop, &d, None).expect("a link");
+        assert_eq!(server_to_set(&tablet, &other), None, "it has one");
+        for dir in [laptop, tablet] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_name_typed_at_the_setup_is_the_devices_and_the_offered_one_is_nobodys_choice() {
+        assert_eq!(
+            chosen_name(" Tab S11 ", "sm-x730-3f2a").as_deref(),
+            Some("Tab S11")
+        );
+        for untouched in ["sm-x730-3f2a", " sm-x730-3f2a ", "", "  "] {
+            assert_eq!(
+                chosen_name(untouched, "sm-x730-3f2a"),
+                None,
+                "{untouched:?}"
+            );
+        }
+    }
+
+    fn tempdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("keeper-{name}-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        dir
     }
 
     #[cfg(unix)]

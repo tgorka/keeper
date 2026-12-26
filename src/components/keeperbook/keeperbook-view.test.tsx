@@ -6,7 +6,13 @@ import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
 import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 
-const shell = vi.hoisted(() => ({ drive: null as unknown, phone: false, writable: true }));
+const shell = vi.hoisted(() => ({
+  drive: null as unknown,
+  phone: false,
+  writable: true,
+  drives: 1,
+  phase: "paired",
+}));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/hooks/use-shell-layout", () => ({
   useShellLayout: () => ({ phone: shell.phone, split: false, tablet: false }),
@@ -18,9 +24,16 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesReadonlyGet: (domain: string, id: string) => reads().get(domain, id),
     filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
     filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
-    filesReadonlyRoots: async () => [
-      { domain: "alpha", drive: "main", write: { writable: shell.writable, reason: null } },
-    ],
+    filesReadonlyRoots: async () =>
+      [{ domain: "alpha", drive: "main", write: { writable: shell.writable, reason: null } }].slice(
+        0,
+        shell.drives,
+      ),
+    hqStatusSubscribe: async (told: (vm: unknown) => void) => {
+      told({ phase: shell.phase, databases: [] });
+      return "s1";
+    },
+    hqStatusUnsubscribe: async () => {},
   };
 });
 // jsdom has no IndexedDB; the store itself is looked at in a browser.
@@ -48,6 +61,8 @@ beforeEach(async () => {
   vi.resetModules();
   shell.phone = false;
   shell.writable = true;
+  shell.drives = 1;
+  shell.phase = "paired";
   drive = new FakeDrive();
   shell.drive = drive;
   for (const at of ["wiki", "wiki/notebooks", WORK]) drive.folders.add(at);
@@ -331,4 +346,14 @@ it("makes none when the right went after it was offered", async () => {
 it("makes nothing of a page that is only shown", async () => {
   expect((await offered("p1", { shown: true })).newPage).toBeNull();
   expect(screen.queryByRole("toolbar", { name: "Writing tools" })).toBeNull();
+});
+
+it("leads a device that knows no server to the place where one is set", async () => {
+  shell.drives = 0;
+  shell.phase = "noServer";
+  const { view } = await show();
+  fireEvent.click(await screen.findByRole("button", { name: "Set the server" }));
+  const { settingsUiStore } = await import("@/lib/stores/settings-ui");
+  expect(settingsUiStore.getState().reveal?.section).toBe("agents-server");
+  expect(view.getState().view).toBe("settings");
 });

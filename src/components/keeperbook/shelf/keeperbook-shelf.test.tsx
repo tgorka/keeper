@@ -198,6 +198,17 @@ describe("what lies on the shelf", () => {
     await sound(container);
   });
 
+  it("leads to the server where this device knows none, as no drive can come", async () => {
+    const [onChooseDrive, onSetServer] = [vi.fn(), vi.fn()];
+    const { container } = await show(new FakeShelf({ drives: [] }), { onChooseDrive, onSetServer });
+    expect(await screen.findByText(/^No server is set on this device\./)).toBeInTheDocument();
+    expect(screen.queryByText("Choose a drive to start writing.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Set the server" }));
+    expect(onSetServer).toHaveBeenCalled();
+    expect(onChooseDrive).not.toHaveBeenCalled();
+    await sound(container);
+  });
+
   it("says that its server is out of reach, but not of a moment without it", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {

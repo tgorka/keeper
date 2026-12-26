@@ -75,9 +75,11 @@ export const SETUP_BROKER_LABEL = "Gets GitHub access from";
  * else's server would show that server here, before anything is written.
  */
 export const SETUP_FORGE_HOSTS_LABEL = "Also sends repository tokens to";
+/** Where the person's settings and drives lie; Continue sets it, where the device has none. */
+export const SETUP_AGENTS_SERVER_LABEL = "Gets your settings and drives from";
 export const SETUP_DEVICE_LABEL = "This device's name";
 export const SETUP_DEVICE_NOTE =
-  "Names this device's files in your settings repository. You can rename it later.";
+  "Your other devices and your agents server see it. You can change it later in Settings.";
 /**
  * The note under a device name the repository already knows (UX-DR119): a
  * reinstall keeps its name (AD-329), and the first sync brings the rest back.
@@ -473,6 +475,12 @@ function SetupFacts({ setup }: { setup: AccountSetupVm }) {
               ))}
             </ul>
           </dd>
+        </>
+      )}
+      {setup.agentsServer !== undefined && (
+        <>
+          <dt className="text-muted-foreground">{SETUP_AGENTS_SERVER_LABEL}</dt>
+          <dd className="break-all font-mono">{setup.agentsServer}</dd>
         </>
       )}
       <dt className="text-muted-foreground">{SETUP_CLASS_LABEL}</dt>

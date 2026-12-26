@@ -535,6 +535,43 @@ fn a_moved_device_receives_another_devices_record_through_its_settings_owner_uni
     assert!(unlinked.records().expect("records").is_empty());
 }
 
+/// A new device, with no clone of a settings repository and nothing of its own: once it
+/// reaches the person's domain, what every device shares comes to it, whichever device wrote
+/// it, and nothing of its emptiness goes back.
+#[test]
+fn a_new_device_with_nothing_of_its_own_takes_everything_every_device_shares() {
+    let shared = [
+        ("agents.server_url", "https://agents.acme.dev"),
+        ("agents.default", "nixie"),
+        ("recording.codec", "hevc"),
+    ];
+    let hub = Hub::checking_settings();
+    let laptop = this("01JMACINSTALL0000000000000", "mac", Some(MACHINE));
+    let (mac, _, mac_replica) = linked(&hub, "mac.1", &laptop);
+    for (key, value) in shared {
+        let wrote = mac.write(&Device::Person, key, Some(value), 1_000);
+        assert!(
+            matches!(wrote, Ok(Written::Committed(_))),
+            "{key}: {wrote:?}"
+        );
+    }
+    mac_replica.sync_now();
+    let before = hub.rows(VALUES);
+
+    let mut tablet = this("01JTABLETINSTALL0000000000", "tablet", None);
+    tablet.class = "tablet".to_owned();
+    let (tablet, device_id, replica) = linked(&hub, "tablet.1", &tablet);
+    let table = Observed::default();
+    let no_clone = tempfile::tempdir().expect("tempdir");
+    move_into(no_clone.path(), &tablet, &table, "tablet", &device_id);
+    moved::sync(&tablet, &table, &Verbatim, ACCOUNT, 2_000).expect("syncs");
+    for (key, value) in shared {
+        assert_eq!(table.get(key).as_deref(), Some(value), "{key}");
+    }
+    replica.sync_now();
+    assert_eq!(hub.rows(VALUES), before, "it wrote nothing over them");
+}
+
 /// The device's table while the person edits `key` again during its
 /// record write: the write reads the old value (the second read of `key`),
 /// and the row holds `edit` from then on.
