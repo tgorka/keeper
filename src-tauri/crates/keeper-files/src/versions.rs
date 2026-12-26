@@ -33,9 +33,9 @@ use crate::editor::Unmarked;
 use crate::live_draft::LiveDrafts;
 #[cfg(feature = "module")]
 use crate::outside::Side;
-use crate::queue::{Pending, PendingOp};
+use crate::queue::{Pending, PendingOp, Queue};
 use crate::tree::Listed;
-use crate::{Fetched, Files, FilesError, Target};
+use crate::{Fetched, Files, FilesError, Layout, Target};
 
 /// The largest file whose copy in the drive's folder follows a restore before
 /// that is answered: 16 MiB, what is read or looked at. A long video is not
@@ -572,21 +572,11 @@ impl Files {
         let entry = self
             .entry(entry_id)?
             .ok_or_else(|| FilesError::NotFound(entry_id.to_owned()))?;
-        let mut waiting = self.queue.load()?.into_iter().filter(|put| !put.landed);
-        if waiting.any(|put| {
-            let (parent_id, name) = put.place();
-            put.entry_id() == entry.id
-                || (parent_id == entry.parent_id
-                    && keeper_files_api::names::fold(name) == entry.name_fold)
-        }) {
+        if waits_in(&self.layout, &entry)? {
             return Ok(true);
         }
         if entry.kind != Kind::File {
             return Ok(false);
-        }
-        #[cfg(feature = "module")]
-        if LiveDrafts::of(&self.layout).load(entry_id).is_some() {
-            return Ok(true);
         }
         let Some(file) = self.in_folder(&entry)?.filter(|file| file.is_file()) else {
             return Ok(false);
@@ -594,6 +584,18 @@ impl Files {
         let past = self.past(entry_id)?;
         Ok(crate::local::content_at(&file)?
             .is_some_and(|content| !past.versions.iter().any(|one| one.content_id == content)))
+    }
+
+    /// Take the mark that its text is its person's own off file `entry_id`, for
+    /// whoever gives it other bytes by its history: before they go, and once
+    /// more when they are there, as [`Files::restore`] does. `false`: nobody can
+    /// tell yet whether it stands.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Marked`]: the mark stays, so the bytes may not go.
+    pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
+        Ok(self.unmark(entry_id)? == Unmarked::Done)
     }
 
     /// Where `entry` lies in its drive's folder on this device; `None` for a
@@ -682,6 +684,26 @@ impl Files {
         }
         Ok(Restored::Restored)
     }
+}
+
+/// Whether a put or a draft of `entry`, or a put for the name it has, waits in
+/// the state `layout` names. It only reads, takes no lock and links nothing, so
+/// it may be asked of a state another keeper runs on.
+///
+/// # Errors
+///
+/// [`FilesError::Storage`] where that cannot be told.
+pub fn waits_in(layout: &Layout, entry: &Entry) -> Result<bool, FilesError> {
+    let waiting = Queue::new(layout.queue_file.clone()).load()?;
+    let put = waiting.iter().filter(|put| !put.landed).any(|put| {
+        let (parent_id, name) = put.place();
+        put.entry_id() == entry.id
+            || (parent_id == entry.parent_id
+                && keeper_files_api::names::fold(name) == entry.name_fold)
+    });
+    #[cfg(feature = "module")]
+    let put = put || LiveDrafts::of(layout).keeps(&entry.id)?;
+    Ok(put)
 }
 
 /// When the content went that `error` refuses as removed; `None` for any other.

@@ -125,6 +125,14 @@ impl LiveDrafts {
         read(&self.path(entry_id)).filter(|draft| draft.entry_id == entry_id)
     }
 
+    /// Whether a draft of `entry_id` is kept, for whoever only looks: nothing is
+    /// opened or taken.
+    pub(crate) fn keeps(&self, entry_id: &str) -> Result<bool, FilesError> {
+        self.path(entry_id)
+            .try_exists()
+            .map_err(|error| FilesError::storage("live drafts", &error))
+    }
+
     /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second
     /// keeper on the same folder, which Linux has where no session bus tells them of each other,
     /// would bring its words home as well. The system lets go of it when the process ends, however
