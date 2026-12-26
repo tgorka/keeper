@@ -31,6 +31,7 @@ import type { DefaultAgentVm } from "./gen/DefaultAgentVm";
 import type { DeletePlanVm } from "./gen/DeletePlanVm";
 import type { DeviceFactsVm } from "./gen/DeviceFactsVm";
 import type { DeviceSourceAnswerVm } from "./gen/DeviceSourceAnswerVm";
+import type { DeviceWarningKind } from "./gen/DeviceWarningKind";
 import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
@@ -7529,6 +7530,14 @@ export async function deviceSourceSync(): Promise<string | null> {
 /** Whether that device is synced by itself: why the switch was not kept, or `null`. */
 export async function deviceSourceAutomatic(on: boolean): Promise<string | null> {
   return await invoke<string | null>("device_source_automatic", { on });
+}
+
+/** The person has seen that device's warning `kind` of `atMs`: why that was not kept, or `null`. */
+export async function deviceSourceSeen(
+  kind: DeviceWarningKind,
+  atMs: number,
+): Promise<string | null> {
+  return await invoke<string | null>("device_source_seen", { kind, atMs });
 }
 
 /**

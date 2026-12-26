@@ -57,3 +57,31 @@ it("rests once it is folded, and unfolds for a change of its room alone", () => 
   act(() => observers[made - 1]());
   expect(folded()).toBe(false);
 });
+
+it("cuts names only once nothing is left to fold, and says the last one whole", () => {
+  const row = { ...PATH[3], id: "f-1", title: "Harbor walk at first light" };
+  const path = (crumbs: GraphRiverNodeVm[]) => (
+    <div>
+      <Breadcrumb path={crumbs} row={row} domain="All drives" onJump={() => {}} />
+    </div>
+  );
+  const nav = () => screen.getByRole("navigation", { name: "Breadcrumb" });
+  room = 1000;
+  const { rerender } = render(path(PATH));
+  // It fits, and is measured at its full length.
+  expect(nav()).not.toHaveAttribute("data-tight");
+  room = 90;
+  act(() => {
+    for (const speaks of [...observers]) speaks();
+  });
+  act(() => {
+    for (const speaks of [...observers]) speaks();
+  });
+  expect(folded()).toBe(true);
+  expect(nav()).toHaveAttribute("data-tight");
+  expect(screen.getByText(row.title)).toHaveAttribute("title", row.title);
+  // Three names have nothing between them.
+  rerender(path(PATH.slice(0, 2)));
+  expect(folded()).toBe(false);
+  expect(nav()).toHaveAttribute("data-tight");
+});

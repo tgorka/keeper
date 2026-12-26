@@ -3205,17 +3205,23 @@ export default function RiverView({
       node: { ...node, id: place.id },
       place,
       path: resolvedPath,
+      row: standing
+        ? (found?.hits.find(({ placed }) => placed?.node.id === node.id)?.id ?? null)
+        : node.id,
       returnTo: fromMap,
       over: answering,
       step: mapRef.current?.querySelector("[data-writing]") != null,
     };
+    // However it was opened, its row is the picked one now, and the way back leads to that. From a file's
+    // connections it leads to them.
+    const linked = selection?.connections != null;
+    // Not over an edit of another one's properties, which stays with its row.
+    const picks = !standing && through === null && !files.holds(node.id);
+    const its = { id: node.id, holder: holder ?? frame.focus, node, path: fromHit };
     const put = () => {
-      if (next.step) {
-        const at = found?.hits.find(({ placed }) => placed?.node.id === node.id);
-        walk.leave(standing ? (at?.id ?? null) : (through ?? node.id));
-        if (!standing && through === null && (selectedRow !== node.id || selection?.connections))
-          setSelection({ id: node.id, holder: holder ?? frame.focus, node, path: fromHit });
-      }
+      if (next.step)
+        walk.leave(standing ? next.row : (through ?? node.id), picks && !linked ? its : undefined);
+      if (picks && (selectedRow !== node.id || linked)) setSelection(its);
       file.open(next);
       fileOpened.current?.(node);
     };

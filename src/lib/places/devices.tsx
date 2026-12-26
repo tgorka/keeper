@@ -15,7 +15,13 @@ import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
 import type { HqSharing } from "@/lib/ipc/gen/HqSharing";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { ago } from "./ago";
-import { deviceSourceSignal, type SourceRead, sourceRows, withSource } from "./device-source";
+import {
+  deviceSourceSignal,
+  type SourceRead,
+  sourceRows,
+  sourceWarnings,
+  withSource,
+} from "./device-source";
 import { type MyDevices, myDevicesSignal, useOwnNodes } from "./devices-signal";
 import { DEVICES_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
@@ -243,15 +249,19 @@ export function devicesVm({
 }: DevicesState): PlaceVm | null {
   const more = others(mine.value);
   if (device === null && at.length === 0 && more.length === 0) return null;
+  const warning = source === null ? undefined : sourceWarnings(source)[0];
   const used = device === null ? "A phone does not tell keeper what it uses." : ageWords(device);
   const place: PlaceVm = {
     ...DEVICES_SIGN,
     folders: stonesOf(at, []),
-    reading: {
-      tone: "quiet",
-      text: device === null ? "Not read here" : figureWords(device),
-      icon: "computer",
-    },
+    reading:
+      warning === undefined
+        ? {
+            tone: "quiet",
+            text: device === null ? "Not read here" : figureWords(device),
+            icon: "computer",
+          }
+        : { tone: "warn", text: warning.first, icon: "warning" },
     face: settings?.face ?? {
       lead: leadWords(device, mine.value),
       acts: settings === null ? [] : [settings.act],

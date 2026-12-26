@@ -47,6 +47,7 @@ import {
   studyFixture,
 } from "../../../dev/proposed-texts-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
+import { NO_SOURCE } from "./device-source";
 import type { NoticeSignals } from "./notices";
 import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
 import { publishedStore, showPlaces } from "./published";
@@ -158,6 +159,7 @@ describe("Notifications on one drive's node (E05-REQ-07)", () => {
     },
     jobs: { value: { domains: [domain("alpha", failed("j1")), domain("beta")] }, failed: null },
     recordings: [],
+    source: NO_SOURCE,
     update: { kind: "available", version: "9.9.9" },
     failures: [],
     faults: [{ domain: "beta", key: "features", sentence: "Not a list." }],

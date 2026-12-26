@@ -34,6 +34,10 @@ comments, `Reload file`, a window of its own, `Rename…` and `Delete…`. `Full
 `Back to the stone` or `Escape` brings it back: it is the same file all the while, with its cursor and its place. On a
 map too small for the writing stone a file has the whole view from the start.
 
+A Markdown page begins with its own words. The properties at its head stand in one line over them in Preview and Note,
+`Meeting · 12 properties`, which opens and shows each by its name; `Source` has the file as it is, and that is where they are
+changed. An older version reads the same, and so does a file in Files that you may not change there.
+
 `Back to list` or `Escape` closes it, with the focus on its row, in the list as you left it. An open file is a step: Back
 closes it, Forward opens it again, and Back leads to it from wherever you went. What you did not save is asked about at every
 way off it, a stone, a flag, the path, a link, Back, or another file: save it, let it go, or keep editing. Nobody is asked

@@ -67,6 +67,7 @@ import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/
 import { cn } from "@/lib/utils";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
 import type { PassageSelection } from "@/lib/viewers/comment-types";
+import { FoldedProperties, frontBlockOf } from "./front-matter";
 import {
   buildHtmlView,
   NOT_EDITABLE_HERE,
@@ -219,6 +220,11 @@ export interface RawRenderedViewProps {
    * the whole file, which is why the duplicate could exist at all.
    */
   frontmatterInForm?: string | null;
+  /**
+   * No form draws this file's properties: its leading block is folded into one line over Preview and Note
+   * (`front-matter.tsx`), hidden from them and kept in every edit exactly as one a form is holding.
+   */
+  foldProperties?: boolean;
   /** The rendered view wrote the file; the host's buffer is now stale. */
   onExternalWrite?: () => void;
   /** 45.6's editor. See the module comment for why it is injected. */
@@ -1104,6 +1110,7 @@ export function RawRenderedView({
   writingTools,
   noteMode,
   frontmatterInForm,
+  foldProperties = false,
   onExternalWrite,
   editor: Editor,
   csvOptions,
@@ -1189,12 +1196,23 @@ export function RawRenderedView({
   const inForm = rendered === "markdown" ? (frontmatterInForm ?? null) : null;
   const carried = leadingFormBlock(content, inForm);
   const drawnByForm = inForm === null ? null : readFrontmatter(inForm);
+  // Without a form the block is read off the buffer, and again whenever that changed from outside this
+  // pane: never from what is typed here, or a `---` typed at the top would fold under the caret.
+  const folds = foldProperties && inForm === null && rendered === "markdown";
+  const front = useRef<{ of: string | null; block: string | null }>({ of: null, block: null });
+  const typed = useRef<string | null>(null);
+  if (front.current.of !== content) {
+    const block = content === typed.current ? front.current.block : frontBlockOf(content);
+    front.current = { of: content, block };
+  }
+  const foldedBlock = folds ? front.current.block : null;
   const hiddenBlock =
-    carried !== null &&
+    foldedBlock ??
+    (carried !== null &&
     drawnByForm !== null &&
     (drawnByForm.unparsed || drawnByForm.entries.length > 0)
       ? carried
-      : "";
+      : "");
   /** What the live-preview panes are given. The whole buffer when nothing is
    *  hidden, which is every host that draws no properties form. */
   const shown = hiddenBlock === "" ? content : content.slice(hiddenBlock.length);
@@ -1409,6 +1427,10 @@ export function RawRenderedView({
         </Notice>
       ) : null}
 
+      {foldedBlock !== null && showing !== "raw" && (
+        <FoldedProperties key={loadedFrom.relativePath} block={foldedBlock} />
+      )}
+
       <div className="min-h-0 flex-1" role="tabpanel">
         {showing === "raw" ? (
           <Editor
@@ -1445,7 +1467,10 @@ export function RawRenderedView({
             editing={
               showing === "note"
                 ? {
-                    onChange: (next) => onChange?.(hiddenBlock + next),
+                    onChange: (next) => {
+                      typed.current = hiddenBlock + next;
+                      onChange?.(typed.current);
+                    },
                     onSave: (next) => void onSave?.(hiddenBlock + next),
                   }
                 : null
