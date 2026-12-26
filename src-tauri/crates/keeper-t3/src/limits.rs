@@ -13,6 +13,15 @@ pub(crate) const COMMAND_OUTPUT: usize = 4 * MIB;
 pub(crate) const HEAD: usize = 64 * KIB;
 /// A small HTTP body: the environment document, the session, a refusal.
 pub(crate) const SMALL_BODY: usize = MIB;
+/// The pages of one linked machine's list, and the rows kept of them: T3 ends a
+/// page at 30,000 bytes, some 36 rows.
+pub(crate) const LINKED_PAGES: u32 = 12;
+pub(crate) const LINKED_ROWS: usize = 400;
+/// The most characters of what a linked machine calls a conversation, a
+/// project, a group or itself: its text is another machine's.
+pub(crate) const LINKED_TEXT: usize = 300;
+/// And of a status it names: T3's longest has eleven.
+pub(crate) const LINKED_STATUS: usize = 32;
 /// A large one: a shell, or a transcript. T3 sends a transcript of up to
 /// 50 MiB (protocol note §3); the rest is what it is wrapped in.
 pub(crate) const LARGE_BODY: usize = 64 * MIB;

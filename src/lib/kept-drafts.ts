@@ -28,10 +28,14 @@ export interface Unsaved {
 const kept = new Map<string, Unsaved>();
 let leaving = false;
 
-/** Runs `go`, which takes the person to another view, without losing what they were typing. */
-export function leaveKeepingDrafts(go: () => void): void {
+/**
+ * Runs `go`, which takes the person to another view, without losing what they were typing. `of` is what goes, where that is not
+ * all of the page: the focus stays with whatever else has it.
+ */
+export function leaveKeepingDrafts(go: () => void, of: Element = document.documentElement): void {
+  const { activeElement } = document;
   // Nothing blurs a field that is unmounted, so what saves on blur is told here.
-  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  if (activeElement instanceof HTMLElement && of.contains(activeElement)) activeElement.blur();
   leaving = true;
   try {
     // The editors unmount before this returns, and not in some later render.

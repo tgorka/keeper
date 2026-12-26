@@ -20,6 +20,8 @@
 //! The text of a page is in it, so it is never logged and has no `Debug`. It goes with the
 //! domain's other files state when the person leaves the domain.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -499,6 +501,34 @@ impl LiveDrafts {
             .map(|item| item.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == ending))
             .collect()
+    }
+
+    /// The names of the drafts' files under `layout`, for whoever only looks without opening the
+    /// store or taking a lock. [`LiveDrafts::has_entry_in`] finds an entry's drafts in them.
+    pub(crate) fn draft_names_in(layout: &Layout) -> Result<HashSet<OsString>, FilesError> {
+        let failed = |error: std::io::Error| FilesError::storage("live drafts", &error);
+        match std::fs::read_dir(dir_of(layout)) {
+            Ok(found) => found
+                .map(|item| item.map(|item| item.file_name()).map_err(failed))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// Whether `names` contains any `.json` draft file belonging to `entry_id` (either a
+    /// session-unique `<entry_hex>-<ulid>.json` or a legacy `<entry_hex>.json`).
+    pub(crate) fn has_entry_in(names: &HashSet<OsString>, entry_id: &str) -> bool {
+        let entry_hex = format!("{:x}", Sha256::digest(entry_id.as_bytes()));
+        let prefix = format!("{entry_hex}-");
+        names.iter().any(|name| {
+            let path = Path::new(name);
+            path.extension().is_some_and(|ext| ext == "json")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem == entry_hex || stem.starts_with(&prefix))
+        })
     }
 
     /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second

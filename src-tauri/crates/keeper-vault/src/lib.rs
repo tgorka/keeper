@@ -15,6 +15,8 @@
 //! - [`SealedFiles`] keeps small files closed.
 //! - [`judge`] decides what a wish from outside may do.
 //! - [`Grant`] says for how long a phone's hardware may be asked.
+//! - [`RootInHand`] and [`SingleKey`] are what may go to another program of
+//!   keeper's own.
 //! - [`pair`] refuses a data directory and a closed folder of different days.
 //!
 //! What it does not do: it cannot tell when everything on the machine is put
@@ -29,6 +31,7 @@ mod envelope;
 mod error;
 mod folder;
 mod grant;
+mod hand;
 mod keys;
 mod latch;
 pub mod pair;
@@ -52,6 +55,7 @@ pub use envelope::{
 pub use error::{Bounds, FormatError, RandomFailed, Recovery, TextError, VaultError};
 pub use folder::Folder;
 pub use grant::{BootId, Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
+pub use hand::{KeyName, NoSuchKey, RootInHand, SingleKey};
 pub use keys::{CacheNameKey, DatabaseKey, FolderId, FolderPassword, JournalKey, SqlcipherSalt};
 pub use policy::{
     judge, BootNs, EnrolmentId, Limits, Policy, Question, Times, UtcMs, Verdict, Wish,

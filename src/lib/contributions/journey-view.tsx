@@ -31,6 +31,8 @@ export interface JourneyViewProps extends RiverViewProps {
    * window's breadcrumb (INV-14, every state). Never drawn beside the map.
    */
   crumb?: ReactNode;
+  /** The map could not load or threw, and says so in its own place; `false` once it is tried again. */
+  onFailed?(failed: boolean): void;
 }
 
 /**
@@ -64,6 +66,7 @@ export const JOURNEY_FAILED_SENTENCE = "The river map could not open.";
 interface BoundaryProps {
   view: LazyExoticComponent<ComponentType<RiverViewProps>>;
   onRetry(): void;
+  onFailed?(failed: boolean): void;
   crumb?: ReactNode;
   children: ReactNode;
 }
@@ -78,6 +81,7 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   override componentDidCatch(error: Error, _info: ErrorInfo): void {
     nextGeneration(this.props.view);
     logFailure("journey.view")(error);
+    this.props.onFailed?.(true);
   }
 
   override render(): ReactNode {
@@ -103,7 +107,7 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
   }
 }
 
-export function JourneyView({ crumb, ...props }: JourneyViewProps) {
+export function JourneyView({ crumb, onFailed, ...props }: JourneyViewProps) {
   // Retry remounts the boundary, whose render then reads the generation a failure started.
   const [attempt, setAttempt] = useState(0);
   const View = riverView;
@@ -112,7 +116,11 @@ export function JourneyView({ crumb, ...props }: JourneyViewProps) {
       key={attempt}
       view={View}
       crumb={crumb}
-      onRetry={() => setAttempt((n) => n + 1)}
+      onFailed={onFailed}
+      onRetry={() => {
+        onFailed?.(false);
+        setAttempt((n) => n + 1);
+      }}
     >
       <Suspense
         fallback={

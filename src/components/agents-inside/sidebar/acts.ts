@@ -85,7 +85,7 @@ export async function organize(
 ): Promise<boolean> {
   const done = await attempt(
     "companion.sidebar.organize",
-    () => organizeConversation(row.id, change, until),
+    () => organizeConversation(row, change, until),
     NOT_DONE,
   );
   const did = DID[change];

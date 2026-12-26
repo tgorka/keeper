@@ -1,0 +1,40 @@
+[
+  {
+    "dir": "send",
+    "frame": {
+      "_tag": "Request",
+      "id": "1",
+      "tag": "peerLinks.subscribeThread",
+      "payload": {
+        "environmentId": "30000000-0000-4000-8000-00000000000b",
+        "threadId": "__keeper_workflow_probe__"
+      },
+      "headers": []
+    }
+  },
+  {
+    "dir": "recv",
+    "frame": {
+      "_tag": "Exit",
+      "requestId": "1",
+      "exit": {
+        "_tag": "Failure",
+        "cause": [
+          {
+            "_tag": "Fail",
+            "error": {
+              "_tag": "PeerLinkThreadReadError",
+              "reason": "expired",
+              "label": "birch",
+              "message": "The link to birch expired. Link it again with a new pairing code from birch.",
+              "cause": {
+                "name": "PeerLinkError",
+                "message": "The link to birch expired. Link it again with a new pairing code from birch."
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+]

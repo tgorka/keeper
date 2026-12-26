@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """A desktop's notification service for `joint.py`, on the scenario's own bus:
 shows nothing, writes what it is asked as lines of JSON to standard output, and
-presses a notice when told `press <id>` on standard input."""
+presses a notice when told `press <id> [<token>]` on standard input. The token is
+the compositor's leave to bring a window up, which a desktop on Wayland hands over
+with a press."""
 import json
 import sys
 
@@ -16,6 +18,7 @@ XML = f"""<node><interface name="{NAME}">
 <method name="CloseNotification"><arg direction="in" type="u"/></method>
 <method name="GetServerInformation"><arg direction="out" type="s"/><arg direction="out" type="s"/>
 <arg direction="out" type="s"/><arg direction="out" type="s"/></method>
+<signal name="ActivationToken"><arg type="u"/><arg type="s"/></signal>
 <signal name="ActionInvoked"><arg type="u"/><arg type="s"/></signal>
 </interface></node>"""
 last = 0
@@ -46,7 +49,11 @@ def told(source, _condition):
     if not line:
         loop.quit()
         return False
-    press = GLib.Variant("(us)", (int(line.split()[1]), "default"))
+    pressed, *token = line.split()[1:]
+    if token:
+        leave = GLib.Variant("(us)", (int(pressed), token[0]))
+        bus.emit_signal(None, PATH, NAME, "ActivationToken", leave)
+    press = GLib.Variant("(us)", (int(pressed), "default"))
     bus.emit_signal(None, PATH, NAME, "ActionInvoked", press)
     return True
 

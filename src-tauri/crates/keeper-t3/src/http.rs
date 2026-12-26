@@ -14,7 +14,8 @@ use http_body_util::{BodyExt, Empty, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes};
 use hyper::client::conn::http1;
 use hyper::header::{
-    HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH,
+    CONTENT_TYPE, HOST,
 };
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -32,6 +33,7 @@ pub(crate) const PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
 #[derive(Debug)]
 pub(crate) struct Answer {
     pub status: u16,
+    pub headers: HeaderMap,
     pub body: Bytes,
 }
 
@@ -40,6 +42,15 @@ impl Answer {
     pub fn ok(self) -> Result<Bytes, CompanionError> {
         if (200..300).contains(&self.status) {
             Ok(self.body)
+        } else {
+            Err(error_of(self.status, &self.body))
+        }
+    }
+
+    /// This answer, when it is a success; else the error it names.
+    pub fn checked(self) -> Result<Self, CompanionError> {
+        if (200..300).contains(&self.status) {
+            Ok(self)
         } else {
             Err(error_of(self.status, &self.body))
         }
@@ -75,15 +86,24 @@ pub(crate) async fn post_bytes(
     limit: Duration,
     cap: usize,
 ) -> Result<Answer, CompanionError> {
+    let headers = [(ACCEPT, "application/json"), (CONTENT_TYPE, content_type)];
+    post(inner, url, token, &headers, body, limit, cap).await
+}
+
+/// `POST url` with `body` and `headers`, as [`post_bytes`].
+pub(crate) async fn post(
+    inner: &Inner,
+    url: &Url,
+    token: Option<&Token>,
+    headers: &[(HeaderName, &str)],
+    body: Bytes,
+    limit: Duration,
+    cap: usize,
+) -> Result<Answer, CompanionError> {
     bounded(limit, async {
         let to = address(url).ok_or(CompanionError::NotYours)?;
         let connection = peer::connect(inner, to).await?;
-        exchange(
-            connection,
-            post_request(url, token, content_type, body)?,
-            cap,
-        )
-        .await
+        exchange(connection, post_request(url, token, headers, body)?, cap).await
     })
     .await
 }
@@ -118,16 +138,17 @@ fn request(url: &Url, token: Option<&Token>) -> Result<Request<Empty<Bytes>>, Co
 fn post_request(
     url: &Url,
     token: Option<&Token>,
-    content_type: &str,
+    headers: &[(HeaderName, &str)],
     body: Bytes,
 ) -> Result<Request<Full<Bytes>>, CompanionError> {
     let mut request = Request::post(&url[Position::BeforePath..Position::AfterQuery])
         .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
-        .header(ACCEPT, "application/json")
         .header(ACCEPT_ENCODING, "identity")
         .header(PROTOCOL_HEADER, crate::PROTOCOL)
-        .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, body.len());
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
     if let Some(token) = token {
         let mut value =
             HeaderValue::from_str(&token.bearer()).map_err(|_| CompanionError::NotConnected)?;
@@ -161,6 +182,7 @@ where
             .await
             .map_err(|_| CompanionError::Unreachable)?;
         let status = response.status();
+        let headers = response.headers().clone();
         // A refusal is short, whatever was asked for.
         let cap = if status.is_success() {
             cap
@@ -180,6 +202,7 @@ where
             .to_bytes();
         Ok(Answer {
             status: status.as_u16(),
+            headers,
             body,
         })
     };

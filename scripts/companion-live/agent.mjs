@@ -4,7 +4,8 @@
 // back what it was told after `SAY:`, goes on saying something for as many seconds
 // as `STREAM:` names, asks the person for leave as many seconds after `ASK:`, or a
 // question after `QUESTION:`, or, after `BOTH:`, a question that many seconds later and
-// leave 4 seconds after it, neither waiting for the other.
+// leave 4 seconds after it, neither waiting for the other. After `SECRET` it asks for a
+// secret, with the tool that its own T3 Code gives every agent, and says nowhere what it is.
 import readline from "node:readline";
 
 const send = (message) =>
@@ -56,6 +57,37 @@ const question = async (id, sessionId, seconds, ends = true) => {
   say(sessionId, `The person said: ${answer?.content?.colour ?? "nothing"}.`);
   if (ends) send({ id, result: { stopReason: "end_turn" } });
 };
+let tools;
+/** Ask a tool of T3 Code's own MCP server, as an agent does. */
+const tool = async (name, given) => {
+  const headers = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    authorization: tools.T3_ACP_MCP_AUTHORIZATION,
+  };
+  const call = async (message) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+    const answer = await fetch(tools.T3_ACP_MCP_ENDPOINT, { method: "POST", headers, body });
+    const session = answer.headers.get("mcp-session-id");
+    if (session !== null) headers["mcp-session-id"] = session;
+    return await answer.text();
+  };
+  const clientInfo = { name: "echo", version: "1.0.0" };
+  const params = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo };
+  await call({ id: 1, method: "initialize", params });
+  await call({ method: "notifications/initialized" });
+  return await call({ id: 2, method: "tools/call", params: { name, arguments: given } });
+};
+const secret = async (id, sessionId) => {
+  let said = "no tool for it";
+  if (tools !== undefined) {
+    const why = { label: "Harbour gate code", reason: "To open the gate." };
+    const answer = await tool("request_secret", why).catch((error) => `failed: ${error.message}`);
+    said = answer.includes("secretRef") ? "it came" : "none";
+  }
+  say(sessionId, `The secret: ${said}.`);
+  send({ id, result: { stopReason: "end_turn" } });
+};
 const stream = async (id, sessionId, seconds) => {
   const until = Date.now() + seconds * 1000;
   for (let part = 1; Date.now() < until; part++) {
@@ -80,6 +112,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   } else if (method === "session/new") {
     const models = { currentModelId: "echo", availableModels: [{ modelId: "echo", name: "Echo" }] };
     sessions += 1;
+    // It is given a program to start; that one speaks to this address, too.
+    const own = params.mcpServers?.find((one) => one.name === "t3-code")?.env;
+    tools = own && Object.fromEntries(own.map((one) => [one.name, one.value]));
     send({ id, result: { sessionId: `echo-${process.pid}-${sessions}`, models } });
   } else if (method === "session/prompt") {
     const told = params.prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n");
@@ -106,6 +141,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const thinks = /QUESTION:\s*(\d+)/.exec(told)?.[1];
     if (thinks !== undefined) {
       void question(id, params.sessionId, Number(thinks));
+      return;
+    }
+    if (told.includes("SECRET")) {
+      void secret(id, params.sessionId);
       return;
     }
     const text = /SAY:\s*([\s\S]*?)\s*<\/user_request>/.exec(told)?.[1] ?? "Nothing to say.";

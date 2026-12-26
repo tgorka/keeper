@@ -36,6 +36,7 @@ import {
   type WireProposalVm,
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
+import { keepQuiet } from "@/lib/quiet";
 import { platformStore } from "@/lib/stores/platform";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
 import { askedTextsStore } from "@/lib/stores/proposed-texts";
@@ -51,7 +52,7 @@ import { NO_SOURCE } from "./device-source";
 import type { NoticeSignals } from "./notices";
 import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
 import { publishedStore, showPlaces } from "./published";
-import { syncSignal } from "./signals";
+import { recordingsSignal, syncSignal } from "./signals";
 import { SyncPlace } from "./sync";
 import { NOT_READ } from "./sync-state";
 
@@ -420,4 +421,26 @@ describe("NotificationsPlace", () => {
     act(() => approve([]));
     expect(rows()).toEqual([["Tuesday call was saved", true]]);
   });
+});
+
+it("hears of a recording that broke whatever the map shows, also while it is quiet", async () => {
+  showPlaces([]);
+  const over = keepQuiet();
+  const heard = vi.fn();
+  vi.mocked(recordingStatus).mockResolvedValue({ ...IDLE_RECORDING_STATUS, state: "recording" });
+  const off = recordingsSignal.subscribe(heard);
+  await later(5_000);
+  vi.mocked(recordingStatus).mockResolvedValue({
+    ...IDLE_RECORDING_STATUS,
+    state: "failed",
+    error: "The disk is full.",
+  });
+  await later(5_000);
+  expect(recordingsSignal.get()[0]).toMatchObject({
+    saved: false,
+    sentence: "The disk is full.",
+  });
+  expect(heard).toHaveBeenCalled();
+  off();
+  over();
 });

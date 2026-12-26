@@ -62,7 +62,7 @@ use crate::queue::PendingOp;
 use crate::tree::{Folders, Listed};
 use crate::{Files, FilesError, Layout, Target};
 
-pub use store::{DriveRow, FolderBinding, LocalStore, PendingRow, Row, Seen};
+pub use store::{DriveRow, FolderBinding, LocalStore, MarkCleanup, PendingRow, Row, Seen};
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
 pub const DEFAULT_RELEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -2046,9 +2046,7 @@ impl Files {
     /// drive whose slot has come runs its pass.
     pub fn on_round(&self) -> Result<RoundReport, FilesError> {
         self.guard_left()?;
-        if self.transfer.is_some() {
-            self.flush()?;
-        }
+        let _ = self.flush_for_sync(self.transfer.is_some())?;
         self.on_round_after_flush()
     }
 

@@ -16,6 +16,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
+import { keptPlaces } from "@/lib/places/kept";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
@@ -194,6 +195,15 @@ describe("the bar over the client", () => {
     await waitFor(() => expect(shown()).toBe(false));
     expect(companionInsideStore.getState().onStone).toBe(false);
   });
+});
+
+it.each([
+  ["Companion", [{ kind: "place" as const, id: "companion" }]],
+  ["Shift+F11", [null, { kind: "place" as const, id: "inbox" }]],
+])("names %s as what brings it back, by the flags that stand", async (way, pins) => {
+  vi.spyOn(keptPlaces.doc, "get").mockReturnValue({ pins, searches: [], seen: {} });
+  await stand();
+  expect(button("Put away").title).toBe(`Put away: the map under it. ${way} brings it back.`);
 });
 
 describe("the keyboard", () => {
