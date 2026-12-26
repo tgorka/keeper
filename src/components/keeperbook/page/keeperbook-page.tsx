@@ -104,6 +104,7 @@ import { useHandSeen } from "./use-hand-seen";
 import { useHoles } from "./use-holes";
 import { useLeaving } from "./use-leaving";
 import { PressingProvider, usePress } from "./use-press";
+import { useQuietWriting } from "./use-quiet-writing";
 import { usePageDoc, useSessionState } from "./use-session";
 import { useWhose } from "./use-whose";
 import { linksIn } from "./words";
@@ -256,6 +257,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const menuAnchor = useRef<HTMLElement | null>(null);
 
   const isMine = useWhose(root, rock, framed);
+  useQuietWriting(root, writable);
 
   const [phone] = useState(isPhone);
   const zoomIsAbove = useRef(false);

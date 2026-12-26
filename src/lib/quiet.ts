@@ -1,0 +1,31 @@
+/**
+ * Quiet: what moves or asks by itself stands still, because somebody needs the frames or is not to be disturbed. Whoever needs it
+ * asks for it ({@link keepQuiet}), and it holds until all who asked have let it go.
+ */
+import { useSyncExternalStore } from "react";
+
+const asked = new Set<symbol>();
+const listeners = new Set<() => void>();
+const tell = () => {
+  for (const listener of [...listeners]) listener();
+};
+
+export const isQuiet = (): boolean => asked.size > 0;
+
+/** Asks for quiet until the returned function is called. */
+export function keepQuiet(): () => void {
+  const one = Symbol();
+  asked.add(one);
+  if (asked.size === 1) tell();
+  return () => {
+    if (asked.delete(one) && asked.size === 0) tell();
+  };
+}
+
+/** Hears when it begins and when it is over. */
+export function onQuiet(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+export const useQuiet = (): boolean => useSyncExternalStore(onQuiet, isQuiet);

@@ -10,6 +10,7 @@
  * - pauses completely when Motion is off or the window is hidden/unfocused (INV-16).
  */
 import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
+import { useQuiet } from "@/lib/quiet";
 import { artSources } from "./art";
 import type { LandscapeId, Rect } from "./layout";
 import {
@@ -151,7 +152,7 @@ export function Spike({
   parentBox,
   bottomReserve = 0,
   env,
-  ambient,
+  ambient: around,
   motion,
 }: SpikeProps) {
   const catRef = useRef<HTMLDivElement>(null);
@@ -169,6 +170,9 @@ export function Spike({
   const envRef = useRef<SpikeEnvironment>(env);
   envRef.current = env;
 
+  // While it is quiet it holds still, as the water does.
+  const quiet = useQuiet();
+  const ambient = quiet && around === "running" ? "held" : around;
   const ambientRef = useRef(ambient);
   ambientRef.current = ambient;
   const motionRef = useRef(motion);
