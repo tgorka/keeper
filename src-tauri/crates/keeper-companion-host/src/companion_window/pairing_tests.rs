@@ -440,6 +440,25 @@ fn a_place_chosen_while_signing_in_waits_for_it() {
     assert!(!pairing.signs(Duration::ZERO));
 }
 
+/// A page that is there and did not say where has not left the sign-in page: it
+/// is not taken off its code.
+#[test]
+fn a_page_that_stands_nowhere_yet_is_let_be() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/thread/t1"));
+    assert!(pairing.pre_sign(&good).is_some());
+    let mut stands = Stands::default();
+    stands.drew();
+    assert_eq!(pairing.seen(&stands), Step::Nothing);
+    stands.at(PAIR.to_owned(), Instant::now());
+    assert_eq!(pairing.seen(&stands), Step::Nothing, "no second code");
+    stands.at("/".to_owned(), Instant::now());
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t1")));
+}
+
 /// So it is while the companion module is still asked for the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_place_chosen_while_a_code_is_asked_for_waits_for_it() {

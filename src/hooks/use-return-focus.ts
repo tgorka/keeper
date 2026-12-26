@@ -4,7 +4,7 @@
  * what was chosen in it leads elsewhere.
  */
 import { useCallback, useLayoutEffect, useRef } from "react";
-import { refocusOnceReleased } from "@/lib/stores/companion-inside";
+import { focusedNow, refocusOnceReleased } from "@/lib/stores/companion-inside";
 
 /** What had the focus before the first of the dialogs that led to one another: the palette opens others. */
 let origin: HTMLElement | null = null;
@@ -16,10 +16,10 @@ export function useReturnFocus(isOpen: boolean) {
   useLayoutEffect(() => {
     if (!isOpen) return;
     leads.current = false;
-    const { activeElement: active } = document;
+    const active = focusedNow();
     // Opened again before the last one is gone, or by another one, the focus is still in that one.
     if (!active?.closest('[data-slot="dialog-content"]')) {
-      origin = active instanceof HTMLElement && active !== document.body ? active : null;
+      origin = active;
     }
     from.current = origin;
   }, [isOpen]);

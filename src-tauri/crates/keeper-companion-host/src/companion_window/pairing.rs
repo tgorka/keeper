@@ -186,6 +186,10 @@ impl Pairing {
 
     /// The page stands there.
     pub(crate) fn seen(&mut self, stands: &Stands) -> Step {
+        if stands.path.is_empty() {
+            // It said something of itself, and not yet where it is.
+            return Step::Nothing;
+        }
         if stands.is_pair() {
             if stands.arrivals != self.arrival {
                 self.arrival = stands.arrivals;

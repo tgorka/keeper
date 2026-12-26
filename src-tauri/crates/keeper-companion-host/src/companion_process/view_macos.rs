@@ -99,6 +99,9 @@ struct Held {
     /// The address keeper sent the page to, until a document of it is there;
     /// how often, and when, it was loaded last.
     wanted: RefCell<Option<(Url, u32, Instant)>>,
+    /// What the page was sent to did not load: what stands there is an earlier
+    /// document, of which nothing is said until another one is there.
+    broken: Cell<bool>,
     waiting: RefCell<Vec<Waiting>>,
     /// Windows that are done with, by id: each goes at the next look, not in
     /// the middle of what it says.
@@ -126,6 +129,7 @@ impl View {
             next: RefCell::default(),
             empty: Cell::new(false),
             wanted: RefCell::default(),
+            broken: Cell::new(false),
             waiting: RefCell::default(),
             done: RefCell::default(),
             opened: Cell::new(0),
@@ -151,12 +155,23 @@ impl View {
                     loads.wake.tell(Told::Look);
                 }
                 PageLoadEvent::Started => {
+                    if at != EMPTY {
+                        loads.broken.set(false);
+                    }
                     let mut wanted = loads.wanted.borrow_mut();
                     if wanted.as_ref().is_some_and(|(url, ..)| url.as_str() == at) {
                         *wanted = None;
                     }
                 }
-                PageLoadEvent::Finished => loads.out.say(&FromWindow::Drawn {}),
+                // Not the client's own first page while keeper's address is on
+                // its way.
+                PageLoadEvent::Finished if loads.wanted.borrow().is_none() => {
+                    // Where it stands first: a page that is there and stands
+                    // nowhere would pass for one that left the sign-in page.
+                    loads.stands();
+                    loads.out.say(&FromWindow::Drawn {});
+                }
+                PageLoadEvent::Finished => {}
             })
             .build(&**window)
             .ok()?;
@@ -221,7 +236,7 @@ impl View {
         } else {
             held.address()
         };
-        match guard::way(now.as_ref(), url, false) {
+        match guard::way(now.as_ref(), url, held.broken.get()) {
             Way::There => {}
             Way::Navigate => {
                 if let Some(script) = guard::navigate_script(url) {
@@ -260,29 +275,28 @@ impl View {
     pub(super) fn look(&self) {
         let held = &self.held;
         if held.empty.replace(false) {
-            if let Some(next) = held.next.borrow_mut().take() {
+            let next = held.next.borrow_mut().take();
+            if let Some(next) = next {
+                *held.wanted.borrow_mut() = Some((next.clone(), 0, Instant::now()));
                 self.load(next.as_str());
             }
         }
         let now = Instant::now();
-        let again = held
+        let late = held
             .wanted
-            .borrow_mut()
-            .as_mut()
-            .and_then(|(url, times, at)| {
-                let late = now.duration_since(*at) >= AGAIN_AFTER;
-                late.then(|| {
-                    *times += 1;
-                    *at = now;
-                    (url.clone(), *times > AGAIN_MOST)
-                })
-            });
+            .borrow()
+            .as_ref()
+            .filter(|(_, _, at)| now.duration_since(*at) >= AGAIN_AFTER)
+            .map(|(url, times, _)| (url.clone(), *times));
         // Only where it stands on something else: what is slow is not lost.
-        let lost = again.filter(|(url, _)| held.address().as_ref() != Some(url));
-        match lost {
-            Some((_, true)) => held.fails(),
-            Some((url, false)) => self.load(url.as_str()),
-            None => {}
+        let lost = late.filter(|(url, _)| held.address().as_ref() != Some(url));
+        if let Some((url, times)) = lost {
+            if times < AGAIN_MOST {
+                *held.wanted.borrow_mut() = Some((url.clone(), times + 1, now));
+                self.load(url.as_str());
+            } else {
+                held.fails();
+            }
         }
         held.stands();
         let done = held.done.take();
@@ -308,12 +322,16 @@ impl Held {
     /// where it stands is told anew once it is there again.
     fn fails(&self) {
         *self.wanted.borrow_mut() = None;
+        self.broken.set(true);
         self.at.borrow_mut().clear();
         self.out.say(&FromWindow::Failed {});
     }
 
     /// Tell keeper where the page stands: the path alone, when it changed.
     fn stands(&self) {
+        if self.broken.get() {
+            return;
+        }
         let Some(at) = self.address() else {
             return;
         };
