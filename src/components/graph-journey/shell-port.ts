@@ -158,10 +158,23 @@ export interface TalkPort {
 
 export interface JourneyShell {
   /**
-   * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
-   * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2).
+   * Whether anything may be changed from the map; `true` where nothing is said. `false` on a phone and a
+   * tablet, whose graph module binds its reads alone (D-116). Asked through `lib/viewers/may-change.ts`.
    */
-  openWindow(link: string, title: string, mode?: "river" | "file"): Promise<unknown>;
+  changes?: boolean;
+  /**
+   * Whether the map answers Cypher; `true` where nothing is said. `false` on a phone and a tablet: a
+   * query over a large drive takes more memory than they have (D-116).
+   */
+  queries?: boolean;
+  /** The map is used with a finger alone: a phone, a tablet. Its rows are 44 px high at least. */
+  touch?: boolean;
+  /**
+   * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
+   * the river map (`"river"`, default) or a standalone file viewer window (`"file"`, 0.14.2). Absent on a
+   * phone and a tablet, which have one window.
+   */
+  openWindow?(link: string, title: string, mode?: "river" | "file"): Promise<unknown>;
   /**
    * Whether this host supports standalone OS file viewer windows (`true` on desktop, `false` on
    * phones where leaves open in the in-app `LeafViewer` dialog instead; 0.14.2 review H1).

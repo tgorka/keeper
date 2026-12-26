@@ -71,6 +71,17 @@ export function pageNotice(state: PageSessionState): Notice | null {
   return { kind, words, ...known };
 }
 
+/** What is told only to whoever writes: how much more fits, and where unsent work stands. */
+export const TO_A_WRITER: ReadonlySet<Notice["kind"]> = new Set([
+  "nearly_full",
+  "full",
+  "busy",
+  "too_large",
+  "role_lost",
+  "no_writer",
+  "conflict",
+]);
+
 /** Lines of the page that keeper cannot read are kept as they are and are not drawn; the person has to know (§6). */
 export const UNREAD_NOTICE: Notice = {
   kind: "unread",

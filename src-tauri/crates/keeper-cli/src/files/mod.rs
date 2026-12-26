@@ -1653,7 +1653,7 @@ async fn dispatch(
         );
     }
     let config = crate::graph::serve_config(&args.state);
-    let (_, dispatcher) = crate::compose::build(
+    let (_, dispatcher) = crate::compose::build_files_cli(
         config,
         Some(&args.url),
         Vec::new(),

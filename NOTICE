@@ -16,7 +16,8 @@ the top of the app bundle. The bundle guard every install runs
 naming them.
 
 --------------------------------------------------------------------------------
-ONNX Runtime 1.28.0 — macOS (Apple silicon) and iPhone (not simulator) builds only
+ONNX Runtime 1.28.0 — macOS (Apple silicon), iPhone (not simulator), and
+`keeper-transcribe` on Linux (x86_64)
 --------------------------------------------------------------------------------
 
 What: the static library `libonnxruntime.a` that the `ort-sys` 2.0.0-rc.13 build
@@ -26,8 +27,12 @@ script downloads from pyke (`cdn.pyke.io`, artefacts
 `ms@1.28.0/aarch64-apple-ios+coreml.tar.lzma2`, sha256
 99ebd25d62617f2b3de8d3aaaffedc4f8fdc02554de1b7869f4b1e80f42bfa9d) and links into
 keeper to run the two turn models voice loads from the account's `_models/`
-(docs/decisions.md D-36). The archive holds the library alone, with no licence
-file, so the licence is recorded here.
+(docs/decisions.md D-36). `keeper-transcribe`, the program that hears a recording
+on its owner's server (D-117) and is part of neither app, links
+`ms@1.28.0/x86_64-unknown-linux-gnu.tar.lzma2`, sha256
+e454f710f8a49f53aa5b4ff51e3454ae1835777e431c6c35c5255ce6f205fd68, the same
+way. Each archive holds the library alone, with no licence file, so the licence is
+recorded here.
 
 Source: https://github.com/microsoft/onnxruntime, tag v1.28.0
 (commit da9b5e364c465de65c49d91e696cd6485270757f). Its LICENSE and

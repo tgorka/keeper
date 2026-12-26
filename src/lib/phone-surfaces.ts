@@ -25,7 +25,7 @@
 import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hiddenViews } from "@/lib/stores/home";
-import type { PrimaryView } from "@/lib/stores/primary-view";
+import { type PrimaryView, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 /** The full-screen level-1 surfaces the phone stack renders. */
@@ -36,7 +36,8 @@ export type PhoneSurface =
   | "sync"
   | "files"
   | "notes"
-  | "keeperbook";
+  | "keeperbook"
+  | "river";
 
 /**
  * The surface a view opens on the phone, or `null` where the phone has none
@@ -47,7 +48,8 @@ export type PhoneSurface =
  * every tier since git folder sync ended, 121.4). Notes and
  * Keeperbook ride `notes`. Sessions
  * rides `sessions`, which on a phone is true only while a folder there has a
- * sessions zone (98.2, `sessions_capability_of`).
+ * sessions zone (98.2, `sessions_capability_of`). The River view is the graph module's: it is in
+ * the registry once that module is bound to the domains this device holds (D-116).
  */
 export function phoneSurfaceFor(
   view: PrimaryView,
@@ -62,6 +64,8 @@ export function phoneSurfaceFor(
     case "bridges":
     case "settings":
       return present(view, capabilities) ? view : null;
+    case RIVER_VIEW:
+      return present(view, capabilities) ? "river" : null;
     default:
       return null;
   }

@@ -77,9 +77,9 @@ fn at() -> Value {
     json!({"server": TEST_SERVER, "domain": "tgdrive"})
 }
 
-/// D-108: the files module over the held domains, and no other module.
+/// D-108, D-116: the files module and the map over the held domains, and no other module.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_phone_binds_its_files_and_nothing_else() {
+async fn a_phone_binds_its_files_and_the_map_and_nothing_else() {
     let dir = tempfile::tempdir().expect("dir");
     let core = core();
     let shell = Arc::new(Shell::default());
@@ -102,7 +102,7 @@ async fn a_phone_binds_its_files_and_nothing_else() {
     assert!(!bind().await.expect("nothing changed"));
     assert!(core.bound(Duration::ZERO).await);
 
-    assert_eq!(modules(&core).await, ["app", "files", "link"]);
+    assert_eq!(modules(&core).await, ["app", "files", "graph", "link"]);
     assert_eq!(domains(&core).await, json!([at()]));
 
     let local = core.local();
@@ -139,10 +139,52 @@ async fn a_phone_binds_its_files_and_nothing_else() {
         .expect("files.live_join answers");
     assert_ne!(live["status"], "live", "{live}");
 
-    for id in ["graph.river", "notes.list", "jobs.list", "sessions.list"] {
+    // The map reads this device's rows: none came yet, and it says so.
+    let empty = local
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("no graph here yet");
+    assert_eq!(empty.reason, "graph_unavailable");
+    let views = core.runtime().shell_registry().views;
+    assert!(views.iter().any(|view| view.id == "journey"), "{views:?}");
+
+    for id in [
+        "graph.edit",
+        "graph.apply",
+        "graph.cypher",
+        "notes.list",
+        "jobs.list",
+        "sessions.list",
+    ] {
         let off = local.call(id, json!({})).await.expect_err("off on a phone");
         assert_eq!(off.reason, "unknown_operation", "{id}");
     }
+}
+
+/// D-116: a device its server removed still has the rows, and its map says nothing of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_phone_shows_no_map() {
+    let dir = tempfile::tempdir().expect("dir");
+    let discovers = Discovers::open();
+    discovers.remove();
+    let hq = holding_tgdrive_routed(dir.path(), seed_a_drive, discovers).await;
+    until("the server's word is known", || async { hq.removed() }).await;
+    assert!(!hq.sources().is_empty(), "the rows are here still");
+    let shell = Arc::new(Shell::default());
+    *shell.hq.lock().unwrap() = Some(hq);
+    shell.ready.store(true, Ordering::Release);
+    let (core, phone) = (core(), shell as Arc<dyn Phone>);
+    let (bound, path) = (Arc::clone(&core), dir.path().to_path_buf());
+    tokio::task::spawn_blocking(move || bound.bind_phone(&path, &phone))
+        .await
+        .unwrap()
+        .expect("binds");
+    let map = core
+        .local()
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("no map");
+    assert_eq!(map.reason, "unknown_domain");
 }
 
 /// The start before the replicas are open, a pairing and a sign-out: each binds anew, and each
@@ -188,6 +230,12 @@ async fn a_phone_follows_its_domains_without_a_restart() {
         .await
         .expect_err("no longer held");
     assert_eq!(gone.reason, "not_held");
+    let map = core
+        .local()
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("nor on the map");
+    assert_eq!(map.reason, "unknown_domain");
 
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), task)

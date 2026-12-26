@@ -466,7 +466,7 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
       .filter((label) => sidebarViews(PHONE_WITH_FOLDER).some((entry) => entry.label === label));
     // Sync and Files are on every tier since git folder sync ended (121.4) and
     // land on the phone; Notes waits for its surface (66.4) and is absent
-    // rather than dead until then.
+    // rather than dead until then. The river map is read on the phone (D-116).
     expect(labels).toEqual([
       "Chats",
       "Archive",
@@ -475,6 +475,7 @@ describe("SidebarPane as the phone drawer (Story 66.1, AD-197, AD-27)", () => {
       "Bridges",
       "Sync",
       "Files",
+      "River",
       "Settings",
     ]);
     expect(

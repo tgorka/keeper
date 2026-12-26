@@ -33,6 +33,8 @@ export interface UseBarCommandsOptions {
   cypher: boolean;
   unfolded: boolean;
   shell?: JourneyCommandsShell;
+  /** Whether Cypher is answered here (`JourneyShell.queries`). */
+  queries?: boolean;
   /** What the person saved, each with a command of its own (MW/AD-4). */
   saved?: SavedInBar;
   getInput?(): HTMLInputElement | null;
@@ -89,7 +91,7 @@ export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
   const snap =
     cypher || rt === null
       ? null
-      : rt.deriveCommands(text, commands, drivesOf, highlight, feedback, opts.saved);
+      : rt.deriveCommands(text, commands, drivesOf, highlight, feedback, opts);
   const open = unfolded && !cypher && !dismissed && (active || (snap?.suggestions.length ?? 0) > 0);
   const actions = { ...opts, setFeedback, setHighlight, setDismissed: setDismissedFor, runSeq };
 

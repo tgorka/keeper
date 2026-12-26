@@ -1,0 +1,624 @@
+//! Who spoke when: windows of ten seconds are each told apart into up to three
+//! voices, every voice of a window gets a vector, and the vectors are grouped
+//! into people.
+//!
+//! The rule is rather two than one: a person split in two is joined with one
+//! press, two people made one are told apart line by line. So groups are joined
+//! only at [`SAME`], and a voice heard for a few seconds stays one of its own.
+
+use std::path::Path;
+
+use keeper_recordings::transcription::{DiarOutput, DiarSegment, DiarSpeaker, EngineError};
+use ort::session::Session;
+use ort::value::TensorRef;
+
+use crate::engine::{failed, session};
+use crate::features::kaldi;
+use crate::RATE;
+
+/// Two groups are one person from this mean likeness on. Chosen on three parts
+/// of real four-person meetings (AMI) and ten made-up talks: at 0.55 the number of
+/// people was right in all thirteen, at 0.45 people were made one, at 0.65 seven
+/// had a person split.
+pub const SAME: f32 = 0.55;
+
+const WINDOW: usize = 10 * RATE;
+const STEP: usize = 5 * RATE / 4;
+const LOCAL: usize = 3;
+/// The segmentation's frames: 270 samples apart.
+const FRAME: usize = 270;
+/// A frame tells of what lies around its middle, half its reach in: this much
+/// later than where the frame's own samples begin.
+const LATER: usize = 360;
+const BATCH: usize = 8;
+const MELS: usize = 80;
+/// How much of a voice alone a window must hold for its vector to found a
+/// group, and to be made at all.
+const FOUNDS: f32 = 1.5;
+const MAKES: f32 = 0.6;
+/// A group heard for less than this in all is a cough or a laugh.
+const LEAST: f32 = 1.25;
+/// The most people told apart in one recording.
+const MOST: usize = 64;
+/// A voice less like everybody than this is left without a name of its own.
+const STRANGER: f32 = 0.25;
+/// Vectors grouped at once; longer talks are grouped piece by piece first.
+const AT_ONCE: usize = 1_000;
+/// A silence shorter than this is no end of a turn, a sound shorter no turn.
+const BRIDGE: usize = 50;
+const BLIP: usize = 25;
+
+pub struct Speakers {
+    segmentation: Session,
+    embedding: Session,
+}
+
+/// One voice of one window.
+#[derive(Debug, Clone)]
+struct Voice {
+    active: Vec<bool>,
+    /// Seconds it speaks alone.
+    alone: f32,
+    vector: Option<Vec<f32>>,
+}
+
+fn unit(mut vector: Vec<f32>) -> Option<Vec<f32>> {
+    let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !length.is_finite() || length <= f32::EPSILON {
+        return None;
+    }
+    vector.iter_mut().for_each(|v| *v /= length);
+    Some(vector)
+}
+
+fn likeness(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Groups `vectors` by mean likeness until no two groups reach `same`. Each is a
+/// voice, or the mean of so many voices: the product of two means is the mean
+/// likeness of their pairs, as long as the means are not brought to length one.
+fn grouped(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<usize>> {
+    let count = vectors.len();
+    let mut voices: Vec<f32> = vectors.iter().map(|(_, count)| *count).collect();
+    let mut groups: Vec<Vec<usize>> = (0..count).map(|i| vec![i]).collect();
+    let mut like: Vec<Vec<f32>> = vectors
+        .iter()
+        .map(|(a, _)| vectors.iter().map(|(b, _)| likeness(a, b)).collect())
+        .collect();
+    let mut alive: Vec<usize> = (0..count).collect();
+    loop {
+        let mut closest = (same, None);
+        for (nth, &a) in alive.iter().enumerate() {
+            for &b in &alive[nth + 1..] {
+                if like[a][b] >= closest.0 {
+                    closest = (like[a][b], Some((a, b)));
+                }
+            }
+        }
+        let Some((a, b)) = closest.1 else { break };
+        let (of_a, of_b) = (voices[a], voices[b]);
+        for &c in &alive {
+            let mean = (like[a][c] * of_a + like[b][c] * of_b) / (of_a + of_b);
+            like[a][c] = mean;
+            like[c][a] = mean;
+        }
+        let moved = std::mem::take(&mut groups[b]);
+        groups[a].extend(moved);
+        voices[a] += of_b;
+        alive.retain(|&c| c != b);
+    }
+    alive
+        .into_iter()
+        .map(|a| std::mem::take(&mut groups[a]))
+        .collect()
+}
+
+/// Voices that were grouped: their vectors summed as they are and by how long
+/// each was heard, how many they are, and how long they were heard in all.
+#[derive(Clone)]
+struct Group {
+    sum: Vec<f32>,
+    weighted: Vec<f32>,
+    voices: f32,
+    heard: f32,
+}
+
+impl Group {
+    fn of(parts: impl Iterator<Item = Group>) -> Option<Self> {
+        parts.reduce(|mut all, part| {
+            for (slot, value) in all.sum.iter_mut().zip(&part.sum) {
+                *slot += value;
+            }
+            for (slot, value) in all.weighted.iter_mut().zip(&part.weighted) {
+                *slot += value;
+            }
+            all.voices += part.voices;
+            all.heard += part.heard;
+            all
+        })
+    }
+
+    fn mean(&self) -> Vec<f32> {
+        self.sum.iter().map(|v| v / self.voices).collect()
+    }
+}
+
+/// `groups` joined where they are one person.
+fn joined(groups: &[Group], same: f32) -> Vec<Group> {
+    let means: Vec<(Vec<f32>, f32)> = groups.iter().map(|g| (g.mean(), g.voices)).collect();
+    let bare: Vec<(&[f32], f32)> = means.iter().map(|(m, v)| (m.as_slice(), *v)).collect();
+    grouped(&bare, same)
+        .into_iter()
+        .filter_map(|members| Group::of(members.into_iter().map(|m| groups[m].clone())))
+        .collect()
+}
+
+/// The people behind `vectors`, each with how long it was heard alone: one
+/// vector each, the longest heard first.
+fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
+    let mut found: Vec<Group> = Vec::new();
+    for piece in vectors.chunks(AT_ONCE) {
+        let single: Vec<Group> = piece
+            .iter()
+            .map(|(vector, heard)| Group {
+                sum: vector.to_vec(),
+                weighted: vector.iter().map(|v| v * heard).collect(),
+                voices: 1.0,
+                heard: *heard,
+            })
+            .collect();
+        found.extend(joined(&single, same));
+    }
+    // Pieces are joined in turn, for as long as that leaves clearly fewer: a talk
+    // of nothing but noise has as many groups as it has sounds.
+    while found.len() > AT_ONCE {
+        let fewer: Vec<Group> = found
+            .chunks(AT_ONCE)
+            .flat_map(|p| joined(p, same))
+            .collect();
+        let settled = fewer.len() * 10 > found.len() * 9;
+        found = fewer;
+        if settled {
+            break;
+        }
+    }
+    if vectors.len() > AT_ONCE {
+        found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
+        found.truncate(AT_ONCE);
+        found = joined(&found, same);
+    }
+    found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
+    // Each moment lies in several windows.
+    let least = LEAST * (WINDOW / STEP) as f32;
+    let kept = found.iter().filter(|g| g.heard >= least).count();
+    found.truncate(kept.clamp(1, MOST));
+    found.into_iter().filter_map(|g| unit(g.weighted)).collect()
+}
+
+/// Which person each voice of one window is: no two voices are one person, and
+/// the likeness in all is the greatest.
+fn seated(voices: &[Voice], people: &[Vec<f32>]) -> Vec<Option<usize>> {
+    fn seat(
+        at: usize,
+        scores: &[Vec<(usize, f32)>],
+        taken: &mut Vec<Option<usize>>,
+        sum: f32,
+        best: &mut (f32, Vec<Option<usize>>),
+    ) {
+        let Some(score) = scores.get(at) else {
+            if sum > best.0 {
+                *best = (sum, taken.clone());
+            }
+            return;
+        };
+        taken.push(None);
+        seat(at + 1, scores, taken, sum, best);
+        taken.pop();
+        for &(person, like) in score {
+            if taken.contains(&Some(person)) {
+                continue;
+            }
+            taken.push(Some(person));
+            // Two more than the likeness: a seat is always better than none.
+            seat(at + 1, scores, taken, sum + 2.0 + like, best);
+            taken.pop();
+        }
+    }
+    let scores: Vec<Vec<(usize, f32)>> = voices
+        .iter()
+        .map(|voice| {
+            let Some(vector) = &voice.vector else {
+                return Vec::new();
+            };
+            let mut like: Vec<(usize, f32)> = people
+                .iter()
+                .enumerate()
+                .map(|(person, one)| (person, likeness(vector, one)))
+                .filter(|(_, like)| *like >= STRANGER)
+                .collect();
+            // As many as there are voices to compete with: nobody further down is ever chosen.
+            like.sort_by(|a, b| b.1.total_cmp(&a.1));
+            like.truncate(LOCAL);
+            like
+        })
+        .collect();
+    let mut best = (-1.0, vec![None; voices.len()]);
+    seat(0, &scores, &mut Vec::new(), 0.0, &mut best);
+    best.1
+}
+
+/// Every person's turns out of what the windows say, in frames. Whoever is like
+/// nobody stands after the last person: one more speaker, without a vector, so
+/// that nobody is given those words.
+fn turns(
+    windows: &[(usize, Vec<Voice>)],
+    people: &[Vec<f32>],
+    frames: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut votes = vec![vec![0_u16; frames]; people.len() + 1];
+    let mut talking = vec![0_u16; frames];
+    let mut looked = vec![0_u16; frames];
+    for (start, voices) in windows {
+        let first = start / FRAME;
+        let seats = seated(voices, people);
+        for at in 0..voices.first().map_or(0, |v| v.active.len()) {
+            let Some(slot) = looked.get_mut(first + at) else {
+                break;
+            };
+            *slot += 1;
+            for (voice, seat) in voices.iter().zip(&seats) {
+                if voice.active[at] {
+                    talking[first + at] += 1;
+                    votes[seat.unwrap_or(people.len())][first + at] += 1;
+                }
+            }
+        }
+    }
+    let mut on = vec![vec![false; frames]; people.len() + 1];
+    for frame in 0..frames {
+        // How many talk here, as most windows say; more than two are not told apart.
+        let looked = looked[frame].max(1);
+        let many = usize::from((talking[frame] + looked / 2) / looked).min(2);
+        let mut order: Vec<usize> = (0..=people.len())
+            .filter(|&p| votes[p][frame] > 0)
+            .collect();
+        order.sort_by_key(|&p| std::cmp::Reverse(votes[p][frame]));
+        for person in order.into_iter().take(many) {
+            on[person][frame] = true;
+        }
+    }
+    let mut found = Vec::new();
+    for (person, on) in on.iter().enumerate() {
+        let mut open: Option<(usize, usize)> = None;
+        for frame in (0..frames).filter(|&f| on[f]) {
+            open = match open {
+                Some((from, to)) if frame <= to + BRIDGE => Some((from, frame + 1)),
+                Some((from, to)) => {
+                    found.push((from, to, person));
+                    Some((frame, frame + 1))
+                }
+                None => Some((frame, frame + 1)),
+            };
+        }
+        found.extend(open.map(|(from, to)| (from, to, person)));
+    }
+    found.retain(|(from, to, _)| to - from >= BLIP);
+    found.sort_unstable();
+    found
+}
+
+/// The segmentation's seven answers: nobody, one of three, or two of them.
+const ANSWERS: [[bool; LOCAL]; 7] = [
+    [false, false, false],
+    [true, false, false],
+    [false, true, false],
+    [false, false, true],
+    [true, true, false],
+    [true, false, true],
+    [false, true, true],
+];
+
+impl Speakers {
+    /// # Errors
+    /// A model file that is not what its name says.
+    pub fn load(
+        segmentation: &Path,
+        embedding: &Path,
+        threads: usize,
+    ) -> Result<Self, EngineError> {
+        Ok(Self {
+            segmentation: session(segmentation, threads)?,
+            embedding: session(embedding, threads)?,
+        })
+    }
+
+    /// A voice's vector, of length one; `None` for less than half a second.
+    ///
+    /// # Errors
+    /// The model's own.
+    pub fn vector(&mut self, samples: &[f32]) -> Result<Option<Vec<f32>>, EngineError> {
+        if samples.len() < RATE / 2 {
+            return Ok(None);
+        }
+        let frames = kaldi(samples, MELS);
+        let shape = [1, frames.count(), MELS];
+        let outputs = self
+            .embedding
+            .run(ort::inputs![
+                "feats" => TensorRef::from_array_view((shape, frames.values.as_slice())).map_err(voices)?,
+            ])
+            .map_err(voices)?;
+        let vector = outputs["embs"]
+            .try_extract_tensor::<f32>()
+            .map_err(voices)?
+            .1
+            .to_vec();
+        Ok(unit(vector))
+    }
+
+    /// The voices of each window of `samples`, with their vectors.
+    fn windows(&mut self, samples: &[f32]) -> Result<Vec<(usize, Vec<Voice>)>, EngineError> {
+        let last = samples.len().saturating_sub(WINDOW).div_ceil(STEP);
+        // Starts on the frames' own grid, so that windows are laid over each other exactly.
+        let starts: Vec<usize> = (0..=last).map(|i| i * STEP / FRAME * FRAME).collect();
+        let mut found = Vec::with_capacity(starts.len());
+        for batch in starts.chunks(BATCH) {
+            let mut input = vec![0.0; batch.len() * WINDOW];
+            for (row, &start) in input.chunks_mut(WINDOW).zip(batch) {
+                let heard = &samples[start.min(samples.len())..(start + WINDOW).min(samples.len())];
+                row[..heard.len()].copy_from_slice(heard);
+            }
+            let scores: Vec<f32> = {
+                let outputs = self
+                    .segmentation
+                    .run(ort::inputs![
+                        "x" => TensorRef::from_array_view(([batch.len(), 1, WINDOW], input.as_slice())).map_err(voices)?,
+                    ])
+                    .map_err(voices)?;
+                outputs["y"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(voices)?
+                    .1
+                    .to_vec()
+            };
+            let frames = scores.len() / batch.len() / ANSWERS.len();
+            for (scores, &start) in scores.chunks(frames * ANSWERS.len()).zip(batch) {
+                let answers: Vec<[bool; LOCAL]> = scores
+                    .chunks(ANSWERS.len())
+                    .map(|frame| {
+                        let best =
+                            (0..ANSWERS.len()).max_by(|a, b| frame[*a].total_cmp(&frame[*b]));
+                        ANSWERS[best.unwrap_or(0)]
+                    })
+                    .collect();
+                let mut of_window = Vec::with_capacity(LOCAL);
+                for local in 0..LOCAL {
+                    let active: Vec<bool> = answers.iter().map(|a| a[local]).collect();
+                    if !active.contains(&true) {
+                        continue;
+                    }
+                    let mut sound = Vec::new();
+                    for (at, answer) in answers.iter().enumerate() {
+                        if answer[local] && answer.iter().filter(|on| **on).count() == 1 {
+                            let from = (start + at * FRAME + LATER).min(samples.len());
+                            sound.extend_from_slice(
+                                &samples[from..(from + FRAME).min(samples.len())],
+                            );
+                        }
+                    }
+                    let alone = sound.len() as f32 / RATE as f32;
+                    let vector = if alone >= MAKES {
+                        self.vector(&sound)?
+                    } else {
+                        None
+                    };
+                    of_window.push(Voice {
+                        active,
+                        alone,
+                        vector,
+                    });
+                }
+                found.push((start, of_window));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Who spoke when in `samples`.
+    ///
+    /// # Errors
+    /// The models' own.
+    pub fn hear(&mut self, samples: &[f32]) -> Result<DiarOutput, EngineError> {
+        let windows = self.windows(samples)?;
+        let of = |least: f32| -> Vec<(&[f32], f32)> {
+            windows
+                .iter()
+                .flat_map(|(_, voices)| voices)
+                .filter(|voice| voice.alone >= least)
+                .filter_map(|voice| Some((voice.vector.as_deref()?, voice.alone)))
+                .collect()
+        };
+        let mut founding = of(FOUNDS);
+        if founding.is_empty() {
+            founding = of(MAKES);
+        }
+        if founding.is_empty() {
+            return Ok(DiarOutput::default());
+        }
+        let people = people(&founding, SAME);
+        let name = |person: usize| format!("v{person}");
+        let turns = turns(&windows, &people, samples.len().div_ceil(FRAME));
+        let second = |frame: usize| {
+            let later = if frame == 0 { 0 } else { LATER };
+            (frame * FRAME + later).min(samples.len()) as f64 / RATE as f64
+        };
+        Ok(DiarOutput {
+            speakers: people
+                .into_iter()
+                .enumerate()
+                .filter(|(person, _)| turns.iter().any(|(.., p)| p == person))
+                .map(|(person, embedding)| DiarSpeaker {
+                    speaker: name(person),
+                    embedding,
+                })
+                .collect(),
+            segments: turns
+                .into_iter()
+                .map(|(from, to, person)| DiarSegment {
+                    speaker: name(person),
+                    start: second(from),
+                    end: second(to),
+                })
+                .collect(),
+        })
+    }
+}
+
+fn voices(error: ort::Error) -> EngineError {
+    failed("the voice models", error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A vector near axis `person`, `off` away from it.
+    fn near(person: usize, off: f32) -> Vec<f32> {
+        let mut vector = vec![0.0; 8];
+        vector[person] = 1.0;
+        vector[7] = off;
+        unit(vector).expect("a length")
+    }
+
+    fn voice(range: std::ops::Range<usize>, person: usize) -> Voice {
+        Voice {
+            active: (0..592).map(|f| range.contains(&f)).collect(),
+            alone: 5.0,
+            vector: Some(near(person, 0.1)),
+        }
+    }
+
+    #[test]
+    fn as_many_people_are_found_as_there_are_voices_and_the_longest_heard_is_first() {
+        let vectors: Vec<Vec<f32>> = (0..30)
+            .map(|i| near(if i % 3 == 0 { 1 } else { 0 }, (i % 5) as f32 * 0.1))
+            .collect();
+        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let people = people(&heard, SAME);
+        assert_eq!(people.len(), 2);
+        assert!(likeness(&people[0], &near(0, 0.2)) > 0.95);
+    }
+
+    #[test]
+    fn a_long_talk_grouped_in_pieces_finds_the_same_people() {
+        let vectors: Vec<Vec<f32>> = (0..2_300).map(|i| near(i % 3, 0.1)).collect();
+        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        assert_eq!(people(&heard, SAME).len(), 3);
+    }
+
+    #[test]
+    fn two_voices_that_are_a_little_alike_stay_two() {
+        let mut other = vec![0.0; 8];
+        (other[0], other[1]) = (0.5, 0.866);
+        let (a, b) = (near(0, 0.0), other);
+        let heard: Vec<(&[f32], f32)> = (0..20)
+            .map(|i| {
+                (
+                    if i % 2 == 0 {
+                        a.as_slice()
+                    } else {
+                        b.as_slice()
+                    },
+                    4.0,
+                )
+            })
+            .collect();
+        assert_eq!(people(&heard, SAME).len(), 2);
+    }
+
+    /// Two people whose voices are 0.46 alike in the mean, each spread out so that
+    /// the middles of the two are 0.6 alike and more.
+    #[test]
+    fn people_are_told_apart_by_the_mean_of_their_pairs_and_not_by_their_middles() {
+        let spread = |person: usize, i: usize| {
+            let mut vector = vec![0.0; 40];
+            vector[0] = 0.68;
+            vector[1 + person] = 0.53;
+            vector[3 + (i % 18) * 2 + person] = 0.507;
+            unit(vector).expect("a length")
+        };
+        let vectors: Vec<Vec<f32>> = (0..2_400).map(|i| spread(i % 2, i / 2)).collect();
+        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let found = people(&heard, SAME);
+        assert_eq!(found.len(), 2);
+        assert!(
+            likeness(&found[0], &found[1]) > SAME,
+            "the middles alone would join them"
+        );
+    }
+
+    #[test]
+    fn a_voice_like_nobody_is_not_given_to_somebody() {
+        let people = vec![near(0, 0.0), near(1, 0.0)];
+        assert_eq!(seated(&[voice(0..200, 5)], &people), [None]);
+    }
+
+    #[test]
+    fn a_stranger_has_turns_of_their_own_and_nobody_else_gets_them() {
+        let people = vec![near(0, 0.0), near(1, 0.0)];
+        let windows = vec![(0, vec![voice(0..200, 0), voice(250..400, 5)])];
+        assert_eq!(turns(&windows, &people, 592), [(0, 200, 0), (250, 400, 2)]);
+    }
+
+    #[test]
+    fn a_long_talk_of_noise_comes_to_an_end() {
+        let noise = |i: usize| {
+            let mut vector = vec![0.0; 64];
+            (0..6).for_each(|k| {
+                vector[(i * (k * 7 + 3) + k * k * 11) % 64] += 1.0 + (i % (k + 5)) as f32
+            });
+            unit(vector).expect("a length")
+        };
+        let vectors: Vec<Vec<f32>> = (0..2_300).map(noise).collect();
+        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        assert!(people(&heard, SAME).len() <= MOST);
+    }
+
+    #[test]
+    fn a_hundred_people_cost_a_window_no_more_than_three() {
+        let people: Vec<Vec<f32>> = (0..400).map(|i| near(i % 7, i as f32 * 0.01)).collect();
+        let voices = [voice(0..200, 0), voice(200..300, 1), voice(300..400, 2)];
+        let begun = std::time::Instant::now();
+        assert!(seated(&voices, &people).iter().all(Option::is_some));
+        assert!(begun.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn two_voices_of_one_window_are_never_one_person() {
+        let people = vec![near(0, 0.0), near(1, 0.0)];
+        let mut second = voice(300..500, 0);
+        // More like the first person, and a little like the second.
+        let mut between = near(0, 0.0);
+        between[1] = 0.5;
+        second.vector = unit(between);
+        let seats = seated(&[voice(0..200, 0), second], &people);
+        assert_eq!(seats, [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn who_talks_at_once_has_a_turn_each() {
+        let people = vec![near(0, 0.0), near(1, 0.0)];
+        let windows = vec![(0, vec![voice(0..300, 0), voice(200..500, 1)])];
+        assert_eq!(turns(&windows, &people, 592), [(0, 300, 0), (200, 500, 1)]);
+    }
+
+    #[test]
+    fn a_short_silence_does_not_end_a_turn_and_a_blip_is_none() {
+        let people = vec![near(0, 0.0)];
+        let mut spoken = voice(0..100, 0);
+        spoken.active[130..200].fill(true);
+        spoken.active[400..410].fill(true);
+        assert_eq!(turns(&[(0, vec![spoken])], &people, 592), [(0, 200, 0)]);
+    }
+}

@@ -38,6 +38,18 @@ pub struct TranscriptionPlan {
     pub recorded_at: Option<String>,
 }
 
+impl TranscriptionPlan {
+    /// What the transcript is called: the session's folder, or the file.
+    #[must_use]
+    pub fn title(&self) -> Option<String> {
+        let named = match self.source {
+            SourceKind::Recording => self.out_json.parent()?.file_name(),
+            SourceKind::File => self.parts.first()?.file.file_name(),
+        };
+        named.map(|name| name.to_string_lossy().into_owned())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanPart {
     pub file: PathBuf,

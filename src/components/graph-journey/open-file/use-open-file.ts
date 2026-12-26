@@ -44,7 +44,7 @@ export interface OpenFileState {
   /** The room it has: the stone where that is asked for and the map has it, else all of the view. */
   room: FileRoom;
   face: FileFace | null;
-  /** It stands over the map, which is inert under it. */
+  /** It stands over the map, which is inert under it. Not while it is hidden itself, under an answer. */
   covers: boolean;
   /** Whether it stands before the person, given the answer that stands, if any. */
   shown(answer: SearchQuestion | null): boolean;
@@ -53,6 +53,8 @@ export interface OpenFileState {
   setFace(face: FileFace | null): void;
   /** A dialog of the viewer's is open. */
   setModal(open: boolean): void;
+  /** It is open and not to be seen: an answer stands in its place, and the map is the person's. */
+  setHidden(hidden: boolean): void;
   door: { current: FileDoor | null };
   /** Goes at once while no file is open, else when it may be left. */
   leave(go: () => void): void;
@@ -73,6 +75,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
   const [wanted, want] = useState<FileRoom>("stone");
   const [face, setFace] = useState<FileFace | null>(null);
   const [modal, setModal] = useState(false);
+  const [hidden, setHidden] = useState(false);
   const door = useRef<FileDoor | null>(null);
   const open = useCallback(
     (next: OpenLeaf | null) => {
@@ -84,6 +87,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
       }
       want("stone");
       setModal(false);
+      setHidden(false);
       setLeaf(next);
     },
     [detached],
@@ -98,7 +102,8 @@ export function useOpenFile(detached: boolean): OpenFileState {
       leaf,
       room,
       face,
-      covers: leaf !== null && (room === "full" || modal),
+      // Under an answer it has no face, and so no other room than the full one.
+      covers: leaf !== null && !hidden && (room === "full" || modal),
       shown: (answer) =>
         leaf !== null &&
         (answer === null || (leaf.over !== null && asks(leaf.over) === asks(answer))),
@@ -106,6 +111,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
       want,
       setFace,
       setModal,
+      setHidden,
       door,
       leave,
       first:
@@ -114,7 +120,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
           unless?.(...to) ? go(...to) : leave(() => go(...to)),
       owns: (event) => door.current?.owns(event) ?? false,
     }),
-    [leaf, room, face, modal, open, leave],
+    [leaf, room, face, modal, hidden, open, leave],
   );
 }
 

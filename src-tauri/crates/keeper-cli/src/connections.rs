@@ -145,7 +145,7 @@ pub(crate) fn main(args: Args, printer: &Printer) -> u8 {
     exit_code(&answer)
 }
 
-fn exit_code(answer: &Value) -> u8 {
+pub(crate) fn exit_code(answer: &Value) -> u8 {
     if answer["ok"] == true {
         return if answer["outcome"] == "queued" {
             EXIT_DEFERRED
@@ -209,23 +209,23 @@ fn sentence(answer: &Value) -> String {
 }
 
 /// A refusal the same call never gets past.
-fn never(code: &str, message: &str) -> Value {
+pub(crate) fn never(code: &str, message: &str) -> Value {
     failure(code, message)
 }
 
 /// A failure the same call may get past.
-fn later(code: &str, message: &str) -> Value {
+pub(crate) fn later(code: &str, message: &str) -> Value {
     let mut answer = failure(code, message);
     answer["retryable"] = json!(true);
     answer
 }
 
-fn offline() -> Value {
+pub(crate) fn offline() -> Value {
     later("offline", "the server is not reached")
 }
 
 /// The replica's or the server's error, by whether asking again may help.
-fn replica_failure(error: &ReplicaError) -> Value {
+pub(crate) fn replica_failure(error: &ReplicaError) -> Value {
     match error {
         ReplicaError::Rejected { code, message }
         | ReplicaError::Remote {
@@ -238,7 +238,7 @@ fn replica_failure(error: &ReplicaError) -> Value {
     }
 }
 
-fn jobs_failure(error: &JobsError) -> Value {
+pub(crate) fn jobs_failure(error: &JobsError) -> Value {
     match error {
         JobsError::Invalid(refusal) => never(refusal.code(), "the command breaks the contract"),
         JobsError::UnknownJob => never("unknown_job", "no such run"),
@@ -250,7 +250,7 @@ fn jobs_failure(error: &JobsError) -> Value {
 }
 
 /// A verb of `files` as this module's answers tell a retry: by its exit code.
-fn files_answer(answer: Value) -> Value {
+pub(crate) fn files_answer(answer: Value) -> Value {
     let mut answer = answer;
     if files::exit_code(&answer) == EXIT_FAILURE {
         answer["retryable"] = json!(true);
@@ -258,11 +258,11 @@ fn files_answer(answer: Value) -> Value {
     answer
 }
 
-fn files_failure(error: &FilesError) -> Value {
+pub(crate) fn files_failure(error: &FilesError) -> Value {
     files_answer(keeper_files::module::failure_answer(error))
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -483,19 +483,19 @@ struct Kept {
 }
 
 /// The domain a verb acts on, opened.
-struct Domain {
-    source: Source,
-    jobs: Jobs,
-    url: String,
-    state: PathBuf,
-    token: String,
+pub(crate) struct Domain {
+    pub(crate) source: Source,
+    pub(crate) jobs: Jobs,
+    pub(crate) url: String,
+    pub(crate) state: PathBuf,
+    pub(crate) token: String,
     /// How long the whole verb may wait for rows.
-    wait: Duration,
-    since: Instant,
+    pub(crate) wait: Duration,
+    pub(crate) since: Instant,
 }
 
 impl Domain {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.source.database
     }
 
@@ -505,7 +505,7 @@ impl Domain {
 
     /// Hold exactly `values` of `variable` and wait until the server gave every
     /// one of them, in a round of this process. `Ok(false)`: it refuses one.
-    fn hold(&self, variable: &str, values: &[String]) -> Result<bool, Value> {
+    pub(crate) fn hold(&self, variable: &str, values: &[String]) -> Result<bool, Value> {
         let replica = &self.source.replica;
         let base = WindowBase::along(variable);
         let failed = |error: ReplicaError| replica_failure(&error);
@@ -651,7 +651,7 @@ impl Domain {
 
     /// Send what waits in the queue; nothing new is started before the server
     /// took the end of an earlier run.
-    fn flush(&self, now_ms: u64) -> Result<(), Value> {
+    pub(crate) fn flush(&self, now_ms: u64) -> Result<(), Value> {
         // A server that refuses this runner is asked twice a minute.
         self.jobs.forget_refused().map_err(|e| jobs_failure(&e))?;
         let sent = self.jobs.flush(now_ms).map_err(|e| jobs_failure(&e))?;
@@ -810,7 +810,7 @@ impl Domain {
 
     /// The drive the targets are in, and the domain's files with every row of
     /// it: the only drive of the domain beside the device log, or `main`.
-    fn drive(&self) -> Result<(Files, Option<String>), Value> {
+    pub(crate) fn drive(&self) -> Result<(Files, Option<String>), Value> {
         let files = self.files()?;
         if !self.hold(keeper_files::DOMAIN_VARIABLE, &[self.name().to_owned()])? {
             return Ok((files, None));
@@ -934,7 +934,7 @@ impl Domain {
 }
 
 /// The folder at `path` of `drive`, by its entry id.
-fn folder_at(files: &Files, drive: &str, path: &str) -> Result<Option<String>, Value> {
+pub(crate) fn folder_at(files: &Files, drive: &str, path: &str) -> Result<Option<String>, Value> {
     let target = Target::Path {
         drive: drive.to_owned(),
         path: path.to_owned(),
@@ -958,7 +958,7 @@ fn rested_ms(job: &Job) -> u64 {
 }
 
 /// What a run was asked with.
-fn params_of(job: &Job) -> Value {
+pub(crate) fn params_of(job: &Job) -> Value {
     job.input
         .as_ref()
         .and_then(|input| input.get("params"))

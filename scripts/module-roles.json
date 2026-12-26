@@ -61,5 +61,6 @@
   "keeper-t3": "provider",
   "keeper-testkit": "provider",
   "keeper-wire": "transport",
-  "keeper-wire-api": "transport"
+  "keeper-wire-api": "transport",
+  "keeper-transcribe": "composition-root"
 }

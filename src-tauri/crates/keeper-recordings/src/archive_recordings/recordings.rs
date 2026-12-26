@@ -38,7 +38,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::recording::{
-    outside, SegmentEntry, SessionManifest, RECOVERY_MAX_DEPTH, RECOVERY_MAX_VISITS,
+    outside, SegmentEntry, SessionManifest, WalkBudget, RECOVERY_MAX_DEPTH, RECOVERY_MAX_FOLDERS,
+    RECOVERY_MAX_VISITS,
 };
 use keeper_core::error::ArchiveError;
 use keeper_core::vm::RecordingDurabilityState;
@@ -1095,7 +1096,7 @@ pub fn reconcile_due(last_ms: Option<i64>, asked_ms: Option<i64>, now: i64) -> b
 /// the recorder used, so the result is identical rather than approximate.
 ///
 /// **The walk is the recovery pass's walk**, and reuses its two caps
-/// ([`RECOVERY_MAX_DEPTH`], [`RECOVERY_MAX_VISITS`]) rather than inventing a
+/// ([`RECOVERY_MAX_DEPTH`], and [`WalkBudget`] for the width) rather than inventing a
 /// third notion of "how far into a tree is far enough": the same tree, walked
 /// for a different reason, is bounded the same way. Both skip symlinks and dot
 /// entries. Entries are visited in name order, so a rebuild is reproducible.
@@ -1209,7 +1210,7 @@ pub fn rebuild_from_disk(
 }
 
 /// [`rebuild_from_disk`] with its visit budget as an argument, so the budget's
-/// own behaviour can be proven against a tree of four sessions rather than one
+/// own behaviour can be proven against a tree of a few folders rather than one
 /// of [`RECOVERY_MAX_VISITS`]. Every shipping caller goes through the public
 /// entry point, which always passes the real budget.
 pub fn rebuild_from_disk_within(
@@ -1225,7 +1226,7 @@ pub fn rebuild_from_disk_within(
     // there was something to forget.
     let held_before = count_root_rows(conn, root_kind, profile_id)?;
     let mut written = 0usize;
-    let mut visits = 0usize;
+    let mut budget = WalkBudget::new(max_visits);
     // Whether the walk saw every session folder under the root. Cleared by
     // anything that could have hidden one — an absent or unreadable directory,
     // a manifest that would not load, a folder with no root-relative name, the
@@ -1306,16 +1307,15 @@ pub fn rebuild_from_disk_within(
             if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
-            if visits == max_visits {
+            if !budget.folder() {
                 tracing::warn!(
-                    budget = max_visits,
+                    budget = RECOVERY_MAX_FOLDERS,
                     written,
-                    "archive rebuild: stopping at the visit budget; keeping the sessions found so far"
+                    "archive rebuild: stopping at the folder ceiling; keeping the sessions found so far"
                 );
                 complete = false;
                 break 'walk;
             }
-            visits += 1;
             let folder = entry.path();
             if request.skip.contains(&folder) {
                 // Not read, not rewritten, not descended into: whatever is in
@@ -1362,6 +1362,17 @@ pub fn rebuild_from_disk_within(
                         complete = false;
                     }
                 }
+            }
+            // A recording spends nothing of the budget (`RECOVERY_MAX_VISITS`):
+            // the walk goes in name order, so the newest would be left out.
+            if !budget.visit() {
+                tracing::warn!(
+                    budget = max_visits,
+                    written,
+                    "archive rebuild: stopping at the visit budget; keeping the sessions found so far"
+                );
+                complete = false;
+                break 'walk;
             }
             if depth + 1 < RECOVERY_MAX_DEPTH {
                 children.push(folder);
@@ -3805,7 +3816,7 @@ mod tests {
         for name in ["alpha", "bravo", "charlie", "delta"] {
             seed_session(
                 &root,
-                name,
+                &format!("{name}/deep/session"),
                 Some(&format!("01DEVICE-01{name}")),
                 None,
                 Some("2026-08-08T12:00:00+02:00"),
@@ -3815,10 +3826,10 @@ mod tests {
 
         // The real [`RECOVERY_MAX_VISITS`] would need a fixture of four
         // thousand directories to exercise, so the budget's behaviour is proven
-        // through the seam the public entry point delegates to, with a budget
-        // of two against a root of four sessions.
+        // through the seam the public entry point delegates to: the root's four
+        // folders and the first two below them.
         let capped = memory_db();
-        let outcome = rebuild_from_disk_within(&capped, &request(&root, "folder", None), 2)
+        let outcome = rebuild_from_disk_within(&capped, &request(&root, "folder", None), 6)
             .expect("capped rebuild");
         assert_eq!(
             outcome.written, 2,
@@ -3834,7 +3845,7 @@ mod tests {
         // forget the sessions it never reached.
         let indexed = memory_db();
         assert_eq!(rebuild(&indexed, &root, "folder", None), 4);
-        let outcome = rebuild_from_disk_within(&indexed, &request(&root, "folder", None), 2)
+        let outcome = rebuild_from_disk_within(&indexed, &request(&root, "folder", None), 6)
             .expect("capped rebuild over an indexed root");
         assert_eq!((outcome.written, outcome.removed), (2, 0));
         assert_eq!(
@@ -3848,6 +3859,38 @@ mod tests {
         // nothing else's.
         let whole = memory_db();
         assert_eq!(rebuild(&whole, &root, "folder", None), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn more_recordings_than_the_visit_budget_are_all_listed_and_a_deleted_one_goes() {
+        let dir = temp_dir();
+        let root = dir.join("recordings");
+        for name in ["alpha", "bravo", "charlie", "delta"] {
+            seed_session(
+                &root,
+                &format!("2026/{name}"),
+                Some(&format!("01DEVICE-01{name}")),
+                None,
+                Some("2026-08-08T12:00:00+02:00"),
+                &[],
+            );
+        }
+        // The year's folder is the only one that is no recording.
+        let conn = memory_db();
+        let outcome = rebuild_from_disk_within(&conn, &request(&root, "folder", None), 1)
+            .expect("rebuild with a budget of one");
+        assert_eq!((outcome.written, outcome.removed), (4, 0));
+
+        std::fs::remove_dir_all(root.join("2026/bravo")).expect("delete one");
+        let outcome = rebuild_from_disk_within(&conn, &request(&root, "folder", None), 1)
+            .expect("rebuild after one was deleted");
+        assert_eq!(
+            (outcome.written, outcome.removed),
+            (3, 1),
+            "the walk saw the whole root, so it may forget the one that is gone"
+        );
+        assert_eq!(count(&conn, "recordings"), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

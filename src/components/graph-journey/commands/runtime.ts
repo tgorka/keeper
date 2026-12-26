@@ -6,6 +6,7 @@ import { createElement, type KeyboardEvent, type ReactNode } from "react";
 import { nextIndex } from "@/components/slash-menu/slash-menu";
 import { DictationMic, insertDictatedText } from "@/components/voice/dictation-mic";
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
+import { NOT_ASKED_HERE } from "../cypher/contract";
 import type { JourneyCommandsShell } from "../shell-port";
 import { CommandMenu } from "./command-menu";
 import { isSlashSyntax } from "./detect";
@@ -41,15 +42,20 @@ export interface CommandRuntimeSnapshot {
   message: { tone: "error" | "hint"; text: string } | null;
 }
 
+const opensCypher = ({ module, action }: RegistryCommandVm) =>
+  module === "graph" && action === "cypher";
+
 /** keeper's own commands come first and win; the saved ones are asked where those know no answer. */
 function read(
   text: string,
   commands: readonly RegistryCommandVm[],
   drivesOf: DrivesLookup,
-  inBar: SavedInBar | undefined,
+  { saved: inBar, queries }: Pick<CommandActions, "saved" | "queries">,
 ): Pick<CommandRuntimeSnapshot, "parsed" | "suggestions"> {
   const parsed = parseCommand(text, commands, drivesOf);
-  const suggestions = commandCompletions(text, commands, drivesOf);
+  // Known everywhere, so it never names a saved thing or goes as words; offered where it works.
+  const offered = queries === false ? commands.filter((one) => !opensCypher(one)) : commands;
+  const suggestions = commandCompletions(text, offered, drivesOf);
   if (inBar === undefined || !isSlashSyntax(text.trim())) return { parsed, suggestions };
   const saved = savedCommands(inBar.places);
   const open = parsed.kind === "incomplete";
@@ -78,16 +84,18 @@ export function deriveCommands(
   drivesOf: DrivesLookup,
   highlight: number,
   feedback: string | null,
-  inBar?: SavedInBar,
+  here: Pick<CommandActions, "saved" | "queries"> = {},
 ): CommandRuntimeSnapshot {
-  const { parsed, suggestions } = read(text, commands, drivesOf, inBar);
+  const { parsed, suggestions } = read(text, commands, drivesOf, here);
   const safeHighlight = suggestions.length === 0 ? 0 : Math.min(highlight, suggestions.length - 1);
   const going = suggestions[safeHighlight]?.saved ?? (parsed.kind === "go" ? parsed.saved : null);
   let message: CommandRuntimeSnapshot["message"] = null;
   if (feedback !== null) message = { tone: "error", text: feedback };
   else if (going !== null) message = { tone: "hint", text: `Enter goes to ${going.title}.` };
   else if (parsed.kind === "error") message = { tone: "error", text: parsed.message };
-  else if (parsed.kind === "run") message = { tone: "hint", text: commandSummary(parsed) };
+  else if (parsed.kind === "run" && here.queries === false && opensCypher(parsed.command)) {
+    message = { tone: "error", text: NOT_ASKED_HERE };
+  } else if (parsed.kind === "run") message = { tone: "hint", text: commandSummary(parsed) };
   else if (parsed.kind === "incomplete" && suggestions.length === 0) {
     message = { tone: "hint", text: parsed.reason };
   }
@@ -96,6 +104,8 @@ export function deriveCommands(
 
 export interface CommandActions {
   shell?: JourneyCommandsShell;
+  /** Whether Cypher is answered here; `true` where nothing is said. */
+  queries?: boolean;
   saved?: SavedInBar;
   onText(text: string): void;
   getInput?(): HTMLInputElement | null;
@@ -113,7 +123,11 @@ export function executeCommand(
   actions: CommandActions,
 ): void {
   const { command, drive, text: draft } = run;
-  if (command.module === "graph" && command.action === "cypher") {
+  if (opensCypher(command)) {
+    if (actions.queries === false) {
+      actions.setFeedback(NOT_ASKED_HERE);
+      return;
+    }
     actions.setFeedback(null);
     actions.onOpenCypher();
     return;
@@ -235,7 +249,7 @@ export function finishDeferredKey(
   drivesOf: DrivesLookup,
   actions: CommandActions,
 ): void {
-  const { parsed, suggestions } = read(text, commands, drivesOf, actions.saved);
+  const { parsed, suggestions } = read(text, commands, drivesOf, actions);
   if (key === "Tab") {
     if (suggestions[0] !== undefined) acceptSuggestion(suggestions[0], actions);
     return;

@@ -1,14 +1,14 @@
 /** How many rows the open stone lists: all that fit whole, and nothing of its height left over. */
 import { render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FaceList } from "./stone-face";
+import { FaceList, type Pitch } from "./stone-face";
 
 afterEach(() => vi.restoreAllMocks());
 
 const items = Array.from({ length: 30 }, (_, at) => `row ${at}`);
 
 /** The list at its reading size, `height` px tall with its two 10 px insets. */
-function list(height: number, reading = true) {
+function list(height: number, reading = true, pitch: Pitch = { share: 0, least: 34, most: 34 }) {
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(height);
   render(
     <FaceList
@@ -18,7 +18,7 @@ function list(height: number, reading = true) {
       failed={false}
       label="entries"
       idOf={(item) => item}
-      pitch={{ share: 0, least: 34, most: 34 }}
+      pitch={pitch}
       reading={reading}
       startAt={0}
       onTop={() => {}}
@@ -29,11 +29,11 @@ function list(height: number, reading = true) {
       renderRow={(item) => <span>{item}</span>}
     />,
   );
-  const pitch = Number.parseFloat(screen.getAllByRole("listitem")[0].style.height);
+  const shown = Number.parseFloat(screen.getAllByRole("listitem")[0].style.height);
   return {
-    pitch,
-    rows: Math.round((height - 20) / pitch),
-    left: height - 20 - pitch * Math.floor((height - 20) / pitch + 0.001),
+    pitch: shown,
+    rows: Math.round((height - 20) / shown),
+    left: height - 20 - shown * Math.floor((height - 20) / shown + 0.001),
   };
 }
 
@@ -53,5 +53,21 @@ describe("the list at its reading size", () => {
 
   it("does not pull the rows of a very low list apart", () => {
     expect(list(80).pitch).toBe(40);
+  });
+});
+
+describe("rows of 48 px", () => {
+  const MATCH: Pitch = { share: 0, least: 48, most: 48 };
+  it("go as many as are nearest with a mouse, and never under their height with a finger", () => {
+    expect(list(300, false, MATCH).rows).toBe(6);
+    document.body.replaceChildren();
+    const said = list(300, false, { ...MATCH, touch: true });
+    expect(said.rows).toBe(5);
+    expect(said.pitch).toBeGreaterThanOrEqual(48);
+  });
+
+  it("are 44 px at least under a finger, at the reading size too", () => {
+    const TOUCHED: Pitch = { share: 0, least: 44, most: 44, touch: true };
+    expect(list(379, true, TOUCHED).pitch).toBeGreaterThanOrEqual(44);
   });
 });

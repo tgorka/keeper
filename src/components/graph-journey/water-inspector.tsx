@@ -510,6 +510,8 @@ export interface WaterInspectorProps extends PressedRowProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** Nothing is changed from here: it only says (`JourneyShell.changes`). */
+  fixed?: boolean;
   /** The command of the inspected node, while it is saved (MW/AD-3). */
   command?: CommandRowProps;
 }
@@ -826,7 +828,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                 )}
               </>
             )}
-            {!inspector.editing && model?.editable && (
+            {!inspector.editing && model?.editable && props.fixed !== true && (
               <button type="button" className="journey-water-btn" data-edit onClick={startEdit}>
                 <Pencil className="size-3.5" aria-hidden />
                 Edit

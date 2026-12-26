@@ -30,8 +30,9 @@ export interface KeptAnswer {
   /**
    * `partial`, `failed` and `gone` are of the last asking: everything else is what the last whole one
    * said. `gone` is the folder it asks under: what everywhere holds is another search's answer.
+   * `elsewhere` is a query where none is answered ({@link Atlas.queries}): it is never asked.
    */
-  status: "unread" | "ready" | "partial" | "failed" | "gone";
+  status: "unread" | "ready" | "partial" | "failed" | "gone" | "elsewhere";
   /** Hits, or a query's rows. */
   count: number;
   /** It goes on past the first {@link KEPT_HITS}, which are what `links` and `fresh` are about. */
@@ -143,6 +144,7 @@ const many = (n: number, more: boolean) =>
 export function keptReading({ status, count, more, links, fresh }: KeptAnswer): PlaceReading {
   const icon = "search";
   if (status === "unread") return { tone: "quiet", text: "Not checked yet", icon };
+  if (status === "elsewhere") return { tone: "quiet", text: "Not on this device", icon };
   if (status === "gone") return { tone: "quiet", text: "Its folder is gone", icon };
   if (status !== "ready") return { tone: "quiet", text: "Not checked", icon };
   if (fresh.length > 0) {
@@ -261,6 +263,9 @@ const NOT_WHOLE: Outcome = {
   again: true,
 };
 
+const elsewhere = (atlas: Atlas | null, { how }: SearchQuestion) =>
+  how === "cypher" && atlas?.queries === false;
+
 /** Ask `question` as the bar does, as far as {@link KEPT_HITS}; `null` once `goesOn` says no. */
 async function find(
   atlas: Atlas,
@@ -372,6 +377,7 @@ export function useKeptSearches(input: KeptSearchesInput): KeptAnswers {
         for (const search of searches) {
           const turn = turns.current.get(search.id);
           if (turn === undefined || turn.dueAt === null) continue;
+          if (elsewhere(atlas, search.question)) continue;
           if (next === null || turn.dueAt < next.dueAt) next = { search, turn, dueAt: turn.dueAt };
         }
         if (next === null) return;
@@ -478,6 +484,10 @@ export function useKeptSearches(input: KeptSearchesInput): KeptAnswers {
   return useMemo(() => {
     const answers: Record<string, KeptAnswer> = {};
     for (const { id, question, known } of searches) {
+      if (elsewhere(atlas, question)) {
+        answers[id] = { ...UNREAD, status: "elsewhere" };
+        continue;
+      }
       const one = read.get(id);
       if (one === undefined || one.asks !== askedBy(question)) {
         answers[id] = UNREAD;
@@ -489,5 +499,5 @@ export function useKeptSearches(input: KeptSearchesInput): KeptAnswers {
       answers[id] = { ...one.found, fresh };
     }
     return answers;
-  }, [searches, read]);
+  }, [atlas, searches, read]);
 }

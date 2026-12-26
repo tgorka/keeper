@@ -42,6 +42,10 @@ keeper-ports = { path = "../keeper-ports" }
 tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing = { workspace = true }
 
+# The graph module on a computer; on a phone and a tablet its map alone (D-116). It is not made for Windows.
+[target.'cfg(unix)'.dependencies]
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
+
 # The desktop half (`src/desktop.rs`): the modules bound to this device's
 # domains at a switch-on, the one A2UI store's module, and the socket's
 # switch, on macOS and Linux, where the shell serves `wire.sock`.
@@ -53,7 +57,6 @@ keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
-keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 # The companion module and its provider (CO/AD-3, `src/companion.rs`): its
 # switch is `companion.enabled` in `wire/state.db`. Never on a phone.

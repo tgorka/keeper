@@ -49,8 +49,9 @@ export async function opened({
   places = placesFixture(0),
   doc = docFixture(0) as PlacesDoc | null,
   port = placesPort(places, doc) as ReturnType<typeof placesPort> | undefined,
+  shell = {} as Partial<JourneyShell>,
 } = {}) {
-  const view = render(<RiverView shell={shellWith(port)} />);
+  const view = render(<RiverView shell={{ ...shellWith(port), ...shell }} />);
   await screen.findByRole("list", { name: "All drives entries" });
   return { port: port as ReturnType<typeof placesPort>, view };
 }

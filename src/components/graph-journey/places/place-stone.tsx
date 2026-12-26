@@ -579,6 +579,8 @@ function useKeptFocus(root: RefObject<HTMLElement | null>, rows: readonly PlaceR
 export interface PlaceStoneProps extends FromPlace {
   place: PlaceVm;
   bounds: Rect;
+  /** Its rows are pressed with a finger. */
+  touch?: boolean;
   /** The rock it is drawn on (`artSources`). */
   cutout: string;
   onlyFresh: boolean;
@@ -625,6 +627,7 @@ export function PlaceStone(props: PlaceStoneProps) {
 function Stone({
   place,
   bounds,
+  touch,
   cutout,
   onlyFresh,
   onOnlyFresh,
@@ -769,6 +772,7 @@ function Stone({
               label={`${title} entries`}
               rows={rows}
               width={bounds.width}
+              touch={touch}
               returnedTo={touched ? null : returnedTo}
               selected={picked}
               openAt={at.current.onlyFresh === onlyFresh ? at.current.top : 0}

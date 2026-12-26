@@ -569,6 +569,16 @@ describe("a version put back (E09-REQ-06)", () => {
     await fileIsShown();
   });
 
+  it("takes no name where nothing may be named, though its drive has names", async () => {
+    canName = true;
+    const { unmount } = open();
+    expect(await screen.findAllByRole("button", { name: /^Name / })).not.toHaveLength(0);
+    unmount();
+    open({ canName: false });
+    await rows();
+    expect(screen.queryByRole("button", { name: /^Name / })).toBeNull();
+  });
+
   it("is not offered where the file cannot be saved, nor over unsaved text", async () => {
     const { unmount } = open({ canRestore: false });
     fireEvent.click(await row(held[0]));

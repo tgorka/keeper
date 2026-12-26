@@ -31,6 +31,7 @@ pub mod bank;
 pub mod corrections;
 pub mod dictionary;
 pub mod engine;
+pub mod hear;
 pub mod media;
 pub use keeper_notes::transcription::{model, render, words};
 pub mod models;

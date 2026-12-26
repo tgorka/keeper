@@ -6,6 +6,9 @@
 import type { GraphVocabularyOutput } from "@/lib/core/gen/operations";
 import type { CypherMistake } from "../atlas";
 
+/** What is said of a query where none is answered (`JourneyShell.queries`), whoever asks it. */
+export const NOT_ASKED_HERE = "A Cypher query does not work on this device.";
+
 /** The names of every drive the bar searches, one list. */
 export type CypherVocabulary = Pick<
   GraphVocabularyOutput,

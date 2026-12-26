@@ -41,6 +41,8 @@ export async function rowCounts(
   first: NonNullable<Finder["results"]["first"]>,
   hits: readonly FinderHit[],
 ) {
+  // They are counted by a query, and without one a file has no way to them.
+  if (!atlas.queries) return { first, unavailable: false, button: () => null };
   let reads = pages.get(first);
   if (!reads) {
     reads = new Map();

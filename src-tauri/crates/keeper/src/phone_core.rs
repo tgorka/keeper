@@ -1,9 +1,9 @@
 //! The ports a phone's and a tablet's shell lends keeper's core (story keeperbook 4.1, D-108),
 //! and the moments it tells it of: the start, the app going behind others, and its return.
 //!
-//! The core binds the files module to the domains this device holds
-//! (`keeper_daemon::Core::follow_phone`), so `files.*` and `files.live_*` answer keeper's own
-//! window as on a laptop. A phone has no `keeperd`, no socket and no lock to win: the app is the
+//! The core binds the files module and the graph's map (D-116) to the domains this device holds
+//! (`keeper_daemon::Core::follow_phone`), so `files.*`, `files.live_*` and what the River view reads
+//! answer keeper's own window as on a laptop. A phone has no `keeperd`, no socket and no lock to win: the app is the
 //! one process on its data.
 
 use std::sync::Arc;

@@ -26,9 +26,9 @@
 //!   Modules other than `app`, `files` and `a2ui` contribute nothing to the
 //!   interface, so the registry is unchanged by a binding.
 //!
-//! - On iOS and Android the shell binds `app`, `link` and `files` alone to
-//!   the domains the device holds (`Core::follow_phone`, `src/phone.rs`,
-//!   D-108). When to bind, and what outlives a binding, is one code for
+//! - On iOS and Android the shell binds `app`, `link`, `files` and the
+//!   graph's map alone to the domains the device holds
+//!   (`Core::follow_phone`, `src/phone.rs`, D-108, D-116). When to bind, and what outlives a binding, is one code for
 //!   every target (`src/held.rs`).
 //!
 //! iOS and Android embed it with no wire and no A2UI crate (KD/AD-14). It
@@ -215,7 +215,8 @@ pub fn info(build: String, domains: Vec<DomainVm>, reserved_actions: Vec<String>
 /// The one module list (KD/AD-1), in order: `app` as this target composes it, `link` (KD/AD-8:
 /// it reads the runtime's bound domains, as `app.domains` does); with no domain bound (the start)
 /// `files` with no binding, else the `bound` modules (`desktop.rs`: `graph`, `accounts`, `jobs`,
-/// `files`, `notes`, `calendar`, and with an `Hq` `sessions`, `agents`, `hq`; `phone.rs`: `files`);
+/// `files`, `notes`, `calendar`, and with an `Hq` `sessions`, `agents`, `hq`; `phone.rs`: `files` and
+/// `graph`, its map alone);
 /// then `a2ui`, `companion` and `messages` (macOS and Linux, CO/AD-3, D-53) and `wire` when this
 /// process lists them (`extra`).
 fn modules(

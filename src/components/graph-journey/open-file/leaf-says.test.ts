@@ -76,6 +76,11 @@ describe("what an open file says in the frame's bar", () => {
     ]);
   });
 
+  it("has nothing to change and nobody to comment to where the map is only read", () => {
+    expect(labels("bar", { fixed: true, savable: false })).toEqual(["Versions"]);
+    expect(labels("more", { fixed: true, windows: false })).toEqual(["Reload file"]);
+  });
+
   it("names the kind of file by its ending, when that is one", () => {
     expect(says().badge).toBe("MD");
     expect(says({ fileName: "notes" }).badge).toBeNull();
@@ -94,5 +99,13 @@ describe("what an open file says in the frame's bar", () => {
     } as unknown as LiveFileState;
     expect(leafPeople(live).map(({ name }) => name)).toEqual(["Ada", "Ben"]);
     expect(leafPeople({ ...live, active: false })).toEqual([]);
+  });
+
+  it("offers no name and no deletion where nothing may be changed (D-116)", () => {
+    expect(labels("bar", { fixed: true, savable: false })).toEqual(["Versions"]);
+    const more = labels("more", { fixed: true, savable: false });
+    expect(more).toContain("Reload file");
+    expect(more).not.toContain("Rename…");
+    expect(more).not.toContain("Delete…");
   });
 });

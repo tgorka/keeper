@@ -18,7 +18,10 @@ use keeper_recordings::recording::path_template::{
     PathTemplate, RelativePath, RenderCtx, DEFAULT_TEMPLATE,
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use keeper_recordings::recording::{ManifestStatus, RECOVERY_MAX_DEPTH, RECOVERY_MAX_VISITS};
+use keeper_recordings::recording::{
+    outside, ManifestStatus, WalkBudget, RECOVERY_MAX_DEPTH, RECOVERY_MAX_FOLDERS,
+    RECOVERY_MAX_VISITS,
+};
 use keeper_recordings::recording::{RecordingEvent, SegmentEntry, SessionManifest};
 
 use crate::error::recording_core_error_to_ipc;
@@ -700,8 +703,9 @@ pub fn session_acknowledgement_key<'a>(
 /// - depth is counted in components below `base` (an immediate child is 1) and
 ///   capped at [`RECOVERY_MAX_DEPTH`]: a directory at the cap is still a
 ///   candidate, but nothing below it is ever read;
-/// - the whole walk is capped at [`RECOVERY_MAX_VISITS`] directories, so a root
-///   that is wide rather than deep is bounded too;
+/// - the whole walk is capped at [`RECOVERY_MAX_VISITS`] directories that are no
+///   recording, and at [`RECOVERY_MAX_FOLDERS`] in all, so a root that is wide
+///   rather than deep is bounded too;
 /// - `DirEntry::file_type` decides — never `is_dir()`/metadata — so a symlink is
 ///   skipped rather than followed out of the destination tree;
 /// - a name starting with `.` is skipped whole (`.Trash` and friends: never a
@@ -710,9 +714,11 @@ pub fn session_acknowledgement_key<'a>(
 ///   never descended into, so a stray manifest inside a session cannot produce a
 ///   second card. A `manifest.json` that does not load marks nothing — the
 ///   directory is descended into as usual, so one unparseable file dropped in an
-///   intermediate folder cannot hide every session beneath it.
+///   intermediate folder cannot hide every session beneath it. A finished
+///   recording from elsewhere is not descended into either.
 ///
-/// **What the two walks actually share** is the two constants above, imported
+/// **What the two walks actually share** is the constants above and what counts
+/// against them ([`WalkBudget`]), imported
 /// from `keeper_core::recording` so the pass that MARKS a session `recovered`
 /// and this scan that SURFACES it can never disagree about how far they reach.
 /// The CODE is still duplicated, deliberately: the core's walk mutates
@@ -754,10 +760,9 @@ pub fn scan_recovered_sessions_within(
     // the acknowledgement key is `session_acknowledgement_key`, which prefers
     // the session id and is therefore not ordered by location.
     let mut found: BTreeMap<String, RecordingSummaryVm> = BTreeMap::new();
-    // Directories examined so far, against `max_visits`. Depth bounds a deep
-    // root; this bounds a wide one — the two guards are independent, and a
-    // Photos library trips only this one.
-    let mut visits = 0usize;
+    // Depth bounds a deep root; this bounds a wide one — the two guards are
+    // independent, and a Photos library trips only this one.
+    let mut budget = WalkBudget::new(max_visits);
     'walk: while let Some((directory, depth)) = pending.pop() {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -801,20 +806,14 @@ pub fn scan_recovered_sessions_within(
             if name.starts_with('.') {
                 continue;
             }
-            // The budget is spent on directories, and spent BEFORE the manifest
-            // probe: the probe is one of the `stat` calls it exists to bound.
-            // Tripping it truncates the scan rather than failing it — the cards
-            // already found still surface, and the warn names the budget so the
-            // log says which number to raise.
-            if visits == max_visits {
+            if !budget.folder() {
                 tracing::warn!(
-                    budget = max_visits,
+                    budget = RECOVERY_MAX_FOLDERS,
                     found = found.len(),
-                    "recovered-sessions scan: stopping the walk at its visit budget; listing what was found so far"
+                    "recovered-sessions scan: stopping the walk at its folder ceiling; listing what was found so far"
                 );
                 break 'walk;
             }
-            visits += 1;
             let folder = entry.path();
             // A `manifest.json` only NOMINATES a session; the load decides. A
             // manifest that LOADS is the session — evaluated here, never walked
@@ -838,9 +837,23 @@ pub fn scan_recovered_sessions_within(
                         tracing::debug!(%error, "recovered-sessions scan: manifest did not load; walking the directory instead of treating it as a session");
                     }
                 }
+            } else if matches!(outside::read(&folder), Ok(Some(_))) {
+                // Finished elsewhere: it was never this computer's to recover.
+                continue;
             }
-            // Not a session: descend, unless its children would sit past the
-            // depth cap.
+            // Not a recording, so it spends the budget. Tripping it truncates
+            // the scan rather than failing it — the cards already found still
+            // surface, and the warn names the budget so the log says which
+            // number to raise.
+            if !budget.visit() {
+                tracing::warn!(
+                    budget = max_visits,
+                    found = found.len(),
+                    "recovered-sessions scan: stopping the walk at its visit budget; listing what was found so far"
+                );
+                break 'walk;
+            }
+            // Descend, unless its children would sit past the depth cap.
             if depth + 1 < RECOVERY_MAX_DEPTH {
                 pending.push((folder, depth + 1));
             }
@@ -1190,18 +1203,30 @@ pub(crate) mod tests {
         for name in ["a", "b", "c", "d"] {
             write_session(
                 &base,
-                &format!("keeper-rec {name}"),
+                &format!("{name}/deep/keeper-rec"),
                 ManifestStatus::Recovered,
             );
         }
         assert_eq!(scan_recovered_sessions(&base, &[]).len(), 4);
 
-        let truncated = scan_recovered_sessions_within(&base, &[], 2);
+        // The four of the base, and two of those below them.
+        let truncated = scan_recovered_sessions_within(&base, &[], 6);
         assert_eq!(
             truncated.len(),
             2,
-            "the budget is spent per directory examined, and stops the walk"
+            "a directory that is no recording spends the budget, and it stops the walk"
         );
+
+        // Sessions spend nothing, however many there are.
+        let many = base.join("a/deep");
+        for index in 0..6 {
+            write_session(
+                &many,
+                &format!("keeper-rec {index}"),
+                ManifestStatus::Recovered,
+            );
+        }
+        assert_eq!(scan_recovered_sessions_within(&many, &[], 0).len(), 7);
 
         let _ = std::fs::remove_dir_all(&base);
     }

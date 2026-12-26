@@ -601,6 +601,8 @@ export class Atlas {
   constructor(
     readonly client: Pick<CoreClient, "call">,
     readonly drives: readonly DomainVm[],
+    /** Whether the drives here answer Cypher (`JourneyShell.queries`). */
+    readonly queries = true,
   ) {}
 
   /** Whether the map holds more than one drive: only then does it say which one a thing is in. */
@@ -2157,9 +2159,11 @@ export class Atlas {
 
   /**
    * The properties of what is in the drives that `written` may be, whole, as a query reads a name:
-   * itself where a drive has it so, else those that end so. None when no drive has one, or says.
+   * itself where a drive has it so, else those that end so. None when no drive has one, or says; as it
+   * is written where no query is answered.
    */
   async propertiesCalled(written: string, hidden: readonly string[]): Promise<string[]> {
+    if (!this.queries) return [written];
     return (await byQuery()).propertiesCalled(this, written, this.readable(hidden));
   }
 

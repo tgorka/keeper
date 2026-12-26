@@ -1098,6 +1098,11 @@ export function PhoneShell() {
                 <FilesPhonePane />
               ) : shownSurface === "keeperbook" ? (
                 <VIEWS.keeperbook />
+              ) : shownSurface === "river" ? (
+                // Its stones and the Inspector end at its foot, where the home indicator lies.
+                <div className="flex min-h-0 min-w-0 flex-1 pr-[var(--safe-right)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]">
+                  <VIEWS.journey />
+                </div>
               ) : (
                 // Exhaustive: a `PhoneSurface` member with no pane here is a
                 // type error, not a blank level.

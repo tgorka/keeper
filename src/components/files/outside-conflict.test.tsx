@@ -69,7 +69,7 @@ const TEXTS = {
 
 let calls: { operation: string; input: Record<string, unknown> }[];
 let answer: () => unknown;
-const keep = vi.fn<OutsideConflictProps["keep"]>();
+const keep = vi.fn<NonNullable<OutsideConflictProps["keep"]>>();
 
 beforeEach(() => {
   calls = [];
@@ -103,6 +103,12 @@ const props = (
 const button = (name: string) => screen.getByRole("button", { name });
 
 describe("both texts (E12-REQ-12)", () => {
+  it("are only read where no choice is to be made", async () => {
+    render(<OutsideConflict {...props(conflictFixture())} keep={undefined} />);
+    expect(await screen.findByText("Plant tulips.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Keep / })).toBeNull();
+  });
+
   it("are compared line by line, each line said to stand here or outside", async () => {
     render(<OutsideConflict {...props(conflictFixture())} />);
     expect(

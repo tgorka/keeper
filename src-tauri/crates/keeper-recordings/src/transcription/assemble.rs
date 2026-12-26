@@ -66,6 +66,10 @@ pub struct AssembleContext {
     pub created_at: String,
     pub engine: EngineStamp,
     pub language: TranscriptionLanguage,
+    /// [`super::SpeechEngine::same_voice`] of the engine that heard it.
+    pub same_voice: f32,
+    /// [`super::SpeechEngine::same_across_files`] of the same engine.
+    pub same_across_files: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,7 +132,7 @@ pub fn assemble(
         let words = words_from_tokens(&part.asr.tokens);
         let microphone = part.origin == TrackOrigin::Microphone;
         let diar = match &part.diar {
-            Some(diar) => same_voice_merged(diar),
+            Some(diar) => same_voice_merged(diar, ctx.same_voice),
             // A microphone nobody diarized is the person recording, whole.
             None if microphone => {
                 heard.extend(words.into_iter().map(|word| Heard {
@@ -154,7 +158,13 @@ pub fn assemble(
             .copied()
             .filter(|label| Some(*label) != me)
             .collect();
-        let linked = link_part(&mut clusters, part.origin, diar, &others);
+        let linked = link_part(
+            &mut clusters,
+            part.origin,
+            diar,
+            &others,
+            ctx.same_across_files,
+        );
         heard.extend(words.into_iter().zip(&labels).map(|(word, label)| Heard {
             word: shifted(word, part.offset),
             voice: if Some(*label) == me {
@@ -474,12 +484,12 @@ fn cluster_unit(diar: &DiarOutput, label: &str) -> Option<Vec<f32>> {
 }
 
 /// One part's diarization with every set of clusters that are one voice —
-/// cosine at or above [`SAME_VOICE`], chained (single linkage, union-find) —
+/// cosine at or above `same` ([`SAME_VOICE`] on the Mac), chained (single linkage, union-find) —
 /// made one cluster: its segments take the label of the member heard
 /// longest, and its embedding is the members' unit embeddings summed,
 /// weighted by speech time, normalized. A part with nothing to merge is
 /// borrowed as it is.
-fn same_voice_merged(diar: &DiarOutput) -> Cow<'_, DiarOutput> {
+fn same_voice_merged(diar: &DiarOutput, same: f32) -> Cow<'_, DiarOutput> {
     let mut spoken: Vec<(&str, f64)> = Vec::new();
     for segment in &diar.segments {
         let length = (segment.end - segment.start).max(0.0);
@@ -510,7 +520,7 @@ fn same_voice_merged(diar: &DiarOutput) -> Cow<'_, DiarOutput> {
             let Some(other) = other.as_ref().filter(|other| other.len() == unit.len()) else {
                 continue;
             };
-            if dot(unit, other) >= SAME_VOICE {
+            if dot(unit, other) >= same {
                 let (a, b) = (root(&mut parent, left), root(&mut parent, right));
                 if a != b {
                     parent[b] = a;
@@ -594,13 +604,14 @@ fn add_unit(sum: &mut Option<Vec<f32>>, unit: Vec<f32>) {
 }
 
 /// Map a part's local cluster labels onto global clusters: each local
-/// cluster joins the most similar earlier cluster at or above [`LINK`]
+/// cluster joins the most similar earlier cluster at or above `link`
 /// (one-to-one within a part, best pairs first), or starts a new one.
 fn link_part<'a>(
     clusters: &mut Vec<Cluster>,
     origin: TrackOrigin,
     diar: &DiarOutput,
     labels: &[&'a str],
+    link: f32,
 ) -> HashMap<&'a str, usize> {
     let mut locals: Vec<&str> = Vec::new();
     for label in labels {
@@ -627,7 +638,7 @@ fn link_part<'a>(
                 continue;
             }
             let cosine = dot(unit, &centroid);
-            if cosine >= LINK {
+            if cosine >= link {
                 pairs.push((cosine, local, index));
             }
         }
@@ -891,6 +902,8 @@ pub(crate) mod tests {
                 embedding: "m1".to_owned(),
             },
             language: TranscriptionLanguage::Auto,
+            same_voice: SAME_VOICE,
+            same_across_files: LINK,
         }
     }
 

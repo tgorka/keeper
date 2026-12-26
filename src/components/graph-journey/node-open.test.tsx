@@ -147,7 +147,9 @@ describe("what no module opens (E03-REQ-18)", () => {
     const row = screen.getByRole("link", { name: /^card\.toml/ });
     fireEvent.keyDown(row, { key: "Enter", ctrlKey: true });
     await waitFor(() => expect(shell.openWindow).toHaveBeenCalledOnce());
-    expect(vi.mocked(shell.openWindow).mock.calls[0][2]).toBe("file");
+    expect(
+      vi.mocked(shell.openWindow as NonNullable<JourneyShell["openWindow"]>).mock.calls[0][2],
+    ).toBe("file");
     expect(nodeOpen).not.toHaveBeenCalled();
   });
 

@@ -11,6 +11,7 @@ import { placeOfFile } from "@/lib/keeperbook/open-place";
 import { stillPage } from "@/lib/keeperbook/session/still-page";
 import type { PageSession } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { useMayChange } from "@/lib/viewers/may-change";
 import type { ViewerProps } from "@/lib/viewers/types";
 import { PageView } from "./page-view";
 
@@ -26,6 +27,7 @@ type Found =
   | { readonly kind: "still"; readonly session: PageSession };
 
 export default function PageViewer({ file }: ViewerProps) {
+  const mayChange = useMayChange();
   const [found, setFound] = useState<Found>({ kind: "looking" });
   const [attempt, setAttempt] = useState(0);
   const { name, profileId, relativePath, drive } = file;
@@ -81,7 +83,9 @@ export default function PageViewer({ file }: ViewerProps) {
         </div>
       );
     case "place":
-      return <PageView location={found.place} readOnly={file.writeRefusal !== null} />;
+      return (
+        <PageView location={found.place} readOnly={file.writeRefusal !== null} shown={!mayChange} />
+      );
     case "still":
       return <PageView session={found.session} />;
   }

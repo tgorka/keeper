@@ -50,6 +50,7 @@ use keeper_recordings::recording::SessionManifest;
 use keeper_recordings::transcription::dictionary::{
     plan_accept_suggestion, plan_delete_term, plan_save_term,
 };
+use keeper_recordings::transcription::hear::{hear, write_up, Watch};
 use keeper_recordings::transcription::media::transcript_media as media_of;
 use keeper_recordings::transcription::model::SELF_SPEAKER_ID;
 use keeper_recordings::transcription::models::{self as model_files, MODELS_TOML};
@@ -65,12 +66,11 @@ use keeper_recordings::transcription::vm::{
     VoicesDriveVm,
 };
 use keeper_recordings::transcription::{
-    add_speaker, assemble, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
+    add_speaker, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
     plan_for_file, plan_for_session, reassign_utterance, rename_speaker_label, split_utterance,
-    transcript_source, wav_bytes, wav_samples, AsrOutput, AssembleContext, AudioTrackInfo, Bank,
-    BankError, BankPlan, DiarOutput, EngineError, EngineStamp, EngineUnavailable, ModelSet, Naming,
-    PartResult, PartTrack, Person, SampleSource, SourceKind, SourcePart, SpeechEngine, TrackOrigin,
-    TrackSelect, Transcript, TranscriptSource, TranscriptionLanguage, TranscriptionPlan,
+    transcript_source, wav_bytes, wav_samples, AsrOutput, AudioTrackInfo, Bank, BankError,
+    BankPlan, DiarOutput, EngineError, EngineUnavailable, ModelSet, Naming, Person, SampleSource,
+    SourceKind, SpeechEngine, TrackOrigin, TrackSelect, Transcript, TranscriptionLanguage,
     VoiceSample,
 };
 use keeper_recordings::voice::turn_models::TurnFetch;
@@ -1158,6 +1158,22 @@ impl Job {
     }
 }
 
+impl Watch for Job {
+    type Stop = Stop;
+
+    fn check(&self) -> Result<(), Stop> {
+        Job::check(self)
+    }
+
+    fn step(&self, phase: TranscriptionPhase, part: u32, parts: u32, track: usize) {
+        Job::step(self, phase, part, parts, track);
+    }
+
+    fn loads(&self, parts: &[PartLoad]) {
+        self.estimate(parts);
+    }
+}
+
 fn is_terminal(phase: TranscriptionPhase) -> bool {
     matches!(
         phase,
@@ -1333,69 +1349,7 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
     let set = load_models(engine.as_ref(), &data_dir)?;
     let language = registry::get_transcription_language(&data_dir).unwrap_or_default();
 
-    // Every part's tracks and length first — a metadata read per file — so
-    // the progress bar knows the whole job before the first step.
-    job.step(TranscriptionPhase::Decoding, 1, parts, 0);
-    let mut probed_parts = Vec::with_capacity(plan.parts.len());
-    for part in &plan.parts {
-        job.check()?;
-        let probed = engine.audio_tracks(&part.file)?;
-        let duration = probed
-            .iter()
-            .map(|track| track.duration_s)
-            .fold(0.0_f64, f64::max);
-        probed_parts.push((duration, part.resolve(&probed)));
-    }
-    job.estimate(
-        &probed_parts
-            .iter()
-            .map(|(duration, roles)| PartLoad {
-                duration: *duration,
-                tracks: roles.len(),
-            })
-            .collect::<Vec<_>>(),
-    );
-
-    let mut heard: Vec<PartResult> = Vec::new();
-    let mut source_parts: Vec<SourcePart> = Vec::with_capacity(plan.parts.len());
-    let mut offset = 0.0_f64;
-    for (index, (part, (duration, roles))) in plan.parts.iter().zip(probed_parts).enumerate() {
-        let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        for (heard_track, (track, origin)) in roles.iter().enumerate() {
-            job.check()?;
-            job.step(TranscriptionPhase::Decoding, number, parts, heard_track);
-            let samples = engine.decode(&part.file, *track, None)?;
-            job.check()?;
-            job.step(TranscriptionPhase::Transcribing, number, parts, heard_track);
-            let asr = engine.transcribe(&samples, language)?;
-            // The microphone is diarized too: someone beside the person
-            // recording is a voice of their own (AD-345).
-            job.check()?;
-            job.step(TranscriptionPhase::Diarizing, number, parts, heard_track);
-            let diar = Some(engine.diarize(&samples)?);
-            heard.push(PartResult {
-                offset,
-                origin: *origin,
-                asr,
-                diar,
-            });
-        }
-        source_parts.push(SourcePart {
-            file: part.relative_name(),
-            offset,
-            duration,
-            tracks: roles
-                .iter()
-                .map(|(track, origin)| PartTrack {
-                    track: track.index(),
-                    origin: *origin,
-                })
-                .collect(),
-        });
-        offset += duration;
-    }
-
-    job.check()?;
+    let heard = hear(engine.as_ref(), &plan, language, job)?;
     job.report(TranscriptionPhase::Matching, parts, parts, None, None);
     let bank = drive.as_ref().map(|drive| {
         let bank = Bank::load(&drive.root);
@@ -1408,26 +1362,14 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
             bank
         }
     });
-    let terms = bank.as_ref().map_or(&[][..], |bank| &bank.terms[..]);
-    let transcript = assemble(
-        &heard,
+    let transcript = write_up(
+        &plan,
+        heard,
         bank.as_ref(),
-        terms,
-        AssembleContext {
-            source: TranscriptSource {
-                kind: plan.source,
-                files: source_parts.iter().map(|part| part.file.clone()).collect(),
-                parts: source_parts,
-                title: plan_title(&plan),
-            },
-            created_at: plan.recorded_at.clone().unwrap_or_else(now_stamp),
-            engine: EngineStamp {
-                asr: set.asr_dir.clone(),
-                diarizer: set.diarizer_dir.clone(),
-                embedding: set.embedding_model.clone(),
-            },
-            language,
-        },
+        &set,
+        language,
+        engine.as_ref(),
+        now_stamp,
     );
 
     // Its source may have written another audio while this one was heard.
@@ -1959,15 +1901,6 @@ pub(crate) fn synced_folders(_platform: &Arc<dyn Platform>) -> Vec<(String, Path
         .into_iter()
         .map(|held| (held.id(), held.folder))
         .collect()
-}
-
-/// The transcript's heading: a session's folder name, or the file's name.
-fn plan_title(plan: &TranscriptionPlan) -> Option<String> {
-    let named = match plan.source {
-        SourceKind::Recording => plan.out_json.parent()?.file_name(),
-        SourceKind::File => plan.parts.first()?.file.file_name(),
-    };
-    named.map(|name| name.to_string_lossy().into_owned())
 }
 
 /// A person confirmed who a speaker is (AD-347): an existing person

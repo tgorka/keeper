@@ -804,6 +804,8 @@ describe("axe (E02-REQ-44, OKR-7)", () => {
     await travel(RIVER_IDS.y2026);
     expect(await axeSerious(view)).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    // The menu's code comes with its first press.
+    await screen.findByRole("menu", {}, { timeout: 10_000 });
     expect(await axeSerious(view)).toEqual([]);
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Inspector/ }));
     await waitFor(() => expect(document.querySelector("[data-edit]")).not.toBeNull());

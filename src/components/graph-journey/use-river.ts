@@ -228,8 +228,8 @@ function mergeBankFromFrame(
   return cache;
 }
 
-/** The map's data; with `start`, its first frame is that node's on that domain, not the root. */
-export function useRiver(start?: RiverFocus): River {
+/** The map's data; with `start`, its first frame is that node's on that domain, not the root; `queries` as {@link Atlas.queries}. */
+export function useRiver(start?: RiverFocus, queries = true): River {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   /** The focus to open once the domains answer: `start`, or a `goTo` that came before them. */
   const wanted = useRef<RiverFocus | null>(start ?? null);
@@ -360,7 +360,7 @@ export function useRiver(start?: RiverFocus): River {
     client.call("app.domains", {}).then(
       (answer) => {
         if (!live.current) return;
-        const atlas = new Atlas(client, answer.domains);
+        const atlas = new Atlas(client, answer.domains, queries);
         const focus = wanted.current;
         let request = FIRST_REQUEST;
         if (focus !== null) {
@@ -390,7 +390,7 @@ export function useRiver(start?: RiverFocus): River {
         setState((s) => ({ ...s, status: "failed", error: sentence(error) }));
       },
     );
-  }, [client, load]);
+  }, [client, load, queries]);
 
   useEffect(() => {
     live.current = true;

@@ -161,8 +161,10 @@ speakers and matches them against a voices bank — and it adds **no row** to th
 
 - **The engine runs in keeper's process, on this Mac.** Recognition, diarization and speaker
   embeddings are FluidAudio on the Neural Engine, through the vendored bridge at
-  `tools/fluidaudio-rs/`. There is no transcription server, no NAS option and no cloud
-  fallback; where the Mac cannot transcribe, nothing is transcribed.
+  `tools/fluidaudio-rs/`. The app has no transcription server, no NAS option and no
+  cloud fallback; where the Mac cannot transcribe, the app transcribes nothing. Beside the app, a drive's owner may have a
+  server of their own hear that drive (D-117, off until they switch it on). It reads from and writes to the agents server
+  and object store the drive syncs with already, and the program that opens a recording there has no network.
 - **The engine never fetches.** It loads a model set only from `<data_dir>/models/`, and only
   when every file is present and the set is the one the config repository names now (a
   completion marker written last by a hydration that placed everything). FluidAudio's own

@@ -41,85 +41,65 @@ pub mod queue;
 pub mod source;
 pub mod write;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod admission;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod cypher;
 #[cfg(feature = "module")]
 pub mod find;
 #[cfg(feature = "module")]
 mod folder;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod hand_in;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod journey_tests;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod ledger;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod level;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod lifecycle;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 mod live;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod module;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod outside_tests;
 #[cfg(feature = "module")]
 mod paths;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod projection;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod proposed_texts;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod query;
 #[cfg(feature = "module")]
 pub mod river;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod river_tests;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod runtime;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod search;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub mod supervisor;
 #[cfg(feature = "module")]
 mod times;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod times_tests;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod topic_tests;
 #[cfg(feature = "module")]
 pub mod ui;
 #[cfg(all(test, feature = "module"))]
 mod ui_tests;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod vocabulary;
 #[cfg(feature = "module")]
 pub mod watch;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod wire_host;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod wire_list;
 #[cfg(feature = "module")]
 mod writer;
@@ -133,7 +113,7 @@ pub fn available() -> bool {
 
 #[cfg(test)]
 mod annotation_tests;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, unix))]
 mod capacity_tests;
 #[cfg(test)]
 mod client_tests;
@@ -141,13 +121,9 @@ mod client_tests;
 mod contract_tests;
 #[cfg(test)]
 mod outcome_tests;
-#[cfg(all(
-    test,
-    feature = "module",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, feature = "module", unix))]
 mod wire_tests;
 #[cfg(test)]
 mod write_tests;
-#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "module", unix))]
 pub mod written;

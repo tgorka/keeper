@@ -9,7 +9,7 @@
 //!
 //! # One command line over the list (story 123.5, MA/AD-7)
 //!
-//! Except for `serve`, `mcp`, `context-review`, `connections`, `workflows`, `debug` and the `files`
+//! Except for `serve`, `mcp`, `context-review`, `connections`, `workflows`, `transcripts`, `debug` and the `files`
 //! verbs not on the files catalogue yet ([`files::Command`], parsed under
 //! the same `files` word), verbs are generated from the catalogue ([`grammar`]);
 //! `describe [words…]` lists the operations. The mode ([`modes`]): connected
@@ -76,6 +76,8 @@ mod state;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod thin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod transcripts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod workflows;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod workflows_proposer;
@@ -117,6 +119,9 @@ mod cli {
         /// Run allowlisted `workflow.run` jobs against a local T3 server.
         /// In-process alone, reading credentials from a file or environment.
         Workflows(super::workflows::Args),
+        /// What the machine that hears a drive's recordings asks of the drive.
+        /// In-process alone, with a token file.
+        Transcripts(super::transcripts::Args),
         /// Test-only verbs; not part of keeper-cli's surface.
         #[command(subcommand, hide = true)]
         Debug(super::debug::Args),
@@ -129,6 +134,7 @@ mod cli {
         "context-review",
         "connections",
         "workflows",
+        "transcripts",
         "debug",
     ];
 }
@@ -280,7 +286,7 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         Err(error)
             if matches!(
                 Scan::of(args).first.as_deref(),
-                Some("connections" | "workflows")
+                Some("connections" | "workflows" | "transcripts")
             ) =>
         {
             return usage(printer, &error);
@@ -297,6 +303,7 @@ fn fixed(args: &[std::ffi::OsString], printer: &output::Printer) -> u8 {
         cli::Fixed::ContextReview(args) => context_review::main(args, printer),
         cli::Fixed::Connections(args) => connections::main(args, printer),
         cli::Fixed::Workflows(args) => workflows::main(args, printer),
+        cli::Fixed::Transcripts(args) => transcripts::main(args, printer),
         cli::Fixed::Debug(args) => debug::main(args, printer),
     }
 }

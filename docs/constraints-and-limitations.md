@@ -1014,6 +1014,11 @@ no framework outside its pinned allowlist, each entry naming its crate):
   (`swift-tools-version: 6.2`), and SwiftPM fetches FluidAudio from github.com at build
   time. Linux, Windows and iOS have no engine: the dependency is target-gated, and
   `transcribe_ipc`'s `AbsentEngine` answers `Unsupported` there (DW-335).
+- `keeper-transcribe` (D-117), a program of its own for a server and in neither app: ONNX Runtime 1.28.0 through the same
+  pinned `ort`, with pyke's `ms@1.28.0/x86_64-unknown-linux-gnu`, whose hash is in `NOTICE`; and `symphonia` 0.5.5 (MPL-2.0)
+  for the containers and codecs it reads. An image that carries it carries `NOTICE` and `licenses/onnxruntime-1.28.0/` too. Its
+  models are no part of keeper: Parakeet and the WeSpeaker voice model are CC-BY-4.0, the segmentation model MIT, and
+  their licence files lie beside them.
 - The turn models, Apple silicon macOS and the iPhone (Epic 97, D-36, AD-410): **no new entry in the
   shell crate.** ONNX Runtime 1.28.0 is reached through `ort` 2.0.0-rc.13 (MIT OR Apache-2.0,
   exact pin, default features off, no execution provider), whose own `unsafe` stays in that

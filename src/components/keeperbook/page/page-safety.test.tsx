@@ -105,6 +105,19 @@ describe("what is safe to leave", () => {
     expect(screen.queryByRole("button", { name: "Save a copy" })).toBeNull();
   });
 
+  it("tells whoever is only shown the page nothing that is for whoever writes", () => {
+    const { session } = open([], { onNewPage: undefined });
+    for (const notice of ["nearly_full", "full", "busy", "too_large", "role_lost"] as const) {
+      act(() => session.tell({ writable: false, save: "read_only", notice }));
+      for (const name of ["New page", "Continue on a new page", "Keep writing", "Save a copy"]) {
+        expect(screen.queryByRole("button", { name }), `${notice}: ${name}`).toBeNull();
+      }
+      expect(screen.queryByText(/You can no longer edit/)).toBeNull();
+    }
+    act(() => session.tell({ writable: false, save: "failed", notice: "failed" }));
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
   it("says so when a button could not do what it promised, and keeps the page open", async () => {
     const onNewPage = vi.fn(async () => {
       throw new Error("no drive");
