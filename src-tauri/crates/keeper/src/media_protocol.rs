@@ -178,10 +178,13 @@ pub(crate) fn partial_or_full(bytes: Vec<u8>, mimetype: &str, range: &str) -> Re
 /// `Accept-Ranges: bytes` common to every media body response. `_len` is passed so
 /// callers keep the length in scope; the header is set by the caller.
 fn build(status: StatusCode, mimetype: &str, _len: usize) -> tauri::http::response::Builder {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, mimetype)
-        .header(header::ACCEPT_RANGES, "bytes")
+    crate::note_protocol::played_from_memory(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, mimetype)
+            .header(header::ACCEPT_RANGES, "bytes"),
+        mimetype,
+    )
 }
 
 /// A 404 Not Found with an empty body — the honest "handle unresolvable" response
