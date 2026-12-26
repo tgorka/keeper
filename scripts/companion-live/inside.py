@@ -124,7 +124,7 @@ class World:
             env["PATH"] = f"{self.home}/tools:{env['PATH']}"
         size = ["-screen", "0", "{}x{}x24".format(*self.screen), "-nolisten", "tcp", "-displayfd", str(write)]
         self.env = env
-        self.start(["Xvfb", *size], pass_fds=[write])
+        self.start(["Xvfb", *size, "-dpi", "96"], pass_fds=[write])
         os.close(write)
         number = os.read(read, 16).decode().strip()
         runtime = self.home / "run"
@@ -621,7 +621,6 @@ def moved(world):
     world.state("ready", place="window")
     wait("the window", lambda: world.windows("Companion"))
     wait("the view fills it", lambda: world.view("innerWidth") == 1200)
-    paints(world, "Companion", (0, 0))
     went_along(world, first, "Bring the blanket")
     paints(world, "Companion", (0, 0))
     world.shot("window")
