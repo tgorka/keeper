@@ -36,12 +36,15 @@ const MAIN = windowOf("main", { kind: "main", title: "keeper", link: null, focus
 
 describe("windowsVm", () => {
   it("reads as the windows are", () => {
-    expect(windowsVm({ value: null, failed: null })).toBeNull();
-    expect(windowsVm({ value: [MAIN], failed: null })?.reading).toMatchObject({
+    expect(windowsVm({ value: null, failed: null }).reading).toMatchObject({
+      text: "Loading",
+      unknown: "yet",
+    });
+    expect(windowsVm({ value: [MAIN], failed: null }).reading).toMatchObject({
       tone: "quiet",
       text: "Only this one",
     });
-    expect(windowsVm({ value: [MAIN, windowOf("a")], failed: null })?.reading).toMatchObject({
+    expect(windowsVm({ value: [MAIN, windowOf("a")], failed: null }).reading).toMatchObject({
       tone: "live",
       text: "2 open",
     });
@@ -60,11 +63,9 @@ describe("windowsVm", () => {
       windowOf("note", { kind: "note", link: null }),
     ];
     const vm = windowsVm({ value: windows, failed: null });
-    expect(vm?.ties).toEqual([
-      { link: BRIEF, verb: "Open in a window", run: expect.any(Function) },
-    ]);
-    expect(vm?.face.links).toHaveLength(1);
-    expect(vm?.face.rows.map(({ detail }) => detail)).toEqual([
+    expect(vm.ties).toEqual([{ link: BRIEF, verb: "Open in a window", run: expect.any(Function) }]);
+    expect(vm.face.links).toHaveLength(1);
+    expect(vm.face.rows.map(({ detail }) => detail)).toEqual([
       "This window",
       "File",
       "File",

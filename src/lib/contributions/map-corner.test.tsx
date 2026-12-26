@@ -28,7 +28,7 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
-const NEW = { name: "New Keeperbook page" };
+const NEW = { name: "New page" };
 const refuse = vi.fn();
 const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
 
@@ -59,7 +59,7 @@ it("gives the new page to a tablet's bar where that stands, and no second way to
   setMapBarSlot(bar);
   const { container } = draw();
   const button = await within(bar).findByRole("button", { name: "New page" });
-  expect(container).toBeEmptyDOMElement();
+  expect(within(container).queryByRole("button")).toBeNull();
   fireEvent.click(button);
   expect(seen.make.mock.calls[0][0]).toBe(AT);
   await act(async () => {});

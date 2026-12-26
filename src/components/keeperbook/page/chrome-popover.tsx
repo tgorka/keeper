@@ -1,8 +1,9 @@
-import type { ReactNode, RefObject } from "react";
+import type { MouseEvent, ReactNode, RefObject } from "react";
+import { createPortal } from "react-dom";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
-import { Icon } from "./icons";
+import { Icon, type IconName } from "./icons";
 import { usePageLook } from "./look";
 
 export interface ChromePopoverProps {
@@ -13,6 +14,13 @@ export interface ChromePopoverProps {
   readonly beside?: "left" | "right" | "top";
   /** Under a button at the left of its bar it grows to the right. */
   readonly fromStart?: boolean;
+  /** Drawn before the title. */
+  readonly icon?: IconName;
+  /** A press beside it only closes it, and nothing under it hears of that press; on a page the pen writes at once. */
+  readonly modal?: boolean;
+  readonly className?: string;
+  /** Whether a modal one stays open for this press beside it. */
+  staysFor?(press: MouseEvent): boolean;
   readonly children: ReactNode;
   onClose(): void;
 }
@@ -23,6 +31,10 @@ export function ChromePopover({
   anchor,
   beside,
   fromStart = false,
+  icon,
+  modal = false,
+  className,
+  staysFor,
   children,
   onClose,
 }: ChromePopoverProps) {
@@ -30,11 +42,24 @@ export function ChromePopover({
   return (
     <Popover
       open
+      modal={modal}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
     >
       <PopoverAnchor virtualRef={anchor as RefObject<HTMLElement>} />
+      {modal &&
+        createPortal(
+          <div
+            data-popover-cover=""
+            aria-hidden="true"
+            className="pointer-events-auto fixed inset-0 z-40"
+            onClick={(event) => {
+              if (!staysFor?.(event)) onClose();
+            }}
+          />,
+          document.body,
+        )}
       <PopoverContent
         aria-label={title}
         side={beside ?? "bottom"}
@@ -47,6 +72,7 @@ export function ChromePopover({
         className={cn(
           "max-h-(--radix-popover-content-available-height) w-[min(320px,calc(100vw-24px))] gap-0 overflow-y-auto rounded-xl border border-border bg-card p-2 text-foreground shadow-none ring-0 data-closed:animate-none data-open:animate-none",
           beside !== undefined && "max-w-[calc(100vw-88px)]",
+          className,
         )}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -67,6 +93,10 @@ export function ChromePopover({
             anchor.current?.focus({ preventScroll: true });
           }
         }}
+        onPointerDownOutside={(event) => {
+          // What covers the rest closes it, and only once the press is over: a pen's would go through to what is under it.
+          if (modal) event.preventDefault();
+        }}
         onInteractOutside={(event) => {
           // The button itself closes its menu.
           if (event.target instanceof Node && anchor.current?.contains(event.target)) {
@@ -74,7 +104,8 @@ export function ChromePopover({
           }
         }}
       >
-        <div className="flex min-h-11 items-center">
+        <div className="sticky -top-2 z-[2] flex min-h-11 shrink-0 items-center bg-card">
+          {icon && <Icon name={icon} className="ml-2" />}
           <h2 className="grow px-2 text-title">{title}</h2>
           <ChromeButton label="Close" onClick={onClose}>
             <Icon name="close" />

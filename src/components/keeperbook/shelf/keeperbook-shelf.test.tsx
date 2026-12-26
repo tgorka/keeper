@@ -501,6 +501,21 @@ describe("other notes", () => {
     expect(titleMatches("North ridge", "ridge nor")).toBe(true);
   });
 
+  it("leave private ones out and count those of the notebook, though nothing else is there", async () => {
+    const shelf = filled();
+    const diary = { ...note("Diary", `${FIELD.path}/diary.md`), tags: ["private"] };
+    shelf.ordinary = [...shelf.ordinary, diary];
+    const { container } = await show(shelf);
+    expect(screen.getByText("1 private")).toBeInTheDocument();
+    expect(screen.queryByText("Diary")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Field notes" }));
+    expect(screen.getByText("1 private")).toBeInTheDocument();
+    expect(screen.queryByText("No notes found.")).toBeNull();
+    await sound(container);
+    fireEvent.click(screen.getByRole("button", { name: "Studio" }));
+    expect(screen.queryByText(/ private$/)).toBeNull();
+  });
+
   it("are read, not written, and Back returns to the row", async () => {
     const onEditNote = vi.fn();
     const { container } = await show(filled(), { onEditNote });

@@ -6,6 +6,7 @@ import { goToView } from "@/lib/go-to-view";
 import { filesDriveOf } from "@/lib/ipc/client";
 import { createShelf } from "@/lib/keeperbook/session";
 import type { OrdinaryNote, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
+import { notesIndex, withPrivacy } from "@/lib/notes/one/notes-index";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { ensureNotesVaultsHydrated, notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { FILE_HAS_NO_NOTE_SENTENCE, openNoteForFile } from "@/lib/vault-link";
@@ -16,7 +17,10 @@ let shelf: Shelf | null = null;
 
 /** The window's one shelf. */
 export function keeperbookShelf(): Shelf {
-  shelf ??= createShelf(coreClient());
+  const index = notesIndex(coreClient());
+  shelf ??= createShelf(coreClient(), {
+    markPrivate: (notes, place) => withPrivacy(notes, place, index),
+  });
   keepSending();
   return shelf;
 }
