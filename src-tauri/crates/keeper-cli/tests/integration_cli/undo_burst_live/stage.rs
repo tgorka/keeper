@@ -94,6 +94,10 @@ impl Fixture {
         assert!(answer.starts_with("HTTP/1.1 200"), "{what}: {answer}");
     }
 
+    pub fn hand(&self, name: &str) -> Hand {
+        Hand::new(&self.device(name))
+    }
+
     fn device(&self, name: &str) -> Device {
         let of = |field: &str| {
             self.devices[name][field]
@@ -618,7 +622,7 @@ impl Scene {
     }
 
     pub fn hand(&self, name: &str) -> Hand {
-        Hand::new(&self.fixture.device(name))
+        self.fixture.hand(name)
     }
 
     pub fn device(&self, name: &str) -> Device {

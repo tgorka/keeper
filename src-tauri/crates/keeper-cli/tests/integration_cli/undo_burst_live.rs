@@ -790,6 +790,53 @@ fn a_file_that_only_lost_its_mark_is_named() {
     assert_eq!(scene.text("all/marklost/n000.txt"), "");
 }
 
+/// The mark is off before the bytes go, not only after.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_mark_is_off_before_the_bytes_go() {
+    let scene = Scene::new("markwhen", &paths(2, "k"));
+    let old = scene.hand("old");
+    let rows = scene.rows(&old);
+    let entry = |at: usize| rows[&format!("all/k/n00{at}.txt")].id.clone();
+    old.mark(&entry(1));
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    // The newest event is undone first: that of the marked file.
+    let (fixture, marked) = (scene.fixture.clone(), entry(1));
+    let (tell, told) = std::sync::mpsc::channel();
+    relay.before(1, move || {
+        let marked = fixture.hand("ben").is_marked(&marked);
+        tell.send(marked).expect("told");
+    });
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("yes"), || {});
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(told.recv(), Ok(false), "off when the bytes go");
+    assert!(!old.is_marked(&entry(1)));
+    assert_eq!(scene.text("all/k/n001.txt"), "k 1");
+}
+
+/// The mark comes in the very moment the bytes go: the second look finds it.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn a_mark_set_as_the_bytes_go_comes_off() {
+    let scene = Scene::new("marknow", &paths(1, "k"));
+    let old = scene.hand("old");
+    let entry = scene.rows(&old)["all/k/n000.txt"].id.clone();
+    let span = scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    let (fixture, id) = (scene.fixture.clone(), entry.clone());
+    relay.before(1, move || fixture.hand("ben").mark(&id));
+    let run = scene.at_terminal(&new, &span, &[], Act::Say("yes"), || {});
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(scene.text("all/k/n000.txt"), "k 0");
+    assert!(
+        !old.is_marked(&entry),
+        "an older text is not passed for new words"
+    );
+}
+
 /// Something was changed before the rights went: that is no refused command.
 #[test]
 #[ignore = "requires undo_burst_live/serve.ts"]
