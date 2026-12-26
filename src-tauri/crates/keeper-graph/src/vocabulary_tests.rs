@@ -1341,6 +1341,7 @@ impl SearchIndex for Everything {
                 meaning: GraphSearchState::Ready,
                 indexed: 5,
                 total: 5,
+                problem: None,
             },
             late: false,
         })

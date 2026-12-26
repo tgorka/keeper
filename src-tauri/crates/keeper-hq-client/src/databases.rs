@@ -94,6 +94,12 @@ pub fn replica(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str)
         .join(format!("{actor}.sqlite"))
 }
 
+/// One database's files state directory for `actor`, beside its replica: the
+/// waiting puts, the drafts, the cache and the upload plans.
+pub fn files_state(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {
+    replica(data_dir, server, database, actor).with_extension("files")
+}
+
 /// The graph query projection of one database's replica of `actor`: beside
 /// the replica, under the same trusted server/database/actor identity, never
 /// a caller-chosen path and never inside Syncular's own file. Forgetting the

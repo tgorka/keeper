@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphEditInput, ViewNode } from "@/lib/core/gen/operations";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { keepQuiet } from "@/lib/quiet";
 import {
   HOME_DOMAIN,
   HOME_IDS,
@@ -236,6 +237,43 @@ describe("one map of every drive", () => {
       await waitFor(() => expect(toggle("neuradrive")).toBeEnabled());
       expect(bank()[1]).toEqual(["Session records", ["tgdrive", "neuradrive"]]);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps what changed in one drive while it is quiet, though another is asked again meanwhile", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const transport = rig({
+      answer: (_, input) => {
+        const { target } = input as { target?: { domain: string } };
+        if (target?.domain !== TEAM_DOMAIN.domain) return undefined;
+        throw { code: "UNAVAILABLE", reason: "graph_unavailable", message: "", retryable: true };
+      },
+    });
+    const read = () =>
+      transport.calls.filter(
+        ({ operation, input }) =>
+          operation === "graph.river" &&
+          (input as { target?: { domain: string } }).target?.domain === "tgdrive",
+      ).length;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const over = keepQuiet();
+    try {
+      await opened();
+      await waitFor(() => expect(transport.watching()).toBeGreaterThan(0));
+      const watches = () =>
+        transport.calls.filter(({ operation }) => operation === "graph.watch").length;
+      const first = watches();
+      act(() => transport.emit([RIVER_IDS.notes], true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FIRST_WAIT_MS);
+      });
+      await waitFor(() => expect(watches()).toBeGreaterThan(first));
+      const before = read();
+      act(over);
+      await waitFor(() => expect(read()).toBeGreaterThan(before));
+    } finally {
+      over();
       vi.useRealTimers();
     }
   });

@@ -603,8 +603,9 @@ export const recordingsSignal = shared<readonly RecordingMoment[]>([], (say) => 
     }
   };
   say(moments);
-  // Somebody writes by hand while they record: a recording that failed is told at once.
-  return polled(["notifications"], RECORDING_EVERY_MS, ask, none, false, false);
+  // Somebody writes by hand while they record, or has a view in full screen over the map: a recording that failed is told at once,
+  // whatever the map shows.
+  return polled(null, RECORDING_EVERY_MS, ask, none, false, false);
 });
 
 /** What the Recordings place calls it too. */

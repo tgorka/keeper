@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { DRAWN_FACE, LEAST_VIEW, STONE_BAR_PX } from "@/lib/places/stone-room";
 import type { Rect } from "../layout";
 import { type WritingLayout, writingLayout } from "../writing-layout";
-import { wide as widened } from "./place-stone";
+import { forRoom, wide as widened } from "./place-stone";
 
 const FULL = [true, true, true, true, true];
 const SCENES = ["bend", "bridge", "falls"] as const;
@@ -108,5 +108,92 @@ describe("the rock of a drawn face", () => {
     const size = { width: 1368, height: 800 };
     const before = layout(size, "bend", 196);
     expect(wide(before, size)).toBe(before);
+  });
+});
+
+describe("the rock of a view of keeper's own", () => {
+  const face = ({ river }: WritingLayout) => [
+    Math.round(river.width * DRAWN_FACE.width),
+    Math.round(river.height * DRAWN_FACE.height) - STONE_BAR_PX,
+  ];
+
+  // The table of the design, and what the owner's own windows give.
+  it.each([
+    { width: 1440, height: 900, at: [721, 497] },
+    { width: 1416, height: 910, at: [709, 503] },
+    { width: 1260, height: 910, at: [648, 503] },
+    { width: 1200, height: 780, at: [648, 423] },
+    { width: 1920, height: 1080, at: [960, 614] },
+    { width: 1044, height: 780, at: [648, 423] },
+  ])("gives it a face of $at on a map of $width x $height", ({ at, ...size }) => {
+    const before = layout(size);
+    const made = forRoom(before, size, 640);
+    expect(made).not.toBe(before);
+    expect(made === null ? null : face(made)).toEqual(at);
+  });
+
+  it("is as wide as the view asks, up to the widest rock, and then there is none", () => {
+    const size = { width: 1440, height: 900 };
+    const before = layout(size);
+    expect(face(forRoom(before, size, 900) as WritingLayout)[0]).toBe(900);
+    expect(forRoom(before, size, 1000)).toBe(before);
+  });
+
+  it("stays clear of the light at the house, the flags and the edge of the map", () => {
+    for (const scene of SCENES) {
+      for (const [width, height] of [
+        [1200, 780],
+        [1260, 910],
+        [1440, 900],
+        [1920, 1080],
+      ]) {
+        const size = { width, height };
+        const { river, flags, house } = forRoom(layout(size, scene), size, 640) as WritingLayout;
+        const drawn = {
+          left: river.left + river.width * DRAWN_FACE.left,
+          top: river.top + river.height * DRAWN_FACE.top,
+          width: river.width * DRAWN_FACE.width,
+          height: river.height * DRAWN_FACE.height,
+        };
+        const light = { left: house.left - 53, top: house.top, width: 106, height: 32 };
+        expect([scene, width, apart(light, drawn)]).toEqual([scene, width, true]);
+        for (const flag of flags) if (flag !== null) expect(apart(flag, river)).toBe(true);
+        expect(river.left + river.width).toBeLessThan(width);
+      }
+    }
+  });
+
+  it("is none on a map too small for it, or with an Inspector over its foot", () => {
+    for (const size of [
+      { width: 960, height: 910 },
+      { width: 940, height: 700 },
+    ]) {
+      const before = layout(size);
+      expect(forRoom(before, size, 640)).toBe(before);
+    }
+    const size = { width: 1368, height: 720 };
+    const before = layout(size, "bend", 260);
+    expect(forRoom(before, size, 640)).toBe(before);
+    expect(forRoom(null, size, 640)).toBeNull();
+  });
+
+  it("is another rock than a conversation's on the same layout, whoever asks first", () => {
+    const size = { width: 1440, height: 900 };
+    for (const first of ["conversation", "view"]) {
+      const before = layout(size);
+      const ask = {
+        conversation: () => wide(before, size),
+        view: () => forRoom(before, size, 900) as WritingLayout,
+      };
+      ask[first as keyof typeof ask]();
+      expect(ask.conversation().river.width).toBe(936);
+      expect(ask.conversation().side).not.toEqual(before.side);
+      expect(ask.view().river.width).toBe(1169);
+      expect(ask.view().side).toEqual(before.side);
+      expect((forRoom(before, size, 640) as WritingLayout).river.width).toBe(936);
+      // The same object each time: whoever compares them draws nothing again.
+      expect(ask.view()).toBe(ask.view());
+      expect(ask.conversation()).toBe(ask.conversation());
+    }
   });
 });

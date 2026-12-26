@@ -281,6 +281,11 @@ impl SearchIndex for Kept {
         let indexes = lock(&self.held).indexes.clone()?;
         indexes.rank(server, domain, question)
     }
+
+    fn problem(&self, server: &str, domain: &str) -> Option<String> {
+        let indexes = lock(&self.held).indexes.clone()?;
+        indexes.problem(server, domain)
+    }
 }
 
 /// For the operation `id` with `input`, the index of `source`'s domain as
