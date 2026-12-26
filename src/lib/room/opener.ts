@@ -37,8 +37,10 @@ export function openerNow(pressed: { on: Element; at: number } | null): Opener |
   return { on, row: null };
 }
 
-/** `null`: there is nothing of the map to give it to. */
+/** `null`: there is nothing of the map to give it to, or a file stands open there, which takes it itself, with its caret. */
 export function findOpener(opener: Opener | null, ground: Element | null): HTMLElement | null {
+  const file = ground?.querySelector("[data-file-box]:not([data-hidden])") ?? null;
+  if (file !== null && opener !== null && !file.contains(opener.on)) return null;
   if (opener?.on.isConnected === true) return opener.on;
   const stone = ground?.querySelector<HTMLElement>(STONE) ?? null;
   if (opener?.row != null && stone !== null) {

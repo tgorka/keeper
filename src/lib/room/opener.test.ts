@@ -25,6 +25,16 @@ it("knows a press that gave its button no focus, and forgets an old one", () => 
   expect(openerNow({ on, at: performance.now() - 60_000 })).toBeNull();
 });
 
+it("leaves it to a file that stands open there, which knows its caret", () => {
+  const ground = map(["a"]);
+  row("a")?.focus();
+  const opener = openerNow(null);
+  ground.insertAdjacentHTML("beforeend", "<section data-file-box><textarea></textarea></section>");
+  expect(findOpener(opener, ground)).toBeNull();
+  ground.querySelector("[data-file-box]")?.setAttribute("data-hidden", "");
+  expect(findOpener(opener, ground)).toBe(row("a"));
+});
+
 it("finds the row again when it was drawn anew, else the one that took its place, else the stone", () => {
   map(["a", "b", "c"]);
   row("b")?.focus();

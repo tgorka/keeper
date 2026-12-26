@@ -1,5 +1,5 @@
-/* A room over the River's map (`room.tsx`, D-123). On the stone it lies on the rock's face in the river's colours, in either theme; in
- * full screen it covers the map in keeper's own. Nothing around the view has a transform, a filter or an opacity, and the box is
+/* A room over the River's map (`room.tsx`, D-123). On the stone it lies on the rock's face in the river's colours, in either theme, and
+ * the shade under it is the rock's own (`room-stone.css`); in full screen it covers the map in keeper's own. Nothing around the view has a transform, a filter or an opacity, and the box is
  * never animated: pages and native views are placed by its rectangle. */
 
 .room {
@@ -20,7 +20,6 @@
 
 .room[data-size="stone"] {
   z-index: 8;
-  isolation: isolate;
 }
 
 /* The search unfolds over the stones: the view keeps its scroll and its caret under it. */
@@ -28,30 +27,10 @@
   visibility: hidden;
 }
 
-/* The ground it is read on: the rock's shade, feathered into the rock. */
-.room[data-size="stone"]::before {
-  position: absolute;
-  z-index: -1;
-  inset: -8% -7%;
-  border-radius: 10%;
-  background: var(--room-shade);
-  mask-image:
-    linear-gradient(90deg, transparent, black 6% 94%, transparent),
-    linear-gradient(0deg, transparent, black 7% 93%, transparent);
-  mask-composite: intersect;
-  pointer-events: none;
-  content: "";
-}
-
 /* ── The river's colours, for the bar and the view on the stone ─────────────────────────────── */
 
 .room-river {
   color-scheme: dark;
-  --room-shade: color-mix(
-    in srgb,
-    color-mix(in srgb, var(--river-jade-deep) 24%, black) 89%,
-    transparent
-  );
   color: var(--foreground);
   --background: color-mix(in srgb, var(--river-jade-deep) 16%, black);
   --foreground: var(--river-edge-contains);
