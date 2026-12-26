@@ -73,6 +73,8 @@ struct Says {
     no_user: bool,
     /// Optional delay on `Session::state` reads, to test bursts while a query is in flight.
     state_delay: Duration,
+    /// Number of `Session::state` reads that observed a non-zero `state_delay`.
+    delayed_state_reads: usize,
 }
 
 type Said = Arc<Mutex<Says>>;
@@ -164,9 +166,15 @@ impl User {
 impl Session {
     #[zbus(property)]
     async fn state(&self) -> fdo::Result<String> {
-        let delay = self.0.lock().unwrap().state_delay;
+        let delay = {
+            let mut said = self.0.lock().unwrap();
+            if !said.state_delay.is_zero() {
+                said.delayed_state_reads += 1;
+            }
+            said.state_delay
+        };
         if !delay.is_zero() {
-            let _ = self.2.spawn(sleep(delay)).await;
+            let _ = self.2.spawn(async move { sleep(delay).await }).await;
         }
         let said = self.0.lock().unwrap();
         let found = said.sessions.iter().find(|(number, _)| *number == self.1);
@@ -252,6 +260,7 @@ impl Machine {
             shown: Some(1),
             no_user: false,
             state_delay: Duration::ZERO,
+            delayed_state_reads: 0,
         }));
         let services = serve(&bus, &said).await;
         let clock = Clock::default();
@@ -1251,6 +1260,7 @@ async fn a_final_locked_word_is_heard_when_the_holder_exits() {
         shown: Some(1),
         no_user: false,
         state_delay: Duration::ZERO,
+        delayed_state_reads: 0,
     }));
     let _services = serve(&bus, &said).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1565,9 +1575,9 @@ async fn a_signal_burst_does_not_stall_the_shared_dbus_connection() {
     // Wait for `SignalWatch` to install its AddMatch rules.
     sleep(Duration::from_millis(200)).await;
 
-    // Slow down `Session::state` slightly so signals arrive while a property
-    // query is in flight on the shared system bus connection.
-    machine.said.lock().unwrap().state_delay = Duration::from_millis(60);
+    // Slow down `Session::state` so signals arrive while a property query is
+    // actively in flight on the shared system bus connection.
+    machine.said.lock().unwrap().state_delay = Duration::from_millis(80);
     let services = machine.services.as_ref().unwrap();
     let iface = services
         .object_server()
@@ -1578,9 +1588,13 @@ async fn a_signal_burst_does_not_stall_the_shared_dbus_connection() {
     let dummy = ObjectPath::try_from("/session/99").unwrap();
 
     let began = Instant::now();
-    // Fire 80 signals (> MessageStream buffer capacity 64) while session 1 is
-    // active, then clear session 1 and fire a final signal.
-    for n in 0..80 {
+    // Kick off an in-flight `ask_session`, then fire 80 signals (> MessageStream
+    // capacity 64) while it is waiting for the delayed property reply.
+    Logind::session_removed(emitter, "other-0", dummy.clone())
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(15)).await;
+    for n in 1..=80 {
         Logind::session_removed(emitter, &format!("other-{n}"), dummy.clone())
             .await
             .unwrap();
@@ -1591,6 +1605,10 @@ async fn a_signal_burst_does_not_stall_the_shared_dbus_connection() {
         .await
         .unwrap();
     assert_eq!(machine.ended().await, Ended::Renew);
+    assert!(
+        machine.said.lock().unwrap().delayed_state_reads >= 1,
+        "burst must overlap an in-flight delayed Session::state query"
+    );
     // Must finish well under the 5 s D-Bus ANSWER timeout (proving the shared
     // socket reader never stalled on a full MessageStream).
     assert!(
