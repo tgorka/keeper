@@ -42,7 +42,6 @@
  * launch rather than retrying a wedged settings table on a clock nobody chose;
  * the manual button in About still works, which is the honest fallback.
  */
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
@@ -51,6 +50,7 @@ import {
   type AutoUpdateVm,
   autoUpdateGet,
   autoUpdateRestartCheck,
+  windowRelaunch,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { isUpdateBusy, updateStore } from "@/lib/stores/update";
@@ -154,7 +154,7 @@ export function useAutoUpdate() {
           // A real relaunch exits the process, so nothing after this runs. A
           // refused one changes nothing on disk: the build is still installed
           // and still waiting, so keep asking.
-          await relaunch();
+          await windowRelaunch();
         } catch (error) {
           // Nobody is watching, by construction: the log is the only witness.
           logFailure("update.relaunch")(error);

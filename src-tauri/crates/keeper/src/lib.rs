@@ -56,6 +56,8 @@ mod debug_log;
 // (Lane L): every target, `None`/no-op off the desktop.
 mod desktop_facts;
 mod failure_notice;
+// What the windows still write when keeper ends. Every target: a phone's pages are the same.
+mod last_words;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
@@ -163,6 +165,7 @@ mod transcribe_ipc;
 mod transcribe_macos;
 #[cfg(desktop)]
 mod tray;
+mod unfinished_recordings;
 // The voice port's platform implementations: iOS (Story 62.4, AD-165–AD-167),
 // macOS (Story 63.4, AD-175) and Android (Epic 98, story 98.4, AD-414) — the
 // only places the speech frameworks are reached, and the only voice code that
@@ -365,27 +368,9 @@ mod texts_ipc;
 #[cfg(desktop)]
 mod graph_ipc;
 
-#[cfg(desktop)]
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tauri::Manager;
 #[cfg(desktop)]
 use tauri::WindowEvent;
-#[cfg(desktop)]
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
-
-/// Whether the quit-while-recording confirm was accepted (Story 18.2). Set by
-/// the dialog callback right before it re-requests the exit, so the second
-/// `ExitRequested` pass skips the confirm and runs the stop→finalize→kill-
-/// timeout path. Never reset — the process is exiting once it is set.
-#[cfg(desktop)]
-static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false);
-
-/// Whether a quit-while-recording confirm sheet is currently up (Story 18.2),
-/// so repeated ⌘Q presses never stack a second sheet. Cleared by the dialog
-/// callback (on cancel the next ⌘Q asks again).
-#[cfg(desktop)]
-static QUIT_CONFIRM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Refuse a git `lfs` filter invocation, if that is what this process was
 /// started for (121.4).
@@ -815,6 +800,8 @@ pub fn run_with(mode: Mode) {
             // Before the main window is drawn, and so before anything else.
             #[cfg(target_os = "linux")]
             companion_window::prepare(app.handle());
+            #[cfg(all(desktop, unix))]
+            quitting::follow_signals(app.handle());
             telemetry_ipc::init(app);
             // The one account-layer transition (consent, then the default
             // agent; R488 × R496), before any layer is installed.
@@ -1327,6 +1314,7 @@ pub fn run_with(mode: Mode) {
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
+            last_words::gone(window.label());
         }
         if window.label() == "main" {
             match event {
@@ -1420,90 +1408,19 @@ pub fn run_with(mode: Mode) {
     #[cfg(target_os = "ios")]
     push_ios::install(app.handle());
     app.run(|app_handle, event| match event {
-        // App-quit (⌘Q / native Quit): gracefully stop every account's sync with a
-        // bounded wait, then let the process exit. This is the honest-quit
-        // guarantee made mechanical — no hidden background process survives a
-        // quit. If shutdown exceeds the bound, still exit (log at warn).
-        //
-        // Quit-while-recording (Story 18.2) warns FIRST: a live session shows a
-        // modal OkCancel confirm before anything stops. The plugin's
-        // `blocking_show` must never run on this (main) thread — the sheet's
-        // completion needs the main runloop the block would freeze — so the
-        // confirm is the async twin of blocking: prevent this exit, show the
-        // sheet, and have the callback re-request the exit with
-        // `QUIT_CONFIRMED` set; the second pass then runs stop → bounded
-        // finalize (→ force-kill on timeout) BEFORE the bounded sync shutdown.
-        // Cancel simply leaves the app (and recording) running.
+        // A desktop's quit is `quitting`'s, whole: this exit waits until everything was
+        // put away, off this thread, and is asked for again.
+        #[cfg(desktop)]
         tauri::RunEvent::ExitRequested { code, api, .. } => {
-            // iOS never records (the recorder is honestly `Unsupported`), and no
-            // phone's page waits to write: the desktop alone holds an exit.
-            #[cfg(not(desktop))]
-            let _ = (code, api);
-            // What the person typed a moment ago is written first.
-            #[cfg(desktop)]
-            if quitting::hold(app_handle, code) {
-                api.prevent_exit();
-                return;
-            }
+            quitting::exit_requested(app_handle, code, &api);
+        }
+        // A phone asks nobody and records nothing; its accounts' syncs end, bounded.
+        #[cfg(not(desktop))]
+        tauri::RunEvent::ExitRequested { .. } => {
             let state = app_handle.state::<ipc::AppState>();
-            #[cfg(desktop)]
-            {
-                let recording_live = ipc::recording_snapshot(&state).state.is_live();
-                if let Some(message) = window_launch::quit_confirm_message(recording_live) {
-                    if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
-                        api.prevent_exit();
-                        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-                            // A confirm sheet is already up — never stack a second.
-                            return;
-                        }
-                        // The confirm attaches to the main window as a sheet — raise
-                        // the window first so a quit from the tray (window hidden)
-                        // shows a visible dialog, never an invisible stuck quit.
-                        tray::show_main_window(app_handle);
-                        let handle = app_handle.clone();
-                        app_handle
-                            .dialog()
-                            .message(message)
-                            .title("Quit keeper?")
-                            .buttons(MessageDialogButtons::OkCancel)
-                            .show(move |confirmed| {
-                                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
-                                if confirmed {
-                                    QUIT_CONFIRMED.store(true, Ordering::Relaxed);
-                                    handle.exit(0);
-                                }
-                            });
-                        return;
-                    }
-                    if recording_live {
-                        // Confirmed quit: graceful stop → await finalize under the
-                        // kill-timeout → abort the driver (sidecar force-killed via
-                        // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
-                        ipc::finalize_recording_for_quit(&state);
-                    }
-                }
-            }
-            // The A2UI surfaces' rows still inside a coalescing window reach
-            // the sync target's replica outbox, bounded; its run loop stops
-            // (E04 story 1). A store on this device alone has nothing to do.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            a2ui_store::stop_for_quit();
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            wire::stop_search_for_quit();
-            // The program of a recording device is told to put away what it has: it
-            // may be at hours of sound, so it ends by itself after this process.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            keeper_daemon::device_source::stop_for_quit();
-            // A short, bounded graceful shutdown: `shutdown_all` awaits each
-            // account's `sync.stop()`. Bounding it keeps quit responsive even if a
-            // network teardown hangs.
-            let shutdown = async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    state.accounts.shutdown_all(),
-                )
-                .await
-            };
+            let within = std::time::Duration::from_secs(3);
+            let shutdown =
+                async { tokio::time::timeout(within, state.accounts.shutdown_all()).await };
             if tauri::async_runtime::block_on(shutdown).is_err() {
                 tracing::warn!("shutdown_all exceeded the quit bound; exiting anyway");
             }
@@ -1511,6 +1428,8 @@ pub fn run_with(mode: Mode) {
         // The last of every end: after the exit above, and by itself for a
         // Mac's own Quit (⌘Q, the menu, the dock), which asks for no exit.
         tauri::RunEvent::Exit => {
+            #[cfg(desktop)]
+            quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
             // Android's own libraries do not survive an ordinary exit beside
             // the UI thread that still runs in them.

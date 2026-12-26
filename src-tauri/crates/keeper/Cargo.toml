@@ -244,7 +244,7 @@ gtk = { version = "0.18", features = ["v3_24"] }
 # keeper's window adopts the pair end keeperd hands it (story E02 S3,
 # `src/shell_fd.rs`): `fstat`, `getsockname`, `SO_TYPE`, close-on-exec and
 # (Linux) `PR_SET_DUMPABLE`. Already in the tree; only `net` is new here.
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "event"] }
 # The companion window's host and child process (CO/AD-8): one window and one
 # web view without Tauri, plus keeper's side of its lifecycle, private web data
 # and pairing. Never on a phone (`check:ios-graph`, `check:android-graph`).

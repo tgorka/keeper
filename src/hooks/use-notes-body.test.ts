@@ -4,7 +4,9 @@
  * carried the revision the first had already moved past would leave a
  * conflict copy of the note's own words.
  */
+import { renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { writeAllNow } from "@/lib/draft-writes";
 import type * as IpcClient from "@/lib/ipc/client";
 import type { NoteWriteVm } from "@/lib/ipc/client";
 import {
@@ -15,7 +17,7 @@ import {
   readNoteDocument,
   resetNotesEditorStoreForTest,
 } from "@/lib/stores/notes-editor";
-import { saveNote } from "./use-notes-body";
+import { saveNote, useNotesBody } from "./use-notes-body";
 
 const notesSave = vi.fn<(id: string, text: string, rev: string) => Promise<NoteWriteVm>>();
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
@@ -81,4 +83,17 @@ describe("saveNote", () => {
     expect(both).toEqual([true, true]);
     expect(notesSave).toHaveBeenCalledTimes(1);
   });
+});
+
+it("writes the words of a moment ago when keeper ends, and none once the note was left", () => {
+  notesSave.mockResolvedValue(written("rev-2"));
+  const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
+  editBuffer(VAULT, NOTE, "typed just now");
+  expect(notesSave).not.toHaveBeenCalled();
+  writeAllNow();
+  expect(notesSave.mock.calls).toEqual([["sub-1", "typed just now", "rev-1"]]);
+  unmount();
+  notesSave.mockClear();
+  writeAllNow();
+  expect(notesSave).not.toHaveBeenCalled();
 });

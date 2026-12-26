@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
+  windowRelaunch: vi.fn(() => Promise.resolve()),
   // The default agent (story 100.3): read by Settings › Agents and the agent
   // room's menu on mount; a read that never answers renders neither.
   agentsDefaultGet: vi.fn(() => new Promise(() => {})),
@@ -297,9 +298,6 @@ vi.mock("@tauri-apps/api/app", () => ({
 }));
 vi.mock("@tauri-apps/plugin-updater", () => ({
   check: vi.fn(() => Promise.resolve(null)),
-}));
-vi.mock("@tauri-apps/plugin-process", () => ({
-  relaunch: vi.fn(() => Promise.resolve()),
 }));
 // The Recording section's Destination chooser (Story 19.5) opens the OS-native
 // directory picker; mock it so the dialog renders without a Tauri runtime.

@@ -1,6 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { check } from "@tauri-apps/plugin-updater";
 import { type MouseEvent, useEffect, useRef, useState } from "react";
 import { FileControlled } from "@/components/settings/config-source-section";
@@ -32,6 +31,7 @@ import {
   logUploadSet,
   type ReleaseCheckVm,
   releaseCheck,
+  windowRelaunch,
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -446,7 +446,7 @@ export function AboutSection({ open }: { open: boolean }) {
       .downloadAndInstall()
       .then(async () => {
         try {
-          await relaunch();
+          await windowRelaunch();
           // A real relaunch exits the process, so this never renders. If relaunch
           // resolves without actually restarting, never leave the flow stuck on
           // "downloading" — the update is already on disk, so ask for a restart.
@@ -468,7 +468,7 @@ export function AboutSection({ open }: { open: boolean }) {
   // so and leaves the "restart to finish" sentence standing — the install is
   // not undone by a relaunch that did not happen.
   const onRestart = () => {
-    void relaunch().catch((raw: unknown) => {
+    void windowRelaunch().catch((raw: unknown) => {
       logFailure("update.restart")(raw);
       setUpdateSafe({ kind: "error", message: updateErrorMessage(raw) });
     });

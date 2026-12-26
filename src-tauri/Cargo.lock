@@ -5274,6 +5274,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -5630,6 +5631,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]

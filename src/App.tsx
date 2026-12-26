@@ -17,6 +17,7 @@ import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
+import { useLastWords } from "@/hooks/use-last-words";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
@@ -78,6 +79,8 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
 function App() {
+  // What was typed a moment ago is written before keeper ends.
+  useLastWords();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
     // Retry stale disclosure only here, never before the study's synchronous network fence.

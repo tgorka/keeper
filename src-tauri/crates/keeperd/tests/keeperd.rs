@@ -500,6 +500,24 @@ async fn sigterm_stops_cleanly_with_a_client_connected() {
     );
 }
 
+/// A thread that nobody knows of and that never ends does not hold keeperd: it exits well
+/// within its stop's bound, and the next one finds the lock free.
+#[test]
+fn a_thread_that_never_ends_does_not_hold_the_exit() {
+    let home = Home::new();
+    home.keeper_db(&[("daemon.mode", "daemon")]);
+    let stall = [("KEEPER_TEST_STALL", Path::new("job"))];
+    let mut keeperd = Keeperd::ready(Keeperd::spawn_vars(&home, &stall));
+    let began = Instant::now();
+    assert_eq!(keeperd.terminate().code(), Some(0));
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        began.elapsed()
+    );
+    DataLock::acquire(&home.data(), "the next keeperd").expect("the lock is free");
+}
+
 /// E02-REQ-29: the first start reads `keeper.db` for the agents server's
 /// keys (story E05 S1, D-3), for `daemon.mode`, then once more for the copy;
 /// a second start opens `wire/state.db` and reads `keeper.db` only for the

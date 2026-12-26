@@ -36,6 +36,9 @@ command_domain! {
         window_launch::window_fullscreen_get,
         window_launch::window_fullscreen_set,
         window_launch::window_unsaved_files_set,
+        last_words::window_end_follow,
+        last_words::window_end_keep,
+        last_words::window_end_said,
         messages_window::messages_open,
         messages_window::messages_ready,
         messages_window::messages_close_heard,
@@ -54,6 +57,7 @@ command_domain! {
         wet_ink_ipc::wet_ink,
     ],
     desktop: [
+        quitting::window_relaunch,
         graph_ipc::graph_domains,
         graph_ipc::graph_node,
         graph_ipc::graph_node_of_entry,

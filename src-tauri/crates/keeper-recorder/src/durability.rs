@@ -12,7 +12,8 @@ use keeper_recordings::archive_recordings::recordings::{
 };
 use keeper_recordings::archive_recordings::RecordingsArchiveExt as _;
 use keeper_recordings::recording::{
-    current_segment_bytes_on_disk, session_bytes_on_disk, SegmentEntry, SessionManifest,
+    current_segment_bytes_on_disk, session_bytes_on_disk, HeldSession, SegmentEntry,
+    SessionManifest,
 };
 
 use crate::destination::RecordingDestination;
@@ -529,9 +530,9 @@ impl RecordingArchiveSession {
         }
     }
 
-    /// Send the same row completed, at finalize.
-    pub fn finalized(&self, manifest: &SessionManifest) {
-        if let Some(row) = self.row(manifest) {
+    /// Send the same row completed, once the session is closed.
+    pub fn finalized(&self, closed: &HeldSession) {
+        if let Some(row) = self.row(closed.manifest()) {
             self.report_tags(&row);
             self.port.record_finalized(row);
         }
