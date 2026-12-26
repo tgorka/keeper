@@ -93,6 +93,8 @@ impl Rig {
         command
             .env("KEEPER_TEST_WEBVIEW_SCRIPT", &script)
             .env("KEEPER_TEST_RECORD_FOLDER", home.home.path().join("rec"))
+            // Else keeperd starts the one beside itself.
+            .env("KEEPER_SHELL_BIN", keeper)
             .arg("--data-dir")
             .arg(home.data());
         if let Some(stall) = stall {
