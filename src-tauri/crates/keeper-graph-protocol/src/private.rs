@@ -70,6 +70,8 @@ fn judge_properties(block: Option<&str>) -> Judged {
     // The whole block may stand further in; its first line says how far.
     let mut margin: Option<&str> = None;
     let mut under: Option<Value> = None;
+    // The key a line further in would belong to: where it stands, and what follows it there.
+    let mut above: Option<(usize, &str)> = None;
     let mut doubt = false;
     for line in block.lines() {
         let line = line.trim_end();
@@ -96,14 +98,28 @@ fn judge_properties(block: Option<&str>) -> Judged {
             };
             // Nobody spells `tags` with an escape, but a reader of YAML would take it for one.
             doubt |= key == "<<" || (own.starts_with('"') && key.contains('\\'));
-            if matches!(key.as_str(), "tags" | "tag") {
+            if is_tags(&key) {
                 under = Some(Value::default());
             }
             value
         };
         let Some(value) = &mut under else {
+            // Text in a block of its own is no key, whatever it looks like.
+            let column = column_of(own);
+            let over = above.filter(|(at, _)| column > *at).map(|(_, value)| value);
+            if over.is_some_and(|value| value.starts_with(['|', '>'])) {
+                continue;
+            }
+            if let Some((key, value)) = key_of(&own[column..]) {
+                // Below a key that has a value already there can be none: nobody can tell whose
+                // tags these are.
+                doubt |= is_tags(&key) && over.is_some_and(|value| !value.is_empty());
+                let value = value.trim_start();
+                above = Some((column, if is_comment(value) { "" } else { value }));
+            }
             continue;
         };
+        above = None;
         let read = value.read(said);
         let words =
             read.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '"' | '\''));
@@ -116,6 +132,23 @@ fn judge_properties(block: Option<&str>) -> Judged {
         Judged::Unknown
     } else {
         Judged::Open
+    }
+}
+
+fn is_tags(key: &str) -> bool {
+    matches!(key, "tags" | "tag")
+}
+
+/// Where the key of a line stands, behind the signs of the lists it is in.
+fn column_of(line: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = line[at..].trim_start_matches([' ', '\t']);
+        at = line.len() - rest.len();
+        match rest.strip_prefix('-') {
+            Some(after) if after.starts_with([' ', '\t']) => at += 1,
+            _ => return at,
+        }
     }
 }
 
