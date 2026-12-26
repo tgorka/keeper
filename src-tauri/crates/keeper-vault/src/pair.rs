@@ -2,30 +2,26 @@
 //! and 72): each half carries a number, and halves of different sessions are
 //! refused. A machine that only crashed is never refused.
 //!
-//! Pure but for the reading: [`PairKey`] finds the two halves, the functions
-//! take what was found and answer with the steps. The caller carries these out
-//! one by one, in this order, each write whole: beside, sync, rename, sync the
-//! directory. The directory's half is a sealed file with [`Purpose::Pair`] and
-//! [`Name::PAIR`].
-//!
-//! [`Purpose::Pair`]: crate::Purpose::Pair
+//! [`PairKey`] finds the two halves. [`begin`], [`start`] and [`stop`] are pure:
+//! they take what was found and answer with the steps. [`PairKey::carry_out`]
+//! takes these, in their order.
 
 use crate::bytes::{counted, raised, Take};
 use crate::crypto;
 use crate::envelope::{Header, RootId};
 use crate::error::{Bounds, FormatError};
-use crate::folder::Folder;
+use crate::folder::{settle, write_beside, Folder, UNFINISHED};
 use crate::keys::FolderId;
 use crate::random::Random;
-use crate::sealed::{Closed, FileName, Name, Reading, SealedFiles, SealingKey};
+use crate::sealed::{Closed, FileName, Name, Reading, Reseal, SealError, SealedFiles, SealingKey};
 use crate::secret::Secret;
 
 const MAGIC: &[u8; 4] = b"KPAR";
 const VERSION: u8 = 1;
 /// The length of the closed folder's half.
-pub const MARKER_LEN: usize = 4 + 1 + Header::LEN + 16 + 8 + 32;
+const MARKER_LEN: usize = 4 + 1 + Header::LEN + 16 + 8 + 32;
 /// The length of the directory's half before it is sealed.
-pub const DIRECTORY_LEN: usize = 16 + 1 + 8 + 8;
+const DIRECTORY_LEN: usize = 16 + 1 + 8 + 8;
 
 /// Where the directory's half stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +64,7 @@ impl Directory {
     }
 
     /// What is sealed.
-    pub fn bytes(&self) -> Result<[u8; DIRECTORY_LEN], Bounds> {
+    pub(crate) fn bytes(&self) -> Result<[u8; DIRECTORY_LEN], Bounds> {
         let (from, to) = self.phase.days()?;
         let mut out = [0; DIRECTORY_LEN];
         out[..16].copy_from_slice(&self.folder.0);
@@ -199,7 +195,7 @@ impl PairKey {
     }
 
     /// The bytes of the marker for `day`.
-    pub fn marker(&self, day: u64) -> Result<Vec<u8>, Bounds> {
+    pub(crate) fn marker(&self, day: u64) -> Result<Vec<u8>, Bounds> {
         let mut out = Vec::with_capacity(MARKER_LEN);
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
@@ -237,6 +233,58 @@ impl PairKey {
                 .map_or_else(Found::closed, Found::opens),
             Err(_) => Found::closed(PairRefused::Unreadable),
         }
+    }
+
+    /// Carries out the steps of [`begin`], [`start`] or [`stop`], each on the
+    /// disk before the next begins. If one fails, the rest is left: look for
+    /// the halves again and ask anew, that is what the numbers are for.
+    ///
+    /// `before` is the key of the pair that [`begin`] was told to replace.
+    pub fn carry_out<F: Folder, R: Random, C: Folder>(
+        &self,
+        steps: PairSteps,
+        place: PairPlace<F, R, C>,
+        before: Option<&PairKey>,
+    ) -> Result<(), SealError> {
+        let ours = steps.0.iter().all(|step| match step {
+            PairWrite::Directory(half) => {
+                half.header == *self.header() && half.folder == self.folder
+            }
+            PairWrite::Settle | PairWrite::Marker(_) => true,
+        });
+        if !ours {
+            return Err(SealError::Keys);
+        }
+        for step in steps.0 {
+            match step {
+                PairWrite::Settle => {
+                    place.files.settle(place.file)?;
+                    settle(place.closed, place.marker)?;
+                }
+                PairWrite::Directory(half) => {
+                    let (file, to, bytes) = (place.file, &self.directory, half.bytes()?);
+                    match before.map(|before| &before.directory) {
+                        // Another folder id of the same root: the same key.
+                        Some(from) if from.header != to.header => {
+                            let keys = Reseal { from, to };
+                            place.files.write_over(file, keys, Name::PAIR, &bytes)?;
+                        }
+                        _ => place.files.write(file, to, Name::PAIR, &bytes)?,
+                    }
+                }
+                PairWrite::Marker(day) => {
+                    let beside = format!("{}{UNFINISHED}", place.marker);
+                    write_beside(place.closed, &beside, &self.marker(day)?)
+                        .and_then(|()| place.closed.rename(&beside, place.marker))
+                        .inspect_err(|_| {
+                            // Best effort: the next write removes it too.
+                            let _ = place.closed.remove(&beside);
+                        })?;
+                    place.closed.sync_folder()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads a marker that this root made for this folder.
@@ -301,13 +349,30 @@ impl From<Bounds> for PairRefused {
     }
 }
 
+/// Where the two halves lie.
+pub struct PairPlace<'p, F, R, C> {
+    /// The sealed files of the data directory.
+    pub files: &'p mut SealedFiles<F, R>,
+    /// The directory's half among them.
+    pub file: FileName<'p>,
+    /// The closed folder, while it is open.
+    pub closed: &'p C,
+    /// The marker in it: a single name, not a path.
+    pub marker: &'p str,
+}
+
+/// What [`PairKey::carry_out`] does, and nobody else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "the numbers move only when the steps are carried out"]
+pub struct PairSteps(pub(crate) Vec<PairWrite>);
+
 /// One step. Each is on the disk before the next begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PairWrite {
-    /// Both halves as they were found, with [`SealedFiles::settle`] and
-    /// [`crate::settle`]. An earlier process may have ended before their
-    /// folders were synced; a number built on such a half would stand alone
-    /// after a power cut, and a machine that only crashed would be refused.
+pub(crate) enum PairWrite {
+    /// Both halves as they were found, and their folders. An earlier process
+    /// may have ended before these were synced; a number built on such a half
+    /// would stand alone after a power cut, and a machine that only crashed
+    /// would be refused (paragraph 80).
     Settle,
     /// The half in the data directory.
     Directory(Directory),
@@ -315,19 +380,19 @@ pub enum PairWrite {
     Marker(u64),
 }
 
-/// What a start finds, and what it writes before any store opens.
+/// What a start finds, and what is done before any store opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairStart {
     /// Whether the last session was stopped cleanly.
     pub clean: bool,
-    pub writes: Vec<PairWrite>,
+    pub steps: PairSteps,
 }
 
-/// The first writes of the pair of `new`: at the migration, for a new root and
+/// The first steps of the pair of `new`: at the migration, for a new root and
 /// for a new folder id (paragraphs 59 and 72).
 ///
-/// It repeats itself after a crash: nothing may stand, or what the first of
-/// these writes, or both, left. Over anything else it refuses, unless
+/// It repeats itself after a crash: nothing may stand, or what these steps left,
+/// all of them or only the first. Over anything else it refuses, unless
 /// `replaces` names the root and folder id of the pair that stands there, and
 /// that pair is of the same root or of the one before. Only the journalled
 /// migration names one.
@@ -339,7 +404,7 @@ pub fn begin(
     directory: &Found<Directory>,
     marker: &Found<Marker>,
     replaces: Option<PairOf>,
-) -> Result<[PairWrite; 3], PairRefused> {
+) -> Result<PairSteps, PairRefused> {
     let header = *new.header();
     let first = Directory {
         header,
@@ -376,11 +441,11 @@ pub fn begin(
     if !(directory_fits && marker_fits) {
         return Err(PairRefused::Stands);
     }
-    Ok([
+    Ok(PairSteps(vec![
         PairWrite::Settle,
         PairWrite::Directory(first),
         PairWrite::Marker(1),
-    ])
+    ]))
 }
 
 /// Paragraph 58: both open, and are of one root and one folder.
@@ -397,7 +462,7 @@ fn of_one_pair<'h>(
     Ok((directory, marker))
 }
 
-/// Whether the halves belong together at a start, and what to write then.
+/// Whether the halves belong together at a start, and what to do then.
 pub fn start(
     directory: &Found<Directory>,
     marker: &Found<Marker>,
@@ -435,15 +500,16 @@ pub fn start(
         PairWrite::Marker(next),
         half(Phase::Open { day: next }),
     ]);
-    Ok(PairStart { clean, writes })
+    let steps = PairSteps(writes);
+    Ok(PairStart { clean, steps })
 }
 
-/// The writes of a clean stop, after every store is closed and before the
+/// The steps of a clean stop, after every store is closed and before the
 /// folder is unmounted.
 pub fn stop(
     directory: &Found<Directory>,
     marker: &Found<Marker>,
-) -> Result<[PairWrite; 4], PairRefused> {
+) -> Result<PairSteps, PairRefused> {
     let from = in_use(directory, marker)?;
     let to = raised(from)?;
     let directory = directory.opened()?;
@@ -453,12 +519,12 @@ pub fn stop(
             ..*directory
         })
     };
-    Ok([
+    Ok(PairSteps(vec![
         PairWrite::Settle,
         half(Phase::Advancing { from }),
         PairWrite::Marker(to),
         half(Phase::Sealed { day: to }),
-    ])
+    ]))
 }
 
 /// The number both halves are in use with. Without it no store opens for

@@ -98,7 +98,7 @@ pub(crate) fn write_beside<F: Folder>(folder: &F, name: &str, bytes: &[u8]) -> i
 /// file that the next process sees and that a power cut still takes back. So
 /// before anything durable is built on a file that was only read, this comes
 /// first.
-pub fn settle<F: Folder>(folder: &F, name: &str) -> io::Result<()> {
+pub(crate) fn settle<F: Folder>(folder: &F, name: &str) -> io::Result<()> {
     folder.sync_file(name)?;
     folder.sync_folder()
 }

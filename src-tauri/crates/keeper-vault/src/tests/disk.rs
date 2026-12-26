@@ -33,6 +33,13 @@ struct Disk {
     unreadable: Option<(usize, String)>,
 }
 
+impl Disk {
+    fn is_unreadable(&self, at: usize, name: &str) -> bool {
+        let unreadable = self.unreadable.as_ref();
+        unreadable.is_some_and(|(folder, file)| *folder == at && file == name)
+    }
+}
+
 #[derive(Default)]
 struct File {
     bytes: Vec<u8>,
@@ -279,7 +286,7 @@ impl Folder for Sim {
     fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
         self.alive()?;
         let disk = self.world.0.borrow();
-        if matches!(&disk.unreadable, Some((at, file)) if *at == self.at && file == name) {
+        if disk.is_unreadable(self.at, name) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(disk.folders[self.at].now.get(name).map(|file| {
@@ -325,6 +332,9 @@ impl Folder for Sim {
     fn sync_file(&self, name: &str) -> io::Result<bool> {
         self.whole_step()?;
         let mut disk = self.world.0.borrow_mut();
+        if disk.is_unreadable(self.at, name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let Some(file) = disk.folders[self.at].now.get(name).copied() else {
             return Ok(false);
         };

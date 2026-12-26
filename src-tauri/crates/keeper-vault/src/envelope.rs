@@ -646,6 +646,11 @@ impl HardwareDraft {
 }
 
 /// A hardware way in, ready for [`crate::Protection::add_hardware`].
+///
+/// Adding takes it, also when it is refused or cannot be written. Then the
+/// person begins anew: another draft, another key in the hardware, another
+/// finger. The key under the alias of the first draft is a left-over that
+/// belongs to no envelope and may be deleted: see [`Envelope::aliases`].
 pub struct NewHardware {
     pub(crate) header: Header,
     pub(crate) head: SlotHead,

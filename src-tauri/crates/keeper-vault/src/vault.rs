@@ -31,6 +31,11 @@ pub struct Presence {
 /// The key of the password entry or the recovery key, given again now and
 /// proven on the envelope as it stands on the disk. It allows one change of
 /// that envelope, and none of a later one.
+///
+/// A change takes it, also when it is refused or cannot be written. So the
+/// person gives the key again after every error: a full disk, a key that is in
+/// use already ([`VaultError::KeyInUse`]), or an envelope that moved on
+/// ([`VaultError::MovedOn`]), as it does with every lock that is noted.
 pub struct Again {
     pub(crate) root: [u8; 16],
     pub(crate) seq: u64,

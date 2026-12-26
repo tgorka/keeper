@@ -537,7 +537,7 @@ fn pair_table(lines: &mut Vec<String>) {
             let (answer, clean, writes) =
                 match start(&Found::opens(directory), &Found::opens(marker)) {
                     Ok(start) => {
-                        let writes: Vec<_> = start.writes.iter().filter_map(words).collect();
+                        let writes: Vec<_> = start.steps.0.iter().filter_map(words).collect();
                         ("open", json!(start.clean), json!(writes))
                     }
                     Err(_) => ("refuse", Value::Null, json!([])),

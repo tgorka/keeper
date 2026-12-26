@@ -302,9 +302,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             }
         };
 
-        let left_seq = match (&present, &latch) {
-            (None, LatchState::Missing) => self.what_the_previous_say(&chosen, &root, source)?,
-            _ => None,
+        // Gone or damaged is the same: only a whole envelope and a whole latch
+        // of this root say together how far it got.
+        let both_speak = present_seq.is_some() && latch_seq.is_some();
+        let left_seq = match both_speak {
+            true => None,
+            false => self.what_the_previous_say(&chosen, &root, source)?,
         };
 
         let highest = [Some(chosen.seq), latch_seq, present_seq, left_seq]
@@ -351,25 +354,34 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         })
     }
 
-    /// Writes what is still due: a policy that could not be noted, and the
-    /// latch. A caller does it when there may be room again.
+    /// Brings the vault and the disk together: takes over an earlier try that
+    /// seemed to fail and did arrive, and writes what is still due, a policy
+    /// that could not be noted and the latch. A caller does it when there may be
+    /// room again.
     pub fn mend(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
+        self.catch_up(vault)?;
         self.write_due_policy(vault)?;
         self.mend_latch(vault)
     }
 
     /// The policy alone: a latch that fails after it stays due.
     fn write_due_policy(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
-        let Some(due) = vault.unwritten else {
+        if vault.unwritten.is_none() {
             return Ok(());
-        };
+        }
+        // An earlier try may have arrived. What is owed beyond it is written.
+        self.catch_up(vault)?;
+        match vault.unwritten {
+            Some(due) => self.change_policy(vault, &due),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::look_again`] for whoever decides nothing over what it finds.
+    fn catch_up(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
         match self.look_again(vault) {
-            // The write that seemed to fail did arrive.
-            Err(VaultError::MovedOn) if *vault.policy() == due => Ok(()),
-            looked => {
-                looked?;
-                self.change_policy(vault, &due)
-            }
+            Err(VaultError::MovedOn) => Ok(()),
+            looked => looked,
         }
     }
 
@@ -613,6 +625,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     }
 
     /// Writes a new root where nothing stands yet.
+    ///
+    /// For the migration from one root to the next (stories 3.x) a way is still
+    /// missing: a root that was staged here gives an open [`Vault`], and nothing
+    /// puts that in the place of a healthy root. [`Self::replace_root`] takes a
+    /// [`NewRoot`] that was not written yet, and [`Self::recover`] refuses while
+    /// the present envelope stands.
     pub fn write_new_root(&mut self, new: NewRoot) -> Result<Unlocked, VaultError> {
         if self.standing(false)? != Standing::Never {
             return Err(VaultError::AlreadyProtected);
@@ -715,8 +733,9 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         }
     }
 
-    /// Paragraph 79: with envelope and latch both gone, the files before them
-    /// still name a later root or another device, and a sequence.
+    /// Paragraph 79: where the envelope or the latch is gone or damaged, the
+    /// files before them still name a later root or another device, and a
+    /// sequence.
     fn what_the_previous_say(
         &self,
         chosen: &Envelope,
@@ -759,16 +778,21 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// read is relied on, that envelope is on the disk and still the one that
     /// stands there. Whoever renamed it may have ended before the sync.
     fn settle_envelope(&self, envelope: &Envelope) -> Result<(), VaultError> {
-        settle(&self.envelopes, ENVELOPE.present)?;
-        match read(&self.envelopes, &ENVELOPE, ENVELOPE.present)? {
-            Some(bytes) if bytes == envelope.bytes() => Ok(()),
-            _ => Err(VaultError::MovedOn),
+        let file = ENVELOPE.present;
+        match read(&self.envelopes, &ENVELOPE, file)? {
+            Some(bytes) if bytes == envelope.bytes() => {}
+            _ => return Err(VaultError::MovedOn),
         }
+        settle(&self.envelopes, file).map_err(|error| VaultError::NotKept {
+            file,
+            kind: error.kind(),
+        })
     }
 
     /// Before a change: what this vault holds is what stands on the disk. If a
     /// write that seemed to fail did arrive, it is made durable, the vault
-    /// takes it over and the caller decides anew.
+    /// takes it over and the caller decides anew. What is owed stays owed, but
+    /// for what arrived with it.
     fn look_again(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
         let present = self.envelope()?;
         if present.bytes() == vault.envelope.bytes() {
@@ -782,10 +806,10 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             return Err(Recovery::EnvelopeOlder.into());
         }
         self.settle_envelope(&present)?;
+        vault.unwritten = vault
+            .unwritten
+            .and_then(|owed| owed.still_owed_after(&present.policy));
         vault.envelope = present;
-        // What was not written yet was decided over an earlier policy. Its wish
-        // is not noted on the disk, so it is judged again.
-        vault.unwritten = None;
         vault.latch_due = true;
         self.try_latch(vault);
         Err(VaultError::MovedOn)

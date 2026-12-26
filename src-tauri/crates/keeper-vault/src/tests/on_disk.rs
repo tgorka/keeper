@@ -1000,3 +1000,213 @@ fn a_second_try_uses_nothing_of_the_first() {
     let (one, other) = (&drawn[0], &drawn[1]);
     assert!(one.0 != other.0 && one.1 != other.1 && one.2 != other.2);
 }
+
+/// Two failures in a row: the first try did arrive, unsynced, and the decision
+/// after it was not in it. It stays owed, and `mend` writes it.
+#[test]
+fn a_later_decision_is_not_lost_when_an_earlier_try_arrives() {
+    let lock = Wish {
+        rev: 1,
+        idle_s: Some(600),
+        lock_ms: Some(UtcMs(900)),
+        ..Wish::default()
+    };
+    let tighter = Wish {
+        rev: 2,
+        hard_s: Some(3_600),
+        lock_ms: Some(UtcMs(950)),
+        ..Wish::default()
+    };
+    let enrolment = EnrolmentId([1; 16]);
+    type Act<'a> = &'a dyn Fn(&mut super::Simulated, &mut Vault) -> bool;
+    let first_note: Act = &|protection, vault| {
+        let verdict = judge(vault.policy(), Some(&lock), TIMES);
+        parts(protection.note(vault, &verdict)).2.is_ok()
+    };
+    // Not owed when it fails, and still it may arrive.
+    let first_limits: Act = &|protection, vault| {
+        let limits = Limits {
+            idle_s: 600,
+            ..Limits::FIRST
+        };
+        protection.set_limits(vault, limits, None).is_ok()
+    };
+    let then_cut: Act = &|protection, vault| {
+        let (locks, written) = cut_parts(protection.cut_off(vault, enrolment, 7));
+        assert!(locks);
+        written.is_ok()
+    };
+    let then_note: Act = &|protection, vault| {
+        let verdict = judge(vault.policy(), Some(&tighter), TIMES);
+        let (locks, _, written) = parts(protection.note(vault, &verdict));
+        assert!(locks);
+        written.is_ok()
+    };
+    for (one, first) in [first_note, first_limits].into_iter().enumerate() {
+        for (two, then) in [then_cut, then_note].into_iter().enumerate() {
+            // The second try fails too: not at all, before its rename, and
+            // while it makes the first one last.
+            for again in [None, Some(0), Some(1), Some(8), Some(20)] {
+                let (world, mut protection, unlocked) = protected();
+                let mut vault = unlocked.vault;
+                protection.enrol(&mut vault, enrolment, None).unwrap();
+                world.trouble(11, Trouble::NoSpace);
+                assert!(!first(&mut protection, &mut vault));
+                world.trouble(again.unwrap_or(usize::MAX), Trouble::NoSpace);
+                let _ = then(&mut protection, &mut vault);
+                let holds = |policy: &crate::Policy| {
+                    let what = format!("{one} {two} {again:?} {policy:?}");
+                    match two {
+                        0 => assert_eq!(policy.cut(), Some(7), "{what}"),
+                        _ => {
+                            assert_eq!(policy.limits().hard_s, 3_600, "{what}");
+                            assert_eq!(policy.lock_seen_ms(), UtcMs(950), "{what}");
+                        }
+                    }
+                };
+                holds(vault.policy());
+                world.no_trouble();
+                protection.mend(&mut vault).unwrap();
+                assert!(!vault.note_is_due() && world.is_kept());
+                holds(vault.policy());
+                // The first one had arrived, so it holds as well.
+                assert_eq!(vault.policy().limits().idle_s, 600);
+                let on_disk = by_entry(&mut protection, 4).unwrap().vault;
+                assert_eq!(on_disk.policy(), vault.policy());
+            }
+        }
+    }
+}
+
+/// Any run of decisions with failures at any step: nothing that locked, cut
+/// off or tightened is ever forgotten, and at last all of it is on the disk.
+#[test]
+fn no_run_of_failures_loses_a_decision() {
+    for seed in 0..300 {
+        let mut dice = Dice(seed);
+        let (world, mut protection, unlocked) = protected();
+        let mut vault = unlocked.vault;
+        let enrolment = EnrolmentId([1; 16]);
+        protection.enrol(&mut vault, enrolment, None).unwrap();
+        let mut decided = *vault.policy();
+        for round in 1..=12 {
+            let step = dice.pick(&[usize::MAX, 0, 1, 5, 8, 11, 11, 11, 12, 13, 18, 23]);
+            world.trouble(step, Trouble::NoSpace);
+            let now = decided.limits;
+            match dice.below(5) {
+                0 => {
+                    let new = round > decided.cut;
+                    let (locks, _) = cut_parts(protection.cut_off(&mut vault, enrolment, round));
+                    assert_eq!(locks, new, "{seed} {round}");
+                    decided.cut = decided.cut.max(round);
+                }
+                1 => {
+                    let limits = Limits {
+                        idle_s: now.idle_s - 1,
+                        ..vault.policy().limits()
+                    };
+                    if protection.set_limits(&mut vault, limits, None).is_ok() {
+                        decided.limits = limits;
+                    }
+                }
+                2 => drop(protection.mend(&mut vault)),
+                _ => {
+                    let wish = Wish {
+                        rev: vault.policy().wish() + 1,
+                        idle_s: (dice.below(2) == 0).then_some(now.idle_s - 1),
+                        hard_s: (dice.below(2) == 0).then_some(now.hard_s - 1),
+                        lock_ms: Some(UtcMs(500 + round)),
+                    };
+                    let verdict = judge(vault.policy(), Some(&wish), TIMES);
+                    assert!(verdict.locks(), "{seed} {round}");
+                    let (locks, ..) = parts(protection.note(&mut vault, &verdict));
+                    assert!(locks, "{seed} {round}");
+                    let next = verdict.next().unwrap();
+                    (decided.wish, decided.lock_seen_ms) = (next.wish, next.lock_seen_ms);
+                    decided.limits = next.limits;
+                }
+            }
+            let holds = |policy: &crate::Policy| {
+                policy.cut >= decided.cut
+                    && policy.wish >= decided.wish
+                    && policy.lock_seen_ms >= decided.lock_seen_ms
+                    && !policy.limits.looser_than(decided.limits)
+            };
+            assert!(holds(vault.policy()), "{seed} {round}");
+            if round % 4 == 0 {
+                world.no_trouble();
+                protection.mend(&mut vault).unwrap();
+                assert!(!vault.note_is_due(), "{seed} {round}");
+                // Whatever a power cut leaves now says the same. An unfinished
+                // file may come and go with it: nobody reads one.
+                for ending in world.endings() {
+                    let left = World::of(&ending);
+                    let mut later = super::protection(&left, Platform::Linux, 9);
+                    let on_disk = by_entry(&mut later, 4).unwrap().vault;
+                    assert!(holds(on_disk.policy()), "{seed} {round}");
+                    assert_eq!(on_disk.policy(), vault.policy());
+                }
+            }
+        }
+    }
+}
+
+/// A change that failed and did arrive, with nothing owed: whoever mends is
+/// told what stands on the disk, and it lasts.
+#[test]
+fn mending_takes_over_what_arrived_although_nothing_is_owed() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let limits = Limits {
+        idle_s: 600,
+        ..Limits::FIRST
+    };
+    world.trouble(11, Trouble::NoSpace);
+    assert!(protection.set_limits(&mut vault, limits, None).is_err());
+    assert!(!vault.note_is_due() && !world.is_kept());
+    protection.mend(&mut vault).unwrap();
+    assert_eq!((vault.seq(), vault.policy().limits()), (2, limits));
+    assert!(world.is_kept());
+}
+
+/// A key given again is asked over the envelope that this vault knows, not over
+/// one that somebody wrote since.
+#[test]
+fn no_proof_is_given_over_an_envelope_that_moved_on() {
+    let (_, mut protection, unlocked) = protected();
+    let behind = by_entry(&mut protection, 4).unwrap().vault;
+    let mut ahead = unlocked.vault;
+    let limits = Limits {
+        idle_s: 600,
+        ..Limits::FIRST
+    };
+    protection.set_limits(&mut ahead, limits, None).unwrap();
+    let key = entry(4);
+    let refusal = refused(protection.give_again(&behind, &PersonKey::Entry(&key)));
+    assert!(matches!(refusal, VaultError::MovedOn));
+    assert!(protection
+        .give_again(&ahead, &PersonKey::Entry(&key))
+        .is_ok());
+}
+
+/// An envelope that cannot be read is named, also where the latch is written.
+#[test]
+fn an_unreadable_envelope_is_named_by_whoever_needs_it() {
+    let (world, mut protection, _) = protected();
+    world.take_away(1, "latch");
+    world.trouble(6, Trouble::NoSpace);
+    let mut vault = by_entry(&mut protection, 4).unwrap().vault;
+    assert!(vault.latch_is_due());
+    world.no_trouble();
+    world.cannot_read(0, "envelope");
+    let refusal = refused(protection.mend(&mut vault));
+    assert!(refusal.to_string().contains("'envelope'"));
+    assert!(matches!(
+        refusal,
+        VaultError::Unreadable {
+            file: "envelope",
+            ..
+        }
+    ));
+    assert!(vault.latch_is_due());
+}

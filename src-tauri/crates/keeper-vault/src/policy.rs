@@ -49,6 +49,14 @@ impl Limits {
         IDLE_S.contains(&self.idle_s) && HARD_S.contains(&self.hard_s)
     }
 
+    /// The shorter one of each.
+    fn tighter(self, other: Self) -> Self {
+        Self {
+            idle_s: self.idle_s.min(other.idle_s),
+            hard_s: self.hard_s.min(other.hard_s),
+        }
+    }
+
     /// Whether some limit is longer than in `other`.
     pub(crate) fn looser_than(self, other: Self) -> bool {
         self.idle_s > other.idle_s || self.hard_s > other.hard_s
@@ -155,6 +163,36 @@ impl Policy {
         } else {
             Err(FormatError::Malformed)
         }
+    }
+
+    /// What of this policy, which could not be written yet, is still owed when
+    /// an envelope with `arrived` turns out to stand on the disk. `None` when
+    /// all of it arrived.
+    ///
+    /// `arrived` may be any earlier try, also one that this policy was not
+    /// built on. Only locks, cut-offs and tighter limits are ever owed, so each
+    /// field takes the stricter or later value, and nothing that was decided
+    /// gets lost.
+    pub(crate) fn still_owed_after(&self, arrived: &Self) -> Option<Self> {
+        let Ok(next) = arrived.raised() else {
+            return Some(*self);
+        };
+        let mut owed = Self {
+            rev: next.rev.max(self.rev),
+            limits: self.limits.tighter(arrived.limits),
+            wish: self.wish.max(arrived.wish),
+            lock_seen_ms: self.lock_seen_ms.max(arrived.lock_seen_ms),
+            ..next
+        };
+        // A cut-off is of one pairing and says nothing of a later one.
+        if self.enrolment == arrived.enrolment {
+            owed.cut = self.cut.max(arrived.cut);
+        }
+        let same = Self {
+            rev: arrived.rev,
+            ..owed
+        };
+        (same != *arrived).then_some(owed)
     }
 
     /// The same policy with its revision raised, to be changed further.
@@ -290,10 +328,7 @@ pub fn judge(policy: &Policy, wish: Option<&Wish>, times: Times) -> Verdict {
         idle_s: wish.idle_s.unwrap_or(now.idle_s),
         hard_s: wish.hard_s.unwrap_or(now.hard_s),
     };
-    next.limits = Limits {
-        idle_s: wanted.idle_s.min(now.idle_s),
-        hard_s: wanted.hard_s.min(now.hard_s),
-    };
+    next.limits = wanted.tighter(now);
     let to = Limits {
         idle_s: wanted.idle_s.max(next.limits.idle_s),
         hard_s: wanted.hard_s.max(next.limits.hard_s),
