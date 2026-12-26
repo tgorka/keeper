@@ -193,12 +193,16 @@ function release(
  * one landed.
  */
 export function saveNote(vaultId: string, noteId: string): Promise<boolean> {
-  const key = documentKey(vaultId, noteId);
+  const { generation } = readNoteDocument(vaultId, noteId);
+  if (generation === 0) {
+    return Promise.resolve(true);
+  }
+  const key = `${documentKey(vaultId, noteId)}\u0000${generation}`;
   const before = savesInFlight.get(key);
   const write =
     before === undefined
-      ? writeNote(vaultId, noteId)
-      : before.then(() => writeNote(vaultId, noteId));
+      ? writeNote(vaultId, noteId, generation)
+      : before.then(() => writeNote(vaultId, noteId, generation));
   savesInFlight.set(key, write);
   void write.finally(() => {
     if (savesInFlight.get(key) === write) savesInFlight.delete(key);
@@ -206,19 +210,26 @@ export function saveNote(vaultId: string, noteId: string): Promise<boolean> {
   return write;
 }
 
-/** The last write queued per note ({@link saveNote}), by document key. */
+/** The last write queued per note opening ({@link saveNote}), by document key and opening generation. */
 const savesInFlight = new Map<string, Promise<boolean>>();
 
-async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
+async function writeNote(
+  vaultId: string,
+  noteId: string,
+  expectedGeneration: number,
+): Promise<boolean> {
   const document = readNoteDocument(vaultId, noteId);
-  if (document.subscriptionId === null || !document.dirty) {
+  if (
+    document.generation !== expectedGeneration ||
+    document.subscriptionId === null ||
+    !document.dirty
+  ) {
     // Nothing to write is not a failure: the bytes the caller cares about are
     // already the bytes on disk, which is what it is about to ask Rust. A note
-    // nobody has open takes this branch too, and correctly — its file is not
-    // being held back by any buffer in this webview.
+    // nobody has open (or one reopened as a newer generation) takes this branch too.
     return true;
   }
-  const { text: written, generation, edit, held } = document;
+  const { text: written, generation, edit, held, base } = document;
   beginSave(vaultId, noteId, generation);
   try {
     const write = await notesSave(document.subscriptionId, written, document.rev);
@@ -230,9 +241,15 @@ async function writeNote(vaultId: string, noteId: string): Promise<boolean> {
     logFailure("notes.save")(error);
     const why = isIpcError(error) ? error.message : String(error);
     markSaveFailed(vaultId, noteId, why, generation);
-    // Rescue the exact failed version immediately so a kill minutes later does not lose it.
-    const stillOpen = readNoteDocument(vaultId, noteId).generation === generation;
-    held?.rescue(written, edit, stillOpen);
+    const now = readNoteDocument(vaultId, noteId);
+    const stillOpen = now.generation === generation;
+    if (stillOpen && !now.dirty) {
+      // The buffer was undone back to disk base while this failed write was in flight.
+      held?.saved(now.edit);
+    } else {
+      // Rescue the exact failed version immediately so a kill minutes later does not lose it.
+      held?.rescue(written, edit, stillOpen, base);
+    }
     return false;
   }
 }
@@ -272,19 +289,22 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     await saveNote(vaultId, noteId);
   }, [vaultId, noteId]);
 
-  // keeper quits, or the system ends it: words younger than the autosave's pause are written now. What the
-  // note does not take is kept beside it, as the text of a file nobody saved.
+  // keeper quits, or the system ends it: rescue the exact dirty snapshot synchronously BEFORE
+  // awaiting `save()` so a hung save IPC cannot prevent shutdown from persisting the note inside
+  // Rust's 3 s budget, then settle on success.
   useEffect(
     () =>
       writesWhenAsked(async () => {
         if (vaultId === null || noteId === null) return;
         const snap = readNoteDocument(vaultId, noteId);
+        if (!snap.dirty) return;
+        snap.held?.rescue(snap.text, snap.edit, true, snap.base);
         await save();
         const now = readNoteDocument(vaultId, noteId);
         if (now.generation === snap.generation) {
-          if (now.dirty) now.held?.rescue(now.text, now.edit, true);
-        } else if (snap.dirty && snap.subscriptionId === null) {
-          snap.held?.rescue(snap.text, snap.edit, false);
+          if (now.dirty) now.held?.rescue(now.text, now.edit, true, now.base);
+        } else if (snap.subscriptionId === null) {
+          snap.held?.rescue(snap.text, snap.edit, false, snap.base);
         }
       }),
     [save, vaultId, noteId],

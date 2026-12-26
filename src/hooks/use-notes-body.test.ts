@@ -231,3 +231,87 @@ it("rescues exact failed version immediately when ordinary save fails and settle
   expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: rescuedId, version: 1 }] }]);
   unmount();
 });
+
+it("rescues dirty note synchronously on writeAllNow before a hung notesSave resolves (B4)", () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  dropNoteDocument(VAULT, NOTE);
+  const unmount = opens("base", "sub-hung");
+  editBuffer(VAULT, NOTE, "hung shutdown words");
+  notesSave.mockReturnValueOnce(new Promise(() => {}));
+
+  // Invoke writeAllNow WITHOUT awaiting: synchronous rescue runs before notesSave blocks!
+  void writeAllNow();
+  expect(untold()).toMatchObject([
+    { turn: 3, texts: [expect.objectContaining({ text: "hung shutdown words" })] },
+  ]);
+  unmount();
+});
+
+it("keeps note undo back to A during pending save of B dirty and carries A on unmount before ack (B7d)", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
+  dropNoteDocument(VAULT, NOTE);
+  notesClose.mockClear();
+  const unmount = opens("A", "sub-undo");
+  editBuffer(VAULT, NOTE, "B");
+
+  let landB: (write: NoteWriteVm) => void = () => {};
+  notesSave.mockReturnValueOnce(new Promise((done) => (landB = done)));
+  const savingB = saveNote(VAULT, NOTE);
+  expect(notesSave).toHaveBeenCalledWith("sub-undo", "B", "rev-sub-undo");
+
+  // Undo note back to "A" while save of "B" is still pending!
+  editBuffer(VAULT, NOTE, "A");
+  expect(readNoteDocument(VAULT, NOTE).dirty).toBe(true);
+  expect(untold()).toMatchObject([
+    { turn: 3, ended: [], texts: [expect.objectContaining({ text: "A", version: 2 })] },
+  ]);
+
+  // Unmount before save B acks: release MUST send text="A" (NOT null!) and rescue if close fails.
+  notesClose.mockRejectedValueOnce(new Error("close failed"));
+  unmount();
+  expect(notesClose).toHaveBeenCalledWith(
+    "sub-undo",
+    expect.objectContaining({ text: "A", baseRev: "rev-sub-undo" }),
+  );
+
+  // Even after save B acks late, "A" (version 2 > version 1) stays rescued!
+  landB(written("rev-B"));
+  await savingB;
+  await vi.waitFor(() =>
+    expect(untold()).toMatchObject([
+      { turn: 3, ended: [], texts: [expect.objectContaining({ text: "A", version: 2 })] },
+    ]),
+  );
+});
+
+it("never lets a queued save from an earlier opening write a reopened opening's new words (B7e)", async () => {
+  dropNoteDocument(VAULT, NOTE);
+  notesSave.mockReset();
+  let landFirst: (write: NoteWriteVm) => void = () => {};
+  notesSave.mockReturnValueOnce(new Promise((done) => (landFirst = done)));
+
+  // Opening 1 starts save 1 and queues save 2 behind it.
+  const closeFirst = opens("base-1", "sub-open-1");
+  editBuffer(VAULT, NOTE, "old words");
+  const save1 = saveNote(VAULT, NOTE);
+  const save2 = saveNote(VAULT, NOTE);
+  expect(notesSave).toHaveBeenCalledTimes(1);
+
+  // Close opening 1, reopen as opening 2, and type new words without asking to save them.
+  closeFirst();
+  const closeSecond = opens("base-2", "sub-open-2");
+  editBuffer(VAULT, NOTE, "reopened words not requested to save");
+
+  // First save resolves -> queued save2 from opening 1 MUST NOT write opening 2's words!
+  landFirst(written("rev-1-done"));
+  expect(await save1).toBe(true);
+  expect(await save2).toBe(true);
+  expect(notesSave).toHaveBeenCalledTimes(1);
+  expect(readNoteDocument(VAULT, NOTE)).toMatchObject({
+    text: "reopened words not requested to save",
+    dirty: true,
+  });
+  closeSecond();
+});

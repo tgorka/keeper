@@ -65,6 +65,13 @@ it("exports no key-based draft deletion and owns embedded files and recording no
   expect(recordingNote).toContain("new HeldWords(");
   expect(recordingNote).toContain(".rescue(");
   expect(recordingNote).toContain("settleDraft(");
+
+  const commentsPanel = readFileSync(
+    join(src, "components/viewers/comments/comments-panel.tsx"),
+    "utf8",
+  );
+  expect(commentsPanel).toContain("new HeldWords(");
+  expect(commentsPanel).toContain(".rescue(");
 });
 
 it("guards stale calls inside HeldFile and persists passage comments on an owned value", () => {

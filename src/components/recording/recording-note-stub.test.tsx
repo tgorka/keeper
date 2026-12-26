@@ -610,4 +610,101 @@ describe("RecordingNoteStub", () => {
       },
     ]);
   });
+
+  it("rescues dirty recording note synchronously on writeAllNow before a hung save resolves (B4)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    mockSave.mockReturnValueOnce(new Promise(() => {}));
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}Hung shutdown note.` } });
+    // Invoke writeAllNow WITHOUT awaiting: the hung save must NOT delay synchronous rescue!
+    void writeAllNow();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ text: `${BODY}Hung shutdown note.` })],
+      },
+    ]);
+  });
+
+  it("aborts slow Escape dismissal when v2 arrives and preserves v2 on unmount (B7a)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishSave = () => {};
+    let finishDismiss = (_deleted: boolean) => {};
+    mockSave.mockImplementationOnce(() => new Promise<void>((done) => (finishSave = done)));
+    mockDismiss.mockImplementationOnce(
+      () => new Promise<boolean>((done) => (finishDismiss = done)),
+    );
+
+    const { unmount } = render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    // Type v1 -> press Escape -> save is in flight.
+    fireEvent.change(field, { target: { value: `${BODY}v1` } });
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(field).toHaveAttribute("readonly");
+
+    // Concurrent edit v2 arrives while save is still in flight.
+    fireEvent.change(field, { target: { value: `${BODY}v2` } });
+    await act(async () => {
+      finishSave();
+      await Promise.resolve();
+    });
+
+    // Dismissal MUST abort (never calling recordingNoteStubDismiss), keeping v2 visible and rescued!
+    expect(mockDismiss).not.toHaveBeenCalled();
+    expect(screen.getByTestId(NOTE_STUB_BODY_TESTID)).toHaveValue(`${BODY}v2`);
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}v2` })] },
+    ]);
+
+    // Also test v2 arriving specifically while recordingNoteStubDismiss itself is in flight.
+    mockSave.mockResolvedValueOnce(undefined);
+    fireEvent.keyDown(screen.getByTestId(NOTE_STUB_BODY_TESTID), { key: "Escape" });
+    await waitFor(() => expect(mockDismiss).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByTestId(NOTE_STUB_BODY_TESTID), { target: { value: `${BODY}v3` } });
+    await act(async () => {
+      finishDismiss(false);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId(NOTE_STUB_KEPT_TESTID)).toBeNull();
+    expect(screen.getByTestId(NOTE_STUB_BODY_TESTID)).toHaveValue(`${BODY}v3`);
+
+    unmount();
+    expect(untold()).toMatchObject([
+      { turn: 3, texts: [expect.objectContaining({ text: `${BODY}v3` })] },
+    ]);
+  });
+
+  it("commits v2 typed during an in-flight blur save followed by another blur (B7a)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishFirstSave = () => {};
+    mockSave
+      .mockImplementationOnce(() => new Promise<void>((done) => (finishFirstSave = done)))
+      .mockResolvedValueOnce(undefined);
+
+    render(<RecordingNoteStub folder={FOLDER} />);
+    const field = await screen.findByTestId(NOTE_STUB_BODY_TESTID);
+
+    fireEvent.change(field, { target: { value: `${BODY}v1` } });
+    fireEvent.blur(field);
+    expect(mockSave).toHaveBeenCalledTimes(1);
+
+    // While v1 save is in flight, type v2 and blur again.
+    fireEvent.change(field, { target: { value: `${BODY}v2` } });
+    fireEvent.blur(field);
+    expect(mockSave).toHaveBeenCalledTimes(1);
+
+    // Once v1 save lands, the queued blur MUST automatically save v2!
+    await act(async () => {
+      finishFirstSave();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockSave).toHaveBeenCalledTimes(2));
+    expect(mockSave.mock.calls[1]).toEqual([FOLDER, `${FRONT}${BODY}v2`]);
+  });
 });

@@ -863,4 +863,139 @@ describe("LeafViewer live co-editing integration", () => {
     expect(untold()[0]?.ended ?? []).toEqual([]);
     expect(untold()[0]?.texts).toContainEqual(expect.objectContaining({ text: editedText }));
   });
+
+  it.each([
+    false,
+    true,
+  ])("preserves post-role-loss local typing when an in-flight checkpoint resolves with checkpointed=%s (B6)", async (checkpointed) => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const entryId = leafEntryId("f-2026-0");
+    const initialText = riverLeafText(entryId) ?? "# Initial\n";
+    const liveBeforeLoss = `${initialText}\n[live before loss]`;
+    const onClose = vi.fn();
+    let emitLive: ((ev: Record<string, unknown>) => void) | null = null;
+    let resolveCheckpoint: ((res: Record<string, unknown>) => void) | null = null;
+
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          return {
+            status: "live",
+            role: "editor",
+            live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+            text: liveBeforeLoss,
+            base_revision: "1",
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 2,
+            message: null,
+          };
+        }
+        if (op === "files.live_checkpoint") {
+          return await new Promise((resolve) => {
+            resolveCheckpoint = resolve;
+          });
+        }
+        if (op === "files.live_leave") {
+          return {
+            text: liveBeforeLoss,
+            saved_text: initialText,
+            dirty: true,
+            closed: false,
+            message: null,
+          };
+        }
+        if (op === "files.live_presence") return { published: true };
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch(op: string, _input: unknown, handlers: { onEvent: (ev: unknown) => void }) {
+        if (op === "files.live_follow") emitLive = handlers.onEvent as typeof emitLive;
+        return { started: Promise.resolve(), stop() {} };
+      },
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={year().path}
+        onClose={onClose}
+        onJump={() => {}}
+      />,
+    );
+    await waitFor(() => {
+      expect(emitLive).not.toBeNull();
+      expect(screen.getByText("Unsaved")).toBeInTheDocument();
+    });
+
+    // Start checkpoint via Save & continue.
+    fireEvent.click(screen.getByRole("button", { name: "Close viewer" }));
+    const saveAndContinue = await screen.findByRole("button", { name: "Save & continue" });
+    fireEvent.click(saveAndContinue);
+    await waitFor(() => expect(resolveCheckpoint).not.toBeNull());
+
+    // Lose role while checkpoint is still in flight, then type local words after role loss.
+    await act(async () => {
+      emitLive?.({
+        kind: "role_lost",
+        entry_id: entryId,
+        doc_version: 2,
+        last_applied_edit_id: 0,
+        text: liveBeforeLoss,
+        base_revision: "1",
+        dirty: true,
+        role: "none",
+        can_undo: false,
+        can_redo: false,
+        no_eligible_writer: false,
+        link_state: "connected",
+        outbox_pending: 0,
+        peers: [],
+        refused_code: "files_live.not_editor",
+        message: "You no longer have permission to edit this file.",
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("alert")).not.toBeNull());
+
+    const cmView = EditorView.findFromDOM(document.querySelector(".cm-editor") as HTMLElement);
+    await act(async () => {
+      cmView?.dispatch({ changes: { from: 0, to: 0, insert: "LOCAL_AFTER_LOSS: " } });
+    });
+    const expectedLocal = `LOCAL_AFTER_LOSS: ${liveBeforeLoss}`;
+    await waitFor(() =>
+      expect(untold()[0]?.texts).toContainEqual(expect.objectContaining({ text: expectedLocal })),
+    );
+
+    // Now resolve the stale in-flight checkpoint with the older pre-loss text.
+    await act(async () => {
+      resolveCheckpoint?.({
+        checkpointed,
+        merged_outside: false,
+        base_revision: checkpointed ? "2" : "1",
+        text: liveBeforeLoss,
+        doc_version: 2,
+        last_applied_edit_id: 0,
+        dirty: !checkpointed,
+        no_eligible_writer: false,
+        message: checkpointed ? null : "Role lost before checkpoint.",
+      });
+    });
+
+    // Editor buffer AND durable recovery MUST retain LOCAL_AFTER_LOSS, and viewer MUST NOT close!
+    expect(onClose).not.toHaveBeenCalled();
+    expect(cmView?.state.doc.toString()).toBe(expectedLocal);
+    expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, entryId)?.draft).toBe(
+      expectedLocal,
+    );
+    expect(untold()[0]?.texts).toContainEqual(expect.objectContaining({ text: expectedLocal }));
+    expect(untold()[0]?.ended ?? []).toEqual([]);
+  });
 });

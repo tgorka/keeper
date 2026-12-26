@@ -1481,13 +1481,26 @@ export function LeafViewer({
       // never creating a conflict copy (story 6.6, C6-REQ-15).
       if (liveSessionRef.current !== null && liveStateRef.current?.active) {
         const gen = loadGenRef.current;
+        const session = liveSessionRef.current;
         savingRef.current = true;
         setSaving(true);
         setSaveError(null);
         setSaveMessage(null);
         try {
-          const res = await liveSessionRef.current.checkpoint();
+          const res = await session.checkpoint();
           if (loadGenRef.current !== gen) return false;
+          // If role was lost or the live session ended while checkpoint was in flight, never
+          // overwrite post-role-loss local typing or permit navigation based on older collab text.
+          if (
+            liveSessionRef.current !== session ||
+            localAfterRoleLostRef.current ||
+            liveStateRef.current?.roleLost === true
+          ) {
+            if (!res.checkpointed) {
+              setSaveError(res.message ?? "keeper could not save this live file.");
+            }
+            return false;
+          }
           draftRef.current = res.viewText;
           setDraft(res.viewText);
           if (!res.checkpointed) {

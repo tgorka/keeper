@@ -476,19 +476,28 @@ export function applyBodyBatch(
 }
 
 /** Adopt a keystroke. Dirtiness is derived, never asserted: a buffer typed back
- *  to what Rust holds is clean again, and the diff bar clears with it. */
+ *  to what Rust holds is clean again, and the diff bar clears with it — except while
+ *  a save of another version is in flight, where undoing back to the old base diverges
+ *  from the pending write and must stay dirty/rescued until reconciled. */
 export function editBuffer(vaultId: string, noteId: string, text: string): void {
   // With the first word it is decided whose they are.
   const current = readNoteDocument(vaultId, noteId);
   void current.held?.turn;
   const nextEdit = current.edit + 1;
-  mutate(vaultId, noteId, (document) => ({
-    text,
-    edit: nextEdit,
-    dirty: text !== document.base,
-    pending: text === document.base ? null : document.pending,
-  }));
-  if (text === current.base) current.held?.saved(nextEdit);
+  mutate(vaultId, noteId, (document) => {
+    const dirty = document.saving || text !== document.base;
+    return {
+      text,
+      edit: nextEdit,
+      dirty,
+      pending: !dirty ? null : document.pending,
+    };
+  });
+  if (current.saving) {
+    current.held?.rescue(text, nextEdit, true, current.base);
+  } else if (text === current.base) {
+    current.held?.saved(nextEdit);
+  }
 }
 
 /** Take the arrived revision: its body becomes the buffer and the new base, and
@@ -569,7 +578,16 @@ export function markSaveFailed(
   message: string,
   generation?: number,
 ): void {
-  mutate(vaultId, noteId, () => ({ saving: false, error: message }), generation);
+  mutate(
+    vaultId,
+    noteId,
+    (document) => ({
+      saving: false,
+      dirty: document.text !== document.base,
+      error: message,
+    }),
+    generation,
+  );
 }
 
 /** React selector hook over one note's mirror. A note nobody has open selects
