@@ -3,7 +3,8 @@
  * (`JourneyShell.changes`); whoever offers a change asks here and nowhere else.
  *
  * On a phone and a tablet the graph module binds its reads alone (`GraphMap`), so a change offered there
- * would only be refused. What a file's own module keeps, as a page of Keeperbook, asks its own.
+ * would only be refused. A page of Keeperbook opened from
+ * such a map is shown alone (`page-viewer.tsx`), and written in Keeperbook.
  */
 import { createContext, useContext } from "react";
 

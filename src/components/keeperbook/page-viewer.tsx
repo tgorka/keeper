@@ -3,6 +3,7 @@
  * all; an older version of it is shown and not written in.
  */
 import { useEffect, useState } from "react";
+import { useMayChange } from "@/components/graph-journey/may-change";
 import { Button } from "@/components/ui/button";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
@@ -26,6 +27,7 @@ type Found =
   | { readonly kind: "still"; readonly session: PageSession };
 
 export default function PageViewer({ file }: ViewerProps) {
+  const mayChange = useMayChange();
   const [found, setFound] = useState<Found>({ kind: "looking" });
   const [attempt, setAttempt] = useState(0);
   const { name, profileId, relativePath, drive } = file;
@@ -81,7 +83,9 @@ export default function PageViewer({ file }: ViewerProps) {
         </div>
       );
     case "place":
-      return <PageView location={found.place} readOnly={file.writeRefusal !== null} />;
+      return (
+        <PageView location={found.place} readOnly={file.writeRefusal !== null} shown={!mayChange} />
+      );
     case "still":
       return <PageView session={found.session} />;
   }

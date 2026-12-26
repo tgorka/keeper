@@ -1,9 +1,11 @@
 /** A page opens as a page from every door (K3-REQ-04), and says one sentence where it cannot. */
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MayChange } from "@/components/graph-journey/may-change";
+import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
+import { openPageSession } from "@/lib/keeperbook/session";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
-import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { band, page, pid, words } from "@/lib/keeperbook/session/page-fixture";
 import { viewerComponentFor } from "@/lib/viewers";
 import type { ViewerFile } from "@/lib/viewers/types";
 import { NO_DRIVE_SENTENCE } from "./page-viewer";
@@ -23,6 +25,13 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
   };
 });
 
+// jsdom has no disk to keep a journal on.
+vi.mock("@/lib/keeperbook/session/journal-store", async (importOriginal) => {
+  const { MemoryDisk } = await import("@/lib/keeperbook/session/memory-store");
+  const disk = new MemoryDisk();
+  return { ...(await importOriginal<object>()), journalStore: () => disk };
+});
+
 const FOLDER = "wiki/notebooks/Work";
 const NAME = "One.page.html";
 let drive: FakeDrive;
@@ -40,10 +49,14 @@ const fileOf = (more: Partial<ViewerFile>): ViewerFile => ({
   writeRefusal: null,
   ...more,
 });
-const show = (file: ViewerFile) => {
+const show = (file: ViewerFile, mayChange = true) => {
   const { Component, entry } = viewerComponentFor(file);
   expect(entry.viewer).toBe("keeperbook-page");
-  render(<Component file={file} entry={entry} />);
+  return render(
+    <MayChange value={mayChange}>
+      <Component file={file} entry={entry} />
+    </MayChange>,
+  );
 };
 
 beforeEach(() => {
@@ -75,6 +88,42 @@ it("by its folder on this device, as a panel and a link have it", async () => {
   shell.driveOf = { domain: "alpha", drive: "main" };
   show(fileOf({ profileId: "files-1a", relativePath: `${FOLDER}/${NAME}` }));
   expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
+});
+
+describe("with work this device has not sent", () => {
+  const FILE = { drive: { domain: "alpha", entryId: "p1" } };
+  /** Written on in Keeperbook without a connection, and left. */
+  const written = async () => {
+    const session = await openPageSession({
+      client: coreClient(),
+      reads: drive.reads,
+      target: TARGET,
+      entryId: "p1",
+    });
+    drive.offline = true;
+    session.model.apply({ kind: "text", id: pid("t1"), html: "Words written offline" });
+    await session.flush();
+    await session.close();
+  };
+
+  it("is shown on a map that is only read, with no way to make another page of it", async () => {
+    await written();
+    show(fileOf(FILE), false);
+    // Without a connection the page waits a moment for the drive first.
+    const words = await screen.findByText(/Words written offline/, {}, { timeout: 8_000 });
+    expect(words).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Rename page, One" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Save a copy" })).toBeNull();
+    expect(screen.queryByText(/You can no longer edit/)).toBeNull();
+  });
+
+  it("offers the copy where the right to write is gone, as in Files", async () => {
+    await written();
+    show(fileOf({ ...FILE, writeRefusal: "Read only." }));
+    expect(
+      await screen.findByRole("button", { name: "Save a copy" }, { timeout: 8_000 }),
+    ).toBeInTheDocument();
+  });
 });
 
 it("an older version is shown and joins nothing", async () => {

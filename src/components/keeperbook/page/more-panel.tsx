@@ -15,7 +15,7 @@ export interface MorePanelProps {
   onBoard(): void;
   onPeople(): void;
   onContents(): void;
-  /** Absent where a page is only read: that is not offered then. */
+  /** Absent where a page is only shown. */
   onNewPage?(): void;
   onRedo(): void;
   onTheme(): void;

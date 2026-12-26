@@ -126,9 +126,6 @@ export const CHANGED_MEANWHILE =
 export const CHANGED_ON_DISK =
   "This file changed while you have unsaved edits. Your edits are still here.";
 
-/** Why a file is not written in where the map is only read (D-116). */
-export const ONLY_READ = "Files opened from the map are only read on this device.";
-
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
   markdown: "md",
@@ -921,12 +918,9 @@ export function LeafViewer({
     }).then(
       (next) => {
         if (!live) return;
-        if (!("file" in next)) setShown(next);
-        else {
-          const file = attempt === 0 ? next.file : anew(next.file, attempt);
-          // A Keeperbook page would else be written in where the map is only read.
-          setShown({ ...next, file: mayChange ? file : { ...file, writeRefusal: ONLY_READ } });
-        }
+        setShown(
+          attempt === 0 || !("file" in next) ? next : { ...next, file: anew(next.file, attempt) },
+        );
         const before = restoredOverRef.current;
         restoredOverRef.current = null;
         if (next.kind === "text") {

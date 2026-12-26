@@ -29,13 +29,18 @@ export type PageViewProps = {
   readonly onOpen?: (place: PagePlace) => void;
   /** Said by the place `location` was opened from: this person may not write there. */
   readonly readOnly?: boolean;
+  /** The page is only shown here, whoever may write in it elsewhere: nothing is made of it or beside it. */
+  readonly shown?: boolean;
 } & ({ readonly session: PageSession } | { readonly location: PagePlace });
 
 export function PageView(props: PageViewProps) {
   const given = "location" in props ? props.location : null;
   const [other, setOther] = useState<PagePlace | null>(null);
   const location = other ?? given;
-  const { opening, retry } = usePageSession(location, other === null && props.readOnly === true);
+  const { opening, retry } = usePageSession(
+    location,
+    props.shown === true || (other === null && props.readOnly === true),
+  );
   if (location === null) {
     const { session } = props as { session: PageSession };
     return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;
@@ -47,7 +52,7 @@ export function PageView(props: PageViewProps) {
         location={location}
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
-        readOnly={other === null && props.readOnly === true}
+        shown={props.shown}
       />
     );
   }
@@ -93,14 +98,14 @@ function Page({
   location,
   onBack,
   onOpen,
-  readOnly = false,
+  shown = false,
 }: {
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
   location: PagePlace | null;
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
-  readOnly?: boolean;
+  shown?: boolean;
 }) {
   const account = useAccountStore((state) => state.vm.id);
   const handle = useRef<PageHandle | null>(null);
@@ -151,7 +156,7 @@ function Page({
           account={account ?? undefined}
           onClose={onBack}
           onNewPage={
-            readOnly
+            shown
               ? undefined
               : async ({ template, title }) => {
                   const path = lies()?.path;
@@ -185,7 +190,7 @@ function Page({
                 }
           }
           onSaveCopy={
-            place === null
+            shown || place === null
               ? undefined
               : async () => {
                   const { title } = session.model.doc.meta;
