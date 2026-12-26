@@ -922,6 +922,8 @@ fn store_manifest_rejects_unknown_siblings() {
         ("extra", true),
         ("hq/servers/one/drive/new.db", false),
         ("wire/new.db-wal", false),
+        ("unsaved-files/unrelated.json", false),
+        ("unfinished-recordings/session.bak", false),
         ("hq/servers/one/drive/person.files/other", true),
     ] {
         assert!(!stores::named(path, dir), "{path}");
@@ -931,6 +933,11 @@ fn store_manifest_rejects_unknown_siblings() {
         "hq/servers/one/drive/person.files/live-drafts/draft-1.json",
         "hq/servers/one/drive/person.files/live-drafts/draft.copy",
         "hq/servers/one/drive/person.files/live-drafts/draft.words",
+        "unsaved-files/unknown-01AB.json",
+        "unsaved-files/unknown-01AB.tmp",
+        "unfinished-recordings/session.json",
+        "unfinished-recordings/session.tmp",
+        "unfinished-recordings/session.lock",
         "hq/servers/one/drive/person.sqlite-wal",
         "hq/servers/one/drive/person.files/files.sqlite-shm",
         "wire/state.db-journal",

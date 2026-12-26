@@ -198,6 +198,12 @@ pub static STORES: &[Store] = &[
     shell("thread-files/", Bodies, Unsent, Overwrite, Folder),
     shell("sealed-files/", Bodies, Unsent, Replace, Folder),
     shell("bots/attachments/", Bodies, Unsent, Overwrite, Folder),
+    // One unsaved text per file. Each recording entry holds its folder and retry state.
+    shell("unsaved-files/unknown-*.json", State, Unsent, Replace, Sealed),
+    shell("unsaved-files/unknown-*.tmp", State, Unsent, CreateNew, Sealed),
+    shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
+    shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
+    shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),
     shell("transcription-arrivals.json", State, Local, Replace, Sealed),
     shell("models/", Bodies, Rebuildable, Replace, Folder),
     shell("settings-device-id", State, Local, Replace, Plain("identify the device before opening")).by(Owner::DaemonAndShell),

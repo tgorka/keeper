@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use keeper_daemon::manifest::{Close, Recovery, STORES};
+use keeper_daemon::manifest::{Close, Kind, Owner, Recovery, Write, STORES};
 use syn::visit::{self, Visit};
 use syn::{punctuated::Punctuated, Expr, Lit, Token};
 
@@ -249,6 +249,18 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         }
         ".pull-only.lock" if file == "keeper-replica/src/lib.rs" => {
             format!("{actor}.sqlite.pull-only.lock")
+        }
+        "unknown-*.json" | "unknown-*.tmp" if file == "keeper/src/last_words.rs" => {
+            format!("unsaved-files/{name}")
+        }
+        "*/*.json" if file == "keeper/src/unfinished_recordings.rs" => {
+            "unfinished-recordings/*.json".into()
+        }
+        "*.tmp" if file == "keeper/src/unfinished_recordings.rs" => {
+            "unfinished-recordings/*.tmp".into()
+        }
+        "*.lock" if file == "keeper-recordings/src/recording/held.rs" => {
+            "unfinished-recordings/*.lock".into()
         }
         "wire.sock" => "wire/wire.sock".into(),
         "a2ui.db" => "a2ui/a2ui.db".into(),
@@ -534,4 +546,49 @@ fn store_manifest_preserves_unsent_recovery_files_across_versions() {
         assert_eq!(store.recovery, Recovery::Unsent, "{path}");
         assert_eq!(store.close, Close::Sealed, "{path}");
     }
+}
+
+#[test]
+fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
+    let store = |path: &str| {
+        let entry = STORES
+            .iter()
+            .find(|s| s.path == path)
+            .expect("window store");
+        assert_eq!(entry.owner, Owner::Shell, "{path}");
+        entry
+    };
+    for (path, recovery, write) in [
+        (
+            "unsaved-files/unknown-*.json",
+            Recovery::Unsent,
+            Write::Replace,
+        ),
+        (
+            "unsaved-files/unknown-*.tmp",
+            Recovery::Unsent,
+            Write::CreateNew,
+        ),
+        (
+            "unfinished-recordings/*.json",
+            Recovery::Local,
+            Write::Replace,
+        ),
+        (
+            "unfinished-recordings/*.tmp",
+            Recovery::Local,
+            Write::Overwrite,
+        ),
+    ] {
+        let entry = store(path);
+        assert_eq!(entry.kind, Kind::State, "{path}");
+        assert_eq!(entry.recovery, recovery, "{path}");
+        assert_eq!(entry.write, write, "{path}");
+        assert_eq!(entry.close, Close::Sealed, "{path}");
+    }
+    let lock = store("unfinished-recordings/*.lock");
+    assert_eq!(lock.kind, Kind::Lock);
+    assert_eq!(lock.write, Write::FileLock);
+    assert_eq!(lock.recovery, Recovery::Rebuildable);
+    assert!(matches!(lock.close, Close::Plain(_)));
 }
