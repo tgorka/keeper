@@ -5,7 +5,7 @@
  */
 import { logFailure } from "@/lib/failure";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
-import { foldName } from "../page-name";
+import { foldName } from "../page-naming";
 import type { JournalPicture, JournalStore } from "./journal-store";
 import { type DomainTarget, type PageFiles, PUT_MAX_BYTES, refusalOf } from "./page-files";
 

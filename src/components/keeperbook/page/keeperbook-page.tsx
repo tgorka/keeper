@@ -120,7 +120,8 @@ export interface KeeperbookPageProps {
   readonly account?: string;
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
-  onNewPage(next: NextPage): void | Promise<void>;
+  /** A new page beside this one. Absent where the page is opened for reading alone. */
+  onNewPage?(next: NextPage): void | Promise<void>;
   /**
    * Renames the page and its file if it is still called `over`, right before each is written; else answers its newer name.
    * Without it only the page's own title changes. Rejects with a `ShelfFailure`.
@@ -648,7 +649,7 @@ function OpenPage(props: KeeperbookPageProps) {
     leave(async () => {
       // Read now: the page may have another name or paper than when this was asked for.
       const { meta } = model.doc;
-      await onNewPage({ template: meta.template, title: title(meta.title) });
+      await onNewPage?.({ template: meta.template, title: title(meta.title) });
     });
   const copy = async () => {
     commitText.current?.();
@@ -1220,10 +1221,13 @@ function OpenPage(props: KeeperbookPageProps) {
                   onBoard={enterBoard}
                   onPeople={() => openMenu("people", null)}
                   onContents={() => openMenu("contents", null)}
-                  onNewPage={() => {
-                    closeMenu();
-                    void attempt(() => goOn(() => null));
-                  }}
+                  onNewPage={
+                    onNewPage &&
+                    (() => {
+                      closeMenu();
+                      void attempt(() => goOn(() => null));
+                    })
+                  }
                   onRedo={() => {
                     closeMenu();
                     undo(false);

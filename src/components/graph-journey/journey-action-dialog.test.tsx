@@ -6,6 +6,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import * as actions from "./drive-actions";
 import * as inboxDropActions from "./inbox-drop-actions";
 import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action-dialog";
@@ -13,6 +14,7 @@ import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action
 vi.mock("./drive-actions", async (original) => ({
   ...(await original<typeof actions>()),
   destinationOf: vi.fn(),
+  driveNameOf: vi.fn(),
   createDriveFile: vi.fn(),
   addDriveFiles: vi.fn(),
 }));
@@ -59,6 +61,28 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+describe("a page of Keeperbook", () => {
+  it("is offered for another name with its whole ending outside the selection", async () => {
+    vi.mocked(actions.driveNameOf).mockResolvedValue("North ridge.page.html");
+    const node = { id: "n-1", title: "North ridge", kind: "Resource" } as GraphRiverNodeVm;
+    render(
+      <JourneyActionDialog
+        request={{ kind: "rename", node, currentName: node.title }}
+        client={client}
+        domain={DOMAIN}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    );
+    const field = await screen.findByDisplayValue<HTMLInputElement>("North ridge.page.html");
+    await waitFor(() =>
+      expect(field.value.slice(field.selectionStart ?? 0, field.selectionEnd ?? 0)).toBe(
+        "North ridge",
+      ),
+    );
+  });
 });
 
 describe("something new where the drive has an inbox", () => {

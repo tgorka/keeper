@@ -15,7 +15,8 @@ export interface MorePanelProps {
   onBoard(): void;
   onPeople(): void;
   onContents(): void;
-  onNewPage(): void;
+  /** Absent where a page is only read: that is not offered then. */
+  onNewPage?(): void;
   onRedo(): void;
   onTheme(): void;
   onFingerDraws(on: boolean): void;
@@ -69,7 +70,7 @@ export function MorePanel(props: MorePanelProps) {
         onPress={() => onPrefer({ follow: !preferences.follow })}
       />
       <PanelItem label="Page contents" onPress={props.onContents} />
-      <PanelItem label="New page" onPress={props.onNewPage} />
+      {props.onNewPage !== undefined && <PanelItem label="New page" onPress={props.onNewPage} />}
     </>
   );
 }

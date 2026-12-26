@@ -126,6 +126,9 @@ export const CHANGED_MEANWHILE =
 export const CHANGED_ON_DISK =
   "This file changed while you have unsaved edits. Your edits are still here.";
 
+/** Why a file is not written in where the map is only read (D-116). */
+export const ONLY_READ = "Files opened from the map are only read on this device.";
+
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
   markdown: "md",
@@ -348,10 +351,9 @@ type CommentsPanelComponent =
 let cachedCommentsPanel: CommentsPanelComponent | null = null;
 type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
 let cachedActionDialog: ActionDialogComponent | null = null;
-type MenuComponent = typeof import("./river-menu").RiverContextMenu;
-let cachedMenu: MenuComponent | null = null;
 type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-file").LiveStatusBar;
 let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
+type ContextMenuView = typeof import("./river-menu").RiverContextMenu;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -466,6 +468,11 @@ async function read(
           if (notHere(error)) return readText();
           throw error;
         }));
+    // A page that lost the ending of its name in a rename says itself what it is.
+    if (entry.format === "html") {
+      const page = (await import("@/lib/viewers/page-by-its-text")).pageByItsText(text);
+      if (page) return { kind: "asset", entryId, file, ...page };
+    }
     // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
@@ -784,7 +791,16 @@ export function LeafViewer({
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
-  const [MenuView, setMenuView] = useState<MenuComponent | null>(() => cachedMenu);
+  /** Most who read a file never ask for its menu: the first who does loads it. */
+  const [ContextMenu, setContextMenu] = useState<ContextMenuView | null>(null);
+  useEffect(() => {
+    if (menu !== null) {
+      import("./river-menu").then(
+        ({ RiverContextMenu }) => setContextMenu(() => RiverContextMenu),
+        logLeafFailure,
+      );
+    }
+  }, [menu]);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
@@ -876,26 +892,6 @@ export function LeafViewer({
     };
   }, [commentsOpen]);
 
-  // The menu comes with its first press, for the same budget.
-  useEffect(() => {
-    if (menu === null || cachedMenu !== null) return;
-    let live = true;
-    import("./river-menu").then(
-      (mod) => {
-        cachedMenu = mod.RiverContextMenu;
-        if (live) setMenuView(() => mod.RiverContextMenu);
-      },
-      (error) => {
-        logLeafFailure(error);
-        // The next press asks for it again.
-        if (live) setMenu(null);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [menu]);
-
   // Load the rename/delete/variant action dialog only when first opened (keeps leaf-viewer &
   // standalone-file-window well under the 30 KB chunk budget).
   useEffect(() => {
@@ -925,9 +921,12 @@ export function LeafViewer({
     }).then(
       (next) => {
         if (!live) return;
-        setShown(
-          attempt === 0 || !("file" in next) ? next : { ...next, file: anew(next.file, attempt) },
-        );
+        if (!("file" in next)) setShown(next);
+        else {
+          const file = attempt === 0 ? next.file : anew(next.file, attempt);
+          // A Keeperbook page would else be written in where the map is only read.
+          setShown({ ...next, file: mayChange ? file : { ...file, writeRefusal: ONLY_READ } });
+        }
         const before = restoredOverRef.current;
         restoredOverRef.current = null;
         if (next.kind === "text") {
@@ -2413,7 +2412,7 @@ export function LeafViewer({
           </button>
         </footer>
       )}
-      {MenuView !== null && <MenuView menu={menu} onClose={() => setMenu(null)} />}
+      {ContextMenu !== null && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
       {actionDialog !== null && ActionDialogView !== null && (
         <ActionDialogView
           request={actionDialog}

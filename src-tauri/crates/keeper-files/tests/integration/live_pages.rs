@@ -1465,6 +1465,120 @@ fn what_arrived_is_known_though_the_file_is_opened_anew_as_it_is_asked_for() {
     once(&said, "two");
 }
 
+/// A page that is opened while its draft is brought home in the background goes on with the session
+/// that brings it: the server is asked for the file once, and nobody waits for a second join, nor
+/// for the edits to arrive.
+#[test]
+fn a_page_takes_over_from_the_background() {
+    // Still asking for the file; and with it, waiting for the server to take the edits.
+    for asking in [true, false] {
+        let drive = Drive::new();
+        let page = joined(&drive);
+        drive.faults.no_writes.store(true, Ordering::SeqCst);
+        append(&page, "<p id=d>owed</p>");
+        page.lock().expect("session").suspend();
+        let replica = Arc::clone(&page.lock().expect("session").source().replica);
+        drop(page);
+        drive.faults.no_writes.store(false, Ordering::SeqCst);
+        {
+            let mut server = drive.live.state.lock().expect("server");
+            server.close_live("ana", &drive.page, None).expect("closed");
+            server.now_ms += 1_000;
+            server.open_live("ana", &drive.page).expect("opened anew");
+        }
+        let opened = |replica: &Arc<dyn Replica>| {
+            let row = replica.served_row("files_live", &drive.page).ok().flatten();
+            row.and_then(|row| row.values.get("opened_at_ms")?.as_i64())
+        };
+        until("the next opening is here", || {
+            replica.sync_now();
+            let now = drive.live.state.lock().expect("server").now_ms;
+            opened(&replica) == Some(now)
+        });
+        let slow = Duration::from_millis(1_200);
+        if asking {
+            *drive.faults.opens_after.lock().expect("faults") = slow;
+        } else {
+            // Taken, and never back: what it brought is on its way as long as anybody looks.
+            drive.faults.unheard.store(true, Ordering::SeqCst);
+        }
+        drive.faults.opens.store(0, Ordering::SeqCst);
+        let (took, answer, session) = std::thread::scope(|threads| {
+            let settling = threads.spawn(|| drive.files.settle_live_drafts().expect("settles"));
+            until("it has begun", || {
+                drive.faults.opens.load(Ordering::SeqCst) == 1
+            });
+            // The join itself waits up to two seconds for what is on its way; then the edits it
+            // brought are waited for, for two more.
+            std::thread::sleep(Duration::from_millis(if asking { 100 } else { 2_600 }));
+            let start = Instant::now();
+            let (answer, session) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+            let took = start.elapsed();
+            settling.join().expect("settled");
+            (took, answer, session)
+        });
+        assert_eq!(answer.status, LiveJoinStatus::Live, "{:?}", answer.message);
+        assert_eq!(
+            drive.faults.opens.load(Ordering::SeqCst),
+            1,
+            "asked once, {asking}"
+        );
+        let most = if asking { slow } else { Duration::ZERO } + Duration::from_millis(900);
+        assert!(took < most, "{took:?}, {asking}");
+        once(answer.text.as_deref().expect("a text"), "owed");
+
+        // It is the page's session like any other: it hears, it writes, and its draft goes.
+        drive.faults.unheard.store(false, Ordering::SeqCst);
+        let page = session.expect("a session");
+        append(&page, "<p id=e>and on</p>");
+        until("the server has all", || {
+            replica.sync_now();
+            tick(&page);
+            let live = drive.live.live_text(&drive.page);
+            live.is_some_and(|text| text.contains("and on"))
+        });
+        let live = drive.live.live_text(&drive.page).expect("open");
+        once(&live, "owed");
+        assert_eq!(text(&page), live);
+        let layout = Layout::under(drive.state.path());
+        until("nothing is owed", || {
+            tick(&page);
+            !keeper_files::live_draft::any_kept(&layout)
+        });
+        assert_eq!(drive.files.settle_live_drafts().expect("settles"), 0);
+    }
+}
+
+/// Nothing to take over: the page hears what the background heard, and waits no second time.
+#[test]
+fn a_page_hears_what_the_background_heard() {
+    let (server, tablet, source, _theirs, _theirs_files) = a_draft_for_another_opening();
+    {
+        let mut state = server.state.lock().expect("server");
+        state.close_live("person-b", PAGE, None).expect("closed");
+        state.openings_lost = 10;
+    }
+    let replica = Arc::clone(&source.replica);
+    until("the row is gone here as well", || {
+        replica.sync_now();
+        let row = replica.served_row("files_live", PAGE);
+        let sent = replica.row_writes("files_live", PAGE, None);
+        row.is_ok_and(|row| row.is_none()) && sent.is_ok_and(|sent| sent.pending.is_empty())
+    });
+    let files = tablet.over(source);
+    std::thread::scope(|threads| {
+        let settling = threads.spawn(|| files.settle_live_drafts().expect("settles"));
+        std::thread::sleep(Duration::from_millis(500));
+        let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+        assert_eq!(settling.join().expect("settled"), 1);
+        assert_eq!(answer.status, LiveJoinStatus::Offline);
+        assert!(session.is_none());
+    });
+    assert!(tablet.keeps_a_draft());
+    let asked = 10 - server.state.lock().expect("server").openings_lost;
+    assert_eq!(asked, 2, "once, and once more, for both of them");
+}
+
 /// Another keeper on the same folder has the draft: the background leaves it alone, and the page
 /// waits until that one is done, or gone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1577,6 +1691,39 @@ fn what_its_own_opening_had_is_not_looked_for_again() {
     let said = answer.text.expect("a text");
     once(&said, "Q");
     once(&said, "two");
+}
+
+/// The server let this person in, and somebody closed the file before its row was here: the
+/// connection stands, so nobody is told that they are offline. The server is asked once more.
+#[test]
+fn a_file_closed_between_the_answer_and_its_row_is_asked_for_again() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    server.state.lock().expect("server").openings_lost = 1;
+    let (answer, page) = files.join_live(PAGE, None, Duration::ZERO);
+    assert_eq!(answer.status, LiveJoinStatus::Live, "{:?}", answer.message);
+    assert_eq!(answer.text.as_deref(), Some(TEXT));
+    let page = page.expect("a session");
+    append(&page, "<p id=d>written</p>");
+    until("the server has it", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("written"))
+    });
+}
+
+/// Once, and not for ever: when that row does not come either, the page hears it.
+#[test]
+fn a_file_whose_row_never_comes_is_given_up() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    server.state.lock().expect("server").openings_lost = 5;
+    let (answer, page) = files.join_live(PAGE, None, Duration::ZERO);
+    assert_eq!(answer.status, LiveJoinStatus::Offline);
+    assert!(page.is_none());
+    assert_eq!(server.state.lock().expect("server").openings_lost, 3);
 }
 
 /// The commits of a killed process are refused only after its next one has joined another opening
@@ -1917,6 +2064,9 @@ struct Faults {
     /// What others do between the question to open a file and its answer, which this device has
     /// heard of by then.
     as_it_is_opened: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How long the server takes to answer that a file is open, and how often it was asked.
+    opens_after: Mutex<Duration>,
+    opens: AtomicUsize,
 }
 
 impl Faults {
@@ -2070,6 +2220,11 @@ impl Replica for Both {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
+        if operation_id == "files.live_open" {
+            self.faults.opens.fetch_add(1, Ordering::SeqCst);
+            let after = *self.faults.opens_after.lock().expect("faults");
+            std::thread::sleep(after);
+        }
         if operation_id.starts_with("files.live_") {
             let others = self.faults.as_it_is_opened.lock().expect("faults").take();
             let entry = params["payload"]["entry_id"]
@@ -2698,6 +2853,28 @@ impl Core {
         self.local.watch("files.live_follow", Self::page(json!({})))
     }
 
+    /// Opens the page and follows it; its stream, and the first it says. A machine that is slower
+    /// over the opening than the short patience here finds the window forgotten: it opens again,
+    /// as a window does.
+    async fn join_and_follow(
+        &self,
+    ) -> (
+        keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply>,
+        Value,
+    ) {
+        for _ in 0..10 {
+            self.join().await;
+            let mut stream = self.follow();
+            let next = std::future::poll_fn(|cx| Stream::poll_next(stream.as_mut(), cx));
+            let next = tokio::time::timeout(Duration::from_secs(15), next);
+            match next.await.expect("an event in time").expect("an event") {
+                Ok(first) => return (stream, first),
+                Err(error) => assert_eq!(error.reason, "files_live.not_open"),
+            }
+        }
+        panic!("the page is forgotten each time before it can be followed");
+    }
+
     async fn write(&self, writer: Option<&str>, id: u64, line: &str) -> Value {
         let mut more = json!({"client_edit_id": id, "flush": true,
             "splices": [{"from": 0, "to": 0, "insert": format!("{line}\n")}]});
@@ -2730,9 +2907,9 @@ impl Core {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_window_hears_of_its_own_edits_and_of_the_others_words() {
     let core = Core::new();
-    assert_eq!(core.join().await["applied"], json!({}));
-    let mut second = core.follow();
-    assert_eq!(next_event(&mut second).await.expect("first")["text"], TEXT);
+    let (mut second, first) = core.join_and_follow().await;
+    assert_eq!(first["applied"], json!({}));
+    assert_eq!(first["text"], TEXT);
     core.join().await;
     assert_eq!(core.live.open(), 1, "one session for both windows");
 
@@ -2810,9 +2987,7 @@ async fn two_windows_that_open_a_page_at_once_share_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_that_is_gone_does_not_keep_the_page() {
     let core = Core::new();
-    core.join().await;
-    let mut first = core.follow();
-    next_event(&mut first).await.expect("followed");
+    let (first, _) = core.join_and_follow().await;
     core.join().await;
     let mut second = core.follow();
     next_event(&mut second).await.expect("followed");
@@ -2856,8 +3031,7 @@ async fn until_saved(core: &Core) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_writers_remembered_are_the_last_ones() {
     let core = Core::new();
-    core.join().await;
-    let _follow = core.follow();
+    let (_follow, _) = core.join_and_follow().await;
     let mut last = Value::Null;
     for n in 0..40_u64 {
         last = core.write(Some(&format!("w{n}")), n + 1, "<i></i>").await;
@@ -2889,9 +3063,7 @@ async fn a_window_that_never_follows_does_not_keep_the_page() {
     core.until_open(0).await;
 
     // Beside one that does, it is forgotten alone.
-    core.join().await;
-    let mut follow = core.follow();
-    next_event(&mut follow).await.expect("followed");
+    let (_follow, _) = core.join_and_follow().await;
     core.join().await;
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     assert_eq!(core.live.open(), 1);
@@ -2903,9 +3075,7 @@ async fn a_window_that_never_follows_does_not_keep_the_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_that_follows_late_is_counted_again() {
     let core = Core::new();
-    core.join().await;
-    let mut one = core.follow();
-    next_event(&mut one).await.expect("followed");
+    let (_one, _) = core.join_and_follow().await;
     core.join().await;
     tokio::time::sleep(Duration::from_millis(1_800)).await;
     let mut two = core.follow();

@@ -12050,6 +12050,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // read answers it. Persistence across launches is the Rust `settings` table's
   // job and cannot be looked at here.
   first_run_setup_skipped_get: () => firstRunSetupSkipped,
+  first_run_setup_done: () => firstRunSetupSkipped,
   // The start and the file windows (`window_launch.rs`): the defaults of a new install.
   ui_start_view_get: () => startUp.view,
   ui_start_view_set: (args) => {

@@ -25,7 +25,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     unsubscribeConnectionStatus: () => Promise.resolve(),
     encryptionPosture: vi.fn(async () => false),
     telemetryStudyStop: vi.fn(async () => {}),
-    firstRunSetupSkippedGet: vi.fn(async () => false),
+    firstRunSetupDone: vi.fn(async () => false),
     listenCapabilitiesChanged: vi.fn(async () => () => {}),
     capabilities: mockCapabilities,
     shellRegistry: mockShellRegistry,
