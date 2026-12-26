@@ -69,9 +69,14 @@ mod linux {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    fn build() -> String {
+        std::env::var("STAND_IN_BUILD")
+            .unwrap_or_else(|_| option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned())
+    }
+
     async fn hand(data: &Path, entry_file: &Path) -> Done<()> {
         let lent: OwnedFd = std::io::stdin().as_fd().try_clone_to_owned()?;
-        let mut handing = Handing::over(UnixStream::from(lent), "stand-in").await?;
+        let mut handing = Handing::over(UnixStream::from(lent), &build()).await?;
         let vault = unlock(data, entry_file)?;
         handing.give(vault.hand_over()).await?;
         Ok(())
@@ -79,9 +84,10 @@ mod linux {
 
     /// The holder may be starting still, or anew after a full lock.
     async fn reach(socket: &Path) -> Result<Line, LineError> {
+        let build = build();
         let mut tries = 0;
         loop {
-            match Line::connect(socket, "stand-in").await {
+            match Line::connect(socket, &build).await {
                 Err(LineError::Io(_)) if tries < 20 => tries += 1,
                 reached => return reached,
             }

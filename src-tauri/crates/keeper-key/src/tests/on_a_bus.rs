@@ -5,7 +5,7 @@
 
 use std::io::BufRead as _;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -69,6 +69,8 @@ struct Says {
     /// The person's sessions, by number, and the one that is shown.
     sessions: Vec<(u32, &'static str)>,
     shown: Option<u32>,
+    /// When true, `GetUser` answers `org.freedesktop.login1.NoSuchUser`.
+    no_user: bool,
 }
 
 type Said = Arc<Mutex<Says>>;
@@ -78,7 +80,7 @@ struct Unit {
     said: Said,
     holder: bool,
 }
-struct Logind;
+struct Logind(Said);
 struct User(Said);
 struct Session(Said, u32);
 
@@ -119,12 +121,30 @@ impl Unit {
     }
 }
 
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.login1")]
+enum LoginError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    NoSuchUser(String),
+}
+
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Logind {
-    fn get_user(&self, uid: u32) -> OwnedObjectPath {
+    fn get_user(&self, uid: u32) -> Result<OwnedObjectPath, LoginError> {
         assert_eq!(uid, rustix::process::geteuid().as_raw());
-        path("/user")
+        if self.0.lock().unwrap().no_user {
+            return Err(LoginError::NoSuchUser("no such user".into()));
+        }
+        Ok(path("/user"))
     }
+
+    #[zbus(signal)]
+    async fn session_removed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        id: &str,
+        path: ObjectPath<'_>,
+    ) -> zbus::Result<()>;
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.User")]
@@ -164,7 +184,7 @@ async fn serve(bus: &Bus, said: &Said) -> zbus::Connection {
         .and_then(|on| on.serve_at("/org/freedesktop/systemd1", Systemd))
         .and_then(|on| on.serve_at("/unit/keeperd", unit(false)))
         .and_then(|on| on.serve_at("/unit/holder", unit(true)))
-        .and_then(|on| on.serve_at("/org/freedesktop/login1", Logind))
+        .and_then(|on| on.serve_at("/org/freedesktop/login1", Logind(said.clone())))
         .and_then(|on| on.serve_at("/user", User(said.clone())))
         .and_then(|on| on.serve_at("/session/1", session(1)))
         .and_then(|on| on.serve_at("/session/2", session(2)))
@@ -195,13 +215,26 @@ impl Drop for Machine {
 }
 
 impl Machine {
-    async fn new() -> Self {
-        Self::with(Device::new()).await
+    fn default_pace() -> Pace {
+        Pace {
+            patience: Duration::from_secs(3),
+            look: Duration::from_millis(50),
+            silence: Duration::from_secs(4),
+            hello: Duration::from_secs(3),
+        }
     }
 
-    /// A holder starts over `device`. To the bus, this test's process is the
-    /// main one of both units.
-    async fn with(device: Device) -> Self {
+    async fn new() -> Self {
+        Self::with(Device::new(), None).await
+    }
+
+    /// A holder starts over `device`, in a unit with this runtime folder. To the
+    /// bus, this test's process is the main one of both units.
+    async fn with(device: Device, runtime_dir: Option<&Path>) -> Self {
+        Self::with_pace(device, runtime_dir, Self::default_pace()).await
+    }
+
+    async fn with_pace(device: Device, runtime_dir: Option<&Path>, pace: Pace) -> Self {
         let bus = Bus::new();
         let own = std::process::id();
         let said = Arc::new(Mutex::new(Says {
@@ -210,6 +243,7 @@ impl Machine {
             starts: std::env::current_exe().unwrap(),
             sessions: vec![(1, "active"), (2, "online")],
             shown: Some(1),
+            no_user: false,
         }));
         let services = serve(&bus, &said).await;
         let clock = Clock::default();
@@ -229,8 +263,9 @@ impl Machine {
         let place = Place {
             data_dir: device.data.clone(),
             build: "test".into(),
+            runtime_dir: runtime_dir.map(Path::to_owned),
         };
-        let system = Self::system_on(&bus);
+        let system = Self::system_with(&bus, pace);
         let keeping = keep_on(
             place,
             system,
@@ -258,16 +293,12 @@ impl Machine {
         }
     }
 
+    fn system_with(bus: &Bus, pace: Pace) -> System {
+        System::on_bus(bus.1.clone(), pace)
+    }
+
     fn system_on(bus: &Bus) -> System {
-        System {
-            user_bus: Some(bus.1.clone()),
-            system_bus: Some(bus.1.clone()),
-            pace: Pace {
-                patience: Duration::from_secs(3),
-                look: Duration::from_millis(50),
-                silence: Duration::from_secs(4),
-            },
-        }
+        Self::system_with(bus, Self::default_pace())
     }
 
     fn system(&self) -> System {
@@ -275,8 +306,19 @@ impl Machine {
     }
 
     async fn line(&self) -> Result<Line, LineError> {
-        let line = Line::connect_on(self.system(), &self.socket, "test");
+        self.line_of("test").await
+    }
+
+    /// The line of a keeperd of this build.
+    async fn line_of(&self, build: &str) -> Result<Line, LineError> {
+        let line = Line::connect_on(self.system(), &self.socket, build);
         timeout(SOON, line).await.unwrap()
+    }
+
+    /// Whether it goes on for half a second, whatever has just been said to it.
+    async fn stays(&self) -> bool {
+        sleep(Duration::from_millis(500)).await;
+        !self.ends.is_finished()
     }
 
     async fn handing(&self) -> Result<Handing, LineError> {
@@ -410,6 +452,68 @@ async fn a_stranger_on_the_socket_is_told_nothing() {
     ));
 }
 
+/// A holder that stops in the middle of a hello or `Handing::give` holds nobody up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_that_does_not_begin_is_given_up() {
+    use tokio::io::AsyncWriteExt as _;
+    let machine = Machine::new().await;
+    let socket = machine.device.data.join("silent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    for says_hello in [false, true] {
+        let silent = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            if says_hello {
+                Hello::read(&mut stream).await.unwrap();
+                let hello = Hello::new(Role::Holder, "test");
+                stream.write_all(&hello.frame()).await.unwrap();
+            }
+            // And never what stands.
+            std::future::pending::<()>().await;
+        };
+        let line = Line::connect_on(machine.system(), &socket, "test");
+        let line = tokio::select! {
+            line = timeout(SOON, line) => refused(line.expect("in time")),
+            () = silent => unreachable!(),
+        };
+        let LineError::Io(error) = line else {
+            panic!("{line}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    // M1: `Handing::give` is bounded too when a holder answers Hello and hangs.
+    let silent_give = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        Hello::read(&mut stream).await.unwrap();
+        let hello = Hello::new(Role::Holder, "test");
+        stream.write_all(&hello.frame()).await.unwrap();
+        // Reads Ask::Open and never answers.
+        let _ = read(&mut stream).await;
+        std::future::pending::<()>().await;
+    };
+    let fast = Machine::system_with(
+        &machine.bus,
+        Pace {
+            patience: Duration::from_millis(300),
+            hello: Duration::from_millis(400),
+            ..Machine::default_pace()
+        },
+    );
+    let give = async {
+        let lent = lend(&socket).unwrap();
+        let mut handing = Handing::over_on(fast, lent, "test").await.unwrap();
+        handing.give(machine.device.unlock().hand_over()).await
+    };
+    let given = tokio::select! {
+        given = timeout(SOON, give) => refused(given.expect("in time")),
+        () = silent_give => unreachable!(),
+    };
+    let LineError::Io(error) = given else {
+        panic!("{given}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
 /// A unit that is starting has no main process for a moment, and a bus that is
 /// being restarted answers nobody.
 #[tokio::test(flavor = "multi_thread")]
@@ -489,11 +593,15 @@ async fn a_line_ends_with_the_process_that_made_it() {
     maker.wait().unwrap();
     let heir = PathBuf::from("/proc").join(heir);
     let since = Instant::now();
-    while heir.exists()
-        && !std::fs::read_to_string(heir.join("stat"))
-            .unwrap()
-            .contains(" Z ")
-    {
+    while match std::fs::read_to_string(heir.join("stat")) {
+        Ok(stat) => !stat.contains(" Z "),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
+        {
+            false
+        }
+        Err(error) => panic!("reading {}: {error}", heir.display()),
+    } {
         assert!(since.elapsed() < SOON, "the connection outlived its maker");
         sleep(Duration::from_millis(20)).await;
     }
@@ -527,12 +635,7 @@ async fn a_holder_that_dies_takes_every_key_with_it() {
     assert!(matches!(refused(database(&line).await), LineError::Ended));
     assert_eq!(line.opens().await, Err(Lost::Line));
 
-    let device = Device {
-        _home: tempfile::tempdir().unwrap(),
-        data: machine.device.data.clone(),
-        entry: keeper_vault::EntryKey::read(&machine.device.entry.text()).unwrap(),
-    };
-    let next = Machine::with(device).await;
+    let next = Machine::with(machine.device.again(), None).await;
     let line = next.line().await.unwrap();
     assert_eq!(*line.seen().borrow(), Seen::State(State::Locked));
     assert!(matches!(
@@ -570,46 +673,146 @@ async fn a_full_lock_closes_shuts_wipes_and_makes_room() {
     assert_eq!(*machine.reported.borrow(), State::Locked);
 }
 
-/// E02-REQ-06: a newer keeper is installed. With a key the old holder stays
-/// until the next full lock; without one there is nothing to protect.
+/// E02-REQ-06: a keeperd of another build. With a key the old holder stays until
+/// the next full lock; without one there is nothing to protect.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_newer_holder_waits_for_the_key_to_go() {
-    let mut machine = Machine::new().await;
+    let runtime = tempfile::tempdir().unwrap();
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
     machine.unlock().await.unwrap();
-    machine.said.lock().unwrap().starts = "/bin/sh".into();
-    let line = machine.line().await.unwrap();
+    let line = machine.line_of("newer").await.unwrap();
     database(&line).await.unwrap();
-    sleep(Duration::from_millis(500)).await;
-    assert!(!machine.ends.is_finished(), "it still keeps the key");
+    assert!(machine.stays().await, "it still keeps the key");
     line.lock_by_hand().await.unwrap();
     drop(line);
     assert_eq!(machine.ended().await, Ended::Renew);
 
-    // Nothing newer: it stays, though it has no key.
-    let mut machine = Machine::new().await;
-    drop(machine.line().await.unwrap());
-    sleep(Duration::from_millis(500)).await;
-    assert!(!machine.ends.is_finished());
-    // Nobody can tell: the same.
-    machine.said.lock().unwrap().starts = "/nothing/there".into();
-    drop(machine.line().await.unwrap());
-    sleep(Duration::from_millis(500)).await;
-    assert!(!machine.ends.is_finished());
-    machine.said.lock().unwrap().starts = "/bin/sh".into();
-    let _line = machine.line().await;
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    let _line = machine.line_of("newer").await;
     assert_eq!(machine.ended().await, Ended::Renew);
+}
+
+/// A package starts the holder through a script: no file is this program's then,
+/// and that says nothing. Another build says it, once: if the next holder is not
+/// the one that was looked for, it stays, or the two would go on for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_is_made_once_for_one_finding() {
+    let runtime = tempfile::tempdir().unwrap();
+    let script = runtime.path().join("wrapper");
+    std::fs::write(&script, "#!/bin/sh\nexec keeperd \"$@\"\n").unwrap();
+    let device = Device::new();
+    let starts = |machine: &Machine, program: &Path| {
+        machine.said.lock().unwrap().starts = program.to_owned();
+    };
+
+    let mut first = Machine::with(device.again(), Some(runtime.path())).await;
+    starts(&first, &script);
+    for _ in 0..3 {
+        drop(first.line().await.unwrap());
+    }
+    assert!(first.stays().await, "the same build through a script");
+    let _line = first.line_of("newer").await;
+    assert_eq!(first.ended().await, Ended::Renew);
+
+    // systemd started the same build again.
+    let mut second = Machine::with(device.again(), Some(runtime.path())).await;
+    starts(&second, &script);
+    for _ in 0..3 {
+        drop(second.line_of("newer").await.unwrap());
+        assert!(second.stays().await);
+    }
+    second.unlock().await.unwrap();
+    let line = second.line_of("newer").await.unwrap();
+    database(&line).await.unwrap();
+    line.lock_by_hand().await.unwrap();
+    drop(line);
+    assert_eq!(second.ended().await, Ended::Renew);
+
+    // Replacing the wrapper at the same path gives a new file (inode): another finding.
+    let mut replaced = Machine::with(device.again(), Some(runtime.path())).await;
+    let next_script = runtime.path().join("wrapper.new");
+    std::fs::write(&next_script, "#!/bin/sh\nexec keeperd \"$@\"\n").unwrap();
+    std::fs::rename(&next_script, &script).unwrap();
+    starts(&replaced, &script);
+    let _line = replaced.line_of("newer").await;
+    assert_eq!(replaced.ended().await, Ended::Renew);
+
+    // Now the unit names another program: that is another finding.
+    let mut third = Machine::with(device.again(), Some(runtime.path())).await;
+    starts(&third, "/bin/sh".as_ref());
+    let _line = third.line_of("newer").await;
+    assert_eq!(third.ended().await, Ended::Renew);
+}
+
+/// Where a renewal could not be noted, or systemd would not start anything, it is
+/// left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_room_is_made_that_might_be_made_for_ever() {
+    let machine = Machine::new().await;
+    drop(machine.line_of("newer").await.unwrap());
+    assert!(machine.stays().await, "there is no folder for a note");
+
+    let nowhere = Some(Path::new("/nothing/there"));
+    let machine = Machine::with(Device::new(), nowhere).await;
+    drop(machine.line_of("newer").await.unwrap());
+    assert!(machine.stays().await, "the note cannot be written");
+
+    // Started by hand: it is not the main process of its unit.
+    let runtime = tempfile::tempdir().unwrap();
+    let machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    machine.said.lock().unwrap().holder = 1;
+    drop(greets(&machine, Role::Keeperd, 1..=1).await);
+    assert!(machine.stays().await, "nobody would start it again");
 }
 
 /// The first frame of another version of keeper, and what it hears.
 async fn greets(machine: &Machine, role: Role, lines: std::ops::RangeInclusive<u16>) -> UnixStream {
+    greets_as(machine, role, lines, "another").await
+}
+
+async fn greets_as(
+    machine: &Machine,
+    role: Role,
+    lines: std::ops::RangeInclusive<u16>,
+    build: &str,
+) -> UnixStream {
     use tokio::io::AsyncWriteExt as _;
     let mut stream = UnixStream::connect(&machine.socket).await.unwrap();
-    let hello = Hello::new(role, "another");
+    let hello = Hello::new(role, build);
     let hello = Hello { lines, ..hello };
     stream.write_all(&hello.frame()).await.unwrap();
     let theirs = Hello::read(&mut stream).await.unwrap();
     assert_eq!((theirs.role, theirs.build.as_str()), (Role::Holder, "test"));
     stream
+}
+
+/// A holder of an older line hears a keeperd that it shares none with. Without a
+/// key it makes room, or keeper would stay locked for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_holder_makes_room_for_a_keeperd_it_cannot_speak_with() {
+    let runtime = tempfile::tempdir().unwrap();
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    let mut newer = greets(&machine, Role::Keeperd, 7..=9).await;
+    assert!(read(&mut newer).await.unwrap().is_none(), "the line ends");
+    assert_eq!(machine.ended().await, Ended::Renew);
+
+    // Also if both builds carry the same name (e.g. dev) and share no line.
+    let runtime = tempfile::tempdir().unwrap();
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    let mut same_name = greets_as(&machine, Role::Keeperd, 7..=9, "test").await;
+    assert!(read(&mut same_name).await.unwrap().is_none());
+    assert_eq!(machine.ended().await, Ended::Renew);
+
+    // With one it stays, and goes at the next full lock.
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    machine.unlock().await.unwrap();
+    drop(greets(&machine, Role::Keeperd, 7..=9).await);
+    assert!(machine.stays().await);
+    let line = machine.line().await.unwrap();
+    database(&line).await.unwrap();
+    line.lock_by_hand().await.unwrap();
+    drop(line);
+    assert_eq!(machine.ended().await, Ended::Renew);
 }
 
 /// A keeperd that speaks no line of this holder's is told so. The key stays for
@@ -757,7 +960,7 @@ async fn a_logind_that_restarts_locks_nobody_out() {
     let open = machine.becomes(is_open).await;
     for _ in 0..2 {
         machine.services.take().unwrap().close().await.unwrap();
-        sleep(Duration::from_millis(2_500)).await;
+        sleep(Duration::from_millis(1_200)).await;
         machine.services = Some(serve(&machine.bus, &machine.said).await);
         sleep(Duration::from_millis(500)).await;
     }
@@ -797,19 +1000,43 @@ async fn the_timer_rings_by_itself() {
     let line = machine.line().await.unwrap();
     // Moved behind the holder's back, as sleep does; the word that follows
     // makes it set its timer anew.
-    machine.moves(72 * HOUR - 602 * SECOND);
+    machine.moves(72 * HOUR - 604 * SECOND);
     line.settled().await.unwrap();
     assert!(matches!(*machine.reported.borrow(), State::Open { .. }));
     let state = machine.becomes(|state| !is_open(state)).await;
     let reason = Reason::Deadline;
     assert!(matches!(state, State::Closing { reason: said, .. } if said == reason));
-    machine.moves(598 * SECOND);
+    machine.moves(596 * SECOND);
     line.settled().await.unwrap();
     assert!(matches!(*machine.reported.borrow(), State::Closing { .. }));
     machine
         .becomes(|state| *state == State::Shutting { reason })
         .await;
     line.closed().await.unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+}
+
+/// Somebody logged out, and keeperd hangs: a minute, and a minute to close. One
+/// that says it is at work gets more. Moved by the clock, as in
+/// [`the_timer_rings_by_itself`].
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_keeperd_does_not_keep_the_key_after_a_logout() {
+    let mut machine = Machine::new().await;
+    machine.unlock().await.unwrap();
+    let line = machine.line().await.unwrap();
+    machine.said.lock().unwrap().sessions[0].1 = "closing";
+    sees(&line, is_closing).await;
+    machine.moves(50 * SECOND);
+    line.at_work().await.unwrap();
+    machine.moves(59 * SECOND);
+    // It makes the holder look, and it is not that word.
+    database(&line).await.unwrap();
+    assert!(is_closing(&line.seen().borrow()));
+    // From here on it hangs, and the timer alone goes on.
+    sees(&line, is_shutting).await;
+    machine.moves(59 * SECOND);
+    let refusal = refused(database(&line).await);
+    assert!(matches!(refusal, LineError::Refused(Refusal::Shutting)));
     assert_eq!(machine.ended().await, Ended::Renew);
 }
 
@@ -875,4 +1102,244 @@ async fn a_keeperd_that_does_not_listen_loses_its_line() {
     }
     let line = machine.line().await.unwrap();
     database(&line).await.unwrap();
+}
+
+/// I1: a rapid reconnect or presence answer right after logout does not serve
+/// `State::Open` or extend the deadline while waiting for the next poll.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rapid_reconnect_after_logout_gets_no_key() {
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    let line = machine.line().await.unwrap();
+    assert!(matches!(
+        *line.seen().borrow(),
+        Seen::State(State::Open { .. })
+    ));
+    drop(line);
+    // Wait briefly so the holder notices the dropped line before logout.
+    sleep(Duration::from_millis(100)).await;
+
+    // Logout without emitting any D-Bus signal and with a 60 s poll interval.
+    machine.said.lock().unwrap().sessions[0].1 = "closing";
+    if let Ok(line) = machine.line().await {
+        assert!(
+            !matches!(*line.seen().borrow(), Seen::State(State::Open { .. })),
+            "served Open after logout: {:?}",
+            *line.seen().borrow()
+        );
+        assert!(database(&line).await.is_err(), "served K after logout");
+    }
+    assert_eq!(machine.ended().await, Ended::Renew);
+
+    // While already connected, `person_answered` right after logout is refused
+    // immediately and transitions to Closing(Logout) without waiting 60 s.
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    let line = machine.line().await.unwrap();
+    machine.said.lock().unwrap().sessions[0].1 = "closing";
+    let refusal = refused(line.person_answered().await);
+    assert!(matches!(refusal, LineError::Refused(Refusal::NeedsKey)));
+    let seen = sees(&line, is_closing).await;
+    assert!(matches!(
+        seen,
+        Seen::State(State::Closing {
+            reason: Reason::Logout,
+            ..
+        })
+    ));
+    drop(line);
+    assert_eq!(machine.ended().await, Ended::Renew);
+}
+
+/// I1: logind's `SessionRemoved` signal locks immediately even when the fallback
+/// poll is 60 seconds away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logind_signal_locks_before_the_next_poll() {
+    let slow_poll = Pace {
+        look: Duration::from_secs(60),
+        ..Machine::default_pace()
+    };
+    let mut machine = Machine::with_pace(Device::new(), None, slow_poll).await;
+    machine.unlock().await.unwrap();
+    // Let session_ends install its AddMatch rules.
+    sleep(Duration::from_millis(200)).await;
+    machine.said.lock().unwrap().sessions.clear();
+    let services = machine.services.as_ref().unwrap();
+    let iface = services
+        .object_server()
+        .interface::<_, Logind>("/org/freedesktop/login1")
+        .await
+        .unwrap();
+    Logind::session_removed(
+        iface.signal_emitter(),
+        "1",
+        ObjectPath::try_from("/session/1").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(machine.ended().await, Ended::Renew);
+}
+
+/// Helper process for [`a_final_locked_word_is_heard_when_the_holder_exits`]:
+/// acts as a holder that accepts one connection, says Open, then writes
+/// `State::Locked` and exits immediately so its `pidfd` races the read buffer.
+#[test]
+fn a_holder_that_writes_locked_and_exits_at_once() {
+    let Some(socket) = std::env::var_os("KEEPER_KEY_TEST_EXIT_HOLDER") else {
+        return;
+    };
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    println!("ready");
+    let (stream, _) = listener.accept().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    stream.set_nonblocking(true).unwrap();
+    rt.block_on(async {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = tokio::net::UnixStream::from_std(stream).unwrap();
+        let _ = Hello::read(&mut stream).await.unwrap();
+        stream
+            .write_all(&Hello::new(Role::Holder, "test").frame())
+            .await
+            .unwrap();
+        let open = State::Open {
+            deadline: keeper_vault::BootNs(1 << 40),
+        };
+        stream.write_all(&Tell::State(open).frame()).await.unwrap();
+        // Wait for one request from the client so `Line::connect_on` has finished.
+        let _ = read(&mut stream).await.unwrap();
+        // Write final State::Locked and exit immediately without sleeping.
+        stream
+            .write_all(&Tell::State(State::Locked).frame())
+            .await
+            .unwrap();
+        let _ = stream.flush().await;
+    });
+    std::process::exit(0);
+}
+
+/// I2 (client): when the holder writes `State::Locked` and exits immediately
+/// (or closes its end while the client writes), the buffered `State::Locked` is
+/// drained before deciding `Lost::Locked` vs `Lost::Line`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_locked_word_is_heard_when_the_holder_exits() {
+    let test = concat!(
+        module_path!(),
+        "::a_holder_that_writes_locked_and_exits_at_once"
+    );
+    let (_, test) = test.split_once("::").unwrap();
+    let bus = Bus::new();
+    let said = Arc::new(Mutex::new(Says {
+        keeperd: std::process::id(),
+        holder: 0,
+        starts: std::env::current_exe().unwrap(),
+        sessions: vec![(1, "active")],
+        shown: Some(1),
+        no_user: false,
+    }));
+    let _services = serve(&bus, &said).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    for round in 0..12 {
+        let socket = dir.path().join(format!("exit-{round}.sock"));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("KEEPER_KEY_TEST_EXIT_HOLDER", &socket)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        said.lock().unwrap().holder = child.id();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line_buf = String::new();
+        while !line_buf.contains("ready") {
+            line_buf.clear();
+            assert!(stdout.read_line(&mut line_buf).unwrap() > 0);
+        }
+        let line = Line::connect_on(Machine::system_on(&bus), &socket, "test")
+            .await
+            .unwrap();
+        // Trigger the child to write State::Locked and exit immediately.
+        let _ = line.closed().await;
+        let ended = sees(&line, |seen| matches!(seen, Seen::Ended(_))).await;
+        child.wait().unwrap();
+        assert_eq!(ended, Seen::Ended(Lost::Locked), "round {round}");
+    }
+}
+
+/// I2 (holder): a peer that sends a request and immediately half-closes
+/// (`SHUT_WR`) still receives its queued answer before EOF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_closed_line_still_hears_its_answer() {
+    use tokio::io::AsyncWriteExt as _;
+    let machine = Machine::new().await;
+
+    // Role::Handing sends Ask::Open and immediately shuts down its write half.
+    let mut handing = greets_as(&machine, Role::Handing, 1..=1, "test").await;
+    let root = machine.device.unlock().hand_over();
+    handing.write_all(&Ask::Open(root).frame()).await.unwrap();
+    handing.shutdown().await.unwrap();
+    let (kind, body) = timeout(SOON, read(&mut handing))
+        .await
+        .expect("in time")
+        .unwrap()
+        .expect("an answer before EOF");
+    assert!(matches!(
+        Told::read(kind, body).unwrap(),
+        Told::Answer(crate::line::Answer::Done)
+    ));
+    assert!(read(&mut handing).await.unwrap().is_none());
+
+    // Role::Keeperd sends Ask::Key and immediately shuts down its write half.
+    let mut keeperd = greets_as(&machine, Role::Keeperd, 1..=1, "test").await;
+    keeperd
+        .write_all(&Ask::Key(KeyName::Database).frame())
+        .await
+        .unwrap();
+    keeperd.shutdown().await.unwrap();
+    let mut got_key = false;
+    while let Some((kind, body)) = timeout(SOON, read(&mut keeperd))
+        .await
+        .expect("in time")
+        .unwrap()
+    {
+        if let Told::Answer(answer) = Told::read(kind, body).unwrap() {
+            let key = answer.key(KeyName::Database).unwrap();
+            assert!(key.database().is_some());
+            got_key = true;
+        }
+    }
+    assert!(got_key, "keeperd heard its key answer before EOF");
+}
+
+/// M3: `NoSuchUser` from logind fails immediately instead of retrying for
+/// `Pace::patience`, and `starts_next` retries across a transient bus restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_such_user_is_refused_at_once_and_starts_next_retries_bus_restart() {
+    let machine = Machine::new().await;
+    machine.said.lock().unwrap().no_user = true;
+    let since = Instant::now();
+    let refusal = refused(machine.unlock().await);
+    assert!(matches!(refusal, LineError::Refused(Refusal::NoSession)));
+    assert!(
+        since.elapsed() < Duration::from_secs(1),
+        "NoSuchUser must not retry for patience (took {:?})",
+        since.elapsed()
+    );
+
+    // `starts_next` retries across a brief D-Bus service restart.
+    let runtime = tempfile::tempdir().unwrap();
+    let mut machine = Machine::with(Device::new(), Some(runtime.path())).await;
+    let system = machine.system();
+    machine.services.take().unwrap().close().await.unwrap();
+    let asked = tokio::spawn(async move { system.starts_next().await });
+    sleep(Duration::from_millis(500)).await;
+    machine.services = Some(serve(&machine.bus, &machine.said).await);
+    let next = timeout(SOON, asked).await.unwrap().unwrap();
+    assert!(next.is_some(), "starts_next survived the bus restart");
 }

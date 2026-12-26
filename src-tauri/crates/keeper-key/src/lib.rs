@@ -25,6 +25,7 @@ mod holder;
 mod keep;
 mod line;
 mod other_end;
+mod renewal;
 mod system;
 mod watched;
 
@@ -34,4 +35,4 @@ mod tests;
 pub use dumps::leave_no_dumps;
 pub use holder::{Holder, Reason, Refusal, State};
 pub use keep::{keep, Ended, KeepError, Place};
-pub use other_end::{lend, Handing, Line, LineError, Lost, Seen};
+pub use other_end::{lend, Handing, Line, LineError, Lost, Seen, AT_WORK_EVERY};

@@ -8,15 +8,18 @@
 //! ```
 //!
 //! *Closing* can be undone: keeperd saves what was typed and ends what is under
-//! way. *Shutting* cannot: keeperd closes its stores, the closed folder goes
-//! (story 2.2), and the key is wiped last.
+//! way. It says now and then that it is still at work, for nobody waits for a
+//! silent one. *Shutting* cannot be undone: keeperd closes its stores, the
+//! closed folder goes (story 2.2), and the key is wiped last.
 
 use keeper_vault::{BootNs, KeyName, RootInHand, SingleKey, Vault};
 
 const SECOND: u64 = 1_000_000_000;
 /// How long before the long limit closing begins, and the most it takes after
-/// any other reason.
+/// any other reason, while keeperd says that it is at work.
 const CLOSING: u64 = 600 * SECOND;
+/// How long keeperd may be silent in a closing that somebody asked for.
+const SILENT: u64 = 60 * SECOND;
 /// The most that is left for saving when the long limit has passed unseen, in
 /// sleep for example.
 const LATE: u64 = 60 * SECOND;
@@ -40,6 +43,19 @@ pub enum Reason {
     Stopped,
 }
 
+impl Reason {
+    /// Stronger reasons win when two closings meet.
+    fn weight(self) -> u8 {
+        match self {
+            Self::Deadline => 0,
+            Self::ByHand => 1,
+            Self::Logout => 2,
+            Self::CutOff => 3,
+            Self::Stopped => 4,
+        }
+    }
+}
+
 /// What stands, for whoever listens. Never "locked" before the key is wiped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -47,7 +63,8 @@ pub enum State {
     Locked,
     /// Everything locks at `deadline`, unless a person unlocks before.
     Open { deadline: BootNs },
-    /// Closing, at the latest until `until`. A person's unlock ends it.
+    /// Closing, at the latest until `until`, and no longer than a minute after
+    /// keeperd's last word that it is at work. A person's unlock ends it.
     Closing { reason: Reason, until: BootNs },
     /// An unlock waits for its end.
     Shutting { reason: Reason },
@@ -91,7 +108,11 @@ enum Stage {
     Open,
     Closing {
         reason: Reason,
+        /// The end, whatever keeperd says.
         until: BootNs,
+        /// The end unless keeperd says before that it is at work. Ahead of the
+        /// long limit nobody has to say so.
+        silent: BootNs,
     },
     Shutting {
         reason: Reason,
@@ -116,18 +137,19 @@ impl Held {
     fn next(&self, now: BootNs, heard: bool) -> Option<Stage> {
         let deadline = self.deadline(now);
         match self.stage {
-            Stage::Open if now >= deadline => Some(Stage::Closing {
-                reason: Reason::Deadline,
-                until: after(now, LATE),
-            }),
-            Stage::Open if after(now, CLOSING) >= deadline => Some(Stage::Closing {
-                reason: Reason::Deadline,
-                until: deadline,
-            }),
-            Stage::Closing { reason, until }
-                if now >= until || !(heard || self.is_early(reason, now)) =>
-            {
-                Some(shutting(reason, now))
+            Stage::Open if now >= deadline => {
+                Some(closing(Reason::Deadline, after(now, LATE), now))
+            }
+            Stage::Open if after(now, CLOSING) >= deadline => {
+                Some(closing(Reason::Deadline, deadline, now))
+            }
+            Stage::Closing {
+                reason,
+                until,
+                silent,
+            } => {
+                let waits = heard && now < silent || self.is_early(reason, now);
+                (now >= until || !waits).then(|| shutting(reason, now))
             }
             Stage::Shutting {
                 reason,
@@ -150,6 +172,14 @@ impl Held {
     fn unlocked(&mut self, now: BootNs) {
         self.last_unlock = now;
         self.stage = Stage::Open;
+    }
+}
+
+fn closing(reason: Reason, until: BootNs, now: BootNs) -> Stage {
+    Stage::Closing {
+        reason,
+        until,
+        silent: after(now, SILENT),
     }
 }
 
@@ -187,7 +217,7 @@ impl Holder {
                 Stage::Open => State::Open {
                     deadline: held.deadline(now),
                 },
-                Stage::Closing { reason, until } => State::Closing { reason, until },
+                Stage::Closing { reason, until, .. } => State::Closing { reason, until },
                 Stage::Shutting { reason, .. } => State::Shutting { reason },
             },
         }
@@ -213,7 +243,8 @@ impl Holder {
         let held = self.held.as_ref()?;
         match held.stage {
             Stage::Open => Some(BootNs(held.deadline(now).0.saturating_sub(CLOSING))),
-            Stage::Closing { until, .. } => Some(until),
+            Stage::Closing { reason, until, .. } if held.is_early(reason, now) => Some(until),
+            Stage::Closing { until, silent, .. } => Some(until.min(silent)),
             Stage::Shutting { closed: true, .. } => None,
             Stage::Shutting { until, .. } => Some(until),
         }
@@ -274,11 +305,28 @@ impl Holder {
             let until = after(now, CLOSING);
             held.stage = match held.stage {
                 stage @ Stage::Shutting { .. } => stage,
-                Stage::Open => Stage::Closing { reason, until },
-                Stage::Closing { until: before, .. } => Stage::Closing {
-                    reason,
-                    until: before.min(until),
-                },
+                Stage::Open => closing(reason, until, now),
+                Stage::Closing {
+                    reason: before_reason,
+                    until: before,
+                    silent,
+                } => {
+                    let early = held.is_early(before_reason, now);
+                    let chosen = if early || reason.weight() > before_reason.weight() {
+                        reason
+                    } else {
+                        before_reason
+                    };
+                    Stage::Closing {
+                        reason: chosen,
+                        until: before.min(until),
+                        silent: if early {
+                            after(now, SILENT)
+                        } else {
+                            silent.min(after(now, SILENT))
+                        },
+                    }
+                }
             };
         }
         self.look(now);
@@ -294,6 +342,17 @@ impl Holder {
             }
         }
         self.look(now);
+    }
+
+    /// keeperd is still saving or ending something. Said in a closing, it is
+    /// waited for a little longer, and never past the closing's own end.
+    pub fn at_work(&mut self, now: BootNs) {
+        self.look(now);
+        if let Some(held) = &mut self.held {
+            if let Stage::Closing { silent, .. } = &mut held.stage {
+                *silent = after(now, SILENT);
+            }
+        }
     }
 
     /// keeperd saved what was typed and has nothing under way. Ahead of the

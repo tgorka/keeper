@@ -23,6 +23,8 @@ symlinkJoin {
 
   # keeper's lib/systemd/user is a link into its own store path, and its
   # keeperd unit names its own keeperd: here both are this package's.
+  # keeper-key.service stays keeper's own and starts the program itself: the
+  # keeper of the key has nothing to do with the companion.
   postBuild = ''
     for program in keeper keeperd; do
       wrapProgram $out/bin/$program \
@@ -35,11 +37,6 @@ symlinkJoin {
     ln -s ../../share/systemd/user $out/lib/systemd/user
     substitute ${keeper}/${keeper.passthru.keeperdUnit} $units/keeperd.service \
       --replace-fail "ExecStart=${keeper}/bin/keeperd" "ExecStart=$out/bin/keeperd"
-    if [ -e $units/keeper-key.service ]; then
-      rm $units/keeper-key.service
-      substitute ${keeper}/lib/systemd/user/keeper-key.service $units/keeper-key.service \
-        --replace-fail "ExecStart=${keeper}/bin/keeperd" "ExecStart=$out/bin/keeperd"
-    fi
     ln -s ${companion}/lib/systemd/user/keeper-companion.service $units/keeper-companion.service
   '';
 

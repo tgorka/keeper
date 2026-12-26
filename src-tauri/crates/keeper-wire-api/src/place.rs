@@ -180,21 +180,27 @@ fn prepare_wire_dir_for(data_dir: &Path, file: &str) -> Result<PathBuf, PlaceErr
     let socket = data_dir.join(WIRE_DIR).join(file);
     check_path_len(&socket)?;
     let dir = data_dir.join(WIRE_DIR);
+    if checked_dir(&dir)?.is_none() {
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            // Another process of keeper's (e.g. keeperd and keeper-key) may
+            // create `wire/` at the same moment; verify what stands there below.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io(&dir)(error)),
+        }
+    }
     match checked_dir(&dir)? {
+        Some(meta) if meta.mode() & 0o777 != 0o700 => {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(io(&dir))?;
+        }
+        Some(_) => return Ok(socket),
         None => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(io(&dir))?;
-            // The umask can only narrow 0700; set it exactly all the same.
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(io(&dir))?;
+            return Err(PlaceError::DirUnsafe {
+                path: dir,
+                reason: "disappeared",
+            })
         }
-        Some(meta) if meta.mode() & 0o077 != 0 => {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(io(&dir))?;
-        }
-        Some(_) => {}
     }
     match checked_dir(&dir)? {
         Some(meta) if meta.mode() & 0o077 == 0 => Ok(socket),

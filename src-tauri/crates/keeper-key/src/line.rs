@@ -11,6 +11,9 @@
 //! unasked, at the beginning and at every change.
 //!
 //! Whatever may hold a key is read into and written from memory that is wiped.
+//! Between the two it lies in the kernel's buffer of the socket, which is freed
+//! and not wiped. That is accepted, as what the HMAC leaves on the stack is
+//! (vault format 81): no program of the user can read the kernel's memory.
 
 use std::io;
 use std::ops::RangeInclusive;
@@ -21,7 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::holder::{Reason, Refusal, State};
 
-/// The lines this build speaks.
+/// The lines this build speaks. A new one comes beside the old ones: a holder
+/// with the key that shares no line with a new keeperd is replaced only at the
+/// next full lock, and until then nobody could open keeper.
 pub(crate) const LINES: RangeInclusive<u16> = 1..=1;
 const MAGIC: &[u8; 4] = b"KKEY";
 /// The longest body: a store's name is at most 4,096 bytes.
@@ -56,6 +61,8 @@ pub(crate) enum Ask {
     Answered,
     /// keeperd: lock everything.
     Lock(Reason),
+    /// keeperd: it is still saving or ending something.
+    AtWork,
     /// keeperd: nothing typed or under way is left.
     Settled,
     /// keeperd: every store is closed.
@@ -206,6 +213,7 @@ const LOCK: u8 = 3;
 const SETTLED: u8 = 4;
 const CLOSED: u8 = 5;
 const OPEN: u8 = 6;
+const AT_WORK: u8 = 7;
 
 const STATE: u8 = 16;
 const KEY_IS: u8 = 17;
@@ -276,6 +284,7 @@ impl Ask {
             Self::Key(name) => name_frame(name),
             Self::Answered => frame(ANSWERED, &[]),
             Self::Lock(reason) => frame(LOCK, &[&[reason_byte(*reason)]]),
+            Self::AtWork => frame(AT_WORK, &[]),
             Self::Settled => frame(SETTLED, &[]),
             Self::Closed => frame(CLOSED, &[]),
             Self::Open(root) => frame(OPEN, &[root.expose()]),
@@ -293,6 +302,7 @@ impl Ask {
                 Ok(reason @ (Reason::ByHand | Reason::CutOff)) => Some(Self::Lock(reason)),
                 _ => None,
             },
+            (AT_WORK, []) => Some(Self::AtWork),
             (SETTLED, []) => Some(Self::Settled),
             (CLOSED, []) => Some(Self::Closed),
             (OPEN, root) => {

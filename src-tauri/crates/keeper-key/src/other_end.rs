@@ -19,9 +19,13 @@ use crate::holder::{Reason, Refusal, State};
 use crate::line::{self, garbled, Answer, Ask, Hello, Role, Told};
 use crate::system::{Peer, System, HOLDER};
 
-/// How long the holder may take to say who it is: longer than it takes to find
-/// out who asks.
-const HELLO: Duration = Duration::from_secs(20);
+/// How often to say [`Line::at_work`]: two of the words may get lost in a busy
+/// moment before the third is missed.
+pub const AT_WORK_EVERY: Duration = Duration::from_secs(20);
+/// How long to drain already-buffered frames from the socket after the holder's
+/// process exits or the write half breaks, so a final `State::Locked` is not
+/// lost to a race with `pidfd` or `EPIPE`.
+const DRAIN: Duration = Duration::from_millis(500);
 
 /// Why the line did not do what it was asked.
 #[derive(Debug, thiserror::Error)]
@@ -75,9 +79,7 @@ async fn reach(stream: &UnixStream, system: &System) -> Result<Peer, LineError> 
 async fn greet(stream: &mut UnixStream, role: Role, build: &str) -> Result<(), LineError> {
     let ours = Hello::new(role, build);
     stream.write_all(&ours.frame()).await?;
-    let theirs = timeout(HELLO, Hello::read(stream))
-        .await
-        .map_err(io::Error::from)??;
+    let theirs = Hello::read(stream).await?;
     if theirs.role != Role::Holder {
         return Err(LineError::Stranger);
     }
@@ -85,6 +87,18 @@ async fn greet(stream: &mut UnixStream, role: Role, build: &str) -> Result<(), L
     common.map(|_| ()).ok_or(LineError::OtherVersion {
         build: theirs.build,
     })
+}
+
+/// Does what a line begins with, while the holder is there and not for ever.
+async fn begins<T>(
+    holder: &Peer,
+    system: &System,
+    begin: impl Future<Output = Result<T, LineError>>,
+) -> Result<T, LineError> {
+    tokio::select! {
+        begun = timeout(system.pace.hello, begin) => begun.map_err(io::Error::from)?,
+        () = holder.ends() => Err(LineError::Ended),
+    }
 }
 
 type Question = (Ask, oneshot::Sender<Answer>);
@@ -116,20 +130,37 @@ impl Line {
     ) -> Result<Self, LineError> {
         let mut stream = UnixStream::connect(socket).await?;
         let holder = reach(&stream, &system).await?;
-        greet(&mut stream, Role::Keeperd, build).await?;
-        let (mut read, write) = stream.into_split();
-        // It tells what stands first of all, unasked.
-        let Some(Told::State(state)) = next(&mut read).await? else {
-            return Err(LineError::Ended);
+        let begin = async {
+            greet(&mut stream, Role::Keeperd, build).await?;
+            let (mut read, write) = stream.into_split();
+            // It tells what stands first of all, unasked.
+            match next(&mut read).await? {
+                Some(Told::State(state)) => Ok((read, write, state)),
+                _ => Err(LineError::Ended),
+            }
         };
+        let (read, write, state) = begins(&holder, &system, begin).await?;
         let (say, seen) = watch::channel(Seen::State(state));
         let (asks, asked) = mpsc::channel(1);
         let speaking = tokio::spawn(async move {
             let (answered, answers) = mpsc::channel(1);
-            let ended = tokio::select! {
-                () = holder.ends() => Ok(()),
-                ended = hears(read, &say, answered) => ended,
-                ended = speaks(write, asked, answers) => ended,
+            let hearing = hears(read, &say, answered);
+            tokio::pin!(hearing);
+            let (ended, drain) = tokio::select! {
+                () = holder.ends() => (Ok(()), true),
+                ended = &mut hearing => (ended, false),
+                ended = speaks(write, asked, answers) => (ended, true),
+            };
+            // The holder may have written `State::Locked` right before exiting:
+            // finish reading whatever is already buffered without cancelling
+            // `hearing` mid-frame.
+            let ended = if drain {
+                match timeout(DRAIN, &mut hearing).await {
+                    Ok(drained) => ended.and(drained),
+                    Err(_) => ended,
+                }
+            } else {
+                ended
             };
             if let Err(error) = ended {
                 tracing::warn!(%error, "the line to the keeper of the key broke");
@@ -227,6 +258,13 @@ impl Line {
         self.say(Ask::Lock(Reason::CutOff)).await
     }
 
+    /// While closing: something is still being saved or ended. Say it every
+    /// [`AT_WORK_EVERY`]: a minute of silence ends the closing, except ahead of
+    /// the long limit.
+    pub async fn at_work(&self) -> Result<(), LineError> {
+        self.say(Ask::AtWork).await
+    }
+
     /// While closing: what was typed is saved, and nothing is under way.
     pub async fn settled(&self) -> Result<(), LineError> {
         self.say(Ask::Settled).await
@@ -259,8 +297,13 @@ async fn hears(
             Told::State(state) => {
                 say.send_replace(Seen::State(state));
             }
-            // An answer that nobody asked for.
-            Told::Answer(answer) => answered.try_send(answer).map_err(|_| garbled())?,
+            // An answer that nobody asked for (`Full`). While draining after
+            // `speaks` ended (`Closed`), skip answers so a trailing State is
+            // still read.
+            Told::Answer(answer) => match answered.try_send(answer) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => return Err(garbled()),
+            },
         }
     }
     Ok(())
@@ -296,6 +339,8 @@ pub fn lend(socket: &Path) -> io::Result<StdStream> {
 /// here to the holder, and keeperd, which lent the connection, never has it.
 pub struct Handing {
     stream: UnixStream,
+    holder: Peer,
+    wait: Duration,
 }
 
 impl Handing {
@@ -312,21 +357,32 @@ impl Handing {
     ) -> Result<Self, LineError> {
         lent.set_nonblocking(true)?;
         let mut stream = UnixStream::from_std(lent)?;
-        reach(&stream, &system).await?;
-        greet(&mut stream, Role::Handing, build).await?;
-        Ok(Self { stream })
+        let holder = reach(&stream, &system).await?;
+        begins(&holder, &system, greet(&mut stream, Role::Handing, build)).await?;
+        let wait = system.pace.hello.saturating_add(system.pace.patience);
+        Ok(Self {
+            stream,
+            holder,
+            wait,
+        })
     }
 
     /// Gives the root of the vault that the person opened
     /// ([`keeper_vault::Vault::hand_over`]). Everything is open when it is `Ok`.
     pub async fn give(&mut self, root: RootInHand) -> Result<(), LineError> {
-        self.stream.write_all(&Ask::Open(root).frame()).await?;
-        let told = line::read(&mut self.stream).await?;
-        let (kind, body) = told.ok_or(LineError::Ended)?;
-        match Told::read(kind, body)? {
-            Told::Answer(Answer::Done) => Ok(()),
-            Told::Answer(Answer::Refused(refusal)) => Err(refusal.into()),
-            _ => Err(garbled().into()),
+        let give = async {
+            self.stream.write_all(&Ask::Open(root).frame()).await?;
+            let told = line::read(&mut self.stream).await?;
+            let (kind, body) = told.ok_or(LineError::Ended)?;
+            match Told::read(kind, body)? {
+                Told::Answer(Answer::Done) => Ok(()),
+                Told::Answer(Answer::Refused(refusal)) => Err(refusal.into()),
+                _ => Err(garbled().into()),
+            }
+        };
+        tokio::select! {
+            answered = timeout(self.wait, give) => answered.map_err(io::Error::from)?,
+            () = self.holder.ends() => Err(LineError::Ended),
         }
     }
 }

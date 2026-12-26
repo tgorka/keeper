@@ -270,12 +270,16 @@ package.
   counts sleep; by hand; at a cut-off; and when the login session is gone or closing, also where
   the user lingers. logind may be silent for a minute, in an update for example. Without a login
   session no key is taken.
+- **Before it wipes the key** it lets keeperd save and close: at most ten minutes, and only while
+  keeperd says that it is still at work. After a minute of silence it stops waiting for the saving,
+  after another minute for the stores. With keeperd gone it waits for nothing.
 - **It is not restarted after a death** (`Restart=no`): the key is gone then, and a person brings it
   back. After a full lock it ends with `75` and systemd starts what is installed by then, with a
   memory in which no key ever was. That is how a newer one takes over, and one without a key makes
   room at once.
 - It leaves no core file, no other program of the user can look into it, and none of it goes to a
-  swap disk (`MemorySwapMax=0`). Hibernation writes all memory to the disk: that disk has to be
+  swap disk (`MemorySwapMax=0`). On its way over the line a key lies in the kernel's buffer of
+  the socket, which is freed and not wiped; no program of the user can read that. Hibernation writes all memory to the disk: that disk has to be
   encrypted.
 
 `nix/tests/key-keeper.nix` tries all of this on a machine of its own.

@@ -155,7 +155,8 @@ fn what_undoes_a_closing() {
         holder.lock(reason, at(now));
         let expected = closing(reason, now + 10 * MINUTE);
         assert_eq!(holder.state(at(now)), expected);
-        assert_eq!(holder.wake_at(at(now)), Some(at(now + 10 * MINUTE)));
+        // keeperd may be silent for a minute of it.
+        assert_eq!(holder.wake_at(at(now)), Some(at(now + MINUTE)));
         assert_eq!(holder.answered(at(now + 1)), Err(Refusal::NeedsKey));
         assert_eq!(holder.state(at(now + 1)), expected);
         let root = device.unlock().hand_over();
@@ -170,11 +171,58 @@ fn what_undoes_a_closing() {
 #[test]
 fn a_lock_in_a_closing_needs_the_key_from_then_on() {
     let (_, mut holder) = open();
-    let now = DEADLINE - MINUTE;
-    holder.look(at(now));
+    // Five minutes into an early closing: a real lock takes over without
+    // shutting at once, and keeps the deadline as the outer bound.
+    let now = DEADLINE - 5 * MINUTE;
+    holder.look(at(DEADLINE - 10 * MINUTE));
     holder.lock(Reason::ByHand, at(now));
     assert_eq!(holder.state(at(now)), closing(Reason::ByHand, DEADLINE));
+    assert_eq!(holder.wake_at(at(now)), Some(at(now + MINUTE)));
     assert_eq!(holder.answered(at(now)), Err(Refusal::NeedsKey));
+
+    // A second lock while keeperd is already silent does not give it another minute.
+    let (_, mut holder) = open();
+    let start = START + HOUR;
+    holder.lock(Reason::Logout, at(start));
+    holder.lock(Reason::CutOff, at(start + 50 * SECOND));
+    assert_eq!(
+        holder.state(at(start + 50 * SECOND)),
+        closing(Reason::CutOff, start + 10 * MINUTE)
+    );
+    assert_eq!(
+        holder.wake_at(at(start + 50 * SECOND)),
+        Some(at(start + MINUTE))
+    );
+    assert_eq!(
+        state_at(&mut holder, start + MINUTE),
+        State::Shutting {
+            reason: Reason::CutOff
+        }
+    );
+}
+
+/// M2: a weaker lock never downgrades a stronger closing reason, while a
+/// stronger one upgrades it (`CutOff > Logout > ByHand > Deadline`).
+#[test]
+fn a_weaker_lock_does_not_overwrite_a_stronger_reason() {
+    let now = START + HOUR;
+    for (first, second, expected) in [
+        (Reason::CutOff, Reason::ByHand, Reason::CutOff),
+        (Reason::CutOff, Reason::Logout, Reason::CutOff),
+        (Reason::Logout, Reason::ByHand, Reason::Logout),
+        (Reason::ByHand, Reason::Logout, Reason::Logout),
+        (Reason::Logout, Reason::CutOff, Reason::CutOff),
+        (Reason::ByHand, Reason::Deadline, Reason::ByHand),
+    ] {
+        let (_, mut holder) = open();
+        holder.lock(first, at(now));
+        holder.lock(second, at(now + 10 * SECOND));
+        assert_eq!(
+            holder.state(at(now + 10 * SECOND)),
+            closing(expected, now + 10 * MINUTE),
+            "{first:?} then {second:?}"
+        );
+    }
 }
 
 #[test]
@@ -210,19 +258,84 @@ fn shutting_is_undone_by_nothing_and_the_key_goes_last() {
     );
 }
 
+/// Whatever the reason: a minute to say something, and a minute to close.
 #[test]
 fn a_keeperd_that_does_not_answer_holds_nothing_up() {
+    for reason in [Reason::ByHand, Reason::CutOff, Reason::Logout] {
+        let (_, mut holder) = open();
+        let now = START + HOUR;
+        holder.lock(reason, at(now));
+        let shuts = now + MINUTE;
+        let expected = closing(reason, now + 10 * MINUTE);
+        assert_eq!(state_at(&mut holder, shuts - 1), expected);
+        assert_eq!(state_at(&mut holder, shuts), State::Shutting { reason });
+        assert_eq!(holder.wake_at(at(shuts)), Some(at(shuts + MINUTE)));
+        holder.look(at(shuts + MINUTE - 1));
+        assert_eq!(holder.may_wipe(), None);
+        holder.look(at(shuts + MINUTE));
+        assert_eq!(holder.may_wipe(), Some(reason));
+    }
+}
+
+/// While keeperd says that it is at work it is waited for, and not for ever.
+#[test]
+fn a_keeperd_at_work_has_ten_minutes() {
+    let reason = Reason::Logout;
     let (_, mut holder) = open();
     let now = START + HOUR;
-    holder.lock(Reason::CutOff, at(now));
-    let shuts = now + 10 * MINUTE;
-    let reason = Reason::CutOff;
-    assert_eq!(state_at(&mut holder, shuts), State::Shutting { reason });
-    assert_eq!(holder.wake_at(at(shuts)), Some(at(shuts + MINUTE)));
-    holder.look(at(shuts + MINUTE - 1));
-    assert_eq!(holder.may_wipe(), None);
-    holder.look(at(shuts + MINUTE));
-    assert_eq!(holder.may_wipe(), Some(reason));
+    holder.lock(reason, at(now));
+    let ends = now + 10 * MINUTE;
+    let mut said = now;
+    while said < ends {
+        holder.at_work(at(said));
+        assert_eq!(holder.state(at(said)), closing(reason, ends));
+        assert_eq!(holder.wake_at(at(said)), Some(at(ends.min(said + MINUTE))));
+        said += MINUTE - 1;
+    }
+    assert_eq!(state_at(&mut holder, ends - 1), closing(reason, ends));
+    holder.at_work(at(ends));
+    assert_eq!(holder.state(at(ends)), State::Shutting { reason });
+
+    // It falls silent in the middle. What else it asks for is no such word.
+    let (_, mut holder) = open();
+    holder.lock(reason, at(now));
+    holder.at_work(at(now + 50 * SECOND));
+    let silent = now + 50 * SECOND + MINUTE;
+    let asked = holder.key(&KeyName::Database, at(silent - 1));
+    assert!(asked.is_ok());
+    assert_eq!(state_at(&mut holder, silent), State::Shutting { reason });
+}
+
+/// Ahead of the long limit silence means nothing, and after it the word gives
+/// no more time.
+#[test]
+fn being_at_work_does_not_move_the_long_limit() {
+    let begins = DEADLINE - 10 * MINUTE;
+    let (_, mut holder) = open();
+    let expected = closing(Reason::Deadline, DEADLINE);
+    assert_eq!(state_at(&mut holder, begins), expected);
+    assert_eq!(state_at(&mut holder, DEADLINE - 1), expected);
+    holder.at_work(at(DEADLINE - 1));
+    let reason = Reason::Deadline;
+    assert_eq!(state_at(&mut holder, DEADLINE), State::Shutting { reason });
+
+    let late = DEADLINE + HOUR;
+    let (_, mut holder) = open();
+    holder.look(at(late));
+    holder.at_work(at(late + 30 * SECOND));
+    let expected = closing(reason, late + MINUTE);
+    assert_eq!(holder.state(at(late + 30 * SECOND)), expected);
+    assert_eq!(
+        state_at(&mut holder, late + MINUTE),
+        State::Shutting { reason }
+    );
+
+    // Said while nothing closes, it is no word for later.
+    let (_, mut holder) = open();
+    let now = START + HOUR;
+    holder.at_work(at(now));
+    let deadline = at(DEADLINE);
+    assert_eq!(holder.state(at(now)), State::Open { deadline });
 }
 
 /// keeperd is away while it is installed anew: the key and the limit stay. When

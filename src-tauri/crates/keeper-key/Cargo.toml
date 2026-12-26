@@ -13,6 +13,8 @@ workspace = true
 # Linux alone: elsewhere the holder of `keeper.lock` keeps the key (AD-11), and
 # this crate is empty and links nothing.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Stream trait for zbus's signal stream (already in the lock via zbus).
+futures-core = { workspace = true }
 # Where envelope and latch lie.
 keeper-paths = { path = "../keeper-paths" }
 # The key itself.

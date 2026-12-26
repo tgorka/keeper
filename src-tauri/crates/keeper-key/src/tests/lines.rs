@@ -51,6 +51,7 @@ async fn what_keeperd_asks_arrives_as_it_was_meant() {
         assert!(matches!(read, Some(Ask::Lock(said)) if said == reason));
     }
     assert!(matches!(asked(&Ask::Answered).await, Some(Ask::Answered)));
+    assert!(matches!(asked(&Ask::AtWork).await, Some(Ask::AtWork)));
     assert!(matches!(asked(&Ask::Settled).await, Some(Ask::Settled)));
     assert!(matches!(asked(&Ask::Closed).await, Some(Ask::Closed)));
     let root = RootInHand::take(&mut [7; 32]);
@@ -122,7 +123,7 @@ async fn what_stands_and_what_is_answered_arrives_as_it_was_meant() {
 /// Bytes nobody sends: refused or the end of the line, never a guess.
 #[tokio::test]
 async fn what_nobody_says_is_not_understood() {
-    let frames: [(u8, &[u8]); 12] = [
+    let frames: [(u8, &[u8]); 13] = [
         (1, &[]),
         (1, &[1, 0]),
         (1, &[2]),
@@ -134,7 +135,8 @@ async fn what_nobody_says_is_not_understood() {
         (3, &[9]),
         (6, &[0; 31]),
         (6, &[0; 33]),
-        (7, &[]),
+        (7, &[0]),
+        (8, &[]),
     ];
     for (kind, body) in frames {
         let read = Ask::read(kind, Frame::new(body.to_vec()));

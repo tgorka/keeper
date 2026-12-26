@@ -5045,6 +5045,7 @@ dependencies = [
 name = "keeper-key"
 version = "0.14.4"
 dependencies = [
+ "futures-core",
  "keeper-paths",
  "keeper-vault",
  "nix 0.31.3",

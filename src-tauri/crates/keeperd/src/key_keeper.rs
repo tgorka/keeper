@@ -8,7 +8,7 @@
 //! Nothing starts it yet, and keeperd does not ask it for anything.
 //!
 //! Exit codes: `0` it was stopped; `75` everything was locked and the key is
-//! wiped, or a newer keeper was installed while it had none: the unit starts
+//! wiped, or keeperd was of another build while it had none: the unit starts
 //! what is installed now (`RestartForceExitStatus=75`); `1`, `2` and `3` as
 //! keeperd's own. After those the unit does not start it again.
 
@@ -49,6 +49,13 @@ fn data_dir(mut rest: impl Iterator<Item = std::ffi::OsString>) -> Result<PathBu
         tracing::error!("this platform names no data directory; pass --data-dir");
         EXIT_FAILURE
     })
+}
+
+/// The unit's own folder (`RuntimeDirectory=`): systemd names it, and several
+/// would stand with colons between them. None where nobody made one.
+fn runtime_dir(named: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let first = std::env::split_paths(&named?).next()?;
+    first.is_absolute().then_some(first)
 }
 
 pub(super) fn run() -> u8 {
@@ -104,7 +111,6 @@ async fn keep(data_dir: PathBuf, notifier: Option<crate::notify::Notifier>) -> u
             notifier.notify(state);
         }
     };
-    tell("READY=1");
     let (streams, connected) = mpsc::channel(1);
     let accepts = async {
         loop {
@@ -124,7 +130,9 @@ async fn keep(data_dir: PathBuf, notifier: Option<crate::notify::Notifier>) -> u
     let place = Place {
         data_dir: data_dir.clone(),
         build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
+        runtime_dir: runtime_dir(std::env::var_os("RUNTIME_DIRECTORY")),
     };
+    let mut ready = false;
     let status = |state: &State| {
         let said = match state {
             State::Locked => "locked",
@@ -132,7 +140,12 @@ async fn keep(data_dir: PathBuf, notifier: Option<crate::notify::Notifier>) -> u
             State::Closing { .. } => "closing",
             State::Shutting { .. } => "shutting",
         };
-        tell(&format!("STATUS={said}"));
+        if !ready {
+            ready = true;
+            tell(&format!("READY=1\nSTATUS={said}"));
+        } else {
+            tell(&format!("STATUS={said}"));
+        }
     };
     let ended = tokio::select! {
         ended = keeper_key::keep(place, connected, stop, status) => ended,
@@ -175,6 +188,10 @@ mod tests {
             "X-RestartIfChanged=false",
             "X-StopIfChanged=false",
             "X-SwitchMethod=keep-old",
+            // What it renewed itself for is known to the one that follows.
+            "RuntimeDirectory=keeper-key",
+            "RuntimeDirectoryMode=0700",
+            "RuntimeDirectoryPreserve=restart",
             // The key reaches no disk.
             "LimitCORE=0",
             "MemorySwapMax=0",
@@ -198,6 +215,20 @@ mod tests {
                 .any(|line| line.starts_with(word) && line.contains("keeper-key"));
             assert!(!named, "{word}");
         }
+    }
+
+    #[test]
+    fn the_runtime_folder_is_the_one_systemd_names() {
+        let named = |text: &str| runtime_dir(Some(text.into()));
+        assert_eq!(
+            named("/run/user/1/keeper-key"),
+            Some("/run/user/1/keeper-key".into())
+        );
+        assert_eq!(named("/run/a:/run/b"), Some("/run/a".into()));
+        assert_eq!(
+            [runtime_dir(None), named(""), named("here")],
+            [None, None, None]
+        );
     }
 
     #[test]

@@ -1,23 +1,28 @@
 //! What is asked of the system: which process is a unit's main one, in
-//! which login session the person sits, and whether this program is still the
-//! one that is installed. systemd and logind answer, over D-Bus.
+//! which login session the person sits, and what would be started as the holder
+//! now. systemd and logind answer, over D-Bus.
 //!
-//! A question makes its own connection, and the one that is asked for days makes
-//! a new one after every silence: a restart of a bus is only an answer that
-//! comes late.
+//! One cached connection per bus is reused across questions (so retries do not
+//! spawn extra D-Bus executor threads) and dropped on any failure so a restart
+//! of a bus reconnects transparently.
 
+use std::future::{poll_fn, Future};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures_core::Stream as _;
 use nix::sys::socket::{getsockopt, sockopt};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 use tokio::time::{sleep, Instant};
+use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::Connection;
+use zbus::{Connection, MatchRule, MessageStream};
 
 use crate::watched::watched;
 
@@ -49,6 +54,9 @@ pub(crate) struct Pace {
     /// How long logind may be silent, in a restart for example, before the
     /// session counts as gone.
     pub silence: Duration,
+    /// How long the holder may take to say hello and what stands: longer than it
+    /// takes to find out who asks.
+    pub hello: Duration,
 }
 
 impl Default for Pace {
@@ -57,6 +65,34 @@ impl Default for Pace {
             patience: Duration::from_secs(10),
             look: Duration::from_secs(10),
             silence: Duration::from_secs(60),
+            hello: Duration::from_secs(20),
+        }
+    }
+}
+
+/// One reused D-Bus connection, forgotten on failure so bus restarts reconnect.
+#[derive(Clone, Default)]
+struct Cached(Arc<Mutex<(u64, Option<Connection>)>>);
+
+impl Cached {
+    async fn get(
+        &self,
+        connect: impl Future<Output = zbus::Result<Connection>>,
+    ) -> zbus::Result<(u64, Connection)> {
+        let mut slot = self.0.lock().await;
+        if let Some(conn) = &slot.1 {
+            return Ok((slot.0, conn.clone()));
+        }
+        let conn = in_time(connect).await?;
+        slot.0 = slot.0.wrapping_add(1);
+        slot.1 = Some(conn.clone());
+        Ok((slot.0, conn))
+    }
+
+    async fn forget(&self, generation: u64) {
+        let mut slot = self.0.lock().await;
+        if slot.0 == generation {
+            slot.1 = None;
         }
     }
 }
@@ -67,6 +103,21 @@ pub(crate) struct System {
     pub user_bus: Option<String>,
     pub system_bus: Option<String>,
     pub pace: Pace,
+    user_conn: Cached,
+    system_conn: Cached,
+}
+
+impl System {
+    #[cfg(test)]
+    pub(crate) fn on_bus(address: String, pace: Pace) -> Self {
+        Self {
+            user_bus: Some(address.clone()),
+            system_bus: Some(address),
+            pace,
+            user_conn: Cached::default(),
+            system_conn: Cached::default(),
+        }
+    }
 }
 
 /// A login session, by logind's name of it.
@@ -77,7 +128,7 @@ pub(crate) struct Session {
 
 /// Whether a session still stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Standing {
+pub(crate) enum Standing {
     There,
     /// Gone, or closing: one program that is left over would keep it in that
     /// state for ever.
@@ -125,7 +176,7 @@ async fn property<T: TryFrom<OwnedValue, Error = zbus::zvariant::Error>>(
         .try_into()?)
 }
 
-/// logind has no such session or user. Any other error says nothing about it.
+/// logind has no such session. Any other error says nothing about it.
 fn is_unknown(error: &zbus::Error) -> bool {
     let zbus::Error::MethodError(name, _, _) = error else {
         return false;
@@ -136,8 +187,16 @@ fn is_unknown(error: &zbus::Error) -> bool {
     )
 }
 
+/// logind has no user record at all (nobody logged in and not lingering).
+fn is_no_user(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.login1.NoSuchUser"
+    )
+}
+
 impl System {
-    async fn user(&self) -> zbus::Result<Connection> {
+    async fn connect_user(&self) -> zbus::Result<Connection> {
         match &self.user_bus {
             Some(address) => {
                 zbus::connection::Builder::address(address.as_str())?
@@ -148,7 +207,7 @@ impl System {
         }
     }
 
-    async fn system(&self) -> zbus::Result<Connection> {
+    async fn connect_system(&self) -> zbus::Result<Connection> {
         match &self.system_bus {
             Some(address) => {
                 zbus::connection::Builder::address(address.as_str())?
@@ -157,6 +216,14 @@ impl System {
             }
             None => Connection::system().await,
         }
+    }
+
+    async fn user(&self) -> zbus::Result<(u64, Connection)> {
+        self.user_conn.get(self.connect_user()).await
+    }
+
+    async fn system(&self) -> zbus::Result<(u64, Connection)> {
+        self.system_conn.get(self.connect_system()).await
     }
 
     async fn unit(bus: &Connection, unit: &str) -> zbus::Result<OwnedObjectPath> {
@@ -174,12 +241,16 @@ impl System {
 
     /// The main process of one of the person's units; 0 while it has none.
     async fn main_process(&self, unit: &str) -> zbus::Result<u32> {
-        in_time(async {
-            let bus = self.user().await?;
+        let (generation, bus) = self.user().await?;
+        let asked = in_time(async {
             let unit = Self::unit(&bus, unit).await?;
             property(&bus, SYSTEMD, &unit, SERVICE, "MainPID").await
         })
-        .await
+        .await;
+        if asked.is_err() {
+            self.user_conn.forget(generation).await;
+        }
+        asked
     }
 
     /// The process at the other end of `stream`, if it is the main one of
@@ -209,42 +280,56 @@ impl System {
         Ok(peer.is_there()?.then_some(peer))
     }
 
-    /// Whether systemd would start another program than this one now, because a
-    /// newer keeper was installed. When nobody can tell, it would not.
-    pub async fn another_is_installed(&self) -> bool {
-        match in_time(self.starts_next()).await {
-            Ok(Some(next)) => match (which(&next), which("/proc/self/exe".as_ref())) {
-                (Ok(next), Ok(own)) => next != own,
-                _ => false,
-            },
-            Ok(None) => false,
-            Err(error) => {
-                tracing::debug!(%error, "systemd did not say what it would start");
-                false
+    /// What systemd would start as the holder now: the program its unit names
+    /// and which file that is. `None` where this process is not the main one of
+    /// that unit, for then nobody would start one, or where nobody can tell.
+    /// Retries for [`Pace::patience`] if the bus is restarting.
+    pub async fn starts_next(&self) -> Option<String> {
+        // The program, its arguments, and what became of it the last time.
+        type Exec = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+        let until = Instant::now() + self.pace.patience;
+        loop {
+            let asked = async {
+                let (generation, bus) = self.user().await?;
+                let answer = in_time(async {
+                    let unit = Self::unit(&bus, HOLDER).await?;
+                    let main: u32 = property(&bus, SYSTEMD, &unit, SERVICE, "MainPID").await?;
+                    if main == 0 {
+                        return Ok(Some(None));
+                    }
+                    if main != std::process::id() {
+                        return Ok(None);
+                    }
+                    let starts: Vec<Exec> =
+                        property(&bus, SYSTEMD, &unit, SERVICE, "ExecStart").await?;
+                    Ok(Some(starts.into_iter().next().map(|(program, ..)| program)))
+                })
+                .await;
+                if answer.is_err() {
+                    self.user_conn.forget(generation).await;
+                }
+                answer
+            };
+            match asked.await {
+                Ok(Some(Some(program))) => {
+                    return Some(match std::fs::metadata(&program) {
+                        Ok(file) => format!("{program} ({}:{})", file.dev(), file.ino()),
+                        Err(_) => program,
+                    });
+                }
+                Ok(Some(None)) if Instant::now() < until => sleep(ASK_AGAIN).await,
+                Ok(_) => return None,
+                Err(_) if Instant::now() < until => sleep(ASK_AGAIN).await,
+                Err(error) => {
+                    tracing::debug!(%error, "systemd did not say what it would start");
+                    return None;
+                }
             }
         }
     }
 
-    /// The program of the holder's own unit, as systemd knows it now.
-    async fn starts_next(&self) -> zbus::Result<Option<std::path::PathBuf>> {
-        // The program, its arguments, and what became of it the last time.
-        type Exec = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
-        let bus = self.user().await?;
-        let unit = Self::unit(&bus, HOLDER).await?;
-        let main: u32 = property(&bus, SYSTEMD, &unit, SERVICE, "MainPID").await?;
-        if main != std::process::id() {
-            // Started by hand, or by another unit: this one is not ours.
-            return Ok(None);
-        }
-        let starts: Vec<Exec> = property(&bus, SYSTEMD, &unit, SERVICE, "ExecStart").await?;
-        Ok(starts
-            .into_iter()
-            .next()
-            .map(|(program, ..)| program.into()))
-    }
-
     /// [`Self::session`], asked again for a while when logind is silent. `None`
-    /// when it did not say.
+    /// when it did not say or has no user/session.
     pub async fn session_in_time(&self) -> Option<Session> {
         let until = Instant::now() + self.pace.patience;
         loop {
@@ -262,10 +347,10 @@ impl System {
     /// The person's session: the graphical one where there is one, as logind
     /// elects it. `None` without a session, or when it is closing.
     async fn session(&self) -> zbus::Result<Option<Session>> {
-        in_time(async {
-            let bus = self.system().await?;
+        let (generation, bus) = self.system().await?;
+        let asked = in_time(async {
             let user = rustix::process::geteuid().as_raw();
-            let reply = bus
+            let reply = match bus
                 .call_method(
                     Some(LOGIND),
                     LOGIND_AT,
@@ -273,7 +358,12 @@ impl System {
                     "GetUser",
                     &(user),
                 )
-                .await?;
+                .await
+            {
+                Ok(reply) => reply,
+                Err(error) if is_no_user(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let user: OwnedObjectPath = reply.body().deserialize()?;
             let (id, path): (String, OwnedObjectPath) = property(
                 &bus,
@@ -290,48 +380,120 @@ impl System {
             let stands = Self::ask_session(&bus, &session).await?;
             Ok((stands == Standing::There).then_some(session))
         })
-        .await
+        .await;
+        if asked.is_err() {
+            self.system_conn.forget(generation).await;
+        }
+        asked
     }
 
-    /// Asks over `bus`, and lets go of it when nobody answered.
-    async fn stands(&self, bus: &mut Option<Connection>, session: &Session) -> Standing {
-        let known = bus.take();
-        let asked = async {
-            let bus = match known {
-                Some(bus) => bus,
-                None => self.system().await?,
-            };
-            let stands = Self::ask_session(&bus, session).await?;
-            Ok((bus, stands))
+    /// Immediate check of whether `session` still stands.
+    pub async fn session_stands(&self, session: &Session) -> Standing {
+        let Ok((generation, bus)) = self.system().await else {
+            return Standing::Unknown;
         };
-        match in_time(asked).await {
-            Ok((answered, stands)) => {
-                *bus = Some(answered);
-                stands
-            }
+        match in_time(Self::ask_session(&bus, session)).await {
+            Ok(stands) => stands,
             Err(error) => {
                 tracing::debug!(%error, "logind did not say how the session stands");
+                self.system_conn.forget(generation).await;
                 Standing::Unknown
             }
         }
     }
 
+    /// Subscribes to logind signals that tell of a session closing or vanishing.
+    async fn watch_signals(
+        bus: &Connection,
+        session: &Session,
+    ) -> Option<(MessageStream, MessageStream)> {
+        let props = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface("org.freedesktop.DBus.Properties")
+            .ok()?
+            .member("PropertiesChanged")
+            .ok()?
+            .path(session.path.as_ref())
+            .ok()?
+            .build();
+        let removed = MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(LOGIND_MANAGER)
+            .ok()?
+            .member("SessionRemoved")
+            .ok()?
+            .path(LOGIND_AT)
+            .ok()?
+            .build();
+        let props = in_time(MessageStream::for_match_rule(props, bus, Some(8)))
+            .await
+            .ok()?;
+        let removed = in_time(MessageStream::for_match_rule(removed, bus, Some(8)))
+            .await
+            .ok()?;
+        Some((props, removed))
+    }
+
     /// Waits until the session is gone or closing, or logind has been silent for
-    /// [`Pace::silence`] of waking time.
+    /// [`Pace::silence`] of waking time. Wakes immediately on logind's own
+    /// `PropertiesChanged` / `SessionRemoved` signals, with [`Pace::look`] as
+    /// the fallback poll.
     pub async fn session_ends(&self, session: &Session) {
         let mut heard = Instant::now();
-        let mut bus = None;
+        let mut signals: Option<(u64, MessageStream, MessageStream)> = None;
         loop {
-            match self.stands(&mut bus, session).await {
-                Standing::There => heard = Instant::now(),
-                Standing::Gone => return,
-                Standing::Unknown if heard.elapsed() >= self.pace.silence => {
-                    tracing::warn!("logind has been silent for too long");
-                    return;
+            let checked = match self.system().await {
+                Ok((generation, bus)) => match in_time(Self::ask_session(&bus, session)).await {
+                    Ok(stands) => Some((generation, bus, stands)),
+                    Err(error) => {
+                        tracing::debug!(%error, "logind did not say how the session stands");
+                        self.system_conn.forget(generation).await;
+                        None
+                    }
+                },
+                Err(error) => {
+                    tracing::debug!(%error, "the system bus did not answer");
+                    None
                 }
-                Standing::Unknown => {}
+            };
+            match checked {
+                Some((_, _, Standing::Gone)) => return,
+                Some((generation, bus, Standing::There)) => {
+                    heard = Instant::now();
+                    if !signals.as_ref().is_some_and(|(g, _, _)| *g == generation) {
+                        signals = Self::watch_signals(&bus, session)
+                            .await
+                            .map(|(props, removed)| (generation, props, removed));
+                        if signals.is_some() {
+                            // Re-check once after AddMatch is installed so a
+                            // signal emitted before it cannot be missed.
+                            continue;
+                        }
+                    }
+                }
+                Some((_, _, Standing::Unknown)) | None => {
+                    signals = None;
+                    if heard.elapsed() >= self.pace.silence {
+                        tracing::warn!("logind has been silent for too long");
+                        return;
+                    }
+                }
             }
-            sleep(self.pace.look).await;
+            match &mut signals {
+                Some((generation, props, removed)) => {
+                    let generation = *generation;
+                    let broken = tokio::select! {
+                        () = sleep(self.pace.look) => false,
+                        item = next_message(props) => matches!(item, None | Some(Err(_))),
+                        item = next_message(removed) => matches!(item, None | Some(Err(_))),
+                    };
+                    if broken {
+                        signals = None;
+                        self.system_conn.forget(generation).await;
+                    }
+                }
+                None => sleep(self.pace.look).await,
+            }
         }
     }
 
@@ -348,10 +510,8 @@ impl System {
     }
 }
 
-/// Which file a path leads to now.
-fn which(path: &Path) -> io::Result<(u64, u64)> {
-    let found = std::fs::metadata(path)?;
-    Ok((found.dev(), found.ino()))
+async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
 /// The process at the other end of a connection, as the kernel noted it when it

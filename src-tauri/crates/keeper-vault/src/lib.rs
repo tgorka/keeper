@@ -55,7 +55,7 @@ pub use envelope::{
 pub use error::{Bounds, FormatError, RandomFailed, Recovery, TextError, VaultError};
 pub use folder::Folder;
 pub use grant::{BootId, Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
-pub use hand::{KeyName, RootInHand, SingleKey};
+pub use hand::{KeyName, NoSuchKey, RootInHand, SingleKey};
 pub use keys::{CacheNameKey, DatabaseKey, FolderId, FolderPassword, JournalKey, SqlcipherSalt};
 pub use policy::{
     judge, BootNs, EnrolmentId, Limits, Policy, Question, Times, UtcMs, Verdict, Wish,

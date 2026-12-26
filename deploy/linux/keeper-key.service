@@ -11,6 +11,8 @@ Documentation=https://github.com/tgorka/keeper/blob/main/docs/linux.md
 StartLimitIntervalSec=0
 # An install restarts keeperd and never this: the key would be gone. After the
 # next full lock it is started anew by itself (RestartForceExitStatus).
+# X-StopOnRemoval=false is intentionally omitted: actually uninstalling keeper
+# should stop the unit cleanly and wipe the key.
 X-RestartIfChanged=false
 X-StopIfChanged=false
 X-SwitchMethod=keep-old
@@ -24,6 +26,11 @@ Restart=no
 # After a full lock it ends with 75, and what is installed now is started.
 RestartForceExitStatus=75
 SuccessExitStatus=75
+# Where one holder tells the next for which build it made room, so that it does
+# so once and not for ever. No key and nothing of keeper's data is in it.
+RuntimeDirectory=keeper-key
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 KillMode=mixed
 # keeperd closes its stores first: the program itself waits 30 s for that.
 TimeoutStopSec=45

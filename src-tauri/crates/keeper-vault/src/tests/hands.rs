@@ -4,8 +4,8 @@
 use super::disk::World;
 use super::{by_entry, entry, protected, protection, recovery, refused};
 use crate::{
-    Header, KeyName, LatchFound, Name, PersonKey, Platform, Purpose, Recovery, RootInHand,
-    SingleKey, Vault, VaultError,
+    Header, KeyName, LatchFound, Name, NoSuchKey, PersonKey, Platform, Purpose, Recovery,
+    RootInHand, SingleKey, Vault, VaultError,
 };
 
 /// As it comes in from a line.
@@ -156,6 +156,9 @@ fn a_single_key_is_of_its_own_kind_alone() {
         expected[at] = true;
         assert_eq!(kinds, expected, "{name:?}");
     }
+    // The pair's key stays with who keeps the root.
     let nameless = KeyName::SqlcipherSalt(String::new());
-    assert!(vault.single(&nameless).is_err());
+    for name in [nameless, KeyName::Sealing(Purpose::Pair)] {
+        assert_eq!(refused(vault.single(&name)), NoSuchKey, "{name:?}");
+    }
 }

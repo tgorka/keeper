@@ -11,22 +11,24 @@ use keeper_paths::protection::{envelope_folder, latch_folder, real};
 use keeper_vault::{BootNs, Dir, Folders, Platform, Protection, RootInHand, VaultError};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::timeout;
 
 use crate::clock::{Clock, Timer};
 use crate::holder::{Holder, Reason, Refusal, State};
 use crate::line::{self, Ask, Frame, Hello, Role, Tell};
-use crate::system::{Session, System, KEEPERD};
+use crate::renewal::Renewal;
+use crate::system::{Session, Standing, System, KEEPERD};
 
 /// The most connections at once. keeperd needs two.
 const MOST_LINES: usize = 8;
 /// The most frames that wait for a peer. One that does not listen loses its
 /// line, and nobody waits for it.
 const MOST_WAITING: usize = 16;
-/// How long a peer that was let in may take to say who it is.
-const HELLO: Duration = Duration::from_secs(10);
+/// How long a peer that was let in may take to say who it is. Longer than a
+/// client's worst-case admission wait plus unlock-window startup.
+const HELLO: Duration = Duration::from_secs(30);
 /// How long the last word may take to be read.
 const FAREWELL: Duration = Duration::from_secs(1);
 
@@ -34,6 +36,10 @@ const FAREWELL: Duration = Duration::from_secs(1);
 pub struct Place {
     pub data_dir: PathBuf,
     pub build: String,
+    /// The unit's runtime folder (`RuntimeDirectory=`), which is kept while
+    /// systemd starts the unit anew by itself. Without it this holder never
+    /// makes room for another build ahead of a full lock.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 /// Why [`keep`] ended. The key is wiped in either case.
@@ -41,7 +47,7 @@ pub struct Place {
 pub enum Ended {
     /// It was told to end.
     Stopped,
-    /// Everything locked, or a newer keeper was installed while there was no
+    /// Everything locked, or keeperd was of another build while there was no
     /// key: whatever is installed now is to be started, with a memory in which
     /// no key ever was.
     Renew,
@@ -75,8 +81,10 @@ pub(crate) async fn keep_on(
     report: impl FnMut(&State),
 ) -> Result<Ended, KeepError> {
     let (events, heard) = mpsc::channel(MOST_WAITING);
+    let (active_session, _) = watch::channel(None);
     let keeping = Keeping {
         timer: clock.timer()?,
+        renewal: Renewal::new(place.runtime_dir.clone()),
         place,
         system,
         clock,
@@ -84,6 +92,7 @@ pub(crate) async fn keep_on(
         told: State::Locked,
         keeperd: None,
         session: None,
+        active_session,
         sessions: 0,
         lines: JoinSet::new(),
         cuts: HashMap::new(),
@@ -112,8 +121,12 @@ enum Event {
     },
     /// The session with this number ended.
     SessionOver(u64),
-    /// Another program than this one would be started now.
-    AnotherIsInstalled,
+    /// keeperd said hello, whether or not there is a line in common.
+    Greets { build: String, understood: bool },
+    /// It is of another build, and systemd would start a holder anew.
+    AnotherBuild { finding: String },
+    /// keeperd closed its write half; let its queued answers flush before ending.
+    HalfClosed(Id),
 }
 
 /// keeperd's line.
@@ -140,9 +153,12 @@ struct Keeping {
     clock: Clock,
     timer: Timer,
     holder: Holder,
+    renewal: Renewal,
     told: State,
     keeperd: Option<Heard>,
     session: Option<Watched>,
+    /// Current bound session for immediate on-demand checks by connection tasks.
+    active_session: watch::Sender<Option<(u64, Session)>>,
     sessions: u64,
     lines: JoinSet<()>,
     cuts: HashMap<Id, AbortHandle>,
@@ -168,6 +184,7 @@ impl Keeping {
                 // The closed folder is closed here, before the key goes (2.2).
                 self.holder.wipe();
                 self.session = None;
+                self.active_session.send_replace(None);
             }
             self.tell(now, &mut report);
             if stopping && !self.holder.holds_key() {
@@ -255,6 +272,7 @@ impl Keeping {
             self.system.clone(),
             Hello::new(Role::Holder, &self.place.build),
             self.events.clone(),
+            self.active_session.subscribe(),
         );
         let cut = self.lines.spawn(async move {
             if let Err(error) = attending.await {
@@ -294,12 +312,24 @@ impl Keeping {
                     self.holder.lock(Reason::Logout, now);
                 }
             }
-            Event::AnotherIsInstalled => {
-                let free = !self.holder.holds_key();
-                if free {
-                    tracing::info!("a newer keeper is installed and takes over");
+            Event::Greets { build, understood } => self.greets(build, understood),
+            Event::AnotherBuild { finding } => {
+                let renews = !self.holder.holds_key() && self.renewal.is_due(&finding);
+                if renews {
+                    tracing::info!(finding, "another build of keeper takes over");
                 }
-                return free;
+                return renews;
+            }
+            Event::HalfClosed(id) => {
+                if self
+                    .keeperd
+                    .as_ref()
+                    .is_some_and(|keeperd| keeperd.id == id)
+                {
+                    tracing::info!("keeperd closed its side of the line");
+                    self.keeperd = None;
+                    self.holder.hears(false, now);
+                }
             }
         }
         false
@@ -316,14 +346,32 @@ impl Keeping {
         self.cut_keeperd();
         self.keeperd = Some(Heard { id, say });
         self.holder.hears(true, now);
-        if !self.holder.holds_key() {
-            let (system, events) = (self.system.clone(), self.events.clone());
-            tokio::spawn(async move {
-                if system.another_is_installed().await {
-                    let _ = events.send(Event::AnotherIsInstalled).await;
-                }
-            });
+    }
+
+    /// A keeperd of another build: with a key this holder stays until the next
+    /// full lock, and without one there is nothing to protect.
+    fn greets(&self, theirs: String, understood: bool) {
+        let ours = &self.place.build;
+        if theirs == *ours && understood {
+            return;
         }
+        if self.holder.holds_key() {
+            tracing::info!(
+                ours,
+                theirs,
+                understood,
+                "keeperd is of another build; the key stays here until the next full lock"
+            );
+            return;
+        }
+        let (system, events) = (self.system.clone(), self.events.clone());
+        let builds = format!("{ours} -> {theirs}");
+        tokio::spawn(async move {
+            if let Some(program) = system.starts_next().await {
+                let finding = format!("{builds}, {program}");
+                let _ = events.send(Event::AnotherBuild { finding }).await;
+            }
+        });
     }
 
     fn asked(&mut self, ask: Ask, now: BootNs) -> Tell {
@@ -338,6 +386,7 @@ impl Keeping {
                 }
             }
             Ask::Lock(reason) => self.holder.lock(reason, now),
+            Ask::AtWork => self.holder.at_work(now),
             Ask::Settled => self.holder.settled(now),
             Ask::Closed => self.holder.closed(now),
             // It comes with a session, or not at all.
@@ -351,6 +400,11 @@ impl Keeping {
     fn open(&mut self, root: RootInHand, session: Session, now: BootNs) -> Result<(), Refusal> {
         self.holder.look(now);
         if self.holder.holds_key() {
+            // The envelope is not read again: the vault that is held is the one
+            // that was opened. So whoever changes a way in or the policy on the
+            // disk while there is a key (stories 2.6 and 4.x) has to do it
+            // through this holder, or tell it. Else it goes on with the limits
+            // and the envelope of before.
             self.holder.given_again(&root, now)?;
         } else {
             let opened = self.protection().and_then(|mut it| it.take_over(root));
@@ -381,6 +435,8 @@ impl Keeping {
     fn watch(&mut self, session: Session) {
         self.sessions += 1;
         let number = self.sessions;
+        self.active_session
+            .send_replace(Some((number, session.clone())));
         let (system, events) = (self.system.clone(), self.events.clone());
         let watching = tokio::spawn(async move {
             system.session_ends(&session).await;
@@ -400,12 +456,28 @@ impl Keeping {
     }
 }
 
+/// Checks whether the currently bound login session still stands before
+/// serving `State::Open`, keys or presence updates.
+async fn check_session(
+    system: &System,
+    active: &watch::Receiver<Option<(u64, Session)>>,
+    events: &mpsc::Sender<Event>,
+) {
+    let bound = active.borrow().clone();
+    if let Some((number, session)) = bound {
+        if system.session_stands(&session).await == Standing::Gone {
+            let _ = events.send(Event::SessionOver(number)).await;
+        }
+    }
+}
+
 /// One connection, from the question who it is to its end.
 async fn attend(
     mut stream: UnixStream,
     system: System,
     hello: Hello,
     events: mpsc::Sender<Event>,
+    active_session: watch::Receiver<Option<(u64, Session)>>,
 ) -> io::Result<()> {
     let Some(peer) = system.admit(&stream, KEEPERD).await? else {
         return Ok(());
@@ -416,9 +488,21 @@ async fn attend(
         stream.write_all(&hello.frame()).await?;
         stream.into_split()
     };
-    if hello.common(&theirs).is_none() || theirs.role == Role::Holder {
+    let understood = hello.common(&theirs).is_some();
+    if theirs.role == Role::Keeperd {
+        // Before the line may end: a holder without a key makes room for one that
+        // speaks this keeperd's.
+        let build = theirs.build.clone();
+        let _ = events.send(Event::Greets { build, understood }).await;
+    }
+    if !understood || theirs.role == Role::Holder {
         tracing::warn!(lines = ?theirs.lines, build = %theirs.build, "no line in common");
         return Ok(());
+    }
+    if theirs.role == Role::Keeperd {
+        // Do not serve State::Open or keys in the window between logout and the
+        // next periodic logind poll.
+        check_session(&system, &active_session, &events).await;
     }
     tracing::info!(role = ?theirs.role, build = %theirs.build, "on the key's line");
     let (say, mut said) = mpsc::channel(MOST_WAITING);
@@ -432,10 +516,32 @@ async fn attend(
     };
     let _ = events.send(speaks).await;
     // A line lives as long as the process that made it, whoever holds its end.
+    let writing = writes(&mut write, &mut said);
+    tokio::pin!(writing);
     tokio::select! {
         () = peer.ends() => Ok(()),
-        done = writes(&mut write, &mut said) => done,
-        done = reads(read, theirs.role, &system, &events, answers) => done,
+        done = &mut writing => done,
+        done = reads(read, theirs.role, &system, &events, &active_session, answers) => {
+            drop(_kept);
+            match done {
+                Ok(()) => {
+                    // The peer half-closed (`SHUT_WR`): drop the channel sender
+                    // and flush any already-queued answers before returning.
+                    let notify = async {
+                        if theirs.role == Role::Keeperd {
+                            let _ = events.send(Event::HalfClosed(tokio::task::id())).await;
+                        }
+                        std::future::pending::<()>().await
+                    };
+                    tokio::select! {
+                        () = peer.ends() => Ok(()),
+                        () = notify => unreachable!(),
+                        written = timeout(FAREWELL, &mut writing) => written.unwrap_or(Ok(())),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
     }
 }
 
@@ -454,12 +560,16 @@ async fn reads(
     role: Role,
     system: &System,
     events: &mpsc::Sender<Event>,
+    active_session: &watch::Receiver<Option<(u64, Session)>>,
     say: mpsc::WeakSender<Frame>,
 ) -> io::Result<()> {
     while let Some((kind, body)) = line::read(&mut from).await? {
         let said = match (role, Ask::read(kind, body)) {
             (Role::Handing, Some(Ask::Open(root))) => opens(root, system, events).await,
             (Role::Keeperd, Some(ask)) => {
+                if matches!(ask, Ask::Key(_) | Ask::Answered) {
+                    check_session(system, active_session, events).await;
+                }
                 let (answer, said) = oneshot::channel();
                 let _ = events.send(Event::Asks { ask, answer }).await;
                 said.await.ok()

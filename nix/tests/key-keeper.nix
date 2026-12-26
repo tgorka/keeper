@@ -38,9 +38,20 @@ let
   data = "/home/alice/.local/share/dev.tgorka.keeper";
   entry = "/home/alice/entry";
 
+  # A wrapper script like makeWrapper's, starting the real keeperd.
+  wrapper = pkgs.writeShellScript "wrap-keeperd" ''
+    exec /home/alice/bin/keeperd "$@"
+  '';
+
   # The shipped unit, starting a program that can be installed anew.
   holderUnit = pkgs.writeText "keeper-key.service" (
     builtins.replaceStrings [ "/usr/bin/keeperd" ] [ "/home/alice/bin/keeperd" ] (
+      builtins.readFile ../../deploy/linux/keeper-key.service
+    )
+  );
+  # The same unit starting a wrapper script, as a package that wraps keeperd does.
+  wrappedHolderUnit = pkgs.writeText "keeper-key-wrapped.service" (
+    builtins.replaceStrings [ "/usr/bin/keeperd" ] [ "/home/alice/bin/wrap-keeperd" ] (
       builtins.readFile ../../deploy/linux/keeper-key.service
     )
   );
@@ -175,6 +186,16 @@ pkgs.testers.runNixOSTest {
         user(f"cp ${binaries}/bin/{program} /home/alice/bin/new")
         user(f"mv -f /home/alice/bin/new /home/alice/bin/{program}")
 
+    def set_keeperd_build(build):
+        if build is None:
+            user("systemctl --user unset-environment STAND_IN_BUILD")
+        else:
+            user(f"systemctl --user set-environment STAND_IN_BUILD={build}")
+
+    def write_wrapper():
+        user("install -m 755 ${wrapper} /home/alice/bin/wrap-new")
+        user("mv -f /home/alice/bin/wrap-new /home/alice/bin/wrap-keeperd")
+
     def exe(pid):
         return machine.succeed(f"readlink /proc/{pid}/exe").strip()
 
@@ -249,10 +270,14 @@ pkgs.testers.runNixOSTest {
     with subtest("06: a newer holder waits for the next full lock"):
         install("keeperd")
         assert exe(holder).endswith("(deleted)")
+        set_keeperd_build("newer")
         user("systemctl --user restart keeperd.service")
         assert until("open", is_open) == open_state
         time.sleep(3)
         assert main("keeper-key.service") == holder, "it still keeps the key"
+        assert "the key stays here until the next full lock" in journal("keeper-key.service")
+        # Clear the override for the next keeperd after full lock; the running one still speaks "newer".
+        set_keeperd_build(None)
         machine.succeed(f"kill -USR2 {main('keeperd.service')}")
         until("the full lock", lambda: main("keeper-key.service") not in (0, holder))
         said = journal()
@@ -266,15 +291,82 @@ pkgs.testers.runNixOSTest {
         until("locked", is_locked)
         assert shows("keeper-key.service", "ActiveState") == "active"
 
-        # Without a key there is nothing to protect.
-        install("keeperd")
+        # Without a key there is nothing to protect: renews once for one finding,
+        # and RuntimeDirectoryPreserve=restart keeps the note across exit 75.
+        set_keeperd_build("v2")
         user("systemctl --user restart keeperd.service")
         until("the newer one", lambda: main("keeper-key.service") not in (0, holder))
         holder = main("keeper-key.service")
-        until("locked", is_locked)
+        until(
+            "the note remembered",
+            lambda: "there was room made for it before" in journal("keeper-key.service"),
+        )
+        note = user("cat /run/user/1000/keeper-key/renewed-for")
+        assert "dev -> v2, /home/alice/bin/keeperd" in note, note
         user("systemctl --user restart keeperd.service")
-        time.sleep(5)
+        until("locked", is_locked)
+        time.sleep(4)
         assert main("keeper-key.service") == holder, "once, and not for ever"
+
+        # A wrapper script as ExecStart: same build never renews; another build
+        # renews at most once per finding until the wrapper file itself changes.
+        write_wrapper()
+        user("systemctl --user stop keeperd.service keeper-key.service")
+        user("install -m 644 ${wrappedHolderUnit} /home/alice/.config/systemd/user/keeper-key.service")
+        user("systemctl --user daemon-reload")
+        set_keeperd_build(None)
+        user("systemctl --user start keeper-key.service")
+        holder = main("keeper-key.service")
+        assert exe(holder) == "/home/alice/bin/keeperd"
+        assert "/home/alice/bin/wrap-keeperd" in shows("keeper-key.service", "ExecStart")
+        user("systemctl --user start keeperd.service")
+        until("locked", is_locked)
+        for _ in range(3):
+            user("systemctl --user restart keeperd.service")
+            until("locked", is_locked)
+        time.sleep(3)
+        assert main("keeper-key.service") == holder, "same build through a wrapper"
+
+        stayed_before = journal("keeper-key.service").count("there was room made for it before")
+        set_keeperd_build("v3")
+        user("systemctl --user restart keeperd.service")
+        until("wrapper renews once", lambda: main("keeper-key.service") not in (0, holder))
+        holder = main("keeper-key.service")
+        until(
+            "wrapper stays after one renewal",
+            lambda: journal("keeper-key.service").count("there was room made for it before") > stayed_before,
+        )
+        note = user("cat /run/user/1000/keeper-key/renewed-for")
+        assert "dev -> v3, /home/alice/bin/wrap-keeperd" in note, note
+        stayed_once = journal("keeper-key.service").count("there was room made for it before")
+        for _ in range(2):
+            user("systemctl --user restart keeperd.service")
+            until("locked", is_locked)
+        time.sleep(4)
+        assert main("keeper-key.service") == holder, "wrapper does not loop"
+        assert journal("keeper-key.service").count("there was room made for it before") == stayed_once, "logged once"
+
+        # Updating the wrapper file (new inode) is a new finding: renews once more.
+        write_wrapper()
+        user("systemctl --user restart keeperd.service")
+        until("wrapper updated renews once", lambda: main("keeper-key.service") not in (0, holder))
+        holder = main("keeper-key.service")
+        until(
+            "wrapper stays after update",
+            lambda: journal("keeper-key.service").count("there was room made for it before") > stayed_once,
+        )
+        time.sleep(3)
+        assert main("keeper-key.service") == holder
+
+        # Restore direct ExecStart and matching build for the remaining subtests.
+        set_keeperd_build(None)
+        user("systemctl --user stop keeperd.service keeper-key.service")
+        user("install -m 644 ${holderUnit} /home/alice/.config/systemd/user/keeper-key.service")
+        user("systemctl --user daemon-reload")
+        user("systemctl --user start keeper-key.service")
+        holder = main("keeper-key.service")
+        user("systemctl --user start keeperd.service")
+        until("locked", is_locked)
 
     with subtest("04, 05: the holder is killed: locked at once, and it stays away"):
         assert person_unlocks()
@@ -299,11 +391,29 @@ pkgs.testers.runNixOSTest {
         print(dumps)
         assert "/home/alice/bin/keeperd" not in dumps, dumps
 
-    with subtest("07: a logout locks, though alice lingers and left a program behind"):
+    with subtest("07: a logout locks on both vanished and closing sessions while alice lingers"):
+        # First, a clean logout with no leftover process: the session vanishes
+        # completely (logind UnknownObject) while user@1000.service stays active.
         open_state = until("open", is_open)
         holder = main("keeper-key.service")
+        machine.send_chars("exit\n")
+        until("the full lock on vanished session", lambda: main("keeper-key.service") not in (0, holder), 60)
+        until("session vanished", lambda: "alice" not in machine.succeed("loginctl list-sessions --no-legend"))
+        machine.succeed("systemctl is-active user@1000.service")
+        assert "Closing { reason: Logout" in journal()
+        until("locked", is_locked)
+        assert not person_unlocks()
+        assert "there is no login session" in journal()
+        assert shows("keeper-key.service", "StatusText") == "locked"
+
+        # Log back in, unlock, then log out leaving a background process so the
+        # session stays in State=closing instead of vanishing.
+        login()
+        assert person_unlocks()
+        open_state = until("open again", is_open)
+        holder = main("keeper-key.service")
         machine.send_chars("nohup sleep 100000 > /dev/null 2>&1 & disown; exit\n")
-        until("the full lock", lambda: main("keeper-key.service") not in (0, holder), 60)
+        until("the full lock on closing session", lambda: main("keeper-key.service") not in (0, holder), 60)
         print(machine.succeed("loginctl list-sessions; loginctl user-status alice | head -20"))
         assert "closing" in machine.succeed(
             "for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do loginctl show-session -P State $s; done"

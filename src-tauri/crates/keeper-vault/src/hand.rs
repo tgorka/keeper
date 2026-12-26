@@ -34,10 +34,12 @@ impl Vault {
         self.root.same(&root.0)
     }
 
-    /// One key below the root, for the program that works with the stores.
-    pub fn single(&self, name: &KeyName) -> Result<SingleKey, Bounds> {
+    /// One key below the root, for the program that works with the stores. Not
+    /// the pair's, by any name: who keeps the root keeps that.
+    pub fn single(&self, name: &KeyName) -> Result<SingleKey, NoSuchKey> {
         let key = match name {
             KeyName::Database => self.below("db", &[]),
+            KeyName::Sealing(Purpose::Pair) => return Err(NoSuchKey),
             KeyName::Sealing(purpose) => self.below("seal", &[purpose.word().as_bytes()]),
             KeyName::Journal => self.below("journal", &[]),
             KeyName::SqlcipherSalt(store) => {
@@ -71,8 +73,9 @@ fn taken(from: &mut [u8; 32]) -> Secret {
 
 /// The keys that another program may ask for by name.
 ///
-/// A closed folder's password and the pair's key are not among them: who keeps
-/// the root runs the folder, and nobody else has a use for them.
+/// A closed folder's password has no name here, and [`Vault::single`] refuses the
+/// purpose of the pair: who keeps the root runs the folder, and nobody else has
+/// a use for them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyName {
     /// [`DatabaseKey`]
@@ -83,6 +86,17 @@ pub enum KeyName {
     Journal,
     /// [`SqlcipherSalt`] of the store with this name.
     SqlcipherSalt(String),
+}
+
+/// No key is handed over by this name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("there is no key to be handed over by this name")]
+pub struct NoSuchKey;
+
+impl From<Bounds> for NoSuchKey {
+    fn from(_: Bounds) -> Self {
+        Self
+    }
 }
 
 /// One key below the root, with its name and the root it belongs to.

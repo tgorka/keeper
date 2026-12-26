@@ -53,6 +53,15 @@ impl Device {
         }
     }
 
+    /// The same device for another holder. The first one has to be there still.
+    fn again(&self) -> Self {
+        Self {
+            _home: tempfile::tempdir().unwrap(),
+            data: self.data.clone(),
+            entry: EntryKey::read(&self.entry.text()).unwrap(),
+        }
+    }
+
     /// What the program that asks a person does.
     fn unlock(&self) -> Vault {
         let key = PersonKey::Entry(&self.entry);
