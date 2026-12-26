@@ -14,6 +14,7 @@ import { platformStore } from "@/lib/stores/platform";
 import MapCorner from "./map-corner";
 
 const seen = vi.hoisted(() => ({ wide: true }));
+vi.mock("./offline-word", () => ({ useOfflineWord: () => null }));
 vi.mock("@/components/keeperbook/canvas/page-surface", () => ({ PageSurface: () => null }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/hooks/use-wide-map", () => ({ useWideMap: () => seen.wide }));
@@ -25,7 +26,7 @@ const row = vi.fn();
 const draw = () =>
   render(
     <section className="journey-view">
-      <MapCorner at={[]} onRefuse={() => {}} />
+      <MapCorner drives={[]} at={[]} onRefuse={() => {}} />
       <div className="journey-stage">
         <button type="button" onClick={row}>
           Row
@@ -81,7 +82,7 @@ afterEach(() => {
 it("says so when the panel does not come, and the next press asks again", async () => {
   vi.doMock("./map-pen-settings", () => Promise.reject(new Error("gone")));
   const refuse = vi.fn();
-  render(<MapCorner at={[]} onRefuse={refuse} />);
+  render(<MapCorner drives={[]} at={[]} onRefuse={refuse} />);
   touch(button());
   await waitFor(() => expect(refuse).toHaveBeenCalledTimes(1));
   expect(refuse).toHaveBeenCalledWith("keeper could not open the pen settings. Try again.");
@@ -195,7 +196,7 @@ it("follows the bar when the tablet is turned", async () => {
   act(() => setMapBarSlot(bar));
   rerender(
     <section className="journey-view">
-      <MapCorner at={[]} onRefuse={() => {}} />
+      <MapCorner drives={[]} at={[]} onRefuse={() => {}} />
     </section>,
   );
   expect(panel()).not.toBeNull();

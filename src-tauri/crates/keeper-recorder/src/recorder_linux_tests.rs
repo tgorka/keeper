@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use keeper_recordings::recording::{
-    recover_orphaned_sessions, CaptureTarget, ManifestStatus, MicSelection, Recorder,
+    recover_orphaned_sessions, Asked, CaptureTarget, Locks, ManifestStatus, MicSelection, Recorder,
     RecordingClock, RecordingEvent, RecordingSession, SegmentEntry, SessionDevices,
     SessionManifest, SessionParams, SessionState,
 };
@@ -159,6 +159,7 @@ struct Kept {
 
 /// One session under way.
 struct Live {
+    writers: crate::writers::Writers,
     control: PauseControl,
     stop: Option<oneshot::Sender<()>>,
     kept: Arc<Mutex<Kept>>,
@@ -195,8 +196,10 @@ impl Live {
         let loudness = control.loudness();
         let (stop, stopped) = oneshot::channel::<()>();
         let told = Arc::clone(&kept);
+        let recorder = LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness);
+        let writers = recorder.writers();
         let driver = tokio::spawn(async move {
-            LinuxAudioRecorder::new(Arc::new(room), format, requests, loudness)
+            recorder
                 .run_session(
                     params,
                     async move {
@@ -242,6 +245,7 @@ impl Live {
                 .expect("the session runs");
         });
         Self {
+            writers,
             control,
             stop: Some(stop),
             kept,
@@ -807,16 +811,23 @@ fn kill_while_recording(folder: &Path, format: Format, after: Duration) {
     assert!(partial.exists(), "it was killed in the middle of a segment");
 }
 
+/// The sessions a next start finishes.
+fn recovered(base: &Path) -> Vec<PathBuf> {
+    let asked = Asked {
+        locks: &Locks::within(base.join("locks")),
+        records: &|_| false,
+        outlives: false,
+    };
+    recover_orphaned_sessions(base, asked).finished
+}
+
 #[test]
 fn a_killed_recording_is_recovered_as_a_macs_is() {
     for format in formats_here() {
         let place = tempfile::tempdir().expect("place");
         let folder = place.path().join("2026/call");
         kill_while_recording(&folder, format, Duration::from_millis(5_000));
-        assert_eq!(
-            recover_orphaned_sessions(place.path(), &|_| false),
-            std::slice::from_ref(&folder)
-        );
+        assert_eq!(recovered(place.path()), std::slice::from_ref(&folder));
         let manifest = SessionManifest::load(&folder).expect("manifest");
         assert_eq!(manifest.status, ManifestStatus::Recovered);
         let name = format!("audio-0000.{}", format.extension());
@@ -839,10 +850,7 @@ fn a_recording_killed_before_its_first_sound_was_kept_leaves_no_file() {
     let place = tempfile::tempdir().expect("place");
     let folder = place.path().join("call");
     kill_while_recording(&folder, format, Duration::from_millis(300));
-    assert_eq!(
-        recover_orphaned_sessions(place.path(), &|_| false),
-        std::slice::from_ref(&folder)
-    );
+    assert_eq!(recovered(place.path()), std::slice::from_ref(&folder));
     let manifest = SessionManifest::load(&folder).expect("manifest");
     assert!(manifest.segments.is_empty(), "{:?}", manifest.segments);
     let left: Vec<_> = std::fs::read_dir(&folder)
@@ -1015,10 +1023,12 @@ async fn a_stop_is_heard_while_the_first_microphone_is_opened() {
     let done = live.finish().await;
     let took = from.elapsed();
     assert!(took < Duration::from_millis(1_000), "{took:?}");
-    assert!(matches!(
-        done.events.last(),
-        Some(RecordingEvent::Failed { message }) if message == "Stopped before anything was recorded"
-    ));
+    // It never began, so it says nothing of an end: whoever began it takes it back.
+    assert_eq!(done.events, [RecordingEvent::PreflightStarted]);
+    seconds(2.0).await;
+    let names = std::fs::read_dir(&folder).expect("folder").flatten();
+    let names: Vec<_> = names.map(|one| one.file_name()).collect();
+    assert_eq!(names, ["manifest.json"], "the microphone came later");
 
     let room = Hanging {
         asked: AtomicU32::new(0),
@@ -1039,6 +1049,40 @@ async fn a_stop_is_heard_while_the_first_microphone_is_opened() {
     assert_eq!(
         goes_on.await.expect("answered"),
         Err("This recording has ended".to_owned())
+    );
+}
+
+/// A microphone that opens and never gives a sound: a start does not wait for it for ever,
+/// and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_microphone_that_gives_no_sound_does_not_hold_a_start() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    let room = Hanging {
+        asked: AtomicU32::new(0),
+        answers: u32::MAX,
+        takes: Duration::ZERO,
+        microphone: "! valve drop=true",
+    };
+    let from = Instant::now();
+    let mut live = Live::start(room, params(&folder, format), format);
+    // It ends by itself: nobody stops it.
+    let ended = tokio::time::timeout(Duration::from_secs(12), &mut live.driver).await;
+    ended.expect("in its time").expect("ran");
+    assert!(
+        from.elapsed() >= Duration::from_secs(3),
+        "it was waited for"
+    );
+    let events = live.kept.lock().expect("kept").events.clone();
+    assert_eq!(
+        events,
+        [
+            RecordingEvent::PreflightStarted,
+            RecordingEvent::Failed {
+                message: "The microphone gives no sound".to_owned()
+            }
+        ]
     );
 }
 
@@ -1064,8 +1108,10 @@ async fn a_run_nobody_waits_for_writes_into_no_segment() {
         computer: false,
         wanted: Arc::clone(&wanted),
     };
-    let opened = super::Run::open(&Room::default(), &plan, Loudness::default());
+    let writers = crate::writers::Writers::default();
+    let opened = super::Run::open(&Room::default(), &plan, Loudness::default(), &writers);
     assert!(opened.is_err());
+    assert!(!writers.any(), "it never played");
     seconds(0.5).await;
     let left: Vec<_> = std::fs::read_dir(place.path())
         .expect("folder")
@@ -1073,6 +1119,107 @@ async fn a_run_nobody_waits_for_writes_into_no_segment() {
         .map(|one| one.file_name())
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// How long [`a_slow_disk`] holds a segment before it takes its name, in milliseconds.
+static HELD_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn a_slow_disk() {
+    std::thread::sleep(Duration::from_millis(HELD_MS.load(Ordering::SeqCst)));
+}
+
+/// What of a folder a later start has to find as it was left.
+fn bytes_in(folder: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .expect("folder")
+        .flatten()
+        .map(|one| {
+            let name = one.file_name().to_string_lossy().into_owned();
+            (name, std::fs::read(one.path()).expect("file"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The writer of the files hangs: the end of the stream never comes out of it, and no
+/// stop gets into it. An ordinary stop leaves its file and says so, while the file is
+/// too short to be played and would be removed as empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_stop_leaves_a_file_whose_writer_does_not_stop() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    super::WRITER_HANGS_AFTER.store(20, Ordering::SeqCst);
+    let mut live = Live::start(Room::default(), params(&folder, format), format);
+    live.until(SessionState::Recording).await;
+    seconds(1.0).await;
+    let before = bytes_in(&folder);
+    let partial = format!("audio-0000.{}.partial", format.extension());
+    let begun = |(name, bytes): &&(String, Vec<u8>)| *name == partial && !bytes.is_empty();
+    assert!(before.iter().any(|one| begun(&one)), "{:?}", before.len());
+    let _ = live.stop.take().expect("one stop").send(());
+    let ended = tokio::time::timeout(Duration::from_secs(10), &mut live.driver).await;
+    ended
+        .expect("within the time of a stop")
+        .expect("the driver ends");
+    assert_eq!(live.state(), SessionState::Failed);
+    assert!(live.writers.any() && !live.writers.are_through());
+    assert_eq!(bytes_in(&folder), before, "nobody touched a thing");
+    // Else this test's own runtime would wait for it.
+    super::WRITER_HANGS_AFTER.store(super::NEVER, Ordering::SeqCst);
+    let ended = tokio::time::timeout(Duration::from_secs(10), live.writers.ended()).await;
+    ended.expect("known once it does end");
+    assert!(
+        !live.writers.are_through(),
+        "and the files stay as they were left"
+    );
+}
+
+/// A microphone that hangs says nothing of the files: what writes them is stopped by
+/// itself, and the session is finished as ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_recording_is_let_go_of_with_its_writer() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let room = Room {
+        // Its thread hangs for ten seconds after the first one of sound.
+        first_sticks_after: Some(100),
+        ..Room::default()
+    };
+    let live = Live::start(room, params(&place.path().join("s"), format), format);
+    live.until(SessionState::Recording).await;
+    seconds(1.5).await;
+    live.driver.abort();
+    assert!(live.driver.await.expect_err("cut off").is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), live.writers.ended())
+        .await
+        .expect("the files are let go of long before the microphone is");
+}
+
+/// And one that is cut off while a segment is on its way to its name: the rename comes
+/// after the task's end, and is waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_recording_is_let_go_of_only_with_its_last_rename() {
+    let Some(format) = format_here() else { return };
+    let place = tempfile::tempdir().expect("place");
+    let folder = place.path().join("s");
+    let mut live = Live::start(Room::default(), params(&folder, format), format);
+    live.until(SessionState::Recording).await;
+    seconds(1.0).await;
+    HELD_MS.store(3_000, Ordering::SeqCst);
+    let _ = live.stop.take().expect("one stop").send(());
+    // The pipeline is down well within this, and the segment waits.
+    seconds(1.5).await;
+    live.driver.abort();
+    let _ = live.driver.await;
+    let named = folder.join(format!("audio-0000.{}", format.extension()));
+    assert!(!named.exists(), "not yet");
+    assert!(live.writers.any());
+    tokio::time::timeout(Duration::from_secs(10), live.writers.ended())
+        .await
+        .expect("renamed");
+    assert!(named.is_file(), "nothing moves the file after this");
 }
 
 /// The segment is written and cannot take its own name: something else has it. What was

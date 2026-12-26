@@ -9,6 +9,7 @@ import { PEN_ONLY_HINT } from "./map-pen-only";
 
 const seen = vi.hoisted(() => ({ wide: true }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+vi.mock("./offline-word", () => ({ useOfflineWord: () => null }));
 vi.mock("@/hooks/use-wide-map", () => ({ useWideMap: () => seen.wide }));
 vi.mock("@/components/keeperbook/shelf-host", () => ({
   keeperbookShelf: () => ({ drives: async () => [], subscribe: () => () => {} }),
@@ -28,7 +29,7 @@ function draw() {
   render(
     <section className="journey-view" onPointerDown={() => held("map")}>
       <div className="journey-topline">{button("Options")}</div>
-      <MapCorner at={[]} onRefuse={() => {}} />
+      <MapCorner drives={[]} at={[]} onRefuse={() => {}} />
       <div className="journey-stage">
         {button("Row")}
         <div className="place-flags">{button("Flag")}</div>

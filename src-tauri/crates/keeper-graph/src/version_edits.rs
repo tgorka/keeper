@@ -26,6 +26,7 @@ use crate::protocol::locator;
 use crate::protocol::okf::{
     admits_versions, MAX_VERSION_NAMES, MAX_VERSION_NAME_CHARS, VARIANT_OF, VERSIONS,
 };
+use keeper_files_api::drive_file::is_a_saved_panel;
 
 /// Said of a name that was taken away: what it kept is kept by it no more.
 pub const UNNAMED: &str =
@@ -320,10 +321,14 @@ impl Variant {
                 return Err(ONLY_FILES.to_owned());
             }
         }
-        Ok(Self {
-            untrusted: copied.properties.get(INTEGRITY) == Some(&json!(UNTRUSTED)),
-            main,
-        })
+        // A saved panel is outside content by its name, which the copy may not have,
+        // and its node need not say so.
+        let mut untrusted = copied.properties.get(INTEGRITY) == Some(&json!(UNTRUSTED));
+        for entry in graph.entries_of(of).map_err(|e| e.sentence())? {
+            let file = graph.entry(&entry)?;
+            untrusted |= file.is_some_and(|file| is_a_saved_panel(&file.name));
+        }
+        Ok(Self { untrusted, main })
     }
 
     /// Whether `node` is the main file itself.

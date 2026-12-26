@@ -13,6 +13,8 @@ const seen = vi.hoisted(() => ({
   drives: vi.fn(),
   make: vi.fn(),
   told: new Set<() => void>(),
+  word: null as { name: string | null; says: string } | null,
+  asked: vi.fn(),
 }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 vi.mock("@/hooks/use-wide-map", () => ({ useWideMap: () => seen.wide }));
@@ -25,15 +27,22 @@ vi.mock("@/components/keeperbook/shelf-host", () => ({
     },
   }),
 }));
+vi.mock("./offline-word", () => ({
+  useOfflineWord: (...asked: unknown[]) => {
+    seen.asked(...asked);
+    return seen.word;
+  },
+}));
 vi.mock("@/lib/keeperbook/open-in-keeperbook", () => ({ newInKeeperbook: seen.make }));
 
 const AT = [{ server: "s", domain: "alpha", node: "n1" }];
 const NEW = { name: "New page" };
 const refuse = vi.fn();
-const draw = () => render(<MapCorner at={AT} onRefuse={refuse} />);
+const draw = () => render(<MapCorner drives={["alpha", "beta"]} at={AT} onRefuse={refuse} />);
 
 beforeEach(() => {
   seen.wide = true;
+  seen.word = null;
   primaryViewStore.getState().setView(RIVER_VIEW);
   seen.drives.mockReset().mockResolvedValue([{ server: "s", domain: "alpha", drive: "main" }]);
   seen.make.mockReset().mockResolvedValue(undefined);
@@ -45,11 +54,20 @@ afterEach(() => {
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });
 });
 
-it("is not there where the shell has its own bar", async () => {
+it("has no buttons where the shell has its own bar, but the word of the servers", async () => {
   seen.wide = false;
-  const { container } = draw();
+  seen.word = { name: "beta", says: "is offline" };
+  draw();
   await act(async () => {});
-  expect(container).toBeEmptyDOMElement();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.getByRole("status")).toHaveTextContent(/^beta ?is offline$/);
+});
+
+it("asks for the word of the drives one stands in, and is silent while there is none", () => {
+  const { container } = draw();
+  expect(seen.asked).toHaveBeenLastCalledWith(["alpha", "beta"], ["alpha"]);
+  // Beside it stands what "Pen only" says of itself.
+  expect(container.querySelector(".journey-corner > [role=status]")).toBeEmptyDOMElement();
 });
 
 it("gives the new page to a tablet's bar where that stands, and no second way to the menu", async () => {
