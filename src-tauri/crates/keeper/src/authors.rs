@@ -43,8 +43,44 @@ pub(crate) struct Person {
 /// A person on a server; `None` is one whom keeper does not know.
 pub(crate) type Author = String;
 
+/// What `last-here` remembers from before this start: the credential mark (which proves
+/// continuity of the same sign-in) and the stable author mark (which lets confirmed
+/// provisional recovery survive credential rotation without leaking while signed out).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Remembered {
+    pub credential: String,
+    pub author: Option<String>,
+}
+
+/// Proof of who owned a given turn, tracked per turn so delayed reports from a confirmed
+/// signed-out turn never inherit the startup mark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TurnProof {
+    /// Before the first identity answer, or an early turn that was not proven to belong to
+    /// the remembered person.
+    Unconfirmed,
+    /// Confirmed signed-out turn (`Who::Nobody`).
+    Nobody,
+    /// Confirmed signed-in person.
+    Person(Author),
+}
+
+impl TurnProof {
+    pub(crate) fn author(&self) -> Option<&Author> {
+        match self {
+            Self::Person(author) => Some(author),
+            Self::Unconfirmed | Self::Nobody => None,
+        }
+    }
+}
+
 pub(crate) fn author(server: &str, actor: &str) -> Author {
     format!("{server}\n{actor}")
+}
+
+/// Stable hashed binding for an author, independent of rotatable credentials.
+pub(crate) fn author_mark(author: &str) -> String {
+    hash(author)
 }
 
 /// What the name of a file says of its author: enough to tell two apart, and not who.
@@ -74,17 +110,20 @@ pub(crate) enum Change {
 
 #[derive(Clone)]
 pub(crate) struct Turns {
-    authors: BTreeMap<Turn, Option<Author>>,
+    proofs: BTreeMap<Turn, TurnProof>,
     now: Turn,
     who: Who,
-    /// The last person who worked here before this start, as [`mark`] has them.
-    remembered: Option<String>,
+    /// The last person who worked here before this start, as [`remembered`] read them.
+    remembered: Option<Remembered>,
 }
 
 impl Turns {
-    pub(crate) fn begin(remembered: Option<String>) -> Self {
+    pub(crate) fn begin(remembered: Option<Remembered>) -> Self {
         Self {
-            authors: BTreeMap::from([(UNKNOWN, None), (UNKNOWN + 1, None)]),
+            proofs: BTreeMap::from([
+                (UNKNOWN, TurnProof::Unconfirmed),
+                (UNKNOWN + 1, TurnProof::Unconfirmed),
+            ]),
             now: UNKNOWN + 1,
             who: Who::NotYet,
             remembered,
@@ -95,17 +134,19 @@ impl Turns {
         self.now
     }
 
+    /// Per-turn ownership proof. `Err` for a turn this process never gave.
+    pub(crate) fn proof_of(&self, turn: Turn) -> Result<&TurnProof, NeverGiven> {
+        self.proofs.get(&turn).ok_or(NeverGiven)
+    }
+
     /// Whose the words of `turn` are. `Err` for one this process never gave.
     pub(crate) fn author_of(&self, turn: Turn) -> Result<Option<&Author>, NeverGiven> {
-        self.authors
-            .get(&turn)
-            .map(Option::as_ref)
-            .ok_or(NeverGiven)
+        self.proof_of(turn).map(TurnProof::author)
     }
 
     /// Who works here now, where that is known.
     pub(crate) fn author(&self) -> Option<&Author> {
-        self.authors.get(&self.now).and_then(Option::as_ref)
+        self.proofs.get(&self.now).and_then(TurnProof::author)
     }
 
     /// Whether it is known who works here, or that nobody does.
@@ -113,15 +154,17 @@ impl Turns {
         self.who != Who::NotYet
     }
 
-    /// The remembered-person mark read from disk at startup, if any.
-    pub(crate) fn remembered(&self) -> Option<&str> {
-        self.remembered.as_deref()
+    /// Stable hashed author mark of the remembered person read from disk at startup, if any.
+    pub(crate) fn remembered_author(&self) -> Option<&str> {
+        self.remembered
+            .as_ref()
+            .and_then(|remembered| remembered.author.as_deref())
     }
 
-    /// Whoever works here now and their mark, when a signed-in person is confirmed.
+    /// Whoever works here now and their stable author mark, when a signed-in person is confirmed.
     pub(crate) fn current_person_mark(&self) -> Option<(&Author, String)> {
         match &self.who {
-            Who::Person(person) => Some((&person.author, mark(person))),
+            Who::Person(person) => Some((&person.author, author_mark(&person.author))),
             Who::NotYet | Who::Nobody => None,
         }
     }
@@ -133,18 +176,29 @@ impl Turns {
         }
         let first = self.who == Who::NotYet;
         let change = match &who {
-            Who::Person(person) if first && self.remembered.as_ref() == Some(&mark(person)) => {
-                self.authors.insert(self.now, Some(person.author.clone()));
+            Who::Person(person)
+                if first
+                    && self
+                        .remembered
+                        .as_ref()
+                        .is_some_and(|remembered| remembered.credential == mark(person)) =>
+            {
+                self.proofs
+                    .insert(self.now, TurnProof::Person(person.author.clone()));
                 Change::Known
             }
-            Who::Nobody if first => Change::Known,
+            Who::Nobody if first => {
+                self.proofs.insert(self.now, TurnProof::Nobody);
+                Change::Known
+            }
             _ => {
                 self.now += 1;
-                let author = match &who {
-                    Who::Person(person) => Some(person.author.clone()),
-                    _ => None,
+                let proof = match &who {
+                    Who::Person(person) => TurnProof::Person(person.author.clone()),
+                    Who::Nobody => TurnProof::Nobody,
+                    Who::NotYet => TurnProof::Unconfirmed,
                 };
-                self.authors.insert(self.now, author);
+                self.proofs.insert(self.now, proof);
                 Change::Another
             }
         };
@@ -165,8 +219,12 @@ fn place(folder: &Path) -> PathBuf {
     folder.join("last-here")
 }
 
-pub(crate) fn remembered(folder: &Path) -> Option<String> {
-    std::fs::read_to_string(place(folder)).ok()
+pub(crate) fn remembered(folder: &Path) -> Option<Remembered> {
+    let raw = std::fs::read_to_string(place(folder)).ok()?;
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let credential = lines.next()?.to_owned();
+    let author = lines.next().map(str::to_owned);
+    Some(Remembered { credential, author })
 }
 
 /// Remember who works here. Where that fails nobody is remembered: at the next start what
@@ -177,7 +235,10 @@ pub(crate) fn remember(folder: &Path, who: &Who) -> std::io::Result<()> {
         _ => {}
     }
     match who {
-        Who::Person(person) => std::fs::write(place(folder), mark(person)),
+        Who::Person(person) => std::fs::write(
+            place(folder),
+            format!("{}\n{}", mark(person), author_mark(&person.author)),
+        ),
         _ => Ok(()),
     }
 }
@@ -197,9 +258,17 @@ mod tests {
         Who::Person(person(actor, credential))
     }
 
+    fn remembered_of(actor: &str, credential: &str) -> Option<Remembered> {
+        let p = person(actor, credential);
+        Some(Remembered {
+            credential: mark(&p),
+            author: Some(author_mark(&p.author)),
+        })
+    }
+
     #[test]
     fn a_turn_becomes_the_remembered_persons_and_nobody_elses() {
-        let ana = Some(mark(&person("ana", "1")));
+        let ana = remembered_of("ana", "1");
         for (what, who, change) in [
             ("she is still here", named("ana", "1"), Change::Known),
             ("she signed in anew", named("ana", "2"), Change::Another),
@@ -215,6 +284,12 @@ mod tests {
             let hers = author("https://hq.example", "ana");
             let proved = what == "she is still here";
             assert_eq!(theirs, proved.then_some(&hers), "{what}");
+            let expected_proof = match what {
+                "she is still here" => TurnProof::Person(hers),
+                "nobody is" => TurnProof::Nobody,
+                _ => TurnProof::Unconfirmed,
+            };
+            assert_eq!(turns.proof_of(first), Ok(&expected_proof), "{what}");
         }
         let mut turns = Turns::begin(None);
         assert_eq!(turns.works_here(named("ana", "1")), Change::Another);
@@ -224,7 +299,7 @@ mod tests {
     /// begins a turn of its own.
     #[test]
     fn every_change_after_the_first_answer_is_another_turn() {
-        let mut turns = Turns::begin(Some(mark(&person("ana", "1"))));
+        let mut turns = Turns::begin(remembered_of("ana", "1"));
         let mut seen = vec![turns.now()];
         for who in [
             Who::Nobody,
@@ -241,6 +316,8 @@ mod tests {
             .map(|turn| turns.author_of(*turn).expect("given").is_some())
             .collect();
         assert_eq!(authors, [false, false, true, false, true]);
+        assert_eq!(turns.proof_of(1), Ok(&TurnProof::Nobody));
+        assert_eq!(turns.proof_of(3), Ok(&TurnProof::Nobody));
         assert_eq!(turns.author_of(UNKNOWN), Ok(None));
         assert_eq!(turns.author_of(99), Err(NeverGiven));
     }
@@ -251,8 +328,9 @@ mod tests {
         assert_eq!(remembered(place.path()), None);
         remember(place.path(), &named("ana", "1")).expect("written");
         let kept = remembered(place.path()).expect("kept");
-        assert!(!kept.contains("ana") && !kept.contains("hq.example"));
-        assert_eq!(kept, mark(&person("ana", "1")));
+        assert!(!kept.credential.contains("ana") && !kept.credential.contains("hq.example"));
+        assert_eq!(kept.credential, mark(&person("ana", "1")));
+        assert_eq!(kept.author, Some(author_mark(&person("ana", "1").author)));
         remember(place.path(), &Who::Nobody).expect("forgotten");
         assert_eq!(remembered(place.path()), None);
     }

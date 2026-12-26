@@ -24,7 +24,7 @@ use ts_rs::TS;
 
 use crate::authors::{Change, NeverGiven, Turn, Who};
 use crate::ipc::AppState;
-use crate::kept_texts::{self, KeptTextVm, TextEndVm};
+use crate::kept_texts::{self, ClaimedTextVm, KeptTextVm, TextEndVm};
 
 /// Only the native quit question reads these categories. No typed words
 /// or identifiers are needed to say what the person would lose.
@@ -421,30 +421,31 @@ pub async fn window_claim_text(
     turn: Turn,
     id: String,
     version: u32,
-) -> Result<Option<KeptTextVm>, IpcError> {
+) -> Result<Option<ClaimedTextVm>, IpcError> {
     let label = webview.label().to_owned();
-    let text = on_the_disk(&state, not_opened, move |dir| {
+    let claimed = on_the_disk(&state, not_opened, move |dir| {
         let still = || is_current(&label, page);
         Ok(kept_texts::claim(&dir, page, still, turn, &id, version))
     })
     .await?;
-    if text.is_some() {
+    if claimed.is_some() {
         say_to_look();
     }
-    Ok(text)
+    Ok(claimed)
 }
 
 /// The window that asks claimed a text and has no use for it after all: it is offered
-/// again.
+/// again, provided the acquisition token still matches the active claim.
 #[tauri::command]
 pub async fn window_unclaim_text(
     state: tauri::State<'_, AppState>,
     page: u32,
     turn: Turn,
     id: String,
+    claim_token: u32,
 ) -> Result<(), IpcError> {
     let released = on_the_disk(&state, not_opened, move |dir| {
-        Ok(kept_texts::unclaim(&dir, page, turn, &id))
+        Ok(kept_texts::unclaim(&dir, page, turn, &id, claim_token))
     })
     .await?;
     if released {

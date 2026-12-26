@@ -95,10 +95,10 @@ impl Run {
         loose: &[String],
     ) -> Result<(bool, std::io::Result<()>), NeverGiven> {
         self.kept.follow(&self.turns);
-        let author = self.turns.author_of(turn)?;
+        let proof = self.turns.proof_of(turn)?.clone();
         Ok(self
             .kept
-            .take(&self.dir, (page, true), (turn, author), texts, ended, loose))
+            .take(&self.dir, (page, true), (turn, &proof), texts, ended, loose))
     }
 
     fn types(&mut self, page: Page, one: KeptTextVm) {
@@ -125,7 +125,7 @@ impl Run {
         }
     }
 
-    fn claims(&mut self, page: Page, turn: Turn, id: &str, version: u32) -> Option<KeptTextVm> {
+    fn claims(&mut self, page: Page, turn: Turn, id: &str, version: u32) -> Option<ClaimedTextVm> {
         self.kept.follow(&self.turns);
         let _ = self.kept.read(&self.dir);
         if turn != self.turns.now() || !self.turns.is_known() {
@@ -133,6 +133,17 @@ impl Run {
         }
         let key = self.kept.key((page, turn), self.turns.author(), id);
         self.kept.claim(page, key, version)
+    }
+
+    fn refuses(&mut self, page: Page, turn: Turn, id: &str, version: u32) {
+        self.kept.follow(&self.turns);
+        if turn != self.turns.now() || !self.turns.is_known() {
+            return;
+        }
+        let _ = self.kept.read(&self.dir);
+        let key = self.kept.key((page, turn), self.turns.author(), id);
+        self.kept.refuse(page, key, version);
+        let _ = self.kept.write(&self.dir);
     }
 
     fn asked(&mut self) -> Vec<Asked> {
@@ -449,11 +460,11 @@ fn two_windows_never_lose_each_others_words() {
     let turn = run.turn();
     assert_eq!(run.claims(1, turn, "a", 2), None, "not as it was offered");
     let kept = Some(text("a", 3, "kept"));
-    assert_eq!(run.claims(1, turn, "a", 3), kept);
+    assert_eq!(run.claims(1, turn, "a", 3).map(|c| c.text), kept);
     assert_eq!(run.claims(2, turn, "a", 3), None, "the first one has it");
     // The first one never heard its answer: it is still offered it, and asks again.
     assert_eq!((run.offers(1).len(), run.offers(2).len()), (1, 0));
-    assert_eq!(run.claims(1, turn, "a", 3), kept);
+    assert_eq!(run.claims(1, turn, "a", 3).map(|c| c.text), kept);
 
     run.types(1, text("a", 4, "kept, and the first one's words"));
     run.types(2, text("a", 4, "kept, and the second one's words"));
@@ -475,14 +486,14 @@ fn a_page_lets_go_of_its_own_alone() {
     Run::of(&dir, ANA).types(9, text("a", 1, "kept"));
     let mut run = Run::of(&dir, ANA);
     let turn = run.turn();
-    run.claims(1, turn, "a", 1).expect("offered");
+    let c1 = run.claims(1, turn, "a", 1).expect("offered");
     run.kept.let_go(1);
-    run.claims(2, turn, "a", 1).expect("free again");
+    let c2 = run.claims(2, turn, "a", 1).expect("free again");
     let key = (by(ANA), "a".to_owned());
-    run.kept.unclaim(1, &key);
+    assert!(!run.kept.unclaim(1, &key, c1.claim_token));
     run.kept.let_go(1);
     assert_eq!(run.claims(3, turn, "a", 1), None, "the second page has it");
-    run.kept.unclaim(2, &key);
+    assert!(run.kept.unclaim(2, &key, c2.claim_token));
     assert!(run.claims(3, turn, "a", 1).is_some());
 }
 
@@ -802,7 +813,8 @@ fn life(seed: u64) {
                     pages[at].ids.insert(offer.id.clone());
                     let claimed = run.claims(number, turn, &offer.id, offer.version);
                     // It is opened, or the answer was lost.
-                    if let Some(text) = claimed.filter(|_| roll(3) > 0) {
+                    if let Some(claimed) = claimed.filter(|_| roll(3) > 0) {
+                        let text = claimed.text;
                         let open = (turn, text.id, text.version, text.text);
                         pages[at].open.push(open);
                     }
@@ -1066,6 +1078,259 @@ fn retrying_a_failed_report_with_a_loose_text_does_not_repeat_look() {
         .expect("turn");
     assert!(ok3.is_ok());
     assert!(!changed3);
+}
+
+/// B1(a): a provisional text written while Ana is remembered survives kill/ENOSPC before
+/// rename, stays hidden while signed out or while Bo is signed in, and is promoted and
+/// recovered even after Ana signs out and signs back in with a fresh credential.
+#[test]
+fn a_provisional_text_recovers_after_sign_out_and_fresh_credential_sign_in() {
+    let (_home, dir) = place();
+    drop(Run::of(&dir, ANA));
+    {
+        let mut run = Run::starts(&dir);
+        run.types(1, text("rot", 1, "ana's rotated secret"));
+        assert_eq!(run.turns.works_here(who(ANA, 1)), Change::Known);
+        // Killed before `named()` writes `<ana>-rot.json`.
+    }
+    assert!(dir.join(FOLDER).join("unknown-rot.json").exists());
+
+    // Signed out (clears `last-here` too): still hidden.
+    {
+        let mut signed_out = Run::starts(&dir);
+        signed_out.works(Who::Nobody);
+        assert_eq!(signed_out.offers(1), []);
+    }
+    // Another person: hidden.
+    {
+        let mut bo = Run::of(&dir, BO);
+        assert_eq!(bo.offers(1), []);
+    }
+    // Ana signs back in with a brand-new credential (cred 2, after `last-here` was replaced):
+    // her stable author binding promotes and recovers the text!
+    {
+        let mut ana = Run::starts(&dir);
+        ana.works(who(ANA, 2));
+        assert_eq!(ana.offers(1), [text("rot", 1, "ana's rotated secret")]);
+        assert_eq!(
+            on_disk(&dir),
+            [(by(ANA), "ana's rotated secret".to_owned())]
+        );
+    }
+}
+
+/// B1(b): a delayed report from an already-confirmed signed-out turn NEVER inherits the
+/// startup remembered mark merely because the active turn has moved on.
+#[test]
+fn a_delayed_signed_out_report_never_inherits_startup_mark() {
+    let (_home, dir) = place();
+    // Startup remembers Ana.
+    drop(Run::of(&dir, ANA));
+
+    let mut run = Run::starts(&dir);
+    let first_signed_out = run.turn();
+    run.works(Who::Nobody);
+    assert_eq!(run.turn(), first_signed_out);
+    // Bo signs in, advancing the active turn past `first_signed_out`.
+    run.works(who(BO, 1));
+    assert_ne!(run.turn(), first_signed_out);
+    // A delayed report from the confirmed signed-out first turn arrives now.
+    run.says(
+        1,
+        first_signed_out,
+        vec![text("late1", 1, "signed out first")],
+        vec![],
+    )
+    .expect("given")
+    .expect("on disk");
+
+    // Also test a later signed-out turn followed by another sign-in.
+    run.works(Who::Nobody);
+    let later_signed_out = run.turn();
+    run.works(who(BO, 2));
+    run.says(
+        1,
+        later_signed_out,
+        vec![text("late2", 1, "signed out later")],
+        vec![],
+    )
+    .expect("given")
+    .expect("on disk");
+    drop(run);
+
+    // Ana returning must NOT promote or claim either signed-out text.
+    {
+        let mut ana = Run::starts(&dir);
+        ana.works(who(ANA, 1));
+        assert_eq!(ana.offers(1), []);
+    }
+    // While signed out, BOTH delayed signed-out texts are offered normally.
+    {
+        let mut nobody = Run::starts(&dir);
+        nobody.works(Who::Nobody);
+        let mut words: Vec<_> = nobody.offers(1).into_iter().map(|t| t.text).collect();
+        words.sort();
+        assert_eq!(words, ["signed out first", "signed out later"]);
+    }
+}
+
+/// B1(c): twin reconciliation requires persisted ownership evidence matching that exact
+/// author. Bo's named id `x` beside Ana's provisional `x` (same version, different words)
+/// stays completely separate — never assigned to Bo and never collapsed.
+#[test]
+fn twin_reconciliation_never_assigns_another_authors_provisional_text() {
+    let (_home, dir) = place();
+    Run::of(&dir, BO).types(1, text("x", 2, "bo's named words"));
+    drop(Run::of(&dir, ANA));
+    {
+        let mut run = Run::starts(&dir);
+        run.types(1, text("x", 2, "ana's early words"));
+        // Dies before Ana's named file is written: both `<bo>-x.json` and provisional `unknown-x.json` exist.
+    }
+    // Also place an unowned unknown twin (no provisional mark) sharing Bo's id `y`.
+    Run::of(&dir, BO).types(1, text("y", 2, "bo's y"));
+    let unowned = serde_json::json!({
+        "id": "y", "version": 2, "owner": null, "domain": "alpha", "entryId": "e-y",
+        "nodeId": "n-y", "name": "y.md", "text": "nobody's y", "baseText": "before",
+    });
+    std::fs::write(dir.join(FOLDER).join("unknown-y.json"), unowned.to_string()).expect("written");
+
+    // Bo sees ONLY Bo's own texts; Ana's provisional `x` and nobody's `y` stay separate!
+    {
+        let mut bo = Run::of(&dir, BO);
+        let mut bo_words: Vec<_> = bo.offers(1).into_iter().map(|t| t.text).collect();
+        bo_words.sort();
+        assert_eq!(bo_words, ["bo's named words", "bo's y"]);
+    }
+    // Signed-out sees nobody's `y` and NEVER Ana's provisional `x`.
+    {
+        let mut nobody = Run::starts(&dir);
+        nobody.works(Who::Nobody);
+        assert_eq!(nobody.offers(1), [text("y", 2, "nobody's y")]);
+    }
+    // Ana (even with a fresh credential) recovers her `x` without disturbing Bo's `x`.
+    {
+        let mut ana = Run::starts(&dir);
+        ana.works(who(ANA, 2));
+        assert_eq!(ana.offers(1), [text("x", 2, "ana's early words")]);
+    }
+    // Bo still has his `x` and `y` intact on disk.
+    let mut disk = on_disk(&dir);
+    disk.sort();
+    assert_eq!(
+        disk,
+        [
+            (None, "nobody's y".to_owned()),
+            (by(ANA), "ana's early words".to_owned()),
+            (by(BO), "bo's named words".to_owned()),
+            (by(BO), "bo's y".to_owned()),
+        ]
+    );
+}
+
+/// B1(d): `claim` and `refuse` enforce the provisional visibility predicate so a signed-out
+/// window can neither claim nor delete a hidden provisional text.
+#[test]
+fn claim_and_refuse_reject_hidden_provisional_texts() {
+    let (_home, dir) = place();
+    drop(Run::of(&dir, ANA));
+    {
+        let mut run = Run::starts(&dir);
+        run.types(1, text("sec", 1, "ana's provisional"));
+        assert_eq!(run.turns.works_here(who(ANA, 1)), Change::Known);
+        // Killed before rename.
+    }
+
+    {
+        let mut nobody = Run::starts(&dir);
+        nobody.works(Who::Nobody);
+        let turn = nobody.turn();
+        assert_eq!(nobody.offers(1), []);
+        assert_eq!(
+            nobody.claims(1, turn, "sec", 1),
+            None,
+            "signed-out claim must reject hidden provisional text"
+        );
+        nobody.refuses(1, turn, "sec", 1);
+        assert!(
+            dir.join(FOLDER).join("unknown-sec.json").exists(),
+            "signed-out refuse must not delete hidden provisional text"
+        );
+    }
+    // Ana still recovers her intact text.
+    let mut ana = Run::starts(&dir);
+    ana.works(who(ANA, 2));
+    assert_eq!(ana.offers(1), [text("sec", 1, "ana's provisional")]);
+}
+
+/// B3: `unclaim` requires the exact acquisition token returned by `claim`. A stale reply's
+/// token (or token 0) can never release a newer claim or an active editor hold.
+#[test]
+fn a_stale_claim_token_cannot_release_an_active_claim() {
+    let (_home, dir) = place();
+    Run::of(&dir, ANA).types(9, text("a", 1, "kept"));
+    let mut run = Run::of(&dir, ANA);
+    let turn = run.turn();
+    let key = (by(ANA), "a".to_owned());
+
+    let first = run.claims(1, turn, "a", 1).expect("first claim");
+    let second = run.claims(1, turn, "a", 1).expect("second claim");
+    assert_ne!(first.claim_token, 0);
+    assert_ne!(first.claim_token, second.claim_token);
+
+    // Stale token from the first claim cannot release the active second claim.
+    assert!(!run.kept.unclaim(1, &key, first.claim_token));
+    assert!(!run.kept.unclaim(1, &key, 0));
+    assert_eq!(
+        run.claims(2, turn, "a", 1),
+        None,
+        "page 1's active claim must still block page 2"
+    );
+
+    // Releasing with the current token frees it for page 2.
+    assert!(run.kept.unclaim(1, &key, second.claim_token));
+    let third = run
+        .claims(2, turn, "a", 1)
+        .expect("page 2 claims after exact unclaim");
+
+    // Once page 2 types on the claimed text (`take`), its active editor hold cannot be
+    // released by the earlier claim token either.
+    run.types(2, text("a", 2, "kept and edited"));
+    assert!(!run.kept.unclaim(2, &key, third.claim_token));
+    assert_eq!(run.claims(3, turn, "a", 2), None);
+}
+
+/// Important #9: a symlinked `unsaved-files` recovery directory is rejected before reading,
+/// locking, cleaning or writing anything inside its target.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_recovery_folder_is_rejected() {
+    let (_home, dir) = place();
+    let (_outside_home, outside) = place();
+    std::os::unix::fs::symlink(&outside, dir.join(FOLDER)).expect("symlink");
+
+    let mut run = Run::starts(&dir);
+    run.works(who(ANA, 1));
+    assert!(
+        run.kept.own(&dir).is_err(),
+        "own must reject symlinked recovery dir"
+    );
+    assert!(
+        run.kept.read(&dir).is_err(),
+        "read must reject symlinked recovery dir"
+    );
+    let write_res = run
+        .says(1, run.turn(), vec![text("a", 1, "secret")], vec![])
+        .expect("turn exists");
+    assert!(
+        write_res.is_err(),
+        "take/write must reject symlinked recovery dir"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "nothing may be created inside the symlink target"
+    );
 }
 
 fn restart(run: &mut Run, pages: &mut [Editors], numbers: &mut Page, dir: &Path) {

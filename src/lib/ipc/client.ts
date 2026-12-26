@@ -18,6 +18,7 @@ import type { ArrivalsVm } from "./gen/ArrivalsVm";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
+import type { ClaimedTextVm } from "./gen/ClaimedTextVm";
 import type { Collide } from "./gen/Collide";
 import type { ConnectionChange } from "./gen/ConnectionChange";
 import type { ConnectionOriginVm } from "./gen/ConnectionOriginVm";
@@ -3918,13 +3919,18 @@ export async function windowClaimText(
   turn: number,
   id: string,
   version: number,
-): Promise<KeptTextVm | null> {
-  return await invoke<KeptTextVm | null>("window_claim_text", { page, turn, id, version });
+): Promise<ClaimedTextVm | null> {
+  return await invoke<ClaimedTextVm | null>("window_claim_text", { page, turn, id, version });
 }
 
-/** A claimed text is of no use here after all, and is offered again. */
-export async function windowUnclaimText(page: number, turn: number, id: string): Promise<void> {
-  await invoke<void>("window_unclaim_text", { page, turn, id });
+/** A claimed text is of no use here after all, and is offered again if `claimToken` still owns the claim. */
+export async function windowUnclaimText(
+  page: number,
+  turn: number,
+  id: string,
+  claimToken: number,
+): Promise<void> {
+  await invoke<void>("window_unclaim_text", { page, turn, id, claimToken });
 }
 
 /** This page wrote what it had when it heard `token`; `all` where every write succeeded. */

@@ -41,7 +41,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::authors::{self, Author, Change, NeverGiven, Turn, Turns, Who, UNKNOWN};
+use crate::authors::{self, Author, Change, NeverGiven, Turn, TurnProof, Turns, Who, UNKNOWN};
 
 /// In keeper's data directory: `<author>-<id>.json` for each text, the author as a hash
 /// ([`authors::tag`]), and `<name>.<when>.unread` for what was no text.
@@ -83,14 +83,24 @@ pub struct TextEndVm {
     pub version: u32,
 }
 
+/// An offered text claimed by a window, paired with the acquisition token required to release it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ClaimedTextVm {
+    // Non-zero monotonic token for this exact claim acquisition.
+    pub claim_token: u32,
+    pub text: KeptTextVm,
+}
+
 /// A text on the disk.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
     /// `null` for one whose author nobody can vouch for.
     owner: Option<Author>,
-    /// Remembered-person mark when written before identity was confirmed. Never offered
-    /// while signed out; promoted to that person if the same credential confirms.
+    /// Stable hashed author binding when written before identity was confirmed. Never offered
+    /// while signed out; promoted when that person signs in (even across credential rotation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provisional: Option<String>,
     #[serde(flatten)]
@@ -106,6 +116,13 @@ type Page = u32;
 /// A page, in one turn of it: no two of them share an editor.
 type Writer = (Page, Turn);
 
+/// Which page holds a text, and which claim acquisition token owns it (`0` once edited/taken).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    page: Page,
+    claim_token: u32,
+}
+
 /// Exclusive ownership of `<dir>/unsaved-files/`: held until the store drops so no second
 /// process reads, cleans `.tmp`, writes or unlinks files in the same folder.
 struct FolderLock {
@@ -120,12 +137,12 @@ struct Kept {
     lock: Option<FolderLock>,
     /// What is to be kept. The disk has it, but for what is `behind`.
     texts: BTreeMap<Key, KeptTextVm>,
-    /// Texts stored under `None` before identity was confirmed while a remembered mark was
-    /// present, keyed by id -> remembered mark. Never offered while signed out.
+    /// Texts stored under `None` before identity was confirmed while a remembered author mark
+    /// was present, keyed by id -> stable author mark. Never offered while signed out.
     provisional: BTreeMap<String, String>,
-    /// Remembered-person mark from `Turns`, refreshed by [`Kept::follow`].
-    remembered: Option<String>,
-    /// Confirmed signed-in person and their mark from `Turns`, refreshed by [`Kept::follow`].
+    /// Stable hashed author mark of the remembered person from `Turns`, refreshed by [`Kept::follow`].
+    remembered_author: Option<String>,
+    /// Confirmed signed-in person and their stable author mark from `Turns`, refreshed by [`Kept::follow`].
     current_person: Option<(Author, String)>,
     /// Whether `Turns::is_known()` is true, refreshed by [`Kept::follow`].
     known: bool,
@@ -142,8 +159,10 @@ struct Kept {
     ended: BTreeMap<Key, (u32, Writer)>,
     /// The turn that `held` is of.
     turn: Turn,
-    /// Which page has a text in an editor now, or claimed it for one.
-    held: BTreeMap<Key, Page>,
+    /// Which page has a text in an editor now, or claimed it for one (with its claim token).
+    held: BTreeMap<Key, Held>,
+    /// Monotonic counter for claim acquisition tokens (never 0).
+    claim_seq: u32,
     /// Which page wrote a text last, or claimed it, and in which turn: nobody else goes on
     /// with it under its id, however late they say so.
     writer: BTreeMap<Key, Writer>,
@@ -212,20 +231,36 @@ impl Kept {
             .into_iter()
             .partition(|((author, _), _, _)| author.is_none());
         self.unread = found.unread;
-        // An id is one text's alone. Under a person's name as well, it is what they typed
-        // before they were known, and this was stopped before nobody's file was gone.
-        let authors: BTreeMap<_, _> = theirs
-            .iter()
-            .map(|((author, id), _, _)| (id.clone(), author.clone()))
-            .collect();
+        // Collect named authors per id. Multiple people may hold files under the same id;
+        // reconcile an unknown twin ONLY when its persisted provisional author mark proves
+        // ownership by that specific author (otherwise keep both independently).
+        let mut named_by_id: BTreeMap<String, Vec<Author>> = BTreeMap::new();
+        for ((author, id), _, _) in &theirs {
+            if let Some(author) = author {
+                named_by_id
+                    .entry(id.clone())
+                    .or_default()
+                    .push(author.clone());
+            }
+        }
         for (key, _, text) in theirs {
             self.found(key, text);
         }
         for (key, provisional, mut text) in nobodys {
-            let Some(author) = authors.get(&key.1) else {
-                // The same where the person's own does not read now: it is nobody else's.
-                let twin = format!("-{}", key.1);
-                if self.unread.iter().any(|name| name.ends_with(&twin)) {
+            let matched_author = provisional.as_deref().and_then(|mark| {
+                named_by_id
+                    .get(&key.1)?
+                    .iter()
+                    .find(|author| authors::author_mark(author) == mark)
+                    .cloned()
+            });
+            let Some(author) = matched_author else {
+                // Where the provisional author's own named file failed to read, leave this
+                // provisional unknown copy untouched until that named file reads.
+                let unread_twin = provisional.as_deref().is_some_and(|mark| {
+                    mark.len() >= 16 && self.unread.contains(&format!("{}-{}", &mark[..16], key.1))
+                });
+                if unread_twin {
                     self.unread.insert(stem(&key));
                 } else {
                     if let Some(mark) = provisional {
@@ -235,7 +270,7 @@ impl Kept {
                 }
                 continue;
             };
-            let mut own = (author.clone(), key.1.clone());
+            let mut own = (Some(author), key.1.clone());
             let has = self.texts.get(&own);
             if has.is_some_and(|has| has.version == text.version && has.text != text.text) {
                 // Neither is a later state of the other: both are theirs, side by side.
@@ -265,7 +300,9 @@ impl Kept {
         }
     }
 
-    /// Promote any provisional unknown texts whose mark matches the confirmed signed-in person.
+    /// Promote any persisted provisional unknown texts whose stable author mark matches the
+    /// confirmed signed-in person (even after credential rotation). Texts still waiting in
+    /// `self.early` from an unconfirmed current-run turn are skipped.
     fn promote_provisional(&mut self) {
         let Some((author, current_mark)) = self.current_person.clone() else {
             return;
@@ -273,7 +310,7 @@ impl Kept {
         let matched: Vec<_> = self
             .provisional
             .iter()
-            .filter(|(_, mark)| **mark == current_mark)
+            .filter(|(id, mark)| !self.early.contains_key(*id) && **mark == current_mark)
             .map(|(id, _)| id.clone())
             .collect();
         for id in matched {
@@ -301,7 +338,7 @@ impl Kept {
 
     /// Bring this to what is known of the turns by now, before anything is said of it.
     fn follow(&mut self, turns: &Turns) {
-        self.remembered = turns.remembered().map(str::to_owned);
+        self.remembered_author = turns.remembered_author().map(str::to_owned);
         self.current_person = turns
             .current_person_mark()
             .map(|(author, mark)| (author.clone(), mark));
@@ -311,19 +348,29 @@ impl Kept {
             self.held.clear();
             self.turn = turns.now();
         }
-        // Whoever wrote before they were known is known now: their texts are theirs from
-        // here on. The pages go on in the same turn and notice nothing.
+        // Resolve texts typed before identity was known using the exact per-turn proof.
         for (id, turn) in std::mem::take(&mut self.early) {
-            match turns.author_of(turn) {
-                Ok(Some(author)) => self.belongs_to(author, id),
-                Ok(None) if turns.is_known() && turn == turns.now() => {
-                    // Confirmed nobody is signed in during this first turn: the text belongs
-                    // to nobody after all, so clear its provisional mark on disk too.
+            match turns.proof_of(turn) {
+                Ok(TurnProof::Person(author)) => self.belongs_to(author, id),
+                Ok(TurnProof::Nobody) => {
+                    // Confirmed nobody was signed in during this turn: clear provisional mark.
                     if self.provisional.remove(&id).is_some() {
                         self.behind.insert((None, id));
                     }
                 }
-                _ => drop(self.early.insert(id, turn)),
+                Ok(TurnProof::Unconfirmed) => {
+                    if turns.is_known() {
+                        // First answer did not confirm the remembered credential (e.g. new sign-in
+                        // or different person): drop provisional binding so it is neither
+                        // auto-attributed nor stranded forever.
+                        if self.provisional.remove(&id).is_some() {
+                            self.behind.insert((None, id));
+                        }
+                    } else {
+                        self.early.insert(id, turn);
+                    }
+                }
+                Err(NeverGiven) => {}
             }
         }
         self.promote_provisional();
@@ -395,10 +442,22 @@ impl Kept {
     }
 
     fn held_elsewhere(&self, page: Page, key: &Key) -> bool {
-        self.held.get(key).is_some_and(|by| *by != page)
+        self.held.get(key).is_some_and(|held| held.page != page)
     }
 
-    /// What `page` says of its texts of one turn, which is `author`'s; it holds them from
+    fn is_hidden_provisional(&self, key: &Key) -> bool {
+        key.0.is_none() && self.provisional.contains_key(&key.1)
+    }
+
+    fn next_claim_token(&mut self) -> u32 {
+        self.claim_seq = self.claim_seq.wrapping_add(1);
+        if self.claim_seq == 0 {
+            self.claim_seq = 1;
+        }
+        self.claim_seq
+    }
+
+    /// What `page` says of its texts of one turn, whose proof is `proof`; it holds them from
     /// now on if it is there `still` and not listed in `loose`. `Ok` once the disk has it.
     /// Where the folder is owned by another process, nothing is read, mutated or written.
     /// Returns whether what other windows are offered changed.
@@ -406,7 +465,7 @@ impl Kept {
         &mut self,
         dir: &Path,
         (page, still): (Page, bool),
-        (turn, author): (Turn, Option<&Author>),
+        (turn, proof): (Turn, &TurnProof),
         texts: Vec<KeptTextVm>,
         ended: Vec<TextEndVm>,
         loose: &[String],
@@ -416,6 +475,7 @@ impl Kept {
         }
         // A failed read is the look's to say; what is typed now is kept without it.
         let _ = self.read(dir);
+        let author = proof.author();
         let loose_ids: BTreeSet<&str> = loose.iter().map(String::as_str).collect();
         let mut offered_changed = false;
         for end in ended {
@@ -430,14 +490,21 @@ impl Kept {
             }
             self.writer.insert(key.clone(), (page, turn));
             if still && turn == self.turn && !is_loose {
-                self.held.insert(key.clone(), page);
+                // Active editor hold: claim_token 0 so no obsolete claim token can release it.
+                self.held.insert(
+                    key.clone(),
+                    Held {
+                        page,
+                        claim_token: 0,
+                    },
+                );
             }
-            if author.is_none() && turn != UNKNOWN {
+            // Only unconfirmed early turns before the first identity answer inherit the
+            // startup remembered author binding — never a confirmed signed-out turn.
+            if matches!(proof, TurnProof::Unconfirmed) && turn != UNKNOWN && !self.known {
                 self.early.insert(key.1.clone(), turn);
-                if !self.known || turn != self.turn {
-                    if let Some(mark) = &self.remembered {
-                        self.provisional.insert(key.1.clone(), mark.clone());
-                    }
+                if let Some(mark) = &self.remembered_author {
+                    self.provisional.insert(key.1.clone(), mark.clone());
                 }
             }
             let has = self.texts.get(&key);
@@ -480,11 +547,12 @@ impl Kept {
         self.behind.insert(key);
     }
 
-    /// `page` puts an offered text into an editor: the text, for that page alone from now
-    /// on, or `None` where another one has it, or it is not as it was offered. Asked
-    /// twice it is answered twice.
-    fn claim(&mut self, page: Page, key: Key, version: u32) -> Option<KeptTextVm> {
-        if self.held_elsewhere(page, &key) {
+    /// `page` puts an offered text into an editor: the text and its unique claim token, for
+    /// that page alone from now on, or `None` where another one has it, it is hidden as a
+    /// provisional text, or it is not as it was offered. Asked twice it gets a newer token so
+    /// an obsolete reply can never unclaim the newer acquisition.
+    fn claim(&mut self, page: Page, key: Key, version: u32) -> Option<ClaimedTextVm> {
+        if self.is_hidden_provisional(&key) || self.held_elsewhere(page, &key) {
             return None;
         }
         let text = self.texts.get(&key)?;
@@ -492,9 +560,10 @@ impl Kept {
             return None;
         }
         let text = text.clone();
+        let claim_token = self.next_claim_token();
         self.writer.insert(key.clone(), (page, self.turn));
-        self.held.insert(key, page);
-        Some(text)
+        self.held.insert(key, Held { page, claim_token });
+        Some(ClaimedTextVm { claim_token, text })
     }
 
     /// Bring the disk to what is held here: only what changed, and each on its own, so
@@ -561,25 +630,29 @@ impl Kept {
         &'a self,
         author: Option<&'a Author>,
     ) -> impl Iterator<Item = (&'a Key, &'a KeptTextVm)> {
-        self.texts.iter().filter(move |(key, _)| {
-            key.0.as_ref() == author && !(author.is_none() && self.provisional.contains_key(&key.1))
-        })
+        self.texts
+            .iter()
+            .filter(move |(key, _)| key.0.as_ref() == author && !self.is_hidden_provisional(key))
     }
 
     /// `page` is gone, with its editors.
     fn let_go(&mut self, page: Page) {
-        self.held.retain(|_, by| *by != page);
+        self.held.retain(|_, held| held.page != page);
     }
 
     /// The person needs a text no more that was offered to `page`, and is in no editor.
     fn refuse(&mut self, page: Page, key: Key, version: u32) {
-        if !self.held_elsewhere(page, &key) {
+        if !self.is_hidden_provisional(&key) && !self.held_elsewhere(page, &key) {
             self.end((page, self.turn), key, version);
         }
     }
 
-    fn unclaim(&mut self, page: Page, key: &Key) -> bool {
-        if self.held.get(key) == Some(&page) {
+    /// Release a claim only when both `page` and the exact non-zero `claim_token` match.
+    fn unclaim(&mut self, page: Page, key: &Key, claim_token: u32) -> bool {
+        if claim_token == 0 {
+            return false;
+        }
+        if self.held.get(key) == Some(&Held { page, claim_token }) {
             self.held.remove(key);
             return true;
         }
@@ -590,7 +663,14 @@ impl Kept {
         let mut changed = false;
         for id in ids {
             let key = self.key(writer, author, id);
-            changed |= self.unclaim(writer.0, &key);
+            if self
+                .held
+                .get(&key)
+                .is_some_and(|held| held.page == writer.0)
+            {
+                self.held.remove(&key);
+                changed = true;
+            }
         }
         changed
     }
@@ -749,9 +829,9 @@ pub(crate) fn take(
         return Ok((false, Err(held_elsewhere_error())));
     }
     with(dir, |kept, turns, dir| {
-        let author = turns.author_of(turn)?;
+        let proof = turns.proof_of(turn)?;
         // Asked under the lock: a page that is gone by now holds nothing.
-        Ok(kept.take(dir, (page, still()), (turn, author), texts, ended, loose))
+        Ok(kept.take(dir, (page, still()), (turn, proof), texts, ended, loose))
     })
 }
 
@@ -763,7 +843,7 @@ pub(crate) fn claim(
     turn: Turn,
     id: &str,
     version: u32,
-) -> Option<KeptTextVm> {
+) -> Option<ClaimedTextVm> {
     if !process_may_own_folder() {
         return None;
     }
@@ -810,14 +890,14 @@ pub(crate) fn refuse(
     })
 }
 
-pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str) -> bool {
+pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str, claim_token: u32) -> bool {
     if !process_may_own_folder() {
         return false;
     }
     with(dir, |kept, turns, _| {
         if let Ok(author) = turns.author_of(turn) {
             let key = kept.key((page, turn), author, id);
-            return kept.unclaim(page, &key);
+            return kept.unclaim(page, &key, claim_token);
         }
         false
     })
@@ -926,6 +1006,11 @@ struct Found {
 fn read(dir: &Path, _lock: &FolderLock) -> std::io::Result<Found> {
     let mut found = Found::default();
     let folder = dir.join(FOLDER);
+    match std::fs::symlink_metadata(&folder) {
+        Ok(_) => check_real_dir(&folder)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => return Err(error),
+    }
     let entries = match std::fs::read_dir(&folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
@@ -1027,18 +1112,45 @@ fn remove(folder: &Path, key: &Key, _lock: &FolderLock) -> std::io::Result<()> {
     }
 }
 
-/// Make the folder, for this user alone.
+/// Validate that `folder` is a real directory, never a symlink.
+fn check_real_dir(folder: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(folder)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the unsaved-files folder is not a real directory",
+        ));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32,
+        );
+        let _ = options.open(folder)?;
+    }
+    Ok(())
+}
+
+/// Make the folder, for this user alone; reject symlinked or non-directory paths.
 fn make(folder: &Path) -> std::io::Result<()> {
-    if folder.is_dir() {
-        return Ok(());
+    match std::fs::symlink_metadata(folder) {
+        Ok(_) => return check_real_dir(folder),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let mut made = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
     match made.create(folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => check_real_dir(folder),
         Err(error) => Err(error),
-        Ok(()) => folder.parent().map_or(Ok(()), sync_folder),
+        Ok(()) => {
+            check_real_dir(folder)?;
+            folder.parent().map_or(Ok(()), sync_folder)
+        }
     }
 }
 

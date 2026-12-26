@@ -17,7 +17,7 @@ server: string | null, phase: HqPhase,
 /**
  * The server row's line.
  */
-sentence: string, device: HqThisDeviceVm | null, holder?: HqHolderVm, databases: Array<HqDatabaseVm>, 
+sentence: string, device: HqThisDeviceVm | null, holder?: HqHolderVm, databases: Array<HqDatabaseVm>,
 /**
  * Commits waiting on this device that no server takes: the local
  * replica's, and with no address set every held replica's.
