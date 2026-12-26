@@ -3,7 +3,7 @@
  * on it, and the hands of a person. Whoever uses it mocks what `page-mocks.ts` stands in for.
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, expect, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet } from "@/lib/ipc/client";
@@ -33,6 +33,11 @@ const client = {
   call: (...asked: Parameters<CoreClient["call"]>) => answers.call(...asked),
   watch: (...asked: Parameters<CoreClient["watch"]>) => answers.watch(...asked),
 } as CoreClient;
+
+// What the first page asks for is loaded here: on a busy machine that alone takes longer than a test waits for a page.
+beforeAll(async () => {
+  await Promise.all([import("@/lib/viewers"), import("@/components/keeperbook/page-viewer")]);
+}, 60_000);
 
 beforeEach(() => {
   at.writable = true;
