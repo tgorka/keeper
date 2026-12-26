@@ -719,10 +719,6 @@ impl Files {
             })
             .collect();
         let open = writes == Some(Writes::Open);
-        let folder_bound = self
-            .local_store()
-            .drive(drive)?
-            .is_some_and(|row| row.folder.is_some());
         let empty = entries.is_empty() && after.is_none() && page.next.is_none();
         let root = listing.folder.path.is_empty();
         Ok(ReadOnlyListingVm {
@@ -735,7 +731,7 @@ impl Files {
             folder_local: listing.folder.local,
             collection: listing.collection,
             card: self.drive_card(drive)?,
-            edit_id: (open && folder_bound).then(|| self.reference(drive).drive_id()),
+            edit_id: if open { self.folder_id(drive)? } else { None },
             queued: queued_sentence(&waiting),
             pick_upload: open && crate::organise::PICKER_GIVES_PATHS,
             drop_upload: open && crate::organise::DROP_GIVES_PATHS,

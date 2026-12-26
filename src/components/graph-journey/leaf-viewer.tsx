@@ -309,6 +309,8 @@ type Shown =
       file: ViewerFile;
       entry: ViewerEntry;
       text: string;
+      /** The drive its media blocks are resolved in; `null` while that has no folder on this device. */
+      driveId: string | null;
     }
   | { kind: "pdf"; entryId: string; file: ViewerFile; entry: ViewerEntry; bytes: Uint8Array }
   | { kind: "refused"; entryId: string; file: ViewerFile; entry: ViewerEntry; sentence: string }
@@ -473,7 +475,8 @@ async function read(
     // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
     // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
     const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
-    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text };
+    const driveId = meta?.drive_id ?? null;
+    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text, driveId };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -539,6 +542,8 @@ export interface LeafViewerProps {
    * says there what they would. Absent in a window of its own.
    */
   frame?: HostFrame;
+  /** Whether a text's media blocks have their player here (`JourneyShell.playsMedia`). */
+  playsMedia?: boolean;
 }
 
 const NEVER = () => () => {};
@@ -638,6 +643,7 @@ function Body({
   onPassageSelect,
   views,
   fileFrame,
+  playsMedia,
 }: {
   shown: Shown;
   title: string;
@@ -651,6 +657,7 @@ function Body({
   /** Where the views of a text stand in the frame's bar. */
   views: HTMLElement | null;
   fileFrame?: FileFrame;
+  playsMedia: boolean;
 }) {
   const mayChange = useMayChange();
   switch (shown.kind) {
@@ -701,7 +708,7 @@ function Body({
             noteMode={isMarkdown && savable}
             onChange={savable ? onChange : undefined}
             onSave={savable ? onSave : undefined}
-            preview={{ vaultId: null }}
+            preview={{ vaultId: null, mediaDrive: playsMedia ? shown.driveId : null }}
             editor={TextEditorSurface}
             onPassageSelect={onPassageSelect}
             live={live}
@@ -758,6 +765,7 @@ export function LeafViewer({
   onFileResolved,
   onFileAccessLost,
   frame,
+  playsMedia = false,
 }: LeafViewerProps) {
   const stand = useSyncExternalStore<HostStand | null>(
     frame?.subscribe ?? NEVER,
@@ -2329,6 +2337,7 @@ export function LeafViewer({
             <div className="journey-viewer-body" data-testid="journey-viewer-body">
               <Body
                 shown={shown}
+                playsMedia={playsMedia}
                 title={name}
                 draft={draft}
                 live={liveBridge}

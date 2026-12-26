@@ -181,6 +181,7 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   nodeOfEntry: async (domain, entryId) =>
     (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
+  playsMedia: true,
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
@@ -261,6 +262,7 @@ const detachedJourneyShell: JourneyShell = {
   pickFolder: undefined,
   openLink: undefined,
   nodeOfEntry: undefined,
+  playsMedia: undefined,
   closeWindow: journeyClose,
   pictures: { read: readFile },
   nodeOpen: undefined,

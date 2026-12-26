@@ -1272,11 +1272,15 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
                     .map_err(|error| retry(error.to_string()))?;
                 let size = version.map_or(fetched.entry.entry.size, |version| version.size);
+                let drive_id = files
+                    .folder_id(&fetched.entry.entry.drive)
+                    .map_err(|error| retry(error.to_string()))?;
                 Ok(serde_json::json!({
                     "name": fetched.entry.entry.name,
                     "media_type": fetched.entry.entry.media_type,
                     "size_bytes": size,
                     "fetched": fetched.fetched,
+                    "drive_id": drive_id,
                 }))
             })
             .await
