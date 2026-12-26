@@ -249,21 +249,15 @@ async fn list_is_the_view_s_default_lens_and_order() {
     assert!(!default_page.rows[2].pinned);
     assert!(default_page.rows.iter().all(|row| !row.archived));
 
-    let with_private: NotesPage = serde_json::from_value(
-        call(
-            &f.dispatcher,
-            "notes.list",
-            json!({"vault": "main", "include_private": true}),
-        )
-        .await
-        .unwrap(),
+    // `include_private` is keeper's window's alone: refused from the socket.
+    let refused = call(
+        &f.dispatcher,
+        "notes.list",
+        json!({"vault": "main", "include_private": true}),
     )
-    .unwrap();
-    assert_eq!(with_private.total, 6);
-    assert_eq!(
-        row_ids(&with_private),
-        vec!["pin-new", "pin-old", "secret", "tie-a", "tie-b", "older"]
-    );
+    .await
+    .expect_err("include_private from wire");
+    assert_eq!(refused.code, ErrorCode::InvalidArgument);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -808,7 +802,9 @@ async fn no_write_follows_a_link_out_of_the_vault() {
     }
 
     // The index lists the note behind the folder link (a stale or swapped
-    // parent); renaming or trashing it must not move the outside file.
+    // parent); renaming or trashing it must not move the outside file. Because
+    // the file cannot be read inside the vault, the wire gate refuses it before
+    // any write runs.
     let rename = call(
         &f.dispatcher,
         "notes.rename",
@@ -816,7 +812,7 @@ async fn no_write_follows_a_link_out_of_the_vault() {
     )
     .await
     .expect_err("rename through a link");
-    assert_note_refused(&rename, "rename");
+    assert_eq!(rename.code, ErrorCode::Refused, "rename: {rename:?}");
     let trash = call(
         &f.dispatcher,
         "notes.trash",
@@ -824,7 +820,7 @@ async fn no_write_follows_a_link_out_of_the_vault() {
     )
     .await
     .expect_err("trash through a link");
-    assert_note_refused(&trash, "trash");
+    assert_eq!(trash.code, ErrorCode::Refused, "trash: {trash:?}");
 
     // keeper's own trash folder linked out of the vault.
     symlink(&outside, f.main.join(".keeper")).unwrap();

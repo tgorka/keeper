@@ -222,6 +222,21 @@ impl WireHost for DaemonHost {
         })
     }
 
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        self.live().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        self.live().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.live().actor(domain)
     }

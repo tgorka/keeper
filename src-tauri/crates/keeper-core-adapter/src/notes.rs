@@ -15,15 +15,19 @@ use keeper_notes::index::IndexSnapshot;
 use keeper_notes::search;
 use keeper_notes_api::catalogue::OPERATIONS;
 use keeper_notes_api::{
-    CreateAnswer, CreateInput, NoteHit, NothingInput, ReadAnswer, ReadInput, Revision,
-    SearchAnswer, SearchInput, MAX_SEARCH_HITS, MODULE, READ_PAGE_BYTES,
+    CreateAnswer, CreateInput, HistoryInput, NoteHit, NothingInput, ReadAnswer, ReadInput,
+    RenameInput, Revision, SearchAnswer, SearchInput, TrashInput, MAX_SEARCH_HITS, MODULE,
+    READ_PAGE_BYTES,
 };
 use keeper_runtime_api::{
-    Bindings, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read, Write,
+    Bindings, CallContext, Caller, Contributions, ErrorCode, Manifest, Module, OpError, Read, Write,
 };
 use serde_json::Value;
 
+use crate::notes_open::{AllShut, OpenVaults};
 use crate::{not_found, notes_read, notes_write, unavailable};
+
+pub use crate::notes_open::{open_text, Shut};
 
 /// The vaults a wire caller reaches now, by id, in the tick's order: the
 /// ticked ones (`wire.vaults`) this device holds — the very list the
@@ -172,23 +176,70 @@ fn page(text: &str, cursor: Option<&str>) -> Result<(String, Option<String>), Op
 /// `reach`.
 pub struct NotesModule {
     vaults: Arc<dyn NotesVaults>,
+    /// The same vaults for whoever is not the person.
+    open: Arc<OpenVaults>,
     reach: Reach,
+}
+
+/// The vaults as one caller has them.
+#[derive(Clone)]
+struct By {
+    vaults: Arc<dyn NotesVaults>,
+    /// Set for whoever is not the person: what refuses one private note.
+    open: Option<Arc<OpenVaults>>,
+}
+
+impl By {
+    /// Whether `note` of `vault` may be asked for or changed.
+    fn admit(&self, vault: &str, note: &str) -> Result<(), OpError> {
+        self.open
+            .as_ref()
+            .map_or(Ok(()), |open| open.admit(vault, note))
+    }
 }
 
 impl NotesModule {
     #[must_use]
     pub fn new(vaults: Arc<dyn NotesVaults>, reach: Reach) -> Self {
-        Self { vaults, reach }
+        Self {
+            open: Arc::new(OpenVaults::new(Arc::clone(&vaults), Arc::new(AllShut))),
+            vaults,
+            reach,
+        }
+    }
+
+    /// The module that tells by `shut` which notes whoever is not the person may
+    /// have. Without it they have none.
+    #[must_use]
+    pub fn behind(mut self, shut: Arc<dyn Shut>) -> Self {
+        self.open = Arc::new(OpenVaults::new(Arc::clone(&self.vaults), shut));
+        self
+    }
+
+    /// The vaults as `caller` has them.
+    fn by(&self) -> impl Fn(&Caller) -> By + Send + Sync + Clone + 'static {
+        let (vaults, open) = (Arc::clone(&self.vaults), Arc::clone(&self.open));
+        move |caller| {
+            if caller.is_local() {
+                return By {
+                    vaults: Arc::clone(&vaults),
+                    open: None,
+                };
+            }
+            By {
+                vaults: Arc::clone(&open) as Arc<dyn NotesVaults>,
+                open: Some(Arc::clone(&open)),
+            }
+        }
     }
 }
 
-pub(crate) async fn blocking<T, F>(vaults: &Arc<dyn NotesVaults>, f: F) -> Result<Value, OpError>
+async fn blocking<T, F>(by: By, f: F) -> Result<Value, OpError>
 where
     T: serde::Serialize + Send + 'static,
-    F: FnOnce(&dyn NotesVaults) -> Result<T, OpError> + Send + 'static,
+    F: FnOnce(&By) -> Result<T, OpError> + Send + 'static,
 {
-    let vaults = Arc::clone(vaults);
-    let answer = tokio::task::spawn_blocking(move || f(vaults.as_ref()))
+    let answer = tokio::task::spawn_blocking(move || f(&by))
         .await
         .map_err(|e| unavailable("internal", e))??;
     serde_json::to_value(answer).map_err(|e| unavailable("internal", e))
@@ -205,7 +256,17 @@ fn search_vault(vaults: &dyn NotesVaults, input: &SearchInput) -> Result<SearchA
     Ok(SearchAnswer { hits })
 }
 
-fn read_note(vaults: &dyn NotesVaults, input: &ReadInput) -> Result<ReadAnswer, OpError> {
+/// Where the note `id` of `vault` lies, for whoever is not the person: the
+/// dispatcher looks an answer about one note through by its place.
+fn place(by: &By, vault: &str, id: &str) -> Option<String> {
+    by.open.as_ref()?;
+    let index = by.vaults.index(vault).ok()?;
+    index.by_id(id).map(|entry| entry.path.clone())
+}
+
+fn read_note(by: &By, input: &ReadInput) -> Result<ReadAnswer, OpError> {
+    by.admit(&input.vault, &input.note)?;
+    let vaults = by.vaults.as_ref();
     let body = vaults
         .read(&input.vault, &input.note)
         .map_err(vault_error)?;
@@ -221,6 +282,7 @@ fn read_note(vaults: &dyn NotesVaults, input: &ReadInput) -> Result<ReadAnswer, 
         text,
         bytes: body.text.len() as u64,
         next,
+        path: place(by, &input.vault, &input.note),
     })
 }
 
@@ -235,75 +297,124 @@ impl Module for NotesModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let vaults = Arc::clone(&self.vaults);
+        let by = self.by();
         bindings.read(
             "notes.search",
-            move |_: CallContext<Read>, input: SearchInput| {
-                let vaults = Arc::clone(&vaults);
-                async move { blocking(&vaults, move |v| search_vault(v, &input)).await }
+            move |context: CallContext<Read>, input: SearchInput| {
+                let by = by(context.caller());
+                async move { blocking(by, move |by| search_vault(by.vaults.as_ref(), &input)).await }
             },
         );
-        let vaults = Arc::clone(&self.vaults);
+        let by = self.by();
         bindings.read(
             "notes.read",
-            move |_: CallContext<Read>, input: ReadInput| {
-                let vaults = Arc::clone(&vaults);
-                async move { blocking(&vaults, move |v| read_note(v, &input)).await }
+            move |context: CallContext<Read>, input: ReadInput| {
+                let by = by(context.caller());
+                async move { blocking(by, move |by| read_note(by, &input)).await }
             },
         );
-        let vaults = Arc::clone(&self.vaults);
+        let by = self.by();
         let reach = Arc::clone(&self.reach);
         bindings.read(
             "notes.vaults",
-            move |_: CallContext<Read>, _: NothingInput| {
-                let vaults = Arc::clone(&vaults);
+            move |context: CallContext<Read>, _: NothingInput| {
+                let by = by(context.caller());
                 let reach = Arc::clone(&reach);
-                async move { blocking(&vaults, move |v| Ok(notes_read::vaults(v, &reach()))).await }
+                async move {
+                    blocking(by, move |by| {
+                        Ok(notes_read::vaults(by.vaults.as_ref(), &reach()))
+                    })
+                    .await
+                }
             },
         );
-        bind_read(bindings, "notes.list", &self.vaults, notes_read::list);
-        bind_read(bindings, "notes.query", &self.vaults, notes_read::query);
-        bind_read(bindings, "notes.history", &self.vaults, notes_read::history);
-        bind_read(bindings, "notes.tags", &self.vaults, notes_read::tags);
-        bind_write(bindings, "notes.create", &self.vaults, notes_write::create);
-        bind_write(bindings, "notes.trash", &self.vaults, notes_write::trash);
-        bind_write(bindings, "notes.rename", &self.vaults, notes_write::rename);
+        let by = self.by();
+        bindings.read(
+            "notes.history",
+            move |context: CallContext<Read>, input: HistoryInput| {
+                let by = by(context.caller());
+                async move {
+                    blocking(by, move |by| {
+                        by.admit(&input.vault, &input.note)?;
+                        let mut answer = notes_read::history(by.vaults.as_ref(), &input)?;
+                        answer.path = place(by, &input.vault, &input.note);
+                        Ok(answer)
+                    })
+                    .await
+                }
+            },
+        );
+        self.read(bindings, "notes.list", notes_read::list);
+        self.read(bindings, "notes.query", notes_read::query);
+        self.read(bindings, "notes.tags", notes_read::tags);
+        // A private note is changed by the person alone: none of these can be a
+        // proposal.
+        self.write(
+            bindings,
+            "notes.create",
+            |_: &CreateInput| None,
+            notes_write::create,
+        );
+        self.write(
+            bindings,
+            "notes.trash",
+            |input: &TrashInput| Some((input.vault.clone(), input.note.clone())),
+            notes_write::trash,
+        );
+        self.write(
+            bindings,
+            "notes.rename",
+            |input: &RenameInput| Some((input.vault.clone(), input.note.clone())),
+            notes_write::rename,
+        );
     }
 }
 
-/// Bind read `id` to `f` over `vaults`, run off the async workers.
-fn bind_read<I, T>(
-    bindings: &mut Bindings,
-    id: &'static str,
-    vaults: &Arc<dyn NotesVaults>,
-    f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
-) where
-    I: serde::de::DeserializeOwned + Send + 'static,
-    T: serde::Serialize + Send + 'static,
-{
-    let vaults = Arc::clone(vaults);
-    bindings.read(id, move |_: CallContext<Read>, input: I| {
-        let vaults = Arc::clone(&vaults);
-        async move { blocking(&vaults, move |v| f(v, &input)).await }
-    });
-}
+impl NotesModule {
+    /// Bind read `id` to `f` over the caller's vaults, run off the async workers.
+    fn read<I, T>(
+        &self,
+        bindings: &mut Bindings,
+        id: &'static str,
+        f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
+    ) where
+        I: serde::de::DeserializeOwned + Send + 'static,
+        T: serde::Serialize + Send + 'static,
+    {
+        let by = self.by();
+        bindings.read(id, move |context: CallContext<Read>, input: I| {
+            let by = by(context.caller());
+            async move { blocking(by, move |by| f(by.vaults.as_ref(), &input)).await }
+        });
+    }
 
-/// Bind write `id` to `f` over `vaults`, run off the async workers. The
-/// dispatcher has applied the write mode (MA/OQ-1) before this runs.
-fn bind_write<I, T>(
-    bindings: &mut Bindings,
-    id: &'static str,
-    vaults: &Arc<dyn NotesVaults>,
-    f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
-) where
-    I: serde::de::DeserializeOwned + Send + 'static,
-    T: serde::Serialize + Send + 'static,
-{
-    let vaults = Arc::clone(vaults);
-    bindings.write(id, move |_: CallContext<Write>, input: I| {
-        let vaults = Arc::clone(&vaults);
-        async move { blocking(&vaults, move |v| f(v, &input)).await }
-    });
+    /// Bind write `id` to `f` over the caller's vaults, run off the async workers;
+    /// `of` is the vault and the note it changes. The dispatcher has applied the
+    /// write mode (MA/OQ-1) before this runs.
+    fn write<I, T>(
+        &self,
+        bindings: &mut Bindings,
+        id: &'static str,
+        of: fn(&I) -> Option<(String, String)>,
+        f: fn(&dyn NotesVaults, &I) -> Result<T, OpError>,
+    ) where
+        I: serde::de::DeserializeOwned + Send + 'static,
+        T: serde::Serialize + Send + 'static,
+    {
+        let by = self.by();
+        bindings.write(id, move |context: CallContext<Write>, input: I| {
+            let by = by(context.caller());
+            async move {
+                blocking(by, move |by| {
+                    if let Some((vault, note)) = of(&input) {
+                        by.admit(&vault, &note)?;
+                    }
+                    f(by.vaults.as_ref(), &input)
+                })
+                .await
+            }
+        });
+    }
 }
 
 #[cfg(test)]

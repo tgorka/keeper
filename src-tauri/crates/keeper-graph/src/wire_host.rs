@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use keeper_files_api::hand_in::HandIn;
 use keeper_ports::Source;
+use keeper_private::Door;
 use keeper_runtime_api::{
-    DomainRef, Door, EdgeFacts, ErrorCode, Facts, FileAt, OpError, OpenProposals, ProposalMade,
-    WireHost, WirePolicy,
+    Addressed, DomainRef, Door as WireDoor, EdgeFacts, ErrorCode, Facts, FileAt, OpError,
+    OpenProposals, ProposalMade, WireHost, WirePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -311,11 +312,11 @@ fn status_in(source: &Source, table: &str, proposal_id: &str, revision: &str) ->
         .map(ToOwned::to_owned)
 }
 
-fn door_name(door: Door) -> &'static str {
+fn door_name(door: WireDoor) -> &'static str {
     match door {
-        Door::Cli => "cli",
-        Door::Mcp => "mcp",
-        Door::Web => "web",
+        WireDoor::Cli => "cli",
+        WireDoor::Mcp => "mcp",
+        WireDoor::Web => "web",
     }
 }
 
@@ -334,7 +335,13 @@ pub struct GraphWireHost {
     data_dir: PathBuf,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     vaults: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    door: Door,
+    /// The drive a vault's notes are of ([`GraphWireHost::with_drives`]).
+    drive_of: Box<DriveOf>,
 }
+
+/// The domain and the drive whose folder a vault is, by the vault's id.
+pub type DriveOf = dyn Fn(&str) -> Option<(DomainRef, String)> + Send + Sync;
 
 impl GraphWireHost {
     /// Creates a new [`GraphWireHost`] from a policy supplier, held domains,
@@ -356,7 +363,18 @@ impl GraphWireHost {
             data_dir,
             clock,
             vaults: Box::new(Vec::new),
+            door: Door::unread(),
+            drive_of: Box::new(|_| None),
         }
+    }
+
+    /// The same host, telling what is marked private by `door`, which its modules
+    /// read their domains through as well. Without one no text can be read, so
+    /// whatever can hold a tag counts as private.
+    #[must_use]
+    pub fn behind(mut self, door: Door) -> Self {
+        self.door = door;
+        self
     }
 
     /// The same host, reaching the notes vaults `vaults` answers at each call
@@ -365,6 +383,17 @@ impl GraphWireHost {
     #[must_use]
     pub fn with_vaults(mut self, vaults: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
         self.vaults = Box::new(vaults);
+        self
+    }
+
+    /// The same host, telling of a vault's notes by the drive they are of. A note
+    /// of a vault that is no drive's counts as private: nothing here can tell.
+    #[must_use]
+    pub fn with_drives(
+        mut self,
+        drive_of: impl Fn(&str) -> Option<(DomainRef, String)> + Send + Sync + 'static,
+    ) -> Self {
+        self.drive_of = Box::new(drive_of);
         self
     }
 
@@ -384,6 +413,12 @@ impl GraphWireHost {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// `read` with the server, the replica and the drive the notes of `vault` are of.
+    fn of_vault<T>(&self, vault: &str, read: impl FnOnce(&str, &Source, &str) -> T) -> Option<T> {
+        let (domain, drive) = (self.drive_of)(vault)?;
+        Some(read(&domain.server, self.source(&domain)?, &drive))
     }
 
     /// Returns the local replica [`Source`] for `domain`, if this device holds it.
@@ -536,6 +571,40 @@ impl WireHost for GraphWireHost {
             Some(source) => Box::new(ReplicaFacts { source }),
             None => Box::new(EmptyFacts),
         }
+    }
+
+    fn names_private(&self, place: &Addressed, input: &Value, changes: bool) -> bool {
+        let named = match place {
+            Addressed::Domain(domain) => self
+                .source(domain)
+                .map(|source| self.door.names(&domain.server, source, input, changes)),
+            Addressed::Vault(vault) => self.of_vault(vault, |server, source, drive| {
+                self.door.names_note(server, source, drive, input)
+            }),
+        };
+        match named {
+            Some(Ok(named)) => named,
+            Some(Err(error)) => {
+                tracing::warn!(%error, "whether something private was asked for is not known");
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn without_private(&self, place: &Addressed, answer: Value) -> Option<Value> {
+        let told = match place {
+            Addressed::Domain(domain) => self
+                .source(domain)
+                .map(|source| self.door.without(&domain.server, source, answer)),
+            Addressed::Vault(vault) => self.of_vault(vault, |server, source, drive| {
+                self.door.without_notes(server, source, drive, answer)
+            }),
+        };
+        told?.unwrap_or_else(|error| {
+            tracing::warn!(%error, "whether an answer says something private is not known");
+            None
+        })
     }
 
     fn actor(&self, domain: &DomainRef) -> Option<String> {

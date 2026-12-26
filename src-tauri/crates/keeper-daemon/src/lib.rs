@@ -306,6 +306,21 @@ impl WireHost for LiveHost {
             domain: domain.clone(),
         })
     }
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        self.now().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        self.now().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.now().actor(domain)
     }
@@ -555,6 +570,8 @@ mod tests_messages;
 mod tests_pair;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_phone;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_private;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_replicas;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

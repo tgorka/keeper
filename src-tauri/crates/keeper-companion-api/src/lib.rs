@@ -29,7 +29,7 @@
 //! the one-time code that signs it in, and which conversations wait for the
 //! person, for the notices keeper shows. No webview ever receives any.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -1371,6 +1371,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::App,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -1401,7 +1402,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<CompanionNoInput>,
         schema::<CompanionStatusVm>,
         &["companion", "status"],
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         THREADS,
         Kind::Query,

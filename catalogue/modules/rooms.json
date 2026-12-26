@@ -115,6 +115,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -267,6 +268,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -387,6 +389,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -515,6 +518,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -630,6 +634,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -957,6 +962,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1077,6 +1083,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1337,6 +1344,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1482,6 +1490,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2025,6 +2034,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2145,6 +2155,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2271,6 +2282,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2435,6 +2447,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2554,6 +2567,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"

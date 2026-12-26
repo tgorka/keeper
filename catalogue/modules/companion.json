@@ -172,6 +172,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "take keeper's credential from the companion server on this device",
@@ -352,6 +353,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "give keeper's and the companion window's credentials back",
@@ -585,6 +587,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "which projects' conversations are kept, and in which drive",
@@ -694,6 +697,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "which conversations wait for the person now, or a long poll for a change, for the notices keeper's own native code shows; never what is asked",
@@ -1032,6 +1036,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "a shelf's first page once the index's revision passes the one given",
@@ -1136,6 +1141,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "settle, unsettle, archive, unarchive, pin, unpin, snooze or unsnooze one conversation",
@@ -1190,6 +1196,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "write one conversation to its session now",
@@ -1270,6 +1277,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "send one user message to a conversation with an idempotent command id, for keeper's own windows alone",
@@ -1688,6 +1696,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "what Settings shows of the companion: the server found, its projects, what is kept and where, and the drives with their readers",
@@ -1764,6 +1773,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "whether the companion server's local speech transcriber on this device is ready, for keeper's own windows alone",
@@ -1944,6 +1954,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "whether the companion is on, found, its version, connected, and history's state, with a reason in words; never a title, a count or a project",
@@ -2007,6 +2018,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "stop the active run of one conversation, for keeper's own windows alone",
@@ -2348,6 +2360,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
@@ -2408,6 +2421,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "transcribe bounded local dictation audio through the companion server's local route alone, for keeper's own windows alone",
@@ -2893,6 +2907,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "one conversation's transcript snapshot or incremental live updates, for keeper's own windows alone",
@@ -2989,6 +3004,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "where the companion window goes, for keeper's own native opener; it issues no code",
@@ -3045,6 +3061,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "a one-time code that signs the companion window in, for keeper's own native opener",
@@ -3122,6 +3139,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "answer an open question of a local companion workflow run once per answer id, for keeper's own windows alone",
@@ -3182,6 +3200,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "cancel a local companion workflow run, for keeper's own windows alone",
@@ -3248,6 +3267,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "start a local companion workflow run with an idempotency key and JSON object input, for keeper's own windows alone",
@@ -3648,6 +3668,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "local companion workflows, recent runs and open questions, or a long poll for changes, for keeper's own windows alone",

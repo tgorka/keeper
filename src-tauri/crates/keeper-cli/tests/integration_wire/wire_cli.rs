@@ -90,6 +90,7 @@ const fn op(
         effect,
         summary: "a fixture operation",
         scope: Scope::App,
+        private: keeper_runtime_api::Private::CarriesNone,
         proposal: ProposalForm::None,
         input,
         output: schema::<Value>,

@@ -6,7 +6,8 @@
 //! handlers are keeper-core adapter's, over the `Hq` the app holds.
 
 use keeper_runtime_api::{
-    CliHint, Effect, ErrorCode, Kind, OpError, OperationSpec, PageSpec, ProposalForm, Schema, Scope,
+    CliHint, Effect, ErrorCode, Kind, OpError, OperationSpec, PageSpec, Private, ProposalForm,
+    Schema, Scope,
 };
 use serde_json::Value;
 
@@ -40,6 +41,7 @@ const fn domain_op(
         effect,
         summary,
         scope: Scope::Domain("/target"),
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -109,6 +111,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         summary: "a listed domain's agent conversations, most recent first: title, agent, \
                   archived, last activity, attention, and the other drives its agent reads",
         scope: Scope::Domain("/target"),
+        private: Private::CarriesNone,
         proposal: ProposalForm::None,
         input: list_input,
         output: list_answer,
@@ -132,6 +135,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         summary: "an agent conversation's messages, oldest first, as this device holds them; \
                   reading it marks nothing read",
         scope: Scope::Domain("/target"),
+        private: Private::CarriesNone,
         proposal: ProposalForm::None,
         input: read_input,
         output: read_answer,
@@ -158,6 +162,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         effect: Effect::Read,
         summary: "each message an agent conversation gains from now on, in order",
         scope: Scope::Domain("/target"),
+        private: Private::CarriesNone,
         proposal: ProposalForm::None,
         input: follow_input,
         output: follow_event,
@@ -181,6 +186,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         summary: "write a message into an agent conversation as the person; it is not marked \
                   as a tool's",
         scope: Scope::Domain("/target"),
+        private: Private::Proposes,
         proposal: ProposalForm::None,
         input: send_input,
         output: send_answer,
@@ -207,7 +213,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["sessions", "members"],
             positional: &["/session"],
         },
-    ),
+    ).treats(Private::CarriesNone),
     domain_op(
         "sessions.drives",
         (Kind::Query, Effect::Read),
@@ -218,7 +224,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["sessions", "drives"],
             positional: &["/session"],
         },
-    ),
+    ).treats(Private::CarriesNone),
     domain_op(
         "sessions.approvals",
         (Kind::Query, Effect::Read),
@@ -229,7 +235,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["sessions", "approvals"],
             positional: &[],
         },
-    ),
+    ).treats(Private::LeavesOut),
     domain_op(
         "sessions.mention_preview",
         (Kind::Query, Effect::Read),
@@ -239,7 +245,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["sessions", "mention-preview"],
             positional: &["/session", "/before"],
         },
-    ),
+    ).treats(Private::CarriesNone),
     domain_op(
         "sessions.rename",
         (Kind::Command, Effect::Write),
@@ -296,7 +302,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["sessions", "usage"],
             positional: &["/days"],
         },
-    ),
+    ).treats(Private::CarriesNone),
 ];
 
 /// The agents module's operations (socket rung B).
@@ -311,7 +317,8 @@ pub static AGENTS_OPERATIONS: &[OperationSpec] = &[
             words: &["agents", "list"],
             positional: &[],
         },
-    ),
+    )
+    .treats(Private::CarriesNone),
     domain_op(
         "agents.grants",
         (Kind::Query, Effect::Read),
@@ -321,7 +328,8 @@ pub static AGENTS_OPERATIONS: &[OperationSpec] = &[
             words: &["agents", "grants"],
             positional: &[],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     domain_op(
         "agents.revoke_grant",
         (Kind::Command, Effect::Write),
@@ -344,4 +352,5 @@ pub static HQ_OPERATIONS: &[OperationSpec] = &[domain_op(
         words: &["hq", "status"],
         positional: &[],
     },
-)];
+)
+.treats(Private::CarriesNone)];

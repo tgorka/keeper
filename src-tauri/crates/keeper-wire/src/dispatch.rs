@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use keeper_runtime::WireDispatcher;
-use keeper_runtime_api::{Door, Hosted, Kind, OpError, Reply};
+use keeper_runtime_api::{Door, Hosted, Kind, OpError, Private, Reply};
 use keeper_wire_api::{Detail, OperationEntry, OperationPage};
 use serde_json::Value;
 
@@ -170,14 +170,64 @@ pub fn with_context(
     })
 }
 
+/// An operation of the context session, which passes no [`WireDispatcher`]: it is
+/// answered from a snapshot of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextOperation {
+    pub door: Door,
+    pub id: &'static str,
+    pub kind: Kind,
+    /// What it does about what is marked private. The snapshot has none of it
+    /// (`keeper-kce`), and a memory that cites a file it does not have is not told.
+    pub private: Private,
+}
+
+/// Every operation of the context session.
+pub const CONTEXT_OPERATIONS: [ContextOperation; 6] = [
+    ContextOperation {
+        door: Door::Mcp,
+        id: "kce.read",
+        kind: Kind::Query,
+        private: Private::LeavesOut,
+    },
+    ContextOperation {
+        door: Door::Mcp,
+        id: "kce.tools",
+        kind: Kind::Query,
+        private: Private::CarriesNone,
+    },
+    // A memory cites the snapshot alone, and is the person's to approve.
+    ContextOperation {
+        door: Door::Mcp,
+        id: "kce.propose",
+        kind: Kind::Command,
+        private: Private::Proposes,
+    },
+    ContextOperation {
+        door: Door::Cli,
+        id: "kce.pending",
+        kind: Kind::Query,
+        private: Private::LeavesOut,
+    },
+    ContextOperation {
+        door: Door::Cli,
+        id: "kce.inspect",
+        kind: Kind::Query,
+        private: Private::LeavesOut,
+    },
+    // By the reviewer's own grant alone.
+    ContextOperation {
+        door: Door::Cli,
+        id: "kce.decide",
+        kind: Kind::Command,
+        private: Private::CarriesNone,
+    },
+];
+
 fn context_kind(door: Door, operation: &str) -> Option<Kind> {
-    match (door, operation) {
-        (Door::Mcp, "kce.read" | "kce.tools") => Some(Kind::Query),
-        (Door::Mcp, "kce.propose") => Some(Kind::Command),
-        (Door::Cli, "kce.pending" | "kce.inspect") => Some(Kind::Query),
-        (Door::Cli, "kce.decide") => Some(Kind::Command),
-        _ => None,
-    }
+    let mut all = CONTEXT_OPERATIONS.iter();
+    all.find(|one| one.door == door && one.id == operation)
+        .map(|one| one.kind)
 }
 
 impl Dispatch for ContextDispatch {

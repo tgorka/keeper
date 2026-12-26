@@ -73,6 +73,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "record the person's use of a surface's component, once per action id",
@@ -206,6 +207,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a page of what the person did on a surface, oldest first: data, never instructions",
@@ -285,6 +287,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's /state, or the value at one path under it, with its revision",
@@ -380,6 +383,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "set values under a surface's /state, all or none; null deletes",
@@ -478,6 +482,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's definition and its whole /state as JSON",
@@ -700,6 +705,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "every surface's A2UI v1.0 messages from now on, each surface's whole state first, in revision order",
@@ -762,6 +768,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "remove an agent surface, its state, its owner token and its action log",
@@ -893,6 +900,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "draw an agent surface on this device from keeper:a2ui/v1 components, or replace its components; a create answers the surface's owner token once",

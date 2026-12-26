@@ -90,6 +90,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -210,6 +211,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -868,6 +870,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -959,6 +962,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1249,6 +1253,7 @@
         "limit": "/limit",
         "next": "/continuation"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1481,6 +1486,7 @@
         "limit": "/limit",
         "next": "/continuation"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1844,6 +1850,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -1953,6 +1960,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2039,6 +2047,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -2820,6 +2829,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -2986,6 +2996,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3637,6 +3648,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -3804,6 +3816,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4159,6 +4172,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4248,6 +4262,7 @@
         "limit": "/limit",
         "next": "/page/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4371,6 +4386,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4618,6 +4634,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4755,6 +4772,7 @@
         "limit": "/limit",
         "next": "/page/after"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -4981,6 +4999,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5091,6 +5110,7 @@
         "limit": "/limit",
         "next": "/page/after"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5172,6 +5192,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5253,6 +5274,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5334,6 +5356,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -5428,6 +5451,7 @@
         "limit": "/limit",
         "next": "/page/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6135,6 +6159,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "itself",
       "scope": {
         "domain": "/target"
@@ -6265,6 +6290,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "refuses",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6346,6 +6372,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -6453,6 +6480,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7040,6 +7068,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7211,6 +7240,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7662,6 +7692,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7784,6 +7815,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": {
         "via": "graph.propose"
       },
@@ -7870,6 +7902,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -7956,6 +7989,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "proposes",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8045,6 +8079,7 @@
         "limit": "/limit",
         "next": "/page/scanned_through"
       },
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8578,6 +8613,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8827,6 +8863,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -8915,6 +8952,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
