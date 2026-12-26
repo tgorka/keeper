@@ -17,6 +17,7 @@ const ONE_COLUMN: RoomAsked = { width: 640 };
 export const ROOMS = {
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
+  approval: ONE_COLUMN,
 } as const satisfies Record<string, RoomAsked>;
 
 export type RoomView = keyof typeof ROOMS;
