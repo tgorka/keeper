@@ -4,7 +4,7 @@
  * press alone, and only where that is a draft of their own: not where others write in the file live,
  * and not over a file that is another one by now. There it is shown, to copy from.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import { claimText, unclaimText } from "@/lib/close-report";
@@ -48,6 +48,13 @@ function Offer({
 }: Omit<KeptOfferProps, "domain" | "entryId"> & { offer: KeptTextVm }) {
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const ofNobody = useStore(keptTextsStore, (state) => state.ofNobody);
   // Two windows may show one offer: Rust gives it to one of them, before any editor changes.
   const goOn = () => {
@@ -57,7 +64,7 @@ function Offer({
         if (text === null) toast.info(ELSEWHERE_SENTENCE);
         // While Rust was asked the person may be another one, or do something else here by now.
         // Else it is offered again, to whoever may have it.
-        else if (turn !== turnNow() || !onPutBack(text))
+        else if (!mounted.current || turn !== turnNow() || !onPutBack(text))
           unclaimText(text, turn).catch(logFailure("journey.keptText"));
       },
       sayFailure("journey.keptText", "keeper could not open the text. It is still kept."),

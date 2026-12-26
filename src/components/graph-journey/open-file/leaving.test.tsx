@@ -7,7 +7,7 @@ import type { ViewNode } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { leafEntryId, RIVER_DOMAIN, riverViewNode } from "../../../../dev/river-fixture";
-import { saveFileText } from "../drive-actions";
+import { saveFileText } from "../drive-save";
 import { LeafViewer } from "../leaf-viewer";
 import { FileBar } from "./file-bar";
 import { createFrameStore } from "./frame-store";
@@ -19,8 +19,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   filesReadonlyText: vi.fn(),
   settingsPublication: vi.fn(async () => null),
 }));
-vi.mock("../drive-actions", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../drive-actions")>()),
+vi.mock("../drive-save", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../drive-save")>()),
   saveFileText: vi.fn(),
 }));
 

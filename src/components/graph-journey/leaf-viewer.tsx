@@ -99,7 +99,7 @@ import {
   type RiverMenuState,
   wantsNativeContextMenu,
 } from "./context-menu";
-import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
+import { actionErrorSentence, describeAnew, saveFileText } from "./drive-save";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
@@ -846,6 +846,9 @@ export function LeafViewer({
   const liveSessionRef = useRef<LiveFileSession | null>(null);
   const liveStateRef = useRef<LiveFileState | null>(null);
   liveStateRef.current = liveState;
+  const localAfterRoleLostRef = useRef(false);
+  const notLiveRef = useRef(notLive);
+  notLiveRef.current = notLive;
   /** A choice between its two texts was on its way when that was told last. */
   const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1002,6 +1005,8 @@ export function LeafViewer({
     );
     return () => {
       live = false;
+      heldRef.current?.close();
+      heldRef.current = null;
     };
   }, [client, domain.server, domain.domain, node.id, attempt, nodeId, setPendingNav]);
 
@@ -1140,6 +1145,7 @@ export function LeafViewer({
       return;
     }
     let cancelled = false;
+    localAfterRoleLostRef.current = false;
     // Whatever comes late is said of this text, and not of the one that is open by then.
     const held = heldRef.current;
     const target = { server: domain.server, domain: domain.domain };
@@ -1200,7 +1206,7 @@ export function LeafViewer({
             }
           },
           onRemoteChange: (change, nextText) => {
-            if (cancelled) return;
+            if (cancelled || localAfterRoleLostRef.current) return;
             const prevText = draftRef.current;
             draftRef.current = nextText;
             setDraft(nextText);
@@ -1244,14 +1250,13 @@ export function LeafViewer({
     })();
 
     // Flush any 250 ms coalesced edits & preserve unsaved draft if the tab/window closes
-    // (review Finding 4).
+    // (review Finding 4). After role loss, prefer the local draft over the older live session.
     const persistAndFlush = () => {
       const s = liveSessionRef.current;
-      const localText = s !== null ? s.viewText() : draftRef.current;
-      if (s !== null) {
-        void s.flushNow();
-      }
-      if (localText !== savedTextRef.current) held?.write(localText, savedTextRef.current);
+      const roleLost = liveStateRef.current?.roleLost === true || localAfterRoleLostRef.current;
+      const localText = s !== null && !roleLost ? s.viewText() : draftRef.current;
+      if (s !== null && !roleLost) void s.flushNow();
+      if (localText !== savedTextRef.current) held?.write(localText, baseTextRef.current);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") persistAndFlush();
@@ -1269,6 +1274,8 @@ export function LeafViewer({
       liveSessionRef.current = null;
       const fallbackText = draftRef.current;
       const fallbackSaved = savedTextRef.current;
+      const roleLostAtLeave =
+        liveStateRef.current?.roleLost === true || localAfterRoleLostRef.current;
       if (activeSession !== null) {
         const persistDraft = (text: string, savedBase: string) => {
           if (text !== savedBase) held?.write(text, savedBase);
@@ -1276,11 +1283,11 @@ export function LeafViewer({
         void activeSession
           .leave(true, fallbackSaved)
           .then((res) => {
-            if (res.dirty) {
+            if (roleLostAtLeave || liveStateRef.current?.roleLost) {
+              // Role was removed mid-edit: prefer local draft over the older live session snapshot.
+              persistDraft(fallbackText, res.savedText || fallbackSaved);
+            } else if (res.dirty) {
               persistDraft(res.text, res.savedText);
-            } else if (fallbackText !== fallbackSaved && liveStateRef.current?.roleLost) {
-              // Role was removed mid-edit: keep local edits typed after role loss as a draft!
-              persistDraft(fallbackText, fallbackSaved);
             }
           })
           .catch(() => {
@@ -1318,6 +1325,8 @@ export function LeafViewer({
     !liveRoleLost &&
     shown.entry.writable &&
     !isOversizeForEditing(shown.text);
+  const savableRef = useRef(savable);
+  savableRef.current = savable;
   const editableLocally =
     mayChange &&
     shown.kind === "text" &&
@@ -1371,11 +1380,23 @@ export function LeafViewer({
 
   /** Whether an earlier run kept a text that is in no editor: of this file or another. */
   const offered = useStore(keptTextsStore, ({ offers }) => offers.length > 0);
-  /** The person goes on with it here; `false` where they wrote here meanwhile, or went to another file. */
+  /** The person goes on with it here; `false` where they wrote here meanwhile, left, or went to another file. */
   const goOnWith = (kept: KeptTextVm): boolean => {
-    if (dirtyRef.current || heldRef.current?.entryId !== kept.entryId) return false;
+    const held = heldRef.current;
+    if (
+      held === null ||
+      dirtyRef.current ||
+      savingRef.current ||
+      !savableRef.current ||
+      !notLiveRef.current ||
+      liveStateRef.current?.active ||
+      savedTextRef.current !== kept.baseText ||
+      baseTextRef.current !== kept.baseText
+    ) {
+      return false;
+    }
     // The person said so: from here on it is their draft, as if they had typed it.
-    if (!heldRef.current.putBack(kept)) return false;
+    if (!held.putBack(kept, savedTextRef.current)) return false;
     draftRef.current = kept.text;
     setDraft(kept.text);
     return true;
@@ -1467,18 +1488,33 @@ export function LeafViewer({
         try {
           const res = await liveSessionRef.current.checkpoint();
           if (loadGenRef.current !== gen) return false;
+          draftRef.current = res.viewText;
+          setDraft(res.viewText);
+          if (!res.checkpointed) {
+            if (held.wrote || res.viewText !== savedTextRef.current) {
+              held.write(res.viewText, baseTextRef.current);
+            }
+            setSaveError(res.message ?? "keeper could not save this live file.");
+            return false;
+          }
           setSaves((n) => n + 1);
           baseTextRef.current = res.text;
           savedTextRef.current = res.text;
           // Preserve any letters typed while `checkpoint()` was in flight (Finding 3)!
-          draftRef.current = res.viewText;
-          if (held.wrote || res.viewText !== res.text) held.write(res.viewText, res.text);
-          held.saved(res.text);
-          held.wrote = res.viewText !== res.text;
+          if (res.dirty || res.viewText !== res.text) {
+            held.wrote = true;
+            held.write(res.viewText, res.text);
+          } else {
+            held.saved(res.text);
+            held.wrote = false;
+          }
           overChangedRef.current = false;
           setDiskConflict(null);
           setSavedText(res.text);
-          setDraft(res.viewText);
+          if (res.dirty) {
+            setSaveError(res.message ?? TYPED_MEANWHILE);
+            return false;
+          }
           setSaveMessage(res.mergedOutside ? "Saved and merged outside changes." : "Saved.");
           if (edited !== null) await saved(edited, res.text);
           return isAll(res.text);
@@ -2351,6 +2387,7 @@ export function LeafViewer({
                 onChange={(next) => {
                   const held = heldRef.current;
                   if (liveBridge === null && held !== null) held.wrote = true;
+                  if (liveRoleLost) localAfterRoleLostRef.current = true;
                   draftRef.current = next;
                   setDraft(next);
                   setSaveMessage(null);

@@ -298,3 +298,80 @@ it("puts a text that was claimed in one turn into no editor of the next", async 
   expect(leafDraftsStore.getState().listDrafts()).toEqual([]);
   expect(of(BO).texts).toEqual([]);
 });
+
+it("rejects a late same-turn claim after leaving and reopening with newer words, and preserves newer text on re-entry (Blocker 3)", async () => {
+  answer(ANA, [text()]);
+  const first = render(
+    <Window
+      domain={RIVER_DOMAIN}
+      node={{
+        id: NODE,
+        kind: "Resource",
+        title: "Jetty repairs",
+        priority: "normal",
+        link: `keeper://d/alpha/node/${NODE}`,
+      }}
+      path={[]}
+      onClose={() => {}}
+      onJump={() => {}}
+      standalone={false}
+      embedded
+    />,
+  );
+  await waitFor(() => expect(button("Go on with the unsaved text")).toBeEnabled());
+  let resolveClaim = (_: KeptTextVm) => {};
+  vi.mocked(claimText).mockReturnValueOnce(new Promise((done) => (resolveClaim = done)));
+  fireEvent.click(button("Go on with the unsaved text") as HTMLElement);
+
+  // Leave the clean viewer before claimText returns.
+  first.unmount();
+
+  // Reopen the same file in a new viewer and type newer words.
+  const second = render(
+    <Window
+      domain={RIVER_DOMAIN}
+      node={{
+        id: NODE,
+        kind: "Resource",
+        title: "Jetty repairs",
+        priority: "normal",
+        link: `keeper://d/alpha/node/${NODE}`,
+      }}
+      path={[]}
+      onClose={() => {}}
+      onJump={() => {}}
+      standalone={false}
+      embedded
+    />,
+  );
+  await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+  act(() => type("# newer words\n"));
+  const newerText = `# newer words\n${FILE}`;
+  await waitFor(() =>
+    expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, ENTRY)?.draft).toBe(newerText),
+  );
+  const [newerEntry] = of(ANA).texts;
+  expect(newerEntry).toMatchObject({ text: newerText, version: 1 });
+
+  // Now the old unmounted viewer's claim resolves late!
+  await act(async () => resolveClaim(text()));
+  await waitFor(() => expect(unclaimText).toHaveBeenCalledWith(text(), ANA));
+  // Newer leaf draft must NOT have been overwritten by the stale claimed text!
+  expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, ENTRY)?.draft).toBe(newerText);
+
+  // Leave via primary view switch (unmount while dirty) and reopen: newer text id + newer words survive!
+  second.unmount();
+  await open(false);
+  expect(editor()).toBe(newerText);
+  act(() => type("# even newer\n"));
+  await waitFor(() => {
+    lookAtTexts();
+    expect(of(ANA).texts).toContainEqual(
+      expect.objectContaining({
+        id: newerEntry.id,
+        version: 2,
+        text: `# even newer\n${newerText}`,
+      }),
+    );
+  });
+});
