@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { DRAWN_FACE, LEAST_VIEW, STONE_BAR_PX } from "@/lib/places/stone-room";
 import type { Rect } from "../layout";
 import { type WritingLayout, writingLayout } from "../writing-layout";
-import { wide } from "./place-stone";
+import { wide as widened } from "./place-stone";
 
 const FULL = [true, true, true, true, true];
 const SCENES = ["bend", "bridge", "falls"] as const;
@@ -17,6 +17,9 @@ const apart = (a: Rect, b: Rect) =>
   b.top + b.height <= a.top;
 
 type Size = { width: number; height: number };
+const DRAWN = { face: { draw: async () => () => null, acts: [], rows: [], links: [], empty: "" } };
+const wide = (layout: WritingLayout, size: Size): WritingLayout =>
+  widened(layout, size, DRAWN) ?? layout;
 const layout = (size: Size, scene: (typeof SCENES)[number] = "bend", inspector = 0) => {
   const drawn = writingLayout(size, scene, inspector, FULL, true);
   if (drawn === null) throw new Error("no writing stone");
@@ -89,6 +92,16 @@ describe("the rock of a drawn face", () => {
   ])("hands the layout back as it was where the bank or the client has no room: %o", (size) => {
     const before = layout(size);
     expect(wide(before, size)).toBe(before);
+  });
+
+  it("leaves every other stone, and a map without the writing stone, as they are", () => {
+    const size = { width: 1368, height: 910 };
+    const before = layout(size);
+    const { draw: _, ...list } = DRAWN.face;
+    expect(widened(before, size, { face: list })).toBe(before);
+    expect(widened(null, size, DRAWN)).toBeNull();
+    // One for each layout, however often the map asks.
+    expect(wide(before, size)).toBe(wide(before, size));
   });
 
   it("does so too where an Inspector takes the height", () => {

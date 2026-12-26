@@ -118,8 +118,9 @@ export function sameStone(a: Visit, b: Visit): boolean {
 export const sameFile = (a: Visit, b: Visit): boolean =>
   (a.file?.node.id ?? null) === (b.file?.node.id ?? null);
 
-/** What stood on a drawn face: `null` for nothing with a name, `undefined` where the visit was of no such face. */
-export const drawnAt = (visit: Visit) => (visit.stand as { kept?: KeptPlace | null }).kept?.at;
+/** Which conversation stood on a drawn face: `null` for one without a name, `undefined` on any other stone. */
+export const drawnAt = (visit: Visit) =>
+  (visit.stand as { kept?: KeptPlace | null }).kept?.at?.threadId;
 
 /**
  * Whether going from one to the other goes nowhere: the same stone with the same row. Another row is
@@ -129,7 +130,7 @@ export const drawnAt = (visit: Visit) => (visit.stand as { kept?: KeptPlace | nu
 export function sameVisit(a: Visit, b: Visit): boolean {
   return (
     sameStone(a, b) &&
-    drawnAt(a)?.threadId === drawnAt(b)?.threadId &&
+    drawnAt(a) === drawnAt(b) &&
     sameFile(a, b) &&
     !!a.row?.connections === !!b.row?.connections &&
     (a.row?.id ?? null) === (b.row?.id ?? null)

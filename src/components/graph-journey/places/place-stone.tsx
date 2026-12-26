@@ -606,8 +606,8 @@ export interface PlaceStoneProps extends FromPlace {
 export interface KeptPlace {
   row: string | null;
   top: number;
-  /** What stood on a drawn face; `null`: none that has a name yet. Absent on every other stone. */
-  at?: ThreadAt | null;
+  /** What stood on a drawn face, though it had no name yet. Absent on every other stone. */
+  at?: ThreadAt | typeof NAMELESS;
 }
 
 /** Escape, and not the one that ends a composed letter. */
@@ -638,6 +638,7 @@ export function PlaceStone(props: PlaceStoneProps) {
 
 /** Around a drawn face: nothing on it scrolls, is chosen or is pinned by the map. */
 const NEITHER = { row: null, top: 0 } as const;
+const NAMELESS = { environmentId: null, threadId: null } as const;
 
 /**
  * The stone of a face the feature draws itself (D-122). Until that has come the stone says so under the
@@ -658,7 +659,7 @@ function DrawnStone({
   const stone = useRef<HTMLLIElement>(null);
   // Also of one that is left before its face came, a visit knows that it was a drawn one.
   // biome-ignore lint/correctness/useExhaustiveDependencies: as it comes to stand.
-  useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? null }), []);
+  useEffect(() => onKept?.({ ...NEITHER, at: kept?.at ?? NAMELESS }), []);
   /** The title that goes as the face comes had the keyboard: the face's own has it then. */
   const had = useRef(false);
   useLayoutEffect(() => {
@@ -705,8 +706,8 @@ function DrawnStone({
             links={face.links}
             Glyph={PlaceGlyph}
             onTarget={onTarget}
-            kept={kept?.at ?? null}
-            onKept={(at) => onKept?.({ ...NEITHER, at })}
+            kept={kept?.at?.threadId ? kept.at : null}
+            onKept={(at) => onKept?.({ ...NEITHER, at: at ?? NAMELESS })}
           />
         ) : (
           <div className="place-stone-body">
@@ -739,9 +740,11 @@ const LIGHT_PX = 65;
  * they are, whole and in reach. Without the room for it the layout is handed back as it was.
  */
 export function wide(
-  layout: WritingLayout,
+  layout: WritingLayout | null,
   size: { width: number; height: number },
-): WritingLayout {
+  { face }: Pick<PlaceVm, "face">,
+): WritingLayout | null {
+  if (layout === null || face.draw === undefined) return layout;
   const made = WIDE.get(layout) ?? widened(layout, size);
   WIDE.set(layout, made);
   return made;

@@ -559,7 +559,7 @@ function JourneyMap(
     [measured, id, bottomReserve, filled, showPins],
   );
   // The same one for as long as that is.
-  const writing = place?.face.draw && layout && feature ? feature.wide(layout, size) : layout;
+  const writing = place && feature ? feature.wide(layout, size, place) : layout;
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
