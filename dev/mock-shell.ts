@@ -10158,6 +10158,10 @@ const companion = companionFake(
   threadsParam > 0 ? manyThreads(Date.now(), threadsParam) : undefined,
   companionLinked(Date.now()),
 );
+// `&machines=on`: the person switched the list of their other machines on already.
+if (new URLSearchParams(window.location.search).get("machines") === "on") {
+  void companion.call("companion.other_machines", { on: true }).catch(() => {});
+}
 const inside = insideFake((event, payload) => void emit(event, payload), {
   scene: MOCK_INSIDE ?? "1",
   startsMs: MOCK_INSIDE === "slow" ? 4_000 : 250,

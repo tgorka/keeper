@@ -236,7 +236,7 @@ function Quick({
         <span
           aria-hidden="true"
           title="By an older list"
-          className="font-mono text-muted-foreground text-xs tabular-nums opacity-60"
+          className="font-mono text-muted-foreground text-xs tabular-nums"
         >
           +{older.toLocaleString()}
         </span>

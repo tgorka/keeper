@@ -433,10 +433,10 @@ export function Machines({ now }: { now: number }) {
             </p>
             <p className="text-muted-foreground text-xs [overflow-wrap:anywhere] [unicode-bidi:plaintext]">
               {[
-                machineSays(machine, now) ?? "Linked in T3 Code",
                 activeWords(
                   active(({ machine: on }) => on.environmentId === machine.environmentId),
                 ),
+                machineSays(machine, now) ?? "Linked in T3 Code",
               ]
                 .filter(Boolean)
                 .join(" · ")}

@@ -160,7 +160,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
         className={cn(
           ROW,
           told ? "min-h-11 py-1.5" : "h-8",
-          !fresh && "opacity-60",
+          !fresh && "text-muted-foreground",
           INDENT[level],
           current &&
             "bg-secondary font-semibold shadow-[inset_2px_0_var(--primary)] focus-visible:shadow-none",

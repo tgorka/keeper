@@ -44,7 +44,7 @@ it("stand with their machine's name, in projects of their own", async () => {
   const at = formatRoomTimestamp(cedar.heardAtMs ?? 0, now);
   const old = row(/^Mend the greenhouse roof/);
   expect(old).toHaveAccessibleName(expect.stringContaining(`Needs you, as of ${at}, cedar`));
-  expect(old.className).toContain("opacity-60");
+  expect(old).toHaveClass("text-muted-foreground");
   expect(within(list()).getByText(`cedar does not answer. Its list is from ${at}.`)).toBeVisible();
   expect(within(list()).queryByText(/birch does not/)).toBeNull();
 });
@@ -137,17 +137,30 @@ it("says of each machine how it stands and how many it has", async () => {
   press(within(list()).getByRole("button", { name: "Machines" }));
   const machines = screen.getByRole("region", { name: "Machines" });
   expect(machines).toHaveTextContent(/This device.*2 active/);
-  expect(machines).toHaveTextContent(/birchLinked in T3 Code · 2 active/);
-  expect(machines).toHaveTextContent(/cedarcedar does not answer\. Its list is from .* · 1 active/);
+  expect(machines).toHaveTextContent(/birch2 active · Linked in T3 Code/);
+  expect(machines).toHaveTextContent(
+    /cedar1 active · cedar does not answer\. Its list is from .*\./,
+  );
 });
 
 it("are left out until the person switches them on, and the list says so in one line", async () => {
   const now = Date.now();
-  await draw({ threads: mine(now) });
+  await draw({ threads: mine(now), linked: companionLinked(now), others: false });
   await ready();
   const calls = asked.filter(({ operation }) => operation === "companion.threads");
   expect(calls.some(({ input }) => input.machines === true)).toBe(true);
-  // With no other machine there is nothing to say.
-  expect(within(list()).queryByText(/left out/)).toBeNull();
+  expect(
+    within(list()).getByText(
+      "The conversations of 2 other machines are left out. You can show them in Settings › Companion.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByRole("treeitem", { name: /birch|cedar/ })).toBeNull();
+  // The list itself switches nothing on.
   expect(asked.some(({ operation }) => operation === "companion.other_machines")).toBe(false);
+});
+
+it("are not spoken of where there is none", async () => {
+  await draw({ threads: mine(Date.now()) });
+  await ready();
+  expect(within(list()).queryByText(/left out/)).toBeNull();
 });

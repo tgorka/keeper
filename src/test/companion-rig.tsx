@@ -98,15 +98,18 @@ export async function draw({
   children,
   threads = manyThreads(Date.now()),
   linked,
+  others = true,
 }: {
   scene?: string;
   children?: ReactNode;
   threads?: ThreadRowVm[];
-  /** The other machines, their list switched on. */
+  /** The machines linked in the companion, and whether their list is switched on. */
   linked?: ReturnType<typeof companionLinked>;
+  others?: boolean;
 } = {}) {
   const companion = companionFake(scene, Date.now(), threads, linked);
-  if (linked !== undefined) await companion.call("companion.other_machines", { on: true });
+  if (linked !== undefined && others)
+    await companion.call("companion.other_machines", { on: true });
   resetCoreClientForTest({
     call: async (operation: string, input: unknown) => {
       if (operation === "app.domains") return { domains: [] };
