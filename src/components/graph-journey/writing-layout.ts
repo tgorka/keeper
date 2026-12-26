@@ -12,7 +12,7 @@ export function writingLayout(
   showPins = false,
 ) {
   const { width, height } = size;
-  if (width < 940 || height < 700) return null;
+  if (width < 940 || height < 600) return null;
 
   // A flag keeps its shortcut, even when its neighbours are taken down. Only occupied
   // slots take up room. Keep the same foot with fewer flags so a pin cannot shrink the list.

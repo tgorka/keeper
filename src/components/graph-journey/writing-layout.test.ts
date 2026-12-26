@@ -9,7 +9,7 @@ const beyond = (a: Rect, b: Rect) => a.left + a.width <= b.left || a.top + a.hei
 describe("the wide River", () => {
   it("leaves a small or short map alone", () => {
     expect(writingLayout({ width: 939, height: 910 }, "bend", 0, full)).toBeNull();
-    expect(writingLayout({ width: 1200, height: 699 }, "bridge", 0, full)).toBeNull();
+    expect(writingLayout({ width: 1200, height: 599 }, "bridge", 0, full)).toBeNull();
   });
 
   it("closes gaps without renumbering flags or moving the reading surface", () => {
@@ -58,7 +58,7 @@ describe("the wide River", () => {
     for (const scene of ["bend", "bridge", "falls"] as const) {
       for (const inspector of [0, 196]) {
         let lastHeight = 0;
-        for (const height of [700, 800, 910, 1080]) {
+        for (const height of [600, 669, 700, 800, 910, 1080]) {
           let lastWidth = 0;
           for (const width of [944, 1124, 1260, 1416, 1764, 1920]) {
             const map = writingLayout({ width, height }, scene, inspector, full);
