@@ -1385,7 +1385,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         lock(&server.open)["crew"].set_online(true);
         let restarted = device(&world, &server, Some(hers())).await;
         until("new legitimate save publishes after restart", || {
-            server.card("crew").as_deref() == Some(CARD)
+            server.card("crew").is_some_and(|(text, _)| text == CARD)
         })
         .await;
         restarted.shutdown().await;
