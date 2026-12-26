@@ -235,6 +235,32 @@ pub fn build(
     build_searching(config, server, domains, jobs, files, None)
 }
 
+/// [`build`], opting standalone one-shot CLI read verbs into synchronous queue
+/// flushing before the process closes its replica and exits.
+pub fn build_files_cli(
+    config: GraphConfig,
+    server: Option<&str>,
+    domains: Vec<DomainBinding>,
+    jobs: Vec<JobsBinding>,
+    files: Vec<FilesBinding>,
+) -> Result<(Runtime, LocalDispatcher), StartError> {
+    let home = crate::home::provider(&config.state, server, opened(&domains));
+    let files = files_module(&config.state, files).flush_on_read();
+    Runtime::build(
+        info(&domains),
+        modules(
+            config,
+            server,
+            home,
+            domains,
+            jobs,
+            files,
+            None,
+            Followed::default(),
+        ),
+    )
+}
+
 /// [`build`], its graph module ranking with `search`.
 pub fn build_searching(
     config: GraphConfig,
