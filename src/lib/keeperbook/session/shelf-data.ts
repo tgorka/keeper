@@ -203,6 +203,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
+      follow: options.follow,
     });
 
   const remember = (key: string, value: string): void => {

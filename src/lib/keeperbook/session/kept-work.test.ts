@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parsePage } from "../format";
 import { type FakeDrive, TARGET } from "./fake-drive";
+import type { FollowLink } from "./link";
 import { pageFiles } from "./page-files";
 import { band, page, pid, stroke, words } from "./page-fixture";
 import { LIVE_MAX_BYTES, TIMES } from "./page-session";
@@ -67,6 +68,40 @@ describe("this device", () => {
     device.kill();
     device.disk.slowMs = 0;
     expect((await (await device.window()).open()).model.text).toContain(stroke("one"));
+  });
+
+  it("says offline of a page that was opened with its work in this device's queue already", async () => {
+    // Without a live service nothing that is asked of the drive tells of the connection then: the link itself does.
+    drive.knowsLive = false;
+    let tell: (linked: boolean | null) => void = () => {};
+    const stopped = vi.fn();
+    const follow: FollowLink = (told) => {
+      tell = (linked) => told(() => linked);
+      tell(!drive.offline);
+      return stopped;
+    };
+    const first = await window.open("p1", { follow });
+    await pass(100);
+    drive.offline = true;
+    tell(false);
+    write(first, "s2");
+    await pass(4000);
+    expect(first.state.save).toBe("offline");
+    void first.close();
+    await pass(2000);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    const again = await window.open("p1", { follow });
+    await pass(4000);
+    expect([again.state.save, again.state.notice]).toEqual(["offline", null]);
+    // Nobody knows: then it says what it knows by itself, and never that it is offline.
+    tell(null);
+    expect(again.state.save).not.toBe("offline");
+    tell(false);
+    drive.back();
+    tell(true);
+    await pass(3000);
+    expect(onDrive()).toContain(stroke("s2"));
+    expect(again.state.save).toBe("saved");
   });
 
   it("12: found again over an older file, what the live page had already stays", async () => {

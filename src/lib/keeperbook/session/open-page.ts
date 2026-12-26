@@ -331,6 +331,8 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
     throw error;
   }
   if (!still()) throw new PageOpenFailure("not_held");
+  // What only passes by to send says nothing to anybody.
+  if (asked.passing !== true) page.followLink(options.follow);
   const reads = asked.readOnly === true;
   if (!reads) page.admitWriter();
   let [told, read] = [page.state, asRead(page.state)];

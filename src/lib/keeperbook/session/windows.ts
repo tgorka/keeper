@@ -102,7 +102,18 @@ export class Window {
     const { client, store, locks } = this;
     const { reads } = this.device.drive;
     const { principal } = this.device;
-    const mine = { client, store, locks, reads, principal, target: TARGET, entryId, ...more };
+    const follow = () => () => {};
+    const mine = {
+      client,
+      store,
+      locks,
+      reads,
+      principal,
+      target: TARGET,
+      entryId,
+      follow,
+      ...more,
+    };
     return this.pages.openPageSession(mine);
   }
 
@@ -115,6 +126,7 @@ export class Window {
       principal: () => this.device.principal,
       roots: async () => [{ domain: TARGET.domain, drive: "main", writable: true }],
       memory: null,
+      follow: () => () => {},
       ...more,
     });
   }
