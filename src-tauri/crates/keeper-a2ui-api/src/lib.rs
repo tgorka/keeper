@@ -16,8 +16,9 @@
 //! - the `a2ui*` bounds of `syncular/limits.json`, [`LIMITS`];
 //! - the `a2ui_` refusal reasons ([`reason`]) and the operations' input and
 //!   output types ([`op`]);
-//! - behind the `catalogue` feature, the eight `a2ui.*` operations
-//!   (A2UI/AD-9).
+//! - the file of a saved state of a panel ([`saved`], D-125);
+//! - behind the `catalogue` feature, the eleven `a2ui.*` operations
+//!   (A2UI/AD-9, D-125).
 //!
 //! Every number lives in `limits.json` and every component name in the
 //! catalog file: this crate restates neither.
@@ -30,6 +31,7 @@ pub mod catalogue;
 pub mod op;
 pub mod ports;
 pub mod reason;
+pub mod saved;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -124,12 +126,15 @@ pub struct Limits {
     /// store writes (a definition with its envelope, an action's context):
     /// syncular refuses a deeper one, so a store does too.
     pub json_max_depth: u64,
+    /// `a2uiKeptFileMaxBytes`: the most bytes of one saved state's file
+    /// ([`saved`]); a larger one is neither written nor read.
+    pub kept_file_max_bytes: u64,
 }
 
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 14] {
+    pub fn entries(&self) -> [(&'static str, u64); 15] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -145,6 +150,7 @@ impl Limits {
             ("a2uiCoalesceWindowMs", self.coalesce_window_ms),
             ("a2uiBlobMaxBytes", self.blob_max_bytes),
             ("a2uiJsonMaxDepth", self.json_max_depth),
+            ("a2uiKeptFileMaxBytes", self.kept_file_max_bytes),
         ]
     }
 
@@ -174,6 +180,7 @@ pub const LIMITS: Limits = Limits {
     coalesce_window_ms: contract_number(LIMITS_JSON, b"\"a2uiCoalesceWindowMs\""),
     blob_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiBlobMaxBytes\""),
     json_max_depth: contract_number(LIMITS_JSON, b"\"a2uiJsonMaxDepth\""),
+    kept_file_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptFileMaxBytes\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`.

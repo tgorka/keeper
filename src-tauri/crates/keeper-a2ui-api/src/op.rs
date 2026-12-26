@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::saved::SavedPanel;
+
 /// `a2ui.surface_upsert`'s input: create the surface, or replace its
 /// definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,8 +62,8 @@ pub struct SurfaceUpsertOutput {
     pub owner_token: Option<String>,
 }
 
-/// The input of an operation on one surface: `a2ui.surface_delete` and
-/// `a2ui.state_snapshot`.
+/// The input of an operation on one surface: `a2ui.surface_delete`,
+/// `a2ui.state_snapshot` and `a2ui.state_export`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -230,4 +232,104 @@ pub struct ActionEmitInput {
 pub struct ActionEmitOutput {
     pub action_id: String,
     pub at_ms: u64,
+}
+
+/// `a2ui.state_export`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateExportOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    /// The whole text of one `*.panel.json` file.
+    pub text: String,
+}
+
+/// `a2ui.state_check`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateCheckInput {
+    /// The text of a `*.panel.json` file.
+    pub text: String,
+}
+
+/// `a2ui.state_check`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateCheckOutput {
+    /// `a2ui.surface_restore` would draw it.
+    pub drawable: bool,
+    /// Why not: the reason it would be refused with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The file is not as keeper wrote it. It may be drawn all the same.
+    pub changed: bool,
+    /// What is in it, wherever that could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedPanel>,
+    /// How each panel of its `panel_id` that is shown now differs from it.
+    pub now: Vec<PanelNow>,
+}
+
+/// A panel as it is now, beside a saved state of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PanelNow {
+    pub surface_id: String,
+    /// It is a restored copy.
+    pub restored: bool,
+    pub title_differs: bool,
+    /// Its catalog or its components are others.
+    pub drawing_differs: bool,
+    /// How many values under `/state` differ.
+    pub values_differ: u64,
+    /// The first of them, in the order of their paths.
+    pub values: Vec<ValueDifference>,
+}
+
+/// One value that differs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ValueDifference {
+    /// An RFC 6901 pointer under `/state`.
+    pub path: String,
+    pub change: ValueChange,
+}
+
+/// What became of a saved value since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ValueChange {
+    /// It was not there when the state was saved.
+    Added,
+    /// It is there no more.
+    Removed,
+    /// It is another one.
+    Changed,
+}
+
+/// `a2ui.surface_restore`'s input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceRestoreInput {
+    /// The text of a `*.panel.json` file.
+    pub text: String,
+}
+
+/// `a2ui.surface_restore`'s answer: the new surface. There is no owner token:
+/// no agent reaches it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceRestoreOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    /// The file is not as keeper wrote it.
+    pub changed: bool,
 }

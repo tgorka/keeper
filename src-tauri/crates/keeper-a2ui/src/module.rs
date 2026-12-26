@@ -1,5 +1,5 @@
 //! The a2ui module of keeper's runtime (A2UI/AD-8, AD-9; feature `module`):
-//! `keeper-a2ui-api`'s eight operations bound to one shell-created
+//! `keeper-a2ui-api`'s operations bound to one shell-created
 //! [`Store`] (A2UI/AD-12), given to the module or opened after the
 //! composition that lists it ([`A2uiModule::opening`]).
 //!
@@ -8,10 +8,10 @@
 //!   only a `present` handler reaches the store's crate-private mutators;
 //!   whether a door may call one at all is the dispatcher's rule
 //!   (`wire.surfaces`), never this module's.
-//! - `action_emit` is `decide`: its facade takes [`Decide`], which only a
-//!   local caller is ever given.
-//! - `state_get`, `state_snapshot` and `action_poll` are reads, and
-//!   `state_watch` a read stream.
+//! - `action_emit`, `state_check` and `surface_restore` are `decide`: their
+//!   facade takes [`Decide`], which only a local caller is ever given.
+//! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are
+//!   reads, and `state_watch` a read stream.
 //!
 //! A surface may ask for a slot (RJ/AD-7) only when a module of the
 //! composition declares it: [`Module::start`] keeps the slots its
@@ -33,8 +33,8 @@ use std::task::{Context, Poll};
 
 use keeper_a2ui_api::catalogue::{MODULE, OPERATIONS};
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
-    SurfaceInput, SurfaceUpsertInput,
+    ActionEmitInput, ActionPollInput, StateCheckInput, StateGetInput, StatePatchInput,
+    StateWatchInput, SurfaceInput, SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{A2uiBatchVm, A2uiPanelKind};
 use keeper_runtime_api::{
@@ -254,6 +254,22 @@ fn action_emit(
     store.action_emit(input)
 }
 
+fn state_check(
+    store: &Store,
+    _: &Decide,
+    input: &StateCheckInput,
+) -> Result<keeper_a2ui_api::op::StateCheckOutput, A2uiError> {
+    store.state_check(input)
+}
+
+fn surface_restore(
+    store: &Store,
+    _: &Decide,
+    input: &SurfaceRestoreInput,
+) -> Result<keeper_a2ui_api::op::SurfaceRestoreOutput, A2uiError> {
+    store.surface_restore(input)
+}
+
 /// The reason a follower the store cut off for falling behind ends with:
 /// keeper-wire-api's fixed sentence asks it to open the stream again, whose
 /// opening batches carry every surface whole (A2UI/AD-12).
@@ -471,6 +487,40 @@ impl Module for A2uiModule {
                 async move {
                     let store = store?;
                     blocking(move || action_emit(&store, context.witness(), input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        bindings.read(
+            "a2ui.state_export",
+            move |context: CallContext<Read>, input: SurfaceInput| {
+                let store = source.get();
+                let who = caller(context.caller());
+                async move {
+                    let store = store?;
+                    blocking(move || store.state_export(who, input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        bindings.decide(
+            "a2ui.state_check",
+            move |context: CallContext<Decide>, input: StateCheckInput| {
+                let store = source.get();
+                async move {
+                    let store = store?;
+                    blocking(move || state_check(&store, context.witness(), &input)).await
+                }
+            },
+        );
+        let source = self.source.clone();
+        bindings.decide(
+            "a2ui.surface_restore",
+            move |context: CallContext<Decide>, input: SurfaceRestoreInput| {
+                let store = source.get();
+                async move {
+                    let store = store?;
+                    blocking(move || surface_restore(&store, context.witness(), &input)).await
                 }
             },
         );

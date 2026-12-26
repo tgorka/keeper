@@ -228,6 +228,75 @@ async fn the_person_draws_and_an_agent_needs_the_token() {
     assert_eq!(emit.code, ErrorCode::NotFound);
 }
 
+/// D-125: an agent's door knows no `state_check` and no `surface_restore`: it
+/// is told what it is told of an operation nobody has, whatever it sends and
+/// with the surfaces switch on. It saves its own panel with its token alone.
+/// The person does all three.
+#[tokio::test]
+async fn an_agents_door_finds_no_check_and_no_restore() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, local, wire) = compose(&store(dir.path()), true);
+    let created = wire
+        .call(Door::Mcp, "c1", "a2ui.surface_upsert", upsert("orders"))
+        .await
+        .expect("an agent draws");
+    let token = created["owner_token"].clone();
+    let saved = json!({"surface_id": "orders", "owner_token": token});
+    let exported = wire
+        .call(Door::Mcp, "x1", "a2ui.state_export", saved)
+        .await
+        .expect("its own panel");
+    let text = json!({"text": exported["text"]});
+    for door in [Door::Mcp, Door::Cli] {
+        let unknown = wire
+            .call(door, "n1", "a2ui.nope", text.clone())
+            .await
+            .expect_err("nobody has it");
+        assert_eq!(unknown.code, ErrorCode::NotFound);
+        for operation in ["a2ui.state_check", "a2ui.surface_restore"] {
+            for input in [text.clone(), json!({})] {
+                let refused = wire
+                    .call(door, "d1", operation, input)
+                    .await
+                    .expect_err("the person's alone");
+                assert_eq!(refused, unknown, "{operation} over {door:?}");
+            }
+        }
+        let none = wire
+            .call(
+                door,
+                "x2",
+                "a2ui.state_export",
+                json!({"surface_id": "orders"}),
+            )
+            .await
+            .expect_err("no token");
+        assert_eq!(none.code, ErrorCode::NotFound);
+        assert_eq!(none.reason, keeper_a2ui_api::reason::UNKNOWN_SURFACE);
+    }
+
+    let checked = local
+        .call("a2ui.state_check", text.clone())
+        .await
+        .expect("the person looks");
+    assert_eq!(checked["drawable"], true);
+    let restored = local
+        .call("a2ui.surface_restore", text)
+        .await
+        .expect("the person restores");
+    let click = local
+        .call(
+            "a2ui.action_emit",
+            json!({"surface_id": restored["surface_id"],
+                   "action_id": "01J00000000000000000000001",
+                   "source_component_id": "root", "event": "send", "context": {}}),
+        )
+        .await
+        .expect_err("nobody listens");
+    assert_eq!(click.code, ErrorCode::InvalidArgument);
+    assert_eq!(click.reason, keeper_a2ui_api::reason::RESTORED);
+}
+
 /// The store's refusals reach a wire caller with their code and `a2ui_`
 /// reason: a patch outside `/state` is `INVALID_ARGUMENT`, one over the
 /// batch bound `RESOURCE_EXHAUSTED`; a store failure would be `INTERNAL`.

@@ -40,6 +40,10 @@ use crate::error::{A2uiError, Code};
 use crate::sqlite::LocalSqliteBackend;
 use crate::validate::{self, Validators};
 
+mod saved;
+
+use saved::new_panel_id;
+
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,6 +141,11 @@ impl Live {
         self.definition
             .as_ref()
             .and_then(|definition| definition.slot.clone())
+    }
+
+    /// The mark a batch with its definition carries (D-125).
+    fn restored(&self) -> Option<bool> {
+        self.row.restored.then_some(true)
     }
 }
 
@@ -631,6 +640,7 @@ fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> 
         messages,
         newer_catalog: newer.then_some(true),
         slot: live.slot(),
+        restored: live.restored(),
     }
 }
 
@@ -642,6 +652,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         messages: vec![A2uiMessage::delete_surface(surface_id)],
         newer_catalog: None,
         slot: None,
+        restored: None,
     }
 }
 
@@ -1212,6 +1223,11 @@ impl Store {
             epoch,
             wire_authored: caller == Caller::Agent
                 || previous.is_some_and(|live| live.row.wire_authored),
+            panel_id: match previous {
+                Some(live) => live.row.panel_id.clone(),
+                None => new_panel_id()?,
+            },
+            restored: previous.is_some_and(|live| live.row.restored),
         };
         changes.push(Change::PutSurface(row.clone()));
         let held = previous.map_or(0, |live| live.deltas_held);
@@ -1278,6 +1294,7 @@ impl Store {
                 messages,
                 newer_catalog: None,
                 slot: live.slot(),
+                restored: live.restored(),
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1398,6 +1415,7 @@ impl Store {
             messages,
             newer_catalog: None,
             slot: None,
+            restored: None,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -1565,6 +1583,14 @@ impl Store {
         batch_bytes(bytes)?;
         let mut inner = self.write()?;
         let live = Self::reach(&inner, Key::Person, id, false)?;
+        if live.row.restored {
+            // No agent holds a token of it: a click would be kept and never
+            // read (D-125).
+            return Err(A2uiError::refuse(
+                reason::RESTORED,
+                "no agent is listening to a restored panel",
+            ));
+        }
         validate::action_id(&input.action_id)?;
         if let Some(seen) = live
             .actions
@@ -1931,6 +1957,7 @@ impl Store {
                 )],
                 newer_catalog: None,
                 slot: None,
+                restored: None,
             },
             false,
         );
@@ -2073,6 +2100,12 @@ impl Store {
             action_seq: local.map_or(0, |live| live.row.action_seq),
             epoch,
             wire_authored: local.is_some_and(|live| live.row.wire_authored),
+            // This device's own: no replica says what it is elsewhere.
+            panel_id: match local {
+                Some(live) => live.row.panel_id.clone(),
+                None => new_panel_id()?,
+            },
+            restored: local.is_some_and(|live| live.row.restored),
         };
         let was_live = local.is_some_and(Live::is_live);
         // Only a definition change between two drawn ones of one catalog
@@ -2137,6 +2170,7 @@ impl Store {
                 )],
                 newer_catalog: None,
                 slot: live.slot(),
+                restored: live.restored(),
             }
         } else {
             full_batch(&live, state, self.catalogs)

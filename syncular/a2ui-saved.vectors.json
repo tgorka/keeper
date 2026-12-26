@@ -1,0 +1,403 @@
+{
+  "about": "The file of a saved state of a panel, `*.panel.json` (syncular/README.md, A2UI, Saved states; D-125). `base` is one as keeper writes it, its `digest` right. A case is `base` with the members of `with` put in the place of its own, whole, and the members named in `without` left out; where `seal` is true its digest is made anew after that, else it stays the one of `base`. `pad` adds spaces at the end until the text has that many bytes, a bound of limits.json written as `{\"limit\", \"plus\"}`. A case with `text` is that text alone. `answer` is what a2ui.state_check says of it: whether it may be drawn, the `a2ui_` reason why not, and whether it is another text than keeper wrote. a2ui.surface_restore draws exactly the drawable ones and refuses any other with that reason. Hand-written, never generated; keeper's keeper-a2ui reproduces every case.",
+  "base": {
+    "format": 1,
+    "panel_id": "5e0f3c1ab27d4968a1c4e7d20b96f835",
+    "title": "Harbour trip",
+    "saved_at_ms": 1766736900000,
+    "catalog_id": "keeper:a2ui/v1",
+    "catalog_digest": "45ef99fa5e5726eac4d3fcb94e8da27092cce0ca6803c837022c3806b1a6dd99",
+    "components": [
+      {
+        "id": "root",
+        "component": "Column",
+        "children": ["heading", "send"]
+      },
+      {
+        "id": "heading",
+        "component": "Text",
+        "text": {
+          "@path": "/state/title"
+        }
+      },
+      {
+        "id": "send",
+        "component": "Button",
+        "label": "Send",
+        "action": {
+          "event": {
+            "name": "send"
+          }
+        }
+      }
+    ],
+    "state": {
+      "title": "Ferry at seven",
+      "seats": [2, null, "window"],
+      "total": 0.30000000000000004,
+      "é": "żółw"
+    },
+    "digest": "6f9fcfadf7f9cb3c1c868f2ac69a2cdd0c555066ff2cebe2285ec3477f3dc7ad"
+  },
+  "cases": [
+    {
+      "why": "as keeper wrote it",
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "a value changed by hand is told, and drawn all the same",
+      "with": {
+        "state": {
+          "title": "Ferry at nine"
+        }
+      },
+      "answer": {
+        "drawable": true,
+        "changed": true
+      }
+    },
+    {
+      "why": "without its digest nobody can say that it is as it was",
+      "without": ["digest"],
+      "answer": {
+        "drawable": true,
+        "changed": true
+      }
+    },
+    {
+      "why": "without a title",
+      "without": ["title"],
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "without its catalog's digest it is the catalog's first",
+      "without": ["catalog_digest"],
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "a slot is kept in the file",
+      "with": {
+        "slot": "graph/journey-finder-agent/v1"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "what was typed and who drew it are of this format, and are not drawn",
+      "with": {
+        "origin": {
+          "told_by": "agent"
+        },
+        "typed": {
+          "/draft/name": "Ana"
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "an empty state",
+      "with": {
+        "state": {}
+      },
+      "seal": true,
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "padded up to the file's bound",
+      "pad": {
+        "limit": "a2uiKeptFileMaxBytes",
+        "plus": 0
+      },
+      "answer": {
+        "drawable": true,
+        "changed": false
+      }
+    },
+    {
+      "why": "one byte past the file's bound",
+      "pad": {
+        "limit": "a2uiKeptFileMaxBytes",
+        "plus": 1
+      },
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_bytes",
+        "changed": false
+      }
+    },
+    {
+      "why": "no text",
+      "text": "",
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "cut off in the middle",
+      "text": "{\"format\": 1, \"panel_id\": \"5e0f",
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a list",
+      "text": "[1]",
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "no format",
+      "without": ["format"],
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a format that is a word",
+      "with": {
+        "format": "1"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "format nought",
+      "with": {
+        "format": 0
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "no state",
+      "without": ["state"],
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a state that is a list",
+      "with": {
+        "state": []
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "no panel's id",
+      "without": ["panel_id"],
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a panel's id of another form",
+      "with": {
+        "panel_id": "orders"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a higher format",
+      "with": {
+        "format": 2
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_newer",
+        "changed": false
+      }
+    },
+    {
+      "why": "a member this format has not",
+      "with": {
+        "pinned": true
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_newer",
+        "changed": false
+      }
+    },
+    {
+      "why": "a member this format has not, and no state",
+      "with": {
+        "pinned": true
+      },
+      "without": ["state"],
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_newer",
+        "changed": false
+      }
+    },
+    {
+      "why": "a later catalog",
+      "with": {
+        "catalog_id": "keeper:a2ui/v2"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_newer",
+        "changed": false
+      }
+    },
+    {
+      "why": "a digest that is not of the catalog's history",
+      "with": {
+        "catalog_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_newer",
+        "changed": false
+      }
+    },
+    {
+      "why": "a catalog that is not keeper's",
+      "with": {
+        "catalog_id": "harbour:boats/v1"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_not_in_catalog",
+        "changed": false
+      }
+    },
+    {
+      "why": "a digest that is none",
+      "with": {
+        "catalog_digest": "first"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_definition",
+        "changed": false
+      }
+    },
+    {
+      "why": "a component outside the catalog, put in by hand",
+      "with": {
+        "components": [
+          {
+            "id": "root",
+            "component": "Image",
+            "url": "https://harbour.example/a.png"
+          }
+        ]
+      },
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_not_in_catalog",
+        "changed": true
+      }
+    },
+    {
+      "why": "no root",
+      "with": {
+        "components": [
+          {
+            "id": "heading",
+            "component": "Text",
+            "text": "Ferry"
+          }
+        ]
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_definition",
+        "changed": false
+      }
+    },
+    {
+      "why": "a key that would reach a prototype",
+      "with": {
+        "state": {
+          "__proto__": {
+            "a": 1
+          }
+        }
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_forbidden_segment",
+        "changed": false
+      }
+    },
+    {
+      "why": "a slot of another form",
+      "with": {
+        "slot": "everywhere"
+      },
+      "seal": true,
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_slot",
+        "changed": false
+      }
+    }
+  ]
+}

@@ -95,6 +95,14 @@ pub struct SurfaceRow {
     /// replicated: a replicating backend sends such a surface only to a
     /// target the wire reaches (A2UI/AD-14).
     pub wire_authored: bool,
+    /// The panel's own id, 32 random lowercase hex characters, given when the
+    /// surface is created and kept by a copy restored from a saved state, so
+    /// it names a panel and not a row: two rows may have one (D-125). Local
+    /// only: another device gives its own to a surface that arrives there.
+    pub panel_id: String,
+    /// The person drew it from a saved state. No agent holds a token of it,
+    /// so it takes no action (D-125). Local only.
+    pub restored: bool,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.

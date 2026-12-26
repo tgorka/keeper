@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "5461911441c1e11843f9917a23ea9b492f32b09023123485389c5b94c612df47";
+export const MODULE_DIGEST = "9cc6e6d5fe23be8c79c45f2338f298b62e3e97858dc83dacd48cbf128c358649";
 
 export type { A2uiBatchVm };
 
@@ -81,6 +81,127 @@ export type ActionPollOutput = {
    */
   next?: string | null;
   surface_id: string;
+};
+
+/**
+ * A panel as it is now, beside a saved state of it.
+ */
+export type PanelNow = {
+  /**
+   * Its catalog or its components are others.
+   */
+  drawing_differs: boolean;
+  /**
+   * It is a restored copy.
+   */
+  restored: boolean;
+  surface_id: string;
+  title_differs: boolean;
+  /**
+   * The first of them, in the order of their paths.
+   */
+  values: Array<ValueDifference>;
+  /**
+   * How many values under `/state` differ.
+   */
+  values_differ: number;
+};
+
+/**
+ * What a saved state holds, in the order the file has it. It never holds an
+ * owner token, an action, or a surface's id or counters on this device.
+ */
+export type SavedPanel = {
+  /**
+   * The digest of the catalog it was drawn from; absent, that catalog's
+   * first.
+   */
+  catalog_digest?: string | null;
+  catalog_id: string;
+  components: Array<Record<string, unknown>>;
+  /**
+   * The SHA-256, lowercase hex, of the canonical JSON (keys sorted, no
+   * whitespace) of every other member.
+   */
+  digest?: string | null;
+  /**
+   * The file's format, 1.
+   */
+  format: number;
+  /**
+   * Who drew the panel, as it was told. keeper writes none yet.
+   */
+  origin?: Record<string, unknown> | null;
+  /**
+   * The panel's own id, 32 lowercase hex characters, which a copy restored
+   * from this file keeps. More than one panel may have it.
+   */
+  panel_id: string;
+  /**
+   * When it was saved, in ms since the epoch.
+   */
+  saved_at_ms: number;
+  /**
+   * The slot the panel stood in, if any.
+   */
+  slot?: string | null;
+  /**
+   * The whole `/state`.
+   */
+  state: Record<string, unknown>;
+  title?: string | null;
+  /**
+   * What the person had typed and not sent. keeper writes none yet.
+   */
+  typed?: Record<string, unknown> | null;
+};
+
+/**
+ * `a2ui.state_check`'s input.
+ */
+export type StateCheckInput = {
+  /**
+   * The text of a `*.panel.json` file.
+   */
+  text: string;
+};
+
+/**
+ * `a2ui.state_check`'s answer.
+ */
+export type StateCheckOutput = {
+  /**
+   * The file is not as keeper wrote it. It may be drawn all the same.
+   */
+  changed: boolean;
+  /**
+   * `a2ui.surface_restore` would draw it.
+   */
+  drawable: boolean;
+  /**
+   * How each panel of its `panel_id` that is shown now differs from it.
+   */
+  now: Array<PanelNow>;
+  /**
+   * Why not: the reason it would be refused with.
+   */
+  reason?: string | null;
+  /**
+   * What is in it, wherever that could be read.
+   */
+  saved?: SavedPanel | null;
+};
+
+/**
+ * `a2ui.state_export`'s answer.
+ */
+export type StateExportOutput = {
+  revision: number;
+  surface_id: string;
+  /**
+   * The whole text of one `*.panel.json` file.
+   */
+  text: string;
 };
 
 /**
@@ -175,11 +296,34 @@ export type SurfaceDeleteOutput = {
 };
 
 /**
- * The input of an operation on one surface: `a2ui.surface_delete` and
- * `a2ui.state_snapshot`.
+ * The input of an operation on one surface: `a2ui.surface_delete`,
+ * `a2ui.state_snapshot` and `a2ui.state_export`.
  */
 export type SurfaceInput = {
   owner_token?: string | null;
+  surface_id: string;
+};
+
+/**
+ * `a2ui.surface_restore`'s input.
+ */
+export type SurfaceRestoreInput = {
+  /**
+   * The text of a `*.panel.json` file.
+   */
+  text: string;
+};
+
+/**
+ * `a2ui.surface_restore`'s answer: the new surface. There is no owner token:
+ * no agent reaches it.
+ */
+export type SurfaceRestoreOutput = {
+  /**
+   * The file is not as keeper wrote it.
+   */
+  changed: boolean;
+  revision: number;
   surface_id: string;
 };
 
@@ -244,6 +388,22 @@ export type SurfaceUpsertOutput = {
   surface_id: string;
 };
 
+/**
+ * What became of a saved value since.
+ */
+export type ValueChange = "added" | "removed" | "changed";
+
+/**
+ * One value that differs.
+ */
+export type ValueDifference = {
+  change: ValueChange;
+  /**
+   * An RFC 6901 pointer under `/state`.
+   */
+  path: string;
+};
+
 /** Every `a2ui.*` operation of the catalogue, by id: its kind, effect, input and output. */
 export interface A2uiOperations {
   "a2ui.action_emit": {
@@ -257,6 +417,18 @@ export interface A2uiOperations {
     effect: "read";
     input: ActionPollInput;
     output: ActionPollOutput;
+  };
+  "a2ui.state_check": {
+    kind: "query";
+    effect: "decide";
+    input: StateCheckInput;
+    output: StateCheckOutput;
+  };
+  "a2ui.state_export": {
+    kind: "query";
+    effect: "read";
+    input: SurfaceInput;
+    output: StateExportOutput;
   };
   "a2ui.state_get": {
     kind: "query";
@@ -287,6 +459,12 @@ export interface A2uiOperations {
     effect: "present";
     input: SurfaceInput;
     output: SurfaceDeleteOutput;
+  };
+  "a2ui.surface_restore": {
+    kind: "command";
+    effect: "decide";
+    input: SurfaceRestoreInput;
+    output: SurfaceRestoreOutput;
   };
   "a2ui.surface_upsert": {
     kind: "command";

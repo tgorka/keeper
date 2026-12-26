@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use keeper_a2ui_api::op::{
     ActionEmitInput, StateGetInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
-    SurfaceUpsertInput,
+    SurfaceRestoreInput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, Arrival, Receipt, Remote, CODEC_HEADER, GRAPH_CATALOG_ID,
@@ -967,6 +967,82 @@ fn an_agents_surface_stays_unless_the_wire_reaches_the_target() {
             a.flush(&clock);
             assert_eq!(ids("a2ui_surfaces"), expected);
             assert!(ids("a2ui_deltas").is_empty());
+        }
+    }
+}
+
+/// D-125, INV-2: a restored panel counts as an agent's, so it stays home
+/// while the wire does not reach the target, though its first one, the
+/// person's own, travels; and what travels when it does says nothing of the
+/// panel's id or of the mark. The other device gives the panel its own id.
+#[test]
+fn a_restored_panel_out_of_reach_stays_home() {
+    let held = |device: &Device, id: &str| -> (String, bool) {
+        Connection::open(device.dir.path().join("a2ui/a2ui.db"))
+            .expect("db")
+            .query_row(
+                "SELECT panel_id, restored FROM surface WHERE surface_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row")
+    };
+    for reach in [false, true] {
+        let clock = ManualClock::at(T0);
+        let hub = Hub::new();
+        let a = device(&hub, "dev-a", &clock, true, reach);
+        let b = device(&hub, "dev-b", &clock, true, reach);
+        a.store
+            .surface_upsert(Caller::Person, upsert("orders"))
+            .expect("person create");
+        let text = a
+            .store
+            .state_export(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "orders".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("exported")
+            .text;
+        let copy = a
+            .store
+            .surface_restore(&SurfaceRestoreInput { text })
+            .expect("restored")
+            .surface_id;
+        a.store
+            .state_patch(Caller::Person, patch(&copy, None, "/state/y", json!(2)))
+            .expect("the person's own patch");
+        settle(&clock, &[&a, &b]);
+        let ids = |table: &str| -> BTreeSet<String> {
+            a.rows(table)
+                .iter()
+                .map(|row| row["surface_id"].as_str().expect("id").to_owned())
+                .collect()
+        };
+        let mut expected = BTreeSet::from(["orders".to_owned()]);
+        if reach {
+            expected.insert(copy.clone());
+        }
+        assert_eq!(ids("a2ui_surfaces"), expected, "reach {reach}");
+        assert_eq!(ids("a2ui_snapshots"), expected, "reach {reach}");
+        let (panel, restored) = held(&a, "orders");
+        assert!(!restored);
+        assert_eq!(held(&a, &copy), (panel.clone(), true));
+        for table in ["a2ui_surfaces", "a2ui_snapshots", "a2ui_deltas"] {
+            for row in a.rows(table) {
+                let text = Value::Object(row).to_string();
+                assert!(!text.contains(&panel), "{table}: {text}");
+                assert!(!text.contains("panel_id") && !text.contains("\"restored\""));
+            }
+        }
+        let there = held(&b, "orders");
+        assert!(there.0.len() == 32 && there.0 != panel, "{there:?}");
+        assert!(!there.1);
+        if reach {
+            assert_eq!(b.state(&copy), a.state(&copy));
+            assert_ne!(held(&b, &copy).0, panel);
         }
     }
 }

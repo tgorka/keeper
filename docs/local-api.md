@@ -975,6 +975,12 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.
+  An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
+  `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
+  person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`) and drawing it
+  again (`a2ui.surface_restore`) are the person's alone, in keeper's window: to every door they are unknown operations.
+  A restored panel has no owner token, so no agent reaches it, and a click on it is refused
+  ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
   Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
   listed under Not defended below.
 

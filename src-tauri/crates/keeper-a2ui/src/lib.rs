@@ -13,10 +13,12 @@
 //! - [`SyncularBackend`] (E04) keeps `a2ui.db` the truth and replicates its
 //!   surfaces into one domain's replica as schema 19's `a2ui_*` rows; the
 //!   store validates and merges what arrives ([`Store::arrive`]).
+//! - A live surface leaves as the text of a `*.panel.json` file and is drawn
+//!   again from one, beside the others (`store/saved.rs`, D-125).
 //! - [`compose`] picks the backend from the device's settings, read by the
 //!   composition root ([`SyncSettings`], [`SyncLink`]).
 //!
-//! Behind the `module` feature, [`A2uiModule`] binds the eight `a2ui.*`
+//! Behind the `module` feature, [`A2uiModule`] binds the `a2ui.*`
 //! operations to one store, given when it is built or opened later into a
 //! slot ([`A2uiModule::opening`]); its facade takes the `Present` witness
 //! for the mutators (A2UI/AD-8). E03 streams the batches to the webview.

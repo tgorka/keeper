@@ -1,14 +1,16 @@
-//! The a2ui module's catalogue (A2UI/AD-9; MA/AD-10, DR-14): eight
+//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): eleven
 //! device-scoped operations, none with a proposal form or a wire rule.
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
 //!   they change only what an agent-authored surface shows on this device
 //!   (A2UI/AD-8). A door reaches them only while the person lets agents draw
 //!   surfaces (`wire.surfaces`); they run at once, never as a proposal.
-//! - `state_get`, `state_snapshot` and `action_poll` are reads, and
-//!   `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
+//! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are reads,
+//!   and `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
 //!   exposes no stream).
-//! - `action_emit` is `decide`: a person's click, never on the wire.
+//! - `action_emit` is `decide`: a person's click, never on the wire. So are
+//!   `state_check` and `surface_restore`: only the person looks into a saved
+//!   state and draws it again (D-125).
 //!
 //! Behind the `catalogue` feature, off by default. `keeper-a2ui`'s `module`
 //! feature binds it (`A2uiModule`), which only the shell composes; keeper-cli
@@ -20,9 +22,10 @@ use keeper_runtime_api::{
 };
 
 use crate::op::{
-    ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, StateGetInput,
-    StateGetOutput, StatePatchInput, StatePatchOutput, StateSnapshotOutput, StateWatchInput,
-    SurfaceDeleteOutput, SurfaceInput, SurfaceUpsertInput, SurfaceUpsertOutput,
+    ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, StateCheckInput,
+    StateCheckOutput, StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput,
+    StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -66,7 +69,8 @@ const fn op(
     }
 }
 
-/// The surface's pointer, every operation's first positional argument.
+/// The surface's pointer, the first positional argument of every operation on
+/// one surface.
 const SURFACE: &[&str] = &["/surface_id"];
 
 /// The module's operations.
@@ -149,6 +153,39 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["a2ui", "emit"],
         SURFACE,
     ),
+    op(
+        "a2ui.state_export",
+        (Kind::Query, Effect::Read),
+        "a panel as the text of one *.panel.json file; writes none, leaves out unsent typing",
+        (schema::<SurfaceInput>, schema::<StateExportOutput>),
+        None,
+        &["a2ui", "export"],
+        SURFACE,
+    ),
+    op(
+        "a2ui.state_check",
+        (Kind::Query, Effect::Decide),
+        "for the person alone: whether the text of a *.panel.json file may be drawn, what is in \
+         it and what differs now; it reads no state keeper itself has kept, for there is none yet",
+        (schema::<StateCheckInput>, schema::<StateCheckOutput>),
+        None,
+        &["a2ui", "check"],
+        &[],
+    ),
+    op(
+        "a2ui.surface_restore",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: draw the text of a *.panel.json file as a new panel beside the \
+         others, which no agent listens to; it cannot yet put it in the place of the present \
+         panel, nor give back what was typed",
+        (
+            schema::<SurfaceRestoreInput>,
+            schema::<SurfaceRestoreOutput>,
+        ),
+        None,
+        &["a2ui", "restore"],
+        &[],
+    ),
 ];
 
 #[cfg(test)]
@@ -156,9 +193,9 @@ mod tests {
     use super::*;
     use keeper_runtime_api::has_pointer;
 
-    /// E01-REQ-03: the eight ids with the kind and effect A2UI/AD-9 assigns.
+    /// E01-REQ-03: the ids with the kind and effect A2UI/AD-9 and D-125 assign.
     #[test]
-    fn the_eight_operations_have_their_kinds_and_effects() {
+    fn the_operations_have_their_kinds_and_effects() {
         let found: Vec<(&str, Kind, Effect)> = OPERATIONS
             .iter()
             .map(|spec| (spec.id, spec.kind, spec.effect))
@@ -174,6 +211,9 @@ mod tests {
                 ("a2ui.action_poll", Kind::Query, Effect::Read),
                 ("a2ui.state_watch", Kind::Stream, Effect::Read),
                 ("a2ui.action_emit", Kind::Command, Effect::Decide),
+                ("a2ui.state_export", Kind::Query, Effect::Read),
+                ("a2ui.state_check", Kind::Query, Effect::Decide),
+                ("a2ui.surface_restore", Kind::Command, Effect::Decide),
             ]
         );
         for spec in OPERATIONS {
@@ -270,5 +310,21 @@ mod tests {
                 assert!(!text.contains(word), "{} names {word}", spec.id);
             }
         }
+    }
+
+    /// D-125: what saving and restoring cannot do yet is said where a caller
+    /// reads what the operation does.
+    #[test]
+    fn what_is_not_there_yet_is_said() {
+        let summary = |id: &str| {
+            OPERATIONS
+                .iter()
+                .find(|spec| spec.id == id)
+                .map(|spec| spec.summary)
+                .expect("an operation")
+        };
+        assert!(summary("a2ui.state_export").contains("leaves out unsent typing"));
+        assert!(summary("a2ui.state_check").contains("there is none yet"));
+        assert!(summary("a2ui.surface_restore").contains("cannot yet"));
     }
 }

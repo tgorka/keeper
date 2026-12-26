@@ -1,6 +1,7 @@
 //! The a2ui module's refusal reasons (`OpError::reason`), each `a2ui_`
 //! prefixed, with the code it is refused with. `keeper-a2ui` refuses with
-//! these and `syncular/a2ui.vectors.json` names only these.
+//! these, and `syncular/a2ui.vectors.json` and `a2ui-saved.vectors.json` name
+//! only these.
 
 /// `NOT_FOUND`: no such surface, or a caller that is not the person named
 /// it with a missing or wrong owner token; the two answer the same bytes
@@ -73,6 +74,18 @@ pub const SLOT: &str = "a2ui_slot";
 /// replica could carry.
 pub const JSON_DEPTH: &str = "a2ui_json_depth";
 
+/// `RESOURCE_EXHAUSTED`: a saved state's file over `a2uiKeptFileMaxBytes`.
+pub const SAVED_BYTES: &str = "a2ui_saved_bytes";
+/// `INVALID_ARGUMENT`: a text that is no saved state: not JSON, or a member
+/// that is missing or of another shape.
+pub const SAVED_DAMAGED: &str = "a2ui_saved_damaged";
+/// `INVALID_ARGUMENT`: a saved state from a newer keeper: a higher format, a
+/// member this one does not know, or a catalog later than this one's.
+pub const SAVED_NEWER: &str = "a2ui_saved_newer";
+/// `INVALID_ARGUMENT`: an action on a surface restored from a saved state,
+/// which no agent listens to.
+pub const RESTORED: &str = "a2ui_restored";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -106,6 +119,10 @@ pub const ALL: &[(&str, &str)] = &[
     (CODEC, INVALID_ARGUMENT),
     (JSON_DEPTH, RESOURCE_EXHAUSTED),
     (SLOT, INVALID_ARGUMENT),
+    (SAVED_BYTES, RESOURCE_EXHAUSTED),
+    (SAVED_DAMAGED, INVALID_ARGUMENT),
+    (SAVED_NEWER, INVALID_ARGUMENT),
+    (RESTORED, INVALID_ARGUMENT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

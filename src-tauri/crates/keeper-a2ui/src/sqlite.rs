@@ -85,6 +85,12 @@ const MIGRATIONS: &[&str] = &[
     // from a newer catalog, unvalidated) definition as this device's own.
     // A row written before v5 reads as its own, as it always did.
     "ALTER TABLE surface ADD COLUMN definition_arrived INTEGER NOT NULL DEFAULT 0;",
+    // v6 (D-125): a panel's own id, for a surface's id may be used again and
+    // its title is the agent's; every row held gets one here. And whether the
+    // person drew it from a saved state.
+    "ALTER TABLE surface ADD COLUMN panel_id TEXT NOT NULL DEFAULT '';
+    UPDATE surface SET panel_id = lower(hex(randomblob(16)));
+    ALTER TABLE surface ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The prefix of the `meta` keys that record a server refusal already
@@ -372,7 +378,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 }
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
-     owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored";
+     owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, panel_id, restored";
 
 fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SurfaceRow> {
     Ok(SurfaceRow {
@@ -386,6 +392,8 @@ fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SurfaceRow> {
         action_seq: from_sql(row.get(7)?),
         epoch: from_sql(row.get(8)?),
         wire_authored: row.get::<_, i64>(9)? != 0,
+        panel_id: row.get(10)?,
+        restored: row.get::<_, i64>(11)? != 0,
     })
 }
 
@@ -545,7 +553,7 @@ fn apply(
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
                 "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                  ON CONFLICT (surface_id) DO UPDATE SET \
                  definition_arrived = CASE WHEN surface.definition IS excluded.definition \
                  AND surface.title IS excluded.title \
@@ -556,7 +564,8 @@ fn apply(
                  definition_rev = excluded.definition_rev, definition = excluded.definition, \
                  revision = excluded.revision, owner_token_sha256 = excluded.owner_token_sha256, \
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
-                 epoch = excluded.epoch, wire_authored = excluded.wire_authored"
+                 epoch = excluded.epoch, wire_authored = excluded.wire_authored, \
+                 panel_id = excluded.panel_id, restored = excluded.restored"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -570,6 +579,8 @@ fn apply(
                     to_sql(row.action_seq),
                     to_sql(row.epoch),
                     i64::from(row.wire_authored),
+                    row.panel_id,
+                    i64::from(row.restored),
                     i64::from(arrived),
                 ])
             })
@@ -771,6 +782,8 @@ mod tests {
             action_seq: 0,
             epoch: 3,
             wire_authored: true,
+            panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            restored: true,
         }
     }
 
@@ -955,6 +968,57 @@ mod tests {
         drop(backend);
         let again = LocalSqliteBackend::open(dir.path()).expect("reopen");
         assert_eq!(again.floors().expect("floors"), floors);
+    }
+
+    /// D-125: a file of schema v5 opens, every panel in it gets an id of its
+    /// own, none of them reads as restored, and the ids stay.
+    #[test]
+    fn a_v5_file_gives_every_old_panel_an_id() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join(DIR)).expect("dir");
+        let conn = Connection::open(dir.path().join(DIR).join(FILE)).expect("conn");
+        for step in &MIGRATIONS[..5] {
+            conn.execute_batch(step).expect("a step");
+        }
+        conn.execute("INSERT INTO meta (key, value) VALUES ('peer_id', 7)", [])
+            .expect("peer");
+        let ids = ["orders", "ferry", "gone"];
+        for id in ids {
+            conn.execute(
+                "INSERT INTO surface (surface_id, title, definition_rev, definition, revision, \
+                 owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, \
+                 definition_arrived) VALUES (?1, 'T', 2, ?2, 4, 'ab', 5, 6, 7, 1, 1)",
+                params![id, (id != "gone").then_some("{}")],
+            )
+            .expect("row");
+        }
+        conn.pragma_update(None, "user_version", 5).expect("v5");
+        drop(conn);
+
+        let backend = LocalSqliteBackend::open(dir.path()).expect("a v5 file opens");
+        let rows = |backend: &LocalSqliteBackend| -> Vec<SurfaceRow> {
+            let held = backend.load().expect("load");
+            held.into_iter().map(|stored| stored.row).collect()
+        };
+        let first = rows(&backend);
+        assert_eq!(first.len(), ids.len());
+        let mut seen = BTreeSet::new();
+        for row in &first {
+            assert_eq!(row.panel_id.len(), 32, "{row:?}");
+            let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            assert!(row.panel_id.bytes().all(hex), "{row:?}");
+            assert!(seen.insert(row.panel_id.clone()), "an id of its own");
+            assert!(!row.restored);
+            assert_eq!(
+                (row.definition_rev, row.revision, row.epoch, row.action_seq),
+                (2, 4, 7, 6),
+                "the rest is as it was"
+            );
+            assert!(row.wire_authored);
+        }
+        drop(backend);
+        let again = LocalSqliteBackend::open(dir.path()).expect("reopen");
+        assert_eq!(rows(&again), first, "given once");
     }
 
     /// Review 2 (Neon), finding 3: an arrival's blobs are marked as a
