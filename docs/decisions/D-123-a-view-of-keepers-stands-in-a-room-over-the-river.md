@@ -26,12 +26,15 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   A view that does not answer shuts nobody in: after 3 s the next press goes, with what can be kept kept, unless a question of the
   view's stands before the person.
 - **A closed room is unmounted.** No view lives unseen, marks a chat read or takes a dropped file.
-- **Full screen covers the map:** it stays mounted, hidden, `inert` and quiet. One constant says so (`UNDER_FULL_SCREEN`); the other way,
-  to unmount it, works too, and the measurement of a covered map decides.
+- **Full screen covers the map:** it stays mounted, hidden, `inert` and quiet. One constant says so (`UNDER_FULL_SCREEN`); to unmount it
+  works too. Measured in WebKitGTK with software drawing, covered against unmounted: at rest 2.5 % of a core against 2.0; a letter 12.6 ms
+  against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
+  not measured yet.
 - **Alt 1 to 5 are the flags in a view too.** On Linux they win there over keeper's view chords, as they do on the map.
 - **Without a River** (hidden, failed, a phone) a view is drawn as it always was. One that fails under a view takes only itself down.
 - **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
-  Bridges, Recording and Recordings. Open: the other views, a room as a step of Back and Forward, the room's bar with a view's own search.
+  Bridges, Recording and Recordings. Open: the other views, a room as a step of Back and Forward, the room's bar with a view's own search,
+  keeping the conversation bar beside the stone where it fits.

@@ -1825,6 +1825,12 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
+  // One left open would be hidden with the map, and open again with it.
+  const [roomView, roomCovers] = [room?.view, room?.covered];
+  // biome-ignore lint/correctness/useExhaustiveDependencies: as a view comes to stand, and as it covers the map.
+  useEffect(() => {
+    if (roomView !== undefined) setContextMenu(null);
+  }, [roomView, roomCovers]);
   const viewRef = useRef<HTMLElement>(null);
   const mapRef = useRef<HTMLElement>(null);
   /**

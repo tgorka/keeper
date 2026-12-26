@@ -131,6 +131,20 @@ describe("a view over the map", () => {
     expect(map.mounts).toBe(1);
   });
 
+  it("gives the focus back to what opened it by the menu's River as well", async () => {
+    render(<AppShell />);
+    go("journey");
+    const row = screen.getByRole("button", { name: "Open Sync" });
+    row.focus();
+    fireEvent.click(row);
+    await inRoom();
+    const river = screen.getByRole("button", { name: "River" });
+    river.focus();
+    fireEvent.click(river);
+    expect(view()).toBe("journey");
+    await waitFor(() => expect(row).toHaveFocus());
+  });
+
   it("is the same room by the menu, a link and whatever else sets the view", async () => {
     render(<AppShell />);
     fireEvent.click(screen.getByRole("button", { name: "Sync" }));

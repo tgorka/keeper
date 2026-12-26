@@ -253,6 +253,20 @@ describe("whose a key is", () => {
   });
 });
 
+it("closes a menu of the map's as a view comes to stand, and as it covers the map", async () => {
+  const open = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    await screen.findByRole("menu", { name: "Map options" });
+  };
+  const { tell, room } = await under({}, open);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await open();
+  tell({ ...room, covered: true });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  tell(null);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
 it("rests every feature's feed under full screen, and none on the stone", async () => {
   const { showing, tell, room } = await under();
   expect(showing.mock.lastCall?.[0]).toContain("messages");

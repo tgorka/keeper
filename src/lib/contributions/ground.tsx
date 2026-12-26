@@ -135,6 +135,10 @@ function Standing({
 
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
+  const focusOpener = useCallback(
+    () => findOpener(opener.current, ground.current)?.focus({ preventScroll: true }),
+    [],
+  );
   const way = useRef<{ go(): void; toMap: boolean } | null>(null);
   /** Since when the view is asked; another object with each asking. */
   const asking = useRef<{ since: number } | null>(null);
@@ -188,9 +192,13 @@ function Standing({
     return holdViewDoor((go, view) => {
       // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
       const toMap = view === RIVER_VIEW;
-      pass(go, { toMap, plain: toMap });
+      const out = () => {
+        go();
+        if (toMap) queueMicrotask(focusOpener);
+      };
+      pass(out, { toMap, plain: toMap });
     });
-  }, [id, pass]);
+  }, [id, pass, focusOpener]);
 
   /** To the map, and `then` what the person asked of it; without that the focus goes back to where they came from. */
   const leave = useCallback(
@@ -201,12 +209,12 @@ function Standing({
           // Once the map is in reach again, after this drawing.
           queueMicrotask(() => {
             if (then !== undefined) then();
-            else findOpener(opener.current, ground.current)?.focus({ preventScroll: true });
+            else focusOpener();
           });
         },
         { toMap: true, plain: then === undefined },
       ),
-    [pass],
+    [pass, focusOpener],
   );
   const onLeave = useCallback(
     (focus?: "elsewhere") => leave(focus === undefined ? undefined : () => {}),
