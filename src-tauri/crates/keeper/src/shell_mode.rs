@@ -492,13 +492,19 @@ fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
 #[allow(unsafe_code)]
 fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
     use std::mem::MaybeUninit;
-    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::fd::AsRawFd as _;
 
     use rustix::event::kqueue::{kevent, kqueue, Event, EventFilter, EventFlags};
+    use rustix::io::Errno;
 
-    let kq = match kqueue() {
-        Ok(kq) => kq,
-        Err(error) => return error != rustix::io::Errno::INTR,
+    fn is_transient(error: Errno) -> bool {
+        matches!(error, Errno::INTR | Errno::NOMEM | Errno::AGAIN)
+    }
+
+    // Do not report the peer closed when allocating the probe kqueue fails under
+    // transient fd/memory pressure (e.g. EMFILE/ENFILE/ENOMEM/EINTR).
+    let Ok(kq) = kqueue() else {
+        return false;
     };
     let change = [Event::new(
         EventFilter::Read(stream.as_fd().as_raw_fd()),
@@ -511,11 +517,20 @@ fn is_closed(stream: impl std::os::fd::AsFd) -> bool {
     // `kq` is a local `OwnedFd` dropped before `is_closed` returns.
     match unsafe { kevent(&kq, &change, &mut out, Some(Duration::ZERO)) } {
         Ok((ready, _)) => ready.iter().any(|event| {
-            event
-                .flags()
-                .intersects(EventFlags::EOF | EventFlags::ERROR)
+            let flags = event.flags();
+            if flags.contains(EventFlags::EOF) {
+                return true;
+            }
+            if flags.contains(EventFlags::ERROR) {
+                return match i32::try_from(event.data()) {
+                    Ok(0) => false,
+                    Ok(raw) => !is_transient(Errno::from_raw_os_error(raw)),
+                    Err(_) => true,
+                };
+            }
+            false
         }),
-        Err(error) => error != rustix::io::Errno::INTR,
+        Err(error) => !is_transient(error),
     }
 }
 
