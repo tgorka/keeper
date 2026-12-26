@@ -67,6 +67,16 @@ pub enum CompanionError {
     /// The linked environment's machine did not answer (asleep or offline).
     #[error("the linked environment's machine did not answer")]
     PeerUnreachable,
+    /// The link to that environment has run out.
+    #[error("the link to that environment has expired")]
+    LinkExpired,
+    /// That environment does not take the link any more: it was taken back
+    /// there, or links are switched off there.
+    #[error("the linked environment refused the link")]
+    LinkRefused,
+    /// That environment answers, and its server does not give what was asked.
+    #[error("the linked environment's server does not give this")]
+    LinkTooOld,
     /// The server refused a command (an archived thread settled, a running
     /// one archived), or keeper refused what it answered: one sentence.
     #[error("{0}")]
@@ -195,6 +205,9 @@ pub struct ServerFacts {
 pub enum Pending {
     Question,
     Approval,
+    /// The server says that it waits, and not for what: all a linked machine's
+    /// list tells.
+    Unsaid,
 }
 
 /// One project, as the server lists it.
@@ -623,6 +636,53 @@ pub enum GrantState {
     None,
 }
 
+/// How a linked environment stands, as this device's server says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    Answers,
+    /// It did not answer. The server cannot tell asleep from switched off.
+    Silent,
+    /// The link has run out.
+    Expired,
+    /// The link was taken back there, or links are off there.
+    Refused,
+    /// It answers, and its server gives no list of its conversations.
+    TooOld,
+}
+
+/// An environment the person linked in this device's server: never one of its
+/// addresses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerLink {
+    pub environment_id: String,
+    /// What the server calls it.
+    pub label: String,
+    pub state: LinkState,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// The conversations of one linked environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkedThreads {
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+    /// Whether these are all that were asked for: keeper stops at a limit.
+    pub complete: bool,
+}
+
+/// Whether keeper holds the credential that lists linked environments. The
+/// token itself never leaves the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListAccess {
+    /// The person did not switch the list on, or switched it off.
+    None,
+    Holds {
+        expires_at_ms: u64,
+    },
+    /// The person took it back in the server.
+    Revoked,
+}
+
 /// The most characters of a conversation's id: as many as the server's own
 /// router takes in one segment of an address.
 pub const THREAD_ID_MAX: usize = 512;
@@ -898,6 +958,45 @@ pub trait CompanionServer: Send + Sync {
     /// End the window's session on the server and forget it here, as
     /// [`CompanionServer::revoke`] does keeper's.
     fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Whether keeper holds the credential that lists linked environments
+    /// (AA/AD-11), taking it anew in its last days.
+    fn list_access(&self) -> BoxFuture<'_, Result<ListAccess, CompanionError>> {
+        Box::pin(async { Ok(ListAccess::None) })
+    }
+    /// Take that credential: only at the person's own word, and only while keeper
+    /// holds its first. One granted other than asked, or not kept, is given back.
+    fn issue_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(async {
+            Err(CompanionError::Refused(Refusal::new(
+                "This companion server gives no list of other machines",
+            )))
+        })
+    }
+    /// Give it back, as [`CompanionServer::revoke`] does the first.
+    fn revoke_list(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// How many environments the person linked in this device's server, which
+    /// keeper's first credential may count.
+    fn other_machines(&self) -> BoxFuture<'_, Result<u32, CompanionError>> {
+        Box::pin(async { Ok(0) })
+    }
+    /// The environments linked in this device's server, and how each stands.
+    /// Asked of this device's server alone, as all that follows; with the list's
+    /// credential.
+    fn links(&self) -> BoxFuture<'_, Result<Vec<ServerLink>, CompanionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// The conversations of the linked environment `environment_id`: those in
+    /// which something goes on, subagents' among them, when `live_only`; else
+    /// every one that is not settled, with the projects, and no subagent's.
+    fn linked_threads(
+        &self,
+        _environment_id: &str,
+        _live_only: bool,
+    ) -> BoxFuture<'_, Result<LinkedThreads, CompanionError>> {
+        Box::pin(async { Err(CompanionError::LinkNotPaired) })
+    }
     /// Local speech transcriber status on this device's companion server
     /// (`GET /api/voice/status`, CV/AD-14). Never calls any cloud route.
     fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {

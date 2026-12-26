@@ -10,13 +10,12 @@
 //! their own environment id, and nothing else of this changes.
 
 use keeper_companion_api::{
-    CompanionNeedVm, CompanionNeedsVm, CompanionReason, NeedsInput, ThreadNeeds, ThreadState,
+    CompanionNeedVm, CompanionNeedsVm, CompanionReason, NeedsInput, ThreadState,
 };
-use keeper_ports::companion::Pending;
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
-use super::state::state;
+use super::state::{needs_of, state};
 use super::NEXT_WAIT;
 use crate::{Companion, Fault};
 
@@ -64,10 +63,7 @@ fn waiting(companion: &Companion) -> CompanionNeedsVm {
                     environment_id: environment.to_owned(),
                     thread_id: row.id.clone(),
                     title: row.title.clone(),
-                    needs: match pending {
-                        Pending::Question => ThreadNeeds::Question,
-                        Pending::Approval => ThreadNeeds::Approval,
-                    },
+                    needs: needs_of(pending)?,
                 })
             })
             .collect();

@@ -4,4 +4,8 @@ import type { Shelf } from "./Shelf";
 /**
  * `companion.next`'s input: answer once the index passes `revision`.
  */
-export type NextInput = { revision: number, shelf: Shelf, limit?: number, };
+export type NextInput = { revision: number, shelf: Shelf, limit?: number, 
+/**
+ * As [`ThreadsInput::machines`].
+ */
+machines?: boolean, };

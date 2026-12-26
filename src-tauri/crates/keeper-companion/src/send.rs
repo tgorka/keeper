@@ -60,6 +60,7 @@ pub async fn send(companion: &Companion, input: SendInput) -> Result<SentVm, Fau
     if input.text.len() > SEND_TEXT_MAX {
         return Err(invalid("text", "exceeds the maximum message size"));
     }
+    companion.only_here(input.environment_id.as_deref()).await?;
     let text = input.text.as_str();
     let sequence = companion
         .ask(|server| server.send_message(thread_id, command_id, message_id, text))
@@ -75,6 +76,7 @@ pub async fn send(companion: &Companion, input: SendInput) -> Result<SentVm, Fau
 pub async fn stop(companion: &Companion, input: StopInput) -> Result<StoppedVm, Fault> {
     companion.server().map_err(Fault::Unavailable)?;
     let thread_id = check_thread_id(&input.thread_id)?;
+    companion.only_here(input.environment_id.as_deref()).await?;
     let command_id = match input.command_id.as_deref() {
         Some(id) => check_id("commandId", id)?.to_owned(),
         None => {

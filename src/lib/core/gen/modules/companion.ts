@@ -12,6 +12,8 @@ import type { NeedsInput } from "@/lib/ipc/gen/NeedsInput";
 import type { NextInput } from "@/lib/ipc/gen/NextInput";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { OrganizedVm } from "@/lib/ipc/gen/OrganizedVm";
+import type { OtherMachinesInput } from "@/lib/ipc/gen/OtherMachinesInput";
+import type { OtherMachinesVm } from "@/lib/ipc/gen/OtherMachinesVm";
 import type { SaveInput } from "@/lib/ipc/gen/SaveInput";
 import type { SavedVm } from "@/lib/ipc/gen/SavedVm";
 import type { SendInput } from "@/lib/ipc/gen/SendInput";
@@ -36,7 +38,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/modules/companion.json` these types were generated from. */
-export const MODULE_DIGEST = "e69fff6830424697caab68facbce1dfa8ac045f378c8a274aceec93285a08246";
+export const MODULE_DIGEST = "d6a0c0727e6af8cc94ceb8782c250e0a4e99fd29180c05ab5ba100a7399cf94f";
 
 export type { CompanionNeedsVm };
 export type { CompanionSettingsVm };
@@ -49,6 +51,8 @@ export type { NeedsInput };
 export type { NextInput };
 export type { OrganizeInput };
 export type { OrganizedVm };
+export type { OtherMachinesInput };
+export type { OtherMachinesVm };
 export type { SaveInput };
 export type { SavedVm };
 export type { SendInput };
@@ -114,6 +118,12 @@ export interface CompanionOperations {
     effect: "decide";
     input: OrganizeInput;
     output: OrganizedVm;
+  };
+  "companion.other_machines": {
+    kind: "command";
+    effect: "decide";
+    input: OtherMachinesInput;
+    output: OtherMachinesVm;
   };
   "companion.save": {
     kind: "command";

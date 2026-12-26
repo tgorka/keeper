@@ -29,16 +29,19 @@ use crate::{
 /// taken back is `taking_a_yes_back_needs_no_server`'s.
 async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fault>)> {
     let threads = ThreadsInput {
+        machines: None,
         shelf: Shelf::Active,
         cursor: None,
         limit: None,
     };
     let next = NextInput {
+        machines: None,
         revision: 0,
         shelf: Shelf::Active,
         limit: None,
     };
     let change = OrganizeInput {
+        environment_id: None,
         thread_id: "t1".to_owned(),
         change: OrganizeChange::Pin,
         snoozed_until_ms: None,
@@ -50,6 +53,7 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         readers_seen: Vec::new(),
     };
     let save = SaveInput {
+        environment_id: None,
         thread_id: "t1".to_owned(),
     };
     let read_transcript = TranscriptInput {
@@ -57,12 +61,14 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         after_sequence: None,
     };
     let send_msg = SendInput {
+        environment_id: None,
         thread_id: "t1".to_owned(),
         text: "hello".to_owned(),
         command_id: "cmd-1".to_owned(),
         message_id: None,
     };
     let stop_run = StopInput {
+        environment_id: None,
         thread_id: "t1".to_owned(),
         command_id: Some("cmd-stop-1".to_owned()),
     };
@@ -1219,6 +1225,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
     for (input, field) in [
         (
             SendInput {
+                environment_id: None,
                 thread_id: " ".to_owned(),
                 text: "hi".to_owned(),
                 command_id: "cmd-1".to_owned(),
@@ -1228,6 +1235,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
         ),
         (
             SendInput {
+                environment_id: None,
                 thread_id: "t1".to_owned(),
                 text: "   ".to_owned(),
                 command_id: "cmd-1".to_owned(),
@@ -1237,6 +1245,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
         ),
         (
             SendInput {
+                environment_id: None,
                 thread_id: "t1".to_owned(),
                 text: "hi".to_owned(),
                 command_id: " ".to_owned(),
@@ -1246,6 +1255,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
         ),
         (
             SendInput {
+                environment_id: None,
                 thread_id: "t1".to_owned(),
                 text: "x".repeat(send::SEND_TEXT_MAX + 1),
                 command_id: "cmd-1".to_owned(),
@@ -1263,6 +1273,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
     let first = send::send(
         &bench.companion,
         SendInput {
+            environment_id: None,
             thread_id: "t1".to_owned(),
             text: "Hello agent".to_owned(),
             command_id: "cmd-fixed".to_owned(),
@@ -1278,6 +1289,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
     let retry = send::send(
         &bench.companion,
         SendInput {
+            environment_id: None,
             thread_id: "t1".to_owned(),
             text: "Hello agent".to_owned(),
             command_id: "cmd-fixed".to_owned(),
@@ -1291,6 +1303,7 @@ async fn send_and_stop_validate_and_carry_one_command_id() {
     let stopped = send::stop(
         &bench.companion,
         StopInput {
+            environment_id: None,
             thread_id: "t1".to_owned(),
             command_id: Some("cmd-stop".to_owned()),
         },

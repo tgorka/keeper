@@ -6,6 +6,9 @@
 //! from the listing; settled conversations older than the snapshot's, and the
 //! archive, are read from the server only when a page asks for them, and kept
 //! in the [`Slot`] until the run stops. No conversation's text is held here.
+//!
+//! The conversations of linked machines stand beside all that ([`linked`]), and
+//! are in a page only where it is asked for them.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
@@ -16,6 +19,7 @@ use keeper_ports::companion::{Cursor, ThreadRecord};
 
 use crate::{lock, Companion, Fault};
 
+pub mod linked;
 mod needs;
 mod place;
 mod run;
@@ -99,9 +103,16 @@ pub struct Slot {
     cached: Mutex<Cached>,
     /// Why the run has no list, or lost the server, last.
     reason: Mutex<Option<CompanionReason>>,
+    linked: linked::Linked,
 }
 
 impl Slot {
+    /// The linked machines and their rows.
+    #[must_use]
+    pub fn linked(&self) -> &linked::Linked {
+        &self.linked
+    }
+
     fn cached(&self) -> MutexGuard<'_, Cached> {
         lock(&self.cached)
     }
@@ -217,6 +228,7 @@ impl Slot {
         cached.renew();
         cached.archive = None;
         drop(cached);
+        self.linked.forget();
         self.set_reason(None);
     }
 }
@@ -236,7 +248,8 @@ pub async fn threads(companion: &Companion, input: ThreadsInput) -> Result<Threa
     companion.server().map_err(Fault::Unavailable)?;
     let limit = limit(input.limit)?;
     let after = mark(input.shelf, input.cursor.as_deref())?;
-    shelf::page(companion, input.shelf, after.as_ref(), limit).await
+    let machines = input.machines == Some(true);
+    shelf::page(companion, input.shelf, after.as_ref(), limit, machines).await
 }
 
 /// `companion.next` (`secret`): a shelf's first page once the index's
@@ -244,13 +257,20 @@ pub async fn threads(companion: &Companion, input: ThreadsInput) -> Result<Threa
 pub async fn next(companion: &Companion, input: NextInput) -> Result<ThreadsPageVm, Fault> {
     companion.server().map_err(Fault::Unavailable)?;
     let limit = limit(input.limit)?;
+    let machines = input.machines == Some(true);
+    if machines {
+        companion.index().linked.seen();
+    }
     let passes = companion.notices().passes(input.revision);
     // A wait that ran out answers the page as it is.
     let _ = companion
         .until_off(tokio::time::timeout(NEXT_WAIT, passes))
         .await
         .map_err(Fault::Unavailable)?;
-    shelf::page(companion, input.shelf, None, limit).await
+    if machines {
+        companion.index().linked.seen();
+    }
+    shelf::page(companion, input.shelf, None, limit, machines).await
 }
 
 fn limit(limit: Option<u32>) -> Result<usize, Fault> {

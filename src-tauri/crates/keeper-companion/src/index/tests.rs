@@ -20,6 +20,8 @@ use super::{More, Slot};
 use crate::bench::{settle, soon, Bench, Marking};
 use crate::{index, organize, Companion, Connection, Fault, Lent, Listing, Notice, Running};
 
+mod linked;
+
 fn row(id: &str, updated_at_ms: u64) -> ThreadRecord {
     ThreadRecord {
         id: id.to_owned(),
@@ -59,6 +61,7 @@ fn script(threads: Vec<ThreadRecord>) -> Script {
 
 fn shelf(shelf: Shelf) -> ThreadsInput {
     ThreadsInput {
+        machines: None,
         shelf,
         cursor: None,
         limit: None,
@@ -78,6 +81,7 @@ async fn part(
     index::threads(
         companion,
         ThreadsInput {
+            machines: None,
             shelf,
             cursor: cursor.map(str::to_owned),
             limit: Some(limit),
@@ -451,20 +455,22 @@ async fn long_shelves_read_the_server_only_when_asked() {
         (Some("-1"), None, "cursor"),
         (Some(""), None, "cursor"),
         (Some("999999"), None, "cursor"),
-        (Some("s.1.5.."), Some(0), "limit"),
+        (Some("s.1.5..."), Some(0), "limit"),
         (Some("s.1.+5.o00"), None, "cursor"),
         (Some("s.900.5.o00"), None, "cursor"),
         (Some("s.1.5."), None, "cursor"),
         (Some("a.1.5.o00"), None, "cursor"),
-        (Some("s.1.+5..o00"), None, "cursor"),
-        (Some("s.900.5..o00"), None, "cursor"),
-        (Some("s.1.5.."), None, "cursor"),
-        (Some("s.1.5.zz.o00"), None, "cursor"),
-        (Some("a.1.5..o00"), None, "cursor"),
+        (Some("s.1.+5...o00"), None, "cursor"),
+        (Some("s.900.5...o00"), None, "cursor"),
+        (Some("s.1.5..."), None, "cursor"),
+        (Some("s.1.5.zz..o00"), None, "cursor"),
+        (Some("s.1.5..zz.o00"), None, "cursor"),
+        (Some("a.1.5...o00"), None, "cursor"),
         (None, Some(0), "limit"),
         (None, Some(201), "limit"),
     ] {
         let input = ThreadsInput {
+            machines: None,
             shelf: Shelf::Settled,
             cursor: cursor.map(str::to_owned),
             limit,
@@ -477,6 +483,7 @@ async fn long_shelves_read_the_server_only_when_asked() {
     let one = index::threads(
         &bench.companion,
         ThreadsInput {
+            machines: None,
             shelf: Shelf::Settled,
             cursor: None,
             limit: Some(1),
@@ -772,7 +779,7 @@ async fn a_row_gone_is_archived_or_deleted_as_the_archive_says() {
         .fail_next("archived", CompanionError::Unreachable);
     gone("o1", None).await;
     let before = asked();
-    let after = part(companion, Shelf::Archived, Some("r.0.99..x"), 9).await;
+    let after = part(companion, Shelf::Archived, Some("r.0.99...x"), 9).await;
     assert_eq!((ids(&after), asked()), (vec![], before + 1));
     let notice = tokio::time::timeout(Duration::from_millis(50), heard.next()).await;
     assert!(notice.is_err(), "{notice:?}");
@@ -791,6 +798,7 @@ async fn a_change_reaches_next_within_two_seconds() {
     let companion = Arc::clone(&bench.companion);
     let waiting = tokio::spawn(async move {
         let input = NextInput {
+            machines: None,
             revision: before.revision,
             shelf: Shelf::Active,
             limit: None,
@@ -939,6 +947,7 @@ async fn shelves_read_before_answer_while_down() {
     let past = index::threads(
         &bench.companion,
         ThreadsInput {
+            machines: None,
             shelf: Shelf::Settled,
             cursor: second.next_cursor.clone(),
             limit: None,
@@ -1248,6 +1257,7 @@ async fn a_snooze_that_ends_raises_the_revision() {
     assert_eq!(before.rows[0].snoozed_until_ms, Some(2_000));
     bench.clock.set(2_000);
     let input = NextInput {
+        machines: None,
         revision: before.revision,
         shelf: Shelf::Active,
         limit: None,
@@ -1404,6 +1414,7 @@ type Step = (OrganizeChange, Option<u64>, Shelf, fn(&ThreadRowVm) -> bool);
 
 fn input(change: OrganizeChange, snoozed_until_ms: Option<u64>) -> OrganizeInput {
     OrganizeInput {
+        environment_id: None,
         thread_id: "t1".to_owned(),
         change,
         snoozed_until_ms,
@@ -1560,6 +1571,7 @@ async fn a_refusal_moves_nothing() {
     assert_eq!(bench.companion.notices().revision(), revision);
 
     let unknown = OrganizeInput {
+        environment_id: None,
         thread_id: "nope".to_owned(),
         ..input(OrganizeChange::Pin, None)
     };
@@ -1580,6 +1592,7 @@ async fn the_switch_off_ends_a_waiting_next() {
     let companion = Arc::clone(&bench.companion);
     let waiting = tokio::spawn(async move {
         let input = NextInput {
+            machines: None,
             revision: before.revision,
             shelf: Shelf::Active,
             limit: None,

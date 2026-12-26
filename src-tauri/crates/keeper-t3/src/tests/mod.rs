@@ -17,6 +17,7 @@ mod fake;
 mod far_end;
 mod hostile;
 mod inv;
+mod linked;
 mod rooms;
 mod speech;
 mod watching;
@@ -1040,7 +1041,7 @@ async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep(
         Err(CompanionError::PeerUnreachable)
     );
 
-    // Paired link whose remote token was rejected/expired maps to LinkNotPaired.
+    // Paired link whose remote token was rejected there: its own word, not "never paired".
     scene.server.on_ws(|ws| {
         while let Some(frame) = ws.recv() {
             if frame["_tag"] != "Request" {
@@ -1088,7 +1089,7 @@ async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep(
                 prompt: None,
             })
             .await,
-        Err(CompanionError::LinkNotPaired)
+        Err(CompanionError::LinkRefused)
     );
 }
 
