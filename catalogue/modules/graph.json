@@ -7554,6 +7554,12 @@
               "meaning": {
                 "$ref": "#/$defs/GraphSearchState"
               },
+              "problem": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "total": {
                 "type": "integer"
               },

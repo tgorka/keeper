@@ -154,6 +154,7 @@ impl SearchIndex for Told {
                 meaning: GraphSearchState::Building,
                 indexed: 3,
                 total: 4,
+                problem: None,
             },
             late: false,
         })
@@ -1117,4 +1118,38 @@ async fn a_search_has_so_long_and_no_longer() {
     );
     let hour = Until::from(Instant::now() + Duration::from_secs(3_600));
     assert!(search(&hour).is_ok());
+}
+
+/// An index that is there and cannot be read.
+struct Unread;
+
+impl SearchIndex for Unread {
+    fn rank(&self, _: &str, _: &str, _: &SearchQuestion) -> Option<SearchRanking> {
+        None
+    }
+
+    fn problem(&self, _: &str, domain: &str) -> Option<String> {
+        Some(format!("The search index of {domain} is damaged."))
+    }
+}
+
+/// The names answer then, and the answer says why nothing else does; a query
+/// that searches says it in place of a table. Without a problem the answer is
+/// as it was before there was a word for one.
+#[tokio::test]
+async fn an_index_that_cannot_be_read_is_told_with_the_answer() {
+    let w = World::new();
+    let replica = || Arc::clone(&w.replica) as Arc<dyn Replica>;
+    let d = dispatcher(replica(), Some(Arc::new(Unread)));
+    let answer = ask(&d, json!({"text": "tide"})).await.expect("an answer");
+    assert_eq!(shown(&answer), ["Tide table"]);
+    let why = format!("The search index of {DB} is damaged.");
+    assert_eq!(answer.index.problem.as_deref(), Some(why.as_str()));
+
+    let none = ask(&dispatcher(replica(), None), json!({"text": "tide"})).await;
+    let index = serde_json::to_value(none.expect("an answer").index).expect("json");
+    assert_eq!(index.get("problem"), None);
+    // As a keeper from before writes it.
+    let before: GraphSearchIndexVm = serde_json::from_value(index).expect("read");
+    assert_eq!(before.problem, None);
 }

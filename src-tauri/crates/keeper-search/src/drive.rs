@@ -1,7 +1,6 @@
 //! One domain's index as its writer and its questions share it.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use crate::encoder::{Encoder, Mail};
 use crate::fold::each_word_of;
 use crate::meaning::Meaning;
 use crate::room::Room;
-use crate::store::{self, Readers, Trouble};
+use crate::store::{self, IndexFile, Readers, Trouble, Unreadable};
 use crate::vectors::Vectors;
 use crate::write::{self, State};
 use crate::{rank, Clock, Domain, Lease, Texts};
@@ -24,7 +23,7 @@ pub struct Drive {
     pub source: Source,
     /// The general domain's, for what the drive leaves out ([`crate::left`]).
     pub default: Option<Arc<dyn Replica>>,
-    pub file: PathBuf,
+    pub file: IndexFile,
     pub texts: Arc<dyn Texts>,
     pub encoder: Option<Arc<Encoder>>,
     /// The longest one file's text is worked on ([`write::TOO_LONG`]).
@@ -38,7 +37,12 @@ pub struct Drive {
     pub keep: bool,
     pub readers: Readers,
     pub mail: Arc<Mail>,
-    pub damaged: AtomicBool,
+    /// What a question met that the writer is to see to.
+    pub met: Mutex<Option<Trouble>>,
+    /// Somebody said that the index is to be made anew.
+    pub anew: AtomicBool,
+    /// Why the search cannot go on, for the person who asks.
+    problem: Mutex<Option<String>>,
     /// The server refused this device, whatever became of the replica since.
     refused: AtomicBool,
     /// Stops what the writer's connection is doing.
@@ -332,13 +336,15 @@ impl Drive {
         encoder: Option<Arc<Encoder>>,
         keep: bool,
         (room, at): (Arc<Room>, usize),
+        unreadable: Unreadable,
     ) -> Self {
+        let file = IndexFile::new(domain.file, unreadable);
         let drive = Self {
             server: domain.server,
             source: domain.source,
             default: domain.default,
-            readers: Readers::new(domain.file.clone()),
-            file: domain.file,
+            readers: Readers::new(file.clone()),
+            file,
             texts: domain.texts,
             encoder,
             too_long: write::TOO_LONG,
@@ -348,7 +354,9 @@ impl Drive {
             keep,
             mail: Arc::default(),
             refused: AtomicBool::new(false),
-            damaged: AtomicBool::new(false),
+            met: Mutex::default(),
+            anew: AtomicBool::new(false),
+            problem: Mutex::default(),
             interrupt: Mutex::default(),
             writer: Mutex::default(),
             following: AtomicBool::new(false),
@@ -361,12 +369,12 @@ impl Drive {
             // made anew.
             Ok(())
         } else if keep {
-            store::open(&drive.file).and_then(|db| {
+            drive.file.open().and_then(|db| {
                 let db = match drive.load(&db) {
                     // Damaged past its first pages.
-                    Err(Trouble::Damaged(_)) => {
+                    Err(trouble @ (Trouble::Damaged(_) | Trouble::Refused(_))) => {
                         drop(db);
-                        let db = store::make(&drive.file)?;
+                        let db = drive.file.instead_of(trouble)?;
                         drive.load(&db)?;
                         db
                     }
@@ -379,7 +387,7 @@ impl Drive {
                 Ok(())
             })
         } else {
-            match drive.file.exists() {
+            match drive.file.path().exists() {
                 true => drive.readers.with(|db, _| match store::current(db)? {
                     true => drive.load(db),
                     false => Ok(()),
@@ -392,6 +400,10 @@ impl Drive {
                 domain = %drive.source.database, %error,
                 "search: this domain's index could not be opened"
             );
+            // The writer tries again, and says what it still meets then.
+            if !keep || error.is_of_the_file() {
+                drive.tell(&error);
+            }
         }
         drive
     }
@@ -464,6 +476,38 @@ impl Drive {
         Ok(())
     }
 
+    /// Says that the search cannot go on, and why: one sentence.
+    pub fn tell(&self, trouble: &Trouble) {
+        let domain = &self.source.database;
+        let names = "so only names are searched";
+        let said = match trouble {
+            Trouble::Refused(_) => {
+                format!("The search index of {domain} cannot be opened on this device, {names}.")
+            }
+            Trouble::Damaged(_) => format!("The search index of {domain} is damaged, {names}."),
+            _ if !self.keep || !self.ready.load(Ordering::Acquire) => {
+                format!("The search index of {domain} cannot be read, {names}.")
+            }
+            _ => format!(
+                "The search index of {domain} cannot be kept up to date, \
+                 so what changed lately may not be found."
+            ),
+        };
+        *lock(&self.problem) = Some(said);
+    }
+
+    /// The search goes on.
+    pub fn well(&self) {
+        *lock(&self.problem) = None;
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        match self.refused() || self.closed() {
+            true => None,
+            false => lock(&self.problem).clone(),
+        }
+    }
+
     /// Nothing is answered until the next [`Self::load`].
     pub fn unload(&self) {
         self.ready.store(false, Ordering::Release);
@@ -524,6 +568,7 @@ impl Drive {
             },
             indexed: progress.held,
             total: progress.held + progress.due + progress.missing,
+            problem: self.problem(),
         }
     }
 
@@ -557,9 +602,21 @@ impl Drive {
                     domain = %self.source.database, %error,
                     "search: a question could not be answered from the index"
                 );
+                // Said with this answer: who only asks has no writer to say it,
+                // and one that is about to be made anew is not worth a word.
+                if !self.keep || error.is_of_the_file() && !self.file.gives_way(&error) {
+                    self.tell(&error);
+                }
                 // Taken away or shut under us is as good as damaged.
-                if matches!(error, Trouble::Damaged(_)) || self.keep && store::denied(&self.file) {
-                    self.damaged.store(true, Ordering::Release);
+                let met = match error.is_of_the_file() {
+                    true => Some(error),
+                    false if self.keep && store::denied(self.file.path()) => {
+                        Some(Trouble::Damaged(rusqlite::Error::InvalidQuery))
+                    }
+                    false => None,
+                };
+                if met.is_some() {
+                    *lock(&self.met) = met;
                     self.mail.wake.notify_one();
                 }
                 None

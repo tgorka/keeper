@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "abce33a1eb7fd6ec267ec6f6ced615df001313bd263d92b0f62a7fe9901bee4d";
+export const MODULE_DIGEST = "3152c33920bab633bb195474dfb749b2a8ef4321da004892ffef15ae8b031040";
 
 /**
  * `graph.acknowledge`.
@@ -1221,6 +1221,7 @@ export type GraphSearchHitVm = {
 export type GraphSearchIndexVm = {
   indexed: number;
   meaning: GraphSearchState;
+  problem?: string | null;
   total: number;
   words: GraphSearchState;
 };
