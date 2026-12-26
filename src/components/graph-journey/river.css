@@ -665,6 +665,26 @@
   white-space: nowrap;
 }
 
+/* A long name in two: the start gives way, the end stays. Neither is read aloud beside the name itself. */
+.journey-title-text[data-start] {
+  position: relative;
+  display: flex;
+}
+
+.journey-title-text[data-start]::before {
+  content: attr(data-start) / "";
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.journey-title-text[data-start]::after {
+  content: attr(data-end) / "";
+  flex: none;
+  white-space: pre;
+}
+
 .journey-names,
 .journey-counts {
   overflow: hidden;
@@ -1915,6 +1935,31 @@
   }
   .journey-plane .journey-stone[data-place="source"] .journey-label {
     max-height: 54px;
+  }
+}
+
+/* Upright, or on a small map, a stone on the bank is narrow: its name comes first, and the marks go under it. A name is cut only where a line of its own is too short. */
+@container (max-width: 940px) {
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button {
+    flex-wrap: wrap;
+    justify-content: center;
+    row-gap: 0;
+  }
+
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-title-text {
+    order: -2;
+  }
+
+  .journey-plane
+    .journey-stone:is([data-place="right"], [data-place="source"])
+    .journey-stone-button:has(.journey-drive-marks)
+    .journey-title-text {
+    flex: 0 0 100%;
+    justify-content: center;
   }
 }
 
