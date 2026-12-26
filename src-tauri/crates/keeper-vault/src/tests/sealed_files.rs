@@ -89,6 +89,7 @@ fn a_file_opens_for_what_it_was_sealed_for_alone() {
     ];
     for purpose in all {
         let other = vault.sealing_key(purpose).unwrap();
+        assert_eq!(other.purpose(), purpose);
         assert_eq!(
             answer(files.read(file("a"), &other, name("logical"))),
             Err(Closed::Refused)
@@ -316,6 +317,49 @@ fn a_write_reads_what_stands_there_once() {
         let written = files.write(file("a"), &key, name("a"), b"x");
         assert_eq!((written.is_err(), folder.1.get()), (damaged, 1));
         world.put(0, "a.kseal", b"damaged");
+    }
+}
+
+/// Paragraph 80: whoever does something durable because of an answer needs one
+/// that a power cut does not take back, "nothing there" as well.
+#[test]
+fn an_answer_that_is_relied_on_lasts() {
+    let key = key();
+    let (file, name) = (file("a"), name("a"));
+    let old = World::default();
+    files(&old).write(file, &key, name, b"old").unwrap();
+    // Each act ends between the last change of a name and the sync after it.
+    type Act = fn(&World, &SealingKey) -> bool;
+    let acts: [(usize, Act); 2] = [
+        (5, |world, key| {
+            let (file, name) = (FileName::new("a").unwrap(), Name::new("a").unwrap());
+            files(world).write(file, key, name, b"new").is_err()
+        }),
+        (1, |world, key| {
+            let (file, name) = (FileName::new("a").unwrap(), Name::new("a").unwrap());
+            files(world).remove(file, key, name).is_err()
+        }),
+    ];
+    for ((step, act), seen) in acts.into_iter().zip([Some(b"new".to_vec()), None]) {
+        let world = World::of(&old.snapshot());
+        world.trouble(step, Trouble::Kill);
+        assert!(act(&world, &key));
+        world.restart();
+        assert_eq!(
+            answer(files(&world).read(file, &key, name)),
+            Ok(seen.clone())
+        );
+        assert!(!world.is_kept());
+        let settled = files(&world).read_settled(file, &key, name);
+        assert_eq!(answer(settled), Ok(seen));
+        assert!(world.is_kept());
+    }
+    // What cannot be made to last is closed, not open.
+    for step in [0, 1] {
+        let world = World::of(&old.snapshot());
+        world.trouble(step, Trouble::NoSpace);
+        let settled = answer(files(&world).read_settled(file, &key, name));
+        assert_eq!(settled, Err(Closed::Unreadable(io::ErrorKind::StorageFull)));
     }
 }
 
@@ -637,8 +681,9 @@ mod on_a_real_folder {
         let mut files = SealedFiles::new(Dir::open(place.path()).unwrap());
         files.write(file("a"), &key(), name("a"), b"").unwrap();
         assert_eq!(files.list().unwrap(), ["a"]);
-        files.settle(file("a")).unwrap();
-        files.settle(file("not there")).unwrap();
+        let read = |one| answer(files.read_settled(file(one), &key(), name(one)));
+        assert_eq!(read("a"), Ok(Some(Vec::new())));
+        assert_eq!(read("not there"), Ok(None));
     }
 
     #[test]

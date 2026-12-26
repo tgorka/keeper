@@ -50,7 +50,7 @@ pub use envelope::{
     NewHardware, Platform, RootId, SlotId,
 };
 pub use error::{Bounds, FormatError, RandomFailed, Recovery, TextError, VaultError};
-pub use folder::{settle, Folder};
+pub use folder::Folder;
 pub use grant::{BootId, Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
 pub use keys::{CacheNameKey, DatabaseKey, FolderId, FolderPassword, JournalKey, SqlcipherSalt};
 pub use policy::{

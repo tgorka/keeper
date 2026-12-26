@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { writeCookie } from "@/components/ui/cookie-writer";
 import type { PagePeer } from "@/lib/keeperbook/types";
-import { DEFAULT_PREFERENCES, parsePreferences } from "@/lib/keeperbook/ui/preferences";
+import { DEFAULT_PREFERENCES, readPreferences } from "@/lib/keeperbook/ui/preferences";
+import { keepChoices } from "@/lib/pen-only";
 import { barPlace } from "./floating-bar";
 import { headerRoom } from "./page-header";
 import { peopleOf } from "./people";
@@ -16,13 +18,15 @@ const peer = (actorId: string, name: string, clientId = actorId): PagePeer => ({
 
 describe("the parts of a page's window", () => {
   it("reads what the device remembers piece by piece, whatever stands there", () => {
-    expect(parsePreferences(null)).toEqual(DEFAULT_PREFERENCES);
-    expect(parsePreferences("{")).toEqual(DEFAULT_PREFERENCES);
+    expect(readPreferences("nobody")).toEqual(DEFAULT_PREFERENCES);
+    writeCookie("keeper_keeperbook_torn=%7B; path=/");
+    expect(readPreferences("torn")).toEqual(DEFAULT_PREFERENCES);
     const pens = [
       { ink: "violet", width: 2.4 },
       { ink: "teal", width: 8 },
     ];
-    const read = parsePreferences(JSON.stringify({ pens, pen: 7, leftHanded: true }));
+    keepChoices("mia", { pens, pen: 7, leftHanded: true });
+    const read = readPreferences("mia");
     expect(read.pens).toEqual([
       DEFAULT_PREFERENCES.pens[0],
       { ink: "teal", width: 8 },

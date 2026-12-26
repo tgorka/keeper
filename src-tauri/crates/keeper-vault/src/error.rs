@@ -69,6 +69,13 @@ pub enum VaultError {
         file: &'static str,
         kind: io::ErrorKind,
     },
+    /// It is seen, and a power cut could still take it back. Nothing was built
+    /// on it.
+    #[error("the file '{file}' could not be made to last ({kind}): try again when there is room")]
+    NotKept {
+        file: &'static str,
+        kind: io::ErrorKind,
+    },
     /// Never written over, even if one turned bit made it so.
     #[error(
         "the file '{file}' was written by another version of keeper: \

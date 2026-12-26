@@ -150,7 +150,7 @@ pub enum Reading {
 pub enum SealError {
     #[error("what stands there is closed or damaged: {0}")]
     Closed(#[from] Closed),
-    #[error("these are not the keys of one purpose under a root and the next")]
+    #[error("these keys do not belong together, or not to this")]
     Keys,
     #[error(transparent)]
     Random(#[from] RandomFailed),
@@ -161,6 +161,11 @@ pub enum SealError {
 }
 
 impl SealingKey {
+    /// What the files under this key are for.
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
     /// The bytes of a sealed file, with a nonce from `random`.
     pub fn seal(
         &self,
@@ -259,6 +264,8 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         Self { folder, random }
     }
 
+    /// What stands there now. Whoever does something durable because of it
+    /// takes [`Self::read_settled`].
     pub fn read(&self, file: FileName, key: &SealingKey, name: Name) -> Reading {
         // One byte more than the longest, so that a longer file is seen.
         match self.folder.read(&file.sealed(), MOST_FILE + 1) {
@@ -267,6 +274,20 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
                 Ok(content) => Reading::Open(content),
                 Err(closed) => Reading::Closed(closed),
             },
+            Err(error) => Reading::Closed(Closed::Unreadable(error.kind())),
+        }
+    }
+
+    /// The same for whoever does something durable because of the answer, and
+    /// also because nothing is there.
+    ///
+    /// A process that ended between a rename and the sync of the folder leaves
+    /// a state that the next process sees and that a power cut still takes
+    /// back. So this syncs the file and its folder first, and what it answers
+    /// lasts (paragraph 80). Where that fails, the file is closed.
+    pub fn read_settled(&self, file: FileName, key: &SealingKey, name: Name) -> Reading {
+        match self.settle(file) {
+            Ok(()) => self.read(file, key, name),
             Err(error) => Reading::Closed(Closed::Unreadable(error.kind())),
         }
     }
@@ -339,9 +360,7 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         Ok(self.folder.sync_folder()?)
     }
 
-    /// Makes a file that was only read count as written, before anything
-    /// durable is built on what it says: see [`settle`].
-    pub fn settle(&self, file: FileName) -> io::Result<()> {
+    pub(crate) fn settle(&self, file: FileName) -> io::Result<()> {
         settle(&self.folder, &file.sealed())
     }
 

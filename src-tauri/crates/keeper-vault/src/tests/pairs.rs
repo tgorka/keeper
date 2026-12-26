@@ -9,14 +9,12 @@ use super::disk::{Sim, Snapshot, Trouble};
 use super::sealed_files::Failing;
 use super::{protected, Dice, World};
 use crate::envelope::Header;
-use crate::folder::write_beside;
 use crate::pair::{
-    self, Directory, Found, Marker, PairKey, PairOf, PairRefused, PairStart, PairWrite, Phase,
+    self, Directory, Found, Marker, PairKey, PairOf, PairPlace, PairRefused, PairStart, PairSteps,
+    PairWrite, Phase,
 };
 use crate::secret::Secret;
-use crate::{
-    settle, FileName, Folder, FolderId, Name, Purpose, Reseal, SealedFiles, SealingKey, Vault,
-};
+use crate::{FileName, FolderId, Purpose, SealError, SealedFiles, SealingKey, Vault};
 
 const FOLDER: FolderId = FolderId([7; 16]);
 const OTHER_FOLDER: FolderId = FolderId([8; 16]);
@@ -64,7 +62,7 @@ fn start(directory: &Directory, marker: &Marker) -> Result<PairStart, PairRefuse
     pair::start(&Found::opens(*directory), &Found::opens(*marker))
 }
 
-fn stop(directory: &Directory, marker: &Marker) -> Result<[PairWrite; 4], PairRefused> {
+fn stop(directory: &Directory, marker: &Marker) -> Result<PairSteps, PairRefused> {
     pair::stop(&Found::opens(*directory), &Found::opens(*marker))
 }
 
@@ -84,7 +82,8 @@ impl Halves {
     fn begun() -> Self {
         let none = (Found::missing(), Found::missing());
         let steps = pair::begin(&keys(HEADER, FOLDER), &none.0, &none.1, None).unwrap();
-        let [PairWrite::Settle, PairWrite::Directory(directory), PairWrite::Marker(day)] = steps
+        let [PairWrite::Settle, PairWrite::Directory(directory), PairWrite::Marker(day)] =
+            steps.0[..]
         else {
             panic!("the directory's half comes first");
         };
@@ -106,8 +105,8 @@ impl Halves {
         start(&self.directory, &self.marker).unwrap_or_else(|refusal| panic!("{refusal}: {self:?}"))
     }
 
-    fn stop(&self) -> [PairWrite; 4] {
-        stop(&self.directory, &self.marker).unwrap()
+    fn stop(&self) -> Vec<PairWrite> {
+        stop(&self.directory, &self.marker).unwrap().0
     }
 
     /// What stands after each of `writes`, and before the first.
@@ -146,7 +145,7 @@ fn ten_crashes_in_a_row_are_never_refused_and_never_called_clean() {
             let answer = halves.start();
             assert_eq!(answer.clean, *stopped, "{halves:?}");
             unclean += usize::from(!answer.clean);
-            let starting = halves.after_each(&answer.writes);
+            let starting = halves.after_each(&answer.steps.0);
             let open = *starting.last().unwrap();
             assert!(in_use(&open.directory, &open.marker).is_ok());
             // While the start goes on, nothing may be written yet.
@@ -175,11 +174,11 @@ fn sessions(mut choose: impl FnMut(usize) -> usize, count: usize) -> Vec<Vec<Hal
     (0..count)
         .map(|_| {
             // Up to one start that ends early, and then one that does not.
-            let writes = now.start().writes;
+            let writes = now.start().steps.0;
             let crash = choose(writes.len() + 1);
             now = now.after_each(&writes)[crash];
             if crash != writes.len() {
-                now = *now.after_each(&now.start().writes).last().unwrap();
+                now = *now.after_each(&now.start().steps.0).last().unwrap();
             }
             let mut stood = vec![now];
             let stopping = now.after_each(&now.stop());
@@ -275,7 +274,7 @@ fn a_start_says_whether_the_last_stop_was_clean() {
     ];
     for (phase, number, clean, writes) in rows {
         let answer = start(&directory(phase), &marker(number)).unwrap();
-        assert_eq!((answer.clean, answer.writes), (clean, writes));
+        assert_eq!((answer.clean, answer.steps.0), (clean, writes));
     }
     for (phase, number, refusal) in [
         (Phase::Sealed { day: 5 }, 4, PairRefused::FolderOlder),
@@ -505,11 +504,11 @@ fn a_pair_begins_where_nothing_or_its_own_beginning_stands() {
                 let state = format!("{directory:?} {marker:?} {replaces:?}");
                 if directory_fits && marker_fits {
                     let first = Halves::begun().directory;
-                    let steps = [
+                    let steps = PairSteps(vec![
                         PairWrite::Settle,
                         PairWrite::Directory(first),
                         PairWrite::Marker(1),
-                    ];
+                    ]);
                     assert_eq!(answer, Ok(steps), "{state}");
                     allowed += 1;
                 } else {
@@ -539,9 +538,12 @@ fn file() -> FileName<'static> {
 
 type Pair = (Found<Directory>, Found<Marker>);
 
-fn find(world: &World, vault: &Vault) -> Pair {
+fn pair_key(vault: &Vault) -> PairKey {
+    vault.pair_key(FOLDER).unwrap()
+}
+
+fn find(world: &World, key: &PairKey) -> Pair {
     let [inside, closed] = world.folders();
-    let key = vault.pair_key(FOLDER).unwrap();
     let files = SealedFiles::new(inside);
     (
         key.find_directory(&files, file()),
@@ -549,66 +551,49 @@ fn find(world: &World, vault: &Vault) -> Pair {
     )
 }
 
-/// One step, whole. `replaces` is the root before, whose half may stand there.
 fn carry_out(
     world: &World,
-    vault: &Vault,
-    replaces: Option<&Vault>,
-    write: PairWrite,
-) -> io::Result<()> {
+    key: &PairKey,
+    steps: PairSteps,
+    before: Option<&PairKey>,
+) -> Result<(), SealError> {
     let [inside, closed] = world.folders();
     let mut files: SealedFiles<Sim, Dice> =
         SealedFiles::with_random(inside, Dice(world.steps() as u64 + 1));
-    match write {
-        PairWrite::Settle => {
-            files.settle(file())?;
-            settle(&closed, "marker")
-        }
-        PairWrite::Directory(directory) => {
-            let key = |vault: &Vault| vault.sealing_key(Purpose::Pair).unwrap();
-            let (to, bytes) = (key(vault), directory.bytes().unwrap());
-            let written = match replaces {
-                None => files.write(file(), &to, Name::PAIR, &bytes),
-                Some(old) => {
-                    let from = &key(old);
-                    files.write_over(file(), Reseal { from, to: &to }, Name::PAIR, &bytes)
-                }
-            };
-            written.map_err(io::Error::other)
-        }
-        PairWrite::Marker(day) => {
-            let bytes = vault.pair_key(FOLDER).unwrap().marker(day).unwrap();
-            write_beside(&closed, "marker.new", &bytes)?;
-            closed.rename("marker.new", "marker")?;
-            closed.sync_folder()
-        }
-    }
+    let place = PairPlace {
+        files: &mut files,
+        file: file(),
+        closed: &closed,
+        marker: "marker",
+    };
+    key.carry_out(steps, place, before)
 }
 
-fn start_on(world: &World, vault: &Vault) -> io::Result<bool> {
-    let (directory, marker) = find(world, vault);
+/// Whether the last stop was clean.
+fn start_on(world: &World, key: &PairKey) -> io::Result<bool> {
+    let (directory, marker) = find(world, key);
     let start = pair::start(&directory, &marker).map_err(io::Error::other)?;
-    for write in start.writes {
-        carry_out(world, vault, None, write)?;
-    }
+    carry_out(world, key, start.steps, None).map_err(io::Error::other)?;
     Ok(start.clean)
 }
 
-/// Begins as the migration does: looks at both halves with the keys of the new
-/// root and of the one it replaces, asks, and carries the steps out.
-fn begin_on(world: &World, vault: &Vault, replaces: Option<&Vault>) -> io::Result<()> {
-    let (mut directory, mut marker) = find(world, vault);
+fn stop_on(world: &World, key: &PairKey) -> io::Result<()> {
+    let (directory, marker) = find(world, key);
+    let steps = pair::stop(&directory, &marker).map_err(io::Error::other)?;
+    carry_out(world, key, steps, None).map_err(io::Error::other)
+}
+
+/// Begins as the migration does: looks at both halves with the key of the new
+/// pair and of the one it replaces, asks, and carries the steps out.
+fn begin_on(world: &World, key: &PairKey, replaces: Option<&PairKey>) -> io::Result<()> {
+    let (mut directory, mut marker) = find(world, key);
     if let Some(old) = replaces {
         let before = find(world, old);
         (directory, marker) = (directory.or(before.0), marker.or(before.1));
     }
-    let key = |vault: &Vault| vault.pair_key(FOLDER).unwrap();
-    let named = replaces.map(|old| key(old).pair());
-    let steps = pair::begin(&key(vault), &directory, &marker, named);
-    for write in steps.map_err(io::Error::other)? {
-        carry_out(world, vault, replaces, write)?;
-    }
-    Ok(())
+    let steps = pair::begin(key, &directory, &marker, replaces.map(PairKey::pair));
+    let steps = steps.map_err(io::Error::other)?;
+    carry_out(world, key, steps, replaces).map_err(io::Error::other)
 }
 
 fn new_root(old: &Vault) -> Vault {
@@ -618,36 +603,42 @@ fn new_root(old: &Vault) -> Vault {
         .vault
 }
 
-/// One process ends anywhere in a start, the next one goes on over what it sees
-/// and ends anywhere too, and then the power goes. What is left is a pair.
-///
-/// Without the first step of a start the second process would build on a half
-/// that the power cut takes back.
-#[test]
-fn two_starts_that_end_anywhere_and_a_power_cut_leave_a_pair() {
-    let vault = protected().2.vault;
+/// A pair in use, and its key.
+fn in_session() -> (Snapshot, PairKey) {
+    let key = pair_key(&protected().2.vault);
     let world = World::default();
-    begin_on(&world, &vault, None).unwrap();
-    assert!(start_on(&world, &vault).unwrap());
-    let base = world.snapshot();
-    let whole = World::of(&base);
-    assert!(!start_on(&whole, &vault).unwrap());
+    begin_on(&world, &key, None).unwrap();
+    assert!(start_on(&world, &key).unwrap());
+    (world.snapshot(), key)
+}
+
+/// `act` ends anywhere, a start after it ends anywhere too, over what it sees
+/// and no disk has yet, and then the power goes. What is left is a pair, and
+/// `clean` says what may be said of it.
+fn ends_twice(
+    base: &Snapshot,
+    key: &PairKey,
+    act: impl Fn(&World) -> io::Result<()>,
+    clean: impl Fn(bool),
+) {
+    let whole = World::of(base);
+    act(&whole).unwrap();
     assert!(whole.is_kept());
     let accepted = |ending: &Snapshot| {
-        let (directory, marker) = find(&World::of(ending), &vault);
+        let (directory, marker) = find(&World::of(ending), key);
         let start = pair::start(&directory, &marker);
-        assert!(!start.unwrap_or_else(|refusal| panic!("{refusal}")).clean);
+        clean(start.unwrap_or_else(|refusal| panic!("{refusal}")).clean);
     };
     for step in 0..whole.steps() {
         for trouble in [Trouble::Kill, Trouble::NoSpace] {
             let second = |end| {
-                let world = World::of(&base);
+                let world = World::of(base);
                 world.trouble(step, trouble);
-                assert!(start_on(&world, &vault).is_err());
+                assert!(act(&world).is_err());
                 world.endings().iter().for_each(accepted);
                 world.restart();
                 world.trouble(end, Trouble::Kill);
-                let finished = start_on(&world, &vault).is_ok();
+                let finished = start_on(&world, key).is_ok();
                 (world, finished)
             };
             let (world, finished) = second(usize::MAX);
@@ -661,67 +652,133 @@ fn two_starts_that_end_anywhere_and_a_power_cut_leave_a_pair() {
     }
 }
 
-/// Begun where nothing stands and in the place of another root's pair, ended at
-/// every step: it can begin again, and then a session starts.
+/// Without the first step of a start the second process would build on a half
+/// that the power cut takes back.
 #[test]
-fn a_beginning_that_ended_anywhere_begins_again() {
-    let old = protected().2.vault;
-    let new = new_root(&old);
-    let empty = World::default();
-    let taken = World::default();
-    begin_on(&taken, &old, None).unwrap();
-    start_on(&taken, &old).unwrap();
-    // Without the name of what it replaces it changes nothing.
-    let before = taken.snapshot();
-    let refusal = begin_on(&taken, &new, None);
-    assert!(refusal.is_err() && taken.snapshot() == before);
-    // And the root before does not come back over the new one.
-    let replaced = World::of(&before);
-    begin_on(&replaced, &new, Some(&old)).unwrap();
-    let after = replaced.snapshot();
-    let refusal = begin_on(&replaced, &old, Some(&new));
-    assert!(refusal.is_err() && replaced.snapshot() == after);
+fn two_starts_that_end_anywhere_and_a_power_cut_leave_a_pair() {
+    let (base, key) = in_session();
+    let start = |world: &World| start_on(world, &key).map(|clean| assert!(!clean));
+    ends_twice(&base, &key, start, |clean| assert!(!clean));
+}
 
-    for (base, replaces) in [(empty, None), (taken, Some(&old))] {
-        let base = base.snapshot();
-        let whole = World::of(&base);
-        begin_on(&whole, &new, replaces).unwrap();
-        assert!(whole.is_kept());
-        let goes_on = |world: &World| {
-            begin_on(world, &new, replaces).unwrap();
-            assert!(world.is_kept());
-            for folder in world.snapshot() {
-                assert_eq!(folder.len(), 1);
-            }
-            assert!(start_on(world, &new).unwrap());
-        };
-        for step in 0..whole.steps() {
-            for trouble in [Trouble::Kill, Trouble::NoSpace] {
-                let world = World::of(&base);
-                world.trouble(step, trouble);
-                assert!(begin_on(&world, &new, replaces).is_err());
-                for ending in world.endings() {
-                    goes_on(&World::of(&ending));
-                }
-                // The next process on the machine that stayed up, ended too.
-                world.restart();
-                world.trouble(step, Trouble::Kill);
-                let _ = begin_on(&world, &new, replaces);
-                for ending in world.endings() {
-                    goes_on(&World::of(&ending));
-                }
-                world.restart();
-                goes_on(&world);
+#[test]
+fn a_stop_that_ends_anywhere_and_a_power_cut_leave_a_pair() {
+    let (base, key) = in_session();
+    // Both answers are honest here: every store was closed before the stop.
+    ends_twice(&base, &key, |world| stop_on(world, &key), |_| ());
+    // A stop that finished is clean, whatever comes after it.
+    let world = World::of(&base);
+    stop_on(&world, &key).unwrap();
+    for ending in world.endings() {
+        assert!(start_on(&World::of(&ending), &key).unwrap());
+    }
+}
+
+/// A beginning is ended at every step, the next one on the machine that stayed
+/// up too, and then the power goes. It can begin again, and a session starts.
+fn begins_again(base: &Snapshot, new: &PairKey, replaces: Option<&PairKey>) {
+    let whole = World::of(base);
+    begin_on(&whole, new, replaces).unwrap();
+    assert!(whole.is_kept());
+    let goes_on = |world: &World| {
+        begin_on(world, new, replaces).unwrap();
+        assert!(world.is_kept());
+        for folder in world.snapshot() {
+            assert_eq!(folder.len(), 1);
+        }
+        assert!(start_on(world, new).unwrap());
+    };
+    let mut seen = BTreeSet::new();
+    let mut each_goes_on = |endings: BTreeSet<Snapshot>| {
+        for ending in endings {
+            if seen.insert(ending.clone()) {
+                goes_on(&World::of(&ending));
             }
         }
+    };
+    for step in 0..whole.steps() {
+        for trouble in [Trouble::Kill, Trouble::NoSpace] {
+            let first = || {
+                let world = World::of(base);
+                world.trouble(step, trouble);
+                assert!(begin_on(&world, new, replaces).is_err());
+                world
+            };
+            each_goes_on(first().endings());
+            let second = first();
+            second.restart();
+            begin_on(&second, new, replaces).unwrap();
+            assert!(second.is_kept());
+            for end in 0..second.steps() {
+                let world = first();
+                world.restart();
+                world.trouble(end, Trouble::Kill);
+                assert!(begin_on(&world, new, replaces).is_err());
+                each_goes_on(world.endings());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_beginning_that_ended_anywhere_begins_again() {
+    let new = pair_key(&protected().2.vault);
+    begins_again(&Snapshot::default(), &new, None);
+}
+
+#[test]
+fn a_beginning_over_the_root_before_begins_again() {
+    let old = protected().2.vault;
+    let (base, old_key) = in_session();
+    let new = pair_key(&new_root(&old));
+    // Without the name of what it replaces it changes nothing.
+    let world = World::of(&base);
+    assert!(begin_on(&world, &new, None).is_err());
+    assert_eq!(world.snapshot(), base);
+    begins_again(&base, &new, Some(&old_key));
+    // And the root before does not come back over the new one.
+    begin_on(&world, &new, Some(&old_key)).unwrap();
+    let after = world.snapshot();
+    assert!(begin_on(&world, &old_key, Some(&new)).is_err());
+    assert_eq!(world.snapshot(), after);
+}
+
+/// Another folder id under the same root: the directory's half is sealed with
+/// the very same key.
+#[test]
+fn a_beginning_over_another_folder_begins_again() {
+    let (base, old_key) = in_session();
+    let new = protected().2.vault.pair_key(OTHER_FOLDER).unwrap();
+    let world = World::of(&base);
+    assert!(begin_on(&world, &new, None).is_err());
+    assert_eq!(world.snapshot(), base);
+    begins_again(&base, &new, Some(&old_key));
+}
+
+/// The steps of one pair are carried out with its own key, or not at all.
+#[test]
+fn the_steps_of_another_pair_are_not_carried_out() {
+    let (base, key) = in_session();
+    let vault = protected().2.vault;
+    let world = World::of(&base);
+    let (directory, marker) = find(&world, &key);
+    let others = [
+        vault.pair_key(OTHER_FOLDER).unwrap(),
+        pair_key(&new_root(&vault)),
+    ];
+    for other in others {
+        let steps = pair::stop(&directory, &marker).unwrap();
+        let refusal = super::refused(carry_out(&world, &other, steps, Some(&key)));
+        assert!(matches!(refusal, SealError::Keys));
+        assert_eq!(world.snapshot(), base);
     }
 }
 
 /// A half that is damaged is replaced by nobody, named or not.
 #[test]
 fn a_beginning_leaves_a_damaged_half_alone() {
-    let old = protected().2.vault;
-    let new = new_root(&old);
+    let vault = protected().2.vault;
+    let (old, new) = (pair_key(&vault), pair_key(&new_root(&vault)));
     for (at, name) in [(0, "pair.kseal"), (1, "marker")] {
         let world = World::default();
         begin_on(&world, &old, None).unwrap();
@@ -729,8 +786,8 @@ fn a_beginning_leaves_a_damaged_half_alone() {
         *damaged.last_mut().unwrap() ^= 1;
         world.put(at, name, &damaged);
         let before = world.snapshot();
-        for (vault, replaces) in [(&old, None), (&new, Some(&old))] {
-            assert!(begin_on(&world, vault, replaces).is_err());
+        for (key, replaces) in [(&old, None), (&new, Some(&old))] {
+            assert!(begin_on(&world, key, replaces).is_err());
             assert_eq!(world.snapshot(), before);
         }
     }
@@ -741,21 +798,19 @@ fn a_beginning_leaves_a_damaged_half_alone() {
 #[test]
 fn a_half_of_another_root_or_folder_is_no_missing_one() {
     let old = protected().2.vault;
-    let new = new_root(&old);
     let world = World::default();
-    begin_on(&world, &old, None).unwrap();
+    begin_on(&world, &pair_key(&old), None).unwrap();
     let other = (
         Found::closed(PairRefused::OtherPair),
         Found::closed(PairRefused::OtherPair),
     );
-    assert_eq!(find(&world, &new), other);
+    assert_eq!(find(&world, &pair_key(&new_root(&old))), other);
 
-    let [inside, closed] = world.folders();
     let elsewhere = old.pair_key(OTHER_FOLDER).unwrap();
-    assert_eq!(elsewhere.find_marker(&closed, "marker"), other.1);
+    let (directory, marker) = find(&world, &elsewhere);
+    assert_eq!(marker, other.1);
     // The directory's half opens, for it is sealed under the root alone, and
     // says which folder it is of.
-    let directory = elsewhere.find_directory(&SealedFiles::new(inside), file());
     assert_eq!(directory.half().unwrap().folder(), FOLDER);
     assert_eq!(
         pair::begin(&elsewhere, &directory, &Found::missing(), None),

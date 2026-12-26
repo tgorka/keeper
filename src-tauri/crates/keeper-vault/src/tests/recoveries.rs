@@ -494,10 +494,10 @@ fn an_open_vault_does_not_write_over_a_newer_latch() {
     assert_eq!(on.world.snapshot()[1], before);
 }
 
-/// Paragraph 79: with envelope and latch both gone, the files before them still
-/// say which root and which device this is, and how far it got.
+/// Paragraph 79: with envelope and latch gone or damaged, the files before them
+/// still say which root and which device this is, and how far it got.
 #[test]
-fn the_previous_files_speak_when_both_others_are_gone() {
+fn the_previous_files_speak_when_the_others_do_not() {
     let foreign = {
         let world = World::default();
         let mut other = protection(&world, Platform::Linux, 77);
@@ -531,11 +531,20 @@ fn the_previous_files_speak_when_both_others_are_gone() {
     assert_eq!(vault.seq(), 6);
     let whole = on.world.snapshot();
     let others = [(0, "envelope.previous"), (1, "latch.previous")];
-    for (at, (kept_at, kept)) in others.into_iter().enumerate() {
+    // Each of the two: gone, or so damaged that it names nobody.
+    let states = [(false, false), (false, true), (true, false), (true, true)];
+    let cases = others.into_iter().enumerate();
+    for ((at, (kept_at, kept)), damaged) in cases.flat_map(|one| states.map(|two| (one, two))) {
         let world = || {
             let world = World::of(&whole);
             world.take_away(0, "envelope");
             world.take_away(1, "latch");
+            if damaged.0 {
+                world.put(0, "envelope", b"KENV");
+            }
+            if damaged.1 {
+                world.put(1, "latch", b"KLAT");
+            }
             let (gone_at, gone) = others[1 - at];
             world.take_away(gone_at, gone);
             world
@@ -547,13 +556,19 @@ fn the_previous_files_speak_when_both_others_are_gone() {
         let world_left = world();
         let before = world_left.snapshot();
         let refusal = refused(given(&world_left, &earlier, 4));
-        assert!(matches!(refusal, VaultError::EarlierRoot), "{kept}");
+        assert!(
+            matches!(refusal, VaultError::EarlierRoot),
+            "{kept} {damaged:?}"
+        );
         let refusal = refused(given(&world_left, &foreign, 6));
-        assert!(matches!(refusal, VaultError::OtherDevice), "{kept}");
+        assert!(
+            matches!(refusal, VaultError::OtherDevice),
+            "{kept} {damaged:?}"
+        );
         assert_eq!(world_left.snapshot(), before);
         // The right bundle goes on above the sequence that is still proven.
         let opened = given(&world_left, &bundle, 6).unwrap().vault;
-        assert_eq!(opened.seq(), 6, "{kept}");
+        assert_eq!(opened.seq(), 6, "{kept} {damaged:?}");
 
         for (byte, expected) in [(4, true), (60, false)] {
             let world = world();
@@ -565,4 +580,34 @@ fn the_previous_files_speak_when_both_others_are_gone() {
             assert_eq!(newer, expected, "{kept} {byte}");
         }
     }
+}
+
+/// One of the two stands whole and the other does not: what stands is asked as
+/// ever, and the previous files too.
+#[test]
+fn the_previous_files_speak_beside_one_that_stands() {
+    let mut on = written();
+    for idle_s in [600, 500] {
+        let limits = Limits {
+            idle_s,
+            ..Limits::FIRST
+        };
+        on.protection
+            .set_limits(&mut on.vault, limits, None)
+            .unwrap();
+    }
+    let whole = on.world.snapshot();
+    let first = on.envelopes[0].clone();
+    // The latch had not followed for a while and names an early sequence. The
+    // envelope is damaged, and the one before it is the only later word.
+    let early = {
+        let world = protected().0;
+        world.snapshot()[1]["latch"].clone()
+    };
+    let world = World::of(&whole);
+    world.put(0, "envelope", b"KENV");
+    world.put(1, "latch", &early);
+    let mut protection = protection(&world, Platform::Linux, 89);
+    let opened = recover(&mut protection, Source::Given(&first)).unwrap();
+    assert_eq!(opened.vault.seq(), 5);
 }

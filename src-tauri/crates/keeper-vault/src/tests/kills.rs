@@ -170,7 +170,16 @@ fn an_envelope_that_cannot_be_kept_is_not_taken_over() {
         assert_ne!(world.snapshot()[0]["envelope"], first()[0]["envelope"]);
         world.trouble(step, Trouble::NoSpace);
         let again = protection.set_limits(&mut vault, limits, None);
-        assert!(matches!(again, Err(VaultError::Io(_))), "{step}");
+        assert!(
+            matches!(
+                again,
+                Err(VaultError::NotKept {
+                    file: "envelope",
+                    ..
+                })
+            ),
+            "{step}"
+        );
         assert_eq!((vault.seq(), vault.policy().limits()), (1, Limits::FIRST));
     }
 }

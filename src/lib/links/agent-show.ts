@@ -145,6 +145,8 @@ function openPathTarget(event: Extract<WindowShowEvent, { kind: "path" }>): void
       drive: event.drive,
       folder: event.folder,
       entryId: event.entryId,
+      // It was asked for itself: a file opens, as one a link leads to does.
+      open: true,
     };
     leaveKeepingDrafts(() => showEntryInFiles(place));
     return;
@@ -154,7 +156,7 @@ function openPathTarget(event: Extract<WindowShowEvent, { kind: "path" }>): void
       if (place === null) return;
       // Only apply if this event is still the active one.
       if (agentShowStore.getState().active?.seq !== event.seq) return;
-      leaveKeepingDrafts(() => showEntryInFiles(place));
+      leaveKeepingDrafts(() => showEntryInFiles({ ...place, open: true }));
     })
     .catch(logFailure("window.show.path"));
 }
@@ -221,12 +223,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     });
     switchViewKeepingDrafts(targetView);
     if (targetView === "files" && filesSnap !== null) {
-      filesTargetStore.getState().show({
-        domain: filesSnap.domain,
-        drive: filesSnap.drive,
-        folder: filesSnap.folder,
-        entryId: filesSnap.entryId,
-      });
+      filesTargetStore.getState().show(filesSnap);
     }
     if (riverSnap !== null) mountedRiver()?.restore(riverSnap);
   },

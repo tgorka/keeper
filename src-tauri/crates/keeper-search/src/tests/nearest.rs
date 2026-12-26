@@ -267,3 +267,37 @@ fn the_nearest_are_counted_among_what_is_asked_for() {
     question.text = "zwrot -tekst".to_owned();
     assert_eq!(rank(&question), Vec::<String>::new());
 }
+
+#[test]
+fn what_is_asked_for_by_its_whole_name_is_the_first_of_best() {
+    let world = World::new();
+    // The one that is meant: its page says nothing of what it is about.
+    world.node(1, "harbor 2026-12-23 11:16", "", serde_json::json!({}));
+    // Others of that day are like the question in most of their words, and nearer to it.
+    for (n, time) in [(0, "00:17"), (1, "00:23"), (2, "02:18")] {
+        world.file(
+            100 + n,
+            ROOT,
+            &format!("2026-12-23-walk-{}.md", time.replace(':', "")),
+            format!("# harbor 2026-12-23 {time}\n\n{}", said(0.95)),
+        );
+    }
+    // More of a name than the question, and a name that lacks a part of it.
+    world.node(
+        2,
+        "harbor 2026-12-23 11:16 notes",
+        "",
+        serde_json::json!({}),
+    );
+    world.file(200, ROOT, "harbor 2026-12-23.md", said(0.95));
+    let asked = asked_of(&world);
+    let hits = asked.hits(GraphSearchMode::Best, "harbor 2026-12-23 11:16");
+    assert_eq!(titles(&hits)[0], "harbor 2026-12-23 11:16", "{hits:?}");
+    assert!(hits[0].score > 990 && hits[1].score <= 980, "{hits:?}");
+    // A word that is still being typed names nothing yet.
+    let hits = asked.hits(GraphSearchMode::Best, "harbor 2026-12-23 11:1");
+    assert!(hits.iter().all(|hit| hit.score <= 980), "{hits:?}");
+    // By its words alone it was the first already, and by meaning alone a name says nothing.
+    let hits = asked.hits(GraphSearchMode::Words, "harbor 2026-12-23 11:16");
+    assert_eq!(titles(&hits)[0], "harbor 2026-12-23 11:16");
+}
