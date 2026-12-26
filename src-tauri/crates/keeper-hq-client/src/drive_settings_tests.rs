@@ -224,6 +224,7 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
     .await;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Option<DriveLayers>>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(follow(
         Arc::clone(&hq),
         DeviceClass::Desktop,
@@ -231,6 +232,10 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         Arc::new(open_local_files),
         move |layers| {
             let _ = tx.send(layers.clone());
+            std::future::ready(())
+        },
+        async move {
+            let _ = quit.await;
         },
     ));
 
@@ -315,8 +320,54 @@ async fn setting_applied_changed_removed_and_deleted_restores_chosen_value() {
         15
     );
 
-    task.abort();
+    stops.send(()).expect("it follows");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
     hq.shutdown().await;
+}
+
+/// What a changed setting began ends with the follower, and nothing opens a service again
+/// that was stopped.
+#[tokio::test]
+async fn a_stop_ends_what_a_setting_began_and_nothing_begins_again() {
+    let _cleanup = Cleanup;
+    let world = World::new();
+    let server = DriveServer::of(&["alpha"]);
+    server.seed_drive("alpha", "alpha");
+    world.paired(SERVER, &["alpha"]);
+    let listed = Some(vec![entry("alpha", Personal)]);
+    let hq = start_hq(&world, &server, listed, "alpha-box").await;
+    let (begun, mut begins) = mpsc::unbounded_channel::<()>();
+    let (stops, quit) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(follow(
+        Arc::clone(&hq),
+        DeviceClass::Desktop,
+        Arc::new(open_local_files),
+        Arc::new(open_local_files),
+        move |_| {
+            let _ = begun.send(());
+            // It waits for a connection that never answers.
+            std::future::pending::<()>()
+        },
+        async move {
+            let _ = quit.await;
+        },
+    ));
+    begins.recv().await.expect("it begins");
+    stops.send(()).expect("it follows");
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("it ends by the stop")
+        .expect("ran");
+
+    hq.shutdown().await;
+    let elsewhere = ServerUrl::parse("https://elsewhere.example.org").expect("an address");
+    keeper_core::registry::set_agents_server_url(&world.data_dir(), elsewhere.as_ref())
+        .expect("set");
+    hq.reconcile().await.expect("nothing to do");
+    assert_eq!(hq.status().borrow().server.as_deref(), Some(SERVER));
 }
 
 /// E04-REQ-16: `[device.<id or name>]` applies on that device alone, over the

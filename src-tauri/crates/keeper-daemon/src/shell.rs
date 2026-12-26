@@ -95,6 +95,8 @@ pub enum AttachError {
     Protocol(String),
     /// No `attach` within the bound.
     Timeout,
+    /// keeperd stopped first.
+    Stopping,
 }
 
 impl std::fmt::Display for AttachError {
@@ -104,6 +106,7 @@ impl std::fmt::Display for AttachError {
             Self::Io(error) => write!(f, "the shell channel failed: {error}"),
             Self::Protocol(why) => write!(f, "the shell's attach: {why}"),
             Self::Timeout => f.write_str("the shell did not attach in time"),
+            Self::Stopping => f.write_str("keeperd stopped before the shell attached"),
         }
     }
 }
