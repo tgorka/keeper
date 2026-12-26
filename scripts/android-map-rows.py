@@ -12,6 +12,7 @@ sixty made-up notes, for a list that scrolls. keeper is stopped first. For an em
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -136,21 +137,33 @@ def main() -> None:
         sys.exit("made-up rows go to an emulator only")
     adb("shell", f"am force-stop {APP}")
     there = replica()
-    with tempfile.TemporaryDirectory() as folder:
-        here = Path(folder) / "replica.sqlite"
-        for end in ("", "-wal"):
-            # What is not there reads as nothing: `cat`'s own words must not become a file.
-            held = adb("exec-out", f"run-as {APP} sh -c 'test -f {there}{end} && cat {there}{end} || true'")
-            if held:
-                Path(f"{here}{end}").write_bytes(held)
-        db = sqlite3.connect(here)
-        made = Rows(db, there.split("/")[-2]).write()
-        db.commit()
-        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        db.close()
-        adb("push", str(here), "/data/local/tmp/keeper-map.sqlite")
-    adb("shell", f"run-as {APP} sh -c 'rm -f {there}-wal {there}-shm; cat /data/local/tmp/keeper-map.sqlite > {there}'")
-    adb("shell", "rm /data/local/tmp/keeper-map.sqlite")
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            here = Path(folder) / "replica.sqlite"
+            for end in ("", "-wal"):
+                # What is not there reads as nothing: `cat`'s own words must not become a file.
+                quoted = shlex.quote(f"{there}{end}")
+                held = adb("exec-out", f"run-as {APP} sh -c {shlex.quote(f'test -f {quoted} && cat {quoted} || true')}")
+                if held:
+                    Path(f"{here}{end}").write_bytes(held)
+            db = sqlite3.connect(here)
+            made = Rows(db, there.split("/")[-2]).write()
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.close()
+            adb("push", str(here), "/data/local/tmp/keeper-map.sqlite")
+        q_db = shlex.quote(there)
+        q_wal = shlex.quote(f"{there}-wal")
+        q_shm = shlex.quote(f"{there}-shm")
+        cmd = f"rm -f {q_wal} {q_shm}; cat /data/local/tmp/keeper-map.sqlite > {q_db}"
+        adb("shell", f"run-as {APP} sh -c {shlex.quote(cmd)}")
+    finally:
+        subprocess.run(
+            [ADB, "shell", "rm -f /data/local/tmp/keeper-map.sqlite"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
     print(f"{made} entries on the map")
 
 

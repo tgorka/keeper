@@ -198,3 +198,26 @@ it.each([
     }
   }
 });
+
+it("ignores an older slower shelf.drives() answer after a newer one already enabled New page", async () => {
+  type DriveList = { server: string; domain: string; drive: string }[];
+  let finishFirst: (list: DriveList) => void = () => {};
+  let finishSecond: (list: DriveList) => void = () => {};
+  seen.drives
+    .mockImplementationOnce(() => new Promise<DriveList>((resolve) => (finishFirst = resolve)))
+    .mockImplementationOnce(() => new Promise<DriveList>((resolve) => (finishSecond = resolve)));
+
+  const { rerender } = render(<MapCorner drives={[]} at={AT} onRefuse={refuse} />);
+  const button = screen.getByRole("button", NEW);
+  expect(button).toBeDisabled();
+
+  // Newer read starts when drives arrive and resolves first with a writable drive.
+  rerender(<MapCorner drives={["alpha"]} at={AT} onRefuse={refuse} />);
+  await act(async () => finishSecond([{ server: "s", domain: "alpha", drive: "main" }]));
+  expect(button).toBeEnabled();
+
+  // Stale first read finally finishes empty — must not revert New page back to disabled.
+  await act(async () => finishFirst([]));
+  expect(button).toBeEnabled();
+  expect(button).not.toHaveAttribute("title");
+});

@@ -42,7 +42,7 @@ if [ -n "${WALK_LINK:-}" ]; then
 fi
 # The word `h2k` writes, `h2l` and `h4` look for: another one where they run again on the same page.
 [ -z "${WORD:-}" ] || RUNNER="-e word $WORD $RUNNER"
-[ -z "${SIZES:-}" ] || RUNNER="-e sizes $SIZES $RUNNER"
+[ -z "${SIZES:-}" ] || RUNNER="-e sizes '${SIZES//\'/}' $RUNNER"
 
 if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
   "$ADB" uninstall dev.tgorka.keeper </dev/null
@@ -104,6 +104,7 @@ pictures() {
 
 FAILED=0
 SKIPPED=0
+ROWS=""
 for name in "${CASES[@]}"; do
   started=$SECONDS
   if [ "$name" = closingTheLastWindowEndsTheProcess ]; then

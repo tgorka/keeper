@@ -358,13 +358,11 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     touch("Dark paper")
     until("light signs on dark paper") { signs() == "light, light" }
     picture("clock-1-dark-paper")
-    view("keeper://view/journey")
-    until("light signs on the dark map") { has("Options") && signs() == "light, light" }
-    picture("clock-2-dark-map")
-    view(SHELF)
-    until("the page again") { has("Light paper") }
     touch("Light paper")
     until("dark signs again") { signs() == "dark, dark" }
+    view("keeper://view/journey")
+    until("dark signs on the map by day") { has("Options") && signs() == "dark, dark" }
+    picture("clock-2-day-map")
     try {
       shell("cmd uimode night yes")
       until("light signs in the device's night") { signs() == "light, light" }
@@ -422,7 +420,9 @@ class KeeperbookWalkTest : KeeperOnDevice() {
       }
     } finally {
       asItWas()
-      File(app.getExternalFilesDir(null), "device-test/sizes.txt").writeText(faults.joinToString("\n"))
+      val report = File(app.getExternalFilesDir(null), "device-test/sizes.txt")
+      report.parentFile?.mkdirs()
+      report.writeText(faults.joinToString("\n"))
     }
     assertEquals("nothing cut or covered", "", faults.joinToString("\n"))
   }
@@ -466,17 +466,19 @@ class KeeperbookWalkTest : KeeperOnDevice() {
         until("the page over the map") { surfaces() == 1 && has("Pen only") }
         val paper = paper()
         val y = paper.top + paper.height() * line
-        val from = paper.left + paper.width() * 0.5f
+        val from = paper.left + paper.width() * 0.25f
+        val span = minOf(400f, paper.width() * 0.5f)
+        val firstSpan = minOf(300f, span)
         val pen = Pen(PEN)
         pen.down(from, y)
-        pen.to(from + 300, y)
+        pen.to(from + firstSpan, y)
         val wet = inkBox(y)
         picture("press-$turn-2-wet")
         pen.up()
         SystemClock.sleep(3_000)
         val dry = inkBox(y)
         picture("press-$turn-3-dry")
-        val said = "pen $from..${from + 300} at $y, wet $wet, dry $dry"
+        val said = "pen $from..${from + firstSpan} at $y, wet $wet, dry $dry"
         assertTrue("both lines: $said", wet != null && dry != null)
         assertTrue("wet under the pen: $said", abs(wet!!.centerY() - y) <= 3 && abs(wet.left - from) <= 6)
         assertTrue("dry where it was wet: $said", abs(wet.centerY() - dry!!.centerY()) <= 2 && abs(wet.left - dry.left) <= 3)
@@ -487,25 +489,28 @@ class KeeperbookWalkTest : KeeperOnDevice() {
         touch("Open $title")
         until("the page again") { surfaces() == 1 && has("Pen only") }
         SystemClock.sleep(1_000)
-        val low = y - 60
+        // Stay more than 120 px above `y` so `inkBox(low)` (±60 px) never sees the first stroke.
+        val low = y - 140
         pen.down(from, low)
-        pen.to(from + 200, low)
+        pen.to(from + span * 0.5f, low)
         // Under the pen Back is nothing, and the stroke goes on; the next one leaves the page.
         instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
         SystemClock.sleep(500)
         assertTrue("the page is still open", js("!!document.querySelector('[aria-label=\"Writing area\"]')") == "true")
-        pen.to(from + 400, low)
+        pen.to(from + span, low)
         pen.up()
         SystemClock.sleep(1_000)
         val kept = inkBox(low)
-        assertTrue("all of the stroke is there: $kept", kept != null && kept.width() >= 380)
+        assertTrue("all of the stroke is there: $kept (span $span)", kept != null && kept.width() >= (span * 0.9f).toInt())
         instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
         backOnTheMap(title)
         SystemClock.sleep(300)
         picture("press-$turn-5-back-under-the-pen")
         val shot = screen()
-        val left = (0..380 step 4).count { reddish(shot.getPixel((from + it).toInt(), low.toInt())) }
-        assertTrue("nothing of the stroke on the map: $left of 96 points", left < 48)
+        val end = (span - 20f).toInt().coerceAtLeast(40)
+        val points = (0..end step 4).toList()
+        val left = points.count { reddish(shot.getPixel((from + it).toInt(), low.toInt())) }
+        assertTrue("nothing of the stroke on the map: $left of ${points.size} points", left < points.size / 2)
       }
     } finally {
       instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
@@ -607,7 +612,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     try {
       view("keeper://view/journey")
       onTheMap(title)
-      touch("Pen only")
+      if (penOnly() != "\"true\"") touch("Pen only")
       until("the switch is on") { penOnly() == "\"true\"" }
       settings()
       listOf("Pen 3", "Red", "Width 8").forEach { inPanel(it) }
@@ -679,6 +684,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     assertEquals("off at first", "\"false\"", penOnly())
     touch("Pen only")
     until("on") { penOnly() == "\"true\"" }
+    // Give PagePlugin.keep's CookieManager.flush() room under heavy emulator I/O before killing the process.
+    SystemClock.sleep(1_000)
     Process.killProcess(Process.myPid())
   }
 

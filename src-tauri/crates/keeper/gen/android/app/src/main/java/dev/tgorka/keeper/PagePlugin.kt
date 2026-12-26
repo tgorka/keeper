@@ -29,15 +29,24 @@ class PagePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun keep(invoke: Invoke) =
     disk.execute {
-      CookieManager.getInstance().flush()
-      invoke.resolve()
+      try {
+        CookieManager.getInstance().flush()
+        invoke.resolve()
+      } catch (e: Throwable) {
+        invoke.reject("could not flush cookies (${e.javaClass.simpleName})")
+      }
     }
 
   /** Light signs on the bars that stand on a dark ground, dark ones on the others. */
   @Command
   fun bars(invoke: Invoke) {
     val dark = invoke.parseArgs(BarsArgs::class.java)
-    val window = activity.window
+    val host = MainActivity.current ?: activity
+    val window = if (host.isDestroyed) null else host.window
+    if (window == null) {
+      invoke.resolve()
+      return
+    }
     WindowCompat.getInsetsController(window, window.decorView).apply {
       isAppearanceLightStatusBars = !dark.top
       isAppearanceLightNavigationBars = !dark.bottom

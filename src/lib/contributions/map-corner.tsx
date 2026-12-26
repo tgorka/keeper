@@ -41,11 +41,14 @@ function useWriteState(asked: boolean, drives: readonly string[]): WriteState {
   useEffect(() => {
     if (!asked) return;
     let live = true;
+    let seq = 0;
     const shelf = keeperbookShelf();
-    const look = () =>
+    const look = () => {
+      const mine = ++seq;
       void shelf.drives().then((list) => {
-        if (live) setState(list.length > 0 ? "ready" : "none");
+        if (live && mine === seq) setState(list.length > 0 ? "ready" : "none");
       }, logMayWrite);
+    };
     lookRef.current = look;
     look();
     const stop = shelf.subscribe(look);
