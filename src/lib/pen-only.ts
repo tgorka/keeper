@@ -70,7 +70,11 @@ export function setPenOnly(on: boolean, account: string = NO_ACCOUNT): void {
 
 /** Hears every change; one of another window once this one has the focus again. */
 export function onPenOnly(listener: () => void): () => void {
-  if (listeners.size === 0) window.addEventListener("focus", readPenOnlyAnew);
+  if (listeners.size === 0) {
+    window.addEventListener("focus", readPenOnlyAnew);
+    // While nobody followed it, nobody heard of the focus either.
+    readPenOnlyAnew();
+  }
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
