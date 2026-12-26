@@ -126,7 +126,7 @@ import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from ".
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
 import { maybeNotebook } from "./page-parts";
-import { Pager } from "./pager";
+import { Pager, pagerPlace } from "./pager";
 import type {
   Opened,
   Pin,
@@ -1483,10 +1483,7 @@ function JourneyMap(
                       top: writing.side.top + writing.side.height + 6,
                     }
                   : bankMetrics !== null && size.width > 630
-                    ? {
-                        top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
-                        left: (bankMetrics.left + bankMetrics.right) / 2,
-                      }
+                    ? pagerPlace(bankMetrics, size, bottomReserve)
                     : undefined
               }
             >
