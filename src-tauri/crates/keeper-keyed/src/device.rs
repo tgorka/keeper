@@ -1,5 +1,6 @@
 //! What is "below the data directory": the folder itself, not its spelling.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -58,13 +59,33 @@ pub(crate) fn id(_: &Path) -> Option<Id> {
     None
 }
 
+/// Strips Windows' `\\?\` extended-length prefix (converting `\\?\UNC\server\share`
+/// back to `\\server\share`), as SQLite spells resolved paths without it.
+fn strip_windows_prefix(text: &str) -> Cow<'_, str> {
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(text);
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+    {
+        return Cow::Owned(format!(r"\\{}", &rest[4..]));
+    }
+    Cow::Borrowed(rest)
+}
+
 /// `path` as SQLite spells it: Windows' own form of a resolved path has a
 /// prefix SQLite does not give.
 fn spelled(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
-        Some(text) if cfg!(windows) => text.into(),
-        _ => path,
+    if cfg!(windows) {
+        if let Some(text) = path.to_str() {
+            return match strip_windows_prefix(text) {
+                Cow::Borrowed(stripped) if stripped.len() == text.len() => path,
+                stripped => stripped.into_owned().into(),
+            };
+        }
     }
+    path
 }
 
 fn same_path_folded(one: &Path, other: &Path) -> bool {
@@ -108,10 +129,13 @@ impl Root {
     /// that is this directory under another name (a bind mount, another case)
     /// counts too.
     pub fn inside<'a>(&self, file: &'a Path) -> Option<&'a Path> {
+        // Capture the folder's identity as soon as it exists, even when the
+        // first lookup matches by spelling.
+        let own = self.id();
         if let Ok(rest) = file.strip_prefix(&self.dir) {
             return Some(rest);
         }
-        let Some(own) = self.id() else {
+        let Some(own) = own else {
             // Nothing is there yet: the name counts, in any case.
             return file.ancestors().skip(1).find_map(|folder| {
                 same_path_folded(folder, &self.dir).then(|| file.strip_prefix(folder).ok())?
@@ -121,6 +145,29 @@ impl Root {
             .skip(1)
             .find(|folder| id(folder) == Some(own))
             .and_then(|folder| file.strip_prefix(folder).ok())
+    }
+
+    /// Whether `dir` is this root itself or lies inside it.
+    pub fn covers(&self, dir: &Path) -> bool {
+        let resolved = real(dir).map(spelled).unwrap_or_else(|_| dir.to_path_buf());
+        let own = self.id();
+        if resolved == self.dir || resolved.strip_prefix(&self.dir).is_ok() {
+            return true;
+        }
+        if let Some(own) = own {
+            if id(&resolved) == Some(own) {
+                return true;
+            }
+            return resolved
+                .ancestors()
+                .skip(1)
+                .any(|folder| id(folder) == Some(own));
+        }
+        same_path_folded(&resolved, &self.dir)
+            || resolved
+                .ancestors()
+                .skip(1)
+                .any(|folder| same_path_folded(folder, &self.dir))
     }
 
     pub fn core(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
@@ -184,7 +231,10 @@ mod tests {
         assert_eq!(root.inside(&dir.path().join("a.db")), None);
     }
 
-    /// Told before the directory was made, as at the very first start.
+    /// Told before the directory was made, as at the very first start: the
+    /// first lookup matches by spelling (`strip_prefix`), with no unrelated
+    /// lookup in between, and still captures the folder's identity before a
+    /// rename.
     #[cfg(unix)]
     #[test]
     fn a_folder_made_after_it_was_named_is_known_by_itself_too() {
@@ -197,9 +247,34 @@ mod tests {
         assert_eq!(root.inside(&other_case), Some(Path::new("a.db")));
         assert_eq!(root.inside(&real.join("date/a.db")), None);
         std::fs::create_dir(&data).expect("made");
+        // Fast path matches by spelling; no unrelated lookup before rename.
         assert_eq!(root.inside(&data.join("a.db")), Some(Path::new("a.db")));
-        assert_eq!(root.inside(&real.join("a.db")), None);
         std::fs::rename(&data, &moved).expect("moved");
         assert_eq!(root.inside(&moved.join("a.db")), Some(Path::new("a.db")));
+        assert_eq!(root.inside(&real.join("a.db")), None);
+    }
+
+    #[test]
+    fn windows_extended_and_unc_prefixes_are_stripped() {
+        assert_eq!(
+            strip_windows_prefix(r"\\?\C:\Users\alice\data"),
+            r"C:\Users\alice\data"
+        );
+        assert_eq!(
+            strip_windows_prefix(r"\\?\UNC\server\share\data"),
+            r"\\server\share\data"
+        );
+        assert_eq!(
+            strip_windows_prefix(r"\\?\unc\server\share\data"),
+            r"\\server\share\data"
+        );
+        assert_eq!(
+            strip_windows_prefix(r"C:\Users\alice\data"),
+            r"C:\Users\alice\data"
+        );
+        assert_eq!(
+            strip_windows_prefix(r"\\server\share\data"),
+            r"\\server\share\data"
+        );
     }
 }

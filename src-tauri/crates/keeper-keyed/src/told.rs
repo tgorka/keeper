@@ -4,7 +4,7 @@ use std::ffi::c_int;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLockWriteGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use keeper_paths::sqlite::address;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
@@ -168,6 +168,16 @@ pub fn is_protected() -> bool {
     !matches!(held.state, State::Untold | State::Never)
 }
 
+/// Whether `dir` (or an ancestor) is currently locked by this program.
+pub fn is_dir_shut(dir: &Path) -> bool {
+    let held = HELD.read().unwrap_or_else(PoisonError::into_inner);
+    match &held.state {
+        State::Locked(roots) => roots.iter().any(|root| root.covers(dir)),
+        State::Closing(open) => open.root.covers(dir),
+        State::Untold | State::Never | State::Open(_) => false,
+    }
+}
+
 /// Whether the core databases have to be there already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Core {
@@ -182,10 +192,6 @@ pub enum Core {
 pub struct Keyed {
     root: Root,
 }
-
-/// How long [`Keyed::lock`] waits at most for openings that have made their
-/// file, however many come one after another.
-const UNDER_WAY: Duration = Duration::from_secs(2);
 
 /// How often a core database is looked at before the key is refused, and the
 /// time between: a page may be on its way to the disk.
@@ -279,12 +285,9 @@ impl Keyed {
                 _ => return,
             }
         }
-        // An opening that has made its file has its key yet, or the file would
-        // stay behind empty.
-        let began = Instant::now();
-        while judge::is_under_way() && began.elapsed() < UNDER_WAY {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Wait until every live opening that already created a file completes
+        // `hook::on_open` (or closes), so no empty file is left behind.
+        judge::wait_for_live();
         let mut held = held();
         if matches!(held.state, State::Closing(_)) {
             // The one key goes here, and is wiped.
@@ -322,15 +325,53 @@ fn looked_at(path: &Path) -> rusqlite::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Condvar, Mutex};
+
     use super::*;
-    use crate::judge::{How, Verdict};
+    use crate::judge::{How, NativeOutcome};
 
     fn key() -> Key {
         Key::raw(format!("x'{}'", "11".repeat(32)).into()).expect("a key")
     }
 
-    /// `lock` waits for an opening that has made its file and has no key yet,
-    /// and the key is there for it; for no other.
+    /// One-shot gate that automatically releases on drop so a failing assertion
+    /// never deadlocks a scoped thread waiting on it.
+    struct Gate {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                cv: Condvar::new(),
+            })
+        }
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*open {
+                open = self.cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        fn release(&self) {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            *open = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<Gate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// Deterministic barrier test: a real `Connection::open` suspended after
+    /// native `xOpen` and before `hook::on_open` (past the old 500 ms window)
+    /// does not expire. `lock()` waits until it completes and keys the file,
+    /// while refusing other opens; no 0-byte file is left behind.
     #[test]
     fn a_lock_waits_for_a_file_that_is_being_made() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -339,30 +380,113 @@ mod tests {
         keyed.unlock(key(), Core::FirstStart).expect("open");
         let real = std::fs::canonicalize(dir.path()).expect("there");
         let (new, other) = (real.join("a.db"), real.join("b.db"));
-        let how = How {
-            brings_a_key: false,
-            may_make: true,
-            just_made: false,
-        };
-        let asked = |file: &Path| judge::for_connection(file, false, |_| ());
-        // What the shim does until the hook runs.
-        assert_eq!(
-            judge::before_opening(&new, how),
-            Verdict::Closed { new: true }
+
+        let (entered_after, at_after) = std::sync::mpsc::channel();
+        let release_open = Gate::new();
+        let release_clone = Arc::clone(&release_open);
+        let (entered_wait, at_wait) = std::sync::mpsc::channel();
+        let target = new.clone();
+        let _hooks = judge::test_hooks::install(
+            None,
+            Some(Box::new(move |path| {
+                if path == target {
+                    let _ = entered_after.send(());
+                    release_clone.wait();
+                }
+            })),
+            Some(Box::new(move || {
+                let _ = entered_wait.send(());
+            })),
         );
-        std::fs::write(&new, b"").expect("made");
-        judge::opened(&new, true);
+
         std::thread::scope(|scope| {
+            let _guard = ReleaseOnDrop(Arc::clone(&release_open));
+            let opening = scope.spawn(|| Connection::open(&new));
+            at_after
+                .recv_timeout(Duration::from_secs(5))
+                .expect("open reached post-xOpen pause");
+            assert!(new.exists(), "native xOpen created the file");
+
             let locking = scope.spawn(|| keyed.lock());
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!locking.is_finished(), "it did not wait");
-            let locked = Verdict::Refused(Why::Locked);
-            assert_eq!(judge::before_opening(&other, how), locked);
-            assert_eq!(asked(&other), Err(Why::Locked));
-            assert_eq!(asked(&new), Ok(Some(())));
+            at_wait
+                .recv_timeout(Duration::from_secs(5))
+                .expect("lock entered live wait");
+            // Wait past the old 500 ms timeout to prove the live reservation
+            // never expires while the open is genuinely suspended.
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(!locking.is_finished(), "lock expired a live opening");
+
+            let err = Connection::open(&other).expect_err("other open refused while closing");
+            assert_eq!(refusal(&err), Some(Why::Locked));
+            assert!(!other.exists(), "refused open made a file");
+
+            release_open.release();
+            let db = opening.join().expect("ends").expect("live open succeeded");
             locking.join().expect("ends");
+
+            // The live open received the key and can write; subsequent opens are locked.
+            db.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1);")
+                .expect("writes with key");
+            assert!(std::fs::metadata(&new).expect("there").len() > 0);
         });
-        assert_eq!(asked(&new), Err(Why::Locked));
+        let err = Connection::open(&new).expect_err("locked after lock()");
+        assert_eq!(refusal(&err), Some(Why::Locked));
+    }
+
+    /// Deterministic barrier test: a real `Connection::open` suspended inside
+    /// `open_file` right before native `xOpen` holds `HELD.read()`, so `lock()`
+    /// waits for it rather than returning before OS file creation can run.
+    #[test]
+    fn a_lock_never_lets_a_paused_open_create_a_file_after_lock_returns() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let new = real.join("paused.db");
+        let after_lock = real.join("after.db");
+
+        let (at_before_tx, at_before_rx) = std::sync::mpsc::channel();
+        let release = Gate::new();
+        let release_clone = Arc::clone(&release);
+        let target = new.clone();
+        let _hooks = judge::test_hooks::install(
+            Some(Box::new(move |path| {
+                if path == target {
+                    let _ = at_before_tx.send(());
+                    release_clone.wait();
+                }
+            })),
+            None,
+            None,
+        );
+
+        std::thread::scope(|scope| {
+            let _guard = ReleaseOnDrop(Arc::clone(&release));
+            let opening = scope.spawn(|| Connection::open(&new));
+            at_before_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("paused before native xOpen");
+            assert!(!new.exists(), "not created yet");
+
+            let locking = scope.spawn(|| keyed.lock());
+            // Give lock() a moment to contend on HELD.write(); it must not return.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !locking.is_finished(),
+                "lock returned while an open was paused before native xOpen"
+            );
+
+            release.release();
+            let db = opening.join().expect("ends").expect("open completed");
+            locking.join().expect("ends");
+            db.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1);")
+                .expect("writes");
+        });
+        // Once lock() returned, no further open creates a file.
+        let err = Connection::open(&after_lock).expect_err("locked");
+        assert_eq!(refusal(&err), Some(Why::Locked));
+        assert!(!after_lock.exists());
     }
 
     /// One opening gets its key while others are judged.
@@ -383,12 +507,27 @@ mod tests {
                     may_make: true,
                     just_made: false,
                 };
-                let _ = tell.send(judge::before_opening(&other, how));
+                let code = judge::open_file(
+                    &other,
+                    how,
+                    |closed| {
+                        assert!(closed);
+                        NativeOutcome {
+                            code: rusqlite::ffi::SQLITE_OK,
+                            ok: false,
+                        }
+                    },
+                    |_, _| {},
+                );
+                let _ = tell.send(code);
             });
             told.recv_timeout(Duration::from_secs(5)).ok()
         });
-        let new = Verdict::Closed { new: true };
-        assert_eq!(judged, Ok(Some(Some(new))), "the other one waited");
+        assert_eq!(
+            judged,
+            Ok(Some(Some(rusqlite::ffi::SQLITE_OK))),
+            "the other one waited"
+        );
     }
 
     /// Whatever ends a proof, the thread goes back to what the program told.

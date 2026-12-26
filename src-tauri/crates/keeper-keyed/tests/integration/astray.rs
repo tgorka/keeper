@@ -87,8 +87,9 @@ fn an_answer_nobody_took_opens_nothing_later() {
     assert_eq!(refusal(&error), Some(Why::Locked), "{error}");
 }
 
-/// An `ATTACH` of a new file meets no hook. A lock does not take it for an
-/// opening that is still under way.
+/// An `ATTACH` of a new file meets no hook; its `sqlite3Init` (`xLock`)
+/// releases the open reservation immediately, so a lock returns right away
+/// without any wall-clock wait.
 #[test]
 fn a_lock_does_not_wait_for_what_was_attached() {
     let home = Home::new();
@@ -98,11 +99,10 @@ fn a_lock_does_not_wait_for_what_was_attached() {
     elsewhere
         .execute("ATTACH ?1 AS other", [path.display().to_string()])
         .expect("nothing sees it");
-    std::thread::sleep(std::time::Duration::from_millis(600));
     let began = std::time::Instant::now();
     keyed.lock();
     let took = began.elapsed();
-    assert!(took.as_millis() < 1_000, "{took:?}");
+    assert!(took.as_millis() < 500, "{took:?}");
 }
 
 /// Connections that open while the program tells that nothing is protected.
@@ -178,17 +178,38 @@ fn a_file_that_was_written_is_not_new_any_more() {
     assert_eq!(why(&path), Some(Why::EmptyFile));
 }
 
-/// Written, closed and cut to nothing, with no other opening in between.
+/// Written, closed, and cut to nothing in the exact same timestamp tick (with
+/// no sleep and no intervening open), even under `journal_mode = MEMORY`:
+/// creation provenance was invalidated on the first non-empty write, so the
+/// truncated 0-byte file is refused as damage.
 #[test]
 fn a_file_that_was_cut_is_not_the_one_that_was_made() {
     let home = Home::new();
     let _keyed = home.opened();
-    let path = home.data.join("a.db");
-    fill(&path, 3);
-    // A disk's clock has steps of some milliseconds.
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    std::fs::write(&path, b"").expect("cut");
-    assert_eq!(why(&path), Some(Why::EmptyFile));
+    for (name, memory_journal) in [("a.db", false), ("mem.db", true)] {
+        let path = home.data.join(name);
+        let db = Connection::open(&path).expect("made");
+        let created_mtime = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        if memory_journal {
+            db.pragma_update(None, "journal_mode", "MEMORY")
+                .expect("MEMORY");
+        }
+        table(&db, 3);
+        drop(db);
+        // Truncate in-place (preserving inode) and restore the exact creation
+        // mtime so mtime comparison alone would think the file is untouched.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("truncate");
+        file.set_modified(created_mtime).expect("set_modified");
+        drop(file);
+        assert_eq!(why(&path), Some(Why::EmptyFile), "{name}");
+    }
     // Another empty file in the place of one that was never written.
     let path = home.data.join("b.db");
     drop(Connection::open(&path).expect("made"));

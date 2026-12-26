@@ -77,7 +77,54 @@ fn naming(words: &[&str], allowed: &[&str]) -> Vec<String> {
 fn attaches(code: &str) -> bool {
     let words: Vec<_> = code.split_whitespace().collect();
     let line = words.join(" ").to_ascii_uppercase();
-    says(code, "ATTACH") || line.contains("ATTACH DATABASE") || line.contains("VACUUM INTO")
+    if says(code, "ATTACH") || line.contains("ATTACH DATABASE") || line.contains("VACUUM INTO") {
+        return true;
+    }
+    // Any-case `attach <expr> as <name>` without the optional `DATABASE` keyword.
+    line.split(';').any(|stmt| {
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        tokens.iter().enumerate().any(|(i, token)| {
+            let trimmed =
+                token.trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let is_attach = trimmed
+                .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                == "ATTACH"
+                || trimmed.starts_with("ATTACH(");
+            if !is_attach {
+                return false;
+            }
+            // Skip Rust declarations (`let attach = ...`, `fn attach(...)`, `mod attach`).
+            if i > 0
+                && matches!(
+                    tokens[i - 1].trim_matches(|c: char| !c.is_ascii_alphanumeric()),
+                    "LET"
+                        | "MUT"
+                        | "FN"
+                        | "MOD"
+                        | "PUB"
+                        | "USE"
+                        | "STRUCT"
+                        | "ENUM"
+                        | "CONST"
+                        | "STATIC"
+                )
+            {
+                return false;
+            }
+            let rest = &tokens[i + 1..];
+            if rest
+                .first()
+                .is_some_and(|next| next.starts_with('=') || next.starts_with(':'))
+            {
+                return false;
+            }
+            let operand_inline = trimmed.starts_with("ATTACH(");
+            let skip = usize::from(!operand_inline);
+            rest.iter().skip(skip).take(6).any(|next| {
+                next.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_') == "AS"
+            })
+        })
+    })
 }
 
 /// `ATTACH` calls no hook: from a connection without a key it makes a plain
@@ -92,12 +139,23 @@ fn nobody_attaches_a_database() {
     assert_eq!(found, Vec::<String>::new());
     for code in [
         "ATTACH ?1 AS x",
+        "attach ?1 as x",
+        "\"attach 'other.db' as other\"",
+        "attach\n  'a.db'\n  as other",
+        "attach('a.db') as other",
         "attach  database 'x'",
         "vacuum\n    into 'x'",
     ] {
         assert!(attaches(code), "{code}");
     }
-    assert!(!attaches("ATTACHMENTS_DIR; let attach = 1; VACUUM; into()"));
+    for code in [
+        "ATTACHMENTS_DIR; let attach = 1; VACUUM; into()",
+        "let attach = value as u8;",
+        "let mut attach = value as u8;",
+        "fn attach(x: u8) -> usize { x as usize }",
+    ] {
+        assert!(!attaches(code), "{code}");
+    }
 }
 
 /// No database asks SQLite for temporary files, and none goes by the shim.

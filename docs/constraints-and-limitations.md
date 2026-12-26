@@ -736,23 +736,27 @@ no framework outside its pinned allowlist, each entry naming its crate):
 ### The key of every database: `keeper-keyed` (D-118)
 
 SQLite calls a program back only through C, and a database key is given through C. That is all this
-crate does with `unsafe`: eight function-level allowances in two files, none on a crate or a module.
+crate does with `unsafe`: twelve function-level allowances in two files, none on a crate or a module.
 `keeper-vault`, which makes the key, has none. A person's data passes through these functions, so
 an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment, and no panic leaves
-the two that SQLite calls.
+any callback that SQLite invokes.
 
 | ID | Function | Boundary |
 |---|---|---|
-| K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), puts `xOpen` in the copy and registers it |
+| K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), caches native `xOpen`, puts `shim::open` in the copy and registers it |
 | K02 | `shim::step_aside` | Makes SQLite's own layer the default again; the copy stays on the list, unused |
-| K03 | `shim::open` | `xOpen`: asks the judgement, then calls SQLite's own `xOpen`, or refuses before a file is opened |
+| K03 | `shim::open` | `xOpen`: judges under `HELD.read()`, calls cached native `xOpen`, checks header, or refuses before a file is opened |
 | K04 | `shim::brings_a_key` | Asks SQLite whether a file's address names a key of its own |
-| K05 | `shim::is_plain` | Reads the first 16 bytes of an open file through SQLite's own `xRead` |
-| K06 | `hook::install` | Registers the auto-extension |
-| K07 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal out |
-| K08 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
+| K05 | `shim::read_header` | Reads the first 16 bytes of an open file through SQLite's own `xRead`, propagating real I/O errors |
+| K06 | `shim::watch` | Copies a native `sqlite3_io_methods` table once per VFS and installs thin `xWrite`/`xLock`/`xClose` shims on newly created closed handles |
+| K07 | `shim::write` | `xWrite`: delegates to native `xWrite`; invalidates empty-creation provenance on the first successful non-empty write |
+| K08 | `shim::lock` | `xLock`: discharges any unclaimed live open reservation (an `ATTACH` bypassing `on_open`) and delegates to native `xLock` |
+| K09 | `shim::close` | `xClose`: cleans up the handle watch and any unclaimed live open reservation, then delegates to native `xClose` |
+| K10 | `hook::install` | Registers the auto-extension |
+| K11 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal out |
+| K12 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
 
-A ninth allowance reads a layer's name in a test. The hook alone does not do: SQLite has made the
+Two test-only allowances in `shim.rs` read the default layer's name and exercise `read_header` with mock `sqlite3_io_methods`. The hook alone does not do: SQLite has made the
 file by the time it runs, so a refusal would leave an empty one behind.
 
 What the design does not cover, and what is done about it:
