@@ -21,6 +21,9 @@ use keeper_wire_api::client::{CallOptions, Client};
 use keeper_wire_api::{Code, Door};
 use serde_json::json;
 
+#[path = "shell_e2e/stop.rs"]
+mod stop;
+
 /// The `keeper` beside `keeperd`, when this run should drive it.
 fn keeper() -> Option<PathBuf> {
     if std::env::var("KEEPER_SHELL_E2E").as_deref() != Ok("1") {
@@ -124,6 +127,8 @@ impl Home {
 struct Running {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
+    /// Nobody reads what it says while this holds.
+    deaf: Arc<Mutex<()>>,
 }
 
 impl Running {
@@ -132,13 +137,16 @@ impl Running {
         let stderr = child.stderr.take().unwrap();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&lines);
+        let deaf = Arc::new(Mutex::new(()));
+        let hears = Arc::clone(&deaf);
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines() {
                 let Ok(line) = line else { return };
+                drop(hears.lock());
                 kept.lock().unwrap().push(line);
             }
         });
-        Self { child, lines }
+        Self { child, lines, deaf }
     }
 
     fn said(&self, text: &str) -> bool {

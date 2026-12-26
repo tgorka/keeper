@@ -61,3 +61,8 @@ matrix-sdk = { workspace = true }
 keeper-logfile = { path = "../keeper-logfile" }
 # epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
 url = { workspace = true }
+
+# `tests/shell_e2e/stop.rs`: a person's click on the window's close button, and whether the
+# question it leads to is on the screen.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"
