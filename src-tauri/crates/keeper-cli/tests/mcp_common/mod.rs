@@ -206,13 +206,13 @@ pub fn door_command(state: &Path, strace: Option<&Path>) -> Command {
     let exe = env!("CARGO_BIN_EXE_keeper-cli");
     let mut cmd = match strace {
         Some(log) => {
-            let mut cmd = Command::new("strace");
+            let mut cmd = crate::own_home::alone(Command::new("strace"));
             cmd.args(["-f", "-e", "trace=openat", "-o"])
                 .arg(log)
                 .arg(exe);
             cmd
         }
-        None => Command::new(exe),
+        None => crate::own_home::alone(Command::new(exe)),
     };
     cmd.args(["mcp", "--state"]).arg(state);
     cmd.env_remove("KEEPER_GRAPH_TOKEN");
@@ -392,16 +392,17 @@ impl Serve {
     }
 
     fn spawn(state: tempfile::TempDir, url: &str, args: &[&str], token: &str) -> Self {
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
-            .args(["--json", "serve", "--state"])
-            .arg(state.path())
-            .args(["--url", url, "--actor", "a1", "--client", "c1"])
-            .args(args)
-            .env("KEEPER_GRAPH_TOKEN", token)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn serve");
+        let child =
+            crate::own_home::alone(std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
+                .args(["--json", "serve", "--state"])
+                .arg(state.path())
+                .args(["--url", url, "--actor", "a1", "--client", "c1"])
+                .args(args)
+                .env("KEEPER_GRAPH_TOKEN", token)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn serve");
         let mut child = Reaped(child);
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
@@ -557,15 +558,16 @@ impl AppStart {
             .unwrap();
         }
         drop(conn);
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
-            .args(["--json", "debug", "app-start", "--data"])
-            .arg(data.path())
-            .args(["--database", "a", "--for-ms", "300000"])
-            .env_remove("KEEPER_WIRE_DEBUG_ON")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn app-start");
+        let child =
+            crate::own_home::alone(std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
+                .args(["--json", "debug", "app-start", "--data"])
+                .arg(data.path())
+                .args(["--database", "a", "--for-ms", "300000"])
+                .env_remove("KEEPER_WIRE_DEBUG_ON")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn app-start");
         let child = Reaped(child);
         let socket = data.path().join("wire/wire.sock");
         let deadline = std::time::Instant::now() + Duration::from_secs(15);

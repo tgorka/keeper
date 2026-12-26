@@ -228,7 +228,7 @@ impl Hq {
 
     /// `keeper-cli --json <module> <the domain's arguments> <rest>`.
     fn command(&self, module: &str, client: &str, rest: &[&str]) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = crate::own_home::alone(Command::new(BIN));
         command
             .arg(module)
             .arg("--state")
@@ -239,6 +239,7 @@ impl Hq {
             .arg(self.dir.path().join("token"))
             .args(rest)
             .env_clear()
+            .envs(crate::own_home::vars())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.dir.path())
             .stdin(Stdio::null());
@@ -1288,7 +1289,7 @@ fn a_call_that_cannot_be_meant_is_refused_before_the_server_is_asked() {
 #[test]
 fn the_commands_are_on_no_list_a_socket_or_an_agent_reads() {
     let dir = tempfile::tempdir().unwrap();
-    let mut command = Command::new(BIN);
+    let mut command = crate::own_home::alone(Command::new(BIN));
     command
         .args(["describe", "--json", "--state"])
         .arg(dir.path());

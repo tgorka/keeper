@@ -159,7 +159,7 @@ struct McpClient {
 
 impl McpClient {
     async fn start(state: &Path) -> Self {
-        let mut child = tokio::process::Command::new(BIN)
+        let mut child = crate::own_home::alone(tokio::process::Command::new(BIN))
             .args(["mcp", "--state"])
             .arg(state)
             .stdin(Stdio::piped())

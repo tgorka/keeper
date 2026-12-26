@@ -35,7 +35,7 @@ fn app_start_cmd(
     wait_ms: Option<u64>,
     for_ms: u64,
 ) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     cmd.args(["--json", "debug", "app-start", "--data"])
         .arg(data);
     for db in dbs {
