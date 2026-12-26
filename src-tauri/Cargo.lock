@@ -4316,6 +4316,7 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
+ "wry",
  "zbus",
 ]
 

@@ -40,6 +40,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { primeFirstFrame, releaseMediaElement } from "@/components/notes/editor/media-playback";
+import { giveMedia, type NotPlayed, whyNotPlayed } from "@/lib/playable-media";
 import { fileAssetUrl } from "@/lib/viewers/file-asset-url";
 import type { ViewerProps } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
@@ -80,8 +81,12 @@ export const MEDIA_NO_PROFILE_SENTENCE =
  * does not define that class, and a failure path that only exists in a browser
  * is a failure path nobody tests.
  */
-export function mediaErrorSentence(name: string, code: number | null): string {
+export function mediaErrorSentence(name: string, code: number | NotPlayed | null): string {
   switch (code) {
+    case "too-large":
+      return `${name} is too large to play inside keeper on this device. Another application can play it.`;
+    case "unread":
+      return `keeper could not read ${name}.`;
     case 1:
       return `Loading ${name} was aborted before it finished.`;
     case 2:
@@ -128,7 +133,7 @@ export function MediaViewer({ file, entry }: ViewerProps): React.ReactElement {
   }
 
   const onFailed = useCallback(
-    (code: number | null) => {
+    (code: number | NotPlayed | null) => {
       setReported((previous) => ({
         ...previous,
         failure: mediaErrorSentence(file.name, code),
@@ -282,7 +287,7 @@ function PlayerElement({
   src: string;
   name: string;
   video: boolean;
-  onFailed: (code: number | null) => void;
+  onFailed: (code: number | NotPlayed | null) => void;
   onMeasured: (width: number, height: number) => void;
 }) {
   // `HTMLMediaElement`, not `HTMLVideoElement`, because this component mounts
@@ -300,7 +305,7 @@ function PlayerElement({
     if (node === null) {
       return;
     }
-    const failed = () => onFailed(node.error?.code ?? null);
+    const failed = () => onFailed(whyNotPlayed(node) ?? node.error?.code ?? null);
     const measured = () => {
       if (node instanceof HTMLVideoElement) {
         onMeasured(node.videoWidth, node.videoHeight);
@@ -317,9 +322,10 @@ function PlayerElement({
       // request would be spent for nothing.
       primeFirstFrame(node);
     }
-    node.src = src;
+    const letGo = giveMedia(node, src);
 
     return () => {
+      letGo();
       node.removeEventListener("error", failed);
       node.removeEventListener("loadedmetadata", measured);
       // The panel is closing, or the target changed. Removing the node is not

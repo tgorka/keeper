@@ -18,6 +18,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useGivenMedia } from "@/hooks/use-given-media";
 import type { MediaVm } from "@/lib/ipc/client";
 import { useMediaShed } from "@/lib/stores/lifecycle";
 
@@ -82,6 +83,9 @@ function PreviewBody({ media }: { media: MediaVm }) {
   // force a large re-download (autoPlay restarts from 0). Desktop keeps the
   // store at "foreground", so `shed` is always false there.
   const shed = useMediaShed();
+  const sep = media.url.includes("?") ? "&" : "?";
+  const src = nonce === 0 ? media.url : `${media.url}${sep}retry=${nonce}`;
+  const given = useGivenMedia(src);
 
   if (errored) {
     return (
@@ -94,9 +98,6 @@ function PreviewBody({ media }: { media: MediaVm }) {
       </div>
     );
   }
-
-  const sep = media.url.includes("?") ? "&" : "?";
-  const src = nonce === 0 ? media.url : `${media.url}${sep}retry=${nonce}`;
 
   if (media.kind === "image") {
     return (
@@ -112,7 +113,7 @@ function PreviewBody({ media }: { media: MediaVm }) {
   if (media.kind === "video") {
     return (
       <video
-        src={src}
+        ref={given}
         controls
         autoPlay
         onError={onError}
@@ -129,7 +130,7 @@ function PreviewBody({ media }: { media: MediaVm }) {
       <span className="truncate font-medium text-sm">{media.filename}</span>
       {/* biome-ignore lint/a11y/useMediaCaption: user-sent audio clips carry no caption track. */}
       <audio
-        src={src}
+        ref={given}
         controls
         autoPlay
         onError={onError}
