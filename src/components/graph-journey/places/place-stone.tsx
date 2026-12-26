@@ -28,6 +28,7 @@ import {
   DRAWN_FACE,
   OF_A_CONVERSATION,
   ofAView,
+  roomAskWater,
   STONE_BAR_PX,
   type StoneNeeds,
   stoneRoom,
@@ -793,13 +794,31 @@ function widen(
   size: { width: number; height: number },
   needs: StoneNeeds,
 ): WritingLayout {
-  const { river, side, parent, house } = layout;
+  const { river, side, ask, parent, house } = layout;
   const room = stoneRoom(size, house.left + LIGHT_PX, needs);
   // An Inspector takes of the height too.
   const low = river.height * DRAWN_FACE.height < needs.height + STONE_BAR_PX;
   if (room === null || low) return layout;
   const { left, width, channel, bank } = room;
-  if (needs.bank === 0) return { ...layout, river: { ...river, left, width } };
+  if (needs.bank === 0) {
+    const water = roomAskWater(size.width, room);
+    if (water === null) {
+      return { ...layout, river: { ...river, left, width }, askBeside: false };
+    }
+    const askWidth = Math.min(310, water.width * 0.9);
+    return {
+      ...layout,
+      river: { ...river, left, width },
+      side: { ...side, left: water.left, width: water.width },
+      ask: {
+        left: water.left + (water.width - askWidth) / 2,
+        top: river.top + river.height - 64,
+        width: askWidth,
+        height: ask.height,
+      },
+      askBeside: true,
+    };
+  }
   const back = Math.min(255, left - 12);
   return {
     ...layout,

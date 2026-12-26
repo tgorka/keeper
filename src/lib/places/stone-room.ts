@@ -73,3 +73,17 @@ export function stoneRoom(
   }
   return sizeFor(needs.width);
 }
+
+/**
+ * The free water right of a room's rock where the folded Ask bar and unfolded conversation stand
+ * beside the room (capped at 418 px), or `null` when less than `OF_A_CONVERSATION.bank` (210 px)
+ * remains between channels.
+ */
+export function roomAskWater(
+  width: number,
+  room: StoneRoom,
+): { left: number; width: number } | null {
+  const left = room.left + room.width + room.channel;
+  const available = Math.min(418, width - left - room.channel);
+  return available < OF_A_CONVERSATION.bank ? null : { left, width: available };
+}
