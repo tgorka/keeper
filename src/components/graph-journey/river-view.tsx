@@ -2532,27 +2532,32 @@ export default function RiverView({
     mapRef.current?.querySelector<HTMLElement>(placeRowOf(through))?.focus({ preventScroll: true });
     openViewer(state.hit.node, state.hit.path, undefined, through);
   };
-  /** To a feature: the folder it lives in when that is one stone here, else its own stone. */
+  /** To a feature: the folder it lives in when that is one stone here, else its own stone. Whether it went. */
   const goPlace = async (
     id: string,
     { onlyFresh = false, own = false, through = null as string | null } = {},
-  ) => {
+  ): Promise<boolean> => {
     const place = places.byId.get(id);
-    if (place === undefined) return;
+    if (place === undefined) return false;
     const asked = walk.press();
     const folder = own || onlyFresh ? null : await places.folderOf(place);
-    if (asked !== walk.ticket()) return;
-    if (folder !== null) goNode(folder.hit, through);
-    else {
-      if (FEATURE_STONE.get() === null) {
-        const here = await came(FEATURE_STONE, setRefusal);
-        if (!here || asked !== walk.ticket()) return;
-      }
-      file.leave(() => {
+    if (asked !== walk.ticket()) return false;
+    if (folder !== null) {
+      goNode(folder.hit, through);
+      return true;
+    }
+    if (FEATURE_STONE.get() === null) {
+      const here = await came(FEATURE_STONE, setRefusal);
+      if (!here || asked !== walk.ticket()) return false;
+    }
+    return new Promise((went) => {
+      const go = () => {
         setInspectorOpen(false);
         walk.standAt(id, onlyFresh, through);
-      });
-    }
+        went(true);
+      };
+      file.leave(go, () => went(false));
+    });
   };
   useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
