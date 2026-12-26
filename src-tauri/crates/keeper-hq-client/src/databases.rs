@@ -295,6 +295,18 @@ pub struct StaleWaiting {
     pub actor_id: String,
 }
 
+/// Durable per-server set of `(database, actor_id)` pairs with pending
+/// departure cleanup (`hq/servers/<server>/waiting-stale.json`). Kept
+/// independent of `authorization.json` so `Authorization::forget` on failed
+/// narrowing/removal NEVER erases cleanup markers and failed `authorization.json`
+/// writes NEVER drop pending departure markers (INV-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingStale {
+    #[serde(default)]
+    pub entries: Vec<StaleWaiting>,
+}
+
 /// What the server last said about this device: whether it was removed,
 /// which databases its token opens, and the repositories the cut-over ones
 /// replaced. Nothing secret.
@@ -316,13 +328,6 @@ pub struct Authorization {
     /// `delegated_keys` of each entry that names any.
     #[serde(default)]
     pub delegated: BTreeMap<String, Vec<String>>,
-    /// Actor-scoped `(database, actor_id)` pairs whose `settings_waiting`
-    /// directory is pending departure cleanup (written with the departure
-    /// authorization BEFORE replica retirement and cleared only once guarded
-    /// cleanup succeeds): kept unopened across restarts and drained before
-    /// that actor reopens or re-authorizes `database` (INV-2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waiting_stale: Vec<StaleWaiting>,
 }
 
 /// Put on the disk what was renamed or removed in `server`'s directory.
@@ -340,6 +345,77 @@ fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("authorization.json")
 }
 
+fn waiting_stale_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    server_dir(data_dir, server).join("waiting-stale.json")
+}
+
+impl WaitingStale {
+    /// Whether `(database, actor_id)` still has stale departure waiting
+    /// settings that must be drained before opening or publishing (INV-2).
+    #[must_use]
+    pub fn is_stale(&self, database: &str, actor_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.database == database && entry.actor_id == actor_id)
+    }
+
+    /// Record `(database, actor_id)` as needing stale waiting-settings cleanup.
+    /// Returns `true` if newly added.
+    pub fn mark(&mut self, database: &str, actor_id: &str) -> bool {
+        if self.is_stale(database, actor_id) {
+            return false;
+        }
+        self.entries.push(StaleWaiting {
+            database: database.to_owned(),
+            actor_id: actor_id.to_owned(),
+        });
+        self.entries.sort();
+        true
+    }
+
+    /// Clear `(database, actor_id)` once its waiting directory has been drained
+    /// cleanly. Returns `true` if removed.
+    pub fn clear(&mut self, database: &str, actor_id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !(entry.database == database && entry.actor_id == actor_id));
+        self.entries.len() != before
+    }
+
+    /// Load `waiting-stale.json` for `server`. Absent file is `Ok(default)`;
+    /// unreadable or corrupt JSON fails closed (`Err`) so stale markers are
+    /// never silently dropped.
+    pub fn load(data_dir: &Path, server: &ServerUrl) -> std::io::Result<WaitingStale> {
+        let path = waiting_stale_file(data_dir, server);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(WaitingStale::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Persist `waiting-stale.json` atomically. Never removes an existing
+    /// file on failure.
+    pub fn save(&self, data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let path = waiting_stale_file(data_dir, server);
+        std::fs::create_dir_all(server_dir(data_dir, server))?;
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        let staged = path.with_extension("json.new");
+        let written = std::fs::File::create(&staged)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| std::fs::rename(&staged, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written?;
+        sync_server_dir(data_dir, server)
+    }
+}
+
 impl Authorization {
     /// What a successful answer said: `open` are the databases it names.
     pub fn listed(
@@ -354,40 +430,7 @@ impl Authorization {
                 .iter()
                 .filter_map(|entry| Some((entry.name.clone(), entry.delegated_keys.clone()?)))
                 .collect(),
-            waiting_stale: Vec::new(),
         }
-    }
-
-    /// Whether `(database, actor_id)` still has stale departure waiting
-    /// settings that must be drained before opening or publishing (INV-2).
-    #[must_use]
-    pub fn is_waiting_stale(&self, database: &str, actor_id: &str) -> bool {
-        self.waiting_stale
-            .iter()
-            .any(|entry| entry.database == database && entry.actor_id == actor_id)
-    }
-
-    /// Record `(database, actor_id)` as needing stale waiting-settings cleanup.
-    /// Returns `true` if newly added.
-    pub fn mark_waiting_stale(&mut self, database: &str, actor_id: &str) -> bool {
-        if self.is_waiting_stale(database, actor_id) {
-            return false;
-        }
-        self.waiting_stale.push(StaleWaiting {
-            database: database.to_owned(),
-            actor_id: actor_id.to_owned(),
-        });
-        self.waiting_stale.sort();
-        true
-    }
-
-    /// Clear `(database, actor_id)` from `waiting_stale` once its waiting
-    /// directory has been drained cleanly. Returns `true` if removed.
-    pub fn clear_waiting_stale(&mut self, database: &str, actor_id: &str) -> bool {
-        let before = self.waiting_stale.len();
-        self.waiting_stale
-            .retain(|entry| !(entry.database == database && entry.actor_id == actor_id));
-        self.waiting_stale.len() != before
     }
 
     /// The repositories the cut-over domains among `entries` replaced:
@@ -607,10 +650,6 @@ mod tests {
             open: vec!["alpha".to_owned()],
             replaced: vec!["github.com/org/drive".to_owned()],
             delegated: BTreeMap::from([("alpha".to_owned(), vec!["drive/card.toml".to_owned()])]),
-            waiting_stale: vec![StaleWaiting {
-                database: "beta".to_owned(),
-                actor_id: "ana".to_owned(),
-            }],
         };
         said.save(dir.path(), &a).expect("saves");
         assert_eq!(Authorization::load(dir.path(), &a), said);
@@ -618,6 +657,21 @@ mod tests {
         assert_eq!(
             Authorization::load(dir.path(), &a),
             Authorization::default()
+        );
+
+        assert_eq!(
+            WaitingStale::load(dir.path(), &a).expect("absent ok"),
+            WaitingStale::default()
+        );
+        let mut stale = WaitingStale::default();
+        assert!(stale.mark("beta", "ana"));
+        assert!(!stale.mark("beta", "ana"));
+        stale.save(dir.path(), &a).expect("save waiting_stale");
+        assert_eq!(WaitingStale::load(dir.path(), &a).expect("loads"), stale);
+        std::fs::write(waiting_stale_file(dir.path(), &a), b"{not json").expect("corrupt");
+        assert!(
+            WaitingStale::load(dir.path(), &a).is_err(),
+            "corrupt waiting-stale.json must fail closed"
         );
     }
 }

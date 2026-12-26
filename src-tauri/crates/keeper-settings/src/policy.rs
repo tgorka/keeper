@@ -952,8 +952,13 @@ pub fn redact_key(key: &str, mode: RedactionMode) -> String {
                     return "offer:<redacted>".to_owned();
                 }
             }
-        } else if has_secret {
-            return "<redacted-secret-key>".to_owned();
+        } else {
+            if has_secret {
+                return "<redacted-secret-key>".to_owned();
+            }
+            if mode == RedactionMode::Strict {
+                return "offer:<redacted>".to_owned();
+            }
         }
     }
     if let Some(rest) = key.strip_prefix("roles:drive:") {
@@ -962,6 +967,13 @@ pub fn redact_key(key: &str, mode: RedactionMode) -> String {
         }
         if mode == RedactionMode::Strict {
             return "roles:drive:<redacted>".to_owned();
+        }
+    } else if key.starts_with("roles:") {
+        if has_secret {
+            return "<redacted-secret-key>".to_owned();
+        }
+        if mode == RedactionMode::Strict {
+            return "roles:<redacted>".to_owned();
         }
     }
     for prefix in [
@@ -2044,6 +2056,14 @@ mod tests {
                 r#"{"url":"https://secretless.example.test"}"#,
             ),
             person_record(
+                "offer:/Users/alice/SingleColonVault",
+                r#"{"url":"https://singlecolon.example.test"}"#,
+            ),
+            person_record(
+                "offer:sk-ant-5555555555abcdefghijklmnop",
+                r#"{"url":"https://singlecolonsecret.example.test"}"#,
+            ),
+            person_record(
                 "drives.retired",
                 r#"[{"drive":"private-vault","device":"01JDEV999","remote":"/Users/alice/PrivateVault"}]"#,
             ),
@@ -2053,6 +2073,10 @@ mod tests {
         for mode in [RedactionMode::Strict, RedactionMode::OwnerScreen] {
             assert_eq!(
                 redact_key("offer:sk-ant-9876543210abcdefghijklmnop:foo", mode),
+                "<redacted-secret-key>"
+            );
+            assert_eq!(
+                redact_key("offer:sk-ant-5555555555abcdefghijklmnop", mode),
                 "<redacted-secret-key>"
             );
             assert_eq!(
@@ -2069,6 +2093,7 @@ mod tests {
                 "topsecretpass",
                 "sk-ant-1234567890",
                 "sk-ant-9876543210",
+                "sk-ant-5555555555",
                 "ghp_1234567890123456",
                 "\x1b[31m",
             ] {
@@ -2082,11 +2107,16 @@ mod tests {
                     redact_key("offer:weirdkind:https://secretless.example.test/ref", mode),
                     "offer:<redacted>"
                 );
+                assert_eq!(
+                    redact_key("offer:/Users/alice/SingleColonVault", mode),
+                    "offer:<redacted>"
+                );
                 for strict_hidden in [
                     "@alice:matrix.example.test",
                     "files.example.test",
                     "matrix.example.test",
                     "secretless.example.test",
+                    "SingleColonVault",
                     "weirdkind",
                     "private-vault",
                     "01JDEV999",

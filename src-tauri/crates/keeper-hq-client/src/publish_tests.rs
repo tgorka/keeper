@@ -1250,20 +1250,21 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         );
         hq.shutdown().await;
 
-        // 14. Blocker 1 (crash during departure before replica retirement):
-        //     `authorization.json` persisted with `waiting_stale` during the
-        //     first write (before `domains.left` or `drop_waiting_settings`),
-        //     followed by restart and rejoin, drains the stale waiting doc
-        //     before opening and NEVER publishes it.
+        // 14. Crash during departure before replica retirement:
+        //     `waiting-stale.json` persisted BEFORE replica retirement (no
+        //     `domains.left` yet), followed by restart and rejoin, drains the
+        //     stale waiting doc before opening and NEVER publishes it.
         let world = World::new();
         let server = Server::of(&["own", "crew", "makidrive"]);
         world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
-        let mut crashed_auth =
-            Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew);
-        crashed_auth.mark_waiting_stale("crew", "ana");
-        crashed_auth
+        Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew)
             .save(&world.data_dir(), &address)
             .expect("simulate pre-retirement authorization write");
+        let mut crashed_stale = databases::WaitingStale::default();
+        crashed_stale.mark("crew", "ana");
+        crashed_stale
+            .save(&world.data_dir(), &address)
+            .expect("simulate pre-retirement waiting-stale write");
         let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
         std::fs::create_dir_all(&crew_waiting).expect("mkdir crew waiting");
         let stale_card = crew_waiting.join("drive-card.toml.json");
@@ -1272,7 +1273,6 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             br#"{"key":"drive/card.toml","text":"version = 1\nname = \"stale\"\n","base_version":0}"#,
         )
         .expect("seed pre-crash waiting doc");
-        // Offline restart keeps `crew` unopened because of `waiting_stale`.
         server.online.store(false, Ordering::SeqCst);
         let hq = device(&world, &server, None).await;
         assert!(
@@ -1281,9 +1281,8 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
                 .databases
                 .iter()
                 .any(|db| db.name == "crew"),
-            "crash-recovery restart must not open crew while waiting_stale is set"
+            "crash-recovery restart must not open crew while waiting-stale.json marks it"
         );
-        // Server re-lists `crew`: stale doc is drained BEFORE opening and never published.
         server.online.store(true, Ordering::SeqCst);
         hq.apply_discovery(generation(&hq), Ok(described(&hers())))
             .await
@@ -1302,19 +1301,22 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "crashed departure waiting doc must NEVER auto-publish on rejoin (INV-2)"
         );
         assert!(
-            Authorization::load(&world.data_dir(), &address)
-                .waiting_stale
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .entries
                 .is_empty(),
-            "waiting_stale cleared once drained and persisted"
+            "waiting-stale.json cleared once drained and persisted"
         );
         hq.shutdown().await;
 
-        // 15. Blocker 2 (failed rejoin persistence):
-        //     (a) When `domains.json` fails to persist on rejoin, a subsequent
-        //         legitimate offline Save survives restart and publishes.
-        //     (b) When `authorization.json` fails to persist after clearing
-        //         `waiting_stale`, the domain stays deferred until persistence
-        //         succeeds so no new Save can be wiped by an older on-disk marker.
+        // 15. Failed rejoin persistence (Blocker 2):
+        //     (b) When `waiting-stale.json.new` is blocked on rejoin, `crew`
+        //         stays deferred across MULTIPLE discoveries (never cleared in
+        //         memory while disk write fails, never picked up by Step C
+        //         omitted-domain cleanup).
+        //     (a) Once `waiting-stale.json.new` is unblocked and `domains.json.new`
+        //         is blocked, `crew` opens, a new legitimate offline Save
+        //         survives restart (despite obsolete `domains.left`) and publishes.
         let world = World::new();
         let server = Server::of(&["own", "crew", "makidrive"]);
         world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
@@ -1337,31 +1339,30 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
             .expect("restore 0600");
 
-        // (b) Block `authorization.json.new` on rejoin: `crew` stays deferred!
-        let auth_staged =
-            databases::server_dir(&world.data_dir(), &address).join("authorization.json.new");
-        std::fs::create_dir(&auth_staged).expect("block authorization.json.new");
-        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
-            .await
-            .expect("rejoin with blocked authorization.json.new");
-        assert!(
-            !hq.status()
-                .borrow()
-                .databases
-                .iter()
-                .any(|db| db.name == "crew"),
-            "crew must stay deferred when cleared waiting_stale could not persist to authorization.json"
-        );
-        assert!(
-            Authorization::load(&world.data_dir(), &address).is_waiting_stale("crew", "ana"),
-            "on-disk authorization.json still holds waiting_stale until persist succeeds"
-        );
-        std::fs::remove_dir(&auth_staged).expect("unblock authorization.json.new");
+        let stale_staged =
+            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+        std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
+        for attempt in 1..=2 {
+            hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+                .await
+                .expect("rejoin with blocked waiting-stale.json.new");
+            assert!(
+                !hq.status()
+                    .borrow()
+                    .databases
+                    .iter()
+                    .any(|db| db.name == "crew"),
+                "attempt {attempt}: crew must stay deferred while waiting-stale.json cannot persist"
+            );
+            assert!(
+                databases::WaitingStale::load(&world.data_dir(), &address)
+                    .expect("loads")
+                    .is_stale("crew", "ana"),
+                "attempt {attempt}: on-disk waiting-stale.json keeps marker until persist succeeds"
+            );
+        }
+        std::fs::remove_dir(&stale_staged).expect("unblock waiting-stale.json.new");
 
-        // (a) Now block `domains.json.new` on rejoin: `authorization.json` persists
-        //     cleanly, `crew` opens, user makes a legitimate new offline Save,
-        //     restarts (with obsolete `domains.left` still on disk!), and the new
-        //     Save MUST survive and publish!
         let domains_staged =
             databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
         std::fs::create_dir(&domains_staged).expect("block domains.json.new");
@@ -1390,9 +1391,9 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         .await;
         restarted.shutdown().await;
 
-        // 16. Blocker 3 (actor-scoped `waiting_stale`): re-pairing the same
-        //     server as `bob` MUST NOT drain `bob`'s legitimate waiting doc nor
-        //     clear `ana`'s pending `waiting_stale` marker.
+        // 16. Actor-scoped `waiting-stale.json`: re-pairing the same server as
+        //     `bob` MUST NOT drain `bob`'s legitimate waiting doc nor clear
+        //     `ana`'s pending marker.
         let world = World::new();
         let server = Server::of(&["own", "crew", "makidrive"]);
         world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
@@ -1421,7 +1422,6 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         )
         .expect("seed bob legitimate waiting doc");
 
-        // Re-pair same server as `bob`: `bob`'s card stays, `ana`'s marker stays!
         let mut bob_auth = Authorization::listed(
             vec!["own".into(), "crew".into(), "makidrive".into()],
             &hers(),
@@ -1436,14 +1436,15 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "bob's own crew authorization must not be deferred by ana's stale marker"
         );
         assert!(
-            bob_auth.is_waiting_stale("crew", "ana"),
-            "ana's pending waiting_stale marker must survive bob's re-pairing"
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "ana's pending waiting-stale marker must survive bob's re-pairing"
         );
         bob_auth
             .save(&world.data_dir(), &address)
             .expect("save bob auth");
 
-        // Later re-pairing as `ana` still enforces `ana`'s marker!
         let mut ana_auth = Authorization::listed(
             vec!["own".into(), "crew".into(), "makidrive".into()],
             &hers(),
@@ -1467,9 +1468,157 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "draining ana's stale card must not touch bob's waiting doc"
         );
         assert!(
-            !ana_auth.is_waiting_stale("crew", "ana"),
+            !databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
             "ana's marker cleared after drain"
         );
         hq.shutdown().await;
+
+        // 17. Blocker 1 (failed 401 removal with `waiting-stale.json` present):
+        //     `keep()` MUST still call `Authorization::forget` so an offline
+        //     restart cannot see obsolete `removed = false` authorization and
+        //     grant `domain_here`, while `waiting-stale.json` stays intact!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let mut other_stale = databases::WaitingStale::default();
+        other_stale.mark("crew", "bob");
+        other_stale
+            .save(&world.data_dir(), &address)
+            .expect("seed another actor's waiting-stale marker");
+        let hq = device(&world, &server, Some(hers())).await;
+        until("own links", || linked(&hq, "own")).await;
+        let auth_staged =
+            databases::server_dir(&world.data_dir(), &address).join("authorization.json.new");
+        std::fs::create_dir(&auth_staged).expect("block authorization.json.new");
+        hq.apply_discovery(generation(&hq), Err(RouteError::Unauthorized))
+            .await
+            .expect("401 with blocked authorization.json.new");
+        assert!(
+            !databases::server_dir(&world.data_dir(), &address)
+                .join("authorization.json")
+                .exists(),
+            "failed 401 persistence MUST still delete obsolete authorization.json"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "bob"),
+            "Authorization::forget must never erase waiting-stale.json"
+        );
+        hq.shutdown().await;
+        std::fs::remove_dir(&auth_staged).expect("unblock");
+        server.online.store(false, Ordering::SeqCst);
+        let restarted = device(&world, &server, None).await;
+        assert!(
+            restarted.domain_here("own").is_none(),
+            "offline restart after failed 401 must not permit domain_here from obsolete authorization"
+        );
+        restarted.shutdown().await;
+
+        // 18. Blocker 3 (failed `authorization.json` write on initial departure
+        //     + failed waiting cleanup + crash): `waiting-stale.json` is
+        //     independent of `authorization.json`, so the stale marker survives
+        //     and blocks auto-publish on rejoin!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("published")
+                .state,
+            State::Waiting
+        );
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let auth_staged =
+            databases::server_dir(&world.data_dir(), &address).join("authorization.json.new");
+        std::fs::create_dir(&auth_staged).expect("block authorization.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with authorization.json.new blocked");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "waiting-stale.json must persist even when authorization.json write fails"
+        );
+        hq.shutdown().await;
+        std::fs::remove_dir(&auth_staged).expect("unblock");
+        std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        lock(&server.open)["crew"].set_online(true);
+        let restarted = device(&world, &server, Some(hers())).await;
+        until("crew links cleanly", || linked(&restarted, "crew")).await;
+        assert!(!waiting_file.exists(), "stale waiting file drained");
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting doc must NEVER publish after failed initial authorization write (INV-2)"
+        );
+        restarted.shutdown().await;
+
+        // 19. Blocker 4 (crash recovery when discovery STILL omits the domain):
+        //     `waiting-stale.json` marks `crew`, replica still sits on disk
+        //     without `domains.left`. Discovery omitting `crew` cleans waiting
+        //     settings, records `domains.left` (`kept = true`), clears
+        //     `waiting-stale.json`, and a subsequent offline restart keeps
+        //     `crew`'s retained replica closed!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew)
+            .save(&world.data_dir(), &address)
+            .expect("save auth");
+        let mut crashed_stale = databases::WaitingStale::default();
+        crashed_stale.mark("crew", "ana");
+        crashed_stale
+            .save(&world.data_dir(), &address)
+            .expect("save crashed waiting-stale");
+        let crew_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        std::fs::create_dir_all(&crew_waiting).expect("mkdir crew waiting");
+        let stale_card = crew_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &stale_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed stale card");
+        let hq = device(&world, &server, Some(without_crew.clone())).await;
+        until("own links", || linked(&hq, "own")).await;
+        assert!(
+            !stale_card.exists(),
+            "crashed-departure waiting doc cleaned when discovery still omits crew"
+        );
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "crashed-departure retained replica must be recorded in domains.left"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .entries
+                .is_empty(),
+            "waiting-stale.json cleared once waiting doc cleaned and domains.left saved"
+        );
+        hq.shutdown().await;
+        // Subsequent offline restart MUST keep the retained replica closed!
+        server.online.store(false, Ordering::SeqCst);
+        let offline = device(&world, &server, None).await;
+        assert!(
+            !offline
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "offline restart after crashed-departure recovery must not reopen crew"
+        );
+        offline.shutdown().await;
     }
 }

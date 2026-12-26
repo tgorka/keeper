@@ -279,7 +279,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         | "decisions.json"
         | "choices.json"
         | "focus-withheld.json" => format!("hq/{name}"),
-        "authorization.json" | "domains.json" => format!("hq/servers/*/{name}"),
+        "authorization.json" | "domains.json" | "waiting-stale.json" => {
+            format!("hq/servers/*/{name}")
+        }
         "*.graph-queue" if file == "keeper-graph/src/ui/mod.rs" => {
             "hq/servers/*/*.graph-queue".into()
         }
@@ -421,7 +423,7 @@ fn computed(found: &mut Patterns) {
     }
     for path in [
         "hq/last-server.json", "hq/drive-settings.json", "hq/drive-ticks-seen.json",
-        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/window.current",
+        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "hq/servers/*/waiting-stale.json", "companion/window.current",
         "companion/window.json", "companion/told",
     ] {
         found.insert(format!("{path}.new"));
