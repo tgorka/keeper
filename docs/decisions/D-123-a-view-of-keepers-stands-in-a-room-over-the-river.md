@@ -33,6 +33,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
   not measured yet.
 - **Alt 1 to 5 are the flags in a view too.** On Linux they win there over keeper's view chords, as they do on the map.
+- **Ask stays beside the stone where free water fits.** When `roomAskWater` finds at least `OF_A_CONVERSATION.bank` (210 px) of free water
+  between channels to the right of a room's rock (capped at 418 px), the folded Ask bar and unfolded conversation stand there
+  (`data-room-ask`), clearing the room's drawn face by at least 6 px (`about` is `null` while a room stands so hidden map nodes never
+  leak into it, and Escape inside the conversation folds only the conversation back to the Ask bar). When less than 210 px remains (e.g.
+  narrow windows or wide 900 px rooms) or in full screen, the Ask bar and panel unmount without clearing the stored open preference
+  (quieting any active dictation so returning never auto-restarts the microphone), `Alt+\` / `⌘\` is silenced, and **Options → Ask**
+  leaves the room through its leave guard and unfolds the conversation on the map. When focus is inside a `FileWorkspace` with a docked
+  aside (`[data-has-aside]`), `Alt+\` / `⌘\` yields to that file's aside while still folding the map conversation when focused outside it.
 - **Without a River** (hidden, failed, a phone) a view is drawn as it always was. One that fails under a view takes only itself down.
 - **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
@@ -40,5 +48,4 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes and Graph (all desktop views besides Settings, Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere). Open:
-  Settings on stone/room, Keeperbook/Companion migrations, a room as a step of Back and Forward, the room's bar with a view's own search,
-  keeping the conversation bar beside the stone where it fits.
+  Settings on stone/room, Keeperbook/Companion migrations, a room as a step of Back and Forward, the room's bar with a view's own search.
