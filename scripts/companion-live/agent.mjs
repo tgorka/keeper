@@ -2,7 +2,8 @@
 // A stand-in for a provider's agent in the companion window's live test: speaks
 // ACP on standard input and output, contacts no model and no network, and says
 // back what it was told after `SAY:`, goes on saying something for as many seconds
-// as `STREAM:` names, or asks the person for leave as many seconds after `ASK:`.
+// as `STREAM:` names, asks the person for leave as many seconds after `ASK:`, or a
+// question after `QUESTION:`.
 import readline from "node:readline";
 
 const send = (message) =>
@@ -36,6 +37,22 @@ const ask = async (id, sessionId, seconds) => {
   });
   const answer = await new Promise((resolve) => waiting.set(mine, resolve));
   say(sessionId, `The person said: ${answer?.outcome?.optionId ?? "nothing"}.`);
+  send({ id, result: { stopReason: "end_turn" } });
+};
+const question = async (id, sessionId, seconds) => {
+  await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  asked += 1;
+  const mine = `ask-${asked}`;
+  const colour = { type: "string", title: "Colour", enum: ["green", "white"] };
+  const requestedSchema = { type: "object", properties: { colour }, required: ["colour"] };
+  const message = "Which colour for the north side?";
+  send({
+    id: mine,
+    method: "elicitation/create",
+    params: { sessionId, mode: "form", message, requestedSchema },
+  });
+  const answer = await new Promise((resolve) => waiting.set(mine, resolve));
+  say(sessionId, `The person said: ${answer?.content?.colour ?? "nothing"}.`);
   send({ id, result: { stopReason: "end_turn" } });
 };
 const stream = async (id, sessionId, seconds) => {
@@ -73,6 +90,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const patience = /ASK:\s*(\d+)/.exec(told)?.[1];
     if (patience !== undefined) {
       void ask(id, params.sessionId, Number(patience));
+      return;
+    }
+    const thinks = /QUESTION:\s*(\d+)/.exec(told)?.[1];
+    if (thinks !== undefined) {
+      void question(id, params.sessionId, Number(thinks));
       return;
     }
     const text = /SAY:\s*([\s\S]*?)\s*<\/user_request>/.exec(told)?.[1] ?? "Nothing to say.";

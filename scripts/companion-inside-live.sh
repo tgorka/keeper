@@ -35,11 +35,11 @@
 # thrown away: it holds pairing codes.
 #
 # Needs: Xvfb, openbox, xdotool, xclip, ImageMagick, node, python3 with
-# PyGObject and GTK 3 (what a file is dragged from).
+# PyGObject and GTK 3 (what a file is dragged from), dbus-daemon.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for tool in Xvfb openbox xdotool xclip import convert node python3; do
+for tool in Xvfb openbox xdotool xclip import convert node python3 dbus-daemon; do
   command -v "$tool" >/dev/null || { echo "$tool is not installed" >&2; exit 2; }
 done
 exec python3 "$here/companion-live/inside.py" "$@"
