@@ -1,10 +1,11 @@
 //! The page in a real web view, in a window of the test's: what it hears and may
 //! ask for once the window around it is hidden, and what a frame in it may.
 //!
-//! Ignored: they need a display and a debug build's microphone.
+//! Ignored: they need an X display with a window manager, xdotool and a debug
+//! build's microphone.
 //!
-//!   KEEPER_TEST_MICROPHONE=1 xvfb-run cargo nextest run -p keeper-companion-host \
-//!     --run-ignored only -E 'test(view::tests)'
+//!   KEEPER_TEST_MICROPHONE=1 xvfb-run sh -c 'openbox & cargo nextest run \
+//!     -p keeper-companion-host --run-ignored only -j 1 -E "test(view::tests)"'
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
@@ -157,6 +158,28 @@ impl Desk {
         text.unwrap_or_default()
     }
 
+    /// The person presses beside the frame, the page does `act`, and `then`.
+    fn presses(&self, act: &str, then: impl Fn()) {
+        self.page(&format!(
+            "window.did = window.pressed = undefined; addEventListener('click', () => {{ window.pressed = true; {act} }}, {{ once: true }}); 1"
+        ));
+        self.window.present();
+        let at = self.window.window().expect("on the display").origin();
+        let scale = self.window.scale_factor();
+        let [x, y] = [at.1 + 450, at.2 + 300].map(|at| (at * scale).to_string());
+        let pressed = std::process::Command::new("xdotool")
+            .args(["mousemove", &x, &y, "click", "1"])
+            .status();
+        assert!(pressed.expect("xdotool").success());
+        pass(Duration::from_millis(200));
+        then();
+        // A question to the page takes the person's gesture away from it (measured).
+        pass(Duration::from_secs(1));
+        until("the page is pressed", Duration::from_secs(5), || {
+            self.page("String(window.pressed)") == "true"
+        });
+    }
+
     fn listens(&self) {
         self.page(
             "navigator.mediaDevices.getUserMedia({ audio: true })\
@@ -238,8 +261,149 @@ fn the_person_is_told_one_thing_at_a_time_and_only_there() {
         let dialog = held.dialogs.borrow()[0].clone();
         dialog.response(gtk::ResponseType::Close);
         until("it went", Duration::from_secs(5), || shown() == 0);
+        pass(Duration::from_millis(200));
+        assert_eq!(shown(), 0, "the same is not told again");
+        // Something else that went wrong meanwhile is told after it.
         held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
+        held.tell_person(paste::TOO_BIG_TITLE, paste::TOO_BIG_TEXT);
+        held.tell_person(paste::TOO_BIG_TITLE, paste::TOO_BIG_TEXT);
         assert_eq!(shown(), 1, "the next one");
+        let title = || {
+            let dialogs = held.dialogs.borrow();
+            dialogs.first().and_then(|dialog| dialog.title())
+        };
+        assert_eq!(title().as_deref(), Some(saves::FAILED_TITLE));
+        let dialog = held.dialogs.borrow()[0].clone();
+        dialog.response(gtk::ResponseType::Close);
+        until("the other one", Duration::from_secs(5), || {
+            title().as_deref() == Some(paste::TOO_BIG_TITLE)
+        });
+        assert_eq!(shown(), 1);
+    });
+}
+
+/// How many windows there are, a chooser among them.
+fn windows_there() -> usize {
+    gtk::Window::list_toplevels()
+        .iter()
+        .filter(|one| one.is_visible())
+        .count()
+}
+
+/// A press in the page asked for a file, and the page is hidden before the
+/// chooser comes: none does. In sight one comes. (The one for colours has the
+/// same rule; WebKitGTK 2.54 opens none for a script that presses for it.)
+#[test]
+#[ignore = "needs a display and xdotool"]
+fn a_hidden_page_opens_no_chooser() {
+    on_gtk(|| {
+        let desk = Desk::new();
+        desk.view.stands(Stands::Inside);
+        let before = windows_there();
+        let asks = "setTimeout(() => { const i = document.createElement('input'); \
+             i.type = 'file'; i.click(); window.did = 'yes'; }, 500)";
+        desk.presses(asks, || desk.view.stands(Stands::Hidden));
+        assert_eq!(desk.page("window.did"), "yes");
+        assert_eq!(windows_there(), before, "nobody sees who asks");
+        desk.view.stands(Stands::Inside);
+        desk.presses(asks, || {});
+        until("a chooser", Duration::from_secs(5), || {
+            windows_there() > before
+        });
+        for one in gtk::Window::list_toplevels() {
+            if let Some(chooser) = one.downcast_ref::<gtk::Dialog>() {
+                chooser.response(gtk::ResponseType::Cancel);
+            }
+        }
+        until("it went", Duration::from_secs(5), || {
+            windows_there() == before
+        });
+    });
+}
+
+/// The page asks for full screen and leaves it: keeper's window, which is in full
+/// screen or is not, stays as it is.
+#[test]
+#[ignore = "needs a display, a window manager and xdotool"]
+fn a_page_inside_changes_nothing_of_keepers_full_screen() {
+    on_gtk(|| {
+        let desk = Desk::new();
+        desk.view.stands(Stands::Inside);
+        let full = || {
+            let window = desk.window.window().expect("on the display");
+            window.state().contains(gdk::WindowState::FULLSCREEN)
+        };
+        let enters = || {
+            desk.presses("document.documentElement.requestFullscreen()", || {});
+            // It believes that it is: refused, WebKit tells it so all the same.
+            assert_eq!(desk.page("String(!!document.fullscreenElement)"), "true");
+        };
+        let leaves = || {
+            desk.page("document.exitFullscreen(); 1");
+            pass(Duration::from_secs(1));
+            assert_eq!(desk.page("String(!!document.fullscreenElement)"), "false");
+        };
+        enters();
+        assert!(!full(), "it takes no window along");
+        leaves();
+        desk.window.fullscreen();
+        until("full screen", Duration::from_secs(5), full);
+        enters();
+        leaves();
+        assert!(full(), "nor out of it");
+    });
+}
+
+/// keeper's window is minimised: what listened hears nothing until it is back.
+#[test]
+#[ignore = "needs a display, a window manager and KEEPER_TEST_MICROPHONE"]
+fn a_page_in_a_minimised_window_hears_nothing() {
+    on_gtk(|| {
+        let desk = Desk::new();
+        desk.view.stands(Stands::Inside);
+        // As whoever holds the view does (`inside_linux.rs`, `window_changed`).
+        let held = Rc::downgrade(&desk.view.held);
+        desk.window.connect_window_state_event(move |_, _| {
+            if let Some(held) = held.upgrade() {
+                held.looks();
+            }
+            Propagation::Proceed
+        });
+        desk.listens();
+        desk.is(MediaCaptureState::Active);
+        desk.window.iconify();
+        desk.is(MediaCaptureState::Muted);
+        assert!(!desk.view.held.seen());
+        desk.window.deiconify();
+        desk.is(MediaCaptureState::Active);
+    });
+}
+
+/// The person says yes to the microphone after the page was hidden: it is not
+/// given to a page nobody sees, and is the next time it asks in sight.
+#[test]
+#[ignore = "needs a display and KEEPER_TEST_MICROPHONE"]
+fn a_yes_after_hiding_gives_nothing_yet() {
+    on_gtk(|| {
+        let desk = Desk::new();
+        std::fs::remove_file(desk._dir.path().join("allowed")).expect("nothing is allowed");
+        desk.view.stands(Stands::Inside);
+        desk.listens();
+        let held = &desk.view.held;
+        until("it is asked", Duration::from_secs(5), || {
+            !held.dialogs.borrow().is_empty()
+        });
+        desk.view.stands(Stands::Hidden);
+        let dialog = held.dialogs.borrow()[0].clone();
+        dialog.response(gtk::ResponseType::Accept);
+        until("the page is told", Duration::from_secs(5), || {
+            desk.page("String(window.no)") == "NotAllowedError"
+        });
+        assert_eq!(desk.microphone(), MediaCaptureState::None);
+        desk.view.stands(Stands::Inside);
+        desk.listens();
+        desk.is(MediaCaptureState::Active);
+        assert!(held.dialogs.borrow().is_empty(), "the yes holds");
     });
 }
 

@@ -180,6 +180,56 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!(page.codes_loaded(), 1);
 }
 
+/// The person chooses a conversation while keeper asks them whether to sign the
+/// page in, and the page signs itself in meanwhile: it goes to what they chose,
+/// whatever they answer then, and nowhere when they chose nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_place_chosen_while_the_person_is_asked_is_gone_to() {
+    /// Chooses, and signs in elsewhere, while the question stands.
+    struct Meanwhile<'a> {
+        pairing: &'a Mutex<Pairing>,
+        chosen: Option<Url>,
+        yes: bool,
+        loaded: Mutex<Vec<Url>>,
+    }
+    impl Page for Meanwhile<'_> {
+        fn load(&self, url: &Url) {
+            self.loaded.lock().expect("page").push(url.clone());
+        }
+        fn waits(&self) -> bool {
+            false
+        }
+        async fn ask(&self) -> bool {
+            let within = Duration::from_secs(60);
+            assert!(lock(self.pairing).wants_after(within, self.chosen.clone()));
+            self.yes
+        }
+        async fn sign_in(&self, confirmed: bool) -> Result<SignIn, OpError> {
+            assert!(!confirmed, "no code is asked for");
+            Ok(SignIn::AskFirst)
+        }
+    }
+    for (chosen, yes) in [
+        (Some("/env/t2"), true),
+        (Some("/env/t2"), false),
+        (None, true),
+    ] {
+        let pairing = window("/env/t1");
+        let page = Meanwhile {
+            pairing: &pairing,
+            chosen: chosen.map(at),
+            yes,
+            loaded: Mutex::default(),
+        };
+        let mut stands = Stands::default();
+        stands.at(PAIR.to_owned(), Instant::now());
+        assert!(step(&pairing, &stands, &page).await, "it is signed in");
+        let went: Vec<_> = chosen.map(at).into_iter().collect();
+        assert_eq!(*page.loaded.lock().expect("page"), went, "{chosen:?} {yes}");
+        assert!(!lock(&pairing).unwanted);
+    }
+}
+
 /// keeper is not connected: no code, no dialog, and nothing loaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disconnected_companion_signs_nothing_in() {

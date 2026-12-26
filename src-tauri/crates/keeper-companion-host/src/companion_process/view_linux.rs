@@ -200,8 +200,8 @@ struct Held {
     arriving: RefCell<Vec<glib::WeakRef<Download>>>,
     /// Where the person is being asked to save files.
     saving: RefCell<Vec<(gtk::FileChooserNative, PathBuf)>>,
-    /// The person is being told of something that went wrong.
-    telling: Cell<bool>,
+    /// What went wrong that the person is being told of.
+    telling: Cell<Option<&'static str>>,
     /// What the person is asked or told now.
     dialogs: RefCell<Vec<gtk::MessageDialog>>,
     /// The files another program's drag over the page holds.
@@ -209,6 +209,8 @@ struct Held {
     /// The person is being asked about an address.
     asking: Cell<bool>,
     refused: RefCell<Refused>,
+    /// The clicks the person was asked something for.
+    asked: RefCell<Spent>,
     allowed: Allowed,
     /// What the page asked to use while the person is asked about it.
     wishes: RefCell<Vec<(Kind, PermissionRequest)>>,
@@ -314,11 +316,12 @@ impl View {
             ),
             arriving: RefCell::default(),
             saving: RefCell::default(),
-            telling: Cell::new(false),
+            telling: Cell::new(None),
             dialogs: RefCell::default(),
             dragged: RefCell::default(),
             asking: Cell::new(false),
             refused: RefCell::default(),
+            asked: RefCell::default(),
             allowed: Allowed::new(&page.web_data),
             wishes: RefCell::default(),
         });
@@ -998,17 +1001,19 @@ impl Held {
     }
 
     fn tell_person(self: &Rc<Self>, title: &'static str, text: &'static str) {
-        if !self.seen() {
+        // One at a time, and nothing twice, however much goes wrong.
+        let telling = self.telling.get();
+        if telling.is_some() || !self.seen() {
             let mut later = self.later.borrow_mut();
-            if !later.iter().any(|one| matches!(one, Later::Say(..))) {
+            let waits = later
+                .iter()
+                .any(|one| matches!(one, Later::Say(_, other) if *other == text));
+            if !waits && telling != Some(text) {
                 later.push(Later::Say(title, text));
             }
             return;
         }
-        // One at a time, however much goes wrong.
-        if self.telling.replace(true) {
-            return;
-        }
+        self.telling.set(Some(text));
         let dialog = gtk::MessageDialog::new(
             self.window().as_ref(),
             gtk::DialogFlags::DESTROY_WITH_PARENT,
@@ -1021,7 +1026,9 @@ impl Held {
         let held = Rc::downgrade(self);
         self.shows(&dialog, move |_| {
             if let Some(held) = held.upgrade() {
-                held.telling.set(false);
+                held.telling.set(None);
+                // Once this one is gone: what went wrong meanwhile.
+                glib::idle_add_local_once(clone!(@weak held => move || held.looks()));
             }
         });
     }
@@ -1227,19 +1234,25 @@ impl Held {
     }
 
     /// Ask the person about `to`: one question at a time, and none about a
-    /// host they said no to a moment ago. After a no to what the page asked by
-    /// itself, it may ask about no host at all for that long, until the person
-    /// `clicked` something in it again. None of a page they do not see.
-    fn ask_person(self: &Rc<Self>, to: &Url, clicked: bool) {
+    /// host they said no to a moment ago. After a no the page may ask about no
+    /// host at all for that long, until the person `clicked` something in it
+    /// again, and then once for that click. None of a page they do not see.
+    fn ask_person(self: &Rc<Self>, to: &Url, clicked: Option<&str>) {
         let host = clicks::host(to);
+        let clicked = clicked.filter(|click| !self.asked.borrow().holds(click));
         let waits = {
             let (mut refused, now) = (self.refused.borrow_mut(), Instant::now());
-            refused.holds(&host, now) || (!clicked && refused.holds(EVERY_HOST, now))
+            refused.holds(&host, now) || (clicked.is_none() && refused.holds(EVERY_HOST, now))
         };
         if self.asking.get() || waits || !self.seen() {
             return;
         }
         self.asking.set(true);
+        if let Some(click) = clicked {
+            self.asked
+                .borrow_mut()
+                .add(click.to_owned(), Instant::now());
+        }
         let (held, to) = (Rc::downgrade(self), to.clone());
         self.ask(
             (clicks::ASK_TITLE, &clicks::ask_text(&to)),
@@ -1252,9 +1265,7 @@ impl Held {
                 } else {
                     let (mut refused, now) = (held.refused.borrow_mut(), Instant::now());
                     refused.add(clicks::host(&to), now);
-                    if !clicked {
-                        refused.add(EVERY_HOST.to_owned(), now);
-                    }
+                    refused.add(EVERY_HOST.to_owned(), now);
                 }
             },
         );

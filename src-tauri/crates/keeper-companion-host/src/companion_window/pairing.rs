@@ -291,17 +291,27 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
             let _minting = Minting(pairing);
             let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
-                    if lock(pairing).unwanted {
-                        return false;
+                    let place = {
+                        let pairing = lock(pairing);
+                        if pairing.unwanted {
+                            return false;
+                        }
+                        pairing.place.clone()
+                    };
+                    let yes = page.ask().await;
+                    if !page.waits() {
+                        tracing::debug!("companion: the window was signed in meanwhile");
+                        let now = lock(pairing).place.clone();
+                        if now != place {
+                            // Chosen while the question stood: only noted until now.
+                            page.load(&now);
+                        }
+                        return true;
                     }
-                    if !page.ask().await {
+                    if !yes {
                         lock(pairing).unwanted = true;
                         tracing::debug!("companion: the person did not sign the window in");
                         return false;
-                    }
-                    if !page.waits() {
-                        tracing::debug!("companion: the window was signed in meanwhile");
-                        return true;
                     }
                     page.sign_in(true).await
                 }
