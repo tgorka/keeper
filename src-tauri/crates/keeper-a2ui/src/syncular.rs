@@ -224,6 +224,18 @@ struct State {
     journal_outage_warned: bool,
 }
 
+impl State {
+    /// Nothing of `surface_id` is held here any more, nor owed to the replica.
+    fn forget(&mut self, surface_id: &str) {
+        self.known.remove(surface_id);
+        self.adopted.remove(surface_id);
+        self.actions.remove(surface_id);
+        self.queue.remove(surface_id);
+        self.in_flight.remove(surface_id);
+        self.replicated.remove(surface_id);
+    }
+}
+
 /// Whether `row`'s definition is known refused; unknown is not.
 fn known_refused(refused: Option<&BTreeSet<Refused>>, row: &SurfaceRow) -> bool {
     refused.is_some_and(|refused| is_refused(refused, row))
@@ -977,16 +989,14 @@ impl SyncularBackend {
                 Change::EvictSurface { surface_id } => {
                     // From this device only: the replica keeps it, and a
                     // write of it that fails is not given back.
-                    state.known.remove(surface_id);
-                    state.adopted.remove(surface_id);
-                    state.actions.remove(surface_id);
-                    state.queue.remove(surface_id);
-                    state.in_flight.remove(surface_id);
-                    state.replicated.remove(surface_id);
+                    state.forget(surface_id);
                 }
                 // Kept states are this device's alone (D-125): nothing of one
                 // is a row of the replica, whatever the policy says.
-                Change::KeepState(_) | Change::RemoveKept { .. } | Change::ExpireKept { .. } => {}
+                Change::KeepState(_)
+                | Change::RemoveKept { .. }
+                | Change::RemoveKeptOf { .. }
+                | Change::ExpireKept { .. } => {}
             }
         }
         self.sweep(state, now, policy)?;
@@ -2079,12 +2089,30 @@ impl StateBackend for SyncularBackend {
         self.inner.local.floors()
     }
 
-    fn kept(&self) -> Result<Vec<KeptRow>, PortError> {
-        self.inner.local.kept()
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+        self.inner.local.kept(now_ms)
     }
 
-    fn kept_whole(&self, kept_id: &str) -> Result<Option<KeptWhole>, PortError> {
-        self.inner.local.kept_whole(kept_id)
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+        self.inner.local.kept_whole(kept_id, now_ms)
+    }
+
+    fn wipe(&self) -> Result<(), PortError> {
+        self.inner.local.wipe()
+    }
+
+    /// Nothing of a row the store left where it lies is sent, not now and not by
+    /// a later catch-up.
+    fn set_aside(&self, surface_ids: &[String]) {
+        match self.state() {
+            Ok(mut state) => {
+                for surface_id in surface_ids {
+                    state.forget(surface_id);
+                    state.catch_up_pending.remove(surface_id);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "a2ui: rows left behind were not forgotten"),
+        }
     }
 
     /// `a2ui.db` first; then the rows the change means are queued.

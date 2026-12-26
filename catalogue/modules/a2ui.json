@@ -335,7 +335,12 @@
               },
               {
                 "const": "replaced",
-                "description": "Its components or its whole `/state` were replaced on this device. Kept\nat most once an hour for each panel.",
+                "description": "An agent replaced its components or its whole `/state` on this device.\nKept at most once an hour for each panel.",
+                "type": "string"
+              },
+              {
+                "const": "replaced_by_person",
+                "description": "The person replaced them.",
                 "type": "string"
               },
               {
@@ -418,7 +423,7 @@
       "output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`a2ui.kept_remove`'s answer: it is gone, and nothing brings it back.",
+        "description": "`a2ui.kept_remove`'s answer: the kept state is gone, and nothing brings it\nback. A panel that is still there may hold the same values in its history.",
         "properties": {
           "kept_id": {
             "type": "string"
@@ -433,7 +438,7 @@
       "page": null,
       "proposal": "none",
       "scope": "app",
-      "summary": "for the person alone: remove one kept state from this device for good",
+      "summary": "for the person alone: remove one kept state from this device and its disk; a panel that is still there may hold the same values in its own history",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -610,6 +615,78 @@
             ],
             "type": "object"
           },
+          "SavedPart": {
+            "description": "A part of a kept state that cannot be read.",
+            "oneOf": [
+              {
+                "enum": [
+                  "title"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "definition",
+                "description": "Its catalog and components.",
+                "type": "string"
+              },
+              {
+                "const": "state",
+                "description": "The whole `/state`.",
+                "type": "string"
+              },
+              {
+                "const": "last_changes",
+                "description": "The last changes of `/state`; what was there before them is read.",
+                "type": "string"
+              }
+            ]
+          },
+          "SavedParts": {
+            "additionalProperties": false,
+            "description": "The parts of a kept state something of is lost.",
+            "properties": {
+              "catalog_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "components": {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "lost": {
+                "items": {
+                  "$ref": "#/$defs/SavedPart"
+                },
+                "type": "array"
+              },
+              "state": {
+                "additionalProperties": true,
+                "description": "`/state`, as far as it can be read.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "lost"
+            ],
+            "type": "object"
+          },
           "ValueChange": {
             "description": "What became of a saved value since.",
             "oneOf": [
@@ -674,6 +751,17 @@
               "$ref": "#/$defs/PanelNow"
             },
             "type": "array"
+          },
+          "parts": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SavedParts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a kept state that was damaged when it was kept: what of it can still\nbe read, and what cannot."
           },
           "reason": {
             "description": "Why not: the reason it would be refused with.",

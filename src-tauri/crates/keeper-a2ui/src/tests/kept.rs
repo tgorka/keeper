@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, KeptListInput, KeptPanel, KeptRemoveInput, StateCheckInput,
-    StateCheckOutput, StateGetInput, StatePatch, StatePatchInput, SurfaceInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptPanel, KeptRemoveInput, SavedPart,
+    StateCheckInput, StateCheckOutput, StateGetInput, StatePatch, StatePatchInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
@@ -250,9 +250,9 @@ fn a_dismissed_or_deleted_panel_is_kept_once_that_is_switched_on() {
     for on in [KEEPS_WHAT_IS_DISMISSED, true] {
         let dir = tempfile::tempdir().expect("dir");
         let clock = ManualClock::at(T0);
-        let mut store = open(dir.path(), &clock);
+        let store = open(dir.path(), &clock);
         if on {
-            store = store.keeping_what_is_dismissed();
+            store.keep_what_is_dismissed();
         }
         let token = draw(&store, "orders", json!({"title": "dismissed"}));
         let text = export(&store, "orders");
@@ -365,6 +365,79 @@ fn what_is_replaced_is_kept_once_an_hour() {
     clock.set(T0 - DAY);
     again(&store, 4);
     assert_eq!(states(&store), [3, 3, 100, 0]);
+}
+
+/// What the person replaces is kept each time, within the hour too, and takes no
+/// hour from the agent. The same again replaces nothing.
+#[test]
+fn what_the_person_replaces_is_always_kept() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let token = draw(&store, "orders", json!({"n": 0}));
+    for n in [1, 2] {
+        store
+            .surface_upsert(Caller::Person, with_state("orders", None, json!({"n": n})))
+            .expect("replaced");
+    }
+    let whole = |caller, token: Option<&str>, n: i64| {
+        let patch = set("orders", token, "/state", json!({"n": n}));
+        store.state_patch(caller, patch).expect("replaced");
+    };
+    whole(Caller::Person, None, 3);
+    whole(Caller::Agent, Some(&token), 4);
+    // Right after the agent, in the hour that began with it.
+    whole(Caller::Person, None, 5);
+    let same = with_state("orders", None, json!({"n": 5}));
+    store
+        .surface_upsert(Caller::Person, same)
+        .expect("the same");
+    let seen: Vec<(KeptWhy, Value)> = kept(&store)
+        .iter()
+        .map(|kept| (kept.why, kept_state(&store, &kept.kept_id)["n"].clone()))
+        .collect();
+    use KeptWhy::{Replaced, ReplacedByPerson};
+    assert_eq!(
+        seen,
+        [
+            (ReplacedByPerson, json!(4)),
+            (Replaced, json!(3)),
+            (ReplacedByPerson, json!(2)),
+            (ReplacedByPerson, json!(1)),
+            (ReplacedByPerson, json!(0)),
+        ]
+    );
+}
+
+/// One agent that draws, replaces and deletes twenty times while the clock stands
+/// still pushes out nothing a person's act or a loss left, whether or not what is
+/// deleted is kept.
+#[test]
+fn a_busy_agent_pushes_out_nobody() {
+    for on in [KEEPS_WHAT_IS_DISMISSED, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path(), &ManualClock::at(T0));
+        if on {
+            store.keep_what_is_dismissed();
+        }
+        draw(&store, "mine", json!({"n": "of the person"}));
+        let text = export(&store, "mine");
+        let undo = restore_text(&store, &text, Some("mine"))
+            .expect("here")
+            .undo
+            .expect("kept");
+        for n in 0..20 {
+            let token = draw(&store, "busy", json!({"n": n}));
+            let again = with_state("busy", Some(&token), json!({"n": -1}));
+            store.surface_upsert(Caller::Agent, again).expect("again");
+            store
+                .surface_delete(Caller::Agent, surface("busy", Some(&token)))
+                .expect("deleted");
+        }
+        let list = kept(&store);
+        assert!(list.len() > 1, "{on}: the agent's are kept as well");
+        assert!(list.iter().any(|kept| kept.kept_id == undo), "{on}");
+        restore(&store, &undo, Some("mine")).expect("the undo is there");
+    }
 }
 
 /// The columns of the surface `id` that `sql` answers, as bytes.
@@ -482,7 +555,7 @@ fn what_cannot_be_read_is_kept_raw_and_stops_nothing() {
             (KeptWhy::Refused, raw),
             "{what}"
         );
-        let sql = format!("{texts} kept WHERE surface_id = ?1");
+        let sql = format!("{texts} kept JOIN kept_content USING (seq) WHERE surface_id = ?1");
         assert_eq!(blob(dir.path(), &sql, "orders"), lay, "{what}");
         if raw {
             let kept = blobs("(SELECT bytes FROM kept_blob ORDER BY seq)");
@@ -494,11 +567,29 @@ fn what_cannot_be_read_is_kept_raw_and_stops_nothing() {
             let saved = checked.saved.expect("read");
             assert_eq!((checked.drawable, saved.title), (true, None), "{what}");
             assert_eq!(saved.state["title"], "of the past");
+            let parts = checked.parts.expect("something is lost");
+            assert_eq!(parts.lost, [SavedPart::Title]);
             continue;
         }
         assert!(!checked.drawable, "{what}");
         assert_eq!(checked.reason.as_deref(), Some(refused), "{what}");
         assert_eq!(checked.saved.is_none(), raw, "{what}");
+        // What can be read of it is answered, with the word what cannot.
+        let parts = checked.parts;
+        assert_eq!(parts.is_some(), raw, "{what}");
+        if let Some(parts) = parts {
+            let (lost, state) = (parts.lost, parts.state);
+            let expected = match what {
+                "snapshot" => (vec![SavedPart::State], None),
+                "delta" => (vec![SavedPart::LastChanges], Some("of the past")),
+                _ => (vec![SavedPart::Definition], Some("of the past")),
+            };
+            let title = state.as_ref().and_then(|state| state["title"].as_str());
+            assert_eq!((lost, title), expected, "{what}");
+            let drawn = matches!(what, "snapshot" | "delta");
+            assert_eq!(parts.components.is_some(), drawn, "{what}");
+            assert_eq!(parts.title.as_deref(), Some("Orders"), "{what}");
+        }
         assert_eq!(
             why_not(restore(&store, &list[0].kept_id, None)),
             Some(refused),
@@ -583,10 +674,9 @@ fn a_full_table_lets_a_removal_through() {
     db(dir.path())
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 199) \
-             INSERT INTO kept (kept_id, panel_id, surface_id, why, kept_at_ms, counted_from_ms, \
-             wire_authored, state, bytes) \
-             SELECT 'k' || i, 'p' || (i % 20), 'old', 'evicted', ?1, ?1, 1, \
-             CAST(zeroblob(?2) AS TEXT), ?2 FROM n",
+             INSERT INTO kept (kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw) \
+             SELECT 'k' || i, 'p' || (i % 20), 'old', 'evicted', 2, ?1, 0, 1, ?2, 0 FROM n",
             [
                 i64::try_from(T0).expect("n"),
                 i64::try_from(each).expect("n"),
@@ -620,13 +710,12 @@ fn on_disk(dir: &Path, word: &str) -> [bool; 2] {
 }
 
 /// What is removed leaves the disk: neither the database nor its log has a word
-/// of it, whether the person removed it, it grew too old or it was raw. Where
-/// somebody reads the log right then it is cut at the next change, and after a
-/// crash in between as the store opens.
+/// of it, whether it was JSON or raw. Where somebody reads the log right then, and
+/// after a crash in between, it is done as the store opens.
 #[test]
 fn a_removed_state_is_nowhere_on_the_disk() {
     const WORD: &str = "Zwischenablage-7431";
-    for how in ["removed", "raw", "too old", "a crash"] {
+    for how in ["removed", "raw", "a crash"] {
         let dir = tempfile::tempdir().expect("dir");
         let clock = ManualClock::at(T0);
         let mut store = open(dir.path(), &clock);
@@ -644,14 +733,7 @@ fn a_removed_state_is_nowhere_on_the_disk() {
             drop(store);
             db(dir.path())
                 .execute(
-                    "UPDATE surface SET definition = '{' WHERE surface_id = 'panel0'",
-                    [],
-                )
-                .expect("edited");
-            // Raw blobs are the codec's, so the word is looked for in the title.
-            db(dir.path())
-                .execute(
-                    "UPDATE surface SET title = ?1 WHERE surface_id = 'panel0'",
+                    "UPDATE surface SET definition = '{', title = ?1 WHERE surface_id = 'panel0'",
                     [WORD],
                 )
                 .expect("edited");
@@ -664,42 +746,32 @@ fn a_removed_state_is_nowhere_on_the_disk() {
         let list = kept(&store);
         assert_eq!((list.len(), list[0].raw), (1, how == "raw"));
         assert_ne!(on_disk(dir.path(), WORD), [false; 2], "{how}: it is kept");
-        let remove = |store: &Store| {
+        let remove = || {
             let input = KeptRemoveInput {
                 kept_id: list[0].kept_id.clone(),
             };
             store.kept_remove(&input).expect("removed");
         };
-        match how {
-            "too old" => {
-                clock.advance(30 * DAY);
-                assert!(kept(&store).is_empty());
+        if how == "a crash" {
+            let reader = db(dir.path());
+            reader
+                .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+                .expect("reads");
+            remove();
+            // Here it ends: the two files as they lie are what the next start
+            // finds.
+            let after = tempfile::tempdir().expect("dir");
+            std::fs::create_dir(after.path().join("a2ui")).expect("dir");
+            for file in ["a2ui/a2ui.db", "a2ui/a2ui.db-wal"] {
+                std::fs::copy(dir.path().join(file), after.path().join(file)).expect("copied");
             }
-            "a crash" => {
-                // Somebody reads, so the log is not cut, and there it ends: the
-                // two files as they lie are what the next start finds.
-                let reader = db(dir.path());
-                reader
-                    .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
-                    .expect("reads");
-                remove(&store);
-                let after = tempfile::tempdir().expect("dir");
-                std::fs::create_dir(after.path().join("a2ui")).expect("dir");
-                for file in ["a2ui/a2ui.db", "a2ui/a2ui.db-wal"] {
-                    std::fs::copy(dir.path().join(file), after.path().join(file)).expect("copied");
-                }
-                assert_ne!(on_disk(after.path(), WORD), [false; 2], "not cut yet");
-                let next = open(after.path(), &clock);
-                assert_eq!(on_disk(after.path(), WORD), [false; 2], "cut at opening");
-                assert!(kept(&next).is_empty());
-                // Here nobody crashed: the next change cuts it.
-                drop(reader);
-                store
-                    .state_patch(Caller::Person, set("panel1", None, "/state/n", json!(2)))
-                    .expect("any change");
-            }
-            _ => remove(&store),
+            assert_ne!(on_disk(after.path(), WORD), [false; 2], "not cut yet");
+            let next = open(after.path(), &clock);
+            assert_eq!(on_disk(after.path(), WORD), [false; 2], "done at opening");
+            assert!(kept(&next).is_empty());
+            continue;
         }
+        remove();
         assert_eq!(on_disk(dir.path(), WORD), [false; 2], "{how}");
         assert!(kept(&store).is_empty());
         let gone = store.state_check(&StateCheckInput {
@@ -710,8 +782,64 @@ fn a_removed_state_is_nowhere_on_the_disk() {
     }
 }
 
-/// A state is out of reach on its thirtieth day whether or not anybody has
-/// swept it away yet, and the store sweeps as it opens.
+/// The file is rewritten for the person or as the store opens, never on an
+/// agent's call: what a bound lets go by one leaves the sign that it is owed.
+#[test]
+fn no_agents_call_rewrites_the_file() {
+    let owed = |dir: &Path| {
+        let sql = "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')";
+        let owed: bool = db(dir).query_row(sql, [], |r| r.get(0)).expect("meta");
+        owed
+    };
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    assert!(!owed(dir.path()), "done as it opened");
+    let token = draw(&store, "orders", json!({"n": 0}));
+    for n in 0..=LIMITS.kept_max_states {
+        clock.advance(HOUR);
+        let patch = set("orders", Some(&token), "/state", json!({"n": n + 1}));
+        store.state_patch(Caller::Agent, patch).expect("replaced");
+    }
+    assert!(owed(dir.path()));
+    drop(store);
+    let store = open(dir.path(), &clock);
+    assert!(!owed(dir.path()));
+    let kept_id = kept(&store)[0].kept_id.clone();
+    store
+        .kept_remove(&KeptRemoveInput { kept_id })
+        .expect("removed");
+    assert!(!owed(dir.path()));
+}
+
+/// What older keepers removed leaves the file with the step to this schema.
+#[test]
+fn what_was_removed_before_the_step_leaves_the_disk() {
+    const WORD: &str = "Kellerfenster";
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    drop(open(dir.path(), &clock));
+    crate::sqlite::back_to(6, dir.path());
+    let conn = db(dir.path());
+    conn.execute_batch("PRAGMA secure_delete = OFF;")
+        .expect("as before");
+    let text = format!("{WORD} ").repeat(9_000);
+    conn.execute(
+        "INSERT INTO surface (surface_id, definition_rev, definition, revision, last_active_ms, \
+         action_seq) VALUES ('gone', 1, ?1, 1, 1, 0)",
+        [text],
+    )
+    .expect("a panel");
+    conn.execute("DELETE FROM surface", []).expect("removed");
+    drop(conn);
+    assert!(on_disk(dir.path(), WORD)[0], "it is still in the file");
+    let store = open(dir.path(), &clock);
+    assert_eq!(on_disk(dir.path(), WORD), [false; 2]);
+    drop(store);
+}
+
+/// A state is out of reach on its thirtieth day, whether or not it has been
+/// removed yet.
 #[test]
 fn a_state_too_old_is_not_drawn() {
     let dir = tempfile::tempdir().expect("dir");
@@ -732,10 +860,325 @@ fn a_state_too_old_is_not_drawn() {
         let refused = restore(&store, &kept_id, here);
         assert_eq!(why_not(refused), Some(reason::UNKNOWN_KEPT));
     }
-    assert_eq!(count(dir.path(), "kept"), 1);
+    assert!(kept(&store).is_empty());
+    clock.advance(DAY);
     drop(store);
     drop(open(dir.path(), &clock));
-    assert_eq!(count(dir.path(), "kept"), 0);
+    assert_eq!(count(dir.path(), "kept"), 0, "and removed");
+    assert_eq!(count(dir.path(), "kept_content"), 0);
+}
+
+/// One keep while the clock is a year ahead takes none of the others, and is
+/// itself gone when its thirty days are over.
+#[test]
+fn a_clock_ahead_once_costs_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let mut store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"n": 0}));
+    let replace = |store: &Store, n: i64| {
+        let patch = set("orders", Some(&token), "/state", json!({"n": n}));
+        store.state_patch(Caller::Agent, patch).expect("replaced");
+    };
+    replace(&store, 1);
+    clock.set(T0 + 365 * DAY);
+    replace(&store, 2);
+    assert_eq!(kept(&store).len(), 1, "the one kept now is answered");
+    clock.set(T0 + HOUR);
+    let list = kept(&store);
+    assert_eq!(list.len(), 2, "and the other was not removed");
+    assert!(
+        list.iter().all(|kept| kept.kept_at_ms <= T0 + HOUR),
+        "{list:?}"
+    );
+    drop(store);
+    clock.set(T0 + 200 * DAY);
+    store = open(dir.path(), &clock);
+    assert!(kept(&store).is_empty());
+}
+
+/// No damage to the tables of kept states keeps the panels from opening.
+#[test]
+fn damaged_kept_states_stop_nothing() {
+    for damage in [
+        "UPDATE kept SET surface_id = CAST(x'ff' AS TEXT)",
+        "DROP TABLE kept_blob",
+        "DROP TABLE kept_content",
+        "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept",
+        "DELETE FROM kept_content",
+        "UPDATE surface SET definition = '{'; DROP TABLE kept_blob",
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        let token = draw(&store, "orders", json!({"n": 0}));
+        let patch = set("orders", Some(&token), "/state", json!({"n": 1}));
+        store.state_patch(Caller::Agent, patch).expect("replaced");
+        drop(store);
+        let conn = db(dir.path());
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {damage}"))
+            .expect("damaged");
+        drop(conn);
+        let dynamic: Arc<dyn Clock> = clock.clone();
+        let store = Store::open_local(dir.path(), dynamic).expect(damage);
+        if damage.contains("surface SET") {
+            // It could not be kept either, so it lies where it lay.
+            assert_eq!(count(dir.path(), "surface"), 1);
+            continue;
+        }
+        assert_eq!(state(&store, "orders"), json!({"n": 1}), "{damage}");
+    }
+}
+
+/// Values of which nothing can be made smaller.
+fn noise(length: usize, seed: u64) -> String {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut text = String::with_capacity(length);
+    while text.len() < length {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        text.push_str(&format!("{x:016x}"));
+    }
+    text
+}
+
+/// A state too deep to be written as JSON is kept without its history, which may
+/// be many times as large.
+#[test]
+fn a_long_history_is_not_kept() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    draw(&store, "orders", json!({"n": "then"}));
+    let text = export(&store, "orders");
+    let nested = |depth: usize, inside: Value| (0..depth).fold(inside, |inside, _| json!([inside]));
+    let patch = |path: &str, value: Value| {
+        store
+            .state_patch(Caller::Person, set("orders", None, path, value))
+            .expect("patched");
+    };
+    patch("/state/deep", nested(60, json!("the bottom")));
+    let path = format!("/state/deep{}", "/0".repeat(60));
+    patch(&path, nested(80, json!("deeper yet")));
+    for n in 0..40_u64 {
+        let many: Vec<String> = (0..7).map(|k| noise(8_000, n * 7 + k + 1)).collect();
+        patch("/state/noise", json!(many));
+    }
+    patch("/state/noise", json!("quiet"));
+    let was = state(&store, "orders");
+    let undo = restore_text(&store, &text, Some("orders"))
+        .expect("here")
+        .undo
+        .expect("kept");
+    let one = kept(&store)[0].clone();
+    assert!(one.raw && one.bytes < 20_000, "{} bytes", one.bytes);
+    restore(&store, &undo, Some("orders")).expect("undone");
+    assert_eq!(state(&store, "orders"), was);
+}
+
+/// Where the present state cannot be kept, nothing takes its place: no undo is
+/// answered that is not there.
+#[test]
+fn here_is_refused_where_there_would_be_no_undo() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    draw(&store, "orders", json!({"n": 1}));
+    let text = export(&store, "orders");
+    store
+        .state_patch(Caller::Person, set("orders", None, "/state/n", json!(2)))
+        .expect("patched");
+    store.keep_at_most(10);
+    let refused = restore_text(&store, &text, Some("orders")).expect_err("no undo");
+    assert_eq!(refused.reason(), Some(reason::KEPT_BYTES));
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert_eq!(state(&store, "orders"), json!({"n": 2}));
+    assert_eq!(
+        held(dir.path(), "orders").5,
+        0,
+        "and its agent is told nothing"
+    );
+    assert!(kept(&store).is_empty());
+    restore_text(&store, &text, None).expect("beside takes nobody's place");
+}
+
+/// Undo pressed to and fro keeps two states and pushes out no older one, for a
+/// kept state that is drawn is kept no more.
+#[test]
+fn undo_to_and_fro_pushes_out_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    let token = draw(&store, "orders", json!({"n": 0}));
+    for n in 1..=i64::try_from(LIMITS.kept_max_states).expect("n") {
+        clock.advance(HOUR);
+        let patch = set("orders", Some(&token), "/state", json!({"n": n}));
+        store.state_patch(Caller::Agent, patch).expect("replaced");
+    }
+    let older = |store: &Store| -> Vec<Value> {
+        let mut seen: Vec<Value> = kept(store)
+            .iter()
+            .map(|kept| kept_state(store, &kept.kept_id)["n"].clone())
+            .collect();
+        seen.sort_by_key(Value::as_i64);
+        seen
+    };
+    let before = older(&store);
+    assert_eq!(before.len(), 10);
+    let mut id = kept(&store)[0].kept_id.clone();
+    for _ in 0..10 {
+        let undo = restore(&store, &id, Some("orders")).expect("here").undo;
+        let gone = restore(&store, &id, None);
+        assert_eq!(why_not(gone), Some(reason::UNKNOWN_KEPT), "it is live now");
+        id = undo.expect("kept");
+    }
+    assert_eq!(older(&store), before, "ten presses changed nothing");
+    // Beside takes it out as well, and back into the list once it goes by itself.
+    restore(&store, &id, None).expect("beside");
+    assert_eq!(older(&store).len(), 9);
+}
+
+/// What can be neither read nor kept stays where it lies: one larger than all
+/// kept states may be, or any while the disk takes nothing more. It is not drawn,
+/// nobody writes over it, the log says so, the others are there, and once it can
+/// be kept it is.
+#[test]
+fn what_cannot_be_kept_stays_where_it_lies() {
+    let too_large = "UPDATE snapshot SET bytes = zeroblob(34000000) WHERE surface_id = 'orders'";
+    let refused = "UPDATE surface SET definition = '{' WHERE surface_id = 'orders'";
+    let full = "CREATE TRIGGER full BEFORE INSERT ON kept \
+                BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+    for (edit, disk) in [(too_large, ""), (refused, full)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "beside", json!({"n": 1}));
+        draw(&store, "small", json!({"n": 1}));
+        let token = draw(&store, "orders", json!({"n": 1}));
+        drop(store);
+        let small = "UPDATE surface SET definition = '{' WHERE surface_id = 'small'";
+        db(dir.path())
+            .execute_batch(&format!("{edit}; {small}; {disk}"))
+            .expect("edited");
+        let logged = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let store = logging(&logged, || open(dir.path(), &clock));
+        let said = String::from_utf8(logged.lock().expect("lock").clone()).expect("text");
+        assert!(said.contains("could not be kept and stay"), "{said}");
+        assert_eq!(state(&store, "beside"), json!({"n": 1}));
+        // Another damaged one, which can be kept, is not held up by it.
+        let small = usize::from(disk.is_empty());
+        assert_eq!(kept(&store).len(), small);
+        let left = 3 - i64::try_from(small).expect("n");
+        assert_eq!(count(dir.path(), "surface"), left);
+        for (caller, token) in [
+            (Caller::Person, None),
+            (Caller::Agent, Some(token.as_str())),
+        ] {
+            let drawn = store.surface_upsert(caller, with_state("orders", token, json!({})));
+            assert_eq!(why_not(drawn), Some(reason::RESERVED));
+            let gone = store.surface_delete(caller, surface("orders", token));
+            assert_eq!(why_not(gone), Some(reason::UNKNOWN_SURFACE));
+        }
+        assert_eq!(count(dir.path(), "surface"), left);
+        drop(store);
+        let mended = if disk.is_empty() {
+            "UPDATE snapshot SET bytes = x'00' WHERE surface_id = 'orders'"
+        } else {
+            "DROP TRIGGER full"
+        };
+        db(dir.path()).execute_batch(mended).expect("mended");
+        let store = open(dir.path(), &clock);
+        assert_eq!(whys(&store), [KeptWhy::Refused; 2]);
+        assert_eq!(count(dir.path(), "surface"), 1);
+        draw(&store, "orders", json!({"n": 2}));
+    }
+}
+
+/// Off, the person's dismissal takes with it what was kept of the panel before,
+/// in the same commit, unless another panel that is shown has the same id; an
+/// agent's delete takes nothing. On, the last state joins the earlier ones.
+#[test]
+fn a_dismissal_takes_the_kept_states_with_it_until_it_is_switched_on() {
+    for on in [KEEPS_WHAT_IS_DISMISSED, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path(), &ManualClock::at(T0));
+        if on {
+            store.keep_what_is_dismissed();
+        }
+        let earlier = |id: &str| {
+            let token = draw(&store, id, json!({"n": "earlier"}));
+            let patch = set(id, Some(&token), "/state", json!({"n": "last"}));
+            store.state_patch(Caller::Agent, patch).expect("replaced");
+            token
+        };
+        let of = |id: &str| -> Vec<Value> {
+            kept(&store)
+                .iter()
+                .filter(|kept| kept.surface_id == id)
+                .map(|kept| kept_state(&store, &kept.kept_id)["n"].clone())
+                .collect()
+        };
+        earlier("orders");
+        earlier("other");
+        // The commit that cannot take them takes the panel neither.
+        let trigger = |sql: &str| db(dir.path()).execute_batch(sql).expect("a trigger");
+        if !on {
+            trigger(
+                "CREATE TRIGGER fails BEFORE DELETE ON kept \
+                 BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+            );
+            let failed = store.surface_delete(Caller::Person, surface("orders", None));
+            assert_eq!(failed.expect_err("cut off").code(), Code::Internal);
+            assert_eq!(state(&store, "orders"), json!({"n": "last"}));
+            trigger("DROP TRIGGER fails;");
+        }
+        dismiss(&store, "orders");
+        let last: &[&str] = if on { &["last", "earlier"] } else { &[] };
+        assert_eq!(of("orders"), last);
+        assert_eq!(of("other"), ["earlier"], "another panel's stay");
+
+        let text = export(&store, "other");
+        let copy = restore_text(&store, &text, None)
+            .expect("beside")
+            .surface_id;
+        dismiss(&store, "other");
+        assert!(of("other").contains(&json!("earlier")), "the copy is shown");
+        dismiss(&store, &copy);
+        assert_eq!(of("other").is_empty(), !on, "now no panel of that id is");
+
+        let token = earlier("agents");
+        store
+            .surface_delete(Caller::Agent, surface("agents", Some(&token)))
+            .expect("deleted");
+        let last: &[&str] = if on {
+            &["last", "earlier"]
+        } else {
+            &["earlier"]
+        };
+        assert_eq!(of("agents"), last);
+    }
+}
+
+/// A dismissed panel is a place for its saved states as long as its row is there,
+/// and both answers offer it.
+#[test]
+fn a_dismissed_row_is_offered_as_a_place() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store.keep_what_is_dismissed();
+    let token = draw(&store, "orders", json!({"n": 1}));
+    let text = Some(export(&store, "orders"));
+    dismiss(&store, "orders");
+    let one = kept(&store)[0].clone();
+    assert_eq!(one.here, ["orders"]);
+    for (text, kept_id) in [(text, None), (None, Some(one.kept_id))] {
+        let checked = store.state_check(&StateCheckInput { text, kept_id });
+        let checked = checked.expect("an answer");
+        assert_eq!((checked.now.len(), checked.here), (0, one.here.clone()));
+    }
+    store
+        .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+        .expect("deleted");
+    assert!(kept(&store)[0].here.is_empty(), "its row is gone");
 }
 
 /// What `a2ui.db` holds of `id` beside its state: epoch, `definition_rev`, the
@@ -828,7 +1271,7 @@ fn here_and_undo_give_equal_values() {
     let again = undone.undo.expect("kept too");
     restore(&store, &again, Some("orders")).expect("and back once more");
     assert_eq!(state(&store, "orders"), then);
-    assert_eq!(whys(&store), [KeptWhy::RestoredOver; 3]);
+    assert_eq!(whys(&store), [KeptWhy::RestoredOver], "one way back");
     let snapshot = store
         .state_snapshot(Caller::Person, surface("orders", None))
         .expect("live");
@@ -1074,16 +1517,7 @@ fn every_restore_is_told() {
 #[test]
 fn a_kept_state_is_in_no_log() {
     let logged = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let writer = {
-        let logged = Arc::clone(&logged);
-        move || Sink(Arc::clone(&logged))
-    };
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
-        .with_writer(writer)
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    logging(&logged, || {
         let dir = tempfile::tempdir().expect("dir");
         let clock = ManualClock::at(T0);
         let dynamic: Arc<dyn Clock> = clock.clone();
@@ -1106,8 +1540,19 @@ fn a_kept_state_is_in_no_log() {
         }
     });
     let logged = String::from_utf8(logged.lock().expect("lock").clone()).expect("text");
-    assert!(logged.contains("kept raw"), "{logged}");
+    assert!(logged.contains("cannot be read"), "{logged}");
     assert!(!logged.contains("Pferdestall"), "{logged}");
+}
+
+/// Run `call` with everything that is logged written to `logged`.
+fn logging<T>(logged: &Arc<std::sync::Mutex<Vec<u8>>>, call: impl FnOnce() -> T) -> T {
+    let logged = Arc::clone(logged);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::FULL)
+        .with_writer(move || Sink(Arc::clone(&logged)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, call)
 }
 
 struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);

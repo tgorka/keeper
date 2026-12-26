@@ -5,27 +5,32 @@
 //! so there is no moment with neither and none with half. Nothing of its content
 //! is logged, and no agent is told that there is one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 
 use keeper_a2ui_api::op::{
-    KeptListInput, KeptListOutput, KeptPanel, KeptRemoveInput, KeptRemoveOutput,
+    KeptListInput, KeptListOutput, KeptPanel, KeptRemoveInput, KeptRemoveOutput, SavedPart,
+    SavedParts,
 };
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
     reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, StateBackend, StateCodec,
-    SurfaceRow, LIMITS,
+    StoredSurface, SurfaceRow, LIMITS,
 };
+use loro::LoroDoc;
 use serde_json::{Map, Value};
 
 use super::saved::{keys_in_order, new_panel_id};
-use super::{check_definition, Definition, Inner, Live, Store};
+use super::{check_definition, Caller, Definition, Inner, Live, Store};
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
 
-/// Whether a panel the person dismisses, or its agent deletes, leaves its last
-/// state behind as one that goes any other way does. The owner has not decided
-/// it yet: `true` here turns it on, and nothing else has to change (D-125).
+/// Whether a panel the person dismisses, its agent deletes, or another device
+/// removes (which may be the person's dismissal there) leaves its last state
+/// behind as one that goes any other way does. Off, the person's dismissal takes
+/// what was kept of the panel before with it. The owner has not decided it yet:
+/// `true` here turns it on, and nothing else has to change (D-125).
 pub(crate) const KEEPS_WHAT_IS_DISMISSED: bool = false;
 
 /// How deep `/state` may nest to be kept as JSON; `serde_json` reads 127.
@@ -40,14 +45,8 @@ fn deeper(value: &Value, left: usize) -> bool {
     }
 }
 
-/// Whether what counts from `since` is `length` old at `now`. A clock that says
-/// a time before `since` makes nothing old.
-fn is_past(since: u64, now: u64, length: u64) -> bool {
-    now.checked_sub(since).is_some_and(|age| age >= length)
-}
-
-fn expired(row: &KeptRow, now: u64) -> bool {
-    is_past(row.counted_from_ms, now, LIMITS.kept_ttl_ms)
+fn expired(row: &KeptRow) -> bool {
+    row.age_ms >= LIMITS.kept_ttl_ms
 }
 
 /// What is to be kept of the surface `row`, as `content`.
@@ -63,7 +62,6 @@ fn kept_as(
         surface_id: row.surface_id.clone(),
         why,
         kept_at_ms: now,
-        counted_from_ms: now.max(row.last_active_ms),
         wire_authored: row.wire_authored,
         content,
     })
@@ -81,10 +79,13 @@ pub(super) fn last_state(
     let title = live.row.title.clone();
     let state = Value::Object(keys_in_order(LoroCodec::state(&live.doc)));
     let content = if deeper(&state, JSON_DEPTH) {
+        // Not the panel's own document: its history may be many times the state.
+        let mut alone = LoroDoc::new();
+        LoroCodec.set(&mut alone, "/state", &state)?;
         KeptContent::Blob {
             title,
             definition,
-            snapshot: LoroCodec.snapshot(&live.doc)?,
+            snapshot: LoroCodec.snapshot(&alone)?,
         }
     } else {
         KeptContent::Json {
@@ -96,35 +97,67 @@ pub(super) fn last_state(
     kept_as(&live.row, why, now, content).map(Some)
 }
 
-/// What a kept state holds, as a file of it would. `None`: it cannot be read.
-pub(super) fn saved_of(kept: KeptWhole) -> Option<SavedPanel> {
-    let definition: Definition = serde_json::from_str(kept.definition.as_deref()?).ok()?;
-    let state: Map<String, Value> = match kept.state {
-        Some(state) => serde_json::from_str(&state).ok()?,
+/// What a kept state holds, as a file of it would, and what of it cannot be read,
+/// with the rest. The first is `None` where a definition or a state is missing.
+pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedParts>) {
+    let mut lost = Vec::new();
+    if kept.title_lost {
+        lost.push(SavedPart::Title);
+    }
+    let definition = kept
+        .definition
+        .and_then(|text| serde_json::from_str::<Definition>(&text).ok());
+    if definition.is_none() {
+        lost.push(SavedPart::Definition);
+    }
+    let state = match kept.state {
+        Some(text) => serde_json::from_str::<Map<String, Value>>(&text).ok(),
         None => {
-            let doc = loro::LoroDoc::new();
-            for blob in &kept.blobs {
-                if LoroCodec::import_status(&doc, blob).ok()?.pending {
-                    return None;
-                }
+            let doc = LoroDoc::new();
+            let read = kept.blobs.iter().take_while(|blob| {
+                LoroCodec::import_status(&doc, blob).is_ok_and(|status| !status.pending)
+            });
+            let read = read.count();
+            if 0 < read && read < kept.blobs.len() {
+                lost.push(SavedPart::LastChanges);
             }
-            LoroCodec::state(&doc)
+            (read > 0 || kept.blobs.is_empty()).then(|| LoroCodec::state(&doc))
         }
     };
-    Some(SavedPanel {
-        format: FORMAT,
-        panel_id: kept.row.panel_id,
-        title: kept.row.title,
-        saved_at_ms: kept.row.kept_at_ms,
-        catalog_id: definition.catalog_id,
-        catalog_digest: definition.catalog_digest,
-        slot: definition.slot,
-        components: definition.components,
-        state,
-        origin: None,
-        typed: None,
-        digest: None,
-    })
+    if state.is_none() {
+        lost.push(SavedPart::State);
+    }
+    let title = kept.row.title;
+    let parts = (!lost.is_empty()).then(|| SavedParts {
+        title: title.clone(),
+        catalog_id: definition.as_ref().map(|one| one.catalog_id.clone()),
+        components: definition.as_ref().map(|one| one.components.clone()),
+        state: state.clone(),
+        lost,
+    });
+    // A state that lacks its last changes is not the panel's last state, and is
+    // not drawn as if it were.
+    let whole = parts
+        .as_ref()
+        .is_none_or(|parts| parts.lost == [SavedPart::Title]);
+    let saved = definition
+        .zip(state)
+        .filter(|_| whole)
+        .map(|(definition, state)| SavedPanel {
+            format: FORMAT,
+            panel_id: kept.row.panel_id,
+            title,
+            saved_at_ms: kept.row.kept_at_ms,
+            catalog_id: definition.catalog_id,
+            catalog_digest: definition.catalog_digest,
+            slot: definition.slot,
+            components: definition.components,
+            state,
+            origin: None,
+            typed: None,
+            digest: None,
+        });
+    (saved, parts)
 }
 
 fn unknown_kept() -> A2uiError {
@@ -133,7 +166,7 @@ fn unknown_kept() -> A2uiError {
 
 impl Inner {
     /// [`last_state`] where the panel stays and is only changed: at most once every
-    /// `a2uiKeptReplacedEveryMs` for each panel, whoever changes it. The caller
+    /// `a2uiKeptReplacedEveryMs` for each panel, by an agent or a replica. The caller
     /// says [`Inner::kept_changed`] once it is committed.
     pub(super) fn keep_changed(
         &self,
@@ -151,6 +184,20 @@ impl Inner {
             return Ok(None);
         }
         last_state(live, why, now)
+    }
+
+    /// What `caller` replaces on this device: the person's own replacement is kept
+    /// always, an agent's at most once an hour.
+    pub(super) fn keep_replaced(
+        &self,
+        live: &Live,
+        caller: Caller,
+        now: u64,
+    ) -> Result<Option<KeptState>, A2uiError> {
+        match caller {
+            Caller::Person => last_state(live, KeptWhy::ReplacedByPerson, now),
+            Caller::Agent => self.keep_changed(live, KeptWhy::Replaced, now),
+        }
     }
 
     /// A state [`Inner::keep_changed`] answered was kept.
@@ -175,7 +222,8 @@ impl Inner {
 
 /// `kept` as what [`Inner::note_changed`] notes.
 pub(super) fn noted(kept: Option<&KeptState>) -> Option<(String, u64)> {
-    kept.map(|kept| (kept.panel_id.clone(), kept.kept_at_ms))
+    kept.filter(|kept| kept.why != KeptWhy::ReplacedByPerson)
+        .map(|kept| (kept.panel_id.clone(), kept.kept_at_ms))
 }
 
 /// When each panel was last kept because it was only changed, as the backend
@@ -187,28 +235,75 @@ pub(super) fn last_changed(kept: &[KeptRow]) -> BTreeMap<String, u64> {
         .collect()
 }
 
+/// A stored surface that cannot be read, and how much of it lies there.
+pub(super) struct Unreadable {
+    pub(super) row: SurfaceRow,
+    pub(super) bytes: u64,
+}
+
+impl Unreadable {
+    pub(super) fn of(stored: StoredSurface) -> Self {
+        let texts = [&stored.row.title, &stored.row.definition];
+        let blobs = stored.snapshot.iter().map(|snapshot| snapshot.bytes.len());
+        let bytes: usize = texts
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .chain(blobs)
+            .chain(stored.deltas.iter().map(Vec::len))
+            .sum();
+        Self {
+            row: stored.row,
+            bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 /// Let go of what a store cannot draw as it opens, each kept first: the
 /// `unreadable` rows as they lie, and every live surface whose definition or
 /// `/state` does not pass the checks an arrival's do (E03-REQ-37): a drawn one
 /// against its catalog, an undrawn (newer) one against its bounds and grammar,
 /// any other catalog id outright. A row written by an older or broken build, or
-/// edited on disk, is never drawn or streamed, and never keeps the store from
-/// opening. Its floor rises as an eviction's does; a replica keeps the surface.
+/// edited on disk, is never drawn or streamed. Its floor rises as an eviction's
+/// does; a replica keeps the surface.
+///
+/// None of them keeps the store from opening. What is too large to be kept, and
+/// every one of them where the commit fails (a full disk), stays where it lies:
+/// the ids answered are of rows the store has not loaded, draws nothing of, and
+/// writes nothing over. The next opening tries again.
 ///
 /// # Errors
-/// `INTERNAL`: the catalog does not load, or the commit failed.
+/// `INTERNAL`: the catalog does not load.
 pub(super) fn let_go_of_refused(
     backend: &dyn StateBackend,
-    unreadable: Vec<SurfaceRow>,
+    unreadable: Vec<Unreadable>,
     surfaces: &mut BTreeMap<String, Live>,
     floors: &mut Floors,
     now: u64,
-) -> Result<(), A2uiError> {
+) -> Result<BTreeSet<String>, A2uiError> {
     let mut kept = Vec::new();
-    for row in &unreadable {
-        kept.push(kept_as(row, KeptWhy::Refused, now, KeptContent::Held)?);
+    let mut gone = Vec::new();
+    let mut left = BTreeSet::new();
+    let mut take = |row: SurfaceRow, state: Result<Option<KeptState>, A2uiError>, bytes: u64| {
+        let fits = |state: &KeptState| bytes.max(state.bytes()) <= LIMITS.kept_max_bytes;
+        match state {
+            Ok(state) if state.as_ref().is_none_or(fits) => {
+                kept.extend(state);
+                gone.push(row);
+            }
+            _ => {
+                tracing::warn!(
+                    bytes,
+                    "a2ui: a stored panel that cannot be drawn could not be kept and stays"
+                );
+                left.insert(row.surface_id);
+            }
+        }
+    };
+    for Unreadable { row, bytes } in unreadable {
+        let state = kept_as(&row, KeptWhy::Refused, now, KeptContent::Held).map(Some);
+        take(row, state, bytes);
     }
-    let mut gone = unreadable;
     let mut refused = Vec::new();
     for (id, live) in surfaces.iter() {
         let Some(definition) = live.definition.as_ref() else {
@@ -223,95 +318,150 @@ pub(super) fn let_go_of_refused(
             Err(error) => {
                 tracing::warn!(
                     reason = error.reason().unwrap_or_default(),
-                    "a2ui: a stored panel that does not pass the checks was kept and evicted"
+                    "a2ui: a stored panel that does not pass the checks is not drawn"
                 );
-                kept.extend(last_state(live, KeptWhy::Refused, now)?);
                 refused.push(id.clone());
             }
         }
     }
-    gone.extend(
-        refused
-            .iter()
-            .filter_map(|id| surfaces.remove(id).map(|live| live.row)),
-    );
-    if gone.is_empty() {
-        return Ok(());
+    for id in refused {
+        if let Some(live) = surfaces.remove(&id) {
+            let state = last_state(&live, KeptWhy::Refused, now);
+            take(live.row, state, 0);
+        }
     }
-    // One transaction: every refused row goes and is kept, or none is.
-    let evicted = gone.iter().map(|row| Change::EvictSurface {
-        surface_id: row.surface_id.clone(),
-    });
-    let changes: Vec<Change> = kept
-        .into_iter()
-        .map(Change::KeepState)
-        .chain(evicted)
-        .collect();
-    backend.commit(&changes)?;
-    for row in gone {
-        let floor = floors.get(&row.surface_id).copied().unwrap_or_default();
-        floors.insert(row.surface_id.clone(), floor.raised(&row, false));
+    if !gone.is_empty() {
+        // One transaction: every one goes and is kept, or none is.
+        let evicted = gone.iter().map(|row| Change::EvictSurface {
+            surface_id: row.surface_id.clone(),
+        });
+        let changes: Vec<Change> = kept
+            .into_iter()
+            .map(Change::KeepState)
+            .chain(evicted)
+            .collect();
+        match backend.commit(&changes) {
+            Ok(()) => {
+                for row in gone {
+                    let floor = floors.get(&row.surface_id).copied().unwrap_or_default();
+                    floors.insert(row.surface_id.clone(), floor.raised(&row, false));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    panels = gone.len(),
+                    "a2ui: stored panels that cannot be drawn could not be kept and stay"
+                );
+                left.extend(gone.into_iter().map(|row| row.surface_id));
+            }
+        }
     }
-    Ok(())
+    if !left.is_empty() {
+        let ids: Vec<String> = left.iter().cloned().collect();
+        backend.set_aside(&ids);
+    }
+    Ok(left)
 }
 
-/// Remove what has been kept long enough, if anything has.
-pub(super) fn let_go_of_old(
-    backend: &dyn StateBackend,
-    kept: &mut Vec<KeptRow>,
-    now: u64,
-) -> Result<(), A2uiError> {
-    if kept.iter().any(|row| expired(row, now)) {
-        backend.commit(&[Change::ExpireKept { now_ms: now }])?;
-        kept.retain(|row| !expired(row, now));
+/// What is kept as the store opens, less what is too old. No failure of these
+/// tables keeps the panels from opening: it is said, and they count as empty.
+pub(super) fn kept_at_opening(backend: &dyn StateBackend, now: u64) -> Vec<KeptRow> {
+    let kept = backend.kept(now).and_then(|kept| {
+        if !kept.is_empty() {
+            // Not only where one is too old: the clock is looked at.
+            backend.commit(&[Change::ExpireKept { now_ms: now }])?;
+        }
+        backend.wipe()?;
+        Ok(kept)
+    });
+    match kept {
+        Ok(kept) => kept.into_iter().filter(|row| !expired(row)).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "a2ui: the kept states could not be looked through");
+            Vec::new()
+        }
     }
-    Ok(())
 }
 
 impl Store {
-    /// Keep the last state of `live` where the person dismisses it or its agent
-    /// deletes it, if that is on ([`KEEPS_WHAT_IS_DISMISSED`]).
+    /// What becomes of the kept states of `live` as it is taken away by somebody's
+    /// will ([`KEEPS_WHAT_IS_DISMISSED`]). On: its last state is kept beside the
+    /// earlier ones. Off: nothing is, and where the person dismisses it the
+    /// earlier ones go too, for they asked for it to be gone; unless another panel
+    /// that is shown has the same `panel_id`, whose states they are as well.
     pub(super) fn keep_dismissed(
         &self,
+        inner: &Inner,
         live: &Live,
         why: KeptWhy,
     ) -> Result<Option<Change>, A2uiError> {
-        if !self.keeps_what_is_dismissed {
-            return Ok(None);
+        if self.keeps_what_is_dismissed.load(Ordering::SeqCst) {
+            return Ok(last_state(live, why, self.clock.now_ms())?.map(Change::KeepState));
         }
-        Ok(last_state(live, why, self.clock.now_ms())?.map(Change::KeepState))
+        let shared = inner.surfaces.values().any(|other| {
+            other.is_live()
+                && other.row.panel_id == live.row.panel_id
+                && other.row.surface_id != live.row.surface_id
+        });
+        Ok(
+            (why == KeptWhy::Dismissed && !shared).then(|| Change::RemoveKeptOf {
+                panel_id: live.row.panel_id.clone(),
+            }),
+        )
     }
 
     /// Test seam: the switch as it will be once the owner has said yes.
     #[cfg(test)]
-    pub(crate) fn keeping_what_is_dismissed(mut self) -> Self {
-        self.keeps_what_is_dismissed = true;
-        self
+    pub(crate) fn keep_what_is_dismissed(&self) {
+        self.keeps_what_is_dismissed.store(true, Ordering::SeqCst);
+    }
+
+    /// Test seam: less room for one state than `limits.json` gives.
+    #[cfg(test)]
+    pub(crate) fn keep_at_most(&self, bytes: u64) {
+        self.keeps_at_most.store(bytes, Ordering::SeqCst);
+    }
+
+    /// `state` is what an undo will need: refuse where it would not be kept.
+    pub(super) fn keepable(&self, state: &KeptState) -> Result<(), A2uiError> {
+        if state.bytes() > self.keeps_at_most.load(Ordering::SeqCst) {
+            return Err(A2uiError::refuse(
+                reason::KEPT_BYTES,
+                "the present state is too large to be kept, so nothing takes its place",
+            ));
+        }
+        Ok(())
     }
 
     /// One kept state whole, unless it is too old.
     pub(super) fn kept_state(&self, kept_id: &str) -> Result<KeptWhole, A2uiError> {
-        let now = self.clock.now_ms();
         self.backend
-            .kept_whole(kept_id)?
-            .filter(|kept| !expired(&kept.row, now))
+            .kept_whole(kept_id, self.clock.now_ms())?
+            .filter(|kept| !expired(&kept.row))
             .ok_or_else(unknown_kept)
     }
 
     /// `a2ui.kept_list`: the states keeper kept by itself, newest first, without
-    /// what is in them. The person alone asks. What is too old by now is removed
-    /// as it is read.
+    /// what is in them. The person alone asks. What is too old by now is not
+    /// answered, and removed once the clock is believed.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
     )]
     pub(crate) fn kept_list(&self, input: &KeptListInput) -> Result<KeptListOutput, A2uiError> {
-        let mut rows = self.backend.kept()?;
-        let_go_of_old(self.backend.as_ref(), &mut rows, self.clock.now_ms())?;
+        let now_ms = self.clock.now_ms();
+        let rows = self.backend.kept(now_ms)?;
+        if !rows.is_empty() {
+            // Not only where one is too old: the clock is looked at, and one kept
+            // while it was wrong is put right.
+            self.backend.commit(&[Change::ExpireKept { now_ms }])?;
+        }
         let inner = self.read()?;
         let kept = rows
             .into_iter()
             .rev()
+            .filter(|row| !expired(row))
             .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
             .map(|row| KeptPanel {
                 here: inner.places_of(&row.panel_id, self),
@@ -328,8 +478,9 @@ impl Store {
         Ok(KeptListOutput { kept })
     }
 
-    /// `a2ui.kept_remove`: remove one kept state for good, from the disk too. The
-    /// person alone asks.
+    /// `a2ui.kept_remove`: remove one kept state, from the disk too: the file is
+    /// rewritten, and where that cannot be now it is owed. The person alone asks.
+    /// A panel that is still there may hold the same values in its history.
     ///
     /// # Errors
     /// `NOT_FOUND` `a2ui_unknown_kept`.
@@ -345,6 +496,9 @@ impl Store {
         self.backend.commit(&[Change::RemoveKept {
             kept_id: input.kept_id.clone(),
         }])?;
+        if let Err(error) = self.backend.wipe() {
+            tracing::warn!(%error, "a2ui: the file is rewritten later, a state was removed");
+        }
         Ok(KeptRemoveOutput {
             kept_id: input.kept_id.clone(),
         })

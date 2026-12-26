@@ -9,7 +9,7 @@
 //! module's facade (feature `module`) reaches them, behind the `Present`
 //! (or, for `action_emit`, `Decide`) witness.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -24,7 +24,7 @@ use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
     reason, A2uiBatchVm, A2uiMessage, ActionRecord, Arrival, Catalog, Change, Floor, Floors,
     PeerId, PortError, Receipt, Remote, SnapshotRow, StateBackend, StateCodec, SurfaceRow,
-    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS,
+    CATALOG_ID, CHROME_SOURCE, DISMISSED_EVENT, LIMITS, RESTORED_EVENT,
 };
 use loro::{ContainerID, ContainerType, LoroDoc, VersionVector, ID};
 use serde::{Deserialize, Serialize};
@@ -198,6 +198,10 @@ struct Inner {
     /// When a panel's state was last kept because it was only changed, by
     /// `panel_id` ([`Inner::keep_changed`]).
     kept_changed: BTreeMap<String, u64>,
+    /// The ids of stored rows that could neither be drawn nor kept elsewhere
+    /// ([`kept::let_go_of_refused`]): they are not among `surfaces`, and nothing
+    /// is written over them.
+    left: BTreeSet<String>,
 }
 
 impl Inner {
@@ -440,7 +444,9 @@ pub struct Store {
     clock: Arc<dyn Clock>,
     peer: PeerId,
     /// [`KEEPS_WHAT_IS_DISMISSED`]; a test turns it on.
-    keeps_what_is_dismissed: bool,
+    keeps_what_is_dismissed: AtomicBool,
+    /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
+    keeps_at_most: AtomicU64,
     inner: RwLock<Inner>,
     /// Locked only while `inner` is (lock order: `inner`, then this).
     subscribers: Mutex<Vec<Subscriber>>,
@@ -839,9 +845,9 @@ impl Store {
                 Err(error) => {
                     tracing::warn!(
                         reason = error.reason().unwrap_or_default(),
-                        "a2ui: a stored panel that cannot be read was kept raw and evicted"
+                        "a2ui: a stored panel cannot be read"
                     );
-                    unreadable.push(stored.row);
+                    unreadable.push(kept::Unreadable::of(stored));
                     continue;
                 }
             };
@@ -858,26 +864,27 @@ impl Store {
             );
         }
         let now = clock.now_ms();
-        kept::let_go_of_refused(
+        let left = kept::let_go_of_refused(
             backend.as_ref(),
             unreadable,
             &mut surfaces,
             &mut floors,
             now,
         )?;
-        let mut kept = backend.kept()?;
-        kept::let_go_of_old(backend.as_ref(), &mut kept, now)?;
+        let kept = kept::kept_at_opening(backend.as_ref(), now);
         Ok(Self {
             backend,
             codec,
             catalogs,
             clock,
             peer,
-            keeps_what_is_dismissed: KEEPS_WHAT_IS_DISMISSED,
+            keeps_what_is_dismissed: AtomicBool::new(KEEPS_WHAT_IS_DISMISSED),
+            keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
             inner: RwLock::new(Inner {
                 surfaces,
                 floors,
                 kept_changed: kept::last_changed(&kept),
+                left,
             }),
             subscribers: Mutex::new(Vec::new()),
         })
@@ -1188,6 +1195,11 @@ impl Store {
             let live = Self::reach(&inner, key, id, true)?;
             live.heard(caller)?;
             Some(live)
+        } else if inner.left.contains(id) {
+            return Err(A2uiError::refuse(
+                reason::RESERVED,
+                "a panel that cannot be read lies under this id",
+            ));
         } else {
             None
         };
@@ -1222,15 +1234,15 @@ impl Store {
                 surface_id: victim.clone(),
             });
         }
-        // Another definition, or the whole of `/state` anew: what it was is
-        // kept too, at most once an hour.
+        // Another definition, or another `/state` in place of the whole one:
+        // what it was is kept too.
         let replaced = previous.filter(|live| {
-            input.state.is_some()
-                || live.row.definition.as_ref() != Some(&definition_text)
+            live.row.definition.as_ref() != Some(&definition_text)
                 || live.row.title != input.title
+                || LoroCodec::state(&live.doc) != state
         });
         let replaced = match replaced {
-            Some(live) => inner.keep_changed(live, KeptWhy::Replaced, now)?,
+            Some(live) => inner.keep_replaced(live, caller, now)?,
             None => None,
         };
         let kept = noted(replaced.as_ref());
@@ -1432,7 +1444,7 @@ impl Store {
 
         let now = self.clock.now_ms();
         let replaced = if whole {
-            inner.keep_changed(live, KeptWhy::Replaced, now)?
+            inner.keep_replaced(live, caller, now)?
         } else {
             None
         };
@@ -1551,7 +1563,7 @@ impl Store {
                     ..live.row.clone()
                 };
                 let mut changes: Vec<Change> = self
-                    .keep_dismissed(live, KeptWhy::Dismissed)?
+                    .keep_dismissed(&inner, live, KeptWhy::Dismissed)?
                     .into_iter()
                     .collect();
                 changes.extend([
@@ -1606,7 +1618,7 @@ impl Store {
             epoch: inner.next_epoch(id)?,
             ..live.row.clone()
         };
-        let mut changes: Vec<Change> = self.keep_dismissed(live, why)?.into_iter().collect();
+        let mut changes: Vec<Change> = self.keep_dismissed(inner, live, why)?.into_iter().collect();
         changes.push(Change::PutSurface(tombstone.clone()));
         changes.push(Change::DeleteSurface {
             surface_id: id.to_owned(),
@@ -1618,6 +1630,27 @@ impl Store {
             self.emit(&delete_batch(id, revision), true);
         }
         Ok(revision)
+    }
+
+    /// Write `surface_restored` into the log of `live`, whose document goes: `row`
+    /// is what it becomes, `actions` its log in memory. The changes that store it.
+    fn tell_restored(
+        live: &Live,
+        row: &mut SurfaceRow,
+        actions: &mut Vec<ActionRecord>,
+        now: u64,
+    ) -> Result<Vec<Change>, A2uiError> {
+        let surface_id = live.row.surface_id.as_str();
+        let action = chrome_action(live, RESTORED_EVENT, now)?;
+        row.action_seq = action.seq;
+        row.unread_restore = action.seq;
+        actions.push(action.clone());
+        let mut changes = vec![Change::AppendAction {
+            surface_id: surface_id.to_owned(),
+            action,
+        }];
+        changes.extend(Self::trim_actions(surface_id, actions));
+        Ok(changes)
     }
 
     /// Drop the oldest actions past `a2uiMaxRetainedActions`.
@@ -2143,6 +2176,11 @@ impl Store {
         );
 
         let mut inner = self.write()?;
+        if inner.left.contains(id) {
+            // What lies under this id could not be read, nor kept elsewhere: it
+            // is not written over, and the row waits.
+            return Ok(Receipt::Deferred);
+        }
         let now = self.clock.now_ms();
         let local = inner.surfaces.get(id);
         if local.is_some_and(|live| remote <= definition_key(&live.row)) {
@@ -2206,6 +2244,18 @@ impl Store {
             restored: local.is_some_and(|live| live.row.restored),
             unread_restore: local.map_or(0, |live| live.row.unread_restore),
         };
+        // Another document in the place of the one an agent here has a token of:
+        // the person restored or drew it anew on another device. The agent finds
+        // that in its log and changes nothing before it has read it (D-125). Its
+        // own redraw is no arrival.
+        let mut row = row;
+        let mut actions = local.map(|live| live.actions.clone()).unwrap_or_default();
+        let mut told = Vec::new();
+        if let Some(live) = local
+            .filter(|live| !same_doc && live.is_live() && live.row.owner_token_sha256.is_some())
+        {
+            told = Self::tell_restored(live, &mut row, &mut actions, now)?;
+        }
         let was_live = local.is_some_and(Live::is_live);
         // Only a definition change between two drawn ones of one catalog
         // updates the components alone; a change into, out of or within a
@@ -2246,6 +2296,7 @@ impl Store {
                 covered: live.deltas_held,
             });
         }
+        changes.extend(told);
         self.backend.commit_arrival(&changes)?;
 
         inner.note_changed(kept);
@@ -2255,6 +2306,7 @@ impl Store {
         let live = match inner.surfaces.remove(id) {
             Some(mut live) => {
                 live.row = row;
+                live.actions = actions;
                 live.definition = Some(parsed);
                 if let Some(doc) = doc {
                     live.doc = doc;
@@ -2314,9 +2366,9 @@ impl Store {
         };
         let was_live = live.is_live();
         let revision = live.row.revision + 1;
-        let mut changes: Vec<Change> = last_state(live, KeptWhy::RemovedElsewhere, now)?
+        let mut changes: Vec<Change> = self
+            .keep_dismissed(inner, live, KeptWhy::RemovedElsewhere)?
             .into_iter()
-            .map(Change::KeepState)
             .collect();
         let row = SurfaceRow {
             title: None,

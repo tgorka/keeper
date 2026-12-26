@@ -80,9 +80,11 @@ pub enum KeptWhy {
     ReplacedElsewhere,
     /// Another device changed it. Kept at most once an hour for each panel.
     ChangedElsewhere,
-    /// Its components or its whole `/state` were replaced on this device. Kept
-    /// at most once an hour for each panel.
+    /// An agent replaced its components or its whole `/state` on this device.
+    /// Kept at most once an hour for each panel.
     Replaced,
+    /// The person replaced them.
+    ReplacedByPerson,
     /// The person put a saved state in its place.
     RestoredOver,
     /// The person dismissed it.
@@ -93,13 +95,14 @@ pub enum KeptWhy {
 
 impl KeptWhy {
     /// Every one.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Evicted,
         Self::Refused,
         Self::RemovedElsewhere,
         Self::ReplacedElsewhere,
         Self::ChangedElsewhere,
         Self::Replaced,
+        Self::ReplacedByPerson,
         Self::RestoredOver,
         Self::Dismissed,
         Self::Deleted,
@@ -115,9 +118,29 @@ impl KeptWhy {
             Self::ReplacedElsewhere => "replaced_elsewhere",
             Self::ChangedElsewhere => "changed_elsewhere",
             Self::Replaced => "replaced",
+            Self::ReplacedByPerson => "replaced_by_person",
             Self::RestoredOver => "restored_over",
             Self::Dismissed => "dismissed",
             Self::Deleted => "deleted",
+        }
+    }
+
+    /// What gives way under a bound, the lowest first and among equals the oldest:
+    /// 0, the panel was only changed; 1, its own agent deleted it; 2, the person
+    /// did something or the panel was lost. So no agent, however often it draws,
+    /// replaces and deletes, pushes out what is of weight 2.
+    #[must_use]
+    pub const fn weight(self) -> u8 {
+        match self {
+            Self::Replaced | Self::ChangedElsewhere => 0,
+            Self::Deleted => 1,
+            Self::Evicted
+            | Self::Refused
+            | Self::RemovedElsewhere
+            | Self::ReplacedElsewhere
+            | Self::ReplacedByPerson
+            | Self::RestoredOver
+            | Self::Dismissed => 2,
         }
     }
 

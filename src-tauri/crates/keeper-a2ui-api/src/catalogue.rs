@@ -202,7 +202,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "a2ui.kept_remove",
         (Kind::Command, Effect::Decide),
-        "for the person alone: remove one kept state from this device for good",
+        "for the person alone: remove one kept state from this device and its disk; a panel that is \
+         still there may hold the same values in its own history",
         (schema::<KeptRemoveInput>, schema::<KeptRemoveOutput>),
         None,
         &["a2ui", "forget"],

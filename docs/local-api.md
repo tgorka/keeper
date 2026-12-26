@@ -982,7 +982,7 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
   `a2ui.kept_remove`) are the person's alone, in keeper's window: to every door they are unknown operations.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.
-  When the person restores an earlier state in the place of your panel, your token stays good, but `a2ui.state_patch`,
+  When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
   `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
   polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it
   shows; after a restart of keeper you may have to poll once more

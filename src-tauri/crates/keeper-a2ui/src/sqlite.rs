@@ -97,29 +97,38 @@ const MIGRATIONS: &[&str] = &[
     UPDATE surface SET panel_id = lower(hex(randomblob(16)));
     ALTER TABLE surface ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;",
     // v7 (D-125): the last states of panels that went, on this device alone.
-    // The definition's text names its catalog, digest and slot, as a surface's
-    // does. `state` is JSON; where it is not there the blobs are, as they lay.
-    // And which `surface_restored` action a panel's agent has yet to read.
+    // What is in one stands in tables of its own, so that listing them and
+    // letting go of some walks no page of it. The definition's text names its
+    // catalog, digest and slot, as a surface's does; `state` is JSON, and where
+    // it is not there the blobs are. And which `surface_restored` action a
+    // panel's agent has yet to read. The last line has the file rewritten once,
+    // for the pieces of what older keepers removed from it.
     "CREATE TABLE kept (
         seq INTEGER PRIMARY KEY,
         kept_id TEXT NOT NULL UNIQUE,
         panel_id TEXT NOT NULL,
         surface_id TEXT NOT NULL,
-        title TEXT,
-        definition TEXT,
-        state TEXT,
         why TEXT NOT NULL,
+        weight INTEGER NOT NULL,
         kept_at_ms INTEGER NOT NULL,
         counted_from_ms INTEGER NOT NULL,
         wire_authored INTEGER NOT NULL,
-        bytes INTEGER NOT NULL
+        bytes INTEGER NOT NULL,
+        raw INTEGER NOT NULL,
+        title TEXT
+    ) STRICT;
+    CREATE TABLE kept_content (
+        seq INTEGER PRIMARY KEY REFERENCES kept ON DELETE CASCADE,
+        definition TEXT,
+        state TEXT
     ) STRICT;
     CREATE TABLE kept_blob (
-        kept_id TEXT NOT NULL REFERENCES kept (kept_id) ON DELETE CASCADE,
+        kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
         seq INTEGER NOT NULL,
         bytes BLOB NOT NULL,
-        PRIMARY KEY (kept_id, seq)
+        PRIMARY KEY (kept_seq, seq)
     ) STRICT;
+    INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 1);
     ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
 ];
 
@@ -216,9 +225,11 @@ impl LocalSqliteBackend {
             return Err(PortError::Storage(format!("journal mode {mode}, not wal")));
         }
         // What is deleted is overwritten with zeros (D-125): this holds for a
-        // connection, not for the file.
+        // connection, not for the file. A rewrite of the file keeps its copy in
+        // memory and not in a temporary file.
         conn.execute_batch(
-            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; \
+             PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
         )
         .map_err(storage)?;
         migrate(&mut conn)?;
@@ -400,6 +411,7 @@ fn removes(change: &Change) -> bool {
         | Change::ReplaceState { snapshot: None, .. }
         | Change::KeepState(_)
         | Change::RemoveKept { .. }
+        | Change::RemoveKeptOf { .. }
         | Change::ExpireKept { .. } => true,
         Change::PutSurface(_)
         | Change::ReplaceState { .. }
@@ -800,6 +812,7 @@ fn apply(
         }
         Change::KeepState(state) => kept::keep(tx, state)?,
         Change::RemoveKept { kept_id } => kept::remove(tx, kept_id)?,
+        Change::RemoveKeptOf { panel_id } => kept::remove_of(tx, panel_id)?,
         Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
     }
     Ok(())
@@ -845,12 +858,32 @@ impl StateBackend for LocalSqliteBackend {
             .collect()
     }
 
-    fn kept(&self) -> Result<Vec<KeptRow>, PortError> {
-        kept::all(&*self.conn()?)
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+        let conn = self.conn()?;
+        kept::all(&conn, now_ms)
     }
 
-    fn kept_whole(&self, kept_id: &str) -> Result<Option<KeptWhole>, PortError> {
-        kept::whole(&*self.conn()?, kept_id)
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+        let conn = self.conn()?;
+        kept::whole(&conn, kept_id, now_ms)
+    }
+
+    /// `secure_delete` overwrites a cell that is deleted, and not what is left of
+    /// one that moved to another page before that. Only a rewrite of the whole
+    /// file has none of it.
+    fn wipe(&self) -> Result<(), PortError> {
+        let conn = self.conn()?;
+        if !kept::wipe_owed(&conn)? {
+            return Ok(());
+        }
+        conn.execute_batch("VACUUM").map_err(storage)?;
+        if !cut_the_log(&conn) {
+            self.log_owed.store(true, Ordering::SeqCst);
+            return Err(PortError::Storage(
+                "a2ui.db's log is being read and was not cut".to_owned(),
+            ));
+        }
+        kept::wiped(&conn)
     }
 
     fn floors(&self) -> Result<Floors, PortError> {
@@ -922,7 +955,9 @@ pub(crate) fn back_to(version: usize, data_dir: &Path) {
     }
     let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
     conn.execute_batch(
-        "DROP TABLE kept_blob; DROP TABLE kept; ALTER TABLE surface DROP COLUMN unread_restore;",
+        "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
+         ALTER TABLE surface DROP COLUMN unread_restore; \
+         DELETE FROM meta WHERE key LIKE 'kept_%';",
     )
     .expect("back to v6");
     if version < 6 {
@@ -1043,7 +1078,11 @@ mod tests {
         let left: i64 = backend
             .conn()
             .expect("conn")
-            .query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key NOT LIKE 'kept_%'",
+                [],
+                |r| r.get(0),
+            )
             .expect("meta");
         assert_eq!(left, 1, "only the peer id is left in meta");
 

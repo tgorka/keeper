@@ -32,27 +32,39 @@ says of such a text whether it may be drawn, and draws it again.
 - **The person's alone.** `a2ui.state_check` and `a2ui.surface_restore` are `decide`: to an agent's door they do not exist.
 - **Or here, in its own place.** `a2ui.surface_restore` with `here` puts a state in the place of a panel of the same `panel_id`, and of no other. It
   is a new document, so that no change made of the present state, here or on another device, enters it. The present state is kept first, in the
-  same commit, and that is the undo. The panel keeps its token, its marks and its slot; a dismissed one comes back under its id while its row is
+  same commit, and that is the undo; where it cannot be kept, nothing takes its place. A kept state that is drawn is kept no more, so undo pressed to and fro pushes
+  out nothing. The panel keeps its token, its marks and its slot; a dismissed one comes back under its id while its row is
   there. A present panel from a newer keeper is not replaced, for nothing here could draw it again.
 - **The agent hears of it before it goes on.** What it was about to send was thought for the other state. It finds `surface_restored` from keeper's
   chrome in the action log, and until it has read that, its patches, upserts and deletes are refused (`a2ui_restored_since`). The end of the
-  log counts as well, for the event may have been trimmed: no agent is locked out for good. The poll stays a read. It writes nothing; how far
+  log counts as well, for the event may have been trimmed: no agent is locked out for good. It hears in the same way of a newer document from another device, as a
+  restore there makes. The poll stays a read. It writes nothing; how far
   the agent has read is remembered in memory, and its next change of the panel takes the stored mark away. After a restart it polls once more. The person
   is never refused.
-- **keeper keeps the last state of a panel that goes**, in a table of its own on the device (schema v7): before an eviction, before what does not
-  pass the check at start is let go, before another device's removal or newer document, and before a restore here and its undo. What is only
-  changed, by its agent replacing the components or the whole `/state` or by another device, is kept at most once an hour for each panel. The state is
-  written in the transaction of the change that takes it away. `a2ui.kept_list` and `a2ui.kept_remove` are the person's alone; no agent is told
-  that there is such a state, and nothing of one is handed to a replica, whatever is synced.
+- **keeper keeps the last state of a panel that goes**, in tables of their own on the device (schema v7): before an eviction, before what does not
+  pass the check at start is let go, before another device's newer document, before a restore here and its undo, and before the person replaces the components or the whole
+  `/state`. Where an agent replaces them, or another device changes the panel, it is kept at most once an hour for each panel. The state is
+  written in the transaction of the change that takes it away, and without the panel's history. `a2ui.kept_list` and `a2ui.kept_remove` are the
+  person's alone; no agent is told that there is such a state, and nothing of one is handed to a replica, whatever is synced.
 - **What the person dismisses, and what an agent deletes, leaves nothing yet.** A dismissal has always removed the definition and the state for good, and the owner
   has not said yet whether keeper may keep a copy. It is built and tested behind one constant, `KEEPS_WHAT_IS_DISMISSED` in
-  `keeper-a2ui/src/store/kept.rs`, which is off. What was kept of the panel before that moment, for another reason, stays and goes by the bounds below.
-- **Bounds.** At most 20 panels, 10 states of each, 32 MB together, 30 days (`a2uiKept*` in `limits.json`). The oldest goes first, in the order they were
-  kept and not by their time, and age is never counted from before the state kept last, so a clock that was set back removes nothing early.
+  `keeper-a2ui/src/store/kept.rs`, which is off. **Off:** the person's dismissal also removes, in the same commit, everything kept of that panel before, unless another
+  panel that is shown has the same `panel_id`; an agent's delete keeps nothing and removes nothing; and what another device removes is not kept, for that may be the person's
+  dismissal there. **On:** each of the three leaves the last state, and the earlier ones stay to their bounds.
+- **Bounds.** At most 20 panels, 10 states of each, 32 MB together, 30 days (`a2uiKept*` in `limits.json`). Under each of the first three, what an agent or another device only
+  changed goes first, then what an agent deleted, then the rest, and among equals the oldest in the order they were kept: no agent, however often it draws and
+  deletes, pushes out what a person's act or a loss left.
+- **A clock that jumps is not believed at once.** An age goes on with the clock as long as that moves by no more than a day between two looks. A larger jump counts when the clock
+  has gone on from there for a day. Until then what would be too old is out of reach and not removed. So a clock that was wrong for a while neither removes a state
+  early nor keeps one for a year.
 - **What cannot be read stops nothing.** A definition, a text, a snapshot or a delta that cannot be read takes its own panel out, and what lay there is kept byte by
-  byte; an action that cannot be read is passed over. Before, one such row kept the store from opening and with it every panel.
-- **Removed is off the disk.** SQLite overwrites what is deleted (`secure_delete`), and its write-ahead log is cut after the commit and again when
-  the store opens, for a crash may come in between.
+  byte; `a2ui.state_check` answers the parts that can be read and names the ones that cannot. An action that cannot be read is passed over. What cannot be kept either, for it
+  is larger than 32 MB or the disk is full, stays where it lies: it is not drawn, nobody writes over its id, and the next start tries again. No damage to the
+  tables of kept states keeps the panels from opening.
+- **Removed is off the disk.** SQLite overwrites what is deleted (`secure_delete`), but a cell that moved between pages before that may have left a piece where it was. So after
+  `a2ui.kept_remove` the file is written anew (`VACUUM`) and its log is cut. What goes by a bound, by age or with a dismissal leaves a stored sign that this is owed, and it is
+  done when the store opens or at the next `a2ui.kept_remove`, never on an agent's call. It is done once with the step to v7, for what was removed before.
+  A panel that is still there may hold a removed value in its own history, until it goes.
 - **Exact numbers.** `keeper-a2ui` asks for `serde_json`'s `float_roundtrip`: without it a number of 17 digits could come back changed in its last one.
   Loro, which holds a panel's state, turns it on already; it is asked for by name so that a saved state does not lose it with a change of Loro.
 - **Not here yet.** What was typed and not sent, and the window's buttons. The format has room for the typed text and for who drew the panel; this keeper writes neither and passes over both.

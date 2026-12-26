@@ -164,12 +164,29 @@ pub struct KeptState {
     pub why: KeptWhy,
     /// The clock when it was kept.
     pub kept_at_ms: u64,
-    /// The panel's own last moment, or the clock when that is later. A backend
-    /// counts the age from here, and never from before what it kept last: a
-    /// clock that was set back for a while makes nothing look old.
-    pub counted_from_ms: u64,
     pub wire_authored: bool,
     pub content: KeptContent,
+}
+
+impl KeptState {
+    /// The bytes of its texts and its blob; 0 for what the backend holds.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let (title, rest) = match &self.content {
+            KeptContent::Json {
+                title,
+                definition,
+                state,
+            } => (title, definition.len() + state.len()),
+            KeptContent::Blob {
+                title,
+                definition,
+                snapshot,
+            } => (title, definition.len() + snapshot.len()),
+            KeptContent::Held => return 0,
+        };
+        u64::try_from(rest + title.as_ref().map_or(0, String::len)).unwrap_or(u64::MAX)
+    }
 }
 
 /// What of a panel is kept.
@@ -182,8 +199,8 @@ pub enum KeptContent {
         definition: String,
         state: String,
     },
-    /// The same, `/state` as a snapshot of the codec: it nests deeper than JSON
-    /// is read.
+    /// The same, `/state` as a snapshot of the codec without its history: it
+    /// nests deeper than JSON is read.
     Blob {
         title: Option<String>,
         definition: String,
@@ -202,8 +219,12 @@ pub struct KeptRow {
     pub surface_id: String,
     pub title: Option<String>,
     pub why: KeptWhy,
+    /// The clock when it was kept; where that is later than now, as long ago as
+    /// it is old.
     pub kept_at_ms: u64,
-    pub counted_from_ms: u64,
+    /// How long it has been kept, by a clock that is not believed at once when
+    /// it jumps.
+    pub age_ms: u64,
     pub wire_authored: bool,
     /// The bytes of its texts and blobs.
     pub bytes: u64,
@@ -215,6 +236,8 @@ pub struct KeptRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptWhole {
     pub row: KeptRow,
+    /// It has a title, which is not UTF-8.
+    pub title_lost: bool,
     /// `None` where it is not UTF-8.
     pub definition: Option<String>,
     /// `/state` as JSON; `None` where it is in `blobs`.
@@ -258,11 +281,15 @@ pub enum Change {
     },
     /// Keep a panel's state, before the change of the same commit that removes
     /// or replaces it. The kept ones past a bound of `limits.json` go in the same
-    /// transaction, the oldest first. This and the two below are this device's
-    /// alone: a replicating backend hands nothing of them on.
+    /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
+    /// oldest. One of the highest weight is there once this is committed: a
+    /// backend that cannot keep it fails the commit. This and the three below are
+    /// this device's alone: a replicating backend hands nothing of them on.
     KeepState(KeptState),
-    /// Remove one kept state.
+    /// Remove one kept state, if it is there.
     RemoveKept { kept_id: String },
+    /// Remove every kept state of a panel.
+    RemoveKeptOf { panel_id: String },
     /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
     ExpireKept { now_ms: u64 },
 }
@@ -384,17 +411,32 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn floors(&self) -> Result<Floors, PortError>;
 
-    /// Every kept state without its content, oldest first.
+    /// Every kept state without its content, oldest first, with its age at
+    /// `now_ms`. One whose row cannot be read is passed over.
     ///
     /// # Errors
     /// [`PortError::Storage`].
-    fn kept(&self) -> Result<Vec<KeptRow>, PortError>;
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError>;
 
-    /// One kept state whole, if it is there.
+    /// One kept state whole, if it is there and its row can be read.
     ///
     /// # Errors
     /// [`PortError::Storage`].
-    fn kept_whole(&self, kept_id: &str) -> Result<Option<KeptWhole>, PortError>;
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError>;
+
+    /// Rewrite what is on the disk without the pieces of kept states that were
+    /// removed, if any were since it was done last. It takes as long as the whole
+    /// file does, so it is never done for an agent's call.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`]: it could not be done now and stays owed.
+    fn wipe(&self) -> Result<(), PortError>;
+
+    /// The surfaces the store leaves where they lie: it neither draws them nor
+    /// could it let go of them. Called once, as the store opens. A backend with
+    /// a remote side forgets what [`StateBackend::load`] queued for them and
+    /// touches no row.
+    fn set_aside(&self, _surface_ids: &[String]) {}
 
     /// Apply `changes` all or none, durably, before returning.
     /// [`Change::DeleteSurface`] and [`Change::EvictSurface`] raise the
@@ -524,11 +566,14 @@ mod tests {
             fn floors(&self) -> Result<Floors, PortError> {
                 Ok(Floors::default())
             }
-            fn kept(&self) -> Result<Vec<KeptRow>, PortError> {
+            fn kept(&self, _: u64) -> Result<Vec<KeptRow>, PortError> {
                 Ok(Vec::new())
             }
-            fn kept_whole(&self, _: &str) -> Result<Option<KeptWhole>, PortError> {
+            fn kept_whole(&self, _: &str, _: u64) -> Result<Option<KeptWhole>, PortError> {
                 Ok(None)
+            }
+            fn wipe(&self) -> Result<(), PortError> {
+                Ok(())
             }
             fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
                 self.0

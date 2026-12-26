@@ -98,6 +98,13 @@ pub const OTHER_PANEL: &str = "a2ui_other_panel";
 /// and has not read that yet: what it sends was thought for the other state.
 pub const RESTORED_SINCE: &str = "a2ui_restored_since";
 
+/// `RESOURCE_EXHAUSTED`: the present state is too large to be kept, so nothing
+/// takes its place: there would be no undo.
+pub const KEPT_BYTES: &str = "a2ui_kept_bytes";
+/// `CONFLICT`: under this id lies a panel that could neither be read nor kept
+/// elsewhere. It stays until it can be.
+pub const RESERVED: &str = "a2ui_reserved";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
@@ -141,6 +148,8 @@ pub const ALL: &[(&str, &str)] = &[
     (UNKNOWN_KEPT, NOT_FOUND),
     (OTHER_PANEL, INVALID_ARGUMENT),
     (RESTORED_SINCE, CONFLICT),
+    (KEPT_BYTES, RESOURCE_EXHAUSTED),
+    (RESERVED, CONFLICT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.

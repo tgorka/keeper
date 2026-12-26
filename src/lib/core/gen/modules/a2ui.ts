@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "4ba850b457b6f16b1e98daab3330f0fd995e8de3cfa93dcff147341bfe35bdc7";
+export const MODULE_DIGEST = "f88d0a139453d6cdeeaa04dab0b45dbb4d7462dc309d50d5f6302ff1850dd020";
 
 export type { A2uiBatchVm };
 
@@ -140,7 +140,8 @@ export type KeptRemoveInput = {
 };
 
 /**
- * `a2ui.kept_remove`'s answer: it is gone, and nothing brings it back.
+ * `a2ui.kept_remove`'s answer: the kept state is gone, and nothing brings it
+ * back. A panel that is still there may hold the same values in its history.
  */
 export type KeptRemoveOutput = {
   kept_id: string;
@@ -149,7 +150,7 @@ export type KeptRemoveOutput = {
 /**
  * Why keeper kept a panel's state by itself.
  */
-export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "restored_over" | "dismissed" | "deleted";
+export type KeptWhy = "evicted" | "refused" | "removed_elsewhere" | "replaced_elsewhere" | "changed_elsewhere" | "replaced" | "replaced_by_person" | "restored_over" | "dismissed" | "deleted";
 
 /**
  * A panel as it is now, beside a saved state of it.
@@ -225,6 +226,25 @@ export type SavedPanel = {
 };
 
 /**
+ * A part of a kept state that cannot be read.
+ */
+export type SavedPart = "title" | "definition" | "state" | "last_changes";
+
+/**
+ * The parts of a kept state something of is lost.
+ */
+export type SavedParts = {
+  catalog_id?: string | null;
+  components?: Array<Record<string, unknown>> | null;
+  lost: Array<SavedPart>;
+  /**
+   * `/state`, as far as it can be read.
+   */
+  state?: Record<string, unknown> | null;
+  title?: string | null;
+};
+
+/**
  * `a2ui.state_check`'s input: one of the two.
  */
 export type StateCheckInput = {
@@ -259,6 +279,11 @@ export type StateCheckOutput = {
    * How each panel of its `panel_id` that is shown now differs from it.
    */
   now: Array<PanelNow>;
+  /**
+   * Of a kept state that was damaged when it was kept: what of it can still
+   * be read, and what cannot.
+   */
+  parts?: SavedParts | null;
   /**
    * Why not: the reason it would be refused with.
    */

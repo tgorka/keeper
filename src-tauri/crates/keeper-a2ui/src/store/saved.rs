@@ -12,14 +12,12 @@
 use std::collections::BTreeSet;
 
 use keeper_a2ui_api::op::{
-    PanelNow, StateCheckInput, StateCheckOutput, StateExportOutput, SurfaceInput,
+    PanelNow, SavedParts, StateCheckInput, StateCheckOutput, StateExportOutput, SurfaceInput,
     SurfaceRestoreInput, SurfaceRestoreOutput, ValueChange, ValueDifference,
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
-use keeper_a2ui_api::{
-    reason, Change, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS, RESTORED_EVENT,
-};
+use keeper_a2ui_api::{reason, Change, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS};
 use loro::LoroDoc;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -27,9 +25,8 @@ use std::sync::atomic::AtomicU64;
 
 use super::kept::{last_state, saved_of};
 use super::{
-    canonical_json, check_definition, chrome_action, full_batch, next_definition_rev, path_error,
-    random, recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live,
-    Store,
+    canonical_json, check_definition, full_batch, next_definition_rev, path_error, random,
+    recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live, Store,
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
@@ -141,6 +138,8 @@ struct Reading {
     /// Its members, where they are what they should be. A newer file's are
     /// those this keeper knows, to be looked at and never drawn.
     panel: Option<SavedPanel>,
+    /// Of a damaged kept state: what is left of it, and what is lost.
+    parts: Option<SavedParts>,
     /// Its digest is another one, or gone.
     changed: bool,
     /// Why it is not drawn whatever it holds.
@@ -150,12 +149,13 @@ struct Reading {
 impl Reading {
     /// Of a state keeper kept by itself.
     fn of_kept(kept: KeptWhole) -> Self {
-        let panel = saved_of(kept);
+        let (panel, parts) = saved_of(kept);
         Self {
             refused: panel
                 .is_none()
                 .then(|| A2uiError::refuse(reason::SAVED_DAMAGED, "the kept state cannot be read")),
             panel,
+            parts,
             changed: false,
         }
     }
@@ -163,6 +163,7 @@ impl Reading {
     fn refused(error: A2uiError) -> Self {
         Self {
             panel: None,
+            parts: None,
             changed: false,
             refused: Some(error),
         }
@@ -205,6 +206,7 @@ impl Reading {
         };
         Self {
             panel,
+            parts: None,
             changed,
             refused,
         }
@@ -464,6 +466,7 @@ impl Store {
             reason: refused.and_then(|error| error.reason().map(str::to_owned)),
             changed: reading.changed,
             saved: reading.panel,
+            parts: reading.parts,
             now,
             here,
         })
@@ -537,10 +540,15 @@ impl Store {
                 state: LoroCodec::state(&doc),
                 doc,
             };
+            // A kept state that is drawn is live again and kept no more: undoing to
+            // and fro takes two places among the kept ones and not ten.
+            let taken = input.kept_id.as_ref().map(|kept_id| Change::RemoveKept {
+                kept_id: kept_id.clone(),
+            });
             let (revision, undo) = if input.here.is_some() {
-                self.restore_here(&id, panel, drawn, declared)?
+                self.restore_here(&id, panel, drawn, declared, taken)?
             } else {
-                (self.restore_beside(&id, panel, drawn)?, None)
+                (self.restore_beside(&id, panel, drawn, taken)?, None)
             };
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
@@ -555,7 +563,8 @@ impl Store {
     /// Draw a saved state in the place of the surface `id`, which is of the same
     /// panel: as a new document, so that no change made of the present one
     /// anywhere merges into it. The present state is kept in the same commit, and
-    /// its kept id is what undoes this; a dismissed surface has none.
+    /// its kept id is what undoes this; where it cannot be kept nothing happens. A
+    /// dismissed surface has none.
     ///
     /// The surface stays what it is: its token, its marks and its slot. An agent
     /// that has the token finds `surface_restored` in the action log, and changes
@@ -566,6 +575,7 @@ impl Store {
         panel: SavedPanel,
         drawn: Drawn,
         declared: &[&str],
+        taken: Option<Change>,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
         let live = inner
@@ -600,6 +610,9 @@ impl Store {
         };
         let now = self.clock.now_ms();
         let kept = last_state(live, KeptWhy::RestoredOver, now)?;
+        if let Some(kept) = &kept {
+            self.keepable(kept)?;
+        }
         let undo = kept.as_ref().map(|kept| kept.kept_id.clone());
         let mut row = SurfaceRow {
             title: panel.title,
@@ -613,17 +626,10 @@ impl Store {
         let mut actions = live.actions.clone();
         let mut told = Vec::new();
         if live.row.owner_token_sha256.is_some() {
-            let action = chrome_action(live, RESTORED_EVENT, now)?;
-            row.action_seq = action.seq;
-            row.unread_restore = action.seq;
-            actions.push(action.clone());
-            told.push(Change::AppendAction {
-                surface_id: id.to_owned(),
-                action,
-            });
-            told.extend(Self::trim_actions(id, &mut actions));
+            told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }
-        let mut changes: Vec<Change> = kept.into_iter().map(Change::KeepState).collect();
+        let mut changes: Vec<Change> = taken.into_iter().collect();
+        changes.extend(kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
             surface_id: id.to_owned(),
@@ -655,7 +661,13 @@ impl Store {
     /// (`wire_authored`), for that is what is drawn: it leaves this device
     /// only to a target the wire reaches. In a full store it takes the place
     /// of a dismissed surface, at once, and never of a live one.
-    fn restore_beside(&self, id: &str, panel: SavedPanel, drawn: Drawn) -> Result<u64, A2uiError> {
+    fn restore_beside(
+        &self,
+        id: &str,
+        panel: SavedPanel,
+        drawn: Drawn,
+        taken: Option<Change>,
+    ) -> Result<u64, A2uiError> {
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
             return Err(A2uiError::internal("a random surface id came twice"));
@@ -676,12 +688,10 @@ impl Store {
             restored: true,
             unread_restore: 0,
         };
-        let mut changes: Vec<Change> = given_up
-            .iter()
-            .map(|victim| Change::EvictSurface {
-                surface_id: victim.clone(),
-            })
-            .collect();
+        let mut changes: Vec<Change> = taken.into_iter().collect();
+        changes.extend(given_up.iter().map(|victim| Change::EvictSurface {
+            surface_id: victim.clone(),
+        }));
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
             surface_id: id.to_owned(),

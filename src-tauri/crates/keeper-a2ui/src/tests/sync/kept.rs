@@ -100,13 +100,22 @@ fn what_another_device_takes_away_is_kept() {
         .expect("dismissed on A");
     settle(&clock, &[&a, &b]);
     assert!(b.store.state_get(Caller::Person, get("orders")).is_err());
-    expected.insert(0, (KeptWhy::RemovedElsewhere, json!("fifth")));
+    // It may be the person's dismissal there, so it is kept here only once such a
+    // one is kept at all.
+    if crate::store::KEEPS_WHAT_IS_DISMISSED {
+        expected.insert(0, (KeptWhy::RemovedElsewhere, json!("fifth")));
+    }
     assert_eq!(states(&b), expected);
     b.reopen(&clock);
     assert_eq!(states(&b), expected, "after a restart");
-    // On A the person removed it, which leaves something only once that is on.
-    let dismissed = states(&a).iter().any(|(why, _)| *why == KeptWhy::Dismissed);
-    assert_eq!(dismissed, crate::store::KEEPS_WHAT_IS_DISMISSED);
+
+    b.store.keep_what_is_dismissed();
+    adopted(&clock, &a, &b, "other", json!({"title": "sixth"}));
+    a.store
+        .surface_delete(Caller::Person, input("other", None))
+        .expect("dismissed on A");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(states(&b)[0], (KeptWhy::RemovedElsewhere, json!("sixth")));
 }
 
 /// Nothing of a kept state is handed to the replica: not from a panel that may
@@ -134,7 +143,7 @@ fn nothing_of_a_kept_state_reaches_the_replica() {
     let undo = here(&a, Some(text), None);
     here(&a, None, undo);
     let list = kept(&a);
-    assert!(list.len() >= 4, "{list:?}");
+    assert!(list.len() >= 3, "{list:?}");
     a.store
         .kept_remove(&KeptRemoveInput {
             kept_id: list[0].kept_id.clone(),
@@ -325,4 +334,147 @@ fn an_unreadable_row_stops_no_replication() {
         }
         assert_eq!(a.state("beside"), json!({"title": "x"}));
     }
+}
+
+/// The agent of a panel is on A, and the person restores an earlier state of it on
+/// B: on A the agent finds that in its log and changes nothing before it has read
+/// it. Its own redraws, on A, tell it nothing of the kind.
+#[test]
+fn an_agent_hears_of_a_restore_on_another_device() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, true, true);
+    let b = device(&hub, "dev-b", &clock, true, true);
+    let mut drawn = upsert("orders");
+    drawn.state = Some(object(json!({"title": "then"})));
+    let created = a.store.surface_upsert(Caller::Agent, drawn).expect("drawn");
+    let token = created.owner_token.expect("a token");
+    settle(&clock, &[&a, &b]);
+    let text = export(&b, "orders");
+    let change = |a: &Device, title: &str| {
+        let change = patch("orders", Some(&token), "/state/title", json!(title));
+        a.store.state_patch(Caller::Agent, change)
+    };
+    let events = |a: &Device| -> Vec<String> {
+        let page = a.store.action_poll(
+            Caller::Agent,
+            keeper_a2ui_api::op::ActionPollInput {
+                surface_id: "orders".to_owned(),
+                owner_token: Some(token.clone()),
+                cursor: None,
+                limit: None,
+            },
+        );
+        let actions = page.expect("polled").actions;
+        actions.into_iter().map(|action| action.event).collect()
+    };
+    // A redraw of its own, over a dismissal too, comes back from B and is no news.
+    change(&a, "now").expect("patched");
+    a.store
+        .surface_delete(Caller::Person, input("orders", None))
+        .expect("dismissed on A");
+    let mut again = redrawn("orders");
+    again.owner_token = Some(token.clone());
+    again.state = Some(object(json!({"title": "again"})));
+    a.store
+        .surface_upsert(Caller::Agent, again)
+        .expect("redrawn");
+    settle(&clock, &[&a, &b]);
+    b.store
+        .state_patch(
+            Caller::Person,
+            patch("orders", None, "/state/note", json!("from B")),
+        )
+        .expect("patched on B");
+    // Nor is a change within the document, its components' too.
+    let mut titled = redrawn("orders");
+    titled.title = Some("Titled on B".to_owned());
+    b.store
+        .surface_upsert(Caller::Person, titled)
+        .expect("drawn otherwise on B");
+    settle(&clock, &[&a, &b]);
+    change(&a, "still mine").expect("nothing to hear of");
+    settle(&clock, &[&a, &b]);
+
+    let restored = SurfaceRestoreInput {
+        text: Some(text),
+        kept_id: None,
+        here: Some("orders".to_owned()),
+    };
+    // B gave the panel an id of its own when it arrived, and keeps it over the
+    // redraw, so the file saved on B still fits there.
+    b.store.surface_restore(&restored).expect("here on B");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(a.state("orders"), json!({"title": "then"}));
+    for reopened in [false, true] {
+        if reopened {
+            a.reopen(&clock);
+        }
+        let stale = change(&a, "stale").expect_err("not heard yet");
+        assert_eq!(stale.reason(), Some(reason::RESTORED_SINCE));
+    }
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("orders"), json!({"title": "then"}));
+    let log = events(&a);
+    assert_eq!(
+        log,
+        [
+            keeper_a2ui_api::DISMISSED_EVENT,
+            keeper_a2ui_api::RESTORED_EVENT
+        ]
+    );
+    change(&a, "heard").expect("polled");
+    settle(&clock, &[&a, &b]);
+    assert_eq!(b.state("orders"), json!({"title": "heard"}));
+    assert_eq!(
+        states(&a)[0],
+        (KeptWhy::ReplacedElsewhere, json!("still mine"))
+    );
+}
+
+/// A row that is left where it lies is not sent, not written over by what arrives
+/// under its id, and stops nobody else.
+#[test]
+fn a_row_left_behind_is_neither_sent_nor_written_over() {
+    let clock = ManualClock::at(T0);
+    let hub = Hub::new();
+    let mut a = device(&hub, "dev-a", &clock, false, false);
+    let b = device(&hub, "dev-b", &clock, false, false);
+    for id in ["orders", "beside"] {
+        a.store
+            .surface_upsert(Caller::Person, upsert(id))
+            .expect("drawn");
+    }
+    let conn = Connection::open(a.dir.path().join("a2ui/a2ui.db")).expect("db");
+    conn.execute_batch(
+        "UPDATE snapshot SET bytes = zeroblob(34000000) WHERE surface_id = 'orders'",
+    )
+    .expect("edited");
+    a.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(surface_rows(&hub, "a2ui_surfaces", "beside"), 1);
+    for table in ["a2ui_surfaces", "a2ui_snapshots", "a2ui_deltas"] {
+        assert_eq!(surface_rows(&hub, table, "orders"), 0, "{table}");
+    }
+    let mut theirs = upsert("orders");
+    theirs.state = Some(object(json!({"title": "theirs"})));
+    b.store
+        .surface_upsert(Caller::Person, theirs)
+        .expect("drawn on B");
+    settle(&clock, &[&a, &b]);
+    assert!(a.store.state_get(Caller::Person, get("orders")).is_err());
+    let lies: i64 = conn
+        .query_row(
+            "SELECT length(bytes) FROM snapshot WHERE surface_id = 'orders'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("it lies there");
+    assert_eq!(lies, 34_000_000);
+    // Once it can be kept it is, and what waited arrives.
+    conn.execute_batch("UPDATE snapshot SET bytes = x'00' WHERE surface_id = 'orders'")
+        .expect("mended");
+    a.reopen(&clock);
+    settle(&clock, &[&a, &b]);
+    assert_eq!(a.state("orders"), json!({"title": "theirs"}));
 }

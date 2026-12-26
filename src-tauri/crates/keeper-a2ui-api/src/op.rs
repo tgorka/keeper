@@ -273,11 +273,46 @@ pub struct StateCheckOutput {
     /// What is in it, wherever that could be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<SavedPanel>,
+    /// Of a kept state that was damaged when it was kept: what of it can still
+    /// be read, and what cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<SavedParts>,
     /// How each panel of its `panel_id` that is shown now differs from it.
     pub now: Vec<PanelNow>,
     /// The surfaces of its `panel_id` it can be put in the place of, a dismissed
     /// one that still has its row among them.
     pub here: Vec<String>,
+}
+
+/// The parts of a kept state something of is lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SavedParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<Vec<Map<String, Value>>>,
+    /// `/state`, as far as it can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Map<String, Value>>,
+    pub lost: Vec<SavedPart>,
+}
+
+/// A part of a kept state that cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SavedPart {
+    Title,
+    /// Its catalog and components.
+    Definition,
+    /// The whole `/state`.
+    State,
+    /// The last changes of `/state`; what was there before them is read.
+    LastChanges,
 }
 
 /// A panel as it is now, beside a saved state of it.
@@ -402,7 +437,8 @@ pub struct KeptRemoveInput {
     pub kept_id: String,
 }
 
-/// `a2ui.kept_remove`'s answer: it is gone, and nothing brings it back.
+/// `a2ui.kept_remove`'s answer: the kept state is gone, and nothing brings it
+/// back. A panel that is still there may hold the same values in its history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
