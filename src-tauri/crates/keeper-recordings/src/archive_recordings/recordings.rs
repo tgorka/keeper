@@ -399,8 +399,8 @@ fn as_i64(value: u64) -> i64 {
 /// whose index still says "pricing review" is a bug, not a state this module is
 /// allowed to reach. The floor read is inside it too, which makes the
 /// read-modify-write of `durability` atomic rather than merely serialized.
-/// Reentrant by design — [`write_rebuilt_session`] calls this INSIDE its own
-/// transaction, and a whole rebuilt session still commits exactly once (see
+/// Reentrant by design — [`flush_rebuilt_batch`] calls this INSIDE its own
+/// transaction, and a whole batch of rebuilt sessions still commits once (see
 /// [`in_transaction`]).
 ///
 /// The index write comes second because it describes the row: reading the
@@ -419,7 +419,7 @@ pub fn upsert_recording(conn: &Connection, row: &RecordingRow) -> Result<(), Arc
 /// caller — the one write both spellings share.
 ///
 /// [`upsert_recording`] floors it against the row on file; a rebuild
-/// ([`write_rebuilt_session`]) has already read that row for another reason
+/// ([`flush_rebuilt_batch`]) has already read that row for another reason
 /// and decides the word from what it read — floored where the session sits
 /// where it sat, exact where it has moved — so it resolves the word itself
 /// and comes here with it, rather than reading the row a second time.
@@ -556,9 +556,9 @@ pub fn set_durability(
 /// **Reentrant, because Story 42.2 made these units of work nest.** Every write
 /// that touches a session row now also maintains that row's search index
 /// ([`super::recordings_fts`]), and both [`upsert_recording`] — which a caller
-/// may reach directly, in autocommit — and [`write_rebuilt_session`] — which
-/// wraps it in a transaction of its own, so a whole rebuilt session commits
-/// once — must be able to ask for one. SQLite has no nested `BEGIN`, so a
+/// may reach directly, in autocommit — and [`flush_rebuilt_batch`] — which
+/// wraps it in a transaction of its own, so a whole batch of rebuilt sessions
+/// commits once — must be able to ask for one. SQLite has no nested `BEGIN`, so a
 /// second one would fail with "cannot start a transaction within a
 /// transaction". When a transaction is already active this therefore just runs
 /// `write`: the OUTER transaction is what makes the work atomic, which is the
@@ -1191,17 +1191,23 @@ pub fn reconcile_due(last_ms: Option<i64>, asked_ms: Option<i64>, now: i64) -> b
 /// be forgetting them because keeper looked in the wrong place. A row must
 /// never be forgotten because the walk did not get to look.
 ///
-/// **Each session commits once.** Its row and the whole reconcile of its ledger
-/// go in one transaction, so no reader on another connection can catch a session
-/// between the delete of a stale segment and the insert of its replacement, and
-/// a fifty-session tree costs fifty commits instead of several hundred. The
+/// **Unchanged sessions skip writes; changed sessions commit in bounded batches.**
+/// A session whose stored row, search index entry and segment ledger already
+/// match what disk says is verified read-only and never rewritten — keeping a
+/// warm reconcile from holding a write lock or churning FTS5 across thousands
+/// of unchanged sessions. Sessions that are new or changed commit together in
+/// batches of up to [`REBUILD_BATCH_SIZE`] sessions per transaction, so a cold
+/// rebuild does tens of commits instead of thousands while still yielding the
+/// write lock between batches for any live recording in progress. Each batch
+/// commits atomically, so an interruption or SQLite error mid-pass rolls back
+/// only the in-flight batch and leaves the index wholly consistent. The
 /// removals commit once as a group, for the same reason.
 ///
 /// Filesystem trouble is skipped and logged (and disarms the reconcile); a
 /// SQLite failure propagates, because a rebuild that cannot write is not a
 /// rebuild and its caller is an explicit maintenance action, never the
-/// recorder. The failing session's transaction rolls back, so it is absent
-/// rather than half-written.
+/// recorder. The failing batch's transaction rolls back, so no half-written
+/// session is ever visible.
 pub fn rebuild_from_disk(
     conn: &Connection,
     request: &RebuildRequest,
@@ -1284,6 +1290,7 @@ pub fn rebuild_from_disk_within(
         written_ids.insert(session_id.clone(), relative);
         found.push(session_id);
     }
+    let mut pending_writes: Vec<PendingSessionWrite> = Vec::with_capacity(REBUILD_BATCH_SIZE);
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     'walk: while let Some((dir, depth)) = pending.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -1365,12 +1372,13 @@ pub fn rebuild_from_disk_within(
                         continue;
                     }
                     Ok(manifest) => {
-                        match write_rebuilt_session(
+                        match stage_rebuilt_session(
                             conn,
                             request,
                             &folder,
-                            &manifest,
+                            manifest,
                             &mut written_ids,
+                            &mut pending_writes,
                         )? {
                             SessionWrite::Written(session_id) => {
                                 written += 1;
@@ -1378,6 +1386,9 @@ pub fn rebuild_from_disk_within(
                             }
                             SessionWrite::Kept | SessionWrite::Replaced => {}
                             SessionWrite::Unplaceable => complete = false,
+                        }
+                        if pending_writes.len() >= REBUILD_BATCH_SIZE {
+                            flush_rebuilt_batch(conn, &mut pending_writes)?;
                         }
                         continue;
                     }
@@ -1409,6 +1420,7 @@ pub fn rebuild_from_disk_within(
             pending.push((folder, depth + 1));
         }
     }
+    flush_rebuilt_batch(conn, &mut pending_writes)?;
     let removed = if absent {
         tracing::debug!(
             root_kind,
@@ -1442,15 +1454,31 @@ pub fn rebuild_from_disk_within(
     })
 }
 
-/// What [`write_rebuilt_session`] did with one session folder.
+/// Maximum dirty sessions committed inside one SQLite write transaction during
+/// [`rebuild_from_disk_within`]. Large enough to amortize WAL fsyncs (~40x
+/// fewer commits on a 2,500-session cold rebuild) while keeping each write-lock
+/// window short enough that a live recording writing to `archive.db` is never
+/// stalled for seconds.
+const REBUILD_BATCH_SIZE: usize = 64;
+
+/// A new or changed session queued for the next batched rebuild transaction.
+struct PendingSessionWrite {
+    relative: String,
+    manifest: SessionManifest,
+    row: RecordingRow,
+    durability_answer: Option<RecordingDurabilityState>,
+}
+
+/// What [`stage_rebuilt_session`] did with one session folder.
 enum SessionWrite {
-    /// A row was written for this session id — the run counts it and the
-    /// reconcile keeps it.
+    /// The session was reconciled from disk (either verified unchanged with
+    /// zero SQLite writes or queued for the next batched write transaction) —
+    /// the run counts it and the reconcile keeps it.
     Written(String),
     /// Nothing was written and nothing is wrong: another folder in this run,
     /// or a folder still standing under another root, already holds the id.
     Kept,
-    /// The row this run wrote for the id is this folder's now: a recording from
+    /// The row this run claims for the id is this folder's now: a recording from
     /// elsewhere stands twice under the root, and this is the copy that counts.
     /// The id was counted with the first.
     Replaced,
@@ -1459,36 +1487,16 @@ enum SessionWrite {
     Unplaceable,
 }
 
-/// Write one rebuilt session and reconcile its whole segment ledger.
-///
-/// [`SessionWrite::Kept`], never an error, when another folder in this same
-/// run already claimed the session id (the first one keeps it — see
-/// [`rebuild_from_disk`] on duplicates), or when the row on file names a root
-/// among the request's `followed_roots` where the session's folder still
-/// stands and that copy wins over this one ([`RootCopy::wins_over`]).
-/// [`SessionWrite::Unplaceable`] when the folder cannot be expressed relative
-/// to the root, which would force an absolute path into the row (the one
-/// thing no column may hold) — the walk is then incomplete, so the row that
-/// was not rewritten is not forgotten either.
-///
-/// The row's durability is `probe`'s answer for the folder — `local` without a
-/// probe or without an answer — and whether the floor applies to it is decided
-/// HERE, from the row already on file, read once: the same
-/// `(root_kind, profile_id)` keeps the floor (unless the folder was relocated
-/// within the root and the probe DID answer, in which case the answer stands),
-/// any other root is a move and takes the answer exactly (see
-/// [`rebuild_from_disk`]).
-///
-/// The row, its search index entry and the ledger reconcile share one
-/// transaction, so a concurrent reader sees the session either wholly rebuilt or
-/// wholly untouched — and a rebuild that dies part way through cannot leave a
-/// row describing one thing and an index entry describing another (Story 42.2).
-fn write_rebuilt_session(
+/// Check one session folder against the archive: skip unchanged sessions with
+/// zero SQLite writes, reject losing duplicate/cross-root copies, and queue new
+/// or changed sessions into `pending_writes` for batched commit.
+fn stage_rebuilt_session(
     conn: &Connection,
     request: &RebuildRequest,
     folder: &Path,
-    manifest: &SessionManifest,
+    manifest: SessionManifest,
     written_ids: &mut HashMap<String, String>,
+    pending_writes: &mut Vec<PendingSessionWrite>,
 ) -> Result<SessionWrite, ArchiveError> {
     let Some(relative) = relative_session_path(&request.root, folder) else {
         tracing::warn!(
@@ -1497,7 +1505,7 @@ fn write_rebuilt_session(
         return Ok(SessionWrite::Unplaceable);
     };
     let mut row = RecordingRow::from_manifest(
-        manifest,
+        &manifest,
         relative.clone(),
         &request.root_kind,
         request.profile_id.as_deref(),
@@ -1536,6 +1544,9 @@ fn write_rebuilt_session(
         if !replaces {
             return Ok(SessionWrite::Kept);
         }
+        // Flush any queued write for the superseded copy before inspecting or
+        // overwriting it, so the database reflects the committed first copy.
+        flush_rebuilt_batch(conn, pending_writes)?;
     }
     // The repository's word for this folder, when there is one. `None` — no
     // probe, or a probe that could not answer — leaves the row at `local`, the
@@ -1544,120 +1555,309 @@ fn write_rebuilt_session(
     if let Some(state) = answer {
         row.durability = durability_label(state).to_owned();
     }
-    let outcome = in_transaction(conn, "rebuilt recording session", || {
-        let durability = match stored_row(conn, &row.session_id)? {
-            None => row.durability.clone(),
-            Some(stored)
-                if stored.root_kind != row.root_kind || stored.profile_id != row.profile_id =>
-            {
-                let standing = request
-                    .followed_roots
-                    .iter()
-                    .find(|known| known.is(&stored.root_kind, stored.profile_id.as_deref()))
-                    .map(|known| known.folder(&stored.relative_path));
-                let copies = standing.as_deref().and_then(|standing| {
-                    let there = RootCopy::at(
-                        &row.session_id,
-                        &stored.root_kind,
-                        stored.profile_id.as_deref(),
-                        &stored.relative_path,
-                        standing,
-                    )?;
-                    let here = RootCopy::at(
-                        &row.session_id,
-                        &row.root_kind,
-                        row.profile_id.as_deref(),
-                        &relative,
-                        folder,
-                    )?;
-                    Some((here, there))
-                });
-                if let Some((here, there)) = copies {
-                    let this_wins = here.wins_over(&there);
-                    let (kept, skipped) = if this_wins {
-                        (&here, &there)
-                    } else {
-                        (&there, &here)
-                    };
-                    tracing::warn!(
-                        session_id = %row.session_id,
-                        kept_root_kind = kept.root_kind,
-                        kept_profile_id = kept.profile_id.unwrap_or("-"),
-                        kept = kept.relative,
-                        kept_manifest_ms = kept.manifest_ms.unwrap_or(-1),
-                        skipped_root_kind = skipped.root_kind,
-                        skipped_profile_id = skipped.profile_id.unwrap_or("-"),
-                        skipped = skipped.relative,
-                        skipped_manifest_ms = skipped.manifest_ms.unwrap_or(-1),
-                        kept_revision = kept.revision,
-                        skipped_revision = skipped.revision,
-                        "archive rebuild: one session id under two roots; keeping the higher revision, or the newest manifest"
-                    );
-                    if !this_wins {
-                        return Ok(SessionWrite::Kept);
-                    }
-                    // The other copy stands, so this is not a move — but the
-                    // row changes repository all the same, so the answer for
-                    // THIS folder is its word exactly, as a move takes it.
+
+    let mut needs_write = true;
+    if let Some(stored) = stored_manifest_row(conn, &row.session_id)? {
+        if stored.root_kind != row.root_kind || stored.profile_id != row.profile_id {
+            let standing = request
+                .followed_roots
+                .iter()
+                .find(|known| known.is(&stored.root_kind, stored.profile_id.as_deref()))
+                .map(|known| known.folder(&stored.relative_path));
+            let copies = standing.as_deref().and_then(|standing| {
+                let there = RootCopy::at(
+                    &row.session_id,
+                    &stored.root_kind,
+                    stored.profile_id.as_deref(),
+                    &stored.relative_path,
+                    standing,
+                )?;
+                let here = RootCopy::at(
+                    &row.session_id,
+                    &row.root_kind,
+                    row.profile_id.as_deref(),
+                    &relative,
+                    folder,
+                )?;
+                Some((here, there))
+            });
+            if let Some((here, there)) = copies {
+                let this_wins = here.wins_over(&there);
+                let (kept, skipped) = if this_wins {
+                    (&here, &there)
                 } else {
-                    tracing::info!(
-                        session_id = %row.session_id,
-                        from_root_kind = %stored.root_kind,
-                        from_profile_id = stored.profile_id.as_deref().unwrap_or("-"),
-                        to_root_kind = %row.root_kind,
-                        to_profile_id = row.profile_id.as_deref().unwrap_or("-"),
-                        durability = %row.durability,
-                        "archive rebuild: a session moved between roots; re-homing its row"
-                    );
+                    (&there, &here)
+                };
+                tracing::warn!(
+                    session_id = %row.session_id,
+                    kept_root_kind = kept.root_kind,
+                    kept_profile_id = kept.profile_id.unwrap_or("-"),
+                    kept = kept.relative,
+                    kept_manifest_ms = kept.manifest_ms.unwrap_or(-1),
+                    skipped_root_kind = skipped.root_kind,
+                    skipped_profile_id = skipped.profile_id.unwrap_or("-"),
+                    skipped = skipped.relative,
+                    skipped_manifest_ms = skipped.manifest_ms.unwrap_or(-1),
+                    kept_revision = kept.revision,
+                    skipped_revision = skipped.revision,
+                    "archive rebuild: one session id under two roots; keeping the higher revision, or the newest manifest"
+                );
+                if !this_wins {
+                    return Ok(SessionWrite::Kept);
                 }
-                row.durability.clone()
+            } else {
+                tracing::info!(
+                    session_id = %row.session_id,
+                    from_root_kind = %stored.root_kind,
+                    from_profile_id = stored.profile_id.as_deref().unwrap_or("-"),
+                    to_root_kind = %row.root_kind,
+                    to_profile_id = row.profile_id.as_deref().unwrap_or("-"),
+                    durability = %row.durability,
+                    "archive rebuild: a session moved between roots; re-homing its row"
+                );
             }
-            Some(stored) if stored.relative_path != relative && answer.is_some() => {
-                // Relocated within its own root, and the repository has spoken
-                // for the new path: its word replaces the old path's.
-                row.durability.clone()
-            }
-            Some(stored) => floored_durability(Some(&stored.durability), &row.durability),
-        };
-        // Reindexes the session too, inside THIS transaction: `write_recording_as`
-        // owns that pairing and is reentrant, so a rebuilt session — row, index
-        // entry and ledger — still commits exactly once (see `in_transaction`).
-        write_recording_as(conn, &row, &durability)?;
-        // Drop only what the ledger has stopped listing — see the note on
-        // [`rebuild_from_disk`] about why this is not a wholesale clear.
-        // Nor on the word of a manifest that is not whole yet: a session that is
-        // unfinished has the rows its recorder sent, and a ledger that may lack them.
-        let is_whole = manifest.status != crate::recording::ManifestStatus::Recording;
-        let stale = if is_whole {
-            stale_segment_keys(conn, &row.session_id, manifest)?
         } else {
-            Vec::new()
-        };
-        for (index, track) in stale {
-            conn.execute(
-                "DELETE FROM recording_segments \
-                 WHERE session_id = ?1 AND \"index\" = ?2 AND track = ?3",
-                rusqlite::params![row.session_id, index, track],
-            )
-            .map_err(|e| {
-                ArchiveError::Sqlite(format!("could not clear a recording segment row: {e}"))
-            })?;
-        }
-        for entry in &manifest.segments {
-            upsert_segment(
-                conn,
-                &RecordingSegmentRow::from_entry(&row.session_id, &relative, entry),
-            )?;
-        }
-        Ok(SessionWrite::Written(row.session_id.clone()))
-    })?;
-    if matches!(outcome, SessionWrite::Written(_)) {
-        written_ids.insert(row.session_id, relative);
-        if replaces {
-            return Ok(SessionWrite::Replaced);
+            let final_durability = if stored.relative_path != relative && answer.is_some() {
+                row.durability.clone()
+            } else {
+                floored_durability(Some(&stored.durability), &row.durability)
+            };
+            if stored.matches_manifest_row(&row, &final_durability)
+                && super::recordings_fts::fts_matches(conn, &row)?
+                && stored_segments_match(conn, &row.session_id, &relative, &manifest)?
+            {
+                needs_write = false;
+            }
         }
     }
-    Ok(outcome)
+
+    let session_id = row.session_id.clone();
+    written_ids.insert(session_id.clone(), relative.clone());
+    if needs_write {
+        pending_writes.push(PendingSessionWrite {
+            relative,
+            manifest,
+            row,
+            durability_answer: answer,
+        });
+    }
+    if replaces {
+        Ok(SessionWrite::Replaced)
+    } else {
+        Ok(SessionWrite::Written(session_id))
+    }
+}
+
+/// Commit a batch of new or changed sessions atomically inside one SQLite write
+/// transaction. Every session's row, search index entry and segment ledger
+/// reconcile commit together; any SQLite failure rolls back the entire batch so
+/// no half-written session is ever visible.
+fn flush_rebuilt_batch(
+    conn: &Connection,
+    pending_writes: &mut Vec<PendingSessionWrite>,
+) -> Result<(), ArchiveError> {
+    if pending_writes.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending_writes);
+    in_transaction(conn, "rebuilt recording sessions", || {
+        for item in &batch {
+            let durability = match stored_row(conn, &item.row.session_id)? {
+                None => item.row.durability.clone(),
+                Some(stored)
+                    if stored.root_kind != item.row.root_kind
+                        || stored.profile_id != item.row.profile_id =>
+                {
+                    item.row.durability.clone()
+                }
+                Some(stored)
+                    if stored.relative_path != item.relative
+                        && item.durability_answer.is_some() =>
+                {
+                    item.row.durability.clone()
+                }
+                Some(stored) => floored_durability(Some(&stored.durability), &item.row.durability),
+            };
+            // Reindexes the session too, inside THIS transaction:
+            // `write_recording_as` owns that pairing and is reentrant.
+            write_recording_as(conn, &item.row, &durability)?;
+            // Drop only what the ledger has stopped listing — see the note on
+            // [`rebuild_from_disk`] about why this is not a wholesale clear.
+            // Nor on the word of a manifest that is not whole yet: a session
+            // that is unfinished has the rows its recorder sent, and a ledger
+            // that may lack them.
+            let is_whole = item.manifest.status != crate::recording::ManifestStatus::Recording;
+            let stale = if is_whole {
+                stale_segment_keys(conn, &item.row.session_id, &item.manifest)?
+            } else {
+                Vec::new()
+            };
+            for (index, track) in stale {
+                conn.execute(
+                    "DELETE FROM recording_segments \
+                     WHERE session_id = ?1 AND \"index\" = ?2 AND track = ?3",
+                    rusqlite::params![item.row.session_id, index, track],
+                )
+                .map_err(|e| {
+                    ArchiveError::Sqlite(format!("could not clear a recording segment row: {e}"))
+                })?;
+            }
+            for entry in &item.manifest.segments {
+                upsert_segment(
+                    conn,
+                    &RecordingSegmentRow::from_entry(&item.row.session_id, &item.relative, entry),
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Every manifest-derived column of a stored `recordings` row, read in one
+/// primary-key lookup so unchanged sessions can skip SQLite writes completely.
+struct StoredManifestRow {
+    device_id: Option<String>,
+    relative_path: String,
+    root_kind: String,
+    profile_id: Option<String>,
+    started_ts: Option<i64>,
+    ended_ts: Option<i64>,
+    title: Option<String>,
+    participants_json: Option<String>,
+    note: Option<String>,
+    tags_json: Option<String>,
+    custom_json: Option<String>,
+    durability: String,
+    manifest_version: u32,
+    outside_json: Option<String>,
+}
+
+impl StoredManifestRow {
+    fn matches_manifest_row(&self, row: &RecordingRow, final_durability: &str) -> bool {
+        self.device_id == row.device_id
+            && self.relative_path == row.relative_path
+            && self.root_kind == row.root_kind
+            && self.profile_id == row.profile_id
+            && self.started_ts == row.started_ts
+            && self.ended_ts == row.ended_ts
+            && self.title == row.title
+            && self.participants_json == row.participants_json
+            && self.note == row.note
+            && self.tags_json == row.tags_json
+            && self.custom_json == row.custom_json
+            && self.durability == final_durability
+            && self.manifest_version == row.manifest_version
+            && self.outside_json == row.outside_json
+    }
+}
+
+fn stored_manifest_row(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<StoredManifestRow>, ArchiveError> {
+    conn.query_row(
+        "SELECT device_id, relative_path, root_kind, profile_id, started_ts, ended_ts, \
+         title, participants_json, note, tags_json, custom_json, durability, \
+         manifest_version, outside_json \
+         FROM recordings WHERE session_id = ?1",
+        rusqlite::params![session_id],
+        |r| {
+            Ok(StoredManifestRow {
+                device_id: r.get(0)?,
+                relative_path: r.get(1)?,
+                root_kind: r.get(2)?,
+                profile_id: r.get(3)?,
+                started_ts: r.get(4)?,
+                ended_ts: r.get(5)?,
+                title: r.get(6)?,
+                participants_json: r.get(7)?,
+                note: r.get(8)?,
+                tags_json: r.get(9)?,
+                custom_json: r.get(10)?,
+                durability: r.get(11)?,
+                manifest_version: r.get(12)?,
+                outside_json: r.get(13)?,
+            })
+        },
+    )
+    .map(Some)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(ArchiveError::Sqlite(format!(
+            "could not read a stored recording row: {other}"
+        ))),
+    })
+}
+
+#[derive(PartialEq)]
+struct SegmentFingerprint {
+    relative_path: String,
+    bytes: i64,
+    pts_start: Option<f64>,
+    pts_end: Option<f64>,
+}
+
+/// Whether `recording_segments` for `session_id` already matches every segment
+/// `manifest` would write (and, for a whole manifest, has no stale rows to
+/// prune). `closed_ts` is excluded because manifests carry no close stamp and
+/// skipping preserves any stored `closed_ts` just as `COALESCE` does on write.
+fn stored_segments_match(
+    conn: &Connection,
+    session_id: &str,
+    relative: &str,
+    manifest: &SessionManifest,
+) -> Result<bool, ArchiveError> {
+    let mut expected: HashMap<(u32, &str), SegmentFingerprint> =
+        HashMap::with_capacity(manifest.segments.len());
+    for entry in &manifest.segments {
+        expected.insert(
+            (entry.index, entry.track.as_str()),
+            SegmentFingerprint {
+                relative_path: format!("{relative}/{}", entry.file),
+                bytes: as_i64(entry.bytes),
+                pts_start: entry.pts_start,
+                pts_end: entry.pts_end,
+            },
+        );
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT \"index\", track, relative_path, bytes, pts_start, pts_end \
+             FROM recording_segments WHERE session_id = ?1",
+        )
+        .map_err(|e| ArchiveError::Sqlite(format!("could not read stored segment rows: {e}")))?;
+    let rows = stmt
+        .query_map(rusqlite::params![session_id], |r| {
+            Ok((
+                (r.get::<_, u32>(0)?, r.get::<_, String>(1)?),
+                SegmentFingerprint {
+                    relative_path: r.get(2)?,
+                    bytes: r.get(3)?,
+                    pts_start: r.get(4)?,
+                    pts_end: r.get(5)?,
+                },
+            ))
+        })
+        .map_err(|e| ArchiveError::Sqlite(format!("could not read stored segment rows: {e}")))?;
+    let mut stored: HashMap<(u32, String), SegmentFingerprint> = HashMap::new();
+    for row in rows {
+        let (key, val) = row.map_err(|e| {
+            ArchiveError::Sqlite(format!("could not read a stored segment row: {e}"))
+        })?;
+        stored.insert(key, val);
+    }
+
+    let is_whole = manifest.status != crate::recording::ManifestStatus::Recording;
+    if is_whole && stored.len() != expected.len() {
+        return Ok(false);
+    }
+    for ((index, track), exp_val) in expected {
+        if stored.get(&(index, track.to_owned())) != Some(&exp_val) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The absolute folder a root-relative, `/`-joined path names under `root` —
@@ -2770,15 +2970,18 @@ mod tests {
         let manifest = SessionManifest::load(&elsewhere).expect("load");
         let conn = memory_db();
         let mut written_ids = HashMap::new();
-        let outcome = write_rebuilt_session(
+        let mut pending_writes = Vec::new();
+        let outcome = stage_rebuilt_session(
             &conn,
             &request(&root, "folder", None),
             &elsewhere,
-            &manifest,
+            manifest,
             &mut written_ids,
+            &mut pending_writes,
         )
         .expect("a folder outside the root is not an error");
         assert!(matches!(outcome, SessionWrite::Unplaceable));
+        assert!(pending_writes.is_empty(), "nothing was queued for it");
         assert_eq!(count(&conn, "recordings"), 0, "nothing was written for it");
         assert!(written_ids.is_empty(), "and it claimed no id");
         let _ = std::fs::remove_dir_all(&dir);
@@ -4256,5 +4459,165 @@ mod tests {
             "the untagged session and the unreadable column contribute nothing, \
              and neither is an error"
         );
+    }
+
+    #[test]
+    fn rebuild_skips_unchanged_sessions_with_zero_writes_and_keeps_prune_guard_working() {
+        let dir = temp_dir();
+        let root = dir.join("recordings");
+        let total_sessions = REBUILD_BATCH_SIZE * 2 + 17; // 145 sessions across 3 batches
+        for i in 0..total_sessions {
+            let id = format!("01DEVICE-01SESS{i:04}");
+            let rel = format!("2026/s-{i:04}");
+            seed_session(
+                &root,
+                &rel,
+                Some(&id),
+                Some(&format!("Session {i}")),
+                Some("2026-08-08T12:00:00+02:00"),
+                &[(0, "screen", 100 + i as u64)],
+            );
+        }
+
+        let conn = memory_db();
+
+        // 1. Cold rebuild writes every session across 3 chunked transactions.
+        let first = rebuild_from_disk(&conn, &request(&root, "folder", None)).expect("cold");
+        assert_eq!((first.written, first.removed), (total_sessions, 0));
+        assert_eq!(count(&conn, "recordings"), total_sessions as i64);
+        assert_eq!(count(&conn, "recording_segments"), total_sessions as i64);
+        assert_eq!(
+            fts_entries(&conn),
+            (total_sessions as i64, total_sessions as i64)
+        );
+
+        // 2. Warm rebuild on unchanged disk performs ZERO SQLite writes!
+        let before_noop = conn.total_changes();
+        let second = rebuild_from_disk(&conn, &request(&root, "folder", None)).expect("warm");
+        let after_noop = conn.total_changes();
+        assert_eq!((second.written, second.removed), (total_sessions, 0));
+        assert_eq!(
+            after_noop - before_noop,
+            0,
+            "unchanged sessions must skip SQLite writes completely"
+        );
+
+        // 3. Modifying ONE manifest rewrites ONLY that one session (not all 145).
+        let target_rel = "2026/s-0042";
+        let target_id = "01DEVICE-01SESS0042";
+        std::fs::remove_dir_all(root.join(target_rel)).expect("remove old folder before reseed");
+        seed_session(
+            &root,
+            target_rel,
+            Some(target_id),
+            Some("Renamed session 42"),
+            Some("2026-08-08T12:00:00+02:00"),
+            &[(0, "screen", 142), (1, "audio", 555)],
+        );
+        let before_edit = conn.total_changes();
+        let edited = rebuild_from_disk(&conn, &request(&root, "folder", None)).expect("edit");
+        let edit_changes = conn.total_changes() - before_edit;
+        assert_eq!((edited.written, edited.removed), (total_sessions, 0));
+        assert!(
+            edit_changes > 0 && edit_changes < 20,
+            "only the 1 edited session should be rewritten, got {edit_changes} row changes"
+        );
+        let title: Option<String> = conn
+            .query_row(
+                "SELECT title FROM recordings WHERE session_id = ?1",
+                [target_id],
+                |r| r.get(0),
+            )
+            .expect("read edited title");
+        assert_eq!(title.as_deref(), Some("Renamed session 42"));
+        assert_eq!(
+            count(&conn, "recording_segments"),
+            total_sessions as i64 + 1
+        );
+
+        // 4. Clearing one session's FTS entry heals ONLY that session on rebuild.
+        conn.execute(
+            "DELETE FROM recordings_fts WHERE rowid = \
+             (SELECT doc_id FROM recordings_fts_docs WHERE session_id = ?1)",
+            ["01DEVICE-01SESS0005"],
+        )
+        .expect("drop one fts row");
+        let before_heal = conn.total_changes();
+        rebuild_from_disk(&conn, &request(&root, "folder", None)).expect("heal fts");
+        let heal_changes = conn.total_changes() - before_heal;
+        assert!(
+            heal_changes > 0 && heal_changes < 20,
+            "healing 1 missing FTS entry should rewrite only that session, got {heal_changes}"
+        );
+        assert_eq!(
+            fts_entries(&conn),
+            (total_sessions as i64, total_sessions as i64)
+        );
+
+        // 5. Removing one folder prunes it without rewriting the remaining 144.
+        std::fs::remove_dir_all(root.join("2026/s-0010")).expect("remove one folder");
+        let before_prune = conn.total_changes();
+        let pruned = rebuild_from_disk(&conn, &request(&root, "folder", None)).expect("prune");
+        let prune_changes = conn.total_changes() - before_prune;
+        assert_eq!((pruned.written, pruned.removed), (total_sessions - 1, 1));
+        assert!(
+            prune_changes > 0 && prune_changes < 20,
+            "pruning 1 removed folder should touch only that session, got {prune_changes}"
+        );
+        assert_eq!(count(&conn, "recordings"), total_sessions as i64 - 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuild_batch_failure_leaves_prior_batches_and_index_consistent() {
+        let dir = temp_dir();
+        let root = dir.join("recordings");
+        let total = REBUILD_BATCH_SIZE + 6; // 70 sessions -> batch 1 = 64, batch 2 = 6
+        let poisoned_index = REBUILD_BATCH_SIZE + 2;
+        for i in 0..total {
+            let id = format!("01DEVICE-01BFAIL{i:04}");
+            let rel = format!("2026/b-{i:04}");
+            if i == poisoned_index {
+                seed_session(
+                    &root,
+                    &rel,
+                    Some(&id),
+                    Some("Poisoned"),
+                    Some("2026-08-08T12:00:00+02:00"),
+                    &[(0, "screen", 100), (1, "poison", 200)],
+                );
+            } else {
+                seed_session(
+                    &root,
+                    &rel,
+                    Some(&id),
+                    Some(&format!("Clean {i}")),
+                    Some("2026-08-08T12:00:00+02:00"),
+                    &[(0, "screen", 100)],
+                );
+            }
+        }
+
+        let conn = memory_db();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_poison BEFORE INSERT ON recording_segments \
+             WHEN NEW.track = 'poison' \
+             BEGIN SELECT RAISE(ABORT, 'poisoned segment'); END",
+        )
+        .expect("arm trigger");
+
+        let err = rebuild_from_disk(&conn, &request(&root, "folder", None))
+            .expect_err("second batch must fail loudly");
+        assert!(matches!(err, ArchiveError::Sqlite(_)));
+
+        // First batch (64 sessions) committed atomically; second batch rolled back
+        // completely — zero half-written rows, segments, or FTS entries!
+        let batch_n = REBUILD_BATCH_SIZE as i64;
+        assert_eq!(count(&conn, "recordings"), batch_n);
+        assert_eq!(count(&conn, "recording_segments"), batch_n);
+        assert_eq!(fts_entries(&conn), (batch_n, batch_n));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

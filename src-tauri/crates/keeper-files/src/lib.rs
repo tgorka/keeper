@@ -117,6 +117,7 @@ use serde_json::Value;
 pub use copy::Copied;
 pub use fetch::Fetched;
 pub use keep::{KeepReport, KeepRule};
+pub use local::MarkCleanup;
 pub use old_versions::{OldPage, Started};
 pub use put::{Dropped, PutOutcome, PutReport, Relies};
 pub use review::{Change, Committed, Opened, Proposed};

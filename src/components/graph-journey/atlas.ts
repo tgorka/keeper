@@ -2192,11 +2192,13 @@ function oneIndex(all: readonly GraphSearchIndexVm[]): GraphSearchIndexVm | null
       : all.some((one) => one[side] === "ready")
         ? "ready"
         : "absent";
+  const problems = all.flatMap(({ problem }) => problem ?? []);
   return {
     words: state("words"),
     meaning: state("meaning"),
     indexed: all.reduce((sum, one) => sum + one.indexed, 0),
     total: all.reduce((sum, one) => sum + one.total, 0),
+    ...(problems.length === 0 ? {} : { problem: problems.join(" ") }),
   };
 }
 

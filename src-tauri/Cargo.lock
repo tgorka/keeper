@@ -4479,10 +4479,12 @@ name = "keeper-cli"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "clap",
  "dirs 6.0.0",
  "futures-core",
  "futures-util",
+ "iana-time-zone",
  "jsonschema",
  "keeper-a2ui",
  "keeper-a2ui-api",
@@ -5037,6 +5039,25 @@ dependencies = [
  "tokenizers",
  "unicase",
  "unicode-normalization",
+]
+
+[[package]]
+name = "keeper-key"
+version = "0.14.4"
+dependencies = [
+ "futures-core",
+ "keeper-paths",
+ "keeper-vault",
+ "nix 0.31.3",
+ "rustix",
+ "static_assertions",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -5648,6 +5669,7 @@ dependencies = [
  "keeper-core",
  "keeper-daemon",
  "keeper-hq-client",
+ "keeper-key",
  "keeper-logfile",
  "keeper-matrix",
  "keeper-ports",
@@ -5655,6 +5677,7 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-sessions",
+ "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",
  "rusqlite",
@@ -6736,6 +6759,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]

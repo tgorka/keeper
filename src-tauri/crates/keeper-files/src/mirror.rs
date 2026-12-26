@@ -597,12 +597,12 @@ impl Files {
                     return Err(FilesError::Unanswered(request_id));
                 }
                 Delivered::Unseen => (unreached, unseen) = (0, unseen + 1),
-                Delivered::Unreached if unreached == RESENDS => {
+                Delivered::NotSent | Delivered::Unreached if unreached == RESENDS => {
                     return Err(FilesError::Offline(
                         "the server is not reached; the same list continues".to_owned(),
                     ));
                 }
-                Delivered::Unreached => unreached += 1,
+                Delivered::NotSent | Delivered::Unreached => unreached += 1,
             }
             std::thread::sleep(self.receipt_wait / 4);
         };

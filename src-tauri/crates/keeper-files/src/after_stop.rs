@@ -634,7 +634,7 @@ impl Files {
         Ok(self.looked_at_now()?.iter().any(|one| one == drive))
     }
 
-    fn looked_at_now(&self) -> Result<Vec<String>, FilesError> {
+    pub(crate) fn looked_at_now(&self) -> Result<Vec<String>, FilesError> {
         let drives = self.local.unwalked()?;
         if drives.is_empty() || !self.passless {
             return Ok(drives);
@@ -651,9 +651,9 @@ impl Files {
     /// The gate for entry-mutating requests leaving this device ([`Files::deliver`]): holds
     /// any request naming `id`, `entry_id`, or `parent_id` while a drive it changes is still
     /// looked at (or while any drive is looked at if none of the named IDs is in this replica
-    /// yet). Server-side requests that name no entry (proposal decisions, event
-    /// acknowledgements/reversals, retention settings) do not send local folder state and are
-    /// not held.
+    /// yet). Requests whose payload names no entry (proposal decisions, event acknowledgements,
+    /// retention settings) do not send local folder state and are not held here (`Files::reverse`
+    /// checks its replaced targets separately before taking marks).
     pub(crate) fn still_looked_at(
         &self,
         payload: &Value,

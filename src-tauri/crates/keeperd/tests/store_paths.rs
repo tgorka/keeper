@@ -265,7 +265,7 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.lock" if file == "keeper-recordings/src/recording/held.rs" => {
             "unfinished-recordings/*.lock".into()
         }
-        "wire.sock" => "wire/wire.sock".into(),
+        "wire.sock" | "key.sock" => format!("wire/{name}"),
         "a2ui.db" => "a2ui/a2ui.db".into(),
         "notes.json" | "notes.part" => format!("device-source/{name}"),
         "account/*.lock" => {

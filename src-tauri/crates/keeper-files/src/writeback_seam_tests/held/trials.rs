@@ -1690,3 +1690,140 @@ fn renamed_folder_with_held_and_intact_files_moves_whole_folder() {
     assert_eq!(h.on_the_drive(&bag_held), Some(cid(WHOLE)));
     assert_eq!(live_with(&h.world, half), 0);
 }
+
+#[test]
+fn mark_cleanups_wait_for_look_before_removing_mark() {
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+    use std::sync::Mutex;
+
+    struct RecordingMarks(Mutex<Vec<String>>);
+    impl WrittenMarks for RecordingMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.0.lock().unwrap().push(entry_id.to_owned());
+            Ok(())
+        }
+    }
+
+    let mut h = Here::new(false);
+    let a = h.file("a.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("a.md"), b"second version of a").unwrap();
+    let put = h
+        .dev
+        .files
+        .put(&h.path("a.md"), &at("a.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(put.outcome, crate::PutOutcome::Accepted);
+    let rev_event = h.world.server.events().last().unwrap().0.id.clone();
+    // Second drive without a bound folder (never unwalked after a stop).
+    let other_root = h.world.server.create_drive("owner", "other");
+    let other_file = h.world.server.create_file(
+        "owner",
+        &other_root,
+        "other.md",
+        &h.world.store.seed(WHOLE),
+        u64::try_from(WHOLE.len()).unwrap(),
+    );
+    h.dev._replica.pull();
+    h.dev.files.subscribe_drives().unwrap();
+    h.dev._replica.pull();
+    h.passes(2);
+
+    // Stage confirmed mark cleanups on both drives, plus an unknown entry id.
+    let ob_bound = crate::local::MarkCleanup {
+        id: "mc-bound".to_owned(),
+        entry_id: a.clone(),
+        descriptor: "files.reverse".to_owned(),
+        request_id: "req-bound".to_owned(),
+        expected_revision: "2".to_owned(),
+        confirmed: true,
+    };
+    let ob_other = crate::local::MarkCleanup {
+        id: "mc-other".to_owned(),
+        entry_id: other_file.clone(),
+        descriptor: "files.reverse".to_owned(),
+        request_id: "req-other".to_owned(),
+        expected_revision: "1".to_owned(),
+        confirmed: true,
+    };
+    let ob_unknown = crate::local::MarkCleanup {
+        id: "mc-unknown".to_owned(),
+        entry_id: "missing-entry-id".to_owned(),
+        descriptor: "files.reverse".to_owned(),
+        request_id: "req-unknown".to_owned(),
+        expected_revision: "1".to_owned(),
+        confirmed: true,
+    };
+    h.dev
+        .files
+        .local
+        .stage_mark_cleanups(&[ob_bound, ob_other, ob_unknown])
+        .unwrap();
+
+    h.stop();
+    let marks = Arc::new(RecordingMarks(Mutex::new(Vec::new())));
+    let after = h
+        .opened()
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    assert!(after.local.is_unwalked(DRIVE).unwrap());
+    assert!(!after.local.is_unwalked("other").unwrap());
+
+    // Calling Files::reverse on the unwalked drive refuses before touching marks.
+    let rev_err = after.reverse(&rev_event).unwrap_err();
+    assert!(
+        matches!(
+            rev_err,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { ref drive })
+                if drive == DRIVE
+        ),
+        "reverse must refuse while drive is unwalked: {rev_err:?}"
+    );
+    assert!(marks.0.lock().unwrap().is_empty());
+
+    // Flushing reconciles the walked/unbound drive without touching the unwalked drive
+    // or unknown entry obligations.
+    after.flush().unwrap();
+    assert_eq!(
+        *marks.0.lock().unwrap(),
+        vec![other_file],
+        "only the non-unwalked drive's cleanup may run before the look ends"
+    );
+    let remaining: Vec<String> = after
+        .mark_cleanups()
+        .unwrap()
+        .into_iter()
+        .map(|ob| ob.id)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["mc-bound".to_owned(), "mc-unknown".to_owned()]
+    );
+
+    // flush_for_sync also keeps the unwalked drive's cleanup untouched.
+    marks.0.lock().unwrap().clear();
+    after.flush_for_sync(true).unwrap();
+    assert!(marks.0.lock().unwrap().is_empty());
+    assert_eq!(after.mark_cleanups().unwrap().len(), 2);
+
+    // Pass 1 finishes the look; its pre-look flush_for_sync must still leave marks untouched.
+    let mut wb = crate::writeback::WriteBack::new();
+    after.write_back(&mut wb).unwrap();
+    assert!(!after.local.is_unwalked(DRIVE).unwrap());
+    assert!(
+        marks.0.lock().unwrap().is_empty(),
+        "pre-look flush_for_sync in pass 1 must not remove marks before walk finishes"
+    );
+
+    // Once the drive's look has finished, the next pass's flush_for_sync reconciles the rest.
+    after.write_back(&mut wb).unwrap();
+    let taken = marks.0.lock().unwrap().clone();
+    assert!(
+        taken.contains(&a),
+        "after look finishes, bound drive's mark cleanup must run: {taken:?}"
+    );
+    assert!(
+        taken.contains(&"missing-entry-id".to_owned()),
+        "after all drives finish looking, unknown entry cleanup must run: {taken:?}"
+    );
+    assert!(after.mark_cleanups().unwrap().is_empty());
+}

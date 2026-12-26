@@ -1919,8 +1919,8 @@ impl Files {
         self.guard_left()?;
         wb.drain();
         wb.stirred = false;
-        if self.transfer.is_some() && !wb.only_looks {
-            self.flush()?;
+        if !wb.only_looks {
+            let _ = self.flush_for_sync(self.transfer.is_some())?;
         }
         wb.stirred = self.look_after_a_stop()?;
         let held = match wb.only_looks {
@@ -4388,7 +4388,7 @@ impl Files {
         let payload = json!({ "operations": operations });
         Ok(match self.deliver("files.change", &request_id, payload)? {
             Delivered::Looking(why) => ChangeSent::Looking(why),
-            Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
+            Delivered::NotSent | Delivered::Unreached | Delivered::Unseen => ChangeSent::Waiting,
             Delivered::Receipt(row) => match row.outcome {
                 Outcome::Accepted => ChangeSent::Accepted,
                 outcome => {

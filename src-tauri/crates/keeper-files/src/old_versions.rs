@@ -129,7 +129,7 @@ impl Files {
     /// # Errors
     ///
     /// As [`Files::old_versions`].
-    pub(crate) fn removed_of(&self, entry: &str) -> Result<HashMap<String, i64>, FilesError> {
+    pub fn removed_of(&self, entry: &str) -> Result<HashMap<String, i64>, FilesError> {
         let mut removed = HashMap::new();
         let mut after: Option<String> = None;
         // The removed ones stand last, so every page is asked for.
@@ -165,6 +165,9 @@ impl Files {
         let request_id = ulid::Ulid::new().to_string();
         let payload: Value = json!(shown);
         match self.deliver(START_REMOVAL, &request_id, payload)? {
+            Delivered::NotSent => Err(FilesError::Offline(format!(
+                "{START_REMOVAL}: replica is not syncing"
+            ))),
             // The server may have heard it and not been heard.
             Delivered::Looking(why) => Err(why),
             Delivered::Unreached | Delivered::Unseen => Err(FilesError::Unanswered(request_id)),

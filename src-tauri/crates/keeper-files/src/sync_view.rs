@@ -282,7 +282,7 @@ impl Files {
     ///
     /// Any error of the flush (a domain the person left, an unreadable queue).
     pub fn sync_now(&self, write_back: bool) -> Result<SyncNowVm, FilesError> {
-        let reports = self.flush()?;
+        let reports = self.flush_for_sync(true)?;
         let tally = tally(&reports);
         let state = self.source.replica.state();
         let round = if state.link == LinkState::Connected && state.outbox == 0 {

@@ -25,6 +25,10 @@ pub(crate) struct ReceiptRow {
 pub(crate) enum Delivered {
     /// Not sent: the files here of the drive it names are looked at first.
     Looking(FilesError),
+    /// Refused locally before any network dispatch (`NotSyncing` / `Closed`):
+    /// guaranteed never to have reached the server.
+    NotSent,
+    /// Network or retryable error: the request may have reached the server.
     Unreached,
     Unseen,
     Receipt(ReceiptRow),
@@ -87,6 +91,7 @@ impl Files {
             .remote_command(descriptor, request_id, params)
         {
             Ok(_) => {}
+            Err(ReplicaError::NotSyncing | ReplicaError::Closed) => return Ok(Delivered::NotSent),
             Err(error) if unreachable(&error) => return Ok(Delivered::Unreached),
             // The server is still at work on an earlier sending of this very
             // request, or lost its end: only the receipt says what became of
@@ -157,7 +162,7 @@ impl Files {
         Ok(Value::Object(first))
     }
 
-    fn receipt_row(
+    pub(crate) fn receipt_row(
         &self,
         descriptor: &str,
         request_id: &str,

@@ -2,6 +2,8 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { keepQuiet } from "@/lib/quiet";
 import {
   CHANGED_WAIT_MS,
   type DriveFolder,
@@ -122,6 +124,26 @@ describe("a feature's folders", () => {
     expect(files.filesReadonlyRoots).toHaveBeenCalledTimes(2);
     unmount();
     expect(stopped).toBe(3);
+  });
+
+  it("are read once after a quiet in which a drive moved, and not in it", async () => {
+    render(<Heard />);
+    await pass(0);
+    const read = () => files.filesReadonlyRoots.mock.calls.length;
+    const before = read();
+    const over = keepQuiet();
+    for (let i = 0; i < 4; i += 1) {
+      ticks.get("tgdrive")?.();
+      await pass(CHANGED_WAIT_MS);
+    }
+    expect(read()).toBe(before);
+    node = "r2";
+    act(over);
+    await pass(0);
+    expect(read()).toBe(before + 1);
+    expect(seen[0]?.link).toBe(nodeLink("tgdrive", "r2"));
+    await pass(CHANGED_WAIT_MS * 2);
+    expect(read()).toBe(before + 1);
   });
 
   it("wait for a node that is not there yet, and keep what one drive had when another fails", async () => {

@@ -135,9 +135,10 @@ describe("AppShell", () => {
   });
 
   it("starts on Chats, with a Home row in an organisation, and draws Home once Chats is hidden (E01-REQ-04)", () => {
+    // Without a River to stand over (D-123): `ground.test.tsx` has the views in their rooms.
     render(<AppShell />);
     expect(screen.queryByRole("button", { name: "Home" })).toBeNull();
-    act(() => homeStore.getState().applyHome(homeVm()));
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })));
     expect(screen.getByRole("button", { name: "Chats" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(screen.getByRole("button", { name: "Home" }));
     expect(screen.getByRole("region", { name: "Home" })).toBeInTheDocument();
@@ -145,7 +146,9 @@ describe("AppShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Chats" }));
     expect(screen.getByRole("main")).toBeInTheDocument();
 
-    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    act(() =>
+      homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "journey"] })),
+    );
     expect(screen.queryByRole("main")).toBeNull();
     expect(screen.queryByLabelText("Loading conversations")).toBeNull();
     expect(screen.queryByRole("button", { name: "Chats" })).toBeNull();
@@ -330,6 +333,8 @@ describe("AppShell", () => {
   // ── Recording view (Story 16.3) ────────────────────────────────────────────
   it("renders the Recording pane for the recording view when the capability is on", () => {
     capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true });
+    // Without a River to stand over (D-123).
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] }));
     primaryViewStore.getState().setView("recording");
     render(<AppShell />);
 
@@ -351,6 +356,8 @@ describe("AppShell", () => {
   // ── Recordings browser (Story 42.3) ────────────────────────────────────────
   it("renders the Recordings browser for the recordings view when the capability is on", () => {
     capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, recording: true });
+    // Without a River to stand over (D-123).
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] }));
     primaryViewStore.getState().setView("recordings");
     render(<AppShell />);
 

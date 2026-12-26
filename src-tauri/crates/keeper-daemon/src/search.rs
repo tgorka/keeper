@@ -352,6 +352,11 @@ impl SearchIndex for Search {
         let indexes = lock(&self.held).indexes.clone()?;
         indexes.rank(server, domain, question)
     }
+
+    fn problem(&self, server: &str, domain: &str) -> Option<String> {
+        let indexes = lock(&self.held).indexes.clone()?;
+        indexes.problem(server, domain)
+    }
 }
 
 /// The domains to index: those `app.domains` lists, but for one with nothing

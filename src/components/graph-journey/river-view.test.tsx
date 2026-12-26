@@ -26,6 +26,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { keepQuiet } from "@/lib/quiet";
 import {
   findNodes,
   RIVER_DOMAIN,
@@ -596,6 +597,24 @@ describe("a failed frame (E02-REQ-22, INV-14)", () => {
 });
 
 describe("a stale frame (INV-18, KD/AD-9)", () => {
+  it("only notes what changes while it is quiet, and reads once when that is over", async () => {
+    const fake = await opened(fakeClient());
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
+    const count = fake.rivers.length;
+    const over = keepQuiet();
+    act(() => {
+      for (const revision of ["2", "3", "4"]) {
+        fake.watches[0].onEvent({ domain: "tgdrive", revision, changed: [], more: false });
+      }
+    });
+    await new Promise((done) => setTimeout(done, 60));
+    expect(fake.rivers).toHaveLength(count);
+    act(over);
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+    await new Promise((done) => setTimeout(done, 60));
+    expect(fake.rivers).toHaveLength(count + 1);
+  });
+
   it("re-reads the current frame in place on a watch event, and reopens an ended watch once", async () => {
     const fake = await opened(fakeClient());
     await travel(RIVER_IDS.notes);

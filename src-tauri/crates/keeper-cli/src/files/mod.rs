@@ -34,12 +34,14 @@
 //!
 //! Exit codes: `0` done · `1` failed, may succeed later (server, store,
 //! storage, offline, unanswered) · `2` the invocation is wrong or the server
-//! refused the change for good · `4` the put waits in the queue.
+//! refused the change for good · `4` the put waits in the queue. `undo-burst`
+//! has its own reading of them ([`undo_burst`]).
 
 mod keep;
 mod mirror;
 #[cfg(test)]
 mod tests;
+mod undo_burst;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -282,6 +284,12 @@ pub(crate) enum Command {
     /// identity wrote last are replaced or removed. The same list again
     /// continues a run that was cut.
     Mirror(mirror::MirrorArgs),
+    /// Take back what one device did to one drive in one span of time:
+    /// deletions, files it emptied, files it set back to an earlier version.
+    /// It shows what would come back and asks; without a terminal it only
+    /// shows. What anybody changed afterwards stays as it is.
+    #[command(after_help = undo_burst::EXITS)]
+    UndoBurst(undo_burst::UndoArgs),
 }
 
 /// What to do with what is to check, as typed.
@@ -1075,6 +1083,8 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
         }
         // It holds its state's lock and reads its list first ([`mirror::run`]).
         Command::Mirror(_) => Err(failure("usage", "files mirror runs on a state of its own")),
+        // It shows and asks before anything is sent ([`undo_burst::run`]).
+        Command::UndoBurst(_) => Err(failure("usage", "files undo-burst runs by itself")),
     }
 }
 
@@ -1425,6 +1435,7 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
     match &command {
         Command::Keep(keep) => return Some(keep::run(&args, keep, printer)),
         Command::Mirror(mirror) => return Some(mirror::run(&args, mirror, printer)),
+        Command::UndoBurst(undo) => return Some(undo_burst::run(&args, undo, printer)),
         _ => {}
     }
     let answer = run(&args, &command);
