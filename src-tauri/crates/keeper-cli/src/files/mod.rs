@@ -69,6 +69,7 @@ use crate::grammar::{
 };
 use crate::graph::Local;
 use crate::output::Printer;
+use crate::shut::{self, Shut};
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
 
 pub(crate) use mirror::busy;
@@ -348,6 +349,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_a_file"
         | "left"
         | "left_out"
+        | "no_file_list"
         | "unknown_operation"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
@@ -1059,6 +1061,40 @@ fn releases_answer(
     json!({ "releases": releases, "scanned_through": page.scanned_through })
 }
 
+/// `answer` of a verb not on the catalogue yet, as a caller on the socket would
+/// have it: refused where `command` is about something marked private, and without
+/// what says something of that.
+fn through(
+    args: &Args,
+    source: &Source,
+    command: &Command,
+    answer: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    let token = token(args)?;
+    let sources = std::slice::from_ref(source);
+    let door = shut::door_over(&args.state, &args.url, sources, Some(&token));
+    let refused = |error: OpError| failure(&error.reason, &error.detail);
+    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+    let place = match command {
+        Command::Pin { at, .. }
+        | Command::Unpin { at }
+        | Command::Materialize { at }
+        | Command::Dehydrate { at } => {
+            json!({"drive": at.drive, "entry": at.entry, "path": at.path})
+        }
+        _ => Value::Null,
+    };
+    if door
+        .names(&args.url, source, &place, false)
+        .map_err(unknown)?
+    {
+        return Err(refused(shut::refused()));
+    }
+    door.without(&args.url, source, answer()?)
+        .map_err(unknown)?
+        .ok_or_else(|| refused(shut::refused()))
+}
+
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
 /// and 119.1's verbs ran it.
 fn run(args: &Args, command: &Command) -> Value {
@@ -1108,7 +1144,7 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = answer(&files, command)?;
+        let mut answer = through(args, &source, command, || answer(&files, command))?;
         answer["ok"] = json!(true);
         answer["at"] = at;
         answer["flushed"] = json!(flushed);
@@ -1653,15 +1689,27 @@ async fn dispatch(
         );
     }
     let config = crate::graph::serve_config(&args.state);
+    let judged = FilesBinding {
+        server: binding.server.clone(),
+        domain: binding.domain.clone(),
+        open: Arc::clone(&binding.open),
+    };
+    let door = shut::door(&args.state, vec![judged]);
     let (_, dispatcher) = crate::compose::build_files_cli(
         config,
         Some(&args.url),
         Vec::new(),
         Vec::new(),
         vec![binding],
+        &door,
     )
     .map_err(|error| failure("start_refused", &error.to_string()))?;
-    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let shut = Arc::new(Shut {
+        door,
+        server: args.url.clone(),
+        sources: vec![source.clone()],
+    });
+    let call = shut.call(&dispatcher, &verb.id, Value::Object(input));
     let reply = match deadline_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
             .await

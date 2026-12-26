@@ -4507,6 +4507,7 @@ dependencies = [
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
@@ -4658,6 +4659,7 @@ dependencies = [
  "keeper-agents",
  "keeper-core",
  "keeper-graph-api",
+ "keeper-graph-protocol",
  "keeper-hq-client",
  "keeper-notes",
  "keeper-notes-api",
@@ -4728,6 +4730,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms",
  "keeper-rooms-api",
@@ -4796,6 +4799,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4871,6 +4875,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4993,6 +4998,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-runtime-api",
  "keeper-testkit",
  "serde",
@@ -5024,6 +5030,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "httparse",
+ "keeper-graph-protocol",
  "lru",
  "ort",
  "rand 0.9.4",
@@ -5165,6 +5172,7 @@ dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5251,6 +5259,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-private"
+version = "0.14.4"
+dependencies = [
+ "hex",
+ "keeper-graph-protocol",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-testkit",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "keeper-recorder"
 version = "0.14.4"
 dependencies = [
@@ -5319,6 +5344,7 @@ dependencies = [
  "futures-core",
  "keeper-link-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",

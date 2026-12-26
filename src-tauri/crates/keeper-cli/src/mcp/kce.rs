@@ -36,6 +36,19 @@ const UNCERTAIN: &str =
     "keeper went away before it acknowledged this. It is not known whether the \
      proposal arrived: do not send it again, and tell the person to look at what waits for them.";
 
+/// Every tool dispatched by `keeper-cli mcp --context` (`kce.read` and `kce.propose`).
+#[cfg(test)]
+pub(super) const TOOLS: [&str; 8] = [
+    "context_map",
+    "context_focus",
+    "context_query",
+    "context_search",
+    "context_read",
+    "context_assemble",
+    "context_expand",
+    "memory_propose",
+];
+
 pub(super) fn serve(runtime: &Runtime, data_dir: &Path) -> u8 {
     let session = Session {
         data_dir,

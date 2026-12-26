@@ -36,6 +36,7 @@ keeper-runtime-api = { path = "../keeper-runtime-api" }
 # composition's (story 124.1).
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 keeper-ports = { path = "../keeper-ports" }
+keeper-private = { path = "../keeper-private" }
 # The digest of the embedded catalogue snapshot (`app.version`, SR-20).
 sha2 = { workspace = true }
 # `accounts domains` (story 114.5): the view model it prints, and the

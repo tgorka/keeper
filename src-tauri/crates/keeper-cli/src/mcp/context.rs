@@ -198,6 +198,20 @@ impl ContextDoor {
     }
 }
 
+#[cfg(test)]
+pub(super) fn all_tool_names() -> Vec<String> {
+    let mut names: Vec<String> = vec!["context_read".to_owned()];
+    for tools in [
+        graph::tools(),
+        live_view::tools(),
+        evidence::tools(),
+        memory::tools(),
+    ] {
+        names.extend(tools.into_iter().map(|tool| tool.name.into_owned()));
+    }
+    names
+}
+
 impl ServerHandler for ContextDoor {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())

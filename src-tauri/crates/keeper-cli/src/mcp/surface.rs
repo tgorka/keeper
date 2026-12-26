@@ -35,6 +35,46 @@ pub const SEARCH: &str = "search_operations";
 pub const DESCRIBE: &str = "describe_operation";
 pub const CALL: &str = "call_operation";
 
+/// What each tool of a door does about what is marked private, by the operations it
+/// calls: the tools of this surface, the atlas card's, and those of the context
+/// servers ([`super::context`], and `keeper_context`'s from its own snapshot).
+#[cfg(test)]
+pub const PRIVATE: &[(&str, keeper_runtime_api::Private)] = &[
+    (SEARCH, keeper_runtime_api::Private::CarriesNone),
+    (DESCRIBE, keeper_runtime_api::Private::CarriesNone),
+    // As the operation it runs, which is asked by its id.
+    (CALL, keeper_runtime_api::Private::LeavesOut),
+    ("graph_history", keeper_runtime_api::Private::LeavesOut),
+    ("app_domains", keeper_runtime_api::Private::CarriesNone),
+    (atlas::SHOW_ATLAS, keeper_runtime_api::Private::LeavesOut),
+    // It opens a link in keeper's window and answers nothing of it.
+    (
+        atlas::OPEN_IN_ATLAS,
+        keeper_runtime_api::Private::CarriesNone,
+    ),
+    ("context_map", keeper_runtime_api::Private::LeavesOut),
+    ("context_focus", keeper_runtime_api::Private::LeavesOut),
+    ("context_query", keeper_runtime_api::Private::LeavesOut),
+    ("context_search", keeper_runtime_api::Private::LeavesOut),
+    ("context_read", keeper_runtime_api::Private::LeavesOut),
+    ("context_assemble", keeper_runtime_api::Private::LeavesOut),
+    ("context_expand", keeper_runtime_api::Private::LeavesOut),
+    ("memory_propose", keeper_runtime_api::Private::Proposes),
+    ("view_selection", keeper_runtime_api::Private::LeavesOut),
+    ("view_present", keeper_runtime_api::Private::Proposes),
+];
+
+/// What the tool `name` does about what is marked private.
+#[cfg(test)]
+#[must_use]
+pub fn treats(name: &str) -> keeper_runtime_api::Private {
+    let mut all = PRIVATE.iter();
+    all.find(|(tool, _)| *tool == name)
+        .map_or(keeper_runtime_api::Private::Undeclared, |(_, private)| {
+            *private
+        })
+}
+
 pub(super) fn object(value: Value) -> Arc<JsonObject> {
     match value {
         Value::Object(map) => Arc::new(map),
@@ -230,5 +270,48 @@ impl Surface {
             .iter()
             .find(|(tool, _)| *tool == name)
             .map(|(_, entry)| entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Every MCP tool across the main door, pinned aliases, the atlas card, the
+    /// launcher-bound context surfaces, and the local context server declares how
+    /// it treats private notes.
+    #[test]
+    fn every_mcp_tool_declares_how_it_treats_private_notes() {
+        let mut offered = BTreeSet::new();
+        for tool in fixed() {
+            offered.insert(tool.name.into_owned());
+        }
+        for (name, _) in PINNED {
+            offered.insert((*name).to_owned());
+        }
+        for tool in atlas::tools() {
+            offered.insert(tool.name.into_owned());
+        }
+        for name in super::super::context::all_tool_names() {
+            offered.insert(name);
+        }
+        for name in super::super::kce::TOOLS {
+            offered.insert(name.to_owned());
+        }
+        for name in &offered {
+            assert_ne!(
+                treats(name),
+                keeper_runtime_api::Private::Undeclared,
+                "MCP tool {name} does not declare how it treats private notes"
+            );
+        }
+        let declared: BTreeSet<String> =
+            PRIVATE.iter().map(|(name, _)| (*name).to_owned()).collect();
+        assert_eq!(
+            declared, offered,
+            "surface::PRIVATE must match all MCP tools"
+        );
     }
 }

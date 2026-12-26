@@ -29,6 +29,9 @@ use keeper_files::Layout;
 /// How often the wait between passes looks at the replica.
 const WAIT_POLL: Duration = Duration::from_millis(250);
 
+/// How long a pass reads texts nobody has read yet before it keeps what it knows.
+const READS: Duration = Duration::from_secs(120);
+
 /// `files keep`'s own arguments.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct KeepArgs {
@@ -130,6 +133,10 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
         // answers: a start while it cannot be reached is not for good.
         let mut transfer = None;
         let mut files: Option<Files> = None;
+        // What is marked private is no file of the kept folder, and one that is
+        // marked later leaves it.
+        let sources = std::slice::from_ref(&source);
+        let door = crate::shut::door_over(&args.state, url, sources, Some(&token));
         loop {
             if transfer.is_none() {
                 match super::transfer(
@@ -163,7 +170,7 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                     &args.state,
                     None,
                 ) {
-                    Ok(files) => files,
+                    Ok(files) => files.behind(&door),
                     Err(refused) => {
                         answer(&refused);
                         return super::exit_code(&refused);
@@ -171,6 +178,10 @@ pub(crate) fn run(args: &Args, keep: &KeepArgs, printer: &Printer) -> u8 {
                 },
             };
             settle_on(&source, &current, args.opening.wait, &held);
+            // A pass goes over the whole drive: its texts are read first.
+            if let Err(error) = door.read_all(url, &source, READS) {
+                tracing::warn!(%error, "files keep: which files are private is not known");
+            }
             let pass = match current.keep(&rule) {
                 Ok(report) => {
                     let mut value = json!(report);
