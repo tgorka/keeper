@@ -14,6 +14,7 @@ mod recoveries;
 mod sealed_files;
 mod silence;
 mod texts;
+mod vectors;
 
 use crate::error::RandomFailed;
 use crate::random::Random;

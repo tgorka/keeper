@@ -1,0 +1,1905 @@
+{
+  "about": [
+    "Test vectors of keeper's vault format 1. Every key in here is made up and protects nothing.",
+    "Made by the crate keeper-vault (src/tests/vectors.rs). 'paragraph' is the paragraph of the specification, 'name' the value in its words, 'of' the example it belongs to.",
+    "The rows with 'given' true are the fixed inputs; all others follow from them.",
+    "Fixed inputs are one byte repeated, so that each can be known by sight: I = 01*16, J = 02*16, K = 03*32, P = 04*32, R = 05*32, Android's H = 06*32, a second P = 07*32.",
+    "Slot ids, salts and nonces: 11, 12, 13 for P; 21, 22, 23 for R; 31, 32, 33 for H; 41, 42, 43 for the second P.",
+    "Apple's points are the generator G of P-256 and 2*G: the private keys are 1 and 2, and Z is the x-coordinate of 2*G.",
+    "'hex' is lower-case hexadecimal, 'text' the characters themselves, 'number' an integer."
+  ],
+  "values": [
+    {
+      "paragraph": "4",
+      "of": "text of 04*32 and 05*32",
+      "name": "P",
+      "given": true,
+      "hex": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of 04*32 and 05*32",
+      "name": "P as text",
+      "text": "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+    },
+    {
+      "paragraph": "4",
+      "of": "text of 04*32 and 05*32",
+      "name": "R",
+      "given": true,
+      "hex": "0505050505050505050505050505050505050505050505050505050505050505"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of 04*32 and 05*32",
+      "name": "SHA256(R)[0..4], the sum",
+      "hex": "f849d673"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of 04*32 and 05*32",
+      "name": "R as text, not grouped",
+      "text": "AUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUCQKBIFAUC7QSOWOM"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of 04*32 and 05*32",
+      "name": "R as text, in groups of five",
+      "text": "AUCQK-BIFAU-CQKBI-FAUCQ-KBIFA-UCQKB-IFAUC-QKBIF-AUCQK-BIFAU-C7QSO-WOM"
+    },
+    {
+      "paragraph": "4",
+      "of": "text of ff*32",
+      "name": "P",
+      "given": true,
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of ff*32",
+      "name": "P as text",
+      "text": "__________________________________________8"
+    },
+    {
+      "paragraph": "4",
+      "of": "text of ff*32",
+      "name": "R",
+      "given": true,
+      "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of ff*32",
+      "name": "SHA256(R)[0..4], the sum",
+      "hex": "af961376"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of ff*32",
+      "name": "R as text, not grouped",
+      "text": "77777777777777777777777777777777777777777777777777727FQTOY"
+    },
+    {
+      "paragraph": "5",
+      "of": "text of ff*32",
+      "name": "R as text, in groups of five",
+      "text": "77777-77777-77777-77777-77777-77777-77777-77777-77777-77777-727FQ-TOY"
+    },
+    {
+      "paragraph": "7",
+      "of": "every example below",
+      "name": "I, installation",
+      "given": true,
+      "hex": "01010101010101010101010101010101"
+    },
+    {
+      "paragraph": "7",
+      "of": "every example below",
+      "name": "J, root id",
+      "given": true,
+      "hex": "02020202020202020202020202020202"
+    },
+    {
+      "paragraph": "7",
+      "of": "every example below",
+      "name": "g, root generation",
+      "given": true,
+      "number": 1
+    },
+    {
+      "paragraph": "4",
+      "of": "every example below",
+      "name": "K",
+      "given": true,
+      "hex": "0303030303030303030303030303030303030303030303030303030303030303"
+    },
+    {
+      "paragraph": "7",
+      "of": "every example below",
+      "name": "B",
+      "hex": "4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001"
+    },
+    {
+      "paragraph": "8",
+      "of": "every example below",
+      "name": "I | J, the salt of every key below K",
+      "hex": "0101010101010101010101010101010102020202020202020202020202020202"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "P, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "slot_id of P",
+      "given": true,
+      "hex": "11111111111111111111111111111111"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "salt of P",
+      "given": true,
+      "hex": "1212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "nonce of P",
+      "given": true,
+      "hex": "131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "U of P",
+      "hex": "01111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "descriptor of P",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "A of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "KEK of P = D(salt, X, \"wrap\", B, A)",
+      "hex": "0f6ad5c95d0d51111f7305a0897a76315a2aaf5dbf06b6ca8dabd04de1c466f3"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "F(B, A) of P, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "wrapped_K | tag of P",
+      "hex": "c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "slot of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "R, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0505050505050505050505050505050505050505050505050505050505050505"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "slot_id of R",
+      "given": true,
+      "hex": "21212121212121212121212121212121"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "salt of R",
+      "given": true,
+      "hex": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "nonce of R",
+      "given": true,
+      "hex": "232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "U of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "descriptor of R",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "A of R",
+      "hex": "0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "KEK of R = D(salt, X, \"wrap\", B, A)",
+      "hex": "c0eb0ccdfc1a9fc2d4b918fb36ce7953cb7dfa565a7b799df8ba78b3b797f0ac"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "F(B, A) of R, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "wrapped_K | tag of R",
+      "hex": "3f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "slot of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "rev of the policy",
+      "given": true,
+      "number": 1
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "idle of the policy",
+      "given": true,
+      "number": 900
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "hard of the policy",
+      "given": true,
+      "number": 259200
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "wish of the policy",
+      "given": true,
+      "number": 0
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "lock_seen_ms of the policy",
+      "given": true,
+      "number": 0
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "enrolment of the policy",
+      "given": true,
+      "hex": "00000000000000000000000000000000"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "cut of the policy",
+      "given": true,
+      "number": 0
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "policy",
+      "hex": "0000000000000001000003840003f48000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "seq",
+      "given": true,
+      "number": 1
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "M = seq | L(policy)",
+      "hex": "0000000000000001000000380000000000000001000003840003f48000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "paragraph": "13",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "mac = MAC(DK(\"manifest\"), every byte of E before mac)",
+      "hex": "716dbf4cf1c788b61ccede84455959b50ad9321252551feed0e24fa6633b28e0"
+    },
+    {
+      "paragraph": "9",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "E",
+      "hex": "4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001020111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a000000440000000000000001000000380000000000000001000003840003f48000000000000000000000000000000000000000000000000000000000000000000000000000000000716dbf4cf1c788b61ccede84455959b50ad9321252551feed0e24fa6633b28e0"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "MAC(DK(\"latch\"), all before) of the latch",
+      "hex": "874c7962e499964a798d4f10fdc7da3505660606ed8a7be7784a74eb18d4d7d1"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, R}, new, on Linux",
+      "name": "latch",
+      "hex": "4b4c4154014b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000000000000001874c7962e499964a798d4f10fdc7da3505660606ed8a7be7784a74eb18d4d7d1"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "P, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot_id of P",
+      "given": true,
+      "hex": "11111111111111111111111111111111"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "salt of P",
+      "given": true,
+      "hex": "1212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "nonce of P",
+      "given": true,
+      "hex": "131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "U of P",
+      "hex": "01111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "descriptor of P",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "A of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "KEK of P = D(salt, X, \"wrap\", B, A)",
+      "hex": "0f6ad5c95d0d51111f7305a0897a76315a2aaf5dbf06b6ca8dabd04de1c466f3"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "F(B, A) of P, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "wrapped_K | tag of P",
+      "hex": "c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "the second P, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot_id of the second P",
+      "given": true,
+      "hex": "41414141414141414141414141414141"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "salt of the second P",
+      "given": true,
+      "hex": "4242424242424242424242424242424242424242424242424242424242424242"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "nonce of the second P",
+      "given": true,
+      "hex": "434343434343434343434343434343434343434343434343"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "U of the second P",
+      "hex": "01414141414141414141414141414141414242424242424242424242424242424242424242424242424242424242424242"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "descriptor of the second P",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "A of the second P",
+      "hex": "0141414141414141414141414141414141424242424242424242424242424242424242424242424242424242424242424200000000434343434343434343434343434343434343434343434343"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "KEK of the second P = D(salt, X, \"wrap\", B, A)",
+      "hex": "e1016bcfc8c12ee654c62ee65cde4e0a8fb833fd25735fb41fc488ef30f1d0a7"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "F(B, A) of the second P, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0141414141414141414141414141414141424242424242424242424242424242424242424242424242424242424242424200000000434343434343434343434343434343434343434343434343"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "wrapped_K | tag of the second P",
+      "hex": "3233e1f8133425275ca5c28a3db28d9aafcf615d11c0b41b67cdca34b0cb32cb5535b8fea1db377818b05680d181801f"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot of the second P",
+      "hex": "01414141414141414141414141414141414242424242424242424242424242424242424242424242424242424242424242000000004343434343434343434343434343434343434343434343433233e1f8133425275ca5c28a3db28d9aafcf615d11c0b41b67cdca34b0cb32cb5535b8fea1db377818b05680d181801f"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "R, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0505050505050505050505050505050505050505050505050505050505050505"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot_id of R",
+      "given": true,
+      "hex": "21212121212121212121212121212121"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "salt of R",
+      "given": true,
+      "hex": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "nonce of R",
+      "given": true,
+      "hex": "232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "U of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "descriptor of R",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "A of R",
+      "hex": "0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "KEK of R = D(salt, X, \"wrap\", B, A)",
+      "hex": "c0eb0ccdfc1a9fc2d4b918fb36ce7953cb7dfa565a7b799df8ba78b3b797f0ac"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "F(B, A) of R, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "wrapped_K | tag of R",
+      "hex": "3f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "slot of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "rev of the policy",
+      "given": true,
+      "number": 5
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "idle of the policy",
+      "given": true,
+      "number": 600
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "hard of the policy",
+      "given": true,
+      "number": 86400
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "wish of the policy",
+      "given": true,
+      "number": 9
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "lock_seen_ms of the policy",
+      "given": true,
+      "number": 1766700000000
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "enrolment of the policy",
+      "given": true,
+      "hex": "91919191919191919191919191919191"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "cut of the policy",
+      "given": true,
+      "number": 2
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "policy",
+      "hex": "0000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000002"
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "seq",
+      "given": true,
+      "number": 2
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "M = seq | L(policy)",
+      "hex": "0000000000000002000000380000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000002"
+    },
+    {
+      "paragraph": "13",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "mac = MAC(DK(\"manifest\"), every byte of E before mac)",
+      "hex": "667ce604e5288b38252ed2b6bb50eab6d2388196fd6b12690ecb96dcc5e939f7"
+    },
+    {
+      "paragraph": "9",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "E",
+      "hex": "4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001030111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb01414141414141414141414141414141414242424242424242424242424242424242424242424242424242424242424242000000004343434343434343434343434343434343434343434343433233e1f8133425275ca5c28a3db28d9aafcf615d11c0b41b67cdca34b0cb32cb5535b8fea1db377818b05680d181801f03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a000000440000000000000002000000380000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000002667ce604e5288b38252ed2b6bb50eab6d2388196fd6b12690ecb96dcc5e939f7"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "MAC(DK(\"latch\"), all before) of the latch",
+      "hex": "f7553df174a770210b63f1a6221a1e3fbdbc3da3d99b8e8218e118a6ac507a15"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, P, R}, a password entry being changed, on Linux",
+      "name": "latch",
+      "hex": "4b4c4154014b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000000000000002f7553df174a770210b63f1a6221a1e3fbdbc3da3d99b8e8218e118a6ac507a15"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "iv of the Android descriptor",
+      "given": true,
+      "hex": "343434343434343434343434"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "sealed_H of the Android descriptor (made up: no hardware sealed it)",
+      "given": true,
+      "hex": "3535353535353535353535353535353535353535353535353535353535353535"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "tag of the Android descriptor (made up)",
+      "given": true,
+      "hex": "36363636363636363636363636363636"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "F(B, U) of H, the associated data of Android's AES-256-GCM",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000003102313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, H, R} on Android",
+      "name": "P, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot_id of P",
+      "given": true,
+      "hex": "11111111111111111111111111111111"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "salt of P",
+      "given": true,
+      "hex": "1212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "nonce of P",
+      "given": true,
+      "hex": "131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "U of P",
+      "hex": "01111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "descriptor of P",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "A of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "KEK of P = D(salt, X, \"wrap\", B, A)",
+      "hex": "0f6ad5c95d0d51111f7305a0897a76315a2aaf5dbf06b6ca8dabd04de1c466f3"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "F(B, A) of P, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "wrapped_K | tag of P",
+      "hex": "c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, H, R} on Android",
+      "name": "H, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0606060606060606060606060606060606060606060606060606060606060606"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot_id of H",
+      "given": true,
+      "hex": "31313131313131313131313131313131"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "salt of H",
+      "given": true,
+      "hex": "3232323232323232323232323232323232323232323232323232323232323232"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "nonce of H",
+      "given": true,
+      "hex": "333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "U of H",
+      "hex": "02313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "descriptor of H",
+      "hex": "01343434343434343434343434353535353535353535353535353535353535353535353535353535353535353536363636363636363636363636363636"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "A of H",
+      "hex": "023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000003d01343434343434343434343434353535353535353535353535353535353535353535353535353535353535353536363636363636363636363636363636333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "KEK of H = D(salt, X, \"wrap\", B, A)",
+      "hex": "bc260671901262dc03b16f80bf4bcdc53b3d084d99e3e7c3ccb3df83b1d7525a"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "F(B, A) of H, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000008a023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000003d01343434343434343434343434353535353535353535353535353535353535353535353535353535353535353536363636363636363636363636363636333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "wrapped_K | tag of H",
+      "hex": "b65a416a29d22898bbb701e7a626ce0ec880906b0cae64859b53130cc89a2e0f350c1d556d1c3f7a76c2d46d77ca2bf5"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot of H",
+      "hex": "023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000003d01343434343434343434343434353535353535353535353535353535353535353535353535353535353535353536363636363636363636363636363636333333333333333333333333333333333333333333333333b65a416a29d22898bbb701e7a626ce0ec880906b0cae64859b53130cc89a2e0f350c1d556d1c3f7a76c2d46d77ca2bf5"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, H, R} on Android",
+      "name": "R, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0505050505050505050505050505050505050505050505050505050505050505"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot_id of R",
+      "given": true,
+      "hex": "21212121212121212121212121212121"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "salt of R",
+      "given": true,
+      "hex": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "nonce of R",
+      "given": true,
+      "hex": "232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "U of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on Android",
+      "name": "descriptor of R",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "A of R",
+      "hex": "0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "KEK of R = D(salt, X, \"wrap\", B, A)",
+      "hex": "c0eb0ccdfc1a9fc2d4b918fb36ce7953cb7dfa565a7b799df8ba78b3b797f0ac"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "F(B, A) of R, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on Android",
+      "name": "wrapped_K | tag of R",
+      "hex": "3f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on Android",
+      "name": "slot of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "rev of the policy",
+      "given": true,
+      "number": 5
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "idle of the policy",
+      "given": true,
+      "number": 600
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "hard of the policy",
+      "given": true,
+      "number": 86400
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "wish of the policy",
+      "given": true,
+      "number": 9
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "lock_seen_ms of the policy",
+      "given": true,
+      "number": 1766700000000
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "enrolment of the policy",
+      "given": true,
+      "hex": "91919191919191919191919191919191"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "cut of the policy",
+      "given": true,
+      "number": 0
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on Android",
+      "name": "policy",
+      "hex": "0000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000000"
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, H, R} on Android",
+      "name": "seq",
+      "given": true,
+      "number": 3
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, H, R} on Android",
+      "name": "M = seq | L(policy)",
+      "hex": "0000000000000003000000380000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000000"
+    },
+    {
+      "paragraph": "13",
+      "of": "envelope {P, H, R} on Android",
+      "name": "mac = MAC(DK(\"manifest\"), every byte of E before mac)",
+      "hex": "7dc64a218f9821272d7c1982c5fb748a58d830bbb93f4fc0a64b680004677a5f"
+    },
+    {
+      "paragraph": "9",
+      "of": "envelope {P, H, R} on Android",
+      "name": "E",
+      "hex": "4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001030111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000003d01343434343434343434343434353535353535353535353535353535353535353535353535353535353535353536363636363636363636363636363636333333333333333333333333333333333333333333333333b65a416a29d22898bbb701e7a626ce0ec880906b0cae64859b53130cc89a2e0f350c1d556d1c3f7a76c2d46d77ca2bf503212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a000000440000000000000003000000380000000000000005000002580001518000000000000000090000019b5786a3009191919191919191919191919191919100000000000000007dc64a218f9821272d7c1982c5fb748a58d830bbb93f4fc0a64b680004677a5f"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, H, R} on Android",
+      "name": "MAC(DK(\"latch\"), all before) of the latch",
+      "hex": "55fa30a6686d21366d3f13929e3a30e5c1284cb861ed3b394ed66bf33832abdd"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, H, R} on Android",
+      "name": "latch",
+      "hex": "4b4c4154014b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001000000000000000355fa30a6686d21366d3f13929e3a30e5c1284cb861ed3b394ed66bf33832abdd"
+    },
+    {
+      "paragraph": "16",
+      "of": "envelope {P, H, R} on Android",
+      "name": "alias of H",
+      "text": "keeper.rest.v1.01010101010101010101010101010101.02020202020202020202020202020202.31313131313131313131313131313131"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "device_public of the Apple descriptor",
+      "given": true,
+      "hex": "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "peer_public of the Apple descriptor",
+      "given": true,
+      "hex": "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
+    },
+    {
+      "paragraph": "41",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "Z, the shared secret",
+      "given": true,
+      "hex": "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "H = D(salt, Z, \"apple\", B, U, descriptor)",
+      "hex": "7c1e66de4d2918e98182b871a6ca97e99f407cd8c27a390ce8d2230ef69d061c"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "P, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0404040404040404040404040404040404040404040404040404040404040404"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot_id of P",
+      "given": true,
+      "hex": "11111111111111111111111111111111"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "salt of P",
+      "given": true,
+      "hex": "1212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "nonce of P",
+      "given": true,
+      "hex": "131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "U of P",
+      "hex": "01111111111111111111111111111111111212121212121212121212121212121212121212121212121212121212121212"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "descriptor of P",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "A of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "KEK of P = D(salt, X, \"wrap\", B, A)",
+      "hex": "0f6ad5c95d0d51111f7305a0897a76315a2aaf5dbf06b6ca8dabd04de1c466f3"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "F(B, A) of P, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "wrapped_K | tag of P",
+      "hex": "c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot of P",
+      "hex": "0111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot_id of H",
+      "given": true,
+      "hex": "31313131313131313131313131313131"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "salt of H",
+      "given": true,
+      "hex": "3232323232323232323232323232323232323232323232323232323232323232"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "nonce of H",
+      "given": true,
+      "hex": "333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "U of H",
+      "hex": "02313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "descriptor of H",
+      "hex": "02046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "A of H",
+      "hex": "023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000008302046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "KEK of H = D(salt, X, \"wrap\", B, A)",
+      "hex": "830164996d3afba6b21d5595c94d5de8366baf52c4963ca85d1a1652ae8f6d8d"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "F(B, A) of H, the associated data of its wrap",
+      "hex": "0000002e4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001000000d0023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000008302046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1333333333333333333333333333333333333333333333333"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "wrapped_K | tag of H",
+      "hex": "7f55fa73ab464f8d0e0e5c015da7ed241393e23450d212ae513dafa9eb620e63fe7ac6ddce3c7ae84e99c688e649b9b4"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot of H",
+      "hex": "023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000008302046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d13333333333333333333333333333333333333333333333337f55fa73ab464f8d0e0e5c015da7ed241393e23450d212ae513dafa9eb620e63fe7ac6ddce3c7ae84e99c688e649b9b4"
+    },
+    {
+      "paragraph": "4",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "R, the 32 bytes X of this way in",
+      "given": true,
+      "hex": "0505050505050505050505050505050505050505050505050505050505050505"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot_id of R",
+      "given": true,
+      "hex": "21212121212121212121212121212121"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "salt of R",
+      "given": true,
+      "hex": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "nonce of R",
+      "given": true,
+      "hex": "232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "U of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "paragraph": "15",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "descriptor of R",
+      "hex": ""
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "A of R",
+      "hex": "0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "KEK of R = D(salt, X, \"wrap\", B, A)",
+      "hex": "c0eb0ccdfc1a9fc2d4b918fb36ce7953cb7dfa565a7b799df8ba78b3b797f0ac"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "F(B, A) of R, the associated data of its wrap",
+      "hex": "0000002e4b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000010000004d0321212121212121212121212121212121222222222222222222222222222222222222222222222222222222222222222200000000232323232323232323232323232323232323232323232323"
+    },
+    {
+      "paragraph": "12",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "wrapped_K | tag of R",
+      "hex": "3f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "11",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "slot of R",
+      "hex": "03212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "rev of the policy",
+      "given": true,
+      "number": 5
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "idle of the policy",
+      "given": true,
+      "number": 600
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "hard of the policy",
+      "given": true,
+      "number": 86400
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "wish of the policy",
+      "given": true,
+      "number": 9
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "lock_seen_ms of the policy",
+      "given": true,
+      "number": 1766700000000
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "enrolment of the policy",
+      "given": true,
+      "hex": "91919191919191919191919191919191"
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "cut of the policy",
+      "given": true,
+      "number": 0
+    },
+    {
+      "paragraph": "18",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "policy",
+      "hex": "0000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000000"
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "seq",
+      "given": true,
+      "number": 4
+    },
+    {
+      "paragraph": "17",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "M = seq | L(policy)",
+      "hex": "0000000000000004000000380000000000000005000002580001518000000000000000090000019b5786a300919191919191919191919191919191910000000000000000"
+    },
+    {
+      "paragraph": "13",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "mac = MAC(DK(\"manifest\"), every byte of E before mac)",
+      "hex": "4e035a99daa7d3c9c8ae4eb12c7ac0ba3d0a8f6eace561a446edbf8a4a37b17c"
+    },
+    {
+      "paragraph": "9",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "E",
+      "hex": "4b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001030111111111111111111111111111111111121212121212121212121212121212121212121212121212121212121212121200000000131313131313131313131313131313131313131313131313c7e10f1e523129cacafd50c36bb6b6b6b7ec1583258ab474280fc54a7ade0d1c7d9e601efbc09acaebbf68dabf2d5cbb023131313131313131313131313131313132323232323232323232323232323232323232323232323232323232323232320000008302046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d13333333333333333333333333333333333333333333333337f55fa73ab464f8d0e0e5c015da7ed241393e23450d212ae513dafa9eb620e63fe7ac6ddce3c7ae84e99c688e649b9b403212121212121212121212121212121212222222222222222222222222222222222222222222222222222222222222222000000002323232323232323232323232323232323232323232323233f2c0c6cf7b7e5b063d45f6d39b946454a8fa573a59401860e80f4dfccb5fcd53f94764e5a7cd9c1cbe181904469c51a000000440000000000000004000000380000000000000005000002580001518000000000000000090000019b5786a3009191919191919191919191919191919100000000000000004e035a99daa7d3c9c8ae4eb12c7ac0ba3d0a8f6eace561a446edbf8a4a37b17c"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "MAC(DK(\"latch\"), all before) of the latch",
+      "hex": "87404ee16c4b12eb5d6e6943a63ed5b522e2f81d0f9d5cd5519997432eded726"
+    },
+    {
+      "paragraph": "20",
+      "of": "envelope {P, H, R} on an iPhone",
+      "name": "latch",
+      "hex": "4b4c4154014b454e56010101010101010101010101010101010101020202020202020202020202020202020000000000000001000000000000000487404ee16c4b12eb5d6e6943a63ed5b522e2f81d0f9d5cd5519997432eded726"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"manifest\")",
+      "hex": "41362748f0a02df19f3dbc27cd8e7b935e367816e658750447bba842b0e3e794"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"latch\")",
+      "hex": "c1303177a9dc37f43f137ed336ced102d07c26a3ffbc6efb2c2fb888015487ca"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"journal\")",
+      "hex": "f42133bbe419fb6228b379ef2516500f63fa57c2ccadb7ba077a2e2edee76ce6"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"db\")",
+      "hex": "5f3ccfe63ebb138132739fe385487e458c525faa4676e9e7e6c66abf7690276b"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "SQLCipher's raw key",
+      "text": "x'5f3ccfe63ebb138132739fe385487e458c525faa4676e9e7e6c66abf7690276b'"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"queue\")",
+      "hex": "63ff8c667d7ea9858f0957b5ced1bc07f84177b65dcb74a6675b15a350bb4ab1"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"plan\")",
+      "hex": "c01f6e7b96eb7f157c7ea9efac5d6c2395f3d30db92a6206050c9f1aa6105787"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"draft\")",
+      "hex": "980daebbe6355884515db196fc86c9412a35994aa877e5dac6345c7d077b7ce0"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"settings\")",
+      "hex": "d23a295bbce13d0873c1638565f2015d3ee8c238392091caabd9b1a2eaedcc91"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"state\")",
+      "hex": "42fbef928fa4a94442e4be7503aa5ac1cbcb8962ae07d49af0e6ff1ff967edc5"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"pair\")",
+      "hex": "a6bce6270671ba374067014f949ff4a25ffcace24fe14c36ee657bb0a3e6d643"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"seal\", \"cut-drives\")",
+      "hex": "3362285b7401431b853e38dc89da07d6d1281be972c6d6bf720602212fdde1c8"
+    },
+    {
+      "paragraph": "23",
+      "of": "keys below K",
+      "name": "folder_id",
+      "given": true,
+      "hex": "71717171717171717171717171717171"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"folder\", folder_id)",
+      "hex": "a8046beb06c923a43267f4ddff410f5ef1bb2085f85b49300db41abb3d4a703b"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "gocryptfs' password, base64url without padding and one LF",
+      "text": "qARr6wbJI6QyZ_Td_0EPXvG7IIX4W0kwDbQauz1KcDs\n"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"pair\", folder_id)",
+      "hex": "2f4a9b18750c04fd818e02947a92cd91bf0b88503906f3788a77d73150c9db98"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"cache-name\")",
+      "hex": "b7038122ef8b5e75e5a8f96107ced3f14c1a0cb04ddcce54673f5332b4e89edd"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "store name",
+      "given": true,
+      "text": "wire/state.db"
+    },
+    {
+      "paragraph": "24",
+      "of": "keys below K",
+      "name": "DK(\"sqlcipher-salt\", store name)",
+      "hex": "c1cf5269f2860b63e063120f98163d16a05ab5c1934c1d12f0e22ffda5db28ff"
+    },
+    {
+      "paragraph": "53",
+      "of": "keys below K",
+      "name": "SQLCipher's salt, the first 16 bytes",
+      "hex": "c1cf5269f2860b63e063120f98163d16"
+    },
+    { "paragraph": "26", "of": "sealed file", "name": "purpose", "given": true, "text": "state" },
+    {
+      "paragraph": "26",
+      "of": "sealed file",
+      "name": "name",
+      "given": true,
+      "text": "wire/devices.json"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file",
+      "name": "nonce",
+      "given": true,
+      "hex": "818181818181818181818181818181818181818181818181"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file",
+      "name": "plain",
+      "given": true,
+      "hex": "7b2264657669636573223a327d"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file",
+      "name": "T",
+      "hex": "4b53454101010101010101010101010101010101010202020202020202020202020202020200000000000000018181818181818181818181818181818181818181818181810000000d"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file",
+      "name": "F(T, name), the associated data",
+      "hex": "000000494b53454101010101010101010101010101010101010202020202020202020202020202020200000000000000018181818181818181818181818181818181818181818181810000000d00000011776972652f646576696365732e6a736f6e"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file",
+      "name": "file = T | AE(DK(\"seal\", purpose), nonce, F(T, name), plain)",
+      "hex": "4b53454101010101010101010101010101010101010202020202020202020202020202020200000000000000018181818181818181818181818181818181818181818181810000000d8b4c6424e62c1a61e924ea586b9c02ff208c921ca53bfca9343f2d78a4"
+    },
+    {
+      "paragraph": "26",
+      "of": "sealed file without content",
+      "name": "purpose",
+      "given": true,
+      "text": "draft"
+    },
+    {
+      "paragraph": "26",
+      "of": "sealed file without content",
+      "name": "name",
+      "given": true,
+      "text": "room/żółć"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file without content",
+      "name": "nonce",
+      "given": true,
+      "hex": "828282828282828282828282828282828282828282828282"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file without content",
+      "name": "plain",
+      "given": true,
+      "hex": ""
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file without content",
+      "name": "T",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000182828282828282828282828282828282828282828282828200000000"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file without content",
+      "name": "F(T, name), the associated data",
+      "hex": "000000494b5345410101010101010101010101010101010101020202020202020202020202020202020000000000000001828282828282828282828282828282828282828282828282000000000000000d726f6f6d2fc5bcc3b3c582c487"
+    },
+    {
+      "paragraph": "25",
+      "of": "sealed file without content",
+      "name": "file = T | AE(DK(\"seal\", purpose), nonce, F(T, name), plain)",
+      "hex": "4b53454101010101010101010101010101010101010202020202020202020202020202020200000000000000018282828282828282828282828282828282828282828282820000000092fb12ccc17bb4240e61facb6835f2c6"
+    },
+    {
+      "paragraph": "51",
+      "of": "grant",
+      "name": "k, the hardware's key for grants",
+      "given": true,
+      "hex": "6262626262626262626262626262626262626262626262626262626262626262"
+    },
+    {
+      "paragraph": "22",
+      "of": "grant",
+      "name": "boot",
+      "given": true,
+      "hex": "61616161616161616161616161616161"
+    },
+    {
+      "paragraph": "22",
+      "of": "grant",
+      "name": "slot_id",
+      "given": true,
+      "hex": "31313131313131313131313131313131"
+    },
+    {
+      "paragraph": "22",
+      "of": "grant",
+      "name": "issued_ns",
+      "given": true,
+      "number": 3600000000000
+    },
+    {
+      "paragraph": "22",
+      "of": "grant",
+      "name": "deadline_ns",
+      "given": true,
+      "number": 262800000000000
+    },
+    {
+      "paragraph": "51",
+      "of": "grant",
+      "name": "body",
+      "hex": "61616161616161616161616161616161313131313131313131313131313131310000034630b8a0000000ef03e4a5a000"
+    },
+    {
+      "paragraph": "51",
+      "of": "grant",
+      "name": "MAC(k, body)",
+      "hex": "a8c39147e1429eca7bb348591685a91a815cfe87dd794e7551f990ea0b9b24b3"
+    },
+    {
+      "paragraph": "51",
+      "of": "grant",
+      "name": "grant = body | MAC(k, body)",
+      "hex": "61616161616161616161616161616161313131313131313131313131313131310000034630b8a0000000ef03e4a5a000a8c39147e1429eca7bb348591685a91a815cfe87dd794e7551f990ea0b9b24b3"
+    },
+    {
+      "paragraph": "23",
+      "of": "pair, day 6",
+      "name": "folder_id",
+      "given": true,
+      "hex": "71717171717171717171717171717171"
+    },
+    { "paragraph": "23", "of": "pair, day 6", "name": "day", "given": true, "number": 6 },
+    {
+      "paragraph": "23",
+      "of": "pair, day 6",
+      "name": "MAC(DK(\"pair\", folder_id), all before) of the marker",
+      "hex": "1d8b2128ffb7e788fde621b5871eeb100c8d5e8dbeb446e9ca5e542ea3270bde"
+    },
+    {
+      "paragraph": "23",
+      "of": "pair, day 6",
+      "name": "F, the marker of the closed folder",
+      "hex": "4b504152014b454e560101010101010101010101010101010101010202020202020202020202020202020200000000000000017171717171717171717171717171717100000000000000061d8b2128ffb7e788fde621b5871eeb100c8d5e8dbeb446e9ca5e542ea3270bde"
+    },
+    {
+      "paragraph": "57",
+      "of": "D = sealed(5)",
+      "name": "folder_id | phase | from | to",
+      "hex": "717171717171717171717171717171710000000000000000050000000000000005"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = sealed(5)",
+      "name": "nonce",
+      "given": true,
+      "hex": "838383838383838383838383838383838383838383838383"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = sealed(5)",
+      "name": "T",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000183838383838383838383838383838383838383838383838300000021"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = sealed(5)",
+      "name": "F(T, name), the associated data",
+      "hex": "000000494b5345410101010101010101010101010101010101020202020202020202020202020202020000000000000001838383838383838383838383838383838383838383838383000000210000000470616972"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = sealed(5)",
+      "name": "file = T | AE(DK(\"seal\", purpose), nonce, F(T, name), plain)",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000183838383838383838383838383838383838383838383838300000021f6652adde8b75069cc45d098d9ab78480dd76bb1687ef7cf7c5b8924b5789e47935781b018ff2e5ec9bda7316e84147818"
+    },
+    {
+      "paragraph": "57",
+      "of": "D = advancing(5, 6)",
+      "name": "folder_id | phase | from | to",
+      "hex": "717171717171717171717171717171710100000000000000050000000000000006"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = advancing(5, 6)",
+      "name": "nonce",
+      "given": true,
+      "hex": "848484848484848484848484848484848484848484848484"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = advancing(5, 6)",
+      "name": "T",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000184848484848484848484848484848484848484848484848400000021"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = advancing(5, 6)",
+      "name": "F(T, name), the associated data",
+      "hex": "000000494b5345410101010101010101010101010101010101020202020202020202020202020202020000000000000001848484848484848484848484848484848484848484848484000000210000000470616972"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = advancing(5, 6)",
+      "name": "file = T | AE(DK(\"seal\", purpose), nonce, F(T, name), plain)",
+      "hex": "4b5345410101010101010101010101010101010101020202020202020202020202020202020000000000000001848484848484848484848484848484848484848484848484000000213b1145e0e9c6e3e49d045f4a4411ca6a69530a3958819928922a3477d73482fccd9f3efb7cca972f9aca3686ac42c306ce"
+    },
+    {
+      "paragraph": "57",
+      "of": "D = open(6)",
+      "name": "folder_id | phase | from | to",
+      "hex": "717171717171717171717171717171710200000000000000060000000000000006"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = open(6)",
+      "name": "nonce",
+      "given": true,
+      "hex": "858585858585858585858585858585858585858585858585"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = open(6)",
+      "name": "T",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000185858585858585858585858585858585858585858585858500000021"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = open(6)",
+      "name": "F(T, name), the associated data",
+      "hex": "000000494b5345410101010101010101010101010101010101020202020202020202020202020202020000000000000001858585858585858585858585858585858585858585858585000000210000000470616972"
+    },
+    {
+      "paragraph": "25",
+      "of": "D = open(6)",
+      "name": "file = T | AE(DK(\"seal\", purpose), nonce, F(T, name), plain)",
+      "hex": "4b534541010101010101010101010101010101010102020202020202020202020202020202000000000000000185858585858585858585858585858585858585858585858500000021b6826d6cab623f8bc8e0b204ae704605c4f57675560d93c0b20361bf17facf9e427464bce4369f9c9256c8b4a4d99101cd"
+    }
+  ],
+  "pair": [
+    {
+      "paragraph": "59",
+      "D": "sealed(5)",
+      "F": 4,
+      "answer": "refuse",
+      "clean": null,
+      "writes": []
+    },
+    {
+      "paragraph": "59",
+      "D": "sealed(5)",
+      "F": 5,
+      "answer": "open",
+      "clean": true,
+      "writes": ["D = advancing(5, 6)", "F = 6", "D = open(6)"]
+    },
+    {
+      "paragraph": "59",
+      "D": "sealed(5)",
+      "F": 6,
+      "answer": "refuse",
+      "clean": null,
+      "writes": []
+    },
+    {
+      "paragraph": "59",
+      "D": "sealed(5)",
+      "F": 7,
+      "answer": "refuse",
+      "clean": null,
+      "writes": []
+    },
+    { "paragraph": "59", "D": "open(5)", "F": 4, "answer": "refuse", "clean": null, "writes": [] },
+    {
+      "paragraph": "59",
+      "D": "open(5)",
+      "F": 5,
+      "answer": "open",
+      "clean": false,
+      "writes": ["D = advancing(5, 6)", "F = 6", "D = open(6)"]
+    },
+    { "paragraph": "59", "D": "open(5)", "F": 6, "answer": "refuse", "clean": null, "writes": [] },
+    { "paragraph": "59", "D": "open(5)", "F": 7, "answer": "refuse", "clean": null, "writes": [] },
+    {
+      "paragraph": "59",
+      "D": "advancing(5, 6)",
+      "F": 4,
+      "answer": "refuse",
+      "clean": null,
+      "writes": []
+    },
+    {
+      "paragraph": "59",
+      "D": "advancing(5, 6)",
+      "F": 5,
+      "answer": "open",
+      "clean": false,
+      "writes": ["F = 6", "D = sealed(6)", "D = advancing(6, 7)", "F = 7", "D = open(7)"]
+    },
+    {
+      "paragraph": "59",
+      "D": "advancing(5, 6)",
+      "F": 6,
+      "answer": "open",
+      "clean": false,
+      "writes": ["D = sealed(6)", "D = advancing(6, 7)", "F = 7", "D = open(7)"]
+    },
+    {
+      "paragraph": "59",
+      "D": "advancing(5, 6)",
+      "F": 7,
+      "answer": "refuse",
+      "clean": null,
+      "writes": []
+    }
+  ],
+  "judge": [
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a deleted wish",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": null,
+      "next policy": null,
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "an old wish",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": 60, "lock_ms": 9000000, "rev": 3 },
+      "next policy": null,
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a wish out of its bounds",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": 3600, "idle": 59, "lock_ms": 9000000, "rev": 4 },
+      "next policy": null,
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a wish without a field",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": null, "lock_ms": null, "rev": 4 },
+      "next policy": "0000000000000002000003840003f480000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "tighter fields act at once",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": 3600, "idle": 60, "lock_ms": null, "rev": 4 },
+      "next policy": "00000000000000020000003c00000e10000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a looser field asks",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": 3600, "lock_ms": null, "rev": 4 },
+      "next policy": "0000000000000002000003840003f480000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": { "hard": null, "idle": 3600, "policy_rev": 2, "wish_rev": 4 }
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "one acts, one asks",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": 3600, "idle": 3600, "lock_ms": null, "rev": 4 },
+      "next policy": "00000000000000020000038400000e10000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": { "hard": null, "idle": 3600, "policy_rev": 2, "wish_rev": 4 }
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a lock",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": null, "lock_ms": 9000000, "rev": 4 },
+      "next policy": "0000000000000002000003840003f48000000000000000040000000000895440000000000000000000000000000000000000000000000000",
+      "locks": true,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a lock 300 s ahead",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": null, "lock_ms": 10300000, "rev": 4 },
+      "next policy": "0000000000000002000003840003f480000000000000000400000000009d2a60000000000000000000000000000000000000000000000000",
+      "locks": true,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a lock further ahead",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": 600, "lock_ms": 10300001, "rev": 4 },
+      "next policy": "0000000000000002000002580003f480000000000000000400000000009d2a61000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a lock seen before",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": null, "lock_ms": 6000000, "rev": 4 },
+      "next policy": "0000000000000002000003840003f480000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": null
+    },
+    {
+      "paragraph": "44 to 46, 64",
+      "name": "a lock before the last unlock",
+      "policy": "0000000000000001000003840003f480000000000000000300000000005b8d80000000000000000000000000000000000000000000000000",
+      "now_ms": 10000000,
+      "last_unlock_ms": 5000000,
+      "wish": { "hard": null, "idle": null, "lock_ms": 4000000, "rev": 4 },
+      "next policy": "0000000000000002000003840003f480000000000000000400000000005b8d80000000000000000000000000000000000000000000000000",
+      "locks": false,
+      "question": null
+    }
+  ]
+}
