@@ -30,6 +30,7 @@ struct Disk {
     steps: usize,
     trouble: Option<(usize, Trouble)>,
     dead: bool,
+    unreadable: Option<(usize, String)>,
 }
 
 #[derive(Default)]
@@ -115,6 +116,11 @@ impl World {
         names.synced.remove(name);
     }
 
+    /// One file is there and cannot be read, as with a bad sector.
+    pub(super) fn cannot_read(&self, at: usize, name: &str) {
+        self.0.borrow_mut().unreadable = Some((at, name.to_owned()));
+    }
+
     /// How many steps were taken since the last trouble was set.
     pub(super) fn steps(&self) -> usize {
         self.0.borrow().steps
@@ -130,6 +136,13 @@ impl World {
         let mut disk = self.0.borrow_mut();
         disk.steps = 0;
         disk.trouble = None;
+    }
+
+    /// Another process on the same machine, which stayed up: it sees what the
+    /// last one left, and a power cut may still take back what was not synced.
+    pub(super) fn restart(&self) {
+        self.no_trouble();
+        self.0.borrow_mut().dead = false;
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
@@ -155,18 +168,24 @@ impl World {
         let disk = self.0.borrow();
         let states = [0, 1].map(|at| {
             let names = &disk.folders[at];
-            let mut states = BTreeSet::new();
-            for arrived in 0..1_u32 << names.since.len() {
-                let mut left = names.synced.clone();
-                for (bit, change) in names.since.iter().enumerate() {
-                    if arrived & 1 << bit != 0 {
-                        change.apply(&mut left);
-                    }
-                }
-                for lost in LOSSES {
-                    states.insert(read(&disk.files, &left, lost));
-                }
+            // Change by change, each arrived or not. States that are the same
+            // fall together, so many changes do not make many states.
+            let mut left = BTreeSet::from([names.synced.clone()]);
+            for change in &names.since {
+                let arrived: Vec<_> = left
+                    .iter()
+                    .map(|names| {
+                        let mut names = names.clone();
+                        change.apply(&mut names);
+                        names
+                    })
+                    .collect();
+                left.extend(arrived);
             }
+            let states: BTreeSet<_> = left
+                .iter()
+                .flat_map(|names| LOSSES.map(|lost| read(&disk.files, names, lost)))
+                .collect();
             states
         });
         let mut endings = BTreeSet::from([[0, 1].map(|at| {
@@ -260,6 +279,9 @@ impl Folder for Sim {
     fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
         self.alive()?;
         let disk = self.world.0.borrow();
+        if matches!(&disk.unreadable, Some((at, file)) if *at == self.at && file == name) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(disk.folders[self.at].now.get(name).map(|file| {
             let bytes = &disk.files[*file].bytes;
             bytes[..most.min(bytes.len())].to_vec()
@@ -298,6 +320,16 @@ impl Folder for Sim {
         self.whole_step()?;
         self.world.0.borrow_mut().files[new].synced = true;
         Ok(())
+    }
+
+    fn sync_file(&self, name: &str) -> io::Result<bool> {
+        self.whole_step()?;
+        let mut disk = self.world.0.borrow_mut();
+        let Some(file) = disk.folders[self.at].now.get(name).copied() else {
+            return Ok(false);
+        };
+        disk.files[file].synced = true;
+        Ok(true)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {

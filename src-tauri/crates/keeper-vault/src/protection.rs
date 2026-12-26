@@ -13,11 +13,11 @@ use crate::envelope::{
     self, Envelope, HardwareDraft, Header, Kind, NewHardware, Platform, Slot, SlotHead, SlotId,
 };
 use crate::error::{Bounds, FormatError, Recovery, VaultError};
-use crate::folder::{stands, write_beside, Folder, UNFINISHED};
+use crate::folder::{settle, stands, write_beside, Folder, UNFINISHED};
 use crate::latch::{self, Latch};
-use crate::policy::{Limits, Policy, Question, Verdict};
+use crate::policy::{EnrolmentId, Limits, Policy, Question, Verdict};
 use crate::random::{Random, SystemRandom};
-use crate::secret::{EntryKey, RecoveryKey, Secret, WayIn};
+use crate::secret::{EntryKey, HardwareKey, PersonKey, RecoveryKey, Secret};
 use crate::vault::{Again, NewRoot, Presence, Vault};
 
 /// One file and the one before it.
@@ -67,19 +67,41 @@ pub struct Unlocked {
     pub latch: LatchFound,
 }
 
-/// What became of a decision to lock or to change the policy.
+/// What became of a [`Verdict`]. Whether to lock comes first and has to be
+/// looked at: a lock is carried out whether it could be noted or not
+/// (paragraph 70).
 ///
-/// This is no `Result` on purpose. A lock is carried out whether it could be
-/// noted or not, so it must not get lost with a `?` (paragraph 70).
+/// `written` says whether the decision is on the disk. If not, the vault keeps
+/// it, it holds all the same, and the next write tries again. `question` is
+/// what only a person at this device may allow, while it stands.
 #[must_use = "a lock that was decided has to be carried out"]
-pub struct Noted {
+pub enum Noted {
     /// Everything locks now, whatever `written` says.
-    pub locks: bool,
-    /// What only a person at this device may allow, while it stands.
-    pub question: Option<Question>,
-    /// Whether it is on the disk. If not, the vault keeps it, it holds all the
-    /// same, and the next write tries again.
-    pub written: Result<(), VaultError>,
+    Lock {
+        question: Option<Question>,
+        written: Result<(), VaultError>,
+    },
+    Stay {
+        question: Option<Question>,
+        written: Result<(), VaultError>,
+    },
+}
+
+/// What became of a cut-off: as [`Noted`], without a question.
+#[must_use = "a cut-off locks, whether it could be noted or not"]
+pub enum CutOff {
+    /// It is new: everything locks now, whatever `written` says.
+    Lock { written: Result<(), VaultError> },
+    /// It was known already, or belongs to another pairing.
+    Stay { written: Result<(), VaultError> },
+}
+
+/// The two folders of one installation.
+pub struct Folders<E, L> {
+    /// In the data directory.
+    pub envelopes: E,
+    /// Outside of it.
+    pub latches: L,
 }
 
 /// Which envelope a person chose to recover from.
@@ -114,17 +136,17 @@ pub struct Protection<E, L, R = SystemRandom> {
 }
 
 impl<E: Folder, L: Folder> Protection<E, L> {
-    pub fn new(platform: Platform, envelopes: E, latches: L) -> Self {
-        Self::with_random(platform, envelopes, latches, SystemRandom)
+    pub fn new(platform: Platform, folders: Folders<E, L>) -> Self {
+        Self::with_random(platform, folders, SystemRandom)
     }
 }
 
 impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
-    pub fn with_random(platform: Platform, envelopes: E, latches: L, random: R) -> Self {
+    pub fn with_random(platform: Platform, folders: Folders<E, L>, random: R) -> Self {
         Self {
             platform,
-            envelopes,
-            latches,
+            envelopes: folders.envelopes,
+            latches: folders.latches,
             random,
         }
     }
@@ -152,7 +174,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// The envelope, its structure checked and nothing more: what a phone reads
     /// before it asks its hardware.
     pub fn envelope(&self) -> Result<Envelope, VaultError> {
-        match self.envelopes.read(ENVELOPE.present, ENVELOPE.most + 1)? {
+        match read(&self.envelopes, &ENVELOPE, ENVELOPE.present)? {
             Some(bytes) => self.parse(&bytes, ENVELOPE.present),
             None if self.standing(false)? == Standing::Never => Err(VaultError::NotProtected),
             None => Err(Recovery::EnvelopeMissing.into()),
@@ -175,11 +197,22 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         self.write_root(new)
     }
 
-    /// Opens the envelope with one way in. Structure, slot, MAC and latch hold,
-    /// in this order, or no key is given out and no file is changed.
-    pub fn unlock(&mut self, way: &WayIn) -> Result<Unlocked, VaultError> {
+    /// Opens the envelope with a key that a person keeps. Structure, slot, MAC
+    /// and latch hold, in this order, or no key is given out and no file is
+    /// changed.
+    pub fn unlock(&mut self, key: &PersonKey) -> Result<Unlocked, VaultError> {
+        self.open(key.kind(), key.secret())
+    }
+
+    /// The same with the key that the hardware gave after a finger, a face or
+    /// a PIN. It is good for this one try.
+    pub fn unlock_by_hardware(&mut self, key: HardwareKey) -> Result<Unlocked, VaultError> {
+        self.open(Kind::Hardware, &key.0)
+    }
+
+    fn open(&mut self, kind: Kind, way: &Secret) -> Result<Unlocked, VaultError> {
         let envelope = self.envelope()?;
-        let (_, _, root) = envelope.unwrap(way).ok_or(VaultError::KeyRefused)?;
+        let (_, root) = envelope.unwrap(kind, way).ok_or(VaultError::KeyRefused)?;
         if !envelope.mac_fits(&root) {
             return Err(Recovery::EnvelopeDamaged.into());
         }
@@ -190,6 +223,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             LatchState::Proven(_) => return Err(Recovery::EnvelopeOlder.into()),
             LatchState::Differs(_) => return Err(Recovery::LatchDiffers.into()),
         };
+        if latch == LatchFound::Missing {
+            // Perhaps the envelope of a protection that ended half way: seen,
+            // and not on the disk yet. A key given out now would close stores
+            // that nothing opens after a power cut.
+            self.settle_envelope(&envelope)?;
+        }
         let mut vault = Vault {
             platform: self.platform,
             envelope,
@@ -208,18 +247,19 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     /// Refused while the present envelope stands, and refused when it would go
     /// back to an earlier root: a backup of one is opened with a
     /// [`Protection`] over folders of its own (paragraph 74).
-    pub fn recover(&mut self, source: Source, way: &WayIn) -> Result<Unlocked, VaultError> {
-        if matches!(way, WayIn::Hardware(_)) {
-            return Err(VaultError::KeyNeeded);
-        }
-        let present = self.envelopes.read(ENVELOPE.present, ENVELOPE.most + 1)?;
+    ///
+    /// A latch that cannot be read is no latch that differs: it may name a
+    /// later root, another device or a newer keeper. It ends the recovery
+    /// before anything is written, and the error says how to go on.
+    pub fn recover(&mut self, source: Source, key: &PersonKey) -> Result<Unlocked, VaultError> {
+        let present = read(&self.envelopes, &ENVELOPE, ENVELOPE.present)?;
         let chosen = match source {
             Source::Present => {
                 let present = present.as_ref().ok_or(Recovery::EnvelopeMissing)?;
                 self.parse(present, ENVELOPE.present)?
             }
             Source::Previous => {
-                let previous = self.envelopes.read(ENVELOPE.previous, ENVELOPE.most + 1)?;
+                let previous = read(&self.envelopes, &ENVELOPE, ENVELOPE.previous)?;
                 self.parse(
                     &previous.ok_or(Recovery::EnvelopeMissing)?,
                     ENVELOPE.previous,
@@ -227,17 +267,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             }
             Source::Given(bytes) => self.parse(bytes, "recovery bundle")?,
         };
-        let (_, _, root) = chosen.unwrap(way).ok_or(VaultError::KeyRefused)?;
+        let (_, root) = chosen.open(key).ok_or(VaultError::KeyRefused)?;
         if !chosen.mac_fits(&root) {
             return Err(Recovery::EnvelopeDamaged.into());
         }
 
-        let latch = match self.latch(&root, &chosen.header) {
-            // The person chose a recovery: a latch that cannot be read is one
-            // that does not fit.
-            Err(VaultError::Io(_)) => LatchState::Differs(None),
-            state => state?,
-        };
+        let latch = self.latch(&root, &chosen.header)?;
         let latch_seq = match latch {
             LatchState::Proven(seq) => Some(seq),
             LatchState::Missing | LatchState::Differs(None) => None,
@@ -267,7 +302,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             }
         };
 
-        let highest = [Some(chosen.seq), latch_seq, present_seq]
+        let left_seq = match (&present, &latch) {
+            (None, LatchState::Missing) => self.what_the_previous_say(&chosen, &root, source)?,
+            _ => None,
+        };
+
+        let highest = [Some(chosen.seq), latch_seq, present_seq, left_seq]
             .into_iter()
             .flatten()
             .max()
@@ -294,22 +334,20 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
 
     /// The key of the password entry or the recovery key, given again: opens
     /// the envelope as it stands on the disk now.
-    pub fn give_again(&self, vault: &Vault, way: &WayIn) -> Result<Again, VaultError> {
-        if matches!(way, WayIn::Hardware(_)) {
-            return Err(VaultError::KeyNeeded);
-        }
+    pub fn give_again(&self, vault: &Vault, key: &PersonKey) -> Result<Again, VaultError> {
         let envelope = self.envelope()?;
-        if envelope.header != *vault.header() {
+        if envelope.header != *vault.header() || envelope.seq != vault.seq() {
             return Err(VaultError::MovedOn);
         }
-        let (slot, kind, root) = envelope.unwrap(way).ok_or(VaultError::KeyRefused)?;
+        let (slot, root) = envelope.open(key).ok_or(VaultError::KeyRefused)?;
         if !(root.same(&vault.root) && envelope.mac_fits(&root)) {
             return Err(Recovery::EnvelopeDamaged.into());
         }
         Ok(Again {
             root: envelope.header.root,
+            seq: envelope.seq,
             slot,
-            kind,
+            kind: key.kind(),
         })
     }
 
@@ -346,7 +384,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         again: Again,
     ) -> Result<SlotId, VaultError> {
         let head = SlotHead::fresh(Kind::Entry, &mut self.random)?;
-        self.add(vault, head, Vec::new(), &WayIn::Entry(key), again)
+        self.add(vault, head, Vec::new(), &key.0, again)
     }
 
     /// Adds a fresh recovery key beside the present one.
@@ -357,7 +395,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         again: Again,
     ) -> Result<SlotId, VaultError> {
         let head = SlotHead::fresh(Kind::Recovery, &mut self.random)?;
-        self.add(vault, head, Vec::new(), &WayIn::Recovery(key), again)
+        self.add(vault, head, Vec::new(), &key.0, again)
     }
 
     /// Begins a hardware way in: its name in the hardware and what to seal.
@@ -382,8 +420,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         if new.header != *vault.header() {
             return Err(VaultError::MovedOn);
         }
-        let way = WayIn::Hardware(&new.key);
-        self.add(vault, new.head, new.descriptor, &way, again)
+        self.add(vault, new.head, new.descriptor, &new.key.0, again)
     }
 
     /// Retires one of two password entries or recovery keys. `stays` is the
@@ -402,9 +439,9 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         self.drop_slot(vault, slot)
     }
 
-    /// Retires a hardware way in and answers its name in the hardware. Only now
-    /// that the envelope without it is on the disk may that key be deleted, and
-    /// the grant with it.
+    /// Retires a hardware way in and answers its name in the hardware. The
+    /// envelope without it is on the disk then. Revoke the grant on the disk
+    /// next, and only after that delete the key (paragraph 22).
     pub fn retire_hardware(
         &mut self,
         vault: &mut Vault,
@@ -427,10 +464,10 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
 
     /// Writes what [`crate::judge`] decided, before anybody locks or asks.
     ///
-    /// The order is no condition: if it cannot be written, `locks` is still
-    /// true and the caller locks all the same. Until it is written the vault
-    /// keeps it, so the same request does not lock twice; only when the vault
-    /// goes before that can it lock once more.
+    /// The order is no condition: if it cannot be written, the answer is still
+    /// [`Noted::Lock`] and the caller locks all the same. Until it is written
+    /// the vault keeps it, so the same request does not lock twice; only when
+    /// the vault goes before that can it lock once more.
     pub fn note(&mut self, vault: &mut Vault, verdict: &Verdict) -> Noted {
         let now = *vault.policy();
         let current = verdict.judged == now;
@@ -454,10 +491,11 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             written = Err(VaultError::MovedOn);
         }
         let question = verdict.question();
-        Noted {
-            locks,
-            question: question.filter(|question| question.stands(vault.policy())),
-            written,
+        let question = question.filter(|question| question.stands(vault.policy()));
+        if locks {
+            Noted::Lock { question, written }
+        } else {
+            Noted::Stay { question, written }
         }
     }
 
@@ -507,11 +545,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     pub fn enrol(
         &mut self,
         vault: &mut Vault,
-        enrolment: [u8; 16],
+        enrolment: EnrolmentId,
         again: Option<Again>,
     ) -> Result<(), VaultError> {
         self.look_again(vault)?;
         let now = vault.policy();
+        let EnrolmentId(enrolment) = enrolment;
         if enrolment == [0; 16] {
             return Err(VaultError::Pairing);
         }
@@ -529,29 +568,32 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         self.change_policy(vault, &policy)
     }
 
-    /// Notes a cut-off of this device's present pairing. `locks` is false when
-    /// it was known already or belongs to another pairing. As with
-    /// [`Self::note`], a cut-off that cannot be written locks all the same.
-    pub fn cut_off(&mut self, vault: &mut Vault, enrolment: [u8; 16], number: u64) -> Noted {
+    /// Notes a cut-off of this device's present pairing, by the number that the
+    /// server gave it. As with [`Self::note`], one that cannot be written locks
+    /// all the same, and hearing of it again tries once more to write it.
+    pub fn cut_off(&mut self, vault: &mut Vault, enrolment: EnrolmentId, number: u64) -> CutOff {
         let now = *vault.policy();
-        let mut noted = Noted {
-            locks: false,
-            question: None,
-            written: Ok(()),
-        };
         if now.enrolment() != Some(enrolment) || number == 0 {
-            noted.written = Err(VaultError::Pairing);
-        } else if number > now.cut {
-            noted.locks = true;
-            noted.written = now.raised().map_err(Into::into).and_then(|policy| {
-                vault.unwritten = Some(Policy {
-                    cut: number,
-                    ..policy
-                });
-                self.write_due_policy(vault)
-            });
+            let written = Err(VaultError::Pairing);
+            return CutOff::Stay { written };
         }
-        noted
+        let new = number > now.cut;
+        let mut written = Ok(());
+        if new {
+            match now.raised() {
+                Ok(policy) => {
+                    let cut = number;
+                    vault.unwritten = Some(Policy { cut, ..policy });
+                }
+                Err(error) => written = Err(error.into()),
+            }
+        }
+        let written = written.and_then(|()| self.write_due_policy(vault));
+        if new {
+            CutOff::Lock { written }
+        } else {
+            CutOff::Stay { written }
+        }
     }
 
     // ---- a new root ----
@@ -593,9 +635,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     ) -> Result<Unlocked, VaultError> {
         self.look_again(vault)?;
         let (now, next) = (vault.header(), new.header());
+        // The policy too: one that could not be written yet is owed by the new
+        // root as well (paragraph 78).
         if next.installation != now.installation
             || raised(now.generation)? != next.generation
             || new.vault.seq() != raised(vault.seq())?
+            || new.vault.policy() != vault.policy()
         {
             return Err(VaultError::MovedOn);
         }
@@ -613,7 +658,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
     }
 
     fn latch(&self, root: &Secret, header: &Header) -> Result<LatchState, VaultError> {
-        let Some(bytes) = self.latches.read(LATCH.present, LATCH.most + 1)? else {
+        let Some(bytes) = read(&self.latches, &LATCH, LATCH.present)? else {
             return Ok(LatchState::Missing);
         };
         match Latch::read(&bytes, root, header) {
@@ -670,9 +715,60 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         }
     }
 
+    /// Paragraph 79: with envelope and latch both gone, the files before them
+    /// still name a later root or another device, and a sequence.
+    fn what_the_previous_say(
+        &self,
+        chosen: &Envelope,
+        root: &Secret,
+        source: Source,
+    ) -> Result<Option<u64>, VaultError> {
+        let mut highest = None;
+        if let Some(bytes) = read(&self.envelopes, &ENVELOPE, ENVELOPE.previous)? {
+            let previous = match Envelope::parse(&bytes, self.platform) {
+                Err(FormatError::Unknown) => {
+                    let file = ENVELOPE.previous;
+                    return Err(VaultError::OtherVersion { file });
+                }
+                parsed => parsed.ok(),
+            };
+            if let Ok(named) = Header::take(&mut Take::new(&bytes)) {
+                same_or_later(&chosen.header, &named, source)?;
+            }
+            highest = previous
+                .filter(|previous| previous.header == chosen.header && previous.mac_fits(root))
+                .map(|previous| previous.seq);
+        }
+        if let Some(bytes) = read(&self.latches, &LATCH, LATCH.previous)? {
+            match Latch::read(&bytes, root, &chosen.header) {
+                Ok(latch) => {
+                    same_or_later(&chosen.header, &latch.header, source)?;
+                    highest = highest.max(latch.proven_seq());
+                }
+                Err(FormatError::Unknown) => {
+                    let file = LATCH.previous;
+                    return Err(VaultError::OtherVersion { file });
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(highest)
+    }
+
+    /// Paragraph 76: before a latch is written, or an envelope that was only
+    /// read is relied on, that envelope is on the disk and still the one that
+    /// stands there. Whoever renamed it may have ended before the sync.
+    fn settle_envelope(&self, envelope: &Envelope) -> Result<(), VaultError> {
+        settle(&self.envelopes, ENVELOPE.present)?;
+        match read(&self.envelopes, &ENVELOPE, ENVELOPE.present)? {
+            Some(bytes) if bytes == envelope.bytes() => Ok(()),
+            _ => Err(VaultError::MovedOn),
+        }
+    }
+
     /// Before a change: what this vault holds is what stands on the disk. If a
-    /// write that seemed to fail did arrive, the vault takes it over and the
-    /// caller decides anew.
+    /// write that seemed to fail did arrive, it is made durable, the vault
+    /// takes it over and the caller decides anew.
     fn look_again(&mut self, vault: &mut Vault) -> Result<(), VaultError> {
         let present = self.envelope()?;
         if present.bytes() == vault.envelope.bytes() {
@@ -685,6 +781,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         if present.seq <= vault.seq() {
             return Err(Recovery::EnvelopeOlder.into());
         }
+        self.settle_envelope(&present)?;
         vault.envelope = present;
         // What was not written yet was decided over an earlier policy. Its wish
         // is not noted on the disk, so it is judged again.
@@ -699,12 +796,12 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         vault: &mut Vault,
         head: SlotHead,
         descriptor: Vec<u8>,
-        way: &WayIn,
+        way: &Secret,
         again: Again,
     ) -> Result<SlotId, VaultError> {
         self.look_again(vault)?;
         check_again(vault, &again)?;
-        if vault.opens_with(way.secret()) {
+        if vault.opens_with(way) {
             return Err(VaultError::KeyInUse);
         }
         let of_kind = |kind| vault.envelope.of_kind(kind).count();
@@ -716,7 +813,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             vault.header(),
             head,
             descriptor,
-            way.secret(),
+            way,
             &vault.root,
             &mut self.random,
         )?;
@@ -725,7 +822,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         let at = slots.partition_point(|other| other.head.kind <= head.kind);
         slots.insert(at, slot);
         let next = vault.next(&slots, vault.policy())?;
-        self.change(vault, next, &[(head.id, way)])?;
+        self.change(vault, next, &[(head, way)])?;
         Ok(head.id)
     }
 
@@ -748,7 +845,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         &mut self,
         vault: &mut Vault,
         next: Envelope,
-        fresh: &[(SlotId, &WayIn)],
+        fresh: &[(SlotHead, &Secret)],
     ) -> Result<(), VaultError> {
         self.write_envelope(&next, &vault.root, fresh, true)?;
         vault.envelope = next;
@@ -766,14 +863,14 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             entry,
             recovery,
         } = new;
-        let slot = |kind| {
-            let mut slots = vault.envelope.of_kind(kind);
-            slots.next().map(|slot| slot.head.id).ok_or(Bounds)
-        };
-        let fresh = [
-            (slot(Kind::Entry)?, &WayIn::Entry(entry)),
-            (slot(Kind::Recovery)?, &WayIn::Recovery(recovery)),
-        ];
+        let heads = vault.envelope.slots.iter().map(|slot| slot.head);
+        let fresh: Vec<_> = heads
+            .filter_map(|head| match head.kind {
+                Kind::Entry => Some((head, &entry.0)),
+                Kind::Recovery => Some((head, &recovery.0)),
+                Kind::Hardware => None,
+            })
+            .collect();
         self.write_envelope(&vault.envelope, &vault.root, &fresh, true)?;
         self.write_latch(&mut vault, true)?;
         Ok(unlocked(vault, LatchFound::Fitting))
@@ -783,22 +880,29 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         &self,
         next: &Envelope,
         root: &Secret,
-        fresh: &[(SlotId, &WayIn)],
+        fresh: &[(SlotHead, &Secret)],
         keep: bool,
     ) -> Result<(), VaultError> {
         put(&self.envelopes, &ENVELOPE, next.bytes(), keep, |bytes| {
             Envelope::parse(bytes, self.platform).is_ok_and(|written| {
                 written.mac_fits(root)
-                    && fresh.iter().all(|(id, way)| {
+                    && fresh.iter().all(|(head, way)| {
                         written
-                            .unwrap(way)
-                            .is_some_and(|(slot, _, opened)| slot == *id && opened.same(root))
+                            .unwrap(head.kind, way)
+                            .is_some_and(|(slot, opened)| slot == head.id && opened.same(root))
                     })
             })
         })
     }
 
+    /// Writes the latch for the envelope of this vault, once that is on the
+    /// disk: the latch never goes ahead of it.
     fn write_latch(&self, vault: &mut Vault, keep: bool) -> Result<(), VaultError> {
+        self.settle_envelope(&vault.envelope)?;
+        // What stands there may have changed since the unlock: a latch of
+        // another version is not written over, and one that cannot be read is
+        // not taken for none (paragraphs 73 and 75).
+        self.latch(&vault.root, vault.header())?;
         let (root, header, seq) = (&vault.root, vault.header(), vault.seq());
         let bytes = Latch::make(root, header, seq)?;
         put(&self.latches, &LATCH, &bytes, keep, |bytes| {
@@ -834,7 +938,8 @@ fn unlocked(vault: Vault, latch: LatchFound) -> Unlocked {
 }
 
 fn check_again(vault: &Vault, again: &Again) -> Result<(), VaultError> {
-    if again.root == vault.header().root && vault.has(again.slot, again.kind) {
+    let of_this_envelope = again.root == vault.header().root && again.seq == vault.seq();
+    if of_this_envelope && vault.has(again.slot, again.kind) {
         Ok(())
     } else {
         Err(VaultError::KeyNeeded)
@@ -855,6 +960,21 @@ fn same_or_later(chosen: &Header, latch: &Header, source: Source) -> Result<(), 
     } else {
         Ok(())
     }
+}
+
+/// One of the files of `place`, or `None` where nothing stands. A file longer
+/// than it may be is seen by one byte more.
+fn read<F: Folder>(
+    folder: &F,
+    place: &Place,
+    file: &'static str,
+) -> Result<Option<Vec<u8>>, VaultError> {
+    folder
+        .read(file, place.most + 1)
+        .map_err(|error| VaultError::Unreadable {
+            file,
+            kind: error.kind(),
+        })
 }
 
 /// Paragraph 21, for either file. What was begun and did not arrive is removed

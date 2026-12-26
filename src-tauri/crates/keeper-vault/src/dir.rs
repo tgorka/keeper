@@ -30,6 +30,24 @@ impl Dir {
         Ok(Self(fs::open(path, flags, Mode::empty())?))
     }
 
+    /// A regular file, or `None` where nothing stands.
+    fn regular(&self, name: &str) -> io::Result<Option<File>> {
+        // Not blocking, for a pipe under this name must not hold keeper up.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match fs::openat(&self.0, name, flags, Mode::empty()) {
+            Ok(file) => file,
+            Err(Errno::NOENT) if !self.is_gone()? => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if FileType::from_raw_mode(fs::fstat(&file)?.st_mode) != FileType::RegularFile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        Ok(Some(file.into()))
+    }
+
     /// Whether the folder was removed while it was held open. Then nothing in
     /// it is "not there": the folder itself is gone.
     fn is_gone(&self) -> io::Result<bool> {
@@ -56,22 +74,11 @@ impl Folder for Dir {
     }
 
     fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
-        // Not blocking, for a pipe under this name must not hold keeper up.
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = match fs::openat(&self.0, name, flags, Mode::empty()) {
-            Ok(file) => file,
-            Err(Errno::NOENT) if !self.is_gone()? => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(file) = self.regular(name)? else {
+            return Ok(None);
         };
-        if FileType::from_raw_mode(fs::fstat(&file)?.st_mode) != FileType::RegularFile {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a regular file",
-            ));
-        }
         let mut bytes = Vec::new();
-        File::from(file)
-            .take(u64::try_from(most).unwrap_or(u64::MAX))
+        file.take(u64::try_from(most).unwrap_or(u64::MAX))
             .read_to_end(&mut bytes)?;
         Ok(Some(bytes))
     }
@@ -91,6 +98,13 @@ impl Folder for Dir {
     /// cache, which `fsync` alone does not.
     fn sync(&self, new: File) -> io::Result<()> {
         new.sync_all()
+    }
+
+    fn sync_file(&self, name: &str) -> io::Result<bool> {
+        match self.regular(name)? {
+            Some(file) => file.sync_all().map(|()| true),
+            None => Ok(false),
+        }
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {

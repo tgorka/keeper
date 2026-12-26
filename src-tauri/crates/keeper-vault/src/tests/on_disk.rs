@@ -1,15 +1,16 @@
 //! Opening and changing an installation, step by step as a caller does it.
 
-use super::disk::{Snapshot, Trouble};
+use super::disk::{Sim, Snapshot, Trouble};
 use super::envelope_rules::{point, DOUBLE, POINT};
 use super::{
-    by_entry, by_recovery, entry, protected, protected_on, protection, recovery, refused, Dice,
-    Given, World,
+    by_entry, by_recovery, cut_parts, entry, parts, protected, protected_on, protection, recovery,
+    refused, Dice, Given, World,
 };
-use crate::secret::WayIn;
+use crate::PersonKey;
 use crate::{
-    judge, Folder, FormatError, Grant, GrantKey, HardwareRequest, Kind, LatchFound, Limits, Moment,
-    Platform, Protection, Standing, Times, Vault, VaultError, Wish,
+    judge, BootId, BootNs, EnrolmentId, Envelope, Folder, Folders, FormatError, Grant, GrantKey,
+    HardwareKey, HardwareRequest, HardwareSlot, Kind, LatchFound, Limits, Moment, Platform,
+    Protection, Standing, Times, UtcMs, Vault, VaultError, Wish,
 };
 
 fn kinds(vault: &Vault) -> Vec<Kind> {
@@ -68,8 +69,11 @@ fn a_failing_random_source_stops_everything() {
         let [envelopes, latches] = world.folders();
         let mut source = vec![0; bytes];
         crate::Random::fill(&mut Dice(1), &mut source).unwrap();
-        let mut protection =
-            Protection::with_random(Platform::Linux, envelopes, latches, Given(source));
+        let mut protection = Protection::with_random(
+            Platform::Linux,
+            Folders { envelopes, latches },
+            Given(source),
+        );
         let refusal = refused(protection.create(&entry(4), &recovery(5), false));
         assert!(matches!(refusal, VaultError::Random(_)), "{bytes}");
         assert_eq!(world.snapshot(), Snapshot::default());
@@ -148,7 +152,9 @@ fn a_missing_latch_is_written_again_and_told() {
 fn a_latch_that_cannot_be_written_stays_due() {
     let (world, mut protection, _) = protected();
     world.take_away(1, "latch");
-    world.trouble(2, Trouble::NoSpace);
+    // Twice two steps make the envelope count as written, two remove what was
+    // unfinished, and then the latch finds no room.
+    world.trouble(2 + 2 + 2, Trouble::NoSpace);
     let mut vault = by_entry(&mut protection, 4).unwrap().vault;
     assert!(vault.latch_is_due());
     assert!(!world.snapshot()[1].contains_key("latch"));
@@ -167,7 +173,7 @@ fn a_password_entry_is_changed_with_both_side_by_side() {
     let (_, old) = vault.envelope().ways().next().unwrap();
 
     let again = protection
-        .give_again(&vault, &WayIn::Recovery(&recovery(5)))
+        .give_again(&vault, &PersonKey::Recovery(&recovery(5)))
         .unwrap();
     let new = protection.add_entry(&mut vault, &entry(6), again).unwrap();
     let ways: Vec<_> = vault.envelope().ways().collect();
@@ -180,13 +186,16 @@ fn a_password_entry_is_changed_with_both_side_by_side() {
 
     // The old one goes only when the new one has opened, and not for a proof of
     // the one that would go or of another kind.
-    for wrong in [WayIn::Entry(&entry(4)), WayIn::Recovery(&recovery(5))] {
+    for wrong in [
+        PersonKey::Entry(&entry(4)),
+        PersonKey::Recovery(&recovery(5)),
+    ] {
         let again = protection.give_again(&vault, &wrong).unwrap();
         let refusal = refused(protection.retire(&mut vault, old, again));
         assert!(matches!(refusal, VaultError::NoSuchWay));
     }
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(6)))
+        .give_again(&vault, &PersonKey::Entry(&entry(6)))
         .unwrap();
     protection.retire(&mut vault, old, again).unwrap();
     assert_eq!(kinds(&vault), [Kind::Entry, Kind::Recovery]);
@@ -202,7 +211,7 @@ fn a_password_entry_is_changed_with_both_side_by_side() {
 
     // The last of a kind stays.
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(6)))
+        .give_again(&vault, &PersonKey::Entry(&entry(6)))
         .unwrap();
     let refusal = refused(protection.retire(&mut vault, new, again));
     assert!(matches!(refusal, VaultError::NoSuchWay));
@@ -215,7 +224,7 @@ fn a_new_way_in_needs_a_proof_and_a_fresh_key() {
     let before = world.snapshot();
     let again = |protection: &super::Simulated, vault: &Vault| {
         protection
-            .give_again(vault, &WayIn::Entry(&entry(4)))
+            .give_again(vault, &PersonKey::Entry(&entry(4)))
             .unwrap()
     };
     // The key of either slot is in use, whatever kind the new one would be.
@@ -249,8 +258,8 @@ fn a_new_way_in_needs_a_proof_and_a_fresh_key() {
 
 fn moment(now_ns: u64) -> Moment {
     Moment {
-        boot: [8; 16],
-        now_ns,
+        boot: BootId([8; 16]),
+        now: BootNs(now_ns),
     }
 }
 
@@ -263,7 +272,7 @@ fn android_seals_the_key_of_its_hardware() {
     let hardware = *draft.secret();
     let new = draft.android([1; 12], [2; 32], [3; 16]);
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     let slot = protection.add_hardware(&mut vault, new, again).unwrap();
     assert_eq!(kinds(&vault), [Kind::Entry, Kind::Hardware, Kind::Recovery]);
@@ -274,9 +283,14 @@ fn android_seals_the_key_of_its_hardware() {
     let presence = by_entry(&mut protection, 4).unwrap().presence;
     let grant = Grant::issue(presence, &vault, moment(5)).unwrap();
     let grant = Grant::read(&grant.seal(&granting).unwrap(), &granting).unwrap();
-    let granted = grant.holds(moment(6)).unwrap();
     let envelope = protection.envelope().unwrap();
-    let asked = envelope.hardware(&granted).unwrap();
+    // One look at the grant, one question to the hardware, one try.
+    let ask = |envelope: &Envelope, then: &dyn Fn(HardwareSlot) -> HardwareKey| {
+        let granted = grant.holds(moment(6)).unwrap();
+        envelope.hardware(granted).map(then)
+    };
+    let granted = grant.holds(moment(6)).unwrap();
+    let asked = envelope.hardware(granted).unwrap();
     assert_eq!((asked.id(), asked.alias()), (slot, alias.clone()));
     let request = asked.request().unwrap();
     assert!(matches!(
@@ -285,24 +299,22 @@ fn android_seals_the_key_of_its_hardware() {
             if (iv, sealed, tag) == (&[1; 12], &[2; 32], &[3; 16]) && *bound == associated
     ));
     let key = asked.key(&hardware).unwrap();
-    let opened = protection.unlock(&WayIn::Hardware(&key)).unwrap();
+    let opened = protection.unlock_by_hardware(key).unwrap();
     assert_eq!(database_key(&opened.vault), database_key(&vault));
-    let wrong = asked.key(&[7; 32]).unwrap();
+    let wrong = ask(&envelope, &|slot| slot.key(&[7; 32]).unwrap()).unwrap();
     assert!(matches!(
-        refused(protection.unlock(&WayIn::Hardware(&wrong))),
+        refused(protection.unlock_by_hardware(wrong)),
         VaultError::KeyRefused
     ));
-
-    // Hardware proves nothing about the keys a person keeps.
-    let refusal = refused(protection.give_again(&vault, &WayIn::Hardware(&key)));
-    assert!(matches!(refusal, VaultError::KeyNeeded));
 
     // The name to delete is told when the envelope without it stands.
     let gone = protection.retire_hardware(&mut vault, slot).unwrap();
     assert_eq!(gone, alias);
     assert_eq!(kinds(&vault), [Kind::Entry, Kind::Recovery]);
-    assert!(protection.envelope().unwrap().hardware(&granted).is_none());
-    assert!(protection.unlock(&WayIn::Hardware(&key)).is_err());
+    let right = |slot: HardwareSlot| slot.key(&hardware).unwrap();
+    assert!(ask(&protection.envelope().unwrap(), &right).is_none());
+    let kept = ask(&envelope, &right).unwrap();
+    assert!(protection.unlock_by_hardware(kept).is_err());
     assert!(protection.retire_hardware(&mut vault, slot).is_err());
     drop(world);
 }
@@ -319,24 +331,27 @@ fn an_iphone_agrees_on_the_key_of_its_hardware() {
     let draft = protection.draft_hardware(&vault).unwrap();
     let new = draft.apple(point(POINT), point(DOUBLE), &[4; 32]).unwrap();
     let again = protection
-        .give_again(&vault, &WayIn::Recovery(&recovery(5)))
+        .give_again(&vault, &PersonKey::Recovery(&recovery(5)))
         .unwrap();
     protection.add_hardware(&mut vault, new, again).unwrap();
 
     let presence = by_entry(&mut protection, 4).unwrap().presence;
     let grant = Grant::issue(presence, &vault, moment(5)).unwrap();
     let envelope = protection.envelope().unwrap();
-    let granted = grant.holds(moment(5)).unwrap();
-    let asked = envelope.hardware(&granted).unwrap();
+    let ask = || {
+        let granted = grant.holds(moment(5)).unwrap();
+        envelope.hardware(granted).unwrap()
+    };
+    let asked = ask();
     assert!(matches!(
         asked.request().unwrap(),
         HardwareRequest::Apple { device_public, peer_public }
             if (device_public, peer_public) == (point(POINT), point(DOUBLE))
     ));
     let key = asked.key(&[4; 32]).unwrap();
-    assert!(protection.unlock(&WayIn::Hardware(&key)).is_ok());
-    let wrong = asked.key(&[5; 32]).unwrap();
-    assert!(protection.unlock(&WayIn::Hardware(&wrong)).is_err());
+    assert!(protection.unlock_by_hardware(key).is_ok());
+    let wrong = ask().key(&[5; 32]).unwrap();
+    assert!(protection.unlock_by_hardware(wrong).is_err());
 }
 
 #[test]
@@ -351,8 +366,8 @@ fn a_computer_has_no_hardware_way_in() {
 }
 
 const TIMES: Times = Times {
-    now_ms: 1_000,
-    last_unlock_ms: 500,
+    now_ms: UtcMs(1_000),
+    last_unlock_ms: UtcMs(500),
 };
 
 #[test]
@@ -363,28 +378,28 @@ fn a_verdict_is_written_before_it_acts() {
         rev: 1,
         idle_s: Some(3_600),
         hard_s: Some(7_200),
-        lock_ms: Some(900),
+        lock_ms: Some(UtcMs(900)),
     };
     let verdict = judge(vault.policy(), Some(&wish), TIMES);
     assert!(verdict.locks());
-    let noted = protection.note(&mut vault, &verdict);
-    assert!(noted.locks && noted.written.is_ok());
-    assert_eq!(noted.question, verdict.question());
+    let (locks, question, written) = parts(protection.note(&mut vault, &verdict));
+    assert!(locks && written.is_ok());
+    assert_eq!(question, verdict.question());
     let on_disk = by_entry(&mut protection, 4).unwrap().vault;
     assert_eq!(on_disk.policy(), verdict.next().unwrap());
-    assert_eq!(on_disk.policy().lock_seen_ms(), 900);
+    assert_eq!(on_disk.policy().lock_seen_ms(), UtcMs(900));
     // The same wish again, also after a restart: no second lock.
     assert!(!judge(on_disk.policy(), Some(&wish), TIMES).locks());
 
     // A verdict over an earlier policy is not written.
-    let again = protection.note(&mut vault, &verdict);
+    let (locks, question, written) = parts(protection.note(&mut vault, &verdict));
     // Its question still stands, but it does not lock again.
-    assert!(!again.locks && again.question == verdict.question());
-    assert!(matches!(refused(again.written), VaultError::MovedOn));
+    assert!(!locks && question == verdict.question());
+    assert!(matches!(refused(written), VaultError::MovedOn));
     // One that changes nothing writes nothing.
     let nothing = judge(vault.policy(), None, TIMES);
-    let noted = protection.note(&mut vault, &nothing);
-    assert!(!noted.locks && noted.written.is_ok());
+    let (locks, _, written) = parts(protection.note(&mut vault, &nothing));
+    assert!(!locks && written.is_ok());
     assert_eq!(vault.seq(), 2);
 }
 
@@ -398,14 +413,14 @@ fn a_looser_limit_waits_for_a_key_given_again() {
         ..Wish::default()
     };
     let first = judge(vault.policy(), Some(&looser(1, 1_200)), TIMES);
-    protection.note(&mut vault, &first).written.unwrap();
+    parts(protection.note(&mut vault, &first)).2.unwrap();
     let second = judge(vault.policy(), Some(&looser(2, 1_800)), TIMES);
-    protection.note(&mut vault, &second).written.unwrap();
+    parts(protection.note(&mut vault, &second)).2.unwrap();
     assert_eq!(vault.policy().limits().idle_s, 900);
 
     let again = |protection: &super::Simulated, vault: &Vault| {
         protection
-            .give_again(vault, &WayIn::Recovery(&recovery(5)))
+            .give_again(vault, &PersonKey::Recovery(&recovery(5)))
             .unwrap()
     };
     let proof = again(&protection, &vault);
@@ -437,13 +452,13 @@ fn a_person_at_the_device_sets_limits_too() {
     assert!(matches!(refusal, VaultError::KeyNeeded));
     for out in [limits(59, 86_400), limits(600, 604_801)] {
         let again = protection
-            .give_again(&vault, &WayIn::Entry(&entry(4)))
+            .give_again(&vault, &PersonKey::Entry(&entry(4)))
             .unwrap();
         let refusal = refused(protection.set_limits(&mut vault, out, Some(again)));
         assert!(matches!(refusal, VaultError::Bounds(_)));
     }
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     protection
         .set_limits(&mut vault, limits(3_600, 604_800), Some(again))
@@ -462,15 +477,16 @@ fn a_cut_off_counts_once_and_until_a_new_pairing() {
     let (world, mut protection, unlocked) = protected();
     let mut vault = unlocked.vault;
     let mut cut_off = |vault: &mut Vault, enrolment, number| {
-        let noted = protection.cut_off(vault, enrolment, number);
-        (noted.locks, noted.written)
+        cut_parts(protection.cut_off(vault, EnrolmentId(enrolment), number))
     };
     for enrolment in [[0; 16], [1; 16]] {
         let (locks, written) = cut_off(&mut vault, enrolment, 1);
         assert!(!locks && matches!(refused(written), VaultError::Pairing));
     }
     let mut enrolling = super::protection(&world, Platform::Linux, 3);
-    enrolling.enrol(&mut vault, [1; 16], None).unwrap();
+    enrolling
+        .enrol(&mut vault, EnrolmentId([1; 16]), None)
+        .unwrap();
     for (enrolment, number) in [([2; 16], 7), ([1; 16], 0)] {
         let (locks, written) = cut_off(&mut vault, enrolment, number);
         assert!(!locks && written.is_err());
@@ -482,15 +498,19 @@ fn a_cut_off_counts_once_and_until_a_new_pairing() {
     assert_eq!(vault.policy().cut(), Some(8));
 
     // The pairing that was cut does not come back, and another needs a key.
-    assert!(protection.enrol(&mut vault, [1; 16], None).is_err());
-    let refusal = refused(protection.enrol(&mut vault, [2; 16], None));
+    assert!(protection
+        .enrol(&mut vault, EnrolmentId([1; 16]), None)
+        .is_err());
+    let refusal = refused(protection.enrol(&mut vault, EnrolmentId([2; 16]), None));
     assert!(matches!(refusal, VaultError::KeyNeeded));
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
-    protection.enrol(&mut vault, [2; 16], Some(again)).unwrap();
+    protection
+        .enrol(&mut vault, EnrolmentId([2; 16]), Some(again))
+        .unwrap();
     let policy = by_entry(&mut protection, 4).unwrap().vault;
-    assert_eq!(policy.policy().enrolment(), Some([2; 16]));
+    assert_eq!(policy.policy().enrolment(), Some(EnrolmentId([2; 16])));
     assert_eq!(policy.policy().cut(), None);
 }
 
@@ -521,11 +541,13 @@ fn a_vault_that_is_behind_the_disk_looks_again() {
 fn a_new_root_has_new_keys_and_goes_on_counting() {
     let (world, mut protection, unlocked) = protected();
     let mut vault = unlocked.vault;
-    protection.enrol(&mut vault, [1; 16], None).unwrap();
+    protection
+        .enrol(&mut vault, EnrolmentId([1; 16]), None)
+        .unwrap();
     let before = database_key(&vault);
     let again = |protection: &super::Simulated, vault: &Vault| {
         protection
-            .give_again(vault, &WayIn::Entry(&entry(4)))
+            .give_again(vault, &PersonKey::Entry(&entry(4)))
             .unwrap()
     };
     let (new_entry, new_recovery) = (entry(6), recovery(7));
@@ -551,7 +573,7 @@ fn a_new_root_has_new_keys_and_goes_on_counting() {
 
     // The old vault writes nothing any more.
     let on_disk = world.snapshot();
-    let refusal = refused(protection.enrol(&mut vault, [2; 16], None));
+    let refusal = refused(protection.enrol(&mut vault, EnrolmentId([2; 16]), None));
     assert!(matches!(refusal, VaultError::Recovery(_)));
     assert_eq!(world.snapshot(), on_disk);
 }
@@ -562,7 +584,7 @@ fn a_new_root_can_stand_beside_the_present_one() {
     let (world, mut protection, unlocked) = protected();
     let vault = unlocked.vault;
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     let (new_entry, new_recovery) = (entry(6), recovery(7));
     let new = protection
@@ -576,7 +598,7 @@ fn a_new_root_can_stand_beside_the_present_one() {
     assert!(by_entry(&mut staging, 6).is_ok());
 
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     let new = protection
         .next_root(&vault, &new_entry, &new_recovery, again)
@@ -586,7 +608,7 @@ fn a_new_root_can_stand_beside_the_present_one() {
 }
 
 /// A disk that gives back other bytes than were written.
-struct Lying(super::disk::Sim);
+struct Lying(Sim);
 
 impl Folder for Lying {
     type New = usize;
@@ -615,6 +637,10 @@ impl Folder for Lying {
         self.0.sync(new)
     }
 
+    fn sync_file(&self, name: &str) -> std::io::Result<bool> {
+        self.0.sync_file(name)
+    }
+
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
         self.0.rename(from, to)
     }
@@ -636,7 +662,11 @@ fn what_does_not_read_back_and_open_takes_nobodys_place() {
     let mut vault = unlocked.vault;
     let before = world.snapshot();
     let [envelopes, latches] = world.folders();
-    let mut lying = Protection::with_random(Platform::Linux, Lying(envelopes), latches, Dice(2));
+    let folders = Folders {
+        envelopes: Lying(envelopes),
+        latches,
+    };
+    let mut lying = Protection::with_random(Platform::Linux, folders, Dice(2));
     let tighter = Limits {
         idle_s: 60,
         hard_s: 3_600,
@@ -648,16 +678,16 @@ fn what_does_not_read_back_and_open_takes_nobodys_place() {
     // An envelope whose new way in does not open with the key that came back:
     // under another key, or in another slot than the one that was added.
     let next = vault.next(&vault.envelope.slots, vault.policy()).unwrap();
-    let (_, first) = vault.envelope().ways().next().unwrap();
-    let (_, last) = vault.envelope().ways().nth(1).unwrap();
+    let heads: Vec<_> = next.slots.iter().map(|slot| slot.head).collect();
+    let (first, mut last) = (heads[0], heads[1]);
+    last.kind = Kind::Entry;
     let (right, wrong) = (entry(4), entry(6));
-    for fresh in [(first, &wrong), (last, &right)] {
-        let fresh = [(fresh.0, &WayIn::Entry(fresh.1))];
-        let refusal = refused(protection.write_envelope(&next, &vault.root, &fresh, true));
+    for fresh in [(first, &wrong.0), (last, &right.0)] {
+        let refusal = refused(protection.write_envelope(&next, &vault.root, &[fresh], true));
         assert!(matches!(refusal, VaultError::Io(_)));
         assert_eq!(world.snapshot(), before);
     }
-    let fresh = [(first, &WayIn::Entry(&right))];
+    let fresh = [(first, &right.0)];
     protection
         .write_envelope(&next, &vault.root, &fresh, true)
         .unwrap();
@@ -671,14 +701,14 @@ fn a_lock_that_cannot_be_noted_locks_all_the_same() {
         rev: 1,
         idle_s: Some(60),
         hard_s: Some(604_800),
-        lock_ms: Some(900),
+        lock_ms: Some(UtcMs(900)),
     };
     let steps = {
         let (world, mut protection, unlocked) = protected();
         let mut vault = unlocked.vault;
         world.no_trouble();
         let verdict = judge(vault.policy(), Some(&wish), TIMES);
-        protection.note(&mut vault, &verdict).written.unwrap();
+        parts(protection.note(&mut vault, &verdict)).2.unwrap();
         world.steps()
     };
     let mut failed = 0;
@@ -688,39 +718,43 @@ fn a_lock_that_cannot_be_noted_locks_all_the_same() {
             let mut vault = unlocked.vault;
             let verdict = judge(vault.policy(), Some(&wish), TIMES);
             world.trouble(step, trouble);
-            let noted = protection.note(&mut vault, &verdict);
-            assert!(noted.locks, "{step}");
+            let (locks, question, written) = parts(protection.note(&mut vault, &verdict));
+            assert!(locks, "{step}");
             // The tighter limit holds and the looser one is asked for.
             assert_eq!(vault.policy(), verdict.next().unwrap());
-            assert_eq!(noted.question, verdict.question());
-            assert_eq!(vault.note_is_due(), noted.written.is_err());
-            failed += usize::from(noted.written.is_err());
+            assert_eq!(question, verdict.question());
+            assert_eq!(vault.note_is_due(), written.is_err());
+            failed += usize::from(written.is_err());
             assert!(!judge(vault.policy(), Some(&wish), TIMES).locks());
-            let again = protection.note(&mut vault, &verdict);
-            assert!(!again.locks, "{step}");
+            let (locks, ..) = parts(protection.note(&mut vault, &verdict));
+            assert!(!locks, "{step}");
 
             if trouble == Trouble::NoSpace {
                 world.no_trouble();
                 protection.mend(&mut vault).unwrap();
                 assert!(!vault.note_is_due() && !vault.latch_is_due());
+                // Said to be written, so no power cut takes it back.
+                assert!(world.is_kept(), "{step}");
             }
             // Whatever is left opens, and at worst it locks once more.
-            let left = World::of(&world.snapshot());
-            let mut later = super::protection(&left, Platform::Linux, 9);
-            let on_disk = by_entry(&mut later, 4).unwrap().vault;
-            let more = judge(on_disk.policy(), Some(&wish), TIMES);
-            assert!(!(trouble == Trouble::NoSpace && more.locks()), "{step}");
-            if more.locks() {
-                let unlocked = Times {
-                    now_ms: 1_200,
-                    last_unlock_ms: 1_100,
-                };
-                assert!(!judge(on_disk.policy(), Some(&wish), unlocked).locks());
+            for ending in world.endings() {
+                let left = World::of(&ending);
+                let mut later = super::protection(&left, Platform::Linux, 9);
+                let on_disk = by_entry(&mut later, 4).unwrap().vault;
+                let more = judge(on_disk.policy(), Some(&wish), TIMES);
+                assert!(!(trouble == Trouble::NoSpace && more.locks()), "{step}");
+                if more.locks() {
+                    let unlocked = Times {
+                        now_ms: UtcMs(1_200),
+                        last_unlock_ms: UtcMs(1_100),
+                    };
+                    assert!(!judge(on_disk.policy(), Some(&wish), unlocked).locks());
+                }
             }
         }
     }
-    // Every step of the envelope, in both ways; those of the latch are due.
-    assert_eq!(failed, steps);
+    // The twelve steps of the envelope, in both ways; a latch is only due.
+    assert_eq!(failed, 2 * 12);
 }
 
 /// What could not be noted goes out with whatever is written next.
@@ -731,18 +765,19 @@ fn a_change_takes_along_what_was_not_noted() {
     let wish = Wish {
         rev: 1,
         hard_s: Some(3_600),
-        lock_ms: Some(900),
+        lock_ms: Some(UtcMs(900)),
         ..Wish::default()
     };
     let verdict = judge(vault.policy(), Some(&wish), TIMES);
     world.trouble(2, Trouble::NoSpace);
-    let noted = protection.note(&mut vault, &verdict);
-    assert!(noted.locks && noted.written.is_err());
-    // A longer grant than the policy that holds is not given either.
-    assert!(vault.policy().is_over(0, 3_600_000_000_000));
+    let (locks, _, written) = parts(protection.note(&mut vault, &verdict));
+    assert!(locks && written.is_err());
+    // What holds is the tighter limit, also for a grant that is given now.
+    let hour = BootNs(3_600_000_000_000);
+    assert!(vault.policy().is_over(BootNs(0), hour));
 
     let again = protection
-        .give_again(&vault, &WayIn::Entry(&entry(4)))
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
         .unwrap();
     protection.add_entry(&mut vault, &entry(6), again).unwrap();
     assert!(!vault.note_is_due());
@@ -759,7 +794,7 @@ fn a_lock_judged_over_an_earlier_policy_still_locks_once() {
     let wish = Wish {
         rev: 1,
         hard_s: Some(3_600),
-        lock_ms: Some(900),
+        lock_ms: Some(UtcMs(900)),
         ..Wish::default()
     };
     let verdict = judge(vault.policy(), Some(&wish), TIMES);
@@ -768,13 +803,13 @@ fn a_lock_judged_over_an_earlier_policy_still_locks_once() {
         ..Limits::FIRST
     };
     protection.set_limits(&mut vault, tighter, None).unwrap();
-    let noted = protection.note(&mut vault, &verdict);
-    assert!(noted.locks);
-    assert!(matches!(refused(noted.written), VaultError::MovedOn));
+    let (locks, _, written) = parts(protection.note(&mut vault, &verdict));
+    assert!(locks);
+    assert!(matches!(refused(written), VaultError::MovedOn));
 
     let verdict = judge(vault.policy(), Some(&wish), TIMES);
     assert!(!verdict.locks());
-    protection.note(&mut vault, &verdict).written.unwrap();
+    parts(protection.note(&mut vault, &verdict)).2.unwrap();
     let on_disk = by_entry(&mut protection, 4).unwrap().vault;
     assert_eq!(
         on_disk.policy().limits(),
@@ -785,7 +820,7 @@ fn a_lock_judged_over_an_earlier_policy_still_locks_once() {
     );
     assert_eq!(
         (on_disk.policy().wish(), on_disk.policy().lock_seen_ms()),
-        (1, 900)
+        (1, UtcMs(900))
     );
 }
 
@@ -794,13 +829,174 @@ fn a_lock_judged_over_an_earlier_policy_still_locks_once() {
 fn a_cut_off_that_cannot_be_noted_locks_all_the_same() {
     let (world, mut protection, unlocked) = protected();
     let mut vault = unlocked.vault;
-    protection.enrol(&mut vault, [1; 16], None).unwrap();
+    protection
+        .enrol(&mut vault, EnrolmentId([1; 16]), None)
+        .unwrap();
     world.trouble(2, Trouble::NoSpace);
-    let noted = protection.cut_off(&mut vault, [1; 16], 7);
-    assert!(noted.locks && noted.written.is_err());
+    let mut cut_off =
+        |vault: &mut Vault| cut_parts(protection.cut_off(vault, EnrolmentId([1; 16]), 7));
+    let (locks, written) = cut_off(&mut vault);
+    assert!(locks && written.is_err());
     assert_eq!(vault.policy().cut(), Some(7));
-    assert!(!protection.cut_off(&mut vault, [1; 16], 7).locks);
-    protection.mend(&mut vault).unwrap();
+    // Heard of again it locks nothing, and is written now.
+    let (locks, written) = cut_off(&mut vault);
+    assert!(!locks && written.is_ok());
+    assert!(!vault.note_is_due() && world.is_kept());
     let on_disk = by_entry(&mut protection, 4).unwrap().vault;
     assert_eq!(on_disk.policy().cut(), Some(7));
+}
+
+/// Still no room when it is heard of again: that is said, and not "written".
+#[test]
+fn a_cut_off_that_is_still_owed_says_so() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let enrolment = EnrolmentId([1; 16]);
+    protection.enrol(&mut vault, enrolment, None).unwrap();
+    for new in [true, false, false] {
+        world.trouble(2, Trouble::NoSpace);
+        let (locks, written) = cut_parts(protection.cut_off(&mut vault, enrolment, 7));
+        assert!(locks == new && written.is_err() && vault.note_is_due());
+    }
+}
+
+/// Paragraph 78: a root made before a policy that is still owed does not take
+/// the place of the one that owes it.
+#[test]
+fn a_new_root_does_not_drop_what_is_owed() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let enrolment = EnrolmentId([1; 16]);
+    protection.enrol(&mut vault, enrolment, None).unwrap();
+    let (new_entry, new_recovery) = (entry(6), recovery(7));
+    let make = |protection: &mut super::Simulated, vault: &Vault| {
+        let again = protection
+            .give_again(vault, &PersonKey::Entry(&entry(4)))
+            .unwrap();
+        protection
+            .next_root(vault, &new_entry, &new_recovery, again)
+            .unwrap()
+    };
+    let early = make(&mut protection, &vault);
+    world.trouble(2, Trouble::NoSpace);
+    let (locks, _) = cut_parts(protection.cut_off(&mut vault, enrolment, 7));
+    assert!(locks && vault.note_is_due());
+
+    let before = world.snapshot();
+    let refusal = refused(protection.replace_root(&mut vault, early));
+    assert!(matches!(refusal, VaultError::MovedOn));
+    assert_eq!(world.snapshot(), before);
+    let late = make(&mut protection, &vault);
+    let next = protection.replace_root(&mut vault, late).unwrap().vault;
+    assert_eq!(next.policy().cut(), Some(7));
+}
+
+/// A key given again is for the envelope as it stood then.
+#[test]
+fn a_proof_is_not_good_for_a_later_envelope() {
+    let (_, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let key = entry(4);
+    let early = protection
+        .give_again(&vault, &PersonKey::Entry(&key))
+        .unwrap();
+    let limits = |idle_s| Limits {
+        idle_s,
+        ..Limits::FIRST
+    };
+    protection
+        .set_limits(&mut vault, limits(600), None)
+        .unwrap();
+    let refusal = refused(protection.set_limits(&mut vault, limits(1_200), Some(early)));
+    assert!(matches!(refusal, VaultError::KeyNeeded));
+}
+
+/// Paragraph 3 at every write, not only the first: a source that fails after
+/// any number of bytes ends it, and nothing on the disk has changed.
+#[test]
+fn a_failing_random_source_stops_every_change() {
+    type Change = fn(&mut Protection<Sim, Sim, Given>, &mut Vault) -> Result<(), VaultError>;
+    fn proof(protection: &Protection<Sim, Sim, Given>, vault: &Vault) -> crate::Again {
+        protection
+            .give_again(vault, &PersonKey::Entry(&entry(4)))
+            .unwrap()
+    }
+    let changes: [(usize, Change); 4] = [
+        (72, |protection, vault| {
+            let again = proof(protection, vault);
+            protection.add_entry(vault, &entry(6), again).map(drop)
+        }),
+        (72, |protection, vault| {
+            let again = proof(protection, vault);
+            protection
+                .add_recovery(vault, &recovery(7), again)
+                .map(drop)
+        }),
+        (48 + 32 + 24, |protection, vault| {
+            let draft = protection.draft_hardware(vault)?;
+            let new = draft.android([1; 12], [2; 32], [3; 16]);
+            let again = proof(protection, vault);
+            protection.add_hardware(vault, new, again).map(drop)
+        }),
+        (16 + 32 + 2 * 72, |protection, vault| {
+            let again = proof(protection, vault);
+            let (entry, recovery) = (entry(6), recovery(7));
+            let new = protection.next_root(vault, &entry, &recovery, again)?;
+            protection.replace_root(vault, new).map(drop)
+        }),
+    ];
+    for (at, (needed, change)) in changes.into_iter().enumerate() {
+        for bytes in 0..=needed {
+            let (world, _, unlocked) = protected_on(Platform::Android);
+            let mut vault = unlocked.vault;
+            let before = world.snapshot();
+            let mut source = vec![0; bytes];
+            crate::Random::fill(&mut Dice(5), &mut source).unwrap();
+            let [envelopes, latches] = world.folders();
+            let folders = Folders { envelopes, latches };
+            let mut protection = Protection::with_random(Platform::Android, folders, Given(source));
+            let result = change(&mut protection, &mut vault);
+            if bytes == needed {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(refused(result), VaultError::Random(_)),
+                    "{at} {bytes}"
+                );
+                assert_eq!(world.snapshot(), before);
+            }
+        }
+    }
+    for bytes in 0..32 {
+        assert!(crate::EntryKey::generate_with(&mut Given(vec![1; bytes])).is_err());
+        assert!(crate::RecoveryKey::generate_with(&mut Given(vec![1; bytes])).is_err());
+    }
+}
+
+/// A second try after a full disk draws its own id, salt and nonce.
+#[test]
+fn a_second_try_uses_nothing_of_the_first() {
+    let (world, mut protection, unlocked) = protected();
+    let mut vault = unlocked.vault;
+    let mut drawn = Vec::new();
+    // The unfinished file is what the first try wrote: keep it by a kill.
+    for (step, trouble) in [(4, Trouble::Kill), (usize::MAX, Trouble::NoSpace)] {
+        world.trouble(step, trouble);
+        let again = protection
+            .give_again(&vault, &PersonKey::Entry(&entry(4)))
+            .unwrap();
+        let _ = protection.add_entry(&mut vault, &entry(6), again);
+        world.restart();
+        let name = match trouble {
+            Trouble::Kill => "envelope.new",
+            Trouble::NoSpace => "envelope",
+        };
+        let bytes = world.snapshot()[0][name].clone();
+        let written = Envelope::parse(&bytes, Platform::Linux).unwrap();
+        assert_eq!(written.slots.len(), 3);
+        let slot = &written.slots[1];
+        drawn.push((slot.head.id, slot.head.salt, slot.nonce));
+    }
+    let (one, other) = (&drawn[0], &drawn[1]);
+    assert!(one.0 != other.0 && one.1 != other.1 && one.2 != other.2);
 }

@@ -46,18 +46,21 @@ mod tests;
 #[cfg(unix)]
 pub use dir::Dir;
 pub use envelope::{
-    Envelope, HardwareDraft, HardwareRequest, HardwareSlot, Header, Kind, NewHardware, Platform,
-    RootId, SlotId,
+    Envelope, HardwareDraft, HardwareRequest, HardwareSlot, Header, InstallationId, Kind,
+    NewHardware, Platform, RootId, SlotId,
 };
 pub use error::{Bounds, FormatError, RandomFailed, Recovery, TextError, VaultError};
-pub use folder::Folder;
-pub use grant::{Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
+pub use folder::{settle, Folder};
+pub use grant::{BootId, Grant, GrantKey, GrantMac, Granted, Moment, NoGrant, GRANT_LEN};
 pub use keys::{CacheNameKey, DatabaseKey, FolderId, FolderPassword, JournalKey, SqlcipherSalt};
-pub use policy::{judge, Limits, Policy, Question, Times, Verdict, Wish};
-pub use protection::{LatchFound, Noted, Protection, Source, Standing, Unlocked};
+pub use policy::{
+    judge, BootNs, EnrolmentId, Limits, Policy, Question, Times, UtcMs, Verdict, Wish,
+};
+pub use protection::{CutOff, Folders, LatchFound, Noted, Protection, Source, Standing, Unlocked};
 pub use random::{Random, SystemRandom};
 pub use sealed::{
-    Closed, FileName, Name, Purpose, Reading, SealError, SealedFiles, SealingKey, MOST_CONTENT,
+    Closed, FileName, Name, Purpose, Reading, Reseal, SealError, SealedFiles, SealingKey,
+    MOST_CONTENT,
 };
-pub use secret::{EntryKey, HardwareKey, RecoveryKey, WayIn};
+pub use secret::{EntryKey, HardwareKey, PersonKey, RecoveryKey};
 pub use vault::{Again, NewRoot, Presence, Vault};

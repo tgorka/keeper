@@ -26,6 +26,10 @@ pub trait Folder {
     /// Returns when the bytes are on the disk.
     fn sync(&self, new: Self::New) -> io::Result<()>;
 
+    /// Returns when the bytes of a file that stands there are on the disk;
+    /// `false` says that there was none.
+    fn sync_file(&self, name: &str) -> io::Result<bool>;
+
     /// Puts `from` in the place of `to`, whether something stands there or not.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
 
@@ -59,6 +63,10 @@ impl<F: Folder> Folder for &F {
         (**self).sync(new)
     }
 
+    fn sync_file(&self, name: &str) -> io::Result<bool> {
+        (**self).sync_file(name)
+    }
+
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         (**self).rename(from, to)
     }
@@ -82,6 +90,17 @@ pub(crate) fn write_beside<F: Folder>(folder: &F, name: &str, bytes: &[u8]) -> i
     let mut new = folder.create(name)?;
     folder.write(&mut new, bytes)?;
     folder.sync(new)
+}
+
+/// Makes what is seen under `name` count as written.
+///
+/// A process that ended between a rename and the sync of the folder leaves a
+/// file that the next process sees and that a power cut still takes back. So
+/// before anything durable is built on a file that was only read, this comes
+/// first.
+pub fn settle<F: Folder>(folder: &F, name: &str) -> io::Result<()> {
+    folder.sync_file(name)?;
+    folder.sync_folder()
 }
 
 /// Whether something stands under `name`, readable or not.

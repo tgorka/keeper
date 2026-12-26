@@ -5,7 +5,7 @@ use data_encoding::HEXLOWER;
 use super::{entry, recovery, refused, Dice};
 use crate::envelope::{Header, Slot, SlotHead, SlotId};
 use crate::policy::Policy;
-use crate::secret::{Secret, WayIn};
+use crate::secret::{PersonKey, Secret};
 use crate::{Envelope, FormatError, Kind, Platform, VaultError};
 
 const HEADER: Header = Header {
@@ -112,7 +112,10 @@ fn a_stuck_random_source_makes_no_envelope() {
     let world = super::World::default();
     let [envelopes, latches] = world.folders();
     let stuck = super::Given(vec![7; 1_000]);
-    let mut protection = crate::Protection::with_random(Platform::Linux, envelopes, latches, stuck);
+    let mut protection = {
+        let folders = crate::Folders { envelopes, latches };
+        crate::Protection::with_random(Platform::Linux, folders, stuck)
+    };
     let refusal = refused(protection.create(&entry(4), &recovery(5), false));
     assert!(matches!(
         refusal,
@@ -284,7 +287,7 @@ fn a_slot_of_another_root_opens_nothing_here() {
         let moved = Slot::wrap(&header, head, Vec::new(), &way.0, &root(), &mut dice).unwrap();
         assert!(moved.unwrap(&header, &way.0).is_some());
         let envelope = made(&[moved, slot(Kind::Recovery, 11)], 1, &Policy::FIRST).unwrap();
-        assert!(envelope.unwrap(&WayIn::Entry(&way)).is_none());
+        assert!(envelope.open(&PersonKey::Entry(&way)).is_none());
     }
 }
 
@@ -298,11 +301,47 @@ fn of_two_ways_of_one_kind_either_opens() {
     ];
     let envelope = made(&slots, 1, &Policy::FIRST).unwrap();
     for mark in [10, 11] {
-        let (id, kind, opened) = envelope.unwrap(&WayIn::Entry(&entry(mark))).unwrap();
-        assert_eq!((id, kind), (SlotId([mark; 16]), Kind::Entry));
+        let (id, opened) = envelope.open(&PersonKey::Entry(&entry(mark))).unwrap();
+        assert_eq!(id, SlotId([mark; 16]));
         assert!(opened.same(&root()));
     }
     // A key is tried for its own kind alone.
-    assert!(envelope.unwrap(&WayIn::Entry(&entry(12))).is_none());
-    assert!(envelope.unwrap(&WayIn::Recovery(&recovery(12))).is_some());
+    assert!(envelope.open(&PersonKey::Entry(&entry(12))).is_none());
+    assert!(envelope.open(&PersonKey::Recovery(&recovery(12))).is_some());
+}
+
+/// Paragraph 39: the newer is tried first. Only one secret in both slots shows
+/// it; no change that this crate makes leads there.
+#[test]
+fn the_newer_of_two_ways_is_tried_first() {
+    let mut dice = Dice(1);
+    let way = entry(4);
+    let mut wrapped = |mark| {
+        let head = SlotHead {
+            kind: Kind::Entry,
+            id: SlotId([mark; 16]),
+            salt: [mark; 32],
+        };
+        Slot::wrap(&HEADER, head, Vec::new(), &way.0, &root(), &mut dice).unwrap()
+    };
+    let slots = [wrapped(10), wrapped(11), slot(Kind::Recovery, 12)];
+    let envelope = made(&slots, 1, &Policy::FIRST).unwrap();
+    let (id, _) = envelope.open(&PersonKey::Entry(&way)).unwrap();
+    assert_eq!(id, SlotId([11; 16]));
+}
+
+/// What another version wrote may be longer than this one reads, and is still
+/// not damaged: its version is looked at first.
+#[test]
+fn a_longer_envelope_of_another_version_is_not_damaged() {
+    let slots = [slot(Kind::Entry, 10), slot(Kind::Recovery, 11)];
+    let mut long = made(&slots, 1, &Policy::FIRST).unwrap().bytes().to_vec();
+    long.resize(65_537, 0);
+    let read = |bytes: &[u8]| refused(Envelope::parse(bytes, Platform::Android));
+    assert_eq!(read(&long), FormatError::Malformed);
+    for version in [4, 5] {
+        let mut other = long.clone();
+        other[version] = 2;
+        assert_eq!(read(&other), FormatError::Unknown);
+    }
 }

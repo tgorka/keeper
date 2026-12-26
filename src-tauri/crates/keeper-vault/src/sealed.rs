@@ -6,13 +6,13 @@
 
 use std::io;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::bytes::{joined, Take};
+use crate::bytes::{joined, raised, Take};
 use crate::crypto;
 use crate::envelope::Header;
 use crate::error::{Bounds, FormatError, RandomFailed};
-use crate::folder::{write_beside, Folder, UNFINISHED};
+use crate::folder::{settle, write_beside, Folder, UNFINISHED};
 use crate::random::{self, Random, SystemRandom};
 use crate::secret::Secret;
 
@@ -60,6 +60,11 @@ impl Purpose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Name<'a>(&'a str);
 
+impl Name<'static> {
+    /// The name of the pair's half in the data directory (paragraph 57).
+    pub const PAIR: Self = Name("pair");
+}
+
 impl<'a> Name<'a> {
     pub fn new(name: &'a str) -> Result<Self, Bounds> {
         let fits = (1..=MOST_NAME).contains(&name.len()) && !name.contains('\0');
@@ -94,6 +99,25 @@ impl<'a> FileName<'a> {
 pub struct SealingKey {
     pub(crate) key: Secret,
     pub(crate) header: Header,
+    pub(crate) purpose: Purpose,
+}
+
+/// The keys of one purpose under a root and under the one that follows it, for
+/// [`SealedFiles::write_over`].
+pub struct Reseal<'k> {
+    /// Of the root before.
+    pub from: &'k SealingKey,
+    /// Of the root that replaces it.
+    pub to: &'k SealingKey,
+}
+
+impl Reseal<'_> {
+    fn follows(&self) -> bool {
+        let (from, to) = (&self.from.header, &self.to.header);
+        self.from.purpose == self.to.purpose
+            && from.installation == to.installation
+            && raised(from.generation) == Ok(to.generation)
+    }
 }
 
 /// Why a file is closed or damaged.
@@ -126,6 +150,8 @@ pub enum Reading {
 pub enum SealError {
     #[error("what stands there is closed or damaged: {0}")]
     Closed(#[from] Closed),
+    #[error("these are not the keys of one purpose under a root and the next")]
+    Keys,
     #[error(transparent)]
     Random(#[from] RandomFailed),
     #[error(transparent)]
@@ -158,9 +184,16 @@ impl SealingKey {
         file.extend_from_slice(&length.to_be_bytes());
         let associated = joined(&[&file, name.bytes()])?;
         file.extend_from_slice(content);
-        let tag = crypto::seal(&self.key, &nonce, &associated, &mut file[HEAD_LEN..])?;
-        file.extend_from_slice(&tag);
-        Ok(file)
+        match crypto::seal(&self.key, &nonce, &associated, &mut file[HEAD_LEN..]) {
+            Ok(tag) => {
+                file.extend_from_slice(&tag);
+                Ok(file)
+            }
+            Err(error) => {
+                file.zeroize();
+                Err(error.into())
+            }
+        }
     }
 
     /// The content of a sealed file.
@@ -247,24 +280,53 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         name: Name,
         content: &[u8],
     ) -> Result<(), SealError> {
-        self.write_over(file, key, key, name, content)
+        self.look(file, name, key, None)?;
+        self.put(file, key, name, content)
     }
 
     /// The same for the journalled change of a root: what stands there may also
-    /// be open under `old`, the key of the root before for the same name.
+    /// be open under the key of the root before, for the same name. Only from
+    /// one root to the next, never back, and never to another purpose.
     pub fn write_over(
         &mut self,
         file: FileName,
-        old: &SealingKey,
+        keys: Reseal,
+        name: Name,
+        content: &[u8],
+    ) -> Result<(), SealError> {
+        if !keys.follows() {
+            return Err(SealError::Keys);
+        }
+        self.look(file, name, keys.to, Some(keys.from))?;
+        self.put(file, keys.to, name, content)
+    }
+
+    /// Looks, with one reading, whether what stands there may be written over.
+    fn look(
+        &self,
+        file: FileName,
+        name: Name,
+        key: &SealingKey,
+        before: Option<&SealingKey>,
+    ) -> Result<(), Closed> {
+        let bytes = match self.folder.read(&file.sealed(), MOST_FILE + 1) {
+            Ok(None) => return Ok(()),
+            Ok(Some(bytes)) => bytes,
+            Err(error) => return Err(Closed::Unreadable(error.kind())),
+        };
+        key.open(name, &bytes).map(drop).or_else(|closed| {
+            let opens = before.is_some_and(|before| before.open(name, &bytes).is_ok());
+            opens.then_some(()).ok_or(closed)
+        })
+    }
+
+    fn put(
+        &mut self,
+        file: FileName,
         key: &SealingKey,
         name: Name,
         content: &[u8],
     ) -> Result<(), SealError> {
-        if let Reading::Closed(closed) = self.read(file, key, name) {
-            if !matches!(self.read(file, old, name), Reading::Open(_)) {
-                return Err(closed.into());
-            }
-        }
         let sealed = key.seal(name, content, &mut self.random)?;
         let place = file.sealed();
         let beside = format!("{place}{UNFINISHED}");
@@ -277,25 +339,30 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         Ok(self.folder.sync_folder()?)
     }
 
-    /// The files of this folder, by the names [`FileName`] takes, in order.
+    /// Makes a file that was only read count as written, before anything
+    /// durable is built on what it says: see [`settle`].
+    pub fn settle(&self, file: FileName) -> io::Result<()> {
+        settle(&self.folder, &file.sealed())
+    }
+
+    /// The files of this folder, by the names [`FileName`] takes, in order. A
+    /// name that keeper never writes, hidden or not UTF-8, is not one of them.
     pub fn list(&self) -> io::Result<Vec<String>> {
-        let mut files = Vec::new();
-        for name in self.folder.names()? {
-            if !name.as_encoded_bytes().ends_with(ENDING.as_bytes()) {
-                continue;
-            }
-            let name = name
-                .into_string()
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-            files.extend(name.strip_suffix(ENDING).map(str::to_owned));
-        }
+        let names = self.folder.names()?;
+        let mut files: Vec<_> = names
+            .iter()
+            .filter_map(|name| name.to_str()?.strip_suffix(ENDING))
+            .filter(|name| FileName::new(name).is_ok())
+            .map(str::to_owned)
+            .collect();
         files.sort_unstable();
         Ok(files)
     }
 
-    /// Removes a file that opens; `false` says that there was none. A closed
-    /// or damaged one stays, or a save after it would be the overwriting that
-    /// is forbidden.
+    /// Removes a file that opens; `false` says that there was none. Either way
+    /// it is gone from the disk after this, also when an earlier try had failed
+    /// half way. A closed or damaged one stays, or a save after it would be the
+    /// overwriting that is forbidden.
     pub fn remove(
         &mut self,
         file: FileName,
@@ -303,7 +370,10 @@ impl<F: Folder, R: Random> SealedFiles<F, R> {
         name: Name,
     ) -> Result<bool, SealError> {
         match self.read(file, key, name) {
-            Reading::Absent => Ok(false),
+            Reading::Absent => {
+                self.folder.sync_folder()?;
+                Ok(false)
+            }
             Reading::Closed(closed) => Err(closed.into()),
             Reading::Open(_) => {
                 let removed = self.folder.remove(&file.sealed())?;

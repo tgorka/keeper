@@ -8,7 +8,7 @@ use crate::bytes::Take;
 use crate::crypto;
 use crate::envelope::{Kind, SlotId};
 use crate::error::FormatError;
-use crate::policy::deadline_ns;
+use crate::policy::{BootNs, Policy};
 use crate::secret::Secret;
 use crate::vault::{Presence, Vault};
 
@@ -46,9 +46,13 @@ impl GrantMac for GrantKey {
 /// the system names no boot there is no moment, and so no grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Moment {
-    pub boot: [u8; 16],
-    pub now_ns: u64,
+    pub boot: BootId,
+    pub now: BootNs,
 }
+
+/// Which boot of the machine it is, as the system names it. Not a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BootId(pub [u8; 16]);
 
 /// A grant, made at a person's unlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +63,8 @@ pub struct Grant {
     pub(crate) deadline_ns: u64,
 }
 
-/// The proof that a grant holds now, for one hardware slot.
+/// The proof that a grant holds now, for one hardware slot and for asking it
+/// once.
 pub struct Granted {
     pub(crate) slot: SlotId,
 }
@@ -77,19 +82,19 @@ impl Grant {
             .next_back()
             .ok_or(NoGrant)?;
         Ok(Self {
-            boot: moment.boot,
+            boot: moment.boot.0,
             slot: slot.head.id,
-            issued_ns: moment.now_ns,
-            deadline_ns: vault.policy().deadline_ns(moment.now_ns).ok_or(NoGrant)?,
+            issued_ns: moment.now.0,
+            deadline_ns: vault.policy().deadline(moment.now).ok_or(NoGrant)?.0,
         })
     }
 
-    /// The same grant under a long limit that became shorter, counted from the
-    /// same unlock. It never ends later than before.
-    pub fn tightened(self, hard_s: u32) -> Self {
+    /// The same grant under the policy that holds now, counted from the same
+    /// unlock. It never ends later than before.
+    pub fn tightened(self, policy: &Policy) -> Self {
+        let deadline = policy.deadline(BootNs(self.issued_ns));
         Self {
-            deadline_ns: deadline_ns(self.issued_ns, hard_s)
-                .map_or(self.deadline_ns, |deadline| deadline.min(self.deadline_ns)),
+            deadline_ns: deadline.map_or(self.deadline_ns, |at| at.0.min(self.deadline_ns)),
             ..self
         }
     }
@@ -117,9 +122,9 @@ impl Grant {
     /// Whether the hardware may be asked now: this boot, a clock that did not
     /// go back, and before the deadline.
     pub fn holds(&self, moment: Moment) -> Result<Granted, NoGrant> {
-        let holds = self.boot == moment.boot
-            && self.issued_ns <= moment.now_ns
-            && moment.now_ns < self.deadline_ns;
+        let now_ns = moment.now.0;
+        let holds =
+            self.boot == moment.boot.0 && self.issued_ns <= now_ns && now_ns < self.deadline_ns;
         holds.then_some(Granted { slot: self.slot }).ok_or(NoGrant)
     }
 

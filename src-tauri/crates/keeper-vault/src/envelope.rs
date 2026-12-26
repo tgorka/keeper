@@ -15,7 +15,7 @@ use crate::error::{Bounds, FormatError};
 use crate::grant::Granted;
 use crate::policy::Policy;
 use crate::random::{self, Random};
-use crate::secret::{HardwareKey, Secret, WayIn};
+use crate::secret::{HardwareKey, PersonKey, Secret};
 
 const MAGIC: &[u8; 4] = b"KENV";
 const FORMAT: u8 = 1;
@@ -64,6 +64,10 @@ impl Kind {
     }
 }
 
+/// `I`: which installation something belongs to. Not a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstallationId(pub [u8; 16]);
+
 /// `J`: which root something belongs to. Not a secret, and what the journal of
 /// a change names it by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,8 +84,8 @@ pub struct Header {
 impl Header {
     pub(crate) const LEN: usize = 46;
 
-    pub fn installation(&self) -> [u8; 16] {
-        self.installation
+    pub fn installation(&self) -> InstallationId {
+        InstallationId(self.installation)
     }
 
     /// Which root this is. An envelope that nobody has opened yet names it too:
@@ -390,11 +394,13 @@ pub struct Envelope {
 impl Envelope {
     /// Checks the structure, before any hardware or person is asked.
     pub fn parse(bytes: &[u8], platform: Platform) -> Result<Self, FormatError> {
+        let mut take = Take::new(bytes);
+        // The version first: what a newer keeper wrote may be longer, and is
+        // still not damaged.
+        let header = Header::take(&mut take)?;
         if bytes.len() > MOST {
             return Err(FormatError::Malformed);
         }
-        let mut take = Take::new(bytes);
-        let header = Header::take(&mut take)?;
         let count = take.u8()?;
         let slots = (0..count)
             .map(|_| Slot::take(&mut take, platform))
@@ -472,8 +478,9 @@ impl Envelope {
     }
 
     /// The hardware slot a grant was given for. Without a grant the hardware
-    /// is not asked at all (paragraph 22).
-    pub fn hardware(&self, granted: &Granted) -> Option<HardwareSlot<'_>> {
+    /// is not asked at all (paragraph 22), and each time it is asked the grant
+    /// is looked at anew.
+    pub fn hardware(&self, granted: Granted) -> Option<HardwareSlot<'_>> {
         self.of_kind(Kind::Hardware)
             .find(|slot| slot.head.id == granted.slot)
             .map(|slot| HardwareSlot {
@@ -484,16 +491,15 @@ impl Envelope {
 
     /// Opens one slot. Of two of one kind the newer is tried first; that one
     /// of them does not open is no error if the other does (paragraph 39).
-    pub(crate) fn unwrap(&self, way: &WayIn) -> Option<(SlotId, Kind, Secret)> {
-        let kind = match way {
-            WayIn::Entry(_) => Kind::Entry,
-            WayIn::Hardware(_) => Kind::Hardware,
-            WayIn::Recovery(_) => Kind::Recovery,
-        };
+    pub(crate) fn unwrap(&self, kind: Kind, way: &Secret) -> Option<(SlotId, Secret)> {
         self.of_kind(kind).rev().find_map(|slot| {
-            slot.unwrap(&self.header, way.secret())
-                .map(|root| (slot.head.id, kind, root))
+            slot.unwrap(&self.header, way)
+                .map(|root| (slot.head.id, root))
         })
+    }
+
+    pub(crate) fn open(&self, key: &PersonKey) -> Option<(SlotId, Secret)> {
+        self.unwrap(key.kind(), key.secret())
     }
 
     /// Whether every byte is as the holder of `root` wrote it.
@@ -566,8 +572,9 @@ impl HardwareSlot<'_> {
         })
     }
 
-    /// The key of this way in, from what the hardware answered.
-    pub fn key(&self, answer: &[u8; 32]) -> Result<HardwareKey, crate::VaultError> {
+    /// The key of this way in, from what the hardware answered. One answer is
+    /// one key, good for one try.
+    pub fn key(self, answer: &[u8; 32]) -> Result<HardwareKey, crate::VaultError> {
         let answer = Secret::copied(answer);
         Ok(match Descriptor::parse(&self.slot.descriptor)? {
             Descriptor::Android { .. } => HardwareKey(answer),

@@ -29,9 +29,11 @@ pub struct Presence {
 }
 
 /// The key of the password entry or the recovery key, given again now and
-/// proven on the envelope as it stands on the disk. It allows one change.
+/// proven on the envelope as it stands on the disk. It allows one change of
+/// that envelope, and none of a later one.
 pub struct Again {
     pub(crate) root: [u8; 16],
+    pub(crate) seq: u64,
     pub(crate) slot: SlotId,
     pub(crate) kind: Kind,
 }
@@ -83,6 +85,7 @@ impl Vault {
         Ok(SealingKey {
             key: self.below("seal", &[purpose.word().as_bytes()])?,
             header: *self.header(),
+            purpose,
         })
     }
 
@@ -93,7 +96,7 @@ impl Vault {
     pub fn pair_key(&self, folder: FolderId) -> Result<PairKey, Bounds> {
         Ok(PairKey {
             key: self.below("pair", &[&folder.0])?,
-            header: *self.header(),
+            directory: self.sealing_key(Purpose::Pair)?,
             folder,
         })
     }

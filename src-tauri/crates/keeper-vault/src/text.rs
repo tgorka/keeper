@@ -93,9 +93,12 @@ impl RecoveryKey {
     }
 
     pub(crate) fn sum(&self) -> Zeroizing<[u8; SUM_LEN]> {
-        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(self.0.expose())));
+        let mut hash = Sha256::new();
+        hash.update(self.0.expose());
+        let mut digest = Secret::blank();
+        hash.finalize_into(digest.expose_mut().into());
         let mut sum = Zeroizing::new([0; SUM_LEN]);
-        sum.copy_from_slice(&digest[..SUM_LEN]);
+        sum.copy_from_slice(&digest.expose()[..SUM_LEN]);
         sum
     }
 }

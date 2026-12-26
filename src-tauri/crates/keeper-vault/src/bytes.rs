@@ -44,10 +44,7 @@ impl<'a> Take<'a> {
 
     /// A counter: never 0 and never at its greatest value (paragraphs 38, 63).
     pub(crate) fn counter(&mut self) -> Result<u64, FormatError> {
-        match self.u64()? {
-            0 | u64::MAX => Err(FormatError::Malformed),
-            count => Ok(count),
-        }
+        counted(self.u64()?).map_err(|_| FormatError::Malformed)
     }
 
     /// `L(x)`.
@@ -81,13 +78,18 @@ impl<'a> Take<'a> {
     }
 }
 
-/// The next value of a counter, unless that would be its greatest one, which
-/// is refused when read.
+/// Whether a counter may have this value: never 0 and never its greatest one,
+/// which are refused when read (paragraphs 38 and 63).
+pub(crate) fn counted(count: u64) -> Result<u64, Bounds> {
+    match count {
+        0 | u64::MAX => Err(Bounds),
+        count => Ok(count),
+    }
+}
+
+/// The next value of a counter.
 pub(crate) fn raised(count: u64) -> Result<u64, Bounds> {
-    count
-        .checked_add(1)
-        .filter(|next| *next != u64::MAX)
-        .ok_or(Bounds)
+    counted(counted(count)? + 1)
 }
 
 /// Appends `L(x)`.
