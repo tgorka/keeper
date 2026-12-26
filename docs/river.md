@@ -310,7 +310,7 @@ disk every variant is the file it is. A drive whose graph has a profile older th
 device already holds, also without a connection. Nothing on it creates, renames, moves or deletes, and a file opened from it is
 shown, not written in. A Keeperbook page is written in Keeperbook: on a tablet one press on it opens it there over the map, and
 the way back leads to the same place on the map; on a phone it is shown. A tablet starts on the River, unless
-the start view set in a computer's **Settings** is another. Pins, saved searches and the way back are the device’s
+**Settings → Notifications & dock** names another start view, there or on another device of the account. Pins, saved searches and the way back are the device’s
 own and work as on a computer. The search finds names, descriptions and properties, and no words in a file’s text. Cypher does
 not work there: a query kept on this device says so when it is opened. Link counts, conversations and
 separate windows are a computer’s alone (D-116).
@@ -319,8 +319,13 @@ On a tablet held sideways the map has the whole screen, where that is at least 9
 bar with the way back. Under the breadcrumb are the way to the menu and **New Keeperbook page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
-shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu is there.
+shows, else the first one you may write on. While the keyboard is on the screen only the way to the menu and **Pen only** are there.
 Held upright, or on a smaller screen, the same is **New page** at the end of the bar.
+
+**Pen only** beside it, on a tablet, is for whoever writes with a pen and rests the hand on the glass: fingers and palms then do
+nothing on the stones, the rows and the flags, and the pen presses, scrolls and holds as before. The bars, the menus, the
+dialogs, the light, the pager, a preview's buttons and the Inspector still answer a finger, and so does the switch itself. It is
+the same setting as in Keeperbook, one for each account on this device. A hand beside a pen is refused also while it is off.
 
 ## For whoever adds a feature to it
 

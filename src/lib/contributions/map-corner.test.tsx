@@ -59,7 +59,7 @@ it("gives the new page to a tablet's bar where that stands, and no second way to
   setMapBarSlot(bar);
   const { container } = draw();
   const button = await within(bar).findByRole("button", { name: "New page" });
-  expect(container).toBeEmptyDOMElement();
+  expect(within(container).queryByRole("button")).toBeNull();
   fireEvent.click(button);
   expect(seen.make.mock.calls[0][0]).toBe(AT);
   await act(async () => {});
