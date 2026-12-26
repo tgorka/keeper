@@ -125,7 +125,7 @@ const places = (place: string) => [
   ...document.querySelectorAll<HTMLElement>(`[data-place="${place}"]`),
 ];
 const landscape = () =>
-  document.querySelector<HTMLElement>(".journey-stage")?.dataset.landscape ?? null;
+  document.querySelector<HTMLElement>(".journey-backdrop")?.dataset.landscape ?? null;
 const breadcrumb = () => screen.getByRole("navigation", { name: "Breadcrumb" });
 const crumbs = () =>
   within(breadcrumb())
@@ -650,6 +650,58 @@ describe("a stale frame (INV-18, KD/AD-9)", () => {
     await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
     await waitFor(() => expect(performance.getEntriesByName("journey.step.paint")).toHaveLength(1));
     expect(performance.getEntriesByName("journey.step.start")).toHaveLength(1);
+  });
+});
+
+describe("while a stone is read", () => {
+  const going = () =>
+    [...document.querySelectorAll<HTMLElement>("[data-going]")].map((one) => one.dataset.stone);
+
+  it("marks what was pressed at once, through a watch event, until the stone is there", async () => {
+    const fake = await opened(fakeClient());
+    expect(going()).toEqual([]);
+    const held = gate();
+    fake.riverGate = held.promise;
+    fireEvent.click(button(RIVER_IDS.notes));
+    await waitFor(() => expect(going()).toContain(RIVER_IDS.notes));
+    const map = screen.getByRole("navigation", { name: /^River map/ });
+    expect(map).toHaveAttribute("aria-busy", "true");
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
+    const count = fake.rivers.length;
+    act(() => {
+      fake.watches[0].onEvent({ domain: "tgdrive", revision: "2", changed: [], more: false });
+    });
+    await waitFor(() => expect(fake.rivers).toHaveLength(count + 1));
+    expect(going()).toContain(RIVER_IDS.notes);
+    fake.riverGate = null;
+    await act(async () => held.open());
+    await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    expect(going()).toEqual([]);
+    expect(map).toHaveAttribute("aria-busy", "false");
+  });
+
+  it("marks nothing any more once it could not be read", async () => {
+    const fake = await opened(fakeClient());
+    fake.fail = STORAGE_FAILED;
+    fireEvent.click(button(RIVER_IDS.notes));
+    expect(await screen.findByRole("alert")).toHaveTextContent(STORAGE_FAILED.message);
+    expect(going()).toEqual([]);
+  });
+
+  it("keeps the landscape of the wait under the first stone's until that one has come in", async () => {
+    const fake = fakeClient();
+    const held = gate();
+    fake.riverGate = held.promise;
+    render(<RiverView />);
+    await screen.findByText("Reading the river map…");
+    const landscapes = () => document.querySelectorAll(".journey-landscape").length;
+    expect(landscapes()).toBe(1);
+    fake.riverGate = null;
+    await act(async () => held.open());
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    expect(screen.queryByText("Reading the river map…")).toBeNull();
+    expect(landscapes()).toBe(2);
+    await waitFor(() => expect(landscapes()).toBe(1), { timeout: 4_000 });
   });
 });
 

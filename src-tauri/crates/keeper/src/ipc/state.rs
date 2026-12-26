@@ -528,6 +528,11 @@ pub fn set_notify_app_handle(handle: tauri::AppHandle) {
     let _ = NOTIFY_APP.set(handle);
 }
 
+/// The handle [`set_notify_app_handle`] stored; `None` before keeper started, and without a window.
+pub fn notify_app() -> Option<&'static tauri::AppHandle> {
+    NOTIFY_APP.get()
+}
+
 /// The "last notification target" recorded at dispatch time (Story 10.4, Option B).
 ///
 /// The kept `tauri-plugin-notification` desktop backend has NO per-notification click
@@ -1011,6 +1016,7 @@ impl Platform for IosPlatform {
         // post through the (mobile-capable) notification plugin. When the handle
         // is unset this is an honest `Unsupported`, never a panic.
         record_last_notify_target(target);
+        crate::notify_permission::needed();
         let app = NOTIFY_APP.get().ok_or_else(|| {
             CoreError::Unsupported("notification app handle is not set (headless)".to_owned())
         })?;
@@ -1200,6 +1206,7 @@ impl Platform for AndroidPlatform {
         use tauri_plugin_notification::NotificationExt;
 
         record_last_notify_target(target);
+        crate::notify_permission::needed();
         let app = NOTIFY_APP.get().ok_or_else(|| {
             CoreError::Unsupported("notification app handle is not set (headless)".to_owned())
         })?;

@@ -121,7 +121,7 @@ for name in "${CASES[@]}"; do
       -e class "$CLASS#a2_aPairingLinkDuringTheSetupPairs" "${RUNNER##* }" </dev/null >/dev/null || true
   fi
   case "$name" in
-    keeperShowsItsFirstPage | theWayFromTheFirstStartToTheShelf)
+    keeperShowsItsFirstPage | theWayFromTheFirstStart*)
       # These want a keeper nobody has used. Its data is cleared only on an emulator.
       if [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" != 1 ]; then
         echo "skip  $name: not on a device with somebody's keeper"

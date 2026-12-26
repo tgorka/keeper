@@ -333,6 +333,33 @@ async fn a_refused_address_is_not_stored_and_an_unpaired_one_contacts_nothing() 
     assert!(hq.contacting().is_empty());
 }
 
+/// The server a setup link names: taken by a device that has none, a cleared one too,
+/// and by no other.
+#[tokio::test]
+async fn an_offered_server_is_followed_only_where_none_is_set() {
+    let world = World::new();
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let offered = ServerUrl::parse("https://agents.example.org")
+        .expect("parses")
+        .expect("an address");
+    hq.set_server("https://mine.example.org")
+        .await
+        .expect("mine");
+    assert!(!hq.offer_server(&offered).await.expect("answers"));
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some("https://mine.example.org")
+    );
+    hq.set_server("").await.expect("cleared");
+    assert!(hq.offer_server(&offered).await.expect("answers"));
+    assert_eq!(
+        hq.status().borrow().server.as_deref(),
+        Some("https://agents.example.org"),
+        "followed at once"
+    );
+}
+
 #[tokio::test]
 async fn held_replicas_open_local_and_link_only_what_discovery_opens() {
     let world = World::new();

@@ -44,7 +44,8 @@ git) stand docked beside it; what you fold or unfold there stays.
 
 On Linux T3 Code's client can stand **inside keeper's window** (D-120). keeper lays T3 Code's own page over a rectangle of its own and draws
 nothing on it; a page of keeper's never learns its address, a code or a title from it. Where keeper cannot do that (a Mac, for now) the
-separate window opens as before.
+separate window opens as before. Going to a window of its own and back opens the same conversation there anew, with the text and the
+pictures you had not sent; a dictation or a download that is going on ends.
 
 - **On the stone, or in the whole window** (D-122). Opened from the map a conversation stands on the river's large stone, where that has
   the room: a map of about 1240 by 780 px. Opened from anywhere else, or from Companion in the menu, it has the whole window. Going from

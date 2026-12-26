@@ -1233,6 +1233,7 @@
   .journey-calico-pose,
   .journey-spike-heart,
   .journey-plane,
+  [data-going],
   .journey-search-veil,
   .journey-search-how,
   .journey-search-sheet,
@@ -1257,6 +1258,7 @@
       .journey-calico-pose,
       .journey-spike-heart,
       .journey-plane,
+      [data-going],
       .journey-search-veil,
       .journey-search-how,
       .journey-search-sheet,
@@ -2435,6 +2437,19 @@
   background: color-mix(in srgb, var(--river-edge-contains) 3.92%, transparent);
 }
 
+/* Pressed, and its stone is still being read. */
+.journey-map [data-going] {
+  cursor: progress;
+  animation: journey-going 700ms ease-in-out 250ms infinite alternate;
+}
+.journey-face-row[data-going] {
+  background: var(--river-row-selected);
+}
+@keyframes journey-going {
+  to {
+    opacity: 0.55;
+  }
+}
 .journey-face-row-selected {
   background:
     linear-gradient(
@@ -2904,7 +2919,11 @@
 .journey-bank-pager {
   position: absolute;
   z-index: 5;
-  transform: translateX(-50%);
+  /* In the middle of its place, and as far left and up as it takes to be whole (`pagerPlace`). */
+  transform: translate(
+    min(-50%, calc(var(--pager-beside, 100vw) - 100%)),
+    min(0px, calc(var(--pager-below, 100vh) - 100%))
+  );
   border-radius: 9px;
   padding: 3px 6px;
   background: color-mix(in srgb, var(--river-pill) 92%, transparent);

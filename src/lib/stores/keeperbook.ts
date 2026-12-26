@@ -20,7 +20,10 @@ export interface KeeperbookState {
   readonly page: PagePlace | null;
   /** Takes back the innermost thing the page has open; `false` when there is none. */
   readonly within: (() => boolean) | null;
+  /** It was opened from a tablet's river map, which stands under it: the way back leads there, and to no shelf. */
+  readonly overMap: boolean;
   openPage(page: PagePlace): void;
+  openOverMap(page: PagePlace): void;
   /** Back to the shelf. */
   closePage(): void;
   setWithin(within: (() => boolean) | null): void;
@@ -31,7 +34,9 @@ export interface KeeperbookState {
 export const keeperbookStore = createStore<KeeperbookState>()((set, get) => ({
   page: null,
   within: null,
-  openPage: (page) => set({ page }),
+  overMap: false,
+  openPage: (page) => set({ page, overMap: false }),
+  openOverMap: (page) => set({ page, overMap: true }),
   closePage: () => set({ page: null }),
   setWithin: (within) => set({ within }),
   back: () => {
@@ -45,3 +50,6 @@ export const keeperbookStore = createStore<KeeperbookState>()((set, get) => ({
 export function useKeeperbook<T>(selector: (state: KeeperbookState) => T): T {
   return useStore(keeperbookStore, selector);
 }
+
+/** Whether a page lies over a tablet's river map. */
+export const pageOverMap = ({ page, overMap }: KeeperbookState) => page !== null && overMap;

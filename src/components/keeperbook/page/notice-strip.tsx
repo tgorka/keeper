@@ -7,7 +7,8 @@ import { ACTION_WORDS, type Notice, type NoticeAction } from "./save-state";
 /** What stands at the edges of the page, and is kept clear. */
 export interface Clear {
   readonly header: boolean;
-  readonly zoom: boolean;
+  /** Where zoom stands: at the foot, or above a bar that lies there. */
+  readonly zoom: "foot" | "above" | false;
   /** Where the writing bar stands on the page; `null` for outside of it. */
   readonly rail: "left" | "right" | "bottom" | null;
 }
@@ -50,9 +51,11 @@ export function NoticeStrip({
           ? clear.header
             ? "top-[calc(64px+var(--safe-top))]"
             : "top-[calc(12px+var(--safe-top))]"
-          : clear.zoom || clear.rail === "bottom"
-            ? "bottom-[calc(76px+var(--safe-bottom))]"
-            : "bottom-[calc(12px+var(--safe-bottom))]",
+          : clear.zoom === "above"
+            ? "bottom-[calc(132px+var(--safe-bottom))]"
+            : clear.zoom || clear.rail === "bottom"
+              ? "bottom-[calc(76px+var(--safe-bottom))]"
+              : "bottom-[calc(12px+var(--safe-bottom))]",
         clear.rail === "left"
           ? "left-[calc(76px+var(--safe-left))]"
           : "left-[calc(12px+var(--safe-left))]",

@@ -108,6 +108,8 @@ mod menu;
 // The `keeper-note://` asset scheme (AD-59). Every target since Epic 66: a
 // vault is a synced folder, and the phone has folder sync now (AD-198).
 mod note_protocol;
+#[cfg(all(test, target_os = "linux"))]
+mod playback_tests;
 // The notes surface. The module links everywhere; what needs a window, the
 // tray or a file manager is `#[cfg(desktop)]` inside it, with `Unsupported`
 // twins in `ipc` so the handler list is identical on every target. Whether
@@ -117,6 +119,7 @@ mod notes_nodes;
 mod notes_vault;
 #[cfg(desktop)]
 mod notes_window;
+mod notify_permission;
 // The organisation's model set from the general domain (story 121.3): the
 // fetch's composition, outside the scanned `transcribe*.rs`/`voice*.rs`.
 mod org_models;
@@ -1158,8 +1161,7 @@ pub fn run_with(mode: Mode) {
 
             // Store the app handle for the desktop notifier port (Story 10.1) so
             // `Platform::notify` can post native notifications from the sync loop, and
-            // request notification permission best-effort. A permission failure only
-            // means the OS will drop notifications — it never blocks startup.
+            // keeper can ask for the permission to (`notify_permission`).
             ipc::set_notify_app_handle(app.handle().clone());
             // Every transcript write is announced on `keeper://transcript-written`
             // (AD-357), so open media blocks and viewers read it again.
@@ -1249,35 +1251,7 @@ pub fn run_with(mode: Mode) {
                 });
             }
 
-            // Check + request notification permission OFF the main thread. On iOS
-            // both calls round-trip through `run_mobile_plugin`, which parks the
-            // calling thread on a channel until the Swift side responds — and
-            // `request_permission()` only responds once the user answers the OS
-            // permission dialog. Running it inline here (setup runs on the UIKit
-            // main thread) starved the main run loop, so the WKWebView custom-
-            // protocol handler could never serve index.html: the app sat on a
-            // white screen until the dialog was answered (first-boot hang).
-            // A detached thread keeps boot non-blocking on every platform; the
-            // request stays best-effort exactly as before — a failure only means
-            // the OS drops notifications, it never blocks startup.
-            {
-                use tauri_plugin_notification::NotificationExt;
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    let notifier = handle.notification();
-                    match notifier.permission_state() {
-                        Ok(tauri_plugin_notification::PermissionState::Granted) => {}
-                        Ok(_) => {
-                            if let Err(e) = notifier.request_permission() {
-                                tracing::warn!(error = %e, "could not request notification permission");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not read notification permission state");
-                        }
-                    }
-                });
-            }
+            notify_permission::at_start(app.handle());
 
             // What earlier connections' companion windows left on disk, where
             // it could not go when it was to (CO/AD-8): nothing uses it, and it

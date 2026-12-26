@@ -178,7 +178,7 @@ describe("what the block shows", () => {
     render(<MediaBlockPanel {...args({ source: 'form = "00:12:00"' })} />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Unknown key form.");
-    expect(screen.getByText('form = "00:12:00"')).toBeInTheDocument();
+    expect(screen.getByText('form = "00:12:00"')).toBeVisible();
   });
 
   it("is the transcript viewer, embedded in the note's scroller, over the block's window", async () => {
@@ -484,10 +484,15 @@ describe("a preview's block", () => {
 
   it("says Rust's refusal with no menu to edit the source from", async () => {
     resolveBlock.mockRejectedValue({ code: "notesInvalid", message: "Unknown key form." });
-    render(<MediaBlockPanel {...args({ interactive: false, editable: false })} />);
+    const source = 'form = "00:12:00"';
+    render(<MediaBlockPanel {...args({ interactive: false, editable: false, source })} />);
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Unknown key form.");
     expect(screen.queryByRole("button", { name: MEDIA_BLOCK_MENU_LABEL })).toBeNull();
+    // A reader has nothing to mend in it: it is there for whoever asks.
+    expect(screen.getByText(source)).not.toBeVisible();
+    fireEvent.click(screen.getByText("The block's text"));
+    expect(screen.getByText(source)).toBeVisible();
   });
 });
 

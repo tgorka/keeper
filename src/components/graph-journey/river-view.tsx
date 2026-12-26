@@ -126,7 +126,7 @@ import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from ".
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, resolveFileOpenMode } from "./open-file-mode";
 import { maybeNotebook } from "./page-parts";
-import { Pager } from "./pager";
+import { Pager, pagerPlace } from "./pager";
 import type {
   Opened,
   Pin,
@@ -250,6 +250,8 @@ const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+/** How long the first landscape may take to be decoded and to fade in. */
+const ARRIVES_MS = 1_500;
 /** How long a row that is come back to may take to be listed. */
 const REVEAL_MS = 1_200;
 
@@ -1482,10 +1484,7 @@ function JourneyMap(
                       top: writing.side.top + writing.side.height + 6,
                     }
                   : bankMetrics !== null && size.width > 630
-                    ? {
-                        top: Math.min(size.height - bottomReserve - 36, bankMetrics.bottom + 8),
-                        left: (bankMetrics.left + bankMetrics.right) / 2,
-                      }
+                    ? pagerPlace(bankMetrics, size, bottomReserve)
                     : undefined
               }
             >
@@ -1870,10 +1869,11 @@ export default function RiverView({
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
+  const covered = shell?.useCovered?.() === true;
   const ambience = useAmbience(
     frame === null ? null : landscapeFor(depth),
     frame?.focus ?? null,
-    search.unfolded || contextMenu !== null || modalOpen,
+    search.unfolded || contextMenu !== null || modalOpen || covered,
   );
   // A mistake in a query is said in the panel while that is open, and stands on no stone.
   const answered =
@@ -1890,7 +1890,7 @@ export default function RiverView({
     hidden: shown.hidden,
     searches: kept,
     tick: river.tick,
-    active: frame !== null,
+    active: frame !== null && !covered,
   });
   /** The kept search whose answer stands. */
   const keptHere = answered === null ? null : keptOf(kept, askedFor(answered));
@@ -1987,6 +1987,29 @@ export default function RiverView({
   const wentOn = () => {
     if (found !== null && found.slow.length > 0) setRevealFound(null);
   };
+
+  // A big folder is read for seconds: what was pressed says at once that it heard (`river.css`).
+  const { going } = river;
+  useEffect(() => {
+    if (going === null || going === frame?.focus) return;
+    const id = CSS.escape(going);
+    const heard = mapRef.current?.querySelectorAll(
+      `[data-row="${id}"], [data-stone-button="${id}"]`,
+    );
+    const marked = [...(heard ?? [])].map((one) => one.closest(".journey-face-row, li") ?? one);
+    for (const one of marked) one.setAttribute("data-going", "");
+    return () => {
+      for (const one of marked) one.removeAttribute("data-going");
+    };
+  }, [going, frame]);
+  // The landscape of the wait stays under the map's own until that one has come in.
+  const [arrived, setArrived] = useState(frame !== null);
+  const drawn = frame !== null;
+  useEffect(() => {
+    if (!drawn) return;
+    const timer = setTimeout(() => setArrived(true), ARRIVES_MS);
+    return () => clearTimeout(timer);
+  }, [drawn]);
 
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
   // place, once that is mounted.
@@ -3763,7 +3786,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, the menu key, and I / Esc. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (modalOpen || file.owns(event.nativeEvent)) return;
+    if (covered || modalOpen || file.owns(event.nativeEvent)) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -3814,7 +3837,8 @@ export default function RiverView({
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
     const { target } = event;
-    if (modalOpen || (target !== document.body && target !== document.documentElement)) return;
+    if (covered || modalOpen) return;
+    if (target !== document.body && target !== document.documentElement) return;
     if (file.owns(event)) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
     const key = placeKey(event);
@@ -4311,7 +4335,7 @@ export default function RiverView({
               ref={mapRef}
               className="journey-map"
               aria-label={`River map, ${pathLabel(path, mapName)}`}
-              aria-busy={status === "loading"}
+              aria-busy={status === "loading" || going !== null}
               data-lantern={ambience.hot >= 0 ? "" : undefined}
               onKeyDown={onKeyDown}
               onContextMenu={openMapContextMenu}
@@ -4438,10 +4462,10 @@ export default function RiverView({
                   settings={!detached}
                 />
               )}
-              {frame === null && (status === "loading" || status === "failed") && (
+              {(frame === null ? status === "loading" || status === "failed" : !arrived) && (
                 <div className="journey-stage" data-landscape="bend">
                   <Landscape id="bend" />
-                  {status === "loading" && (
+                  {frame === null && status === "loading" && (
                     <div className="journey-skeleton">
                       <span className="sr-only">Reading the river map…</span>
                       <span className="journey-skeleton-line" aria-hidden />

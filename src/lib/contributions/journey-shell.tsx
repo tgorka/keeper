@@ -48,6 +48,7 @@ import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
 import { openCompanion } from "@/lib/stores/companion-inside";
+import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
@@ -261,6 +262,15 @@ export const phoneJourneyShell: JourneyShell = {
   conversation: undefined,
 };
 
+const TabletLeafViewer = lazy(() => import("./tablet-leaf-viewer"));
+
+/** A tablet's: one press on a page of Keeperbook leads to Keeperbook's own view over the map, to be written in. */
+export const tabletJourneyShell: JourneyShell = {
+  ...phoneJourneyShell,
+  LeafViewer: TabletLeafViewer,
+  useCovered: () => useKeeperbook(pageOverMap),
+};
+
 /** Whether this is a phone's or a tablet's build: Rust says so before the bundle runs. */
 const onPhone = () => platformStore.getState().disclosure !== null;
 
@@ -314,7 +324,9 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
   const shell = props.detached
     ? detachedJourneyShell
     : phone
-      ? phoneJourneyShell
+      ? platformStore.getState().tablet
+        ? tabletJourneyShell
+        : phoneJourneyShell
       : desktopJourneyShell;
   return (
     <>

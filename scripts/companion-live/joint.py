@@ -15,7 +15,7 @@ import sys
 import time
 
 from page import Page
-from inside import HERE, World, copied, draggable, picture, pictures, same, wait
+from inside import HERE, World, copied, draggable, picture, pictures, same, wait, went_along
 
 # A drive of the test's own on this device; its server answers nobody.
 DRIVE = "harbor"
@@ -1026,7 +1026,8 @@ def told(world):
     world.tap(world.one("[data-slot=companion-shrink]"))
     wait("the same place on the map", lambda: world.text(".place-stone-title") == "Companion")
     same(world.views(), "River", "and nowhere else")
-    world.go("Companion")
+    # Its name in the menu says how many wait.
+    world.tap(world.one("[data-slot=companion-entry]"))
     world.state("ready", threadId=shed)
     world.shown_now("back again")
 
@@ -1148,6 +1149,53 @@ def told_keys(world):
     same(world.draft(), "", "and nothing is written in it")
 
 
+def told_keys_apart(world):
+    """The same where conversations open in the separate window, while the view
+    stands inside keeper: that window comes up empty, and its page is loaded after
+    it. What is held and typed until the page is there answers nothing, and the
+    same key pressed anew does."""
+    (first, _), desktop = with_notices(world, PICNIC, GARDEN)
+    world.opened(first)
+    world.tap(world.named("Separate window"))
+    world.state("ready", place="window")
+    wait("the window", lambda: world.windows("Companion"))
+    world.close("Companion")
+    world.state("ready", place="inside")
+    wait("the window is gone", lambda: not world.windows("Companion"))
+    world.place_on_map("Companion")
+    world.start(["python3", "-c", OTHER])
+    wait("another program's window", lambda: world.windows("elsewhere"))
+    world.run("xdotool", "windowactivate", "--sync", world.windows("elsewhere")[-1])
+    front = lambda: world.run("xdotool", "getactivewindow", "getwindowname")
+    same(front(), "elsewhere", "the other program has the focus")
+
+    fence = world.conversation("Paint the fence", "QUESTION: 0", until_done=False)
+    one = desktop.shown(1, "a notice of the question")
+    world.run("xdotool", "keydown", "1")
+    desktop.press(one)
+    wait("the separate window came forward", lambda: front() == "Companion", 15, 0.02)
+    # Before its page is there.
+    world.run("xdotool", "key", "2")
+    world.run("xdotool", "key", "Return")
+    world.state("ready", threadId=fence, place="window", within=20)
+    choice = "[...document.querySelectorAll('button')].find((e) => e.innerText.includes('green'))"
+    wait("T3 asks", lambda: world.view(f"Boolean({choice})"), 20)
+    # Held on for longer than any guard: it is the same press.
+    time.sleep(2)
+    world.run("xdotool", "keyup", "1")
+    time.sleep(1)
+    said = "document.body.innerText.includes('The person said')"
+    same(world.view(f"Boolean({choice}) && !{said}"), True, "the question waits still")
+    world.shot("waits")
+    same(front(), "Companion", "the window kept the focus")
+    # So the keys would have been heard: one of them, meant for it, is.
+    world.key("1")
+    time.sleep(1)
+    if not world.view(said):
+        world.key("Return")
+    world.shows("The person said: green.", 15)
+
+
 def told_two(world):
     """An approval asked beside a question in one conversation: two notices, and
     the question's stays while it waits, the approval answered or not."""
@@ -1183,7 +1231,7 @@ OTHER = (
 
 def apart(world):
     """To a window of its own and back by the bar's button and the slot's: the
-    draft, the picture and the page go along, and the slot says where it is."""
+    draft, the picture and the conversation go along, and the slot says where it is."""
     first, _ = world.begin(PICNIC, GARDEN)
     world.opened(first)
     world.keep()
@@ -1195,7 +1243,9 @@ def apart(world):
     world.state("ready", place="window")
     window = wait("the window", lambda: world.windows("Companion"))[-1]
     assert "This conversation is in its own window" in world.slot_says(), world.slot_says()
+    went_along(world, first, "Bring the blanket")
     world.still("window")
+    world.keep()
     world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
     world.still("slot")
     world.tap(world.named("Bring it here"))
@@ -1203,8 +1253,7 @@ def apart(world):
     world.shown_now("brought back")
     same(world.windows("Companion"), [], "the window is gone")
     world.stands("back")
-    world.kept()
-    assert "Bring the blanket" in world.draft() and pictures(world), "the draft and the picture are there"
+    went_along(world, first, "Bring the blanket")
     # Closed by its own button it is keeper's again, and is one press away.
     world.tap(world.named("Separate window"))
     world.state("ready", place="window")
@@ -1214,7 +1263,7 @@ def apart(world):
     time.sleep(1)
     world.still("closed")
     print(f"  the window closed: shown {world.on_screen()}, the slot says {world.slot_says()!r}")
-    world.kept()
+    wait("the text is there", lambda: "Bring the blanket" in (world.draft() or ""), 15)
     assert window
 
 
@@ -1411,6 +1460,6 @@ def heard_away(world):
 
 
 SCENARIOS = [
-    *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart, told_keys, told_two],
+    *[ways, ways_twice, hasty, hasty_later, shrunk, covered, toasts, keys, asks, told, told_apart, told_keys, told_keys_apart, told_two],
     *[apart, server_goes, access, handed, heard_away],
 ]
