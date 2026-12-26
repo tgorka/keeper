@@ -17,6 +17,7 @@ workspace = true
 keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 dirs = { workspace = true }
+futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 # `stdio`: the companion window's process moves its two ends off its standard
 # streams (`src/companion_process/`).
@@ -40,6 +41,8 @@ url = { workspace = true }
 gtk = { version = "0.18", features = ["v3_24"] }
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
 javascriptcore-rs = { version = "1.1.2", features = ["v2_28"] }
+# The desktop's notices, whose press comes back (`src/companion_notices/`).
+zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wry = { version = "0.55.1", default-features = false, features = ["os-webview"] }
@@ -67,3 +70,5 @@ keeper-daemon = { path = "../keeper-daemon", features = ["test-support"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-testkit = { path = "../keeper-testkit" }
 tempfile = { workspace = true }
+# A paused clock for the pauses between two questions.
+tokio = { workspace = true, features = ["test-util"] }

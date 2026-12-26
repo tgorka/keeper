@@ -4580,6 +4580,7 @@ version = "0.14.4"
 dependencies = [
  "block2",
  "dirs 6.0.0",
+ "futures-util",
  "gtk",
  "javascriptcore-rs",
  "keeper-companion-api",
@@ -4604,6 +4605,7 @@ dependencies = [
  "url",
  "webkit2gtk",
  "wry",
+ "zbus",
 ]
 
 [[package]]

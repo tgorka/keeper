@@ -25,6 +25,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gtk::gdk::{self, keys::constants as key, ModifierType};
@@ -32,6 +33,7 @@ use gtk::glib::{self, clone, Propagation};
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio};
 use javascriptcore::ValueExt as _;
+use tokio::sync::watch;
 use url::Url;
 use webkit2gtk::{WebView, WebViewExt as _};
 
@@ -63,6 +65,15 @@ static LOOKED_AT: AtomicBool = AtomicBool::new(false);
 /// Whether the person may be asked something for the view's sake.
 pub(crate) fn looked_at() -> bool {
     LOOKED_AT.load(Ordering::Relaxed)
+}
+
+/// The view is before the person: on the screen, in the window that has the
+/// focus.
+static FACED: LazyLock<watch::Sender<bool>> = LazyLock::new(watch::Sender::default);
+
+/// Whether the view is before the person, now and at each change.
+pub(crate) fn faced() -> watch::Receiver<bool> {
+    FACED.subscribe()
 }
 
 /// Whether the view can be laid inside keeper's window.
@@ -340,6 +351,8 @@ impl Ground {
             .connect_map(clone!(@weak self as ground => move |_| ground.looked_at()));
         self.window
             .connect_unmap(clone!(@weak self as ground => move |_| ground.looked_at()));
+        self.window
+            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
         self.window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();
@@ -594,6 +607,14 @@ impl Ground {
                 .is_some_and(|window| window.state().contains(gdk::WindowState::ICONIFIED));
         let looked_at = !self.inside.get() || (self.shown.get() && up);
         LOOKED_AT.store(looked_at, Ordering::Relaxed);
+        let faced = if self.inside.get() {
+            self.on_screen() && up && self.window.is_active()
+        } else {
+            let own = self.own.borrow();
+            own.as_ref()
+                .is_some_and(|own| own.window.is_visible() && own.window.is_active())
+        };
+        FACED.send_if_modified(|was| std::mem::replace(was, faced) != faced);
     }
 
     /// keeper's window, or the view's own, is shown, hidden or minimised.
@@ -764,6 +785,8 @@ impl Ground {
             clone!(@weak self as ground => @default-return Propagation::Proceed,
                 move |_, event| ground.released(event, Side::View)),
         );
+        window
+            .connect_is_active_notify(clone!(@weak self as ground => move |_| ground.looked_at()));
         window.connect_window_state_event(
             clone!(@weak self as ground => @default-return Propagation::Proceed, move |_, _| {
                 ground.window_changed();

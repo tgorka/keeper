@@ -430,6 +430,10 @@ impl App {
                 event: WindowEvent::Destroyed,
                 ..
             } => return Go::End,
+            Event::WindowEvent {
+                event: WindowEvent::Focused(on),
+                ..
+            } => self.out.say(&FromWindow::Focus { on }),
             #[cfg(target_os = "linux")]
             Event::UserEvent(Told::Shut) => self.hide(),
             #[cfg(target_os = "linux")]
@@ -470,6 +474,7 @@ impl App {
             #[cfg(target_os = "linux")]
             open.view.stands(view::Stands::Hidden);
         }
+        self.out.say(&FromWindow::Focus { on: false });
         self.out.say(&FromWindow::Hidden {});
     }
 

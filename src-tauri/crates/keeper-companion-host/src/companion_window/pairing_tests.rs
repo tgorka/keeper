@@ -366,15 +366,24 @@ fn a_place_chosen_while_signing_in_waits_for_it() {
     assert!(!pairing.signs(long), "nothing is on its way");
     assert!(pairing.pre_sign(&good).is_some());
     assert!(pairing.signs(long));
-    pairing.want_after(at("/thread/t1"));
-    pairing.want_after(at("/thread/t2"));
+    assert!(pairing.wants_after(long, Some(at("/thread/t1"))));
+    assert!(pairing.wants_after(long, Some(at("/thread/t2"))));
+    assert!(pairing.wants_after(long, None), "as it was");
     let mut stands = Stands::default();
     stands.at(PAIR.to_owned(), start);
     assert_eq!(pairing.seen(&stands), Step::Nothing, "no second code");
     assert!(pairing.signs(long), "still on its way");
     stands.at("/".to_owned(), start);
     assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t2")));
-    assert!(!pairing.signs(long), "signed in");
+    assert!(
+        !pairing.wants_after(long, Some(at("/thread/t3"))),
+        "signed in"
+    );
+    assert_eq!(
+        pairing.is_at(&stands),
+        at("/thread/t2"),
+        "and nothing noted"
+    );
 
     // One that came to nothing does not hold the page for ever.
     assert!(pairing.code(&good).is_some());

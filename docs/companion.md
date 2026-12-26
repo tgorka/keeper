@@ -73,6 +73,26 @@ separate window opens as before.
 
 What an agent asks keeper to show waits in keeper's own line while the conversation is on screen. While the keyboard is in T3 Code all keys are T3 Code's but F6, Shift+F6, F11 and Shift+F11. AltGr is never Alt.
 
+## When an agent needs you
+
+When an agent asks you a question or for approval, keeper shows one notice on this computer: "An agent needs you", with the conversation's
+title and whether it asks a question or for approval. It never says what is asked, and it has no button: **you answer in the conversation**.
+
+- **A press opens that conversation**, where your conversations opened last: in keeper's window or in the separate one. On Linux the desktop
+  has to support pressing a notice; most do. On a Mac a press brings keeper forward, and Companion in the menu shows how many need you.
+- **Once for each request**, after a restart too. More than three at once are one notice; its press shows the list.
+- **You get none** of a conversation you have before you, in the window that has the focus: keeper takes it that you saw it, also when you
+  leave it unanswered. Nor under Do Not Disturb; what still waits when that ends is told then.
+- **It goes away** on Linux once you answered, wherever you did, or opened the conversation. A Mac keeps it until you clear it.
+- With message previews off (Settings › Notifications) it does not name the conversation.
+- It is about this computer's conversations, while keeper runs, its window open or not.
+
+**To switch it off:** Settings › Companion › *Tell me when an agent needs me*. It is on by default, for this computer alone.
+
+T3 Code's page inside keeper can show no notices of its own, so nobody is told twice. If you also run **T3 Code's own app**, or its page in a
+browser, that one may tell you as well: keep one of the two. Switch keeper's off as above, or T3 Code's in its own Settings, or in your
+desktop's settings for notifications.
+
 ## You already have T3 Code
 
 Then there is nothing to install. keeper finds a T3 Code server that runs on this

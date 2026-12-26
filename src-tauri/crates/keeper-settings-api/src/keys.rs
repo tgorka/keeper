@@ -1460,6 +1460,20 @@ pub const KEYS: &[KeySpec] = &[
         summary: "The pinned companion conversation on this device (its display name, thread id, and optional linked environment id); empty means none.",
         example: "",
     },
+    // AA A4-REQ-01: the shell reads it with keeper's other notices' settings.
+    KeySpec {
+        key: "companion.tell_needs",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "whether this device tells you when an agent needs you is chosen on it, in Settings; no file can set it",
+        ),
+        shape: Shape::Flag01,
+        default: "1",
+        summary: "Whether keeper shows a notice when an agent in the companion asks you a question or for approval. It says which conversation waits, never what is asked, and nothing is shown under Do-Not-Disturb.",
+        example: "",
+    },
     // D-91 (graph-modules E05 S3): the person's switch for sharing what this
     // device uses; kept in `wire/state.db` beside `companion.enabled`, on only
     // when it is `1`, surrounding spaces ignored.

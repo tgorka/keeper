@@ -97,6 +97,9 @@ pub(crate) enum FromWindow {
     Leave { back: bool, shrink: bool },
     /// The person pressed the key for full screen in it.
     FullScreen {},
+    /// The window has the focus now, or not. Of the view in keeper's own
+    /// process keeper knows it.
+    Focus { on: bool },
     /// Open this http(s) address in the browser: the person clicked it, or
     /// said yes to it.
     External { url: String },
@@ -118,6 +121,7 @@ impl std::fmt::Debug for FromWindow {
             Self::Failed {} => "Failed",
             Self::Leave { .. } => "Leave",
             Self::FullScreen {} => "FullScreen",
+            Self::Focus { .. } => "Focus",
             Self::External { .. } => "External",
             Self::Geometry(_) => "Geometry",
             Self::Hidden {} => "Hidden",
@@ -227,6 +231,10 @@ mod tests {
                 r#"{"is":"leave","back":true,"shrink":false}"#,
             ),
             (FromWindow::FullScreen {}, r#"{"is":"full_screen"}"#),
+            (
+                FromWindow::Focus { on: true },
+                r#"{"is":"focus","on":true}"#,
+            ),
             (
                 FromWindow::External {
                     url: "https://example.com/".to_owned(),

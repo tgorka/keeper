@@ -238,7 +238,7 @@ pub(crate) async fn tried(_: &tauri::AppHandle, _: &str, _: bool) -> Result<(), 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use linked::loopback;
+pub(crate) use linked::{loopback, needs};
 // The window asks for them when its page stands on the server's sign-in page
 // (`companion_window::pairing`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -249,8 +249,8 @@ pub(crate) use linked::sign_in;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod linked {
     use keeper_companion_api::{
-        CompanionNoInput, CompanionSettingsVm, WindowInput, WindowPlaceVm, WindowSignInInput,
-        ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
+        CompanionNeedsVm, CompanionNoInput, CompanionSettingsVm, NeedsInput, WindowInput,
+        WindowPlaceVm, WindowSignInInput, ASK_FIRST, NEEDS, SETTINGS, WINDOW, WINDOW_SIGN_IN,
     };
     use serde::Serialize;
     use serde_json::Value;
@@ -296,6 +296,12 @@ mod linked {
             Err(refused) if refused.reason == ASK_FIRST => Ok(SignIn::AskFirst),
             Err(refused) => Err(refused),
         }
+    }
+
+    /// Which conversations wait for the person, once that is not what `seen`
+    /// names: for keeper's own notices (`crate::companion_needs`).
+    pub(crate) async fn needs(seen: Option<String>) -> Result<CompanionNeedsVm, CoreError> {
+        native_call(NEEDS, sent(NeedsInput { seen })).await?.read()
     }
 
     /// The loopback origin keeper speaks to the companion server on now, for

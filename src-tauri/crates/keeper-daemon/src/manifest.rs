@@ -117,6 +117,14 @@ pub static STORES: &[Store] = &[
         openers: &[],
         directory: false,
     },
+    // AA A4-REQ-01: digests of the agents' requests the person was told of.
+    Store {
+        path: "companion/told",
+        owner: Owner::Shell,
+        module: None,
+        openers: &[],
+        directory: false,
+    },
     // Story E05 S1 (D-1): keeper-core's one `Hq` — every replica, its
     // Syncular link and the device credential — is `keeperd`'s in daemon
     // mode; the embedded app builds it under `keeper.lock` otherwise.

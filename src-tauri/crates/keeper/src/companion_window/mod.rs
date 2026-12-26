@@ -119,7 +119,7 @@ pub(crate) async fn tidy(host: &impl IntoHost) {
     keeper_companion_host::companion_window::tidy(&host.to_host()).await;
 }
 
-fn op_error(error: CoreError) -> OpError {
+pub(crate) fn op_error(error: CoreError) -> OpError {
     let code = match error.code.as_str() {
         "NOT_FOUND" => ErrorCode::NotFound,
         "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
