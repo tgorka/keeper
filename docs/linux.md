@@ -148,6 +148,20 @@ changes with every lockfile bump, and the Rust build pulls a vendored Swift
 bridge path that only matters on macOS — the cost buys nothing the tarball's
 reproducible inputs (commit, `bun.lock`, `Cargo.lock`, toolchain) do not.
 
+### Test desktop startup and the data directory
+
+The Linux shell CI job runs the real programs in temporary homes under Xvfb.
+The headless suite marks these window tests ignored. Selecting them requires
+`KEEPER_SHELL_E2E=1` and a debug build beside keeperd. Install Xvfb and xauth
+with the build dependencies, then run these commands from the checkout.
+
+```sh
+cd src-tauri
+cargo build -p keeper -p keeperd
+KEEPER_SHELL_E2E=1 GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+  xvfb-run -a cargo nextest run -p keeperd --test shell_e2e --run-ignored only
+```
+
 ## Releasing
 
 The release workflow's `linux-app` job builds the tarball on the tag and

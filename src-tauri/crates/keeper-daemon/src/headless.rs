@@ -1818,11 +1818,21 @@ fn stopping() -> OpError {
 /// The stores the manifest gives `keeperd`.
 #[must_use]
 pub fn owned_stores() -> Vec<&'static str> {
-    STORES
+    // Keep the diagnostic concise. domain_stores adds the actual held
+    // paths, so list their common root once instead of every pattern.
+    let mut stores: Vec<_> = STORES
         .iter()
         .filter(|store| store.owner == Owner::Daemon)
-        .map(|store| store.path)
-        .collect()
+        .map(|store| {
+            if store.path.starts_with("hq/") {
+                "hq"
+            } else {
+                store.path
+            }
+        })
+        .collect();
+    stores.dedup();
+    stores
 }
 
 #[cfg(test)]
