@@ -133,6 +133,11 @@
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--journey-ink) 45%, transparent);
 }
 
+.journey-corner button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .journey-topline > * {
   pointer-events: auto;
 }
