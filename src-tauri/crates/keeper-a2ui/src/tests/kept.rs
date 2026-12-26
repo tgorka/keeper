@@ -2280,3 +2280,739 @@ fn kept_changed_timestamps_are_pruned_for_gone_and_expired_panels() {
         "expired panel1 timestamp was pruned when panel2 recorded its own"
     );
 }
+
+/// H1: for raw-stored kept states (`raw = 1`), deleting the snapshot row,
+/// deleting the final delta, swapping/corrupting a blob, or clearing
+/// `raw_digest` flags `state_lost = true` so `state_check` returns
+/// `drawable: false` and `surface_restore` refuses without modifying the live
+/// panel or consuming the kept ID.
+#[test]
+fn raw_kept_missing_snapshot_missing_delta_and_tampered_blob_are_refused_without_loss() {
+    // (a) Deeply nested raw Undo backup with its snapshot row deleted from `kept_blob`.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "baseline"}));
+        let earlier = export(&store, "orders");
+        let nested =
+            |depth: usize, inside: Value| (0..depth).fold(inside, |inside, _| json!([inside]));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/deep", nested(60, json!("mid"))),
+            )
+            .expect("patch 1");
+        let deep_path = format!("/state/deep{}", "/0".repeat(60));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, &deep_path, nested(80, json!("bottom"))),
+            )
+            .expect("patch 2");
+        let undo_id = restore_text(&store, &earlier, Some("orders"))
+            .expect("restore here")
+            .undo
+            .expect("undo id");
+        assert!(kept(&store)[0].raw, "deeply nested undo is stored raw");
+        let live_before = store
+            .state_snapshot(Caller::Person, surface("orders", None))
+            .expect("live");
+
+        // Delete the snapshot blob from `kept_blob`.
+        db(dir.path())
+            .execute("DELETE FROM kept_blob", [])
+            .expect("delete snapshot blob");
+
+        let checked = check(&store, &undo_id);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "missing raw snapshot must fail state_check"
+        );
+        assert!(checked.saved.is_none());
+        assert!(checked
+            .parts
+            .expect("parts")
+            .lost
+            .contains(&SavedPart::State));
+
+        assert_eq!(
+            why_not(restore(&store, &undo_id, Some("orders"))),
+            Some(reason::SAVED_DAMAGED)
+        );
+        assert_eq!(
+            why_not(restore(&store, &undo_id, None)),
+            Some(reason::SAVED_DAMAGED)
+        );
+        let live_after = store
+            .state_snapshot(Caller::Person, surface("orders", None))
+            .expect("still live");
+        assert_eq!(live_after.state, live_before.state);
+        assert_eq!(live_after.revision, live_before.revision);
+        assert_eq!(count(dir.path(), "kept"), 1, "undo id must not be consumed");
+    }
+
+    // (b) Raw kept state (`KeptContent::Held`) with its final delta deleted from `kept_blob`.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "v1"}));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/title", json!("v2")),
+            )
+            .expect("delta 1");
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/title", json!("v3")),
+            )
+            .expect("delta 2");
+        drop(store);
+
+        // Make only the title non-UTF-8 so `Store::open` keeps it raw (`Held`)
+        // with snapshot + 2 deltas; before tampering it checks drawable with "v3".
+        db(dir.path())
+            .execute(
+                "UPDATE surface SET title = CAST(x'ff' AS TEXT) WHERE surface_id = 'orders'",
+                [],
+            )
+            .expect("corrupt title");
+        let store = open(dir.path(), &clock);
+        let list = kept(&store);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].raw);
+        let kept_id = list[0].kept_id.clone();
+        assert_eq!(kept_state(&store, &kept_id)["title"], "v3");
+        assert_eq!(count(dir.path(), "kept_blob"), 3, "snapshot + 2 deltas");
+
+        // Delete the final delta (`seq = 2`).
+        db(dir.path())
+            .execute("DELETE FROM kept_blob WHERE seq = 2", [])
+            .expect("delete final delta");
+
+        let checked = check(&store, &kept_id);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "missing final delta must be flagged state_lost"
+        );
+        assert!(checked.saved.is_none());
+        assert!(checked
+            .parts
+            .expect("parts")
+            .lost
+            .contains(&SavedPart::State));
+        assert_eq!(
+            why_not(restore(&store, &kept_id, None)),
+            Some(reason::SAVED_DAMAGED)
+        );
+        assert_eq!(count(dir.path(), "kept"), 1, "kept_id must not be consumed");
+    }
+
+    // (c) Raw kept state with a corrupted/swapped blob or missing `raw_digest`.
+    for (label, sql) in [
+        (
+            "swapped with another valid Loro snapshot",
+            format!(
+                "UPDATE kept_blob SET bytes = x'{}' WHERE seq = 0",
+                hex::encode(snapshot_of(json!({"title": "attacker"})))
+            ),
+        ),
+        (
+            "truncated blob bytes",
+            "UPDATE kept_blob SET bytes = substr(bytes, 1, 8) WHERE seq = 0".to_owned(),
+        ),
+        (
+            "missing raw_digest",
+            "UPDATE kept_content SET raw_digest = NULL".to_owned(),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "baseline"}));
+        let earlier = export(&store, "orders");
+        let nested =
+            |depth: usize, inside: Value| (0..depth).fold(inside, |inside, _| json!([inside]));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/deep", nested(60, json!("mid"))),
+            )
+            .expect("patch 1");
+        let deep_path = format!("/state/deep{}", "/0".repeat(60));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, &deep_path, nested(80, json!("bottom"))),
+            )
+            .expect("patch 2");
+        let undo_id = restore_text(&store, &earlier, Some("orders"))
+            .expect("restore here")
+            .undo
+            .expect("undo id");
+        let live_before = store
+            .state_snapshot(Caller::Person, surface("orders", None))
+            .expect("live");
+
+        db(dir.path()).execute(&sql, []).expect(label);
+
+        let checked = check(&store, &undo_id);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "{label}: state_check must reject"
+        );
+        assert!(checked.saved.is_none(), "{label}");
+        assert_eq!(
+            why_not(restore(&store, &undo_id, Some("orders"))),
+            Some(reason::SAVED_DAMAGED),
+            "{label}: restore here must refuse"
+        );
+        let live_after = store
+            .state_snapshot(Caller::Person, surface("orders", None))
+            .expect("live");
+        assert_eq!(live_after.state, live_before.state, "{label}");
+        assert_eq!(live_after.revision, live_before.revision, "{label}");
+        assert_eq!(count(dir.path(), "kept"), 1, "{label}: kept_id preserved");
+    }
+}
+
+/// H2 (kept path): out-of-range raw integer literals (`-9223372036854775809`,
+/// `18446744073709551617`) inside `kept_content.state` are rejected by both
+/// `state_check` and `surface_restore` before `serde_json` rounds them.
+#[test]
+fn kept_json_state_with_integers_outside_i64_is_refused() {
+    for raw_state in [
+        r#"{"big":-9223372036854775809}"#,
+        r#"{"big":18446744073709551617}"#,
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "ok"}));
+        dismiss(&store, "orders");
+        let kept_id = kept(&store)[0].kept_id.clone();
+
+        db(dir.path())
+            .execute("UPDATE kept_content SET state = ?1", [raw_state])
+            .expect("inject out-of-range integer");
+
+        let checked = check(&store, &kept_id);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "{raw_state}"
+        );
+        assert_eq!(
+            why_not(restore(&store, &kept_id, None)),
+            Some(reason::SAVED_DAMAGED),
+            "{raw_state}"
+        );
+        assert_eq!(count(dir.path(), "kept"), 1, "{raw_state}");
+    }
+}
+
+/// M1: after a concurrent SQLite reader closes, follow-up `state_get`,
+/// `state_export`, and a repeat `kept_remove` of the already-removed ID all
+/// retry deferred erasure, clear `kept_wipe_owed`, and remove all plaintext
+/// bytes from `a2ui.db`, `-wal`, and `-shm`.
+#[test]
+fn deferred_erasure_completes_on_state_get_state_export_and_repeat_kept_remove() {
+    const MARKER: &str = "ASTRA-M1-DEFERRED-ERASE-4421";
+    let owed = |dir: &Path| -> bool {
+        db(dir)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("meta")
+    };
+
+    for follow_up in ["state_get", "state_export", "repeat_kept_remove"] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "live_other", json!({"title": "unrelated"}));
+        let token = draw(&store, "orders", json!({"title": "secret"}));
+        let many: Vec<String> = (0..300).map(|n| format!("{MARKER}-{n}")).collect();
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/many", json!(many)),
+            )
+            .expect("patched");
+        dismiss(&store, "orders");
+        store
+            .surface_delete(Caller::Agent, surface("orders", Some(&token)))
+            .expect("deleted");
+        let kept_id = kept(&store)[0].kept_id.clone();
+        assert_ne!(on_disk_all(dir.path(), MARKER), [false; 3], "{follow_up}");
+
+        let reader = db(dir.path());
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM surface;")
+            .expect("reader snapshot");
+
+        let out = store
+            .kept_remove(&KeptRemoveInput {
+                kept_id: Some(kept_id.clone()),
+                ..KeptRemoveInput::default()
+            })
+            .expect("removed");
+        assert!(out.erasure_pending, "{follow_up}");
+        assert!(owed(dir.path()), "{follow_up}");
+
+        drop(reader);
+
+        match follow_up {
+            "state_get" => {
+                let got = store
+                    .state_get(
+                        Caller::Person,
+                        StateGetInput {
+                            surface_id: "live_other".to_owned(),
+                            owner_token: None,
+                            path: None,
+                        },
+                    )
+                    .expect("state_get");
+                assert_eq!(got.value, json!({"title": "unrelated"}));
+            }
+            "state_export" => {
+                let exported = store
+                    .state_export(Caller::Person, surface("live_other", None).into())
+                    .expect("state_export");
+                assert!(exported.text.contains("unrelated"));
+            }
+            "repeat_kept_remove" => {
+                let err = store
+                    .kept_remove(&KeptRemoveInput {
+                        kept_id: Some(kept_id),
+                        ..KeptRemoveInput::default()
+                    })
+                    .expect_err("already removed");
+                assert_eq!(err.reason(), Some(reason::UNKNOWN_KEPT));
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            !owed(dir.path()),
+            "{follow_up}: durable wipe marker must clear"
+        );
+        assert_eq!(
+            on_disk_all(dir.path(), MARKER),
+            [false; 3],
+            "{follow_up}: zero plaintext bytes on disk"
+        );
+    }
+}
+
+/// M2 (store-level): a dismissed kept row with missing `kept_content` claiming
+/// 32 MiB never evicts a freshly deleted valid agent panel.
+#[test]
+fn missing_content_dismissed_row_does_not_evict_fresh_agent_deletion() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    draw(&store, "ghost", json!({"title": "gone"}));
+    dismiss(&store, "ghost");
+    let ghost_id = kept(&store)[0].kept_id.clone();
+
+    // Remove the `kept_content` row and inflate claimed `bytes` to 32 MiB.
+    db(dir.path())
+        .execute_batch(&format!(
+            "DELETE FROM kept_content; \
+             UPDATE kept SET bytes = {} WHERE kept_id = '{ghost_id}';",
+            LIMITS.kept_max_bytes
+        ))
+        .expect("corrupt dismissed row");
+
+    let token = draw(&store, "fresh", json!({"title": "must survive"}));
+    store
+        .surface_delete(Caller::Agent, surface("fresh", Some(&token)))
+        .expect("deleted");
+
+    let list = kept(&store);
+    let fresh = list
+        .iter()
+        .find(|row| row.surface_id == "fresh")
+        .expect("fresh agent deletion must survive");
+    assert_eq!(fresh.why, KeptWhy::Deleted);
+    assert_eq!(
+        kept_state(&store, &fresh.kept_id),
+        json!({"title": "must survive"})
+    );
+}
+
+/// M3 (store-level): orphaned `kept_content` and `kept_blob` rows at `seq = 1`
+/// and `seq = 10` do not block the next unrelated dismissal.
+#[test]
+fn orphaned_kept_sequences_do_not_block_unrelated_dismissal() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = open(dir.path(), &clock);
+    draw(&store, "orders", json!({"title": "keep me"}));
+
+    db(dir.path())
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO kept_content (seq, definition, state) VALUES (1, '{}', '{}'); \
+             INSERT INTO kept_content (seq, definition, state) VALUES (10, '{}', '{}'); \
+             INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (1, 0, x'0102'); \
+             INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (10, 0, x'0304');",
+        )
+        .expect("insert orphans");
+
+    dismiss(&store, "orders");
+    let list = kept(&store);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].surface_id, "orders");
+    assert_eq!(
+        kept_state(&store, &list[0].kept_id),
+        json!({"title": "keep me"})
+    );
+}
+
+/// M4: damaged metadata rows (such as negative `bytes`) stay removable by
+/// `kept_id` and by `panel_id`, and group removal reports the exact number of
+/// rows actually deleted by SQLite.
+#[test]
+fn damaged_metadata_rows_remain_removable_with_accurate_counts() {
+    const SECRET: &str = "ASTRA-M4-NEGATIVE-BYTES-7731";
+
+    // (a) Removing a single negative-`bytes` row by `kept_id`.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path(), &ManualClock::at(T0));
+        draw(&store, "orders", json!({"secret": SECRET}));
+        dismiss(&store, "orders");
+        let kept_id = kept(&store)[0].kept_id.clone();
+
+        db(dir.path())
+            .execute("UPDATE kept SET bytes = -5 WHERE kept_id = ?1", [&kept_id])
+            .expect("negative bytes");
+        assert!(
+            kept(&store).is_empty(),
+            "damaged metadata hides row from list"
+        );
+
+        let out = store
+            .kept_remove(&KeptRemoveInput {
+                kept_id: Some(kept_id),
+                ..KeptRemoveInput::default()
+            })
+            .expect("removable by kept_id");
+        assert_eq!(out.removed, 1);
+        assert_eq!(count(dir.path(), "kept"), 0);
+        assert_eq!(on_disk_all(dir.path(), SECRET), [false; 3]);
+    }
+
+    // (b) Removing a single negative-`bytes` row by `panel_id`.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path(), &ManualClock::at(T0));
+        draw(&store, "orders", json!({"secret": SECRET}));
+        dismiss(&store, "orders");
+        let panel_id = kept(&store)[0].panel_id.clone();
+
+        db(dir.path())
+            .execute(
+                "UPDATE kept SET bytes = -1 WHERE panel_id = ?1",
+                [&panel_id],
+            )
+            .expect("negative bytes");
+
+        let out = store
+            .kept_remove(&KeptRemoveInput {
+                panel_id: Some(panel_id),
+                ..KeptRemoveInput::default()
+            })
+            .expect("removable by panel_id");
+        assert_eq!(out.removed, 1);
+        assert_eq!(count(dir.path(), "kept"), 0);
+        assert_eq!(on_disk_all(dir.path(), SECRET), [false; 3]);
+    }
+
+    // (c) Removing a panel with 1 healthy row + 1 negative-`bytes` row deletes
+    //     both and reports `removed: 2`.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = open(dir.path(), &ManualClock::at(T0));
+        draw(&store, "orders", json!({"n": 1}));
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state", json!({"n": 2})),
+            )
+            .expect("replace 1");
+        dismiss(&store, "orders");
+        let list = kept(&store);
+        assert_eq!(list.len(), 2);
+        let panel_id = list[0].panel_id.clone();
+        let damaged_id = list[1].kept_id.clone();
+
+        db(dir.path())
+            .execute(
+                "UPDATE kept SET bytes = -99 WHERE kept_id = ?1",
+                [&damaged_id],
+            )
+            .expect("negative bytes on one row");
+        assert_eq!(kept(&store).len(), 1, "only healthy row is listed");
+
+        let out = store
+            .kept_remove(&KeptRemoveInput {
+                panel_id: Some(panel_id),
+                ..KeptRemoveInput::default()
+            })
+            .expect("group removal deletes both");
+        assert_eq!(out.removed, 2, "must report exact transactional row count");
+        assert_eq!(count(dir.path(), "kept"), 0);
+    }
+}
+
+/// Build `keeper:graph/v1` components whose stored definition (with recorded
+/// `catalog_digest` and without `slot`) is exactly `bytes` long.
+fn graph_components_filling(bytes: usize) -> Vec<Map<String, Value>> {
+    let graph_id = keeper_a2ui_api::GRAPH_CATALOG_ID;
+    let digest = keeper_a2ui_api::Catalog::graph_v1()
+        .expect("graph catalog")
+        .digest;
+    let stored_len = |comps: &[Map<String, Value>]| {
+        json!({
+            "catalog_id": graph_id,
+            "components": comps,
+            "catalog_digest": digest,
+        })
+        .to_string()
+        .len()
+    };
+    let text = |n: usize, length: usize| {
+        object(json!({"id": format!("t{n}"), "component": "Text", "text": "y".repeat(length)}))
+    };
+    let mut components = vec![object(
+        json!({"id": "root", "component": "Column", "children": []}),
+    )];
+    components.extend((0..7).map(|n| text(n, 8_000)));
+    components.push(text(7, 0));
+    let left = bytes - stored_len(&components);
+    components.pop();
+    components.push(text(7, left.min(8_000)));
+    if left > 8_000 {
+        components.push(text(8, 0));
+        let left = bytes - stored_len(&components);
+        components.pop();
+        components.push(text(8, left));
+    }
+    assert_eq!(stored_len(&components), bytes);
+    components
+}
+
+/// M5: an exactly 65,536-byte `keeper:graph/v1` definition checks as
+/// `drawable: true` (for `Restore beside`) while omitting the slotted `finder`
+/// live panel from `here`, because reinstating `slot` would push its stored
+/// definition past `a2uiBatchMaxBytes`.
+#[test]
+fn state_check_omits_slotted_here_destination_when_reinstating_slot_exceeds_batch_bytes() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    store
+        .surface_upsert_declared(
+            Caller::Agent,
+            graph_upsert("finder", Some(FINDER_SLOT)),
+            &[FINDER_SLOT],
+        )
+        .expect("drawn slotted finder");
+
+    let bound = usize::try_from(LIMITS.batch_max_bytes).expect("bound");
+    let exact_components = graph_components_filling(bound);
+    let mut file = object(serde_json::from_str(&export(&store, "finder")).expect("export JSON"));
+    file.insert("components".to_owned(), json!(exact_components));
+    file.remove("slot");
+    file.remove("digest");
+    let text = Value::Object(file).to_string();
+
+    let checked = store
+        .state_check_declared(
+            &StateCheckInput {
+                text: Some(text.clone()),
+                kept_id: None,
+            },
+            &[FINDER_SLOT],
+        )
+        .expect("state_check");
+    assert!(checked.drawable, "file itself is drawable beside");
+    assert!(
+        checked.here.is_empty(),
+        "slotted finder must be excluded from here: {:?}",
+        checked.here
+    );
+
+    let refused = store
+        .surface_restore_declared(
+            &SurfaceRestoreInput {
+                text: Some(text.clone()),
+                kept_id: None,
+                here: Some("finder".to_owned()),
+            },
+            &[FINDER_SLOT],
+        )
+        .expect_err("restore here into slotted finder must refuse");
+    assert_eq!(refused.reason(), Some(reason::BATCH_BYTES));
+
+    // `Restore beside` drops the slot and succeeds; the resulting unslotted
+    // copy IS eligible for `here`.
+    let beside = store
+        .surface_restore_declared(
+            &SurfaceRestoreInput {
+                text: Some(text.clone()),
+                kept_id: None,
+                here: None,
+            },
+            &[FINDER_SLOT],
+        )
+        .expect("restore beside succeeds");
+    let checked_after = store
+        .state_check_declared(
+            &StateCheckInput {
+                text: Some(text.clone()),
+                kept_id: None,
+            },
+            &[FINDER_SLOT],
+        )
+        .expect("state_check");
+    assert_eq!(
+        checked_after.here,
+        vec![beside.surface_id.clone()],
+        "unslotted copy is eligible while slotted finder stays excluded"
+    );
+    store
+        .surface_restore_declared(
+            &SurfaceRestoreInput {
+                text: Some(text),
+                kept_id: None,
+                here: Some(beside.surface_id),
+            },
+            &[FINDER_SLOT],
+        )
+        .expect("restore here onto unslotted copy succeeds");
+}
+
+/// LOW 1: `restore_here` and `state_check` verify 2-step counter headroom
+/// (restore + immediate Undo) for both `definition_rev` and `epoch` within
+/// `MAX_SAFE`. At 1 step left (`definition_rev = 9007199254740990` or
+/// `epoch = 9007199252643840`), `state_check` omits the destination from `here`
+/// and `restore_here` refuses without modifying the panel or returning a broken
+/// Undo ID; at 2 steps left, `restore_here` succeeds and its immediate Undo
+/// succeeds cleanly.
+#[test]
+fn restore_here_checks_counter_headroom_for_restore_and_immediate_undo() {
+    const DEF_REV_ONE_LEFT: i64 = 9_007_199_254_740_990;
+    const DEF_REV_TWO_LEFT: i64 = 9_007_199_254_740_989;
+    const EPOCH_ONE_LEFT: i64 = 9_007_199_252_643_840;
+    const EPOCH_TWO_LEFT: i64 = 9_007_199_251_595_264;
+
+    // 1 step left: neither counter can support restore + immediate Undo.
+    for (label, sql) in [
+        (
+            "definition_rev near MAX_SAFE",
+            format!("UPDATE surface SET definition_rev = {DEF_REV_ONE_LEFT} WHERE surface_id = 'orders'"),
+        ),
+        (
+            "epoch near MAX_SAFE",
+            format!("UPDATE surface SET epoch = {EPOCH_ONE_LEFT} WHERE surface_id = 'orders'"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "saved"}));
+        let saved_text = export(&store, "orders");
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/title", json!("live_now")),
+            )
+            .expect("patched");
+        drop(store);
+
+        db(dir.path()).execute(&sql, []).expect(label);
+        let store = open(dir.path(), &clock);
+
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: Some(saved_text.clone()),
+                kept_id: None,
+            })
+            .expect("state_check");
+        assert!(checked.drawable, "{label}: still drawable beside");
+        assert!(
+            checked.here.is_empty(),
+            "{label}: must omit exhausted destination from here"
+        );
+
+        let refused = restore_text(&store, &saved_text, Some("orders"))
+            .expect_err("must refuse when no headroom for immediate undo");
+        assert_eq!(refused.code(), Code::Internal, "{label}");
+        assert_eq!(state(&store, "orders"), json!({"title": "live_now"}), "{label}");
+        assert!(kept(&store).is_empty(), "{label}: no broken undo stored");
+
+        // Restore beside still works cleanly.
+        let beside = restore_text(&store, &saved_text, None).expect("beside works");
+        assert_eq!(state(&store, &beside.surface_id), json!({"title": "saved"}));
+    }
+
+    // 2 steps left: restore_here succeeds AND immediate Undo succeeds cleanly!
+    for (label, sql) in [
+        (
+            "definition_rev two steps left",
+            format!("UPDATE surface SET definition_rev = {DEF_REV_TWO_LEFT} WHERE surface_id = 'orders'"),
+        ),
+        (
+            "epoch two steps left",
+            format!("UPDATE surface SET epoch = {EPOCH_TWO_LEFT} WHERE surface_id = 'orders'"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "saved"}));
+        let saved_text = export(&store, "orders");
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/title", json!("live_now")),
+            )
+            .expect("patched");
+        drop(store);
+
+        db(dir.path()).execute(&sql, []).expect(label);
+        let store = open(dir.path(), &clock);
+
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: Some(saved_text.clone()),
+                kept_id: None,
+            })
+            .expect("state_check");
+        assert_eq!(checked.here, vec!["orders".to_owned()], "{label}");
+
+        let restored = restore_text(&store, &saved_text, Some("orders")).expect("restore succeeds");
+        assert_eq!(state(&store, "orders"), json!({"title": "saved"}), "{label}");
+        let undo_id = restored.undo.expect("undo id returned");
+
+        // Immediate Undo must be offered in `here` and succeed cleanly.
+        let undo_checked = check(&store, &undo_id);
+        assert!(undo_checked.drawable, "{label}");
+        assert_eq!(undo_checked.here, vec!["orders".to_owned()], "{label}");
+        let undone = restore(&store, &undo_id, Some("orders")).expect("immediate undo succeeds");
+        assert_eq!(state(&store, "orders"), json!({"title": "live_now"}), "{label}");
+        assert_eq!(undone.undo, None, "{label}: at ceiling, no broken redo offered");
+    }
+}

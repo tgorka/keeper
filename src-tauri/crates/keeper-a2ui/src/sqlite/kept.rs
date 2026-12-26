@@ -13,6 +13,7 @@ use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{KeptContent, KeptRow, KeptState, KeptWhole, PortError, LIMITS};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use sha2::{Digest, Sha256};
 
 use super::{from_sql, storage, to_sql};
 
@@ -291,6 +292,89 @@ fn text_column(row: &Row<'_>, column: usize) -> TextColumn {
     }
 }
 
+fn opt_int(row: &Row<'_>, column: usize) -> Option<i64> {
+    match row.get_ref(column) {
+        Ok(ValueRef::Integer(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn opt_blob(row: &Row<'_>, column: usize) -> Option<Vec<u8>> {
+    match row.get_ref(column) {
+        Ok(ValueRef::Blob(bytes)) => Some(bytes.to_vec()),
+        _ => None,
+    }
+}
+
+/// Recorded raw-blob inventory and digest for a `raw = 1` kept row.
+struct RawIntegrity {
+    has_snapshot: Option<i64>,
+    delta_count: Option<i64>,
+    digest: Option<Vec<u8>>,
+}
+
+/// SHA-256 over the ordered `(kind, ordinal, length, bytes)` sequence of a
+/// raw-stored kept state (`kind = 0` for snapshot at `seq == 0`, `1` for
+/// deltas at `seq > 0`).
+fn raw_blob_digest(blobs: &[(i64, &[u8])]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let count = u64::try_from(blobs.len()).unwrap_or(u64::MAX);
+    hasher.update(count.to_le_bytes());
+    for &(seq, bytes) in blobs {
+        let kind = u8::from(seq != 0);
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        hasher.update([kind]);
+        hasher.update(seq.to_le_bytes());
+        hasher.update(len.to_le_bytes());
+        hasher.update(bytes);
+    }
+    hasher.finalize().into()
+}
+
+/// Verify that `blobs` is non-empty, matches the recorded snapshot presence and
+/// contiguous `1..=delta_count` delta ordinals, and matches the recorded
+/// SHA-256 `raw_digest`.
+fn raw_blobs_intact(integrity: &RawIntegrity, blobs: &[(i64, Vec<u8>)]) -> bool {
+    if blobs.is_empty() {
+        return false;
+    }
+    let Some(expected_snapshot) = integrity.has_snapshot.filter(|&v| v == 0 || v == 1) else {
+        return false;
+    };
+    let Some(expected_deltas) = integrity.delta_count.and_then(|v| usize::try_from(v).ok()) else {
+        return false;
+    };
+    let Some(expected_digest) = integrity.digest.as_deref().filter(|d| d.len() == 32) else {
+        return false;
+    };
+    let expected_has_snapshot = expected_snapshot == 1;
+    let expected_total = usize::from(expected_has_snapshot).saturating_add(expected_deltas);
+    if blobs.len() != expected_total {
+        return false;
+    }
+    let mut index = 0usize;
+    if expected_has_snapshot {
+        if blobs.get(index).is_none_or(|(seq, _)| *seq != 0) {
+            return false;
+        }
+        index += 1;
+    }
+    for ordinal in 1..=expected_deltas {
+        let Ok(expected_seq) = i64::try_from(ordinal) else {
+            return false;
+        };
+        if blobs.get(index).is_none_or(|(seq, _)| *seq != expected_seq) {
+            return false;
+        }
+        index += 1;
+    }
+    let slices: Vec<(i64, &[u8])> = blobs
+        .iter()
+        .map(|(seq, bytes)| (*seq, bytes.as_slice()))
+        .collect();
+    raw_blob_digest(&slices).as_slice() == expected_digest
+}
+
 /// A kept state's row at `now`; `None` where a column of it is not what it should
 /// be, and for a word of a why this keeper does not know.
 fn kept_row(row: &Row<'_>, seen: Seen, now: u64) -> Option<KeptRow> {
@@ -364,28 +448,41 @@ pub(super) fn whole(
     };
     let content = conn
         .query_row(
-            "SELECT definition, state FROM kept_content WHERE seq = ?1",
+            "SELECT definition, state, raw_has_snapshot, raw_delta_count, raw_digest \
+             FROM kept_content WHERE seq = ?1",
             [seq],
-            |row| Ok((text_column(row, 0), text_column(row, 1))),
+            |row| {
+                Ok((
+                    text_column(row, 0),
+                    text_column(row, 1),
+                    RawIntegrity {
+                        has_snapshot: opt_int(row, 2),
+                        delta_count: opt_int(row, 3),
+                        digest: opt_blob(row, 4),
+                    },
+                ))
+            },
         )
         .optional()
         .map_err(storage)?;
-    let mut blobs = Vec::new();
+    let mut raw_blobs = Vec::new();
     let mut blob_lost = false;
     {
         let mut stmt = conn
-            .prepare("SELECT bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
+            .prepare("SELECT seq, bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
             .map_err(storage)?;
         let mut rows = stmt.query([seq]).map_err(storage)?;
         while let Some(blob_row) = rows.next().map_err(storage)? {
-            match blob_row.get_ref(0) {
-                Ok(ValueRef::Blob(bytes)) => blobs.push(bytes.to_owned()),
+            match (blob_row.get_ref(0), blob_row.get_ref(1)) {
+                (Ok(ValueRef::Integer(blob_seq)), Ok(ValueRef::Blob(bytes))) => {
+                    raw_blobs.push((blob_seq, bytes.to_owned()));
+                }
                 _ => blob_lost = true,
             }
         }
     }
     let (definition, state, mut state_lost) = match content {
-        Some((definition, state)) => {
+        Some((definition, state, integrity)) => {
             let definition = match definition {
                 TextColumn::Text(text) => Some(text),
                 TextColumn::Null | TextColumn::Unreadable => None,
@@ -393,14 +490,15 @@ pub(super) fn whole(
             let (state, state_lost) = match (row.raw, state) {
                 (false, TextColumn::Text(text)) => (Some(text), false),
                 (false, TextColumn::Null | TextColumn::Unreadable) => (None, true),
-                (true, TextColumn::Null) => (None, false),
+                (true, TextColumn::Null) => (None, !raw_blobs_intact(&integrity, &raw_blobs)),
                 (true, TextColumn::Text(_) | TextColumn::Unreadable) => (None, true),
             };
             (definition, state, state_lost)
         }
-        None => (None, None, !row.raw || blobs.is_empty()),
+        None => (None, None, true),
     };
     state_lost |= blob_lost;
+    let blobs = raw_blobs.into_iter().map(|(_, bytes)| bytes).collect();
     Ok(Some(KeptWhole {
         title_lost: titled && row.title.is_none(),
         state_lost,
@@ -447,16 +545,57 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             "a panel's last state of {bytes} bytes is larger than a2uiKeptMaxBytes"
         )));
     }
-    let (title, json) = match &state.content {
-        KeptContent::Json { title, state, .. } => (title.as_deref(), Some(state)),
-        KeptContent::Blob { title, .. } => (title.as_deref(), None),
-        KeptContent::Held => (None, None),
+    let (title, is_raw) = match &state.content {
+        KeptContent::Json { title, .. } => (title.as_deref(), false),
+        KeptContent::Blob { title, .. } => (title.as_deref(), true),
+        KeptContent::Held => (None, true),
     };
+    // Remove orphaned child rows left by any prior inconsistent edit and pick
+    // the next `seq` above every table so an unrelated save never fails with
+    // `UNIQUE constraint failed`.
+    let orphaned_content = tx
+        .execute(
+            "DELETE FROM kept_content \
+             WHERE NOT EXISTS (SELECT 1 FROM kept WHERE kept.seq = kept_content.seq)",
+            [],
+        )
+        .map_err(storage)?;
+    let orphaned_blobs = tx
+        .execute(
+            "DELETE FROM kept_blob \
+             WHERE NOT EXISTS (SELECT 1 FROM kept WHERE kept.seq = kept_blob.kept_seq)",
+            [],
+        )
+        .map_err(storage)?;
+    if orphaned_content > 0 || orphaned_blobs > 0 {
+        owe_a_wipe(tx, BY_A_BOUND)?;
+    }
+    let max_seq: i64 = tx
+        .query_row(
+            "SELECT MAX(seq) FROM (\
+                 SELECT COALESCE(MAX(CASE WHEN typeof(seq) = 'integer' THEN seq END), 0) AS seq \
+                 FROM kept \
+                 UNION ALL \
+                 SELECT COALESCE(MAX(CASE WHEN typeof(seq) = 'integer' THEN seq END), 0) AS seq \
+                 FROM kept_content \
+                 UNION ALL \
+                 SELECT COALESCE(MAX(CASE WHEN typeof(kept_seq) = 'integer' THEN kept_seq END), 0) \
+                 AS seq FROM kept_blob\
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    let seq = max_seq
+        .max(0)
+        .checked_add(1)
+        .ok_or_else(|| PortError::Storage("the kept sequence counter is exhausted".to_owned()))?;
     tx.execute(
-        "INSERT INTO kept (kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+        "INSERT INTO kept (seq, kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
          counted_from_ms, wire_authored, bytes, raw, title) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
+            seq,
             state.kept_id,
             state.panel_id,
             id,
@@ -466,49 +605,102 @@ pub(super) fn keep(tx: &Transaction<'_>, state: &KeptState) -> Result<(), PortEr
             to_sql(counted_from),
             i64::from(state.wire_authored),
             to_sql(bytes),
-            i64::from(json.is_none()),
+            i64::from(is_raw),
             title,
         ],
     )
     .map_err(storage)?;
-    let seq = tx.last_insert_rowid();
     match &state.content {
-        KeptContent::Json { definition, .. } | KeptContent::Blob { definition, .. } => tx.execute(
-            "INSERT INTO kept_content (seq, definition, state) VALUES (?1, ?2, ?3)",
-            params![seq, definition, json],
-        ),
-        // Copied inside the database: no byte of it is read, for something of
-        // it cannot be.
-        KeptContent::Held => tx
-            .execute(
+        KeptContent::Json {
+            definition, state, ..
+        } => {
+            tx.execute(
+                "INSERT INTO kept_content (seq, definition, state) VALUES (?1, ?2, ?3)",
+                params![seq, definition, state],
+            )
+            .map_err(storage)?;
+        }
+        KeptContent::Blob {
+            definition,
+            snapshot,
+            ..
+        } => {
+            let digest = raw_blob_digest(&[(0, snapshot.as_slice())]);
+            tx.execute(
+                "INSERT INTO kept_content \
+                 (seq, definition, state, raw_has_snapshot, raw_delta_count, raw_digest) \
+                 VALUES (?1, ?2, NULL, 1, 0, ?3)",
+                params![seq, definition, digest.as_slice()],
+            )
+            .map_err(storage)?;
+            tx.execute(
+                "INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (?1, 0, ?2)",
+                params![seq, snapshot],
+            )
+            .map_err(storage)?;
+        }
+        // Copied inside the database: no text byte of it is decoded, for
+        // something of it may not be UTF-8. Deltas are numbered contiguously
+        // from 1 after any snapshot at 0, and their inventory + SHA-256 digest
+        // are recorded on `kept_content`.
+        KeptContent::Held => {
+            tx.execute(
                 "UPDATE kept SET title = (SELECT title FROM surface WHERE surface_id = ?2) \
                  WHERE seq = ?1",
                 params![seq, id],
             )
-            .and_then(|_| {
+            .map_err(storage)?;
+            tx.execute(
+                "INSERT INTO kept_content (seq, definition) \
+                 SELECT ?1, definition FROM surface WHERE surface_id = ?2",
+                params![seq, id],
+            )
+            .map_err(storage)?;
+            tx.execute(
+                "INSERT INTO kept_blob (kept_seq, seq, bytes) \
+                 SELECT ?1, 0, bytes FROM snapshot WHERE surface_id = ?2",
+                params![seq, id],
+            )
+            .map_err(storage)?;
+            tx.execute(
+                "INSERT INTO kept_blob (kept_seq, seq, bytes) \
+                 SELECT ?1, ROW_NUMBER() OVER (ORDER BY seq), bytes \
+                 FROM delta WHERE surface_id = ?2",
+                params![seq, id],
+            )
+            .map_err(storage)?;
+            let mut copied = Vec::new();
+            let mut all_valid = true;
+            {
+                let mut stmt = tx
+                    .prepare("SELECT seq, bytes FROM kept_blob WHERE kept_seq = ?1 ORDER BY seq")
+                    .map_err(storage)?;
+                let mut rows = stmt.query([seq]).map_err(storage)?;
+                while let Some(row) = rows.next().map_err(storage)? {
+                    match (row.get_ref(0), row.get_ref(1)) {
+                        (Ok(ValueRef::Integer(blob_seq)), Ok(ValueRef::Blob(bytes))) => {
+                            copied.push((blob_seq, bytes.to_owned()));
+                        }
+                        _ => all_valid = false,
+                    }
+                }
+            }
+            if all_valid {
+                let has_snapshot = i64::from(copied.first().is_some_and(|(s, _)| *s == 0));
+                let delta_count = i64::try_from(copied.iter().filter(|(s, _)| *s > 0).count())
+                    .map_err(storage)?;
+                let slices: Vec<(i64, &[u8])> =
+                    copied.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+                let digest = raw_blob_digest(&slices);
                 tx.execute(
-                    "INSERT INTO kept_content (seq, definition) \
-                     SELECT ?1, definition FROM surface WHERE surface_id = ?2",
-                    params![seq, id],
+                    "UPDATE kept_content \
+                     SET raw_has_snapshot = ?2, raw_delta_count = ?3, raw_digest = ?4 \
+                     WHERE seq = ?1",
+                    params![seq, has_snapshot, delta_count, digest.as_slice()],
                 )
-            })
-            // A delta's `seq` starts at 1, so the snapshot stands before them.
-            .and_then(|_| {
-                tx.execute(
-                    "INSERT INTO kept_blob (kept_seq, seq, bytes) \
-                     SELECT ?1, 0, bytes FROM snapshot WHERE surface_id = ?2 \
-                     UNION ALL SELECT ?1, seq, bytes FROM delta WHERE surface_id = ?2",
-                    params![seq, id],
-                )
-            }),
-    }
-    .map_err(storage)?;
-    if let KeptContent::Blob { snapshot, .. } = &state.content {
-        tx.execute(
-            "INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (?1, 0, ?2)",
-            params![seq, snapshot],
-        )
-        .map_err(storage)?;
+                .map_err(storage)?;
+            }
+        }
     }
     let_go_of_old(tx, seen)?;
     trim(tx, &state.panel_id)?;
@@ -593,7 +785,9 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                  COALESCE(length(CAST(k.title AS BLOB)), 0), \
                  c.seq IS NOT NULL, \
                  COALESCE(length(CAST(c.definition AS BLOB)), 0), \
-                 COALESCE(length(CAST(c.state AS BLOB)), 0) \
+                 COALESCE(length(CAST(c.state AS BLOB)), 0), \
+                 c.state IS NOT NULL, \
+                 k.raw \
                  FROM kept k LEFT JOIN kept_content c ON c.seq = k.seq",
             )
             .map_err(storage)?;
@@ -601,16 +795,7 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
         while let Some(row) = query.next().map_err(storage)? {
             let seq: i64 = row.get(0).map_err(storage)?;
             let panel = PanelKey::of(row.get_ref(1).map_err(storage)?);
-            let rank = match row.get_ref(2) {
-                Ok(ValueRef::Integer(weight)) if (0..=3).contains(&weight) => {
-                    i8::try_from(weight).unwrap_or(-1)
-                }
-                _ => -1,
-            };
-            let stored = match row.get_ref(3) {
-                Ok(ValueRef::Integer(n)) => u64::try_from(n).ok(),
-                _ => None,
-            };
+            let bytes_valid = matches!(row.get_ref(3), Ok(ValueRef::Integer(n)) if n >= 0);
             let length_at = |column: usize| -> u64 {
                 row.get::<_, Option<i64>>(column)
                     .ok()
@@ -619,23 +804,42 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                     .unwrap_or(0)
             };
             let has_content = row.get::<_, bool>(5).unwrap_or(false);
+            let has_state = row.get::<_, bool>(8).unwrap_or(false);
+            let raw = match row.get_ref(9) {
+                Ok(ValueRef::Integer(n)) => Some(n),
+                _ => None,
+            };
             let blobs_len = blob_bytes.get(&seq).copied().unwrap_or(0);
+            let content_intact = bytes_valid
+                && has_content
+                && match raw {
+                    Some(0) => has_state,
+                    Some(1) => blobs_len > 0,
+                    _ => false,
+                };
+            // Corrupt or missing-content rows get the lowest priority (`-1`)
+            // and only their actual remaining payload bytes (never claimed
+            // `kept.bytes`), so they are evicted first and never displace valid
+            // history.
+            let rank = if content_intact {
+                match row.get_ref(2) {
+                    Ok(ValueRef::Integer(weight)) if (0..=3).contains(&weight) => {
+                        i8::try_from(weight).unwrap_or(-1)
+                    }
+                    _ => -1,
+                }
+            } else {
+                -1
+            };
             let actual = length_at(4)
                 .saturating_add(length_at(6))
                 .saturating_add(length_at(7))
                 .saturating_add(blobs_len);
-            let bytes = if has_content || blobs_len > 0 {
-                actual
-            } else {
-                stored
-                    .filter(|&n| n <= LIMITS.kept_max_bytes)
-                    .unwrap_or(actual)
-            };
             rows.push(TrimRow {
                 seq,
                 panel,
                 rank,
-                bytes,
+                bytes: actual,
             });
         }
     }
@@ -756,26 +960,30 @@ pub(super) fn take(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError>
     owe_a_wipe(tx, BY_A_BOUND)
 }
 
-/// Remove one; requires deleting exactly one row.
-pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
+/// Remove one by `kept_id`, regardless of metadata readability; returns the
+/// exact row count deleted, or [`PortError::UnknownKept`] if zero rows matched.
+pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<u64, PortError> {
     let changed = tx
         .execute("DELETE FROM kept WHERE kept_id = ?1", [kept_id])
         .map_err(storage)?;
-    if changed != 1 {
+    if changed == 0 {
         return Err(PortError::UnknownKept);
     }
-    owe_a_wipe(tx, BY_THE_PERSON)
+    owe_a_wipe(tx, BY_THE_PERSON)?;
+    Ok(u64::try_from(changed).unwrap_or(u64::MAX))
 }
 
-/// Remove every one of a panel; requires deleting at least one row.
-pub(super) fn remove_of(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
+/// Remove every one of a panel, regardless of metadata readability; returns the
+/// exact row count deleted, or [`PortError::UnknownKept`] if zero rows matched.
+pub(super) fn remove_of(tx: &Transaction<'_>, panel_id: &str) -> Result<u64, PortError> {
     let changed = tx
         .execute("DELETE FROM kept WHERE panel_id = ?1", [panel_id])
         .map_err(storage)?;
     if changed == 0 {
         return Err(PortError::UnknownKept);
     }
-    owe_a_wipe(tx, BY_THE_PERSON)
+    owe_a_wipe(tx, BY_THE_PERSON)?;
+    Ok(u64::try_from(changed).unwrap_or(u64::MAX))
 }
 
 /// A surface that was left where it lay went at the person's word.
@@ -1448,5 +1656,96 @@ mod tests {
             put(&backend, state("good", 0, 50, NOW));
             assert!(ids(&backend).contains(&"good-0".to_owned()));
         }
+    }
+
+    /// M2: a dismissed row whose `kept_content` row is missing and claims
+    /// `bytes = 32 MiB` contributes 0 actual payload bytes and lowest trim
+    /// priority, so it never displaces a newly deleted valid panel.
+    #[test]
+    fn missing_content_row_claiming_max_bytes_never_displaces_valid_history() {
+        let (_dir, backend) = open();
+        let conn = Connection::open(backend.path()).expect("db");
+        conn.execute(
+            "INSERT INTO kept (kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw) \
+             VALUES ('ghost-0', 'ghost', 'old', 'dismissed', 3, ?1, 0, 1, ?2, 0)",
+            params![to_sql(NOW), to_sql(LIMITS.kept_max_bytes)],
+        )
+        .expect("missing-content dismissed row");
+        drop(conn);
+
+        let mut deleted = state("fresh", 0, 1_024, NOW);
+        deleted.why = KeptWhy::Deleted;
+        put(&backend, deleted);
+        assert!(
+            ids(&backend).contains(&"fresh-0".to_owned()),
+            "valid agent deletion must survive despite missing-content 32 MiB row"
+        );
+        assert!(backend.kept_whole("fresh-0", NOW).expect("read").is_some());
+
+        // Even with 20 missing-content dismissed rows (at the panel cap) each
+        // claiming 32 MiB, a newly deleted valid panel still survives and
+        // evicts a corrupt row instead.
+        let (_dir, backend) = open();
+        let conn = Connection::open(backend.path()).expect("db");
+        for i in 0..LIMITS.kept_max_panels {
+            conn.execute(
+                "INSERT INTO kept (kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+                 counted_from_ms, wire_authored, bytes, raw) \
+                 VALUES (?1, ?2, 'old', 'dismissed', 3, ?3, 0, 1, ?4, 0)",
+                params![
+                    format!("ghost-{i}"),
+                    format!("gp{i}"),
+                    to_sql(NOW),
+                    to_sql(LIMITS.kept_max_bytes),
+                ],
+            )
+            .expect("ghost row");
+        }
+        drop(conn);
+        let mut deleted = state("fresh", 0, 1_024, NOW);
+        deleted.why = KeptWhy::Deleted;
+        put(&backend, deleted);
+        assert!(
+            ids(&backend).contains(&"fresh-0".to_owned()),
+            "valid panel beats missing-content dismissed rows under max_panels too"
+        );
+    }
+
+    /// M3: orphaned `kept_content` and `kept_blob` rows at `seq = 1` / `seq = 10`
+    /// with no parent in `kept` are cleaned up inside the keep transaction and
+    /// never cause `UNIQUE constraint failed` on the next unrelated save.
+    #[test]
+    fn orphaned_kept_child_rows_do_not_block_unrelated_saves() {
+        let (_dir, backend) = open();
+        let conn = Connection::open(backend.path()).expect("db");
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO kept_content (seq, definition, state) VALUES (1, '{}', '{}'); \
+             INSERT INTO kept_content (seq, definition, state) VALUES (10, '{}', '{}'); \
+             INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (1, 0, x'0102'); \
+             INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (10, 0, x'0304');",
+        )
+        .expect("orphaned child rows");
+        drop(conn);
+
+        put(&backend, state("fresh", 0, 64, NOW));
+        assert_eq!(ids(&backend), ["fresh-0"]);
+        let whole = backend
+            .kept_whole("fresh-0", NOW)
+            .expect("read")
+            .expect("present");
+        assert!(!whole.state_lost);
+        assert_eq!(whole.state.as_deref(), Some(&*"y".repeat(64)));
+
+        // Orphans were cleaned up.
+        let conn = Connection::open(backend.path()).expect("db");
+        let content_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kept_content", [], |r| r.get(0))
+            .expect("count");
+        let blob_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kept_blob", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!((content_count, blob_count), (1, 0));
     }
 }

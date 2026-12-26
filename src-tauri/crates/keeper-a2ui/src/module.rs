@@ -264,8 +264,9 @@ fn state_check(
     store: &Store,
     _: &Decide,
     input: &StateCheckInput,
+    declared: &[&str],
 ) -> Result<keeper_a2ui_api::op::StateCheckOutput, A2uiError> {
-    store.state_check(input)
+    store.state_check_declared(input, declared)
 }
 
 fn surface_restore(
@@ -526,13 +527,16 @@ impl Module for A2uiModule {
             },
         );
         let source = self.source.clone();
+        let slots = Arc::clone(&self.slots);
         bindings.decide(
             "a2ui.state_check",
             move |context: CallContext<Decide>, input: StateCheckInput| {
                 let store = source.get();
+                let declared = declared(&slots);
                 async move {
                     let store = store?;
-                    blocking(move || state_check(&store, context.witness(), &input)).await
+                    blocking(move || state_check(&store, context.witness(), &input, &declared))
+                        .await
                 }
             },
         );

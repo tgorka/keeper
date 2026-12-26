@@ -1190,3 +1190,88 @@ fn explicit_null_tags_is_refused_as_damaged() {
     let refused = restore(&store, &text).expect_err("tags: null must be refused");
     assert_eq!(refused.reason(), Some(reason::SAVED_DAMAGED));
 }
+
+/// H2: bare JSON integer literals outside signed 64-bit range (such as
+/// `-9223372036854775809` < `i64::MIN` and `18446744073709551617` > `u64::MAX`)
+/// and overflowing floats (`1e400`) are rejected in the raw JSON text before
+/// `serde_json::from_str` rounds them into `f64`, while digits inside string
+/// literals (including escaped quotes/backslashes), `-0`, `i64` bounds, and
+/// finite 17-digit floats remain accepted.
+#[test]
+fn raw_json_integers_outside_i64_are_rejected_before_float_rounding() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = open(dir.path(), &ManualClock::at(T0));
+    let vectors: Value = serde_json::from_str(VECTORS).expect("the vectors");
+    // Build a raw JSON file string by substituting a marker inside `"state"` so
+    // the unrepresentable literal never passes through `serde_json::Value`.
+    let raw_file = |raw_state: &str| {
+        let mut file = object(vectors["base"].clone());
+        file.insert("state".to_owned(), json!("__RAW_STATE__"));
+        file.remove("digest");
+        Value::Object(file)
+            .to_string()
+            .replace("\"__RAW_STATE__\"", raw_state)
+    };
+
+    for (label, raw_state) in [
+        (
+            "below i64::MIN (-2^63 - 1)",
+            r#"{"big":-9223372036854775809}"#,
+        ),
+        ("past i64::MAX (2^63)", r#"{"big":9223372036854775808}"#),
+        (
+            "past u64::MAX (2^64 + 1)",
+            r#"{"big":18446744073709551617}"#,
+        ),
+        (
+            "huge positive integer",
+            r#"{"big":99999999999999999999999999}"#,
+        ),
+        (
+            "huge negative integer",
+            r#"{"big":-99999999999999999999999999}"#,
+        ),
+        (
+            "nested below i64::MIN",
+            r#"{"a":[1,{"k":-9223372036854775809}]}"#,
+        ),
+        (
+            "nested past u64::MAX",
+            r#"{"a":[1,{"k":18446744073709551617}]}"#,
+        ),
+        ("overflowing positive float", r#"{"inf":1e400}"#),
+        ("overflowing negative float", r#"{"inf":-1e400}"#),
+    ] {
+        let text = raw_file(raw_state);
+        let checked = check(&store, &text);
+        assert_eq!(
+            (checked.drawable, checked.reason.as_deref()),
+            (false, Some(reason::SAVED_DAMAGED)),
+            "state_check: {label}"
+        );
+        let refused = restore(&store, &text).expect_err(label);
+        assert_eq!(
+            refused.reason(),
+            Some(reason::SAVED_DAMAGED),
+            "surface_restore: {label}"
+        );
+    }
+
+    // Digits inside JSON strings (even around escaped quotes/backslashes and
+    // \uXXXX escapes), bare `-0`, `-0.0`, `i64::MIN`, `i64::MAX`, and finite
+    // 17-digit floats must still pass and round-trip.
+    let raw_ok = raw_file(
+        r#"{"str":"-9223372036854775809 \"18446744073709551617\" \\\"99999999999999999999999999\\\" \u0022-9223372036854775809","neg_zero_bare":-0,"neg_zero":-0.0,"min":-9223372036854775808,"max":9223372036854775807,"frac":0.30000000000000004,"sub":5e-324,"huge":1.7976931348623157e308}"#,
+    );
+    let checked = check(&store, &raw_ok);
+    assert_eq!((checked.drawable, checked.reason), (true, None));
+    let drawn = restore(&store, &raw_ok).expect("valid raw numbers restore");
+    let got = state(&store, &drawn.surface_id);
+    assert_eq!(got["min"], json!(i64::MIN));
+    assert_eq!(got["max"], json!(i64::MAX));
+    assert_eq!(got["frac"], json!(0.30000000000000004));
+    assert_eq!(
+        got["neg_zero_bare"].as_f64().map(f64::to_bits),
+        Some((-0.0_f64).to_bits())
+    );
+}

@@ -241,8 +241,9 @@ pub struct KeptWhole {
     pub row: KeptRow,
     /// It has a title, which is not UTF-8.
     pub title_lost: bool,
-    /// Its stored `/state` cannot be read (non-UTF-8, wrong type, or missing
-    /// for a JSON-kept state): never read as an empty `{}`.
+    /// Its stored `/state` cannot be read (non-UTF-8, wrong type, missing for a
+    /// JSON-kept state, or empty/corrupted/mismatched raw blobs): never read as
+    /// an empty `{}`.
     pub state_lost: bool,
     /// `None` where it is not UTF-8.
     pub definition: Option<String>,
@@ -439,6 +440,22 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError>;
 
+    /// Remove one kept state by `kept_id`, regardless of whether its metadata
+    /// columns are readable. Returns the exact number of rows deleted in the
+    /// transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    ///
+    /// # Errors
+    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError>;
+
+    /// Remove every kept state of `panel_id`, regardless of whether its
+    /// metadata columns are readable. Returns the exact number of rows deleted
+    /// in the transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    ///
+    /// # Errors
+    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError>;
+
     /// Rewrite what is on the disk without the pieces of kept states that were
     /// removed, if any were since it was done last. It takes as long as the whole
     /// file does, so it is never done for an agent's call, and for what only a
@@ -587,6 +604,18 @@ mod tests {
             }
             fn kept_whole(&self, _: &str, _: u64) -> Result<Option<KeptWhole>, PortError> {
                 Ok(None)
+            }
+            fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+                self.commit(&[Change::RemoveKept {
+                    kept_id: kept_id.to_owned(),
+                }])?;
+                Ok(1)
+            }
+            fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+                self.commit(&[Change::RemoveKeptOf {
+                    panel_id: panel_id.to_owned(),
+                }])?;
+                Ok(1)
             }
             fn wipe(&self, _: u64) -> Result<(), PortError> {
                 Ok(())

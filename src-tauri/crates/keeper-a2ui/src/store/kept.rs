@@ -20,8 +20,11 @@ use keeper_a2ui_api::{
 use loro::LoroDoc;
 use serde_json::{Map, Value};
 
-use super::saved::{keys_in_order, new_panel_id};
-use super::{check_definition, Caller, Definition, Inner, Live, Store};
+use super::saved::{keys_in_order, new_panel_id, raw_json_numbers_supported};
+use super::{
+    check_definition, has_epoch_headroom, next_definition_rev, Caller, Definition, Inner, Live,
+    Store,
+};
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
@@ -99,6 +102,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     }
     let definition = kept
         .definition
+        .filter(|text| raw_json_numbers_supported(text))
         .and_then(|text| serde_json::from_str::<Definition>(&text).ok());
     if definition.is_none() {
         lost.push(SavedPart::Definition);
@@ -106,7 +110,9 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     let state = if kept.state_lost {
         None
     } else if let Some(text) = kept.state {
-        serde_json::from_str::<Map<String, Value>>(&text).ok()
+        raw_json_numbers_supported(&text)
+            .then(|| serde_json::from_str::<Map<String, Value>>(&text).ok())
+            .flatten()
     } else if !kept.row.raw {
         None
     } else {
@@ -118,7 +124,7 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
         if 0 < read && read < kept.blobs.len() {
             lost.push(SavedPart::LastChanges);
         }
-        (read > 0 || kept.blobs.is_empty()).then(|| LoroCodec::state(&doc))
+        (read > 0).then(|| LoroCodec::state(&doc))
     };
     if state.is_none() {
         lost.push(SavedPart::State);
@@ -286,13 +292,26 @@ impl Inner {
     }
 
     /// The held surfaces a saved state of `panel_id` can be put in the place of:
-    /// every one of that panel, the dismissed too, but one drawn from a newer
-    /// catalog, which nothing here could bring back.
-    pub(super) fn places_of(&self, panel_id: &str, store: &Store) -> Vec<String> {
+    /// every one of that panel, the dismissed too, except one drawn from a newer
+    /// catalog or one whose counters lack headroom for the restore (and its undo).
+    pub(super) fn places_of(&self, panel_id: &str, why: KeptWhy, store: &Store) -> Vec<String> {
+        let is_undo = why == KeptWhy::RestoredOver;
         self.surfaces
             .values()
             .filter(|live| live.row.panel_id == panel_id)
             .filter(|live| !live.is_live() || live.drawn(store.catalogs))
+            .filter(|live| {
+                let steps = if live.is_live() && !is_undo { 2 } else { 1 };
+                let def_ok = if steps == 2 {
+                    next_definition_rev(live.row.definition_rev)
+                        .and_then(next_definition_rev)
+                        .is_ok()
+                } else {
+                    next_definition_rev(live.row.definition_rev).is_ok()
+                };
+                let last_epoch = self.floor(&live.row.surface_id).epoch.max(live.row.epoch);
+                def_ok && has_epoch_headroom(last_epoch, steps)
+            })
             .map(|live| live.row.surface_id.clone())
             .collect()
     }
@@ -525,6 +544,7 @@ impl Store {
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
     )]
     pub(crate) fn kept_list(&self, input: &KeptListInput) -> Result<KeptListOutput, A2uiError> {
+        self.retry_erasure();
         let now_ms = self.clock.now_ms();
         let rows = self.backend.kept(now_ms)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
@@ -542,7 +562,7 @@ impl Store {
             .filter(|row| !expired(row))
             .filter(|row| input.panel_id.as_ref().is_none_or(|id| *id == row.panel_id))
             .map(|row| KeptPanel {
-                here: inner.places_of(&row.panel_id, self),
+                here: inner.places_of(&row.panel_id, row.why, self),
                 kept_id: row.kept_id,
                 panel_id: row.panel_id,
                 surface_id: row.surface_id,
@@ -586,26 +606,11 @@ impl Store {
         &self,
         input: &KeptRemoveInput,
     ) -> Result<KeptRemoveOutput, A2uiError> {
+        self.retry_erasure();
         let now_ms = self.clock.now_ms();
         let removed = match (&input.kept_id, &input.panel_id, &input.surface_id) {
-            (Some(kept_id), None, None) => {
-                self.kept_state(kept_id)?;
-                self.backend.commit(&[Change::RemoveKept {
-                    kept_id: kept_id.clone(),
-                }])?;
-                1
-            }
-            (None, Some(panel_id), None) => {
-                let rows = self.backend.kept(now_ms)?;
-                let of_it = rows.iter().filter(|row| row.panel_id == *panel_id).count();
-                if of_it == 0 {
-                    return Err(unknown_kept());
-                }
-                self.backend.commit(&[Change::RemoveKeptOf {
-                    panel_id: panel_id.clone(),
-                }])?;
-                u64::try_from(of_it).unwrap_or(u64::MAX)
-            }
+            (Some(kept_id), None, None) => self.backend.remove_kept(kept_id)?,
+            (None, Some(panel_id), None) => self.backend.remove_kept_of(panel_id)?,
             (None, None, Some(surface_id)) => {
                 self.remove_left(surface_id)?;
                 1

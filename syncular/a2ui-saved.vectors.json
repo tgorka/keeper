@@ -546,6 +546,24 @@
       }
     },
     {
+      "why": "a negative integer below i64 min that serde_json would round to float",
+      "text": "{\"format\":1,\"panel_id\":\"5e0f3c1ab27d4968a1c4e7d20b96f835\",\"title\":\"Harbour trip\",\"saved_at_ms\":1766736900000,\"catalog_id\":\"keeper:a2ui/v1\",\"catalog_digest\":\"45ef99fa5e5726eac4d3fcb94e8da27092cce0ca6803c837022c3806b1a6dd99\",\"components\":[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"heading\",\"send\"]},{\"id\":\"heading\",\"component\":\"Text\",\"text\":{\"@path\":\"/state/title\"}},{\"id\":\"send\",\"component\":\"Button\",\"label\":\"Send\",\"action\":{\"event\":{\"name\":\"send\"}}}],\"state\":{\"big\":-9223372036854775809}}",
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
+      "why": "a positive integer past u64 max that serde_json would round to float",
+      "text": "{\"format\":1,\"panel_id\":\"5e0f3c1ab27d4968a1c4e7d20b96f835\",\"title\":\"Harbour trip\",\"saved_at_ms\":1766736900000,\"catalog_id\":\"keeper:a2ui/v1\",\"catalog_digest\":\"45ef99fa5e5726eac4d3fcb94e8da27092cce0ca6803c837022c3806b1a6dd99\",\"components\":[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"heading\",\"send\"]},{\"id\":\"heading\",\"component\":\"Text\",\"text\":{\"@path\":\"/state/title\"}},{\"id\":\"send\",\"component\":\"Button\",\"label\":\"Send\",\"action\":{\"event\":{\"name\":\"send\"}}}],\"state\":{\"big\":18446744073709551617}}",
+      "answer": {
+        "drawable": false,
+        "reason": "a2ui_saved_damaged",
+        "changed": false
+      }
+    },
+    {
       "why": "a null object member in state that cannot be restored unchanged",
       "with": {
         "state": {

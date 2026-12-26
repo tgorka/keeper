@@ -17,7 +17,9 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
-use keeper_a2ui_api::{reason, Change, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS};
+use keeper_a2ui_api::{
+    reason, Change, KeptState, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, LIMITS,
+};
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
 use serde_json::{Map, Value};
@@ -26,8 +28,9 @@ use std::sync::atomic::AtomicU64;
 
 use super::kept::{last_state, saved_of, whole_of};
 use super::{
-    blob_bytes, canonical_json, check_definition, full_batch, next_definition_rev, random,
-    recorded_digest, state_key_pointer, traced, Caller, Definition, Inner, Key, Live, Store,
+    blob_bytes, canonical_json, check_definition, full_batch, has_epoch_headroom,
+    next_definition_rev, random, recorded_digest, state_key_pointer, traced, Caller, Definition,
+    Inner, Key, Live, Store,
 };
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
@@ -151,6 +154,114 @@ fn sealed(mut panel: SavedPanel) -> Result<String, A2uiError> {
     Ok(text)
 }
 
+/// Lex RFC 8259 JSON text before `serde_json::from_str` parses it and verify
+/// every numeric literal outside strings is representable without silent
+/// precision loss:
+/// - Bare integer literals (no `.`, no `e`/`E`) must parse as `i64` (so
+///   literals `< i64::MIN` like `-9223372036854775809` and `> i64::MAX` like
+///   `9223372036854775808` or `18446744073709551617` are rejected before
+///   `serde_json` rounds them into `f64`). `-0` parses cleanly as `0_i64` and
+///   round-trips as `-0.0`.
+/// - Floating-point literals (with `.` or `e`/`E`) must parse as finite `f64`.
+///
+/// String literals (`\"`, `\\`, `\uXXXX`, etc.) are skipped so digits inside
+/// strings are ignored.
+pub(super) fn raw_json_numbers_supported(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i >= bytes.len() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                if bytes[i] == b'-' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return false;
+                    }
+                }
+                match bytes[i] {
+                    b'0' => i += 1,
+                    b'1'..=b'9' => {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                let mut is_float = false;
+                if i < bytes.len() && bytes[i] == b'.' {
+                    is_float = true;
+                    i += 1;
+                    let frac_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == frac_start {
+                        return false;
+                    }
+                }
+                if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                    is_float = true;
+                    i += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                        i += 1;
+                    }
+                    let exp_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == exp_start {
+                        return false;
+                    }
+                }
+                if i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}' | b':'
+                    )
+                {
+                    return false;
+                }
+                let token = &text[start..i];
+                if is_float {
+                    if !token.parse::<f64>().is_ok_and(f64::is_finite) {
+                        return false;
+                    }
+                } else if token.parse::<i64>().is_err() {
+                    return false;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
 /// What could be read of a file's text.
 struct Reading {
     /// Its members, where they are what they should be. A newer file's are
@@ -162,11 +273,14 @@ struct Reading {
     changed: bool,
     /// Why it is not drawn whatever it holds.
     refused: Option<A2uiError>,
+    /// Whether the source is an Undo backup (`KeptWhy::RestoredOver`).
+    is_undo: bool,
 }
 
 impl Reading {
     /// Of a state keeper kept by itself.
     fn of_kept(kept: KeptWhole) -> Self {
+        let is_undo = kept.row.why == KeptWhy::RestoredOver;
         let (panel, parts) = saved_of(kept);
         Self {
             refused: panel
@@ -175,6 +289,7 @@ impl Reading {
             panel,
             parts,
             changed: false,
+            is_undo,
         }
     }
 
@@ -184,6 +299,7 @@ impl Reading {
             parts: None,
             changed: false,
             refused: Some(error),
+            is_undo: false,
         }
     }
 
@@ -196,6 +312,7 @@ impl Reading {
         }
         // A mark an editor put there is no part of the text.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let numbers_ok = raw_json_numbers_supported(text);
         let Ok(file) = serde_json::from_str::<Map<String, Value>>(text) else {
             return Self::refused(damaged());
         };
@@ -207,6 +324,9 @@ impl Reading {
             return Self::refused(damaged());
         };
         let from_newer = format > FORMAT || file.keys().any(|key| !MEMBERS.contains(&key.as_str()));
+        if !from_newer && !numbers_ok {
+            return Self::refused(damaged());
+        }
         // What another format's digest covers is not known here.
         let changed = format == FORMAT
             && file.get(DIGEST).and_then(Value::as_str) != Some(digest_of(&file).as_str());
@@ -234,6 +354,7 @@ impl Reading {
             parts: None,
             changed,
             refused,
+            is_undo: false,
         }
     }
 }
@@ -468,6 +589,15 @@ fn compared(live: &Live, saved: &SavedPanel) -> PanelNow {
     }
 }
 
+/// A validated in-place restore plan for one destination surface.
+struct HerePlan {
+    definition: Definition,
+    text: String,
+    kept: Option<KeptState>,
+    definition_rev: u64,
+    epoch: u64,
+}
+
 impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
@@ -482,6 +612,7 @@ impl Store {
         caller: Caller,
         input: StateExportInput,
     ) -> Result<StateExportOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         if caller == Caller::Agent && input.tags.is_some() {
             return Err(A2uiError::refuse(
@@ -577,6 +708,122 @@ impl Store {
         })
     }
 
+    /// Validate that `panel` (already validated into `drawn_definition` /
+    /// `drawn_text`) can be restored in place onto `live`: checks panel
+    /// identity, catalog drawability, destination-specific `slot` +
+    /// `catalog_digest` envelope size (`a2uiBatchMaxBytes`), counter headroom
+    /// for both the restore and an immediate Undo transition within `MAX_SAFE`,
+    /// and the reconstructed Undo backup's own restore validity.
+    ///
+    /// Used by both `a2ui.state_check` (to build `here`) and
+    /// `a2ui.surface_restore(here = Some(..))` so advertised destinations and
+    /// actual restore eligibility cannot diverge.
+    #[allow(clippy::too_many_arguments, reason = "one shared restore-here planner")]
+    fn plan_restore_here(
+        &self,
+        inner: &Inner,
+        live: &Live,
+        panel: &SavedPanel,
+        drawn_definition: &Definition,
+        drawn_text: &str,
+        declared: &[&str],
+        is_undo: bool,
+        now: u64,
+    ) -> Result<HerePlan, A2uiError> {
+        if live.row.panel_id != panel.panel_id {
+            return Err(A2uiError::refuse(
+                reason::OTHER_PANEL,
+                "a saved state takes the place of its own panel only",
+            ));
+        }
+        if live.is_live() && !live.drawn(self.catalogs) {
+            // Kept it would be, and nothing here could draw it again: that would
+            // be no undo.
+            return Err(A2uiError::refuse(
+                reason::SAVED_NEWER,
+                "the present panel is from a newer keeper and stays",
+            ));
+        }
+        let mut definition = drawn_definition.clone();
+        definition.slot = match &live.definition {
+            Some(present) => present.slot.clone(),
+            // Its row says no more where it stood; the saved state may, as long
+            // as somebody declares that place.
+            None => panel
+                .slot
+                .as_ref()
+                .filter(|slot| declared.contains(&slot.as_str()))
+                .cloned(),
+        };
+        let text = if definition.slot.is_some() {
+            definition.stored()?
+        } else {
+            drawn_text.to_owned()
+        };
+
+        // Ensure counter headroom for the restore transition AND (whenever an
+        // Undo backup will be returned) an immediate Undo transition. If an
+        // Undo itself runs on the final available counter slot, it restores the
+        // previous state cleanly without returning an unusable redo id.
+        let definition_rev = next_definition_rev(live.row.definition_rev)?;
+        let epoch = inner.next_epoch(&live.row.surface_id)?;
+        let def_has_second = next_definition_rev(definition_rev).is_ok();
+        let epoch_has_second = has_epoch_headroom(epoch, 1);
+        let keep_undo = if !live.is_live() {
+            false
+        } else if def_has_second && epoch_has_second {
+            true
+        } else if is_undo {
+            false
+        } else if !def_has_second {
+            return Err(A2uiError::internal(
+                "the surface's definition revisions are exhausted",
+            ));
+        } else {
+            return Err(A2uiError::internal("the surface epochs are exhausted"));
+        };
+
+        let kept = if keep_undo {
+            last_state(live, KeptWhy::RestoredOver, now)?
+        } else {
+            None
+        };
+        if let Some(kept) = &kept {
+            self.keepable(kept)?;
+            // Validate the backup through the exact restore path (including any
+            // digest and slot envelope added when restoring back `here`) so we
+            // never replace a live panel with an unusable undo (D-125).
+            let backup_reading = Reading::of_kept(whole_of(kept));
+            if let Some(refused) = backup_reading.refused {
+                return Err(refused);
+            }
+            let backup_panel = backup_reading.panel.ok_or_else(damaged)?;
+            let backup_drawn = self.draw_saved(&backup_panel)?;
+            if definition.slot.is_some() {
+                let mut undo_definition = backup_drawn.definition;
+                undo_definition.slot.clone_from(&definition.slot);
+                undo_definition.stored()?;
+            }
+        }
+
+        Ok(HerePlan {
+            definition,
+            text,
+            kept,
+            definition_rev,
+            epoch,
+        })
+    }
+
+    /// [`Store::state_check_declared`] in a composition that declares no slot.
+    #[cfg(test)]
+    pub(crate) fn state_check(
+        &self,
+        input: &StateCheckInput,
+    ) -> Result<StateCheckOutput, A2uiError> {
+        self.state_check_declared(input, &[])
+    }
+
     /// `a2ui.state_check`: whether a file's text, or a kept state, may be drawn, what is in it,
     /// and how the panels of its id that are shown now differ from it. What
     /// is wrong with the text is the answer, not an error. The person alone
@@ -585,18 +832,20 @@ impl Store {
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
     )]
-    pub(crate) fn state_check(
+    pub(crate) fn state_check_declared(
         &self,
         input: &StateCheckInput,
+        declared: &[&str],
     ) -> Result<StateCheckOutput, A2uiError> {
+        self.retry_erasure();
         let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
-        let refused = match (&reading.refused, &reading.panel) {
-            (Some(refused), _) => Some(refused.clone()),
-            (None, None) => Some(damaged()),
+        let (drawn, refused) = match (&reading.refused, &reading.panel) {
+            (Some(refused), _) => (None, Some(refused.clone())),
+            (None, None) => (None, Some(damaged())),
             (None, Some(panel)) => match self.draw_saved(panel) {
-                Ok(_) => None,
+                Ok(drawn) => (Some(drawn), None),
                 Err(error) if error.code() == Code::Internal => return Err(error),
-                Err(error) => Some(error),
+                Err(error) => (None, Some(error)),
             },
         };
         let (now, here) = match &reading.panel {
@@ -609,10 +858,34 @@ impl Store {
                     .filter(|live| live.is_live() && live.row.panel_id == panel.panel_id)
                     .map(|live| compared(live, panel))
                     .collect();
-                (now, inner.places_of(&panel.panel_id, self))
+                let here = match &drawn {
+                    None => Vec::new(),
+                    Some(drawn) => {
+                        let check_now = self.clock.now_ms();
+                        inner
+                            .surfaces
+                            .values()
+                            .filter(|live| live.row.panel_id == panel.panel_id)
+                            .filter(|live| {
+                                self.plan_restore_here(
+                                    &inner,
+                                    live,
+                                    panel,
+                                    &drawn.definition,
+                                    &drawn.text,
+                                    declared,
+                                    reading.is_undo,
+                                    check_now,
+                                )
+                                .is_ok()
+                            })
+                            .map(|live| live.row.surface_id.clone())
+                            .collect()
+                    }
+                };
+                (now, here)
             }
         };
-        self.retry_erasure();
         Ok(StateCheckOutput {
             drawable: refused.is_none(),
             reason: refused.and_then(|error| error.reason().map(str::to_owned)),
@@ -659,6 +932,7 @@ impl Store {
         input: &SurfaceRestoreInput,
         declared: &[&str],
     ) -> Result<SurfaceRestoreOutput, A2uiError> {
+        self.retry_erasure();
         let id = match &input.here {
             Some(here) => here.clone(),
             None => format!("{RESTORED_ID}{}", new_panel_id()?),
@@ -681,11 +955,10 @@ impl Store {
                 let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
                 });
-                self.restore_here(&id, panel, drawn, declared, taken)?
+                self.restore_here(&id, panel, drawn, declared, taken, reading.is_undo)?
             } else {
                 (self.restore_beside(&id, panel, drawn)?, None)
             };
-            self.retry_erasure();
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
                 revision,
@@ -712,65 +985,32 @@ impl Store {
         drawn: Drawn,
         declared: &[&str],
         taken: Option<Change>,
+        is_undo: bool,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
         let live = inner
             .surfaces
             .get(id)
             .ok_or_else(A2uiError::unknown_surface)?;
-        if live.row.panel_id != panel.panel_id {
-            return Err(A2uiError::refuse(
-                reason::OTHER_PANEL,
-                "a saved state takes the place of its own panel only",
-            ));
-        }
-        if live.is_live() && !live.drawn(self.catalogs) {
-            // Kept it would be, and nothing here could draw it again: that would
-            // be no undo.
-            return Err(A2uiError::refuse(
-                reason::SAVED_NEWER,
-                "the present panel is from a newer keeper and stays",
-            ));
-        }
-        let mut definition = drawn.definition;
-        definition.slot = match &live.definition {
-            Some(present) => present.slot.clone(),
-            // Its row says no more where it stood; the saved state may, as long
-            // as somebody declares that place.
-            None => panel.slot.filter(|slot| declared.contains(&slot.as_str())),
-        };
-        let text = if definition.slot.is_some() {
-            definition.stored()?
-        } else {
-            drawn.text
-        };
         let now = self.clock.now_ms();
-        let kept = last_state(live, KeptWhy::RestoredOver, now)?;
-        if let Some(kept) = &kept {
-            self.keepable(kept)?;
-            // Validate the backup through the exact restore path (including any
-            // digest and slot envelope added when restoring back `here`) so we
-            // never replace a live panel with an unusable undo (D-125).
-            let backup_reading = Reading::of_kept(whole_of(kept));
-            if let Some(refused) = backup_reading.refused {
-                return Err(refused);
-            }
-            let backup_panel = backup_reading.panel.ok_or_else(damaged)?;
-            let backup_drawn = self.draw_saved(&backup_panel)?;
-            if definition.slot.is_some() {
-                let mut undo_definition = backup_drawn.definition;
-                undo_definition.slot.clone_from(&definition.slot);
-                undo_definition.stored()?;
-            }
-        }
-        let undo = kept.as_ref().map(|kept| kept.kept_id.clone());
+        let plan = self.plan_restore_here(
+            &inner,
+            live,
+            &panel,
+            &drawn.definition,
+            &drawn.text,
+            declared,
+            is_undo,
+            now,
+        )?;
+        let undo = plan.kept.as_ref().map(|kept| kept.kept_id.clone());
         let mut row = SurfaceRow {
             title: panel.title,
-            definition_rev: next_definition_rev(live.row.definition_rev)?,
-            definition: Some(text),
+            definition_rev: plan.definition_rev,
+            definition: Some(plan.text),
             revision: live.row.revision + 1,
             last_active_ms: now,
-            epoch: inner.next_epoch(id)?,
+            epoch: plan.epoch,
             ..live.row.clone()
         };
         let mut actions = live.actions.clone();
@@ -779,7 +1019,7 @@ impl Store {
             told = Self::tell_restored(live, &mut row, &mut actions, now)?;
         }
         let mut changes: Vec<Change> = taken.into_iter().collect();
-        changes.extend(kept.map(Change::KeepState));
+        changes.extend(plan.kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
         changes.push(Change::ReplaceState {
             surface_id: id.to_owned(),
@@ -795,7 +1035,7 @@ impl Store {
             .get_mut(id)
             .ok_or_else(A2uiError::unknown_surface)?;
         live.row = row;
-        live.definition = Some(definition);
+        live.definition = Some(plan.definition);
         live.doc = drawn.doc;
         live.deltas_held = 0;
         live.actions = actions;

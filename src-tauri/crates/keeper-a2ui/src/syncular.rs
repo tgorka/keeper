@@ -2099,6 +2099,14 @@ impl StateBackend for SyncularBackend {
         self.inner.local.kept_whole(kept_id, now_ms)
     }
 
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+        self.inner.local.remove_kept(kept_id)
+    }
+
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+        self.inner.local.remove_kept_of(panel_id)
+    }
+
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
         self.inner.local.wipe(now_ms)
     }

@@ -120,7 +120,10 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE kept_content (
         seq INTEGER PRIMARY KEY REFERENCES kept ON DELETE CASCADE,
         definition TEXT,
-        state TEXT
+        state TEXT,
+        raw_has_snapshot INTEGER,
+        raw_delta_count INTEGER,
+        raw_digest BLOB
     ) STRICT;
     CREATE TABLE kept_blob (
         kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
@@ -814,8 +817,12 @@ fn apply(
         }
         Change::KeepState(state) => kept::keep(tx, state)?,
         Change::TakeKept { kept_id } => kept::take(tx, kept_id)?,
-        Change::RemoveKept { kept_id } => kept::remove(tx, kept_id)?,
-        Change::RemoveKeptOf { panel_id } => kept::remove_of(tx, panel_id)?,
+        Change::RemoveKept { kept_id } => {
+            let _ = kept::remove(tx, kept_id)?;
+        }
+        Change::RemoveKeptOf { panel_id } => {
+            let _ = kept::remove_of(tx, panel_id)?;
+        }
         Change::RemoveLeft { surface_id } => {
             raise_floor(tx, surface_id, false)?;
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
@@ -875,6 +882,28 @@ impl StateBackend for LocalSqliteBackend {
     fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
         let conn = self.conn()?;
         kept::whole(&conn, kept_id, now_ms)
+    }
+
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove(&tx, kept_id)?;
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove_of(&tx, panel_id)?;
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
     }
 
     /// `secure_delete` overwrites a cell that is deleted, and not what is left of

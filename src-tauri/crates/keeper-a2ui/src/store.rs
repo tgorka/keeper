@@ -491,6 +491,14 @@ pub(crate) const REMOTE_MAX: u64 = MAX_SAFE >> 1;
 /// How many low bits of an epoch are random.
 const EPOCH_RANDOM_BITS: u32 = 20;
 
+/// Whether `last` has room for `steps` sequential epoch transitions within
+/// [`MAX_SAFE`].
+pub(crate) fn has_epoch_headroom(last: u64, steps: u64) -> bool {
+    (last >> EPOCH_RANDOM_BITS)
+        .checked_add(steps)
+        .is_some_and(|counter| counter <= MAX_SAFE >> EPOCH_RANDOM_BITS)
+}
+
 /// The epoch of a new document after `last`: a counter in the high bits,
 /// one above `last`'s, and 20 random low bits, so two devices that start a
 /// document of one surface from the same `last` (both offline) write two
@@ -1139,11 +1147,11 @@ impl Store {
         input: SurfaceUpsertInput,
         declared: &[&str],
     ) -> Result<SurfaceUpsertOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
             let out = self.upsert(caller, &input, bytes, declared)?;
             let revision = out.revision;
-            self.retry_erasure();
             Ok((out, revision))
         })
     }
@@ -1398,11 +1406,11 @@ impl Store {
         caller: Caller,
         input: StatePatchInput,
     ) -> Result<StatePatchOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
             let out = self.patch(caller, &input, bytes)?;
             let revision = out.revision;
-            self.retry_erasure();
             Ok((out, revision))
         })
     }
@@ -1535,10 +1543,10 @@ impl Store {
         caller: Caller,
         input: SurfaceInput,
     ) -> Result<SurfaceDeleteOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
         traced(&input.surface_id, bytes, || {
             let revision = self.delete(caller, &input, bytes)?;
-            self.retry_erasure();
             Ok((
                 SurfaceDeleteOutput {
                     surface_id: input.surface_id.clone(),
@@ -1698,12 +1706,9 @@ impl Store {
         &self,
         input: ActionEmitInput,
     ) -> Result<ActionEmitOutput, A2uiError> {
+        self.retry_erasure();
         let bytes = input_bytes(&input)?;
-        traced(&input.surface_id, bytes, || {
-            let outcome = self.emit_action(&input, bytes)?;
-            self.retry_erasure();
-            Ok(outcome)
-        })
+        traced(&input.surface_id, bytes, || self.emit_action(&input, bytes))
     }
 
     fn emit_action(
@@ -1815,6 +1820,7 @@ impl Store {
         caller: Caller,
         input: StateGetInput,
     ) -> Result<StateGetOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
@@ -1845,6 +1851,7 @@ impl Store {
         caller: Caller,
         input: SurfaceInput,
     ) -> Result<StateSnapshotOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
@@ -1882,6 +1889,7 @@ impl Store {
         caller: Caller,
         input: ActionPollInput,
     ) -> Result<ActionPollOutput, A2uiError> {
+        self.retry_erasure();
         validate::surface_id(&input.surface_id)?;
         let key = Key::of(caller, input.owner_token.as_deref());
         let inner = self.read()?;
