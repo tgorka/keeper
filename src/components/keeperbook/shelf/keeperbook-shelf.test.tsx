@@ -198,6 +198,31 @@ describe("what lies on the shelf", () => {
     await sound(container);
   });
 
+  it("says that its server is out of reach, but not of a moment without it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const shelf = filled();
+      await show(shelf);
+      const words = () => screen.queryByText("Offline · Showing what is on this device");
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(2_000));
+      act(() => shelf.link(true));
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(words()).toBeNull();
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(2_000));
+      act(() => shelf.link(false));
+      act(() => vi.advanceTimersByTime(1_500));
+      expect(words()).toBeVisible();
+      expect(tiles().length).toBeGreaterThan(0);
+      expect(screen.getByRole("button", { name: "New page" })).toBeEnabled();
+      act(() => shelf.link(true));
+      expect(words()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps what it showed when a later reading fails offline", async () => {
     const shelf = filled();
     await show(shelf);

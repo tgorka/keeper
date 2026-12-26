@@ -20,6 +20,7 @@ import { focusTile, moveOverTiles, PageTile } from "./page-tile";
 import { BackButton, ShelfBar, ThemeButton } from "./shelf-header";
 import { ShelfNav } from "./shelf-nav";
 import { TrashDialog } from "./trash-dialog";
+import { useOffline } from "./use-offline";
 import { useShelf } from "./use-shelf";
 import { NO_DRIVE, NO_PAGES, refusal, SHELF_NOT_HERE, SHELF_OFFLINE, SHELF_UNREAD } from "./words";
 
@@ -74,6 +75,7 @@ export function KeeperbookShelf({
   const theme = givenTheme ?? themeOfWindow;
   const view = useShelf(shelf);
   const { drives, place, contents, notebook, memory, epoch, refresh } = view;
+  const offline = useOffline(shelf, place);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [reading, setReading] = useState<OrdinaryNote | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -327,6 +329,15 @@ export function KeeperbookShelf({
                     Try again
                   </Button>
                 </div>
+              )}
+              {offline && view.problem === null && contents !== null && (
+                <p
+                  role="status"
+                  className="mt-2 flex items-center gap-2 text-muted-foreground text-sm"
+                >
+                  <Lamp state="idle" label={null} />
+                  {SHELF_OFFLINE}
+                </p>
               )}
               {(contents !== null || view.problem === null) && (
                 <h2 id="keeperbook-pages" className="mt-7 mb-3 text-title">

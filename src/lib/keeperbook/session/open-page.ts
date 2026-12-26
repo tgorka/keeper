@@ -128,7 +128,8 @@ async function openPage(
     // What this device named itself is on no drive.
     if (begun === undefined || !entryId.startsWith("new-")) {
       try {
-        await files.bring(entryId);
+        // Its refusal names no reason; the drive's own answer, which also needs the file here, does.
+        await files.bring(entryId).catch(logPage);
         stat = await files.stat(entryId);
         const { revision, contentId } = stat;
         const text = await files.text(entryId);

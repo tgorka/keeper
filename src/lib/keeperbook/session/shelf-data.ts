@@ -54,6 +54,7 @@ import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
 import { type Owner, onPrincipal, ownerNow } from "./principal";
 import { type FileText, recovered } from "./recover";
+import { type FollowLink, followStatus } from "./send-waiting";
 
 export const FIRST_NOTEBOOK = "My notebook";
 export const FIRST_TEMPLATE: PageTemplate = "dots";
@@ -78,6 +79,8 @@ export interface ShelfOptions {
   readonly locks?: JournalLocks;
   /** The account at work, `null` for nobody. */
   readonly principal?: () => string | null;
+  /** Which domains are connected; keeper's own status, unless given. */
+  readonly follow?: FollowLink;
   readonly reads?: CacheReads;
   readonly roots?: () => Promise<readonly DriveRoot[]>;
   readonly createModel?: (text: string) => PageModel;
@@ -758,6 +761,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       });
       return session;
     },
+    watchLink: ({ domain }, told) =>
+      (options.follow ?? followStatus)((linked) => {
+        const connected = linked(domain);
+        if (connected !== null) told(connected);
+      }),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;

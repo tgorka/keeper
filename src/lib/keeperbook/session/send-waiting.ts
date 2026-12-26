@@ -39,7 +39,7 @@ export type Linked = (domain: string) => boolean | null;
 /** Follows the link: tells it at once and at every change, until the returned function is called. */
 export type FollowLink = (told: (linked: Linked) => void) => () => void;
 
-const followStatus: FollowLink = (told) => {
+export const followStatus: FollowLink = (told) => {
   let subscription: string | null = null;
   let over = false;
   const leave = (id: string) => void hqStatusUnsubscribe(id).catch(logSending);
