@@ -199,8 +199,12 @@ pub static STORES: &[Store] = &[
     shell("sealed-files/", Bodies, Unsent, Replace, Folder),
     shell("bots/attachments/", Bodies, Unsent, Overwrite, Folder),
     // One unsaved text per file. Each recording entry holds its folder and retry state.
-    shell("unsaved-files/unknown-*.json", State, Unsent, Replace, Sealed),
-    shell("unsaved-files/unknown-*.tmp", State, Unsent, CreateNew, Sealed),
+    // Its author, as a hash, and its own id. Whatever is no text is set aside and kept.
+    shell("unsaved-files/*.json", State, Unsent, Replace, Sealed),
+    shell("unsaved-files/*.tmp", State, Unsent, CreateNew, Sealed),
+    shell("unsaved-files/*.unread", State, Unsent, Replace, Sealed),
+    // Who worked here last, as a hash.
+    shell("unsaved-files/last-here", State, Rebuildable, Overwrite, Sealed),
     shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
     shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
     shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),

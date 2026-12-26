@@ -253,9 +253,8 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         ".pull-only.lock" if file == "keeper-replica/src/lib.rs" => {
             format!("{actor}.sqlite.pull-only.lock")
         }
-        "unknown-*.json" | "unknown-*.tmp" if file == "keeper/src/last_words.rs" => {
-            format!("unsaved-files/{name}")
-        }
+        "*.json" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.json".into(),
+        "*.tmp" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.tmp".into(),
         "*/*.json" if file == "keeper/src/unfinished_recordings.rs" => {
             "unfinished-recordings/*.json".into()
         }
@@ -404,7 +403,7 @@ fn computed(found: &mut Patterns) {
         "settings-device-id", "settings-device-id.recovered", ".keeper-moving", ".keeper-moved",
         "unifiedpush-endpoint", "unifiedpush-distributor", "files/*/", "shell/attach/",
         "shell/blobs/", "device-source/program/", "companion/window/", "companion/window.current",
-        "companion/told", "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
+        "companion/told", "unsaved-files/last-here", "unsaved-files/*.unread", "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
         "serviceworkers/", "deviceidhashsalts/", "mediakeyshashsalts/", "itp/", "applications/",
         "resourcemonitorthrottler/", "icondatabase/", "mediakeys/", "cookies",
         "hsts-storage.sqlite", "hq/local/local.sqlite.prev-context",
@@ -562,15 +561,13 @@ fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
         entry
     };
     for (path, recovery, write) in [
+        ("unsaved-files/*.json", Recovery::Unsent, Write::Replace),
+        ("unsaved-files/*.tmp", Recovery::Unsent, Write::CreateNew),
+        ("unsaved-files/*.unread", Recovery::Unsent, Write::Replace),
         (
-            "unsaved-files/unknown-*.json",
-            Recovery::Unsent,
-            Write::Replace,
-        ),
-        (
-            "unsaved-files/unknown-*.tmp",
-            Recovery::Unsent,
-            Write::CreateNew,
+            "unsaved-files/last-here",
+            Recovery::Rebuildable,
+            Write::Overwrite,
         ),
         (
             "unfinished-recordings/*.json",

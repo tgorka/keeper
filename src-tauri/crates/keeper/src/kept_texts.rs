@@ -1,0 +1,768 @@
+//! The texts of files nobody saved (epic-open-and-read, story 1.3; INV-3), kept on this
+//! device while a person types and until they are saved or discarded: a stop by the
+//! system asks nobody, and a crash or a power cut says nothing at all.
+//!
+//! - **Whose it is.** A text is kept under its author and its own id together, here
+//!   ([`Key`]) and in the name of its file. The same id by two people is two texts, so
+//!   nobody can read, change, end or take another one's, whatever a page says: a page
+//!   speaks of the turn its words began in, and [`crate::authors`] says whose that is.
+//! - **Offered, never put back by itself**, to its author alone, and what nobody can
+//!   vouch for only while it is certain that nobody is signed in. The page shows it
+//!   beside the file; what becomes of it is the person's to say, so none reaches a file
+//!   others write in live.
+//! - **One page has it.** A page claims an offered text before it puts it into an editor
+//!   ([`Kept::claim`]), and no other is offered it then. The page itself still is, until
+//!   it has it in an editor: an answer that was lost costs nothing. Should two editors
+//!   write under one id all the same, their words are two texts and both are kept.
+//! - **It goes for one reason**: a save or a discard was said of exactly that text
+//!   ([`TextEndVm`]). Texts and ends come from several pages over several threads, so
+//!   both hold in any order: a version never gives way to an older one, and an end covers
+//!   its text up to its version, also when that comes after it.
+//! - **On the disk** once [`Kept::take`] answers: a file of its own for each text
+//!   ([`FOLDER`]), whole or not at all, synced with its folder, for this user alone. One
+//!   that is typed in is written alone, however many wait beside it.
+//! - **A file that cannot be read** is no reason to lose another: it is left as it is and
+//!   tried again, and nothing is written or deleted in its place. One that is no text, or
+//!   whose name and content disagree about the author, is set aside under another name.
+//!
+//! Nothing here runs on the thread of the windows: a disk may take its time.
+
+// A phone's pages tell of their texts too; it never ends the way a desktop does.
+#![cfg_attr(not(desktop), allow(dead_code))]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::authors::{self, Author, Change, NeverGiven, Turn, Turns, Who, UNKNOWN};
+
+/// In keeper's data directory: `<author>-<id>.json` for each text, the author as a hash
+/// ([`authors::tag`]), and `<name>.<when>.unread` for what was no text.
+const FOLDER: &str = "unsaved-files";
+const TEXT: &str = "json";
+const ASIDE: &str = "unread";
+const CUT_OFF: &str = "tmp";
+
+/// The text of one file, as one editor of it has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct KeptTextVm {
+    // This text's own, whatever becomes of its words: the page gives it.
+    pub id: String,
+    // Grows with every change of the words.
+    pub version: u32,
+    pub domain: String,
+    pub entry_id: String,
+    pub node_id: String,
+    pub name: String,
+    pub text: String,
+    // The text the file held when the editing began.
+    pub base_text: String,
+}
+
+/// A text was saved or discarded as it was at `version`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TextEndVm {
+    pub id: String,
+    pub version: u32,
+}
+
+/// A text on the disk.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    /// `null` for one whose author nobody can vouch for.
+    owner: Option<Author>,
+    #[serde(flatten)]
+    text: KeptTextVm,
+}
+
+/// Whose text it is, and which of theirs.
+pub(crate) type Key = (Option<Author>, String);
+
+/// The number of a page, as [`crate::close_work`] gives it: never used twice.
+type Page = u32;
+
+/// A page, in one turn of it: no two of them share an editor.
+type Writer = (Page, Turn);
+
+#[derive(Default)]
+struct Kept {
+    /// What is to be kept. The disk has it, but for what is `behind`.
+    texts: BTreeMap<Key, KeptTextVm>,
+    /// Every file there was read.
+    read: bool,
+    /// The files there that could not be read, by name: nobody writes or deletes them.
+    unread: BTreeSet<String>,
+    /// The texts whose files are not as `texts` has them, or has them no more.
+    behind: BTreeSet<Key>,
+    /// Said to be over, up to a version, and who wrote it.
+    ended: BTreeMap<Key, (u32, Writer)>,
+    /// The turn that `held` is of.
+    turn: Turn,
+    /// Which page has a text in an editor now, or claimed it for one.
+    held: BTreeMap<Key, Page>,
+    /// Which page wrote a text last, or claimed it, and in which turn: nobody else goes on
+    /// with it under its id, however late they say so.
+    writer: BTreeMap<Key, Writer>,
+    /// Written in this run: the others only wait here since an earlier one.
+    fresh: BTreeSet<Key>,
+    /// Written in this run by somebody who was not known yet, and in which turn.
+    early: BTreeMap<String, Turn>,
+    /// A page's text that goes by another id here, because its own was taken.
+    renamed: BTreeMap<(Writer, Key), String>,
+    /// A text that was offered is no more: the pages that show it are to be told.
+    withdrawn: bool,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+impl Kept {
+    /// Read what an earlier run left. What cannot be read now is tried at the next word.
+    fn read(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.read {
+            return Ok(());
+        }
+        let found = read(dir)?;
+        for (key, text) in found.texts {
+            // What was said since is newer, and an end that came before it holds.
+            if self.has_ended(&key, text.version) {
+                self.behind.insert(key);
+            } else {
+                self.texts.entry(key).or_insert(text);
+            }
+        }
+        self.unread = found.unread;
+        match found.why {
+            Some(why) => Err(why),
+            None => {
+                self.read = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Bring this to what is known of the turns by now, before anything is said of it.
+    fn follow(&mut self, turns: &Turns) {
+        if self.turn != turns.now() {
+            // Every editor of the turn before is taken down.
+            self.held.clear();
+            self.turn = turns.now();
+        }
+        // Whoever wrote before they were known is known now: their texts are theirs from
+        // here on. The pages go on in the same turn and notice nothing.
+        for (id, turn) in std::mem::take(&mut self.early) {
+            match turns.author_of(turn) {
+                Ok(Some(author)) => self.belongs_to(author, id),
+                _ => drop(self.early.insert(id, turn)),
+            }
+        }
+    }
+
+    fn belongs_to(&mut self, author: &Author, id: String) {
+        let theirs = |id: &str| (Some(author.clone()), id.to_owned());
+        let (before, mut after) = ((None, id.clone()), theirs(&id));
+        let writer = self.writer.remove(&before);
+        if self.texts.contains_key(&after) || self.ended.contains_key(&after) {
+            // They have another one under that id since an earlier run.
+            after.1 = crate::ids::new_ulid();
+            if let Some(writer) = writer {
+                self.renamed.insert((writer, theirs(&id)), after.1.clone());
+            }
+        }
+        // What went by another name before does so still.
+        for ((writer, key), alias) in std::mem::take(&mut self.renamed) {
+            if key.0.is_none() && alias == id {
+                self.renamed
+                    .insert((writer, theirs(&key.1)), after.1.clone());
+            } else {
+                self.renamed.insert((writer, key), alias);
+            }
+        }
+        if let Some(mut text) = self.texts.remove(&before) {
+            text.id.clone_from(&after.1);
+            self.texts.insert(after.clone(), text);
+            self.behind.insert(after.clone());
+            self.behind.insert(before.clone());
+        }
+        if let Some(over) = self.ended.remove(&before) {
+            self.ended.insert(after.clone(), over);
+        }
+        if let Some(page) = self.held.remove(&before) {
+            self.held.insert(after.clone(), page);
+        }
+        if let Some(writer) = writer {
+            self.writer.insert(after.clone(), writer);
+        }
+        if self.fresh.remove(&before) {
+            self.fresh.insert(after);
+        }
+    }
+
+    /// The text that a page called `id` in a turn, which is `author`'s.
+    fn key(&self, writer: Writer, author: Option<&Author>, id: &str) -> Key {
+        let own = (author.cloned(), id.to_owned());
+        match self.renamed.get(&(writer, own.clone())) {
+            Some(id) => (own.0, id.clone()),
+            None => own,
+        }
+    }
+
+    /// The same, for a text that this page writes itself. Where another one stands under
+    /// that id the page's own gets another: both have words that nobody may lose.
+    fn own_key(&mut self, writer: Writer, author: Option<&Author>, id: &str) -> Key {
+        let mut key = self.key(writer, author, id);
+        let stands = self.texts.contains_key(&key) && self.writer.get(&key) != Some(&writer);
+        let stood = self.ended.get(&key).is_some_and(|(_, by)| *by != writer);
+        if stands || stood {
+            let own = (key.0.clone(), id.to_owned());
+            key.1 = crate::ids::new_ulid();
+            self.renamed.insert((writer, own), key.1.clone());
+        }
+        key
+    }
+
+    fn held_elsewhere(&self, page: Page, key: &Key) -> bool {
+        self.held.get(key).is_some_and(|by| *by != page)
+    }
+
+    /// What `page` says of its texts of one turn, which is `author`'s; it holds them from
+    /// now on if it is there `still`. `Ok` once the disk has it. Where it does not, the texts are held
+    /// here all the same: a quit asks about them, and the next word tries the disk again.
+    fn take(
+        &mut self,
+        dir: &Path,
+        (page, still): (Page, bool),
+        (turn, author): (Turn, Option<&Author>),
+        texts: Vec<KeptTextVm>,
+        ended: Vec<TextEndVm>,
+    ) -> std::io::Result<()> {
+        // A failed read is the look's to say; what is typed now is kept without it.
+        let _ = self.read(dir);
+        for end in ended {
+            let key = self.own_key((page, turn), author, &end.id);
+            self.end((page, turn), key, end.version);
+        }
+        for mut text in texts {
+            let key = self.own_key((page, turn), author, &text.id);
+            if self.has_ended(&key, text.version) {
+                continue;
+            }
+            self.writer.insert(key.clone(), (page, turn));
+            if still && turn == self.turn {
+                self.held.insert(key.clone(), page);
+            }
+            if author.is_none() && turn != UNKNOWN {
+                self.early.insert(key.1.clone(), turn);
+            }
+            let has = self.texts.get(&key);
+            if has.is_some_and(|has| has.version >= text.version) {
+                continue;
+            }
+            text.id.clone_from(&key.1);
+            self.fresh.insert(key.clone());
+            self.behind.insert(key.clone());
+            self.texts.insert(key, text);
+        }
+        self.write(dir)
+    }
+
+    fn has_ended(&self, key: &Key, version: u32) -> bool {
+        self.ended
+            .get(key)
+            .is_some_and(|(over, _)| *over >= version)
+    }
+
+    /// `by` says that a text is over. What its own page still says of it later is covered
+    /// by this as well.
+    fn end(&mut self, by: Writer, key: Key, version: u32) {
+        let wrote = self.writer.get(&key).copied().unwrap_or(by);
+        let (over, _) = self.ended.entry(key.clone()).or_insert((version, wrote));
+        *over = version.max(*over);
+        let over = *over;
+        if self.texts.get(&key).is_none_or(|text| text.version > over) {
+            return;
+        }
+        self.withdrawn |= self.held.remove(&key).is_none();
+        self.writer.remove(&key);
+        self.fresh.remove(&key);
+        self.texts.remove(&key);
+        self.behind.insert(key);
+    }
+
+    /// `page` puts an offered text into an editor: the text, for that page alone from now
+    /// on, or `None` where another one has it, or it is not as it was offered. Asked
+    /// twice it is answered twice.
+    fn claim(&mut self, page: Page, key: Key, version: u32) -> Option<KeptTextVm> {
+        if self.held_elsewhere(page, &key) {
+            return None;
+        }
+        let text = self.texts.get(&key)?;
+        if text.version != version {
+            return None;
+        }
+        let text = text.clone();
+        self.writer.insert(key.clone(), (page, self.turn));
+        self.held.insert(key, page);
+        Some(text)
+    }
+
+    /// Bring the disk to what is held here: only what changed, and each on its own, so
+    /// that one that fails holds up no other. What is written comes first: a text that
+    /// got another name is there twice for a moment, and never not at all.
+    fn write(&mut self, dir: &Path) -> std::io::Result<()> {
+        if self.behind.is_empty() {
+            return Ok(());
+        }
+        let folder = dir.join(FOLDER);
+        let mut why = None;
+        let (written, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind)
+            .into_iter()
+            .partition(|key| self.texts.contains_key(key));
+        for key in written.into_iter().chain(removed) {
+            let done = if self.unread.contains(&stem(&key)) {
+                Err(std::io::Error::other("its file could not be read before"))
+            } else if let Some(text) = self.texts.get(&key) {
+                write(&folder, &key, text)
+            } else if why.is_some() {
+                // Something was not written: nothing is removed on that ground.
+                Err(std::io::Error::other("another text was not written"))
+            } else {
+                remove(&folder, &key)
+            };
+            if let Err(error) = done {
+                self.behind.insert(key);
+                why = why.or(Some(error));
+            }
+        }
+        why.map_or(Ok(()), Err)
+    }
+
+    /// What `page` may offer to `author`: what no other page has. One of its own that is
+    /// in no editor yet is offered again, for the answer to its claim may have been lost.
+    fn offered(&self, page: Page, author: Option<&Author>) -> Vec<KeptTextVm> {
+        self.of(author)
+            .filter(|(key, _)| !self.held_elsewhere(page, key))
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    fn of<'a>(
+        &'a self,
+        author: Option<&'a Author>,
+    ) -> impl Iterator<Item = (&'a Key, &'a KeptTextVm)> {
+        self.texts
+            .iter()
+            .filter(move |(key, _)| key.0.as_ref() == author)
+    }
+
+    /// `page` is gone, with its editors.
+    fn let_go(&mut self, page: Page) {
+        self.held.retain(|_, by| *by != page);
+    }
+
+    /// The person needs a text no more that was offered to `page`, and is in no editor.
+    fn refuse(&mut self, page: Page, key: Key, version: u32) {
+        if !self.held_elsewhere(page, &key) {
+            self.end((page, self.turn), key, version);
+        }
+    }
+
+    fn unclaim(&mut self, page: Page, key: &Key) {
+        if self.held.get(key) == Some(&page) {
+            self.held.remove(key);
+        }
+    }
+
+    fn in_an_editor(&self, key: &Key) -> bool {
+        self.fresh.contains(key) && self.held.contains_key(key)
+    }
+
+    fn unsaved(&self, author: Option<&Author>) -> Vec<Asked> {
+        self.of(author)
+            .filter(|(key, _)| self.in_an_editor(key))
+            .map(|(key, text)| Asked {
+                key: key.clone(),
+                version: text.version,
+                name: text.name.clone(),
+            })
+            .collect()
+    }
+
+    fn waiting(&self, author: Option<&Author>) -> usize {
+        self.of(author)
+            .filter(|(key, _)| !self.in_an_editor(key))
+            .count()
+    }
+}
+
+/// A text a person is asked about before they quit without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Asked {
+    key: Key,
+    version: u32,
+    pub name: String,
+}
+
+static TURNS: Mutex<Option<Turns>> = Mutex::new(None);
+
+fn turns() -> MutexGuard<'static, Option<Turns>> {
+    TURNS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Before any window is there: whom this disk remembers.
+pub(crate) fn begin(dir: &Path) {
+    let remembered = authors::remembered(&dir.join(FOLDER));
+    turns().get_or_insert_with(|| Turns::begin(remembered));
+}
+
+pub(crate) fn turn() -> Turn {
+    turns().as_ref().map_or(UNKNOWN, Turns::now)
+}
+
+/// Somebody works here from now on, or nobody. The texts follow at the next word about
+/// them, whoever says it, before anything else. It touches no disk.
+pub(crate) fn works_here(who: Who) -> Change {
+    let change = turns()
+        .get_or_insert_with(|| Turns::begin(None))
+        .works_here(who);
+    if change != Change::Nothing {
+        WAITING.store(-1, Ordering::Relaxed);
+    }
+    change
+}
+
+/// Who works here now is whom the next start remembers.
+pub(crate) fn remember(dir: &Path, who: &Who) {
+    let folder = dir.join(FOLDER);
+    let kept = make(&folder).and_then(|()| authors::remember(&folder, who));
+    if let Err(error) = kept {
+        tracing::warn!(kind = ?error.kind(), "who works here is not remembered for the next start");
+    }
+}
+
+/// [`Kept::waiting`] as it was last, for those who must not wait for the disk; -1 until
+/// that is known of whoever works here.
+static WAITING: AtomicI64 = AtomicI64::new(-1);
+
+fn with<T>(dir: &Path, body: impl FnOnce(&mut Kept, &Turns, &Path) -> T) -> T {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = kept.get_or_insert_default();
+    // A copy: nobody who asks for the turn alone waits for this disk.
+    let as_it_is = turns().get_or_insert_with(|| Turns::begin(None)).clone();
+    kept.follow(&as_it_is);
+    let done = body(kept, &as_it_is, dir);
+    if kept.read && as_it_is.is_known() {
+        let waiting = i64::try_from(kept.waiting(as_it_is.author())).unwrap_or(i64::MAX);
+        // Under the turns' lock: a count of the last person's never outlives them.
+        let turns = turns();
+        if turns
+            .as_ref()
+            .is_some_and(|turns| turns.now() == as_it_is.now())
+        {
+            WAITING.store(waiting, Ordering::Relaxed);
+        }
+    }
+    done
+}
+
+/// [`Kept::take`] for `page`, while `still` says that it is there; and whether a text that
+/// other pages offer is over, which is so whatever the disk says.
+pub(crate) fn take(
+    dir: &Path,
+    page: Page,
+    still: impl FnOnce() -> bool,
+    turn: Turn,
+    texts: Vec<KeptTextVm>,
+    ended: Vec<TextEndVm>,
+) -> Result<(bool, std::io::Result<()>), NeverGiven> {
+    with(dir, |kept, turns, dir| {
+        let author = turns.author_of(turn)?;
+        // Asked under the lock: a page that is gone by now holds nothing.
+        let taken = kept.take(dir, (page, still()), (turn, author), texts, ended);
+        Ok((std::mem::take(&mut kept.withdrawn), taken))
+    })
+}
+
+/// [`Kept::claim`] for `page`, in the present turn alone.
+pub(crate) fn claim(
+    dir: &Path,
+    page: Page,
+    still: impl FnOnce() -> bool,
+    turn: Turn,
+    id: &str,
+    version: u32,
+) -> Option<KeptTextVm> {
+    with(dir, |kept, turns, dir| {
+        let _ = kept.read(dir);
+        if turn != turns.now() || !turns.is_known() || !still() {
+            return None;
+        }
+        let key = kept.key((page, turn), turns.author(), id);
+        kept.claim(page, key, version)
+    })
+}
+
+/// [`Kept::refuse`], in the present turn alone; and whether other pages offered it too.
+pub(crate) fn refuse(
+    dir: &Path,
+    page: Page,
+    turn: Turn,
+    offered: Vec<TextEndVm>,
+) -> (bool, std::io::Result<()>) {
+    with(dir, |kept, turns, dir| {
+        if turn != turns.now() || !turns.is_known() {
+            return (false, Ok(()));
+        }
+        let _ = kept.read(dir);
+        for one in offered {
+            let key = kept.key((page, turn), turns.author(), &one.id);
+            kept.refuse(page, key, one.version);
+        }
+        let written = kept.write(dir);
+        (std::mem::take(&mut kept.withdrawn), written)
+    })
+}
+
+pub(crate) fn unclaim(dir: &Path, page: Page, turn: Turn, id: &str) {
+    with(dir, |kept, turns, _| {
+        if let Ok(author) = turns.author_of(turn) {
+            let key = kept.key((page, turn), author, id);
+            kept.unclaim(page, &key);
+        }
+    });
+}
+
+/// What waits for whoever works here.
+pub(crate) struct Offered {
+    pub turn: Turn,
+    pub texts: Vec<KeptTextVm>,
+    /// There are texts here whose author nobody can vouch for, and somebody is signed in,
+    /// who is not shown them.
+    pub strangers: bool,
+    /// Why there may be more that could not be read.
+    pub unread: Option<std::io::Error>,
+}
+
+pub(crate) fn offered(dir: &Path, page: Page) -> Offered {
+    with(dir, |kept, turns, dir| {
+        let unread = kept.read(dir).err();
+        let author = turns.author();
+        let texts = if turns.is_known() {
+            kept.offered(page, author)
+        } else {
+            Vec::new()
+        };
+        Offered {
+            turn: turns.now(),
+            texts,
+            strangers: author.is_some() && kept.of(None).next().is_some(),
+            unread,
+        }
+    })
+}
+
+/// These pages are gone, with their editors. It touches no disk.
+pub(crate) fn let_go(pages: &[Page]) {
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    for page in pages {
+        kept.get_or_insert_default().let_go(*page);
+    }
+}
+
+/// The texts in an editor that whoever works here wrote on in this run: what a quit
+/// without saving costs them.
+pub(crate) fn unsaved(dir: &Path) -> Vec<Asked> {
+    with(dir, |kept, turns, _| kept.unsaved(turns.author()))
+}
+
+/// How many texts wait here for whoever works here, and nobody writes on.
+pub(crate) fn waiting() -> Option<u32> {
+    u32::try_from(WAITING.load(Ordering::Relaxed)).ok()
+}
+
+/// The person who was asked about `asked` quits without them. Each carries its author, so
+/// none of anybody else's goes with them, whoever works here by now.
+pub(crate) fn discard(dir: &Path, asked: Vec<Asked>) -> std::io::Result<()> {
+    with(dir, |kept, _, dir| {
+        for one in asked {
+            kept.end((0, UNKNOWN), one.key, one.version);
+        }
+        kept.write(dir)
+    })
+}
+
+/// keeper ends: what the disk did not take before is tried once more. How many stay.
+pub(crate) fn settle(dir: &Path) -> std::io::Result<usize> {
+    with(dir, |kept, _, dir| {
+        kept.write(dir)?;
+        Ok(kept.texts.len())
+    })
+}
+
+/// What an earlier run left in `dir`.
+#[derive(Default)]
+struct Found {
+    texts: Vec<(Key, KeptTextVm)>,
+    /// The names of those files that could not be read, and why the first could not.
+    unread: BTreeSet<String>,
+    why: Option<std::io::Error>,
+}
+
+/// `Err` where not even the names are to be had.
+fn read(dir: &Path) -> std::io::Result<Found> {
+    let mut found = Found::default();
+    let folder = dir.join(FOLDER);
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let end = path.extension().and_then(|end| end.to_str());
+        if end == Some(CUT_OFF) {
+            // One process holds the folder, and it writes one text at a time under a
+            // lock: this is what a write that was cut off left.
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::warn!(kind = ?error.kind(), "a cut-off write of a kept text stays");
+            }
+            continue;
+        }
+        let name = path.file_stem().and_then(|name| name.to_str());
+        let (Some(TEXT), Some(name)) = (end, name) else {
+            continue;
+        };
+        match read_one(&folder, &path, name) {
+            Ok(text) => found.texts.extend(text),
+            Err(error) => {
+                found.unread.insert(name.to_owned());
+                found.why = found.why.or(Some(error));
+            }
+        }
+    }
+    found.texts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+/// The text in `path`; `None` for what is none, which is set aside.
+fn read_one(folder: &Path, path: &Path, name: &str) -> std::io::Result<Option<(Key, KeptTextVm)>> {
+    let bytes = std::fs::read(path)?;
+    let (kind, line, column) = match serde_json::from_slice::<Stored>(&bytes) {
+        Ok(Stored { owner, text }) => {
+            let key = (owner, text.id.clone());
+            if stem(&key) == name {
+                return Ok(Some((key, text)));
+            }
+            ("not the one its name says", 0, 0)
+        }
+        Err(error) => {
+            let kind = match error.classify() {
+                serde_json::error::Category::Io => "io",
+                serde_json::error::Category::Syntax => "syntax",
+                serde_json::error::Category::Data => "data",
+                serde_json::error::Category::Eof => "eof",
+            };
+            (kind, error.line(), error.column())
+        }
+    };
+    // Never the error itself: it may quote what somebody typed.
+    tracing::error!(
+        kind,
+        line,
+        column,
+        "a kept text does not read; it is set aside"
+    );
+    let aside = folder.join(format!("{name}.{}.{ASIDE}", crate::ids::new_ulid()));
+    std::fs::rename(path, aside)?;
+    sync_folder(folder)?;
+    Ok(None)
+}
+
+/// The name of a text's file, without its end.
+fn stem((author, id): &Key) -> String {
+    format!("{}-{id}", authors::tag(author.as_deref()))
+}
+
+/// The page gives a text its id, and an id becomes part of a file's name.
+fn file_of(folder: &Path, key: &Key) -> std::io::Result<PathBuf> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let id = &key.1;
+    if id.is_empty() || id.len() > 64 || !id.chars().all(plain) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a kept text has no plain id",
+        ));
+    }
+    Ok(folder.join(format!("{}.json", stem(key))))
+}
+
+fn remove(folder: &Path, key: &Key) -> std::io::Result<()> {
+    match std::fs::remove_file(file_of(folder, key)?) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        // Else a power cut brings back what the person discarded.
+        Ok(()) => sync_folder(folder),
+    }
+}
+
+/// Make the folder, for this user alone.
+fn make(folder: &Path) -> std::io::Result<()> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    let mut made = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    match made.create(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => folder.parent().map_or(Ok(()), sync_folder),
+    }
+}
+
+fn write(folder: &Path, key: &Key, text: &KeptTextVm) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = file_of(folder, key)?;
+    make(folder)?;
+    let bytes = serde_json::to_vec(&Stored {
+        owner: key.0.clone(),
+        text: text.clone(),
+    })?;
+    let temporary = folder.join(format!("{}.tmp", crate::ids::new_ulid()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    sync_folder(folder)
+}
+
+/// Windows commits a name with its file and opens no folder.
+fn sync_folder(dir: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "kept_texts_tests.rs"]
+mod tests;
