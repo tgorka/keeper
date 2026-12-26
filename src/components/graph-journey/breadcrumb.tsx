@@ -90,6 +90,7 @@ export function Breadcrumb({
       className="journey-breadcrumb min-w-0"
       data-folded={folded ? "" : undefined}
       data-tight={tight ? "" : undefined}
+      data-file={row === null ? undefined : ""}
     >
       <ol className="flex min-w-0 items-center gap-1 text-sm">
         {crumbs.length === 0 ? (

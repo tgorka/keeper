@@ -250,6 +250,8 @@ const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+/** How long the first landscape may take to be decoded and to fade in. */
+const ARRIVES_MS = 1_500;
 /** How long a row that is come back to may take to be listed. */
 const REVEAL_MS = 1_200;
 
@@ -1986,6 +1988,29 @@ export default function RiverView({
   const wentOn = () => {
     if (found !== null && found.slow.length > 0) setRevealFound(null);
   };
+
+  // A big folder is read for seconds: what was pressed says at once that it heard (`river.css`).
+  const { going } = river;
+  useEffect(() => {
+    if (going === null || going === frame?.focus) return;
+    const id = CSS.escape(going);
+    const heard = mapRef.current?.querySelectorAll(
+      `[data-row="${id}"], [data-stone-button="${id}"]`,
+    );
+    const marked = [...(heard ?? [])].map((one) => one.closest(".journey-face-row, li") ?? one);
+    for (const one of marked) one.setAttribute("data-going", "");
+    return () => {
+      for (const one of marked) one.removeAttribute("data-going");
+    };
+  }, [going, frame]);
+  // The landscape of the wait stays under the map's own until that one has come in.
+  const [arrived, setArrived] = useState(frame !== null);
+  const drawn = frame !== null;
+  useEffect(() => {
+    if (!drawn) return;
+    const timer = setTimeout(() => setArrived(true), ARRIVES_MS);
+    return () => clearTimeout(timer);
+  }, [drawn]);
 
   // Closing the inspector or the filter unmounts the control pressed: focus moves to what takes its
   // place, once that is mounted.
@@ -4303,7 +4328,7 @@ export default function RiverView({
               ref={mapRef}
               className="journey-map"
               aria-label={`River map, ${pathLabel(path, mapName)}`}
-              aria-busy={status === "loading"}
+              aria-busy={status === "loading" || going !== null}
               data-lantern={ambience.hot >= 0 ? "" : undefined}
               onKeyDown={onKeyDown}
               onContextMenu={openMapContextMenu}
@@ -4430,10 +4455,10 @@ export default function RiverView({
                   settings={!detached}
                 />
               )}
-              {frame === null && (status === "loading" || status === "failed") && (
+              {(frame === null ? status === "loading" || status === "failed" : !arrived) && (
                 <div className="journey-stage" data-landscape="bend">
                   <Landscape id="bend" />
-                  {status === "loading" && (
+                  {frame === null && status === "loading" && (
                     <div className="journey-skeleton">
                       <span className="sr-only">Reading the river map…</span>
                       <span className="journey-skeleton-line" aria-hidden />
