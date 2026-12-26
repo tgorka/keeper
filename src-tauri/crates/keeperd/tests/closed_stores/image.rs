@@ -116,6 +116,10 @@ impl Transport for Server {
     ) -> Result<Vec<u8>, TransportError> {
         if let Some(directory) = &self.shut {
             mode(directory, 0o500);
+            assert!(
+                std::fs::File::create(directory.join("probe")).is_err(),
+                "directory must reject new files (do not run as root)"
+            );
         }
         Ok(self.image.clone())
     }
@@ -183,17 +187,19 @@ fn beside_a_closed_replica_the_image_stays_in_memory() {
     }
 }
 
-/// Without a key it is the file it always was, so nothing arrives here: what the
-/// test above rests on.
+/// Beside a plain replica too, the image stays unconditionally in memory (no
+/// `cipher_status` branch that could fail open to disk) while the replica
+/// itself remains plain SQLite.
 #[test]
-fn beside_a_plain_replica_the_image_is_a_file() {
+fn beside_a_plain_replica_the_image_stays_in_memory_too() {
     let dir = tempfile::tempdir().expect("a directory");
     crate::told("Never", dir.path());
-    let (rows, said) = rows_after_a_round(dir.path(), false, true);
-    assert_eq!(rows, 0, "{said}");
-    assert!(said.contains("image temp file write failed"), "{said}");
-    // The same round where files may be made: the image is sound.
-    let open = tempfile::tempdir().expect("a directory");
-    let (rows, said) = rows_after_a_round(open.path(), false, false);
-    assert_eq!(rows, 40, "{said}");
+    for (name, wal) in [("a", false), ("b", true)] {
+        let directory = dir.path().join(name);
+        std::fs::create_dir(&directory).expect("made");
+        let (rows, said) = rows_after_a_round(&directory, wal, true);
+        assert_eq!(rows, 40, "wal: {wal}: {said}");
+        let replica = std::fs::read(directory.join("replica.sqlite")).expect("replica");
+        assert!(replica.starts_with(crate::PLAIN), "replica stays plain");
+    }
 }

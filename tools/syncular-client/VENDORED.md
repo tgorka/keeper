@@ -32,23 +32,25 @@ its own has one candidate and compiles. keeper's dependency graph adds
 then fails with E0282/E0283 at that line. The annotation states what the code
 already means.
 
-## The second change: an image beside a closed replica stays in memory (D-118)
+## The second change: bootstrap images stay in memory unconditionally (D-118)
 
 In `src/client.rs`, each part marked `keeper:`; in `Cargo.toml`, rusqlite's feature `serialize`.
 
-- `replica_is_keyed` asks the replica's own connection whether SQLCipher holds a key for it
-  (`PRAGMA cipher_status`). Plain SQLite has no such pragma and answers with no row.
 - `diagnostics_storage` reads `PRAGMA page_size` also as text, as SQLCipher answers it for a closed
   database. Without that the whole report was "unreadable" there, and keeper could not say how much
   room its cached files take.
-- `apply_sqlite_segment` begins with that question. With a key it reads the image through
-  `image_in_memory` (`sqlite3_deserialize`) and goes on as before. Without one nothing changes: the
-  image is the owner-only file beside the replica that it always was.
+- `apply_sqlite_segment` unconditionally reads the already-in-memory segment bytes through
+  `image_in_memory` (`sqlite3_deserialize`) instead of staging a `.syncular-image-*.tmp` file on
+  disk. Keeping it unconditional eliminates any fail-open path if `PRAGMA cipher_status` errors or
+  SQLCipher returns `'0'` in a codec error state, and avoids writing plaintext copies to free disk
+  space for plain replicas too.
 
-Why: a server's image is a plain SQLite database with a person's rows. Upstream writes it to the
-disk and removes it, which leaves its bytes in the free space of a disk that is not encrypted.
+Why: a server's image is a plain SQLite database with a person's rows, already held in memory as
+`&[u8]`. Upstream writes it to disk and removes it, which leaves its bytes in the free space of a
+disk that is not encrypted.
 
-Test: `keeperd/tests/closed_stores/image.rs`, which lets nobody make a file while the rows arrive.
+Test: `keeperd/tests/closed_stores/image.rs`, which proves a read-only directory blocks file
+creation while both closed and plain replicas apply bootstrap images cleanly in memory.
 
 ## Removal
 

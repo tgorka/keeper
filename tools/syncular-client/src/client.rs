@@ -11097,21 +11097,13 @@ impl SyncClient {
         Ok(applied)
     }
 
-    /// keeper: whether SQLCipher holds a key for this replica. A SQLite
-    /// without SQLCipher answers the pragma with no row.
-    fn replica_is_keyed(&self) -> bool {
-        self.conn
-            .query_row("PRAGMA cipher_status", [], |row| row.get::<_, String>(0))
-            .is_ok_and(|status| status == "1")
-    }
-
     /// §5.3 sqlite-image application: validate the in-file metadata
     /// against the descriptor, validate column names/order against the
     /// generated schema, run the §5.6 first-page clear when fresh, then
     /// replace-or-upsert every image row with its `_syncular_version`.
-    /// Mechanics: the image lands in a temp file read through a second
-    /// rusqlite connection, equivalent to ATTACH + INSERT…SELECT.
-    /// Each image chunk commits its writes and revision before readers continue.
+    /// keeper: always deserialize the already-in-memory `bytes` directly in
+    /// memory (`image_in_memory`) rather than staging a plaintext temp file on
+    /// disk, eliminating any fail-open path on pragma/codec status errors.
     #[allow(clippy::too_many_arguments)]
     fn apply_sqlite_segment(
         &mut self,
@@ -11138,65 +11130,23 @@ impl SyncClient {
             return Err(invalid("table has encrypted columns"));
         }
 
-        // keeper: beside a closed replica the image never reaches the disk,
-        // where it would lie in plain text. SQLite reads it from memory.
-        if self.replica_is_keyed() {
-            let img = image_in_memory(bytes)
-                .map_err(|_| invalid("bytes do not open as a SQLite database"))?;
-            return self.apply_sqlite_image(
-                &img,
-                table,
-                first_page,
-                effective,
-                unit_id,
-                segment_id,
-                resumed,
-                row_count,
-                as_of_commit_seq,
-                scope_digest,
-            );
-        }
-
-        // The image lands beside the replica so it shares the replica's
-        // directory permissions and volume; an in-memory replica has no
-        // directory and uses the system temp dir. The file is owner-only.
-        let directory = self
-            .previous_version_replica_path()
-            .and_then(|replica| std::path::Path::new(&replica).parent().map(Into::into))
-            .unwrap_or_else(std::env::temp_dir);
-        let path = directory.join(format!(".syncular-image-{}.tmp", uuid::Uuid::new_v4()));
-        let outcome = (|| {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            std::io::Write::write_all(
-                &mut options
-                    .open(&path)
-                    .map_err(|_| invalid("image temp file write failed"))?,
-                bytes,
-            )
-            .map_err(|_| invalid("image temp file write failed"))?;
-            let img = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
+        // keeper: unconditionally keep bootstrap images in memory so a
+        // plaintext copy never reaches disk, even if SQLCipher is in an error
+        // state or protection status cannot be queried.
+        let img = image_in_memory(bytes)
             .map_err(|_| invalid("bytes do not open as a SQLite database"))?;
-            self.apply_sqlite_image(
-                &img,
-                table,
-                first_page,
-                effective,
-                unit_id,
-                segment_id,
-                resumed,
-                row_count,
-                as_of_commit_seq,
-                scope_digest,
-            )
-        })();
-        let _ = std::fs::remove_file(&path);
-        outcome
+        self.apply_sqlite_image(
+            &img,
+            table,
+            first_page,
+            effective,
+            unit_id,
+            segment_id,
+            resumed,
+            row_count,
+            as_of_commit_seq,
+            scope_digest,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
