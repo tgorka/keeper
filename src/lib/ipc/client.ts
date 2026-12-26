@@ -3820,6 +3820,15 @@ export async function firstRunSetupSkippedSet(skipped: boolean): Promise<void> {
   await invoke<void>("first_run_setup_skipped_set", { skipped });
 }
 
+/**
+ * Whether first-run setup has nothing left to do here, so neither a start nor a link opens it: the
+ * person skipped it for good, is signed in to an organisation account, or has paired this device.
+ * Read from what the device holds, without the network.
+ */
+export async function firstRunSetupDone(): Promise<boolean> {
+  return await invoke<boolean>("first_run_setup_done");
+}
+
 /** Which primary view keeper starts on when the person has not moved yet (`ui.start_view`). */
 export type StartView = "journey" | "inbox" | "home" | "agents";
 

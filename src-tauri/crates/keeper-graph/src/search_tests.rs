@@ -269,6 +269,33 @@ fn shown(answer: &GraphSearchVm) -> Vec<String> {
     answer.hits.iter().map(hit).collect()
 }
 
+/// Story 3.4: a page of Keeperbook is told from a web page in a result too, by
+/// the index and without one.
+#[tokio::test]
+async fn a_page_of_keeperbook_is_told_by_its_extension() {
+    let w = World::new();
+    w.replica
+        .mutate(vec![entry(
+            TIDES_FILE,
+            DRIVE,
+            "Tide table.page.html",
+            "file",
+            "live",
+        )])
+        .expect("a page");
+    let asked = json!({"text": "Tide table", "mode": "words"});
+    let extension = |answer: &GraphSearchVm| {
+        let placed = answer.hits[0].placed.as_ref().expect("a node");
+        placed.file_extension.clone()
+    };
+    assert_eq!(
+        extension(&w.search(asked.clone()).await),
+        Some("page".into())
+    );
+    w.rank(vec![hit(Some(TIDES), Some(TIDES_FILE), 640, "Tide table")]);
+    assert_eq!(extension(&w.search(asked).await), Some("page".into()));
+}
+
 /// E05-REQ-04: a hit is the index's score, reasons and passage around the
 /// row, and the row says where it sits.
 #[tokio::test]

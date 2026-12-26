@@ -3,6 +3,7 @@
  * read back, also one that a merge has mixed up (KB/AD-2, KB/AD-14). Everything a page shows follows from its text alone, so
  * two people with the same text see the same page.
  */
+import { saysPage } from "./page-name";
 import { isInk, PAGE_STYLE, WIDTH_CLASSES } from "./page-style";
 import {
   decodeText,
@@ -802,10 +803,7 @@ ${writeMain(template, width)}${bands}</main>
 }
 
 export function isPageText(text: string): boolean {
-  return (
-    /<html\b[^>]*\bdata-keeper-page="/.test(text.slice(0, 2048)) ||
-    /^<main class="page /m.test(text)
-  );
+  return saysPage(text) || /^<main class="page /m.test(text);
 }
 
 // ---------------------------------------------------------------------------

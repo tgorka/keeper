@@ -10,7 +10,8 @@ import { onDomainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
 import { newElementId, parsePage, readLines, writeTitle } from "../format";
-import { foldName, isConflictCopy, isPageName, pageTitle, safeName } from "../page-name";
+import { isConflictCopy, isPageName, pageTitle } from "../page-name";
+import { foldName, safeName } from "../page-naming";
 import {
   NOTEBOOKS_FOLDER,
   type Notebook,

@@ -10,8 +10,9 @@
 //! A file nobody edits live keeps its rule: a conflict copy, and no merge.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
     live_key_for, LiveJoinAnswer, LiveUnsavedDraft, FILES_LIVE_LIMITS, SERVER_QUERY_LIVE_STATUS,
@@ -20,12 +21,29 @@ use keeper_ports::Delivery;
 use serde_json::{json, Value};
 
 use crate::live_draft::LiveDrafts;
-use crate::live_editor::{less_what_arrived, LiveSession};
+use crate::live_editor::{less_what_arrived, LiveSession, LEAVE_WAIT};
 use crate::queue::{Pending, PendingOp};
 use crate::{Files, FilesError, Target};
 
 /// A session as its page, the folder rounds and a rebinding share it.
 pub type SharedSession = Arc<Mutex<LiveSession>>;
+
+/// The bringing home of one file's draft: whoever has the lock does it.
+#[derive(Default)]
+pub(crate) struct Bringing {
+    /// What the last one left to whoever waited.
+    left: Mutex<Option<HandedOver>>,
+    /// How many pages wait to open the file.
+    waiting: AtomicUsize,
+}
+
+/// What a page gets that opened its file while its draft was brought home in the background.
+enum HandedOver {
+    /// The session, with the draft in it.
+    Session(SharedSession),
+    /// There is none to be had: what the server, or its silence, said a moment ago.
+    Answer(Box<LiveJoinAnswer>),
+}
 
 /// How long a page waits for another keeper on the same folder to have brought its draft home.
 const ANOTHER_PROCESS_WAIT: Duration = Duration::from_secs(10);
@@ -72,7 +90,7 @@ impl Files {
     /// has it may be killed; the draft is on the disk until its words are, so the next one finds
     /// all there is. Whoever holds it does not take the queue's lock: a put that is merged takes
     /// the two the other way round.
-    fn bringing(&self, entry_id: &str) -> Arc<Mutex<()>> {
+    fn bringing(&self, entry_id: &str) -> Arc<Bringing> {
         let mut bringing = self
             .locks
             .bringing
@@ -92,23 +110,66 @@ impl Files {
         coalesce_window: Duration,
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
         let bringing = self.bringing(entry_id);
-        let held = bringing.lock().unwrap_or_else(PoisonError::into_inner);
+        bringing.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut held = bringing.left.lock().unwrap_or_else(PoisonError::into_inner);
+        bringing.waiting.fetch_sub(1, Ordering::SeqCst);
+        match held.take() {
+            Some(HandedOver::Session(session)) => {
+                let taken =
+                    self.take_from_background(entry_id, &session, &unsaved, coalesce_window);
+                if let Some(answer) = taken {
+                    drop(held);
+                    self.flush_into(entry_id);
+                    return (answer, Some(session));
+                }
+                self.leave_live(entry_id, &session, Duration::ZERO);
+            }
+            // Asked just now for this very file: asked again it would keep the person waiting
+            // for as long once more.
+            Some(HandedOver::Answer(answer)) => return (*answer, None),
+            None => {}
+        }
         let alone = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT);
         let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
         drop((alone, held));
         let Some(session) = session else {
             return (answer, None);
         };
-        // After the session is there for them, and with its lock free: a waiting put whose base
-        // went by is merged into it.
-        if let Err(error) = self.flush_entry(entry_id) {
-            tracing::warn!(%error, "files: what waited for a live page was not sent");
-        }
+        self.flush_into(entry_id);
         let answer = session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .join_answer();
         (answer, Some(session))
+    }
+
+    /// After a session is there for them, and with its lock free: a waiting put whose base went by
+    /// is merged into it.
+    fn flush_into(&self, entry_id: &str) {
+        if let Err(error) = self.flush_entry(entry_id) {
+            tracing::warn!(%error, "files: what waited for a live page was not sent");
+        }
+    }
+
+    /// A page goes on with the session that brought its draft home. `None`: it is of no use to it,
+    /// closed meanwhile, or over a replica that is not this page's.
+    fn take_from_background(
+        &self,
+        entry_id: &str,
+        session: &SharedSession,
+        unsaved: &Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+    ) -> Option<LiveJoinAnswer> {
+        let mut open = session.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Arc::ptr_eq(&open.source().replica, &self.source.replica) {
+            return None;
+        }
+        let answer = open.join_again(unsaved.clone())?;
+        open.coalesce_for(coalesce_window);
+        drop(open);
+        self.open_live()
+            .insert(entry_id.to_owned(), Arc::downgrade(session));
+        Some(answer)
     }
 
     /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
@@ -175,7 +236,7 @@ impl Files {
             // Held until this has left: a page that opens meanwhile waits for it, and finds the
             // draft and the file's rows as this leaves them.
             let bringing = self.bringing(&found.entry_id);
-            let Ok(_held) = bringing.try_lock() else {
+            let Ok(mut held) = bringing.left.try_lock() else {
                 waiting += 1;
                 continue;
             };
@@ -204,10 +265,33 @@ impl Files {
             }
             // Also what the server took: another opening of the file may have, and then it is not
             // in it. In its own opening a draft that arrived changes nothing, and goes.
-            let (_, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
-            if let Some(session) = session {
-                self.leave_live(&draft.entry_id, &session);
+            let (answer, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
+            // A page that waits goes on from here: with the session as it is, its edits on their
+            // way, or with the answer there was.
+            let awaited = || bringing.waiting.load(Ordering::SeqCst) > 0;
+            let Some(session) = session else {
+                if awaited() {
+                    *held = Some(HandedOver::Answer(Box::new(answer)));
+                }
+                waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+                continue;
+            };
+            let start = Instant::now();
+            while !awaited() && start.elapsed() < LEAVE_WAIT {
+                if session
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .all_arrived()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
+            if awaited() {
+                *held = Some(HandedOver::Session(session));
+                continue;
+            }
+            self.leave_live(&draft.entry_id, &session, Duration::ZERO);
             waiting += usize::from(drafts.load(&draft.entry_id).is_some());
         }
         Ok(waiting)
@@ -216,7 +300,7 @@ impl Files {
     /// Leave a session nobody looks at. The file is not closed for it: the person may be opening
     /// the page at this moment, on this very device, and the server closes and saves a file
     /// nobody is present on by itself.
-    fn leave_live(&self, entry_id: &str, session: &SharedSession) {
+    fn leave_live(&self, entry_id: &str, session: &SharedSession, wait: Duration) {
         {
             let mut open = self.open_live();
             let ours = open
@@ -230,7 +314,7 @@ impl Files {
         session
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .leave(false, &remaining);
+            .leave_within(wait, false, &remaining);
     }
 
     /// Whether the bytes of `pending`, which the server answered with a conflict, are in the
@@ -272,7 +356,7 @@ impl Files {
         let bringing = self.bringing(entry_id);
         let _held = here
             .is_none()
-            .then(|| bringing.lock().unwrap_or_else(PoisonError::into_inner));
+            .then(|| bringing.left.lock().unwrap_or_else(PoisonError::into_inner));
         if let Some(session) = here.or_else(|| self.live_here(entry_id)) {
             return session
                 .lock()
@@ -290,7 +374,7 @@ impl Files {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take_in(&base, &mine);
-        self.leave_live(entry_id, &session);
+        self.leave_live(entry_id, &session, LEAVE_WAIT);
         taken
     }
 
