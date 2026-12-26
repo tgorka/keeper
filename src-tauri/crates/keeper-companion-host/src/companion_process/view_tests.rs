@@ -66,6 +66,22 @@ fn pass(time: Duration) {
     until("time", time * 2, || start.elapsed() >= time);
 }
 
+/// Run `test` on a thread for GTK that does not end after it: WebKit waits for
+/// itself there now and then as such a thread ends (seen in one run of ten).
+/// keeper's is the program's own, which does not end so.
+fn on_gtk(test: fn()) {
+    let (says, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = says.send(std::panic::catch_unwind(test));
+        loop {
+            std::thread::park();
+        }
+    });
+    if let Err(failed) = said.recv().expect("it says how it went") {
+        std::panic::resume_unwind(failed);
+    }
+}
+
 struct Desk {
     window: gtk::Window,
     view: View,
@@ -149,28 +165,30 @@ impl Desk {
 #[test]
 #[ignore = "needs a display and KEEPER_TEST_MICROPHONE"]
 fn a_page_in_a_hidden_window_hears_nothing() {
-    let desk = Desk::new();
-    desk.view.stands(Stands::Inside);
-    desk.listens();
-    desk.is(MediaCaptureState::Active);
-    for _ in 0..2 {
-        desk.window.hide();
-        desk.is(MediaCaptureState::Muted);
-        assert_eq!(desk.page("String(track.muted)"), "true");
-        assert!(!desk.view.held.seen(), "it asks and tells nothing");
-        pass(Duration::from_millis(300));
-        assert_eq!(desk.microphone(), MediaCaptureState::Muted);
-        desk.window.show();
+    on_gtk(|| {
+        let desk = Desk::new();
+        desk.view.stands(Stands::Inside);
+        desk.listens();
         desk.is(MediaCaptureState::Active);
-        assert_eq!(desk.page("String(track.muted)"), "false");
-    }
-    // It begins to listen while nobody sees it, however it was let.
-    desk.page("track.stop(); 1");
-    desk.is(MediaCaptureState::None);
-    desk.listens();
-    desk.window.hide();
-    pass(Duration::from_secs(1));
-    assert_ne!(desk.microphone(), MediaCaptureState::Active);
+        for _ in 0..2 {
+            desk.window.hide();
+            desk.is(MediaCaptureState::Muted);
+            assert_eq!(desk.page("String(track.muted)"), "true");
+            assert!(!desk.view.held.seen(), "it asks and tells nothing");
+            pass(Duration::from_millis(300));
+            assert_eq!(desk.microphone(), MediaCaptureState::Muted);
+            desk.window.show();
+            desk.is(MediaCaptureState::Active);
+            assert_eq!(desk.page("String(track.muted)"), "false");
+        }
+        // It begins to listen while nobody sees it, however it was let.
+        desk.page("track.stop(); 1");
+        desk.is(MediaCaptureState::None);
+        desk.listens();
+        desk.window.hide();
+        pass(Duration::from_secs(1));
+        assert_ne!(desk.microphone(), MediaCaptureState::Active);
+    });
 }
 
 /// Told of one thing at a time, and of nothing while the window is hidden; what
@@ -178,23 +196,25 @@ fn a_page_in_a_hidden_window_hears_nothing() {
 #[test]
 #[ignore = "needs a display"]
 fn the_person_is_told_one_thing_at_a_time_and_only_there() {
-    let desk = Desk::new();
-    let held = &desk.view.held;
-    let shown = || held.dialogs.borrow().len();
-    desk.window.hide();
-    held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
-    assert_eq!(shown(), 0, "nobody is there");
-    desk.window.show();
-    until("it is told", Duration::from_secs(5), || shown() == 1);
-    for _ in 0..5 {
+    on_gtk(|| {
+        let desk = Desk::new();
+        let held = &desk.view.held;
+        let shown = || held.dialogs.borrow().len();
+        desk.window.hide();
         held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
-    }
-    assert_eq!(shown(), 1);
-    let dialog = held.dialogs.borrow()[0].clone();
-    dialog.response(gtk::ResponseType::Close);
-    until("it went", Duration::from_secs(5), || shown() == 0);
-    held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
-    assert_eq!(shown(), 1, "the next one");
+        assert_eq!(shown(), 0, "nobody is there");
+        desk.window.show();
+        until("it is told", Duration::from_secs(5), || shown() == 1);
+        for _ in 0..5 {
+            held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
+        }
+        assert_eq!(shown(), 1);
+        let dialog = held.dialogs.borrow()[0].clone();
+        dialog.response(gtk::ResponseType::Close);
+        until("it went", Duration::from_secs(5), || shown() == 0);
+        held.tell_person(saves::FAILED_TITLE, saves::FAILED_TEXT);
+        assert_eq!(shown(), 1, "the next one");
+    });
 }
 
 /// A frame in the page, as T3 Code shows an app in, and one the page itself
@@ -203,30 +223,32 @@ fn the_person_is_told_one_thing_at_a_time_and_only_there() {
 #[test]
 #[ignore = "needs a display"]
 fn a_frame_can_neither_read_the_clipboard_nor_listen() {
-    let desk = Desk::new();
-    until("the frame says", Duration::from_secs(10), || {
-        desk.page("String(window.frame)") != "undefined"
-    });
-    let none = "undefined,undefined,function,undefined,undefined";
-    assert_eq!(desk.page("window.frame"), none);
-    assert_eq!(
-        desk.page(
-            "(() => { const made = document.body.appendChild(document.createElement('iframe'));
+    on_gtk(|| {
+        let desk = Desk::new();
+        until("the frame says", Duration::from_secs(10), || {
+            desk.page("String(window.frame)") != "undefined"
+        });
+        let none = "undefined,undefined,function,undefined,undefined";
+        assert_eq!(desk.page("window.frame"), none);
+        assert_eq!(
+            desk.page(
+                "(() => { const made = document.body.appendChild(document.createElement('iframe'));
               const { clipboard, mediaDevices } = made.contentWindow.navigator;
               return [typeof clipboard?.readText, typeof clipboard?.read,
                 typeof clipboard?.writeText, typeof mediaDevices?.getUserMedia,
                 typeof mediaDevices?.getDisplayMedia].join(); })()"
-        ),
-        none
-    );
-    assert_eq!(
-        desk.page(
-            "[typeof navigator.clipboard.readText, typeof navigator.clipboard.read, \
+            ),
+            none
+        );
+        assert_eq!(
+            desk.page(
+                "[typeof navigator.clipboard.readText, typeof navigator.clipboard.read, \
              typeof navigator.mediaDevices.getUserMedia, \
              typeof navigator.mediaDevices.getDisplayMedia].join()"
-        ),
-        "function,function,function,undefined"
-    );
+            ),
+            "function,function,function,undefined"
+        );
+    });
 }
 
 /// Only what keeper silenced comes back, and only for a page that is seen.
