@@ -33,7 +33,8 @@ if [ -n "${WALK_LINK:-}" ]; then
   [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" = 1 ] ||
     { echo "the walk clears keeper's data, so it runs on an emulator only" >&2; exit 1; }
   CLASS=dev.tgorka.keeper.KeeperbookWalkTest
-  "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+  # Cases that are named go on from what the walk before them left.
+  [ $# -gt 0 ] || "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
   # The shell on the device reads the line again: the link goes in its quotes.
   RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
 fi
@@ -138,7 +139,7 @@ for name in "${CASES[@]}"; do
   # Written with no server within reach: the ways to this computer are cut and laid again.
   ways=""
   if [ "$name" = f1_theDeviceChangesUnderThePage ]; then
-    ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk '{print $2 "=" $3}')"
+    ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk 'NF == 3 {print $2 "=" $3}')"
     "$ADB" reverse --remove-all </dev/null
   fi
   answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
