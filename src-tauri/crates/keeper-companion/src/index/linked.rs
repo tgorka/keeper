@@ -122,13 +122,13 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(link: ServerLink) -> Self {
+    fn new(link: ServerLink, generation: u64) -> Self {
         Self {
             label: link.label,
             state: link.state,
             link: link.state,
             expires_at_ms: link.expires_at_ms,
-            generation: 0,
+            generation,
             projects: BTreeMap::new(),
             threads: BTreeMap::new(),
             children: BTreeMap::new(),
@@ -247,12 +247,22 @@ pub(super) struct Named {
 struct Machines {
     /// Rises whenever all is forgotten: an answer to an older question is dropped.
     epoch: u64,
+    /// Monotonic serial allocated on every machine insertion and link standing
+    /// change so removal and reinsertion within an epoch never reuse a serial.
+    next_generation: u64,
     access: Access,
     /// How many machines the list leaves out while it is not [`Access::On`].
     left_out: u32,
     of: BTreeMap<String, Machine>,
     /// When each gave a list last.
     heard: BTreeMap<String, u64>,
+}
+
+impl Machines {
+    fn fresh_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
 }
 
 /// What the index knows of the linked machines.
@@ -301,6 +311,7 @@ impl Linked {
         let had = machines.access != Access::Off || !machines.of.is_empty();
         *machines = Machines {
             epoch: machines.epoch + 1,
+            next_generation: machines.next_generation,
             ..Machines::default()
         };
         had
@@ -318,6 +329,7 @@ impl Linked {
             machines.access != access || machines.left_out != left_out || !machines.of.is_empty();
         *machines = Machines {
             epoch: machines.epoch,
+            next_generation: machines.next_generation,
             access,
             left_out,
             ..Machines::default()
@@ -339,10 +351,12 @@ impl Linked {
         let mut of = BTreeMap::new();
         for link in links {
             let id = link.environment_id.clone();
-            let machine = match machines.of.remove(&id) {
+            let existing = machines.of.remove(&id);
+            let machine = match existing {
                 None => {
                     news = true;
-                    Machine::new(link)
+                    let generation = machines.fresh_generation();
+                    Machine::new(link, generation)
                 }
                 Some(mut had) => {
                     // One that gave no list is not well again by its link alone.
@@ -351,7 +365,7 @@ impl Linked {
                         other => other,
                     };
                     if had.link != link.state || had.expires_at_ms != link.expires_at_ms {
-                        had.generation = had.generation.wrapping_add(1);
+                        had.generation = machines.fresh_generation();
                     }
                     news |= had.state != state || had.label != link.label;
                     had.state = state;
@@ -387,25 +401,33 @@ impl Linked {
         self.machines().of.keys().cloned().collect()
     }
 
-    /// A machine gave no list; whether that is news. Ignores stale replies from
-    /// an earlier link generation or a link that has since expired.
-    fn set_state(&self, epoch: u64, generation: u64, id: &str, state: LinkState) -> bool {
-        let mut machines = self.machines();
-        if machines.epoch != epoch {
-            return false;
-        }
-        let Some(machine) = machines.of.get_mut(id) else {
-            return false;
-        };
-        if machine.generation != generation || machine.link == LinkState::Expired {
-            return false;
-        }
-        std::mem::replace(&mut machine.state, state) != state
+    /// Whether a poll for `(epoch, generation, id)` still matches the current
+    /// non-expired link entry.
+    fn still_current(&self, epoch: u64, generation: u64, id: &str) -> bool {
+        let machines = self.machines();
+        machines.epoch == epoch
+            && machines
+                .of
+                .get(id)
+                .is_some_and(|m| m.generation == generation && m.link != LinkState::Expired)
     }
 
-    /// Take a machine's list: whether a page shows another thing for it, and
-    /// whether something stopped going on there. Ignores stale replies from an
-    /// earlier link generation or a link that has since expired.
+    /// A machine gave no list; `Some(news)` when applied, `None` when ignored as
+    /// stale from an earlier link generation or an expired link.
+    fn set_state(&self, epoch: u64, generation: u64, id: &str, state: LinkState) -> Option<bool> {
+        let mut machines = self.machines();
+        if machines.epoch != epoch {
+            return None;
+        }
+        let machine = machines.of.get_mut(id)?;
+        if machine.generation != generation || machine.link == LinkState::Expired {
+            return None;
+        }
+        Some(std::mem::replace(&mut machine.state, state) != state)
+    }
+
+    /// Take a machine's list: `Some((news, stopped))` when applied, `None` when
+    /// ignored as stale from an earlier link generation or an expired link.
     fn take(
         &self,
         epoch: u64,
@@ -414,22 +436,20 @@ impl Linked {
         list: LinkedThreads,
         live: bool,
         now_ms: u64,
-    ) -> (bool, bool) {
+    ) -> Option<(bool, bool)> {
         let mut machines = self.machines();
         if machines.epoch != epoch {
-            return (false, false);
+            return None;
         }
-        let Some(machine) = machines.of.get_mut(id) else {
-            return (false, false);
-        };
+        let machine = machines.of.get_mut(id)?;
         if machine.generation != generation || machine.link == LinkState::Expired {
-            return (false, false);
+            return None;
         }
         let before = machine.clone();
         let stopped = machine.take(list, live);
         let news = *machine != before;
         machines.heard.insert(id.to_owned(), now_ms);
-        (news, stopped)
+        Some((news, stopped))
     }
 
     /// Every row of every machine: `f` is given the environment, what the machine
@@ -761,19 +781,29 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         let environment = id.as_str();
         let answer = asked(companion, |server| server.linked_threads(environment, live)).await;
         let now = Instant::now();
-        tried = Some(now);
         let error = match answer {
             None => return id,
             Some(Ok(list)) => {
-                let (news, stopped) =
-                    linked.take(epoch, generation, &id, list, live, companion.now_ms());
-                failures = 0;
-                if !live {
-                    whole_at = now + about(WHOLE_EVERY);
-                } else if stopped {
-                    whole_at = now;
+                match linked.take(epoch, generation, &id, list, live, companion.now_ms()) {
+                    Some((news, stopped)) => {
+                        tried = Some(now);
+                        failures = 0;
+                        if !live {
+                            whole_at = now + about(WHOLE_EVERY);
+                        } else if stopped {
+                            whole_at = now;
+                        }
+                        moved(companion, news);
+                    }
+                    None => {
+                        // Discarded stale reply: leave `tried` and `failures`
+                        // untouched, and force a fresh full list if a full poll
+                        // was discarded (Core-S3).
+                        if !live {
+                            whole_at = now;
+                        }
+                    }
                 }
-                moved(companion, news);
                 continue;
             }
             Some(Err(error)) => error,
@@ -784,25 +814,39 @@ async fn one(companion: &Companion, epoch: u64, id: String, at_once: &Semaphore)
         ) {
             linked.look.notify_one();
         }
+        if !linked.still_current(epoch, generation, &id) {
+            continue;
+        }
         // While this device's companion is followed a list that does not end is the
         // machine's; else it says nothing of it.
         let here = companion.listing(|listing| listing.live());
         let Some(state) = state_of(&error, here) else {
+            tried = Some(now);
             not_before = now + LINKS_EVERY;
             continue;
         };
+        // One call that was refused may be a passing thing, and is no advice.
+        if state == LinkState::TooOld && failures == 0 {
+            if !linked.still_current(epoch, generation, &id) {
+                continue;
+            }
+            tried = Some(now);
+            failures = 1;
+            not_before = now + about(PAUSES[0]);
+            continue;
+        }
+        tracing::info!(?state, "companion: a linked machine gave no list");
+        let Some(news) = linked.set_state(epoch, generation, &id, state) else {
+            continue;
+        };
+        tried = Some(now);
         failures += 1;
         let pause = match state {
             LinkState::Silent | LinkState::TooOld => PAUSES[(failures - 1).min(PAUSES.len() - 1)],
             _ => AGAIN,
         };
         not_before = now + about(pause);
-        // One call that was refused may be a passing thing, and is no advice.
-        if state == LinkState::TooOld && failures == 1 {
-            continue;
-        }
-        tracing::info!(?state, "companion: a linked machine gave no list");
-        moved(companion, linked.set_state(epoch, generation, &id, state));
+        moved(companion, news);
     }
 }
 
@@ -841,12 +885,15 @@ mod cut_tests {
         }
         rows.push(make_row("a-tie-1".to_owned(), 100));
         rows.push(make_row("a-tie-2".to_owned(), 100));
-        let mut machine = Machine::new(ServerLink {
-            environment_id: "birch".to_owned(),
-            label: "birch".to_owned(),
-            state: LinkState::Answers,
-            expires_at_ms: None,
-        });
+        let mut machine = Machine::new(
+            ServerLink {
+                environment_id: "birch".to_owned(),
+                label: "birch".to_owned(),
+                state: LinkState::Answers,
+                expires_at_ms: None,
+            },
+            1,
+        );
         machine.take(
             LinkedThreads {
                 threads: rows,

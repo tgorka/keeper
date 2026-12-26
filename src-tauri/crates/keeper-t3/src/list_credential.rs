@@ -32,7 +32,7 @@ use crate::{bounded, http, limits, refused, T3Server};
 /// is asked to open it.
 const REDIRECT: &str = "http://127.0.0.1/cb";
 /// The longest a token of T3's is believed to hold.
-const HOLDS_MAX_MS: u64 = 366 * 24 * 60 * 60 * 1000;
+pub(crate) const HOLDS_MAX_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 /// How long after a renewal failed the next is tried: each runs T3's command line.
 const RENEW_AGAIN_MS: u64 = 10 * 60 * 1000;
 
@@ -164,27 +164,25 @@ impl T3Server {
             self.give_token_back(found, &token).await;
             return Err(CompanionError::Protocol);
         };
-        let Some(holds_secs) = granted
+        let expires_at_ms = granted
             .get("expires_in")
             .and_then(Value::as_u64)
             .filter(|&seconds| seconds > 0)
-        else {
-            // An immediately expired or malformed grant must never replace a working one.
-            self.give_token_back(found, &token).await;
-            return Err(CompanionError::Protocol);
-        };
-        let holds_ms = holds_secs.saturating_mul(1000).min(HOLDS_MAX_MS);
-        Ok(Issued {
-            token: Token::new(token),
-            session_id,
-            scopes: granted
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
+            .map(|seconds| {
+                let holds_ms = seconds.saturating_mul(1000).min(HOLDS_MAX_MS);
+                self.now_ms().saturating_add(holds_ms)
+            });
+        let scopes = granted.get("scope").and_then(Value::as_str).map(|scope| {
+            scope
                 .split_whitespace()
                 .map(str::to_owned)
-                .collect(),
-            expires_at_ms: self.now_ms().saturating_add(holds_ms),
+                .collect::<Vec<_>>()
+        });
+        Ok(Issued {
+            token: Some(Token::new(token)),
+            session_id,
+            scopes,
+            expires_at_ms,
         })
     }
 
@@ -271,66 +269,67 @@ impl T3Server {
         if record.token.is_none() {
             return (false, Ok(ListAccess::None));
         }
-        let expires_at_ms = record.expires_at_ms;
         let (now, timing) = (self.now_ms(), &self.inner().timing);
+        // D-124: the list credential stands on keeper's first and is never used
+        // or renewed without a valid primary grant for the same environment.
+        let primary = match self.load(&found.facts.environment_id).await {
+            Ok(Some(primary)) => primary.credential(now),
+            Ok(None) => Err(CompanionError::NotConnected),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = primary {
+            return (false, Err(error));
+        }
+        let expires_at_ms = record.expires_at_ms;
         if expires_at_ms > now.saturating_add(timing.renew_within_ms) {
             return (false, Ok(ListAccess::Holds { expires_at_ms }));
         }
-        // While it holds it is held, whatever becomes of the next.
-        let holds = expires_at_ms > now;
-        if now < self.inner().renews_list_at() {
-            let access = if holds {
-                Ok(ListAccess::Holds { expires_at_ms })
-            } else {
+        // Once the stored list token has expired on the local clock, its standing
+        // cannot be distinguished from a session the person ended in T3 while
+        // keeper was closed: never silently replace it; require fresh consent.
+        if expires_at_ms <= now {
+            return (
+                false,
                 Err(refused(
-                    "keeper's access to your other machines has ended and could not be renewed, and keeper will try again",
-                ))
-            };
-            return (false, access);
+                    "keeper's access to your other machines has ended; switch it off and on again to renew it",
+                )),
+            );
         }
-        // While the stored list session is still unexpired on the clock, verify
-        // its standing before renewing so an unobserved revocation in T3 is
-        // recorded rather than replaced.
-        if holds {
-            if let Ok(current) = record.clone().credential(now) {
-                match bounded(timing.check / 4, self.mcp_initialize(found, &current)).await {
-                    Ok(_) => {}
-                    Err(CompanionError::Revoked) => {
-                        let list_home = home(&found.facts.environment_id);
-                        self.tombstone(held, &list_home, &current.session_id).await;
-                        return (false, Ok(ListAccess::Revoked));
-                    }
-                    Err(_) => {
-                        self.inner()
-                            .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
-                        tracing::warn!(
-                            "companion: keeper's access to the list could not be checked before renewal"
-                        );
-                        return (false, Ok(ListAccess::Holds { expires_at_ms }));
-                    }
+        // While it holds it is held, whatever becomes of the next.
+        if now < self.inner().renews_list_at() {
+            return (false, Ok(ListAccess::Holds { expires_at_ms }));
+        }
+        // Verify the unexpired list session's standing before replacing so an
+        // unobserved revocation in T3 is tombstoned rather than undone by renewal.
+        if let Ok(current) = record.clone().credential(now) {
+            match bounded(timing.check / 4, self.mcp_initialize(found, &current)).await {
+                Ok(_) => {}
+                Err(CompanionError::Revoked) => {
+                    let list_home = home(&found.facts.environment_id);
+                    self.tombstone(held, &list_home, &current.session_id).await;
+                    return (false, Ok(ListAccess::Revoked));
+                }
+                Err(_) => {
+                    self.inner()
+                        .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
+                    tracing::warn!(
+                        "companion: keeper's access to the list could not be checked before renewal"
+                    );
+                    return (false, Ok(ListAccess::Holds { expires_at_ms }));
                 }
             }
         }
-        let renewed = async {
-            // It stands on keeper's first, and is not renewed without it.
-            self.connected().await?;
-            self.take_whole(held, found, Asked::List, Some(record), None)
-                .await
-        };
+        let renewed = self.take_whole(held, found, Asked::List, Some(record), None);
         // Within what the whole check may take; begun, it finishes all the same.
         let access = match bounded(timing.check / 2, renewed).await {
             Ok(grant) => Ok(ListAccess::Holds {
                 expires_at_ms: grant.expires_at_ms,
             }),
-            Err(error) => {
+            Err(_) => {
                 self.inner()
                     .renew_list_at(now.saturating_add(RENEW_AGAIN_MS));
                 tracing::warn!("companion: keeper's access to the list could not be renewed");
-                if holds {
-                    Ok(ListAccess::Holds { expires_at_ms })
-                } else {
-                    Err(error)
-                }
+                Ok(ListAccess::Holds { expires_at_ms })
             }
         };
         (true, access)

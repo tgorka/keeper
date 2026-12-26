@@ -178,13 +178,15 @@ struct Open {
 
 impl Open {
     /// Stop the window process and drain its persistence workers so no delayed
-    /// write can publish stale state after a close or reopen.
+    /// write can publish stale state after a close or reopen. Handles stay in
+    /// `self.writers` until joined so cancelling `stop` never drops them.
     async fn stop(&mut self) -> bool {
         if !self.process.stop().await {
             return false;
         }
-        for task in self.writers.drain(..) {
+        while let Some(task) = self.writers.last_mut() {
             let _ = task.await;
+            self.writers.pop();
         }
         true
     }
@@ -512,7 +514,10 @@ impl Windows {
                 sweep(&sweep_host, &sweep_dir, Some(store)).await;
             });
             let at = data_dir.clone();
-            let geometry = blocking(move || Ok(data::geometry(&at))).await;
+            let geometry = {
+                let _writes = self.writes.lock().await;
+                blocking(move || Ok(data::geometry(&at))).await
+            };
             let start = Start {
                 web_data: store.at(&data_dir),
                 geometry: geometry.ok().flatten(),

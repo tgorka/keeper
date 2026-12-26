@@ -44,6 +44,9 @@ const STAYED: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stands {
     path: String,
+    /// Rises on every distinct non-empty path transition so a coalesced A → B → A
+    /// bounce cannot be mistaken for still standing on the original visit A.
+    visit: u64,
     since: Option<Instant>,
     /// How often it arrived at the sign-in page.
     arrivals: u64,
@@ -68,6 +71,9 @@ impl Stands {
             self.from = stayed.then(|| self.path.clone());
         }
         if path != self.path {
+            if !path.is_empty() {
+                self.visit = self.visit.wrapping_add(1);
+            }
             self.since = Some(now);
             self.path = path;
         }
@@ -116,8 +122,8 @@ pub(crate) struct Pairing {
     loaded: Option<Instant>,
     /// The companion module, or the person, is being asked for one.
     minting: bool,
-    /// The page was sent on from this path after it was signed in.
-    leaving: Option<String>,
+    /// The page was sent on from this visit after it was signed in.
+    leaving: Option<u64>,
     /// The person did not say yes to signing it in: they are not asked again
     /// until they take it somewhere, however often its page comes back.
     unwanted: bool,
@@ -145,7 +151,7 @@ impl Pairing {
         !stands.path.is_empty()
             && !stands.is_pair()
             && !self.signed
-            && self.leaving.as_ref() != Some(&stands.path)
+            && self.leaving != Some(stands.visit)
     }
 
     /// Where the person is, for a page that stands so.
@@ -214,10 +220,10 @@ impl Pairing {
         }
         if std::mem::take(&mut self.signed) {
             let moves = self.place.path() != stands.path;
-            self.leaving = moves.then(|| stands.path.clone());
+            self.leaving = moves.then_some(stands.visit);
             return Step::Go(self.place.clone());
         }
-        if self.leaving.as_deref() != Some(stands.path.as_str()) {
+        if self.leaving != Some(stands.visit) {
             self.leaving = None;
         }
         Step::Nothing

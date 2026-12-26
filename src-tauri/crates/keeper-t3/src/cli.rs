@@ -73,13 +73,15 @@ pub(crate) struct Cli {
     limit: Duration,
 }
 
-/// A session T3 issued.
+/// A session T3 issued. Missing or malformed `token`, `scopes` or
+/// `expires_at_ms` are carried through with `session_id` so the caller can
+/// retire the issued session (or record debt) rather than losing it.
 #[derive(Debug)]
 pub(crate) struct Issued {
-    pub token: Token,
+    pub token: Option<Token>,
     pub session_id: String,
-    pub scopes: Vec<String>,
-    pub expires_at_ms: u64,
+    pub scopes: Option<Vec<String>>,
+    pub expires_at_ms: Option<u64>,
 }
 
 /// A one-time code T3 issued, and the id that takes it back.
@@ -295,15 +297,16 @@ impl Cli {
                 "--label", LABEL, "--json",
             ])
             .await?;
+        let session_id = text(&value, "sessionId")?;
         let expires_at_ms = value
             .get("expiresAt")
             .and_then(Value::as_str)
             .and_then(|at| ms(Some(at)))
-            .ok_or(CompanionError::Protocol)?;
+            .filter(|&at| at > 0);
         Ok(Issued {
-            token: Token::new(text(&value, "token")?),
-            session_id: text(&value, "sessionId")?,
-            scopes: scopes(&value)?,
+            token: text(&value, "token").ok().map(Token::new),
+            session_id,
+            scopes: scopes(&value).ok(),
             expires_at_ms,
         })
     }

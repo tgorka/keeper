@@ -38,6 +38,7 @@ struct Said {
     token: Option<String>,
     scope: String,
     expires_in: u64,
+    omit_expires_in: bool,
     state: Option<String>,
 }
 
@@ -48,6 +49,7 @@ impl Default for Said {
             token: None,
             scope: "orchestration:read".to_owned(),
             expires_in: 30 * 24 * 60 * 60,
+            omit_expires_in: false,
             state: None,
         }
     }
@@ -150,12 +152,17 @@ fn script(
                 let back = format!("http://127.0.0.1/cb?code=SENTINELcode&state={state}");
                 Resp::json(200, &json!({ "redirectTo": back }))
             }
-            "/oauth/mcp/token" => Resp::json(
-                200,
-                &json!({ "access_token": said.token.unwrap_or(token_of(&said.session)),
-                         "token_type": "Bearer", "expires_in": said.expires_in,
-                         "scope": said.scope }),
-            ),
+            "/oauth/mcp/token" => {
+                let mut payload = json!({
+                    "access_token": said.token.unwrap_or(token_of(&said.session)),
+                    "token_type": "Bearer",
+                    "scope": said.scope,
+                });
+                if !said.omit_expires_in {
+                    payload["expires_in"] = json!(said.expires_in);
+                }
+                Resp::json(200, &payload)
+            }
             "/oauth/mcp/revoke" => Resp::empty(200),
             "/mcp" => {
                 let req_id = sent(req)["id"].clone();
@@ -304,6 +311,58 @@ async fn without_the_first_there_is_no_second() {
     let (_scene, provider, _) = listing().await;
     provider.revoke().await.expect("given back");
     assert_eq!(provider.links().await, Err(CompanionError::NotConnected));
+
+    // Core-S2 ordering: when only the primary has been ended (or expired) while
+    // the list record remains in its renewal window, `list_access` refuses before
+    // any MCP standing probe or OAuth/CLI call.
+    // Case 1: primary dropped before reopen (uncached).
+    let (scene, _provider, _) = listing().await;
+    let day = 24 * 60 * 60 * 1000;
+    scene
+        .secrets
+        .delete(&format!("companion/{ENVIRONMENT}"))
+        .expect("drop primary only");
+    let reopened = scene.provider();
+    scene.clock.advance(28 * day);
+    let mcp_before = asked(&scene, "/mcp").len();
+    let oauth_before = asked(&scene, "/oauth/mcp/register").len();
+    let argv_before = scene.argv().len();
+    assert_eq!(
+        reopened.list_access().await,
+        Err(CompanionError::NotConnected)
+    );
+    assert_eq!(asked(&scene, "/mcp").len(), mcp_before, "zero MCP probes");
+    assert_eq!(
+        asked(&scene, "/oauth/mcp/register").len(),
+        oauth_before,
+        "zero OAuth calls"
+    );
+    assert_eq!(scene.argv().len(), argv_before, "zero CLI calls");
+
+    // Case 2: primary expired in cache while list (35d) enters its 3-day renewal window.
+    let (scene, provider, said) = linked().await;
+    lock(&said).expires_in = 35 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued 35d list");
+    scene.clock.advance(33 * day);
+    let mcp_before = asked(&scene, "/mcp").len();
+    let oauth_before = asked(&scene, "/oauth/mcp/register").len();
+    let argv_before = scene.argv().len();
+    assert!(provider.list_access().await.is_err());
+    assert_eq!(
+        asked(&scene, "/mcp").len(),
+        mcp_before,
+        "zero MCP probes with expired primary"
+    );
+    assert_eq!(
+        asked(&scene, "/oauth/mcp/register").len(),
+        oauth_before,
+        "zero OAuth calls with expired primary"
+    );
+    assert_eq!(
+        scene.argv().len(),
+        argv_before,
+        "zero CLI calls with expired primary"
+    );
 }
 
 /// Another scope than reading alone, more of them or fewer, is given back and
@@ -504,21 +563,24 @@ async fn a_renewal_that_fails_leaves_what_still_holds() {
 /// with the record from before, but at the next look.
 #[tokio::test]
 async fn what_is_owed_waits_for_a_renewal_that_was_begun() {
-    let (scene, provider, said) = listing().await;
+    let (scene, provider, said) = linked().await;
     let day = 24 * 60 * 60 * 1000;
+    // Short 5-day list lifetimes keep the 30-day primary valid across both renewals.
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued");
     // The first renewal leaves the session before it owed its end.
     let list = json!([{ "sessionId": LIST_SESSION }]).to_string();
     scene.cli_says("list", &list, 0);
     scene.cli_says("revoke", "", 1);
     lock(&said).session = "list-session-2".to_owned();
-    scene.clock.advance(28 * day);
+    scene.clock.advance(3 * day);
     provider.list_access().await.expect("renewed");
     let owed = || kept(&scene).expect("kept")["owed"][0]["sessionId"].clone();
     assert_eq!(owed(), LIST_SESSION);
 
     scene.cli_says("revoke", "", 0);
     scene.cli_says("pairing", "", 1);
-    scene.clock.advance(28 * day);
+    scene.clock.advance(3 * day);
     let argv = scene.argv().len();
     let _ = provider.list_access().await;
     let ended = revoke_argv(&scene, LIST_SESSION);
@@ -1247,6 +1309,47 @@ async fn unobserved_revocation_in_t3_is_recorded_and_not_replaced_by_renewal() {
     assert_eq!(record["token"], Value::Null);
 }
 
+/// Core-S2 post-expiry consent: when the stored list credential has already
+/// expired while the primary is still valid, keeper cannot distinguish natural
+/// expiry from an unobserved revocation in T3 and must require fresh consent
+/// rather than silently replacing it.
+#[tokio::test]
+async fn expired_list_after_unobserved_revocation_requires_fresh_consent() {
+    let (scene, provider, said) = linked().await;
+    let day = 24 * 60 * 60 * 1000;
+    // Short 5-day list token under a 30-day primary.
+    lock(&said).expires_in = 5 * 24 * 60 * 60;
+    provider.issue_list().await.expect("issued");
+    // Advance past list expiry while primary still has 24 days left.
+    scene.clock.advance(6 * day);
+    let mcp_before = asked(&scene, "/mcp").len();
+    let oauth_before = asked(&scene, "/oauth/mcp/register").len();
+    let argv_before = scene.argv().len();
+    assert!(
+        matches!(
+            provider.list_access().await,
+            Err(CompanionError::Refused(_))
+        ),
+        "expired list requires fresh consent instead of silent renewal"
+    );
+    assert_eq!(asked(&scene, "/mcp").len(), mcp_before, "zero MCP probes");
+    assert_eq!(
+        asked(&scene, "/oauth/mcp/register").len(),
+        oauth_before,
+        "zero OAuth calls"
+    );
+    assert_eq!(scene.argv().len(), argv_before, "zero CLI calls");
+    assert_eq!(kept(&scene).expect("kept")["sessionId"], LIST_SESSION);
+
+    // Explicit fresh consent via `issue_list` replaces it.
+    lock(&said).session = "list-session-fresh".to_owned();
+    provider.issue_list().await.expect("fresh consent");
+    assert_eq!(
+        kept(&scene).expect("kept")["sessionId"],
+        "list-session-fresh"
+    );
+}
+
 /// Core-S7: malformed scopes arrays, missing pairing credentials, and zero or
 /// missing token lifetimes are rejected and cleaned up without replacing a live grant.
 #[tokio::test]
@@ -1291,7 +1394,7 @@ async fn malformed_issuance_replies_are_rejected_and_cleaned_up() {
         scene.argv()
     );
 
-    // 3. Zero or missing `expires_in` during renewal: rejected, token returned,
+    // 3. Zero `expires_in` during renewal: rejected, session revoked by id,
     //    and the existing working list grant stays intact.
     let (scene, provider, said) = listing().await;
     let day = 24 * 60 * 60 * 1000;
@@ -1299,20 +1402,63 @@ async fn malformed_issuance_replies_are_rejected_and_cleaned_up() {
     lock(&said).session = "list-session-zero".to_owned();
     lock(&said).expires_in = 0;
     scene.clock.advance(28 * day);
-    let revokes_before = asked(&scene, "/oauth/mcp/revoke").len();
     assert_eq!(
         provider.list_access().await,
         Ok(ListAccess::Holds { expires_at_ms }),
         "working grant holds when zero-lifetime renewal is rejected"
     );
     assert!(
-        asked(&scene, "/oauth/mcp/revoke").len() > revokes_before,
-        "zero-lifetime token must be given back via /oauth/mcp/revoke"
+        scene
+            .argv()
+            .contains(&revoke_argv(&scene, "list-session-zero")),
+        "zero-lifetime session must be revoked by session id: {:?}",
+        scene.argv()
     );
     assert_eq!(
         kept(&scene).expect("kept")["sessionId"],
         LIST_SESSION,
         "previous session must not be replaced by an immediately expired token"
+    );
+
+    // 4. Missing `expires_in` with failed CLI revoke: previous grant survives,
+    //    unusable session is recorded as owed with a conservative bound, and
+    //    is retried and settled once revoke recovers.
+    let (scene, provider, said) = listing().await;
+    let expires_at_ms = at(fake::NOW) + 30 * day;
+    let active = json!([{ "sessionId": "list-session-missing" }]).to_string();
+    scene.cli_says("list", &active, 0);
+    scene.cli_says("revoke", "", 1);
+    lock(&said).session = "list-session-missing".to_owned();
+    lock(&said).omit_expires_in = true;
+    scene.clock.advance(28 * day);
+    assert_eq!(
+        provider.list_access().await,
+        Ok(ListAccess::Holds { expires_at_ms }),
+        "working grant holds when missing-lifetime renewal is rejected"
+    );
+    let stored = kept(&scene).expect("kept");
+    assert_eq!(stored["sessionId"], LIST_SESSION);
+    let owed = stored["owed"].as_array().expect("owed");
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0]["sessionId"], "list-session-missing");
+    assert!(
+        owed[0]["expiresAtMs"].as_u64().unwrap_or(0) > at(fake::NOW) + 28 * day,
+        "owed entry carries a conservative future lifetime bound"
+    );
+    // Once revoke recovers, a later check (outside the 10-min renewal backoff)
+    // settles the owed session cleanly.
+    scene.cli_says("revoke", "", 0);
+    scene.clock.advance(60 * 1000);
+    assert_eq!(
+        provider.list_access().await,
+        Ok(ListAccess::Holds { expires_at_ms })
+    );
+    assert!(
+        kept(&scene).expect("kept")["owed"]
+            .as_array()
+            .expect("owed")
+            .is_empty(),
+        "owed unusable session settled on retry"
     );
 }
 

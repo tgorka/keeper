@@ -563,28 +563,32 @@ impl T3Server {
             Asked::First => cli.issue().await?,
             Asked::List => self.issue_for_list(found).await?,
         };
-        if !as_asked(&issued.scopes, asked) {
+        let conservative_expiry = || self.now_ms().saturating_add(list_credential::HOLDS_MAX_MS);
+        let Some(scopes) = issued.scopes.filter(|scopes| as_asked(scopes, asked)) else {
+            let expiry = issued.expires_at_ms.unwrap_or_else(conservative_expiry);
             if cli.ended(&issued.session_id).await {
                 return Err(refused(
                     "T3 granted keeper other permissions than it asked for, so keeper gave them back",
                 ));
             }
-            self.owe(
-                held,
-                environment_id,
-                previous,
-                issued.session_id,
-                issued.expires_at_ms,
-            )
-            .await;
+            self.owe(held, environment_id, previous, issued.session_id, expiry)
+                .await;
             return Err(refused(
                 "T3 granted keeper other permissions than it asked for, and could not be told to take them back",
             ));
-        }
+        };
+        let (Some(token), Some(expires_at_ms)) = (issued.token, issued.expires_at_ms) else {
+            let expiry = issued.expires_at_ms.unwrap_or_else(conservative_expiry);
+            if !cli.ended(&issued.session_id).await {
+                self.owe(held, environment_id, previous, issued.session_id, expiry)
+                    .await;
+            }
+            return Err(CompanionError::Protocol);
+        };
         let grant = Grant {
             session_id: issued.session_id.clone(),
-            scopes: issued.scopes.clone(),
-            expires_at_ms: issued.expires_at_ms,
+            scopes: scopes.clone(),
+            expires_at_ms,
         };
         // Owed before the new one is kept: whatever happens next, the former
         // session is not forgotten.
@@ -592,10 +596,10 @@ impl T3Server {
             .session()
             .filter(|former| former.session_id != grant.session_id);
         let record = Record {
-            token: Some(issued.token),
+            token: Some(token),
             session_id: Some(issued.session_id),
-            scopes: issued.scopes,
-            expires_at_ms: issued.expires_at_ms,
+            scopes,
+            expires_at_ms,
             window,
             revoked: false,
             owed: previous.owed.iter().cloned().chain(former).collect(),

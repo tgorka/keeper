@@ -544,6 +544,9 @@ export function followKeys(): () => void {
   };
 }
 
+/** Whether any tracked key is currently held down in the main window. */
+export const hasHeldKeys = (): boolean => held.size > 0;
+
 /** Do `run` once no key is down, now if none is; what waited before it is dropped. */
 export function onceReleased(run: () => void): void {
   released = null;

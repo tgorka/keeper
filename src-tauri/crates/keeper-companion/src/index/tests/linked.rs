@@ -1045,6 +1045,144 @@ async fn late_reply_after_expiry_keeps_machine_expired_and_old() {
     bench.companion.stop(running).await;
 }
 
+/// Core-S3: removing a machine in one links refresh and reinserting the same id
+/// in the next refresh allocates a fresh generation so an in-flight poll from
+/// before removal cannot overwrite the replacement's rows or last-heard time.
+#[tokio::test(start_paused = true)]
+async fn removal_and_reinsertion_reject_in_flight_poll_from_earlier_link() {
+    let mut old_row = row("stale-old", 1);
+    old_row.title = "Stale from earlier link".into();
+    let mut new_row = row("fresh-new", 2);
+    new_row.title = "Fresh from replacement link".into();
+
+    let (bench, running) = shown(vec![], vec![("birch", vec![old_row.clone()])]).await;
+    once(&bench.companion, |page| page.rows.len() == 1).await;
+
+    // Hold the next poll of birch (still returning `stale-old`).
+    let hold = bench.fake.hold("linked_threads:birch");
+    let before = asked_of(&bench, "birch");
+    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(5)).await;
+    assert!(asked_of(&bench, "birch") > before, "poll parked on hold");
+
+    // Refresh 1 removes birch completely.
+    bench.fake.script(|script| {
+        script.machines.clear();
+    });
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    assert!(all(&bench.companion).await.machines.is_empty());
+
+    // Refresh 2 reinserts birch with a new expiry and new threads.
+    let reinserted_at = 500_000;
+    bench.clock.set(reinserted_at);
+    bench.fake.script({
+        let new_row = new_row.clone();
+        move |script| {
+            script.machines.insert(
+                "birch".to_owned(),
+                FakeMachine {
+                    projects: vec![project()],
+                    ..FakeMachine::answering("birch", vec![new_row])
+                },
+            );
+        }
+    });
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+
+    // Release the stale poll from before removal: it must not apply `stale-old`,
+    // and the replacement link polls fresh rows instead.
+    hold.release();
+    once(&bench.companion, |page| {
+        page.rows.iter().any(|r| r.id == "fresh-new")
+    })
+    .await;
+    let page = all(&bench.companion).await;
+    assert!(
+        !page.rows.iter().any(|r| r.id == "stale-old"),
+        "stale rows from before removal must be rejected: {:?}",
+        page.rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+    );
+    bench.companion.stop(running).await;
+}
+
+/// Core-S3: discarding a stale first full list on an expiry-only refresh does
+/// not push `whole_at` five minutes out (it immediately fetches a fresh full
+/// list including idle rows), and a stale error across replacement does not
+/// apply failure backoff.
+#[tokio::test(start_paused = true)]
+async fn discarded_full_list_and_stale_error_do_not_corrupt_schedule() {
+    let mut idle = row("idle-1", 1);
+    idle.active = false;
+    idle.title = "Idle conversation".into();
+    let active = row("live-1", 2);
+
+    // Part A: Hold the very first full list of birch while its expiry rotates.
+    let bench = world(vec![], vec![("birch", vec![idle.clone(), active.clone()])]);
+    let hold_first = bench.fake.hold("linked_threads:birch");
+    let running = following(&bench).await;
+    machines::other_machines(&bench.companion, ON)
+        .await
+        .expect("on");
+    // Wait until the first full poll starts and parks.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if asked_of(&bench, "birch").1 >= 1 {
+            break;
+        }
+    }
+    assert!(asked_of(&bench, "birch").1 >= 1, "first full poll started");
+
+    // Expiry-only links refresh rotates birch's generation while state stays Answers.
+    change(&bench, "birch", |m| {
+        m.expires_at_ms = Some(m.expires_at_ms.unwrap_or(0) + 1_000_000);
+    });
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+
+    // Release the stale first full list: it is discarded, and the worker
+    // immediately fetches a fresh full list (including `idle-1`) well before WHOLE_EVERY.
+    hold_first.release();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let page = all(&bench.companion).await;
+    assert!(
+        page.rows.iter().any(|r| r.id == "idle-1"),
+        "fresh full list (with idle row) must run immediately after discarded full poll"
+    );
+
+    // Part B: Hold a failing poll, rotate expiry while it is in flight, then
+    // release the stale error: birch stays Answers with zero failure backoff.
+    let hold_err = bench.fake.hold("linked_threads:birch");
+    bench.fake.script(|script| {
+        if let Some(m) = script.machines.get_mut("birch") {
+            m.error = Some(keeper_ports::companion::CompanionError::PeerUnreachable);
+        }
+    });
+    let calls_before = asked_of(&bench, "birch");
+    tokio::time::sleep(LIVE_UNSEEN + Duration::from_secs(5)).await;
+    assert!(
+        asked_of(&bench, "birch") > calls_before,
+        "error poll parked"
+    );
+
+    // Clear the error and rotate expiry so the parked error belongs to the old generation.
+    bench.fake.script(|script| {
+        if let Some(m) = script.machines.get_mut("birch") {
+            m.error = None;
+        }
+    });
+    change(&bench, "birch", |m| {
+        m.expires_at_ms = Some(m.expires_at_ms.unwrap_or(0) + 2_000_000);
+    });
+    tokio::time::sleep(LINKS_EVERY + Duration::from_secs(5)).await;
+    hold_err.release();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let after = all(&bench.companion).await;
+    assert_eq!(
+        after.machines[0].state,
+        MachineState::Answers,
+        "stale error from previous generation must not mark replacement Silent"
+    );
+    bench.companion.stop(running).await;
+}
+
 /// Core-S4: remote `companion.transcript` (initial and incremental) and cold-path
 /// mutations naming a remote environment refuse with `OTHER_MACHINE` and zero server calls.
 #[tokio::test(start_paused = true)]

@@ -99,16 +99,29 @@ fn private(at: &Path) -> io::Result<()> {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Read a regular file (never following a symlink) up to `limit` bytes;
-/// `Ok(None)` when it is not a regular file or exceeds `limit`.
+/// Read a regular file (never following a symlink or blocking on a FIFO) up to
+/// `limit` bytes; `Ok(None)` when it is not a regular file or exceeds `limit`.
 fn read_bounded(at: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
-    let meta = std::fs::symlink_metadata(at)?;
-    if !meta.is_file() {
+
+    use rustix::fs::{Mode, OFlags};
+
+    let fd = match rustix::fs::open(
+        at,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.file_type().is_file() {
         return Ok(None);
     }
     let mut text = Vec::new();
-    let file = std::fs::File::open(at)?;
     file.take(limit.saturating_add(1)).read_to_end(&mut text)?;
     Ok((text.len() as u64 <= limit).then_some(text))
 }
@@ -234,14 +247,29 @@ pub(super) fn stands(web_data: &Path, now: Option<&(String, String)>) -> io::Res
 }
 
 /// `text` at `to`: whole, or what was there. Uses a unique same-directory
-/// staging name so overlapping writers never clobber each other's temp file.
+/// staging name so overlapping writers never clobber each other's temp file;
+/// retries on collision and only unlinks a file this call created.
 fn whole(to: &Path, text: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
-    let seq = TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut new = to.as_os_str().to_owned();
-    new.push(format!(".{}.{seq}.new", std::process::id()));
-    let written = std::fs::File::create_new(&new)
-        .and_then(|mut file| file.write_all(text))
+    let (new, mut file) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut candidate = to.as_os_str().to_owned();
+            candidate.push(format!(".{}.{seq}.new", std::process::id()));
+            match std::fs::File::create_new(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?
+    };
+    let written = file
+        .write_all(text)
         .and_then(|()| std::fs::rename(&new, to));
     if written.is_err() {
         let _ = std::fs::remove_file(&new);
@@ -409,6 +437,56 @@ mod tests {
         padded.extend_from_slice(b"trailing-garbage");
         std::fs::write(at.join(LAST), &padded).expect("padded");
         assert_eq!(last(&at), None, "overflow past LAST_MOST rejected");
+
+        // Core-M1: leaf symlinks pointing to valid files are never followed.
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_last = outside.path().join("last");
+        std::fs::write(&outside_last, br#"["env-1","t9"]"#).expect("write");
+        let _ = std::fs::remove_file(at.join(LAST));
+        std::os::unix::fs::symlink(&outside_last, at.join(LAST)).expect("symlink last");
+        assert_eq!(last(&at), None, "leaf symlink for LAST rejected");
+
+        let outside_geom = outside.path().join("geometry");
+        std::fs::write(
+            &outside_geom,
+            serde_json::to_vec(&stood).expect("geom json"),
+        )
+        .expect("write");
+        let _ = std::fs::remove_file(dir.path().join(GEOMETRY));
+        std::os::unix::fs::symlink(&outside_geom, dir.path().join(GEOMETRY)).expect("symlink geom");
+        assert_eq!(
+            geometry(dir.path()),
+            None,
+            "leaf symlink for GEOMETRY rejected"
+        );
+        let _ = std::fs::remove_file(dir.path().join(GEOMETRY));
+
+        let outside_current = outside.path().join("current");
+        std::fs::write(&outside_current, store.name()).expect("write");
+        let _ = std::fs::remove_file(dir.path().join(CURRENT));
+        std::os::unix::fs::symlink(&outside_current, dir.path().join(CURRENT))
+            .expect("symlink current");
+        assert_eq!(
+            current(dir.path()).expect("current"),
+            None,
+            "leaf symlink for CURRENT rejected"
+        );
+        let _ = std::fs::remove_file(dir.path().join(CURRENT));
+        let _ = std::fs::remove_file(at.join(LAST));
+
+        // Core-S9: a pre-existing staging path collision is skipped, not deleted.
+        let next_seq = TEMP.load(std::sync::atomic::Ordering::Relaxed);
+        let mut collide = at.join(LAST).into_os_string();
+        collide.push(format!(".{}.{next_seq}.new", std::process::id()));
+        let collide = PathBuf::from(collide);
+        std::fs::write(&collide, b"keep-me").expect("sentinel");
+        stands(&at, Some(&("env-1".into(), "t3".into()))).expect("write past collision");
+        assert_eq!(last(&at), Some(("env-1".into(), "t3".into())));
+        assert_eq!(
+            std::fs::read(&collide).expect("pre-existing file preserved"),
+            b"keep-me"
+        );
+        let _ = std::fs::remove_file(&collide);
 
         // Concurrent writers use unique staging names and leave no temp files behind.
         std::thread::scope(|s| {

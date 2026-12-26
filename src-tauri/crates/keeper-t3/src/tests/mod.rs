@@ -460,6 +460,50 @@ async fn a_session_granted_other_than_asked_is_given_back() {
     }
 }
 
+/// Core-S7: missing or mixed-type scopes on primary issuance are rejected and
+/// routed through the session cleanup / owed-debt path rather than losing the id.
+#[tokio::test]
+async fn malformed_primary_scopes_are_rejected_and_ended_or_owed() {
+    let expires_at = fixture("cli-session-issue")["stdout"]["expiresAt"].clone();
+    let payloads = [
+        json!({
+            "token": TOKEN,
+            "sessionId": SESSION,
+            "expiresAt": expires_at,
+        }),
+        json!({
+            "token": TOKEN,
+            "sessionId": SESSION,
+            "scopes": ["orchestration:read", "orchestration:operate", null],
+            "expiresAt": expires_at,
+        }),
+    ];
+    for payload in &payloads {
+        // Revocation succeeds: session is ended immediately and nothing stored.
+        let scene = Scene::new();
+        scene.cli_says("issue", &payload.to_string(), 0);
+        let refused = scene.provider().issue().await.expect_err("refused");
+        assert!(matches!(refused, CompanionError::Refused(_)), "{refused:?}");
+        assert!(
+            scene.argv().contains(&revoke_argv(&scene, SESSION)),
+            "issued session must be revoked: {:?}",
+            scene.argv()
+        );
+        assert!(scene.secrets.keys().is_empty());
+
+        // Revocation fails: session is recorded as owed (never lost) and no active token stored.
+        let scene = Scene::new();
+        scene.cli_says("issue", &payload.to_string(), 0);
+        scene.cli_says("revoke", "", 1);
+        scene.cli_says("list", &json!([{ "sessionId": SESSION }]).to_string(), 0);
+        let refused = scene.provider().issue().await.expect_err("refused");
+        assert!(matches!(refused, CompanionError::Refused(_)), "{refused:?}");
+        let stored = scene.record().expect("owed record stored");
+        assert_eq!(stored["token"], Value::Null);
+        assert_eq!(stored["owed"][0]["sessionId"], SESSION);
+    }
+}
+
 /// A store that reads and keeps nothing.
 struct ReadOnly;
 

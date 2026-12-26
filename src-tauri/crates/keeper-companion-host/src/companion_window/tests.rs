@@ -1103,14 +1103,18 @@ async fn closing_a_window_drains_and_suppresses_queued_writers_before_reopen() {
     let web_data = shell.web_data();
     until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
 
-    // Pause window A's writer before it can publish `/draft/d1`, then close A
-    // and open window B on another origin (forcing `now.stop().await`).
+    // Pause window A's writer before it can publish `/draft/d1`, capture the
+    // process-end watch before closing, then open window B on another origin.
     let hold = Arc::clone(&windows.writes).lock_owned().await;
     assert_eq!(open(&windows, &shell, ORIGIN, "/DRAFT").await, Ok(true));
-    let (mut at, open_pairing) = {
+    let (mut at, open_pairing, mut over) = {
         let state = windows.state.lock().await;
         let open = state.open.as_ref().expect("open");
-        (open.at.clone(), Arc::clone(&open.pairing))
+        (
+            open.at.clone(),
+            Arc::clone(&open.pairing),
+            open.process.over(),
+        )
     };
     at.wait_for(|at| pairing::lock(&open_pairing).is_at(at).path() == "/draft/d1")
         .await
@@ -1121,16 +1125,11 @@ async fn closing_a_window_drains_and_suppresses_queued_writers_before_reopen() {
         let shell = shell.clone();
         async move { open(&windows, &shell, "http://127.0.0.1:3774", "/").await }
     });
-    // Wait until window A's process has closed and `now.stop()` is draining A's writer.
-    let over = windows
-        .state
-        .try_lock()
-        .ok()
-        .and_then(|s| s.open.as_ref().map(|o| o.process.over()));
-    if let Some(mut over) = over {
-        let _ = over.wait_for(|v| *v).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Explicitly wait until window A's process has ended while `now.stop()` drains writers.
+    over.wait_for(|ended| *ended)
+        .await
+        .expect("window A process ended");
+    tokio::task::yield_now().await;
     assert!(
         !reopening.is_finished(),
         "reopen waits for window A's writers to drain"
@@ -1144,6 +1143,82 @@ async fn closing_a_window_drains_and_suppresses_queued_writers_before_reopen() {
         data::last(&web_data),
         Some(("env-1".into(), "t1".into())),
         "stale queued write from closed window A did not publish after close"
+    );
+    assert_eq!(shell.starts(), 2);
+}
+
+/// Core-S9: cancelling `Open::stop` while awaiting an in-flight geometry writer
+/// retains its JoinHandle so the retried close still joins it before reopen reads
+/// geometry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_stop_retains_writer_handles_for_retry() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = Arc::new(windows());
+    assert_eq!(open(&windows, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let geom = Geometry {
+        width: 910,
+        height: 710,
+        place: Some((7, 8)),
+        maximized: false,
+    };
+    let mut over = {
+        let mut state = windows.state.lock().await;
+        let open = state.open.as_mut().expect("open");
+        let data_dir = shell.data();
+        let writes = Arc::clone(&windows.writes);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        open.writers.push(tokio::spawn(async move {
+            let _guard = writes.lock().await;
+            started.notify_one();
+            release.notified().await;
+            data::remember(&data_dir, &geom).expect("remember geometry");
+        }));
+        open.process.over()
+    };
+    started.notified().await;
+
+    // Start `stop()`, let the process exit, then cancel `stop()` while it is
+    // awaiting the paused geometry writer.
+    {
+        let mut state = windows.state.lock().await;
+        let open = state.open.as_mut().expect("open");
+        let cancelled = tokio::select! {
+            _ = open.stop() => false,
+            _ = async {
+                over.wait_for(|ended| *ended).await.expect("process ended");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            } => true,
+        };
+        assert!(cancelled, "stop must remain parked on the started writer");
+        assert!(
+            !open.writers.is_empty(),
+            "cancelling stop must retain unjoined writer handles"
+        );
+    }
+
+    // Retry close via reopen on another origin: must still wait for the retained
+    // geometry writer before starting window B and reading geometry.
+    let reopening = tokio::spawn({
+        let windows = Arc::clone(&windows);
+        let shell = shell.clone();
+        async move { open(&windows, &shell, "http://127.0.0.1:3774", "/").await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !reopening.is_finished(),
+        "retried close waits for the retained writer handle"
+    );
+
+    release.notify_one();
+    assert_eq!(reopening.await.expect("joined"), Ok(true));
+    assert_eq!(
+        data::geometry(&shell.data()),
+        Some(geom),
+        "retained geometry writer finished cleanly before reopen"
     );
     assert_eq!(shell.starts(), 2);
 }

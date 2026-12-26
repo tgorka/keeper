@@ -514,3 +514,33 @@ fn leaving_marker_clears_once_another_path_is_reached() {
         assert_eq!(pairing.is_at(&stands), at(first));
     }
 }
+
+/// Core-S6: when a watch channel coalesces `B` and a genuine return to `A`
+/// before the worker samples again, the visit counter clears `leaving` on the
+/// single `seen(A)` call (including when `A` is a draft).
+#[test]
+fn coalesced_round_trip_clears_leaving_marker() {
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    for first in ["/draft/d1", "/env-1/t1"] {
+        let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/env-1/t2"));
+        assert!(pairing.pre_sign(&good).is_some());
+        let mut stands = Stands::default();
+        stands.at(first.to_owned(), Instant::now());
+        stands.drew();
+        assert_eq!(pairing.seen(&stands), Step::Go(at("/env-1/t2")));
+        assert!(!pairing.settled(&stands), "{first}: still leaving");
+
+        // Coalesced A -> B -> A before `seen` runs again.
+        stands.at("/env-1/t2".to_owned(), Instant::now());
+        stands.at(first.to_owned(), Instant::now());
+        assert_eq!(pairing.seen(&stands), Step::Nothing);
+        assert!(
+            pairing.settled(&stands),
+            "{first}: coalesced round-trip must settle"
+        );
+        assert_eq!(pairing.is_at(&stands), at(first));
+    }
+}
