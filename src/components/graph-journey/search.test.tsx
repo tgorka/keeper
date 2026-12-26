@@ -961,6 +961,21 @@ describe("the search stone (E05-REQ-16)", () => {
     await waitFor(() => expect(screen.queryByText(sentence)).toBeNull());
   }, 20_000);
 
+  it("says why the index cannot be read, and not that a model is missing", async () => {
+    const problem = "The search index of tgdrive is damaged, so only names are searched.";
+    let index: object = { words: "absent", meaning: "absent", indexed: 0, total: 0, problem };
+    answering((output) => ({ ...output, index: { ...output.index, ...index } }));
+    await opened();
+    await ask();
+    const face = within(stone() as HTMLElement);
+    expect(face.getByText(new RegExp(problem))).toBeInTheDocument();
+    expect(face.queryByText(/no meaning model/)).toBeNull();
+    // As a keeper from before says it, or one with nothing to say.
+    index = { words: "ready", meaning: "absent" };
+    fireEvent.click(screen.getByRole("tab", { name: "Exact words" }));
+    await waitFor(() => expect(face.queryByText(new RegExp(problem))).toBeNull());
+  });
+
   it("orders by date and by name what was found", async () => {
     rig();
     await opened();

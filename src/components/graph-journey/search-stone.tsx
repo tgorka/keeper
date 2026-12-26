@@ -447,7 +447,8 @@ function Notes({
     ...(problem === null ? [] : [quoted(problem.message)]),
     ...(slow.length === 0 ? [] : [`Still searching ${both(slow)}.`]),
     ...(away.length === 0 ? [] : [awaited(away)]),
-    ...(index?.meaning === "absent" && question.how !== "words"
+    ...(index?.problem == null ? [] : [index.problem]),
+    ...(index?.meaning === "absent" && index.problem == null && question.how !== "words"
       ? ["Searching by words only: this device has no meaning model."]
       : []),
     // Until then a question may find by its words alone what it also means.

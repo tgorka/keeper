@@ -907,7 +907,8 @@ fn an_index_deleted_with_its_domain_is_not_made_anew() {
     }
     // A question found it damaged, and then the replica is let go: the writer
     // wakes to both.
-    asked.0.drives[0].damaged.store(true, Ordering::Release);
+    let met = Trouble::Damaged(rusqlite::Error::InvalidQuery);
+    *asked.0.drives[0].met.lock().expect("met") = Some(met);
     world.replica.close();
     world.replica.join();
     let question = SearchQuestion {

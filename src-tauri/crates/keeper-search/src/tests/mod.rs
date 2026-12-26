@@ -15,10 +15,11 @@ mod outside;
 mod sizes;
 mod slow;
 mod timed;
+mod unreadable;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -30,10 +31,13 @@ use keeper_graph_api::{
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_testkit::blob_id;
+use rusqlite::hooks::{AuthContext, Authorization};
+use rusqlite::types::Value as SqlValue;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts};
+use crate::store::{IndexFile, Trouble};
+use crate::{Domain, Embedder, Entry, Indexes, Lease, News, Read, Texts, Unreadable};
 
 pub const DB: &str = "tgdrive";
 pub const SERVER: &str = "https://hq.example";
@@ -307,6 +311,12 @@ impl World {
         }
     }
 
+    /// The index's file, opened by nobody else.
+    pub fn opened(&self) -> rusqlite::Connection {
+        let file = IndexFile::new(self.index_file(), Unreadable::MadeAnew);
+        file.open().expect("the file")
+    }
+
     /// The index, followed.
     pub fn follow(&self, embedder: Option<Arc<dyn Embedder>>) -> Asked {
         let indexes = Arc::new(Indexes::open(vec![self.domain(embedder)]));
@@ -411,6 +421,120 @@ impl Asked {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+/// The files whose connections may not read them, while that is so.
+static SHUT: Mutex<Vec<(PathBuf, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// From now on a connection to `path` may read nothing while the answer is
+/// true: as one that is not let in by what every connection asks first.
+pub fn shut(path: &Path) -> Arc<AtomicBool> {
+    let dir = path.parent().expect("a directory").canonicalize();
+    let path = dir
+        .expect("a directory")
+        .join(path.file_name().expect("a name"));
+    let shut = Arc::new(AtomicBool::new(true));
+    SHUT.lock().expect("shut").push((path, Arc::clone(&shut)));
+    shut
+}
+
+pub fn hooked(mut db: rusqlite::Connection) -> rusqlite::Result<rusqlite::Connection> {
+    let path = db.path().map(PathBuf::from).unwrap_or_default();
+    let shut = SHUT.lock().expect("shut");
+    if let Some((_, shut)) = shut.iter().find(|(of, _)| *of == path) {
+        let shut = Arc::clone(shut);
+        db.authorizer(Some(move |_: AuthContext<'_>| {
+            match shut.load(Ordering::SeqCst) {
+                true => Authorization::Deny,
+                false => Authorization::Allow,
+            }
+        }))?;
+    }
+    Ok(db)
+}
+
+/// Whether numbers are told as text, as some builds of SQLite do.
+pub static IN_WORDS: AtomicBool = AtomicBool::new(false);
+
+pub fn told(value: SqlValue) -> SqlValue {
+    match value {
+        SqlValue::Integer(n) if IN_WORDS.load(Ordering::SeqCst) => SqlValue::Text(n.to_string()),
+        value => value,
+    }
+}
+
+/// Looks, again and again, at the files this process has open, for those
+/// SQLite makes for itself: they have no name in any directory. On Linux alone,
+/// where a process can see its own; elsewhere nothing is watched, and
+/// `every_connection_keeps_what_it_sorts_in_memory` is all there is.
+pub struct Watched {
+    #[cfg(target_os = "linux")]
+    seen: Arc<Mutex<Vec<String>>>,
+    #[cfg(target_os = "linux")]
+    looks: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    done: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Watched {
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    pub fn saw_none(&self) {
+        println!("not watched: only Linux shows a process its own files");
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Watched {
+    pub fn new() -> Self {
+        let watched = Self {
+            seen: Arc::default(),
+            looks: Arc::default(),
+            done: Arc::default(),
+        };
+        let seen = Arc::clone(&watched.seen);
+        let looks = Arc::clone(&watched.looks);
+        let done = Arc::clone(&watched.done);
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let open = std::fs::read_dir("/proc/self/fd").expect("the open files");
+                for file in open.flatten().filter_map(|fd| fd.path().read_link().ok()) {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    // `#` and a number where the system makes one without a name.
+                    let own = name.starts_with("etilqs_")
+                        || name.starts_with('#') && name.ends_with(" (deleted)");
+                    let file = file.to_string_lossy().into_owned();
+                    let mut seen = seen.lock().expect("seen");
+                    if own && !seen.contains(&file) {
+                        seen.push(file);
+                    }
+                }
+                looks.fetch_add(1, Ordering::SeqCst);
+                std::thread::yield_now();
+            }
+        });
+        watched
+    }
+
+    /// Those that were seen until now.
+    pub fn seen(&self) -> Vec<String> {
+        assert!(self.looks.load(Ordering::SeqCst) > 100, "it looked");
+        self.seen.lock().expect("seen").clone()
+    }
+
+    pub fn saw_none(&self) {
+        assert_eq!(self.seen(), [""; 0]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
     }
 }
 

@@ -321,7 +321,7 @@ fn the_largest_drive_in_numbers() {
         let indexes = open();
         let opened = began.elapsed();
         let drive = &indexes.drives[0];
-        let mut db = store::open(&drive.file).expect("the file");
+        let mut db = drive.file.open().expect("the file");
         let go_on = || Ok::<_, Trouble>(());
         let both = write::Halves {
             files: true,
@@ -416,7 +416,7 @@ fn the_largest_drive_in_numbers() {
 
     // What a revoked file costs: the word index written anew, a step at a
     // time.
-    let db = store::open(&world.index_file()).expect("the file");
+    let db = world.opened();
     store::set(&db, "sweep", "1").expect("something went");
     let mut sweep = write::Sweep::new(&db).expect("a sweep");
     let (began, mut longest) = (Instant::now(), Duration::ZERO);
