@@ -838,15 +838,23 @@ async fn project_list(
             None => (None, None),
         }
     };
+    let mut unread = false;
     let search = if text.is_empty()
         || notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing")
     {
         None
     } else {
-        SearchIndex::open_read_only(&vault.keeper_dir().join(SEARCH_DB_FILE)).ok()
+        let file = vault.keeper_dir().join(SEARCH_DB_FILE);
+        let opened = SearchIndex::open_read_only(&file).ok();
+        // One that is not there yet is no failure.
+        unread = opened.is_none() && file.exists();
+        opened
     };
     let scores = search.as_ref().and_then(|index| {
-        let lexical = index.query(&text, search_index::LEXICAL_POOL).ok()?;
+        let Ok(lexical) = index.query(&text, search_index::LEXICAL_POOL) else {
+            unread = true;
+            return None;
+        };
         let vector = vector.and_then(|(model, vector)| {
             match index.cosine_top_k(model, vector, search_index::VECTOR_POOL) {
                 Ok(scores) => Some(scores),
@@ -861,6 +869,12 @@ async fn project_list(
             None => search_index::lexical_only(&lexical),
         })
     });
+    if unread {
+        notice = Some(
+            "The search index could not be read, so what the notes say was not searched — rebuild the index."
+                .to_owned(),
+        );
+    }
 
     // A space is the query DSL; everything else is the chip filter. A space also
     // brings its own ordering (Story 44.4) — the value that has sat in

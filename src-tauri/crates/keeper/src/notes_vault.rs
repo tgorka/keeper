@@ -769,16 +769,17 @@ async fn reconcile(
                 embedding.no_model_configured = false;
                 embedding.retry_at = None;
                 let writer = Arc::clone(&search);
-                let dir = vault.keeper_dir();
+                let (dir, id) = (vault.keeper_dir(), vault.id.clone());
                 let _ = tokio::task::spawn_blocking(move || {
-                    *writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    for name in [
-                        "index.json".to_owned(),
-                        SEARCH_DB_FILE.to_owned(),
-                        format!("{SEARCH_DB_FILE}-wal"),
-                        format!("{SEARCH_DB_FILE}-shm"),
-                    ] {
-                        let _ = std::fs::remove_file(dir.join(name));
+                    let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    *writer = None;
+                    let _ = std::fs::remove_file(dir.join("index.json"));
+                    match SearchIndex::make_anew(&dir.join(SEARCH_DB_FILE), &id) {
+                        Ok(index) => *writer = Some(index),
+                        // The old one is back: whether it opens is said below.
+                        Err(_) => {
+                            tracing::warn!(vault = %id, "notes: search index could not be made anew");
+                        }
                     }
                 })
                 .await;
