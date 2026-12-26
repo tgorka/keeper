@@ -623,7 +623,7 @@ pub(crate) struct Disk {
     /// judged as usual.
     skipped_files: HashSet<Identity>,
     /// The walked folder's device, and each walked directory's (folded).
-    dev: u64,
+    pub(crate) dev: u64,
     devs: HashMap<String, u64>,
     /// Each walked directory's device and inode (folded).
     dir_ids: HashMap<String, (u64, u64)>,

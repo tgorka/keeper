@@ -340,8 +340,8 @@ impl Files {
             if let Some(folder) = row.folder.filter(|_| row.drive != DOMAIN_WIDE) {
                 if !self.is_looked_at(&row.drive)? {
                     self.send_copies(&row.drive, &folder)?;
+                    self.fetch_missing(&row.drive)?;
                 }
-                self.fetch_missing(&row.drive)?;
             }
         }
         Ok(())
@@ -1098,6 +1098,14 @@ impl Files {
             .map(|seen| (seen.inode, seen.size, seen.mtime_ns))
             .collect();
         let (were, start) = (self.missing_files(drive)?, self.local.start()?);
+        // Folders keeper knew by their device and inode: if a folder was renamed before the
+        // look, a file inside it may have come from its former place even with a new inode.
+        let mut renamed_dirs = HashMap::new();
+        for (entry_id, dir_id) in self.local.folder_ids(drive, disk.dev)? {
+            if let Some(orig) = scan.tree.path_of(&entry_id)? {
+                renamed_dirs.insert(dir_id, orig);
+            }
+        }
         let mut holds = Vec::new();
         let began = Instant::now();
         // What waits to be made here, by its folder and name.
@@ -1146,8 +1154,25 @@ impl Files {
                 .as_deref()
                 .and_then(|above| waiting.get(&(above, name_fold(name))))
                 .map(Vec::as_slice);
+            let former = (!renamed_dirs.is_empty()).then(|| {
+                let mut dir = parent_of(&file.rel);
+                while !dir.is_empty() {
+                    if let Some(orig) = disk.dir_id(dir).and_then(|id| renamed_dirs.get(&id)) {
+                        if fold_path(orig) != fold_path(dir) {
+                            if let Some(tail) =
+                                file.rel.strip_prefix(dir).and_then(|s| s.strip_prefix('/'))
+                            {
+                                return Some(join(orig, tail));
+                            }
+                        }
+                    }
+                    dir = parent_of(dir);
+                }
+                None
+            });
+            let former = former.flatten();
             let at = self::place(drive, &file.rel, id);
-            let known = (&were, awaited);
+            let known = (&were, awaited, former.as_deref());
             match self.judge(&scan.tree, &at, &file.abs, sample, known)? {
                 Judged::Goes => {
                     judged.insert(file.rel.clone(), *sample);
@@ -1207,14 +1232,15 @@ impl Files {
     }
 
     /// What a file at `at`, of which no row speaks, is after a stop, where the files `were`
-    /// are not found at their places, and a put of the content `awaited` waits for this one.
+    /// are not found at their places, a put of `awaited` waits for this one, and `former` is
+    /// its place inside a folder renamed before the look.
     fn judge(
         &self,
         tree: &LiveTree<'_>,
         at: &Seen,
         abs: &std::path::Path,
         sample: &FileSample,
-        (were, awaited): (&HashSet<u64>, Option<&[&str]>),
+        (were, awaited, former): (&HashSet<u64>, Option<&[&str]>, Option<&str>),
     ) -> Result<Judged, FilesError> {
         let Some(content) = content_of(abs, sample) else {
             let changed = sample.ctime_ns.to_string();
@@ -1236,8 +1262,14 @@ impl Files {
                 Known::Stored => HeldWhy::Loose,
                 // The stop took its name back, and may have taken of what is in it.
                 _ if were.contains(&sample.inode) => HeldWhy::Loose,
-                // The stop may have brought back what went with the drive's file there.
-                Known::HasNot if self.had_a_file_at(tree, &at.path)? => HeldWhy::Loose,
+                // The stop may have brought back what went with the drive's file there, or at
+                // its former place inside a folder renamed before the look.
+                Known::HasNot
+                    if self.had_a_file_at(tree, &at.path)?
+                        || self.known_under_former(tree, former)? =>
+                {
+                    HeldWhy::Loose
+                }
                 Known::HasNot => return Ok(Judged::Goes),
                 Known::NotNow => return Ok(Judged::Waits),
                 // It answers, and will not say: a person has to, and nothing else waits for it.
@@ -1245,6 +1277,18 @@ impl Files {
             },
         };
         Ok(Judged::Held(hold(at, sample, content, why)))
+    }
+
+    /// Whether the drive has or had a file at `former` (inside a renamed drive folder).
+    fn known_under_former(
+        &self,
+        tree: &LiveTree<'_>,
+        former: Option<&str>,
+    ) -> Result<bool, FilesError> {
+        let Some(former) = former else {
+            return Ok(false);
+        };
+        Ok(tree.at(former)?.is_some() || self.had_a_file_at(tree, former)?)
     }
 
     /// Whether the drive has deleted a file that was at `rel`.

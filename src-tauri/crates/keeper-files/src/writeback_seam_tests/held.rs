@@ -1072,9 +1072,9 @@ fn an_older_version_without_a_row_is_no_new_file() {
             here.offline(false);
         }
         here.passes(4);
-        // Its folder has followed the drive's by now. Offline it was still the version the
-        // drive has, as far as this device knew.
-        let held: &[&str] = if offline { &[] } else { &["two/a.md"] };
+        // Its folder has followed the drive's by now, and the older version without a row is
+        // held until chosen, whether the device started online or offline.
+        let held = &["two/a.md"];
         assert_eq!(here.to_check(), held, "offline {offline}");
         assert_eq!(
             live_with(&here.world, b"version one"),

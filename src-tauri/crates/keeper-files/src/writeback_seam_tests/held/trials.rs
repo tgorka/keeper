@@ -1170,3 +1170,31 @@ fn mine_twice() {
     assert_eq!(h.on_the_drive(&id), Some(cid(&WHOLE[..WHOLE.len() / 2])));
     assert_eq!(h.sent().len(), 1);
 }
+
+#[test]
+fn renamed_folder_with_replaced_torn_file() {
+    let mut h = Here::pinned(false);
+    let (_dir, id) = h.file_in("box", "a.md", b"version one");
+    h.passes(2);
+    replace_on_server(&h.world, &id, WHOLE);
+    // Simulate a replacement rename landing with torn bytes (new inode) before seen updated.
+    save_by_rename(&h.path("box/a.md"), &WHOLE[..WHOLE.len() / 2]);
+    h.stop();
+    // Rename the folder before the look begins.
+    fs::rename(h.path("box"), h.path("box renamed")).unwrap();
+    h.passes(4);
+    assert_eq!(
+        live_with(&h.world, &WHOLE[..WHOLE.len() / 2]),
+        0,
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert!(
+        h.to_check().iter().any(|p| p == "box renamed/a.md"),
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert_eq!(h.sent(), Vec::new());
+}

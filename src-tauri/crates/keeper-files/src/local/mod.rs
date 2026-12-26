@@ -1546,6 +1546,7 @@ impl Files {
             };
             if drive.drive == DOMAIN_WIDE
                 || only.is_some_and(|only| only != drive.drive)
+                || self.local.is_unwalked(&drive.drive)?
                 || self.generation_of(&drive.drive, folder)?.is_none()
             {
                 continue;
