@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::drive_settings::{
-    boot_device_facts, cache_path, clear, evaluate, follow, install_cached_at_boot, load_cached,
-    save_cached, CachedDriveSettings, Evaluation, DRIVE_SETTINGS_PATH,
+    boot_device_facts, cache_path, clear, clear_cached, evaluate, follow, install_cached_at_boot,
+    load_cached, save_cached, CacheRead, CachedDriveSettings, Evaluation, DRIVE_SETTINGS_PATH,
 };
 
 const SERVER: &str = "https://hq.example.org";
@@ -551,7 +551,10 @@ async fn broken_file_keeps_last_good_copy_and_names_fault() {
         broken.faults[0].message
     );
     assert_eq!(
-        load_cached(&data_dir).map(|c| c.text),
+        match load_cached(&data_dir) {
+            CacheRead::Loaded(c) => Some(c.text),
+            other => panic!("expected loaded cache, got {other:?}"),
+        },
         Some(good.to_owned()),
         "cache file must not be overwritten with broken TOML"
     );
@@ -831,4 +834,147 @@ async fn sign_out_and_account_change_drop_values_and_copy() {
     assert_eq!(config::setting_override("recording.fps"), None);
     let _ = DRIVE_SETTINGS_PATH;
     hq.shutdown().await;
+}
+
+/// S1: corrupt JSON, sealed (`.kseal`) companions, symlinks, and unreadable
+/// `hq/drive-settings.json` files are never mistaken for absent, never
+/// overwritten by `save_cached` or `evaluate`, and never deleted by
+/// `clear_cached` or `clear`.
+#[tokio::test]
+async fn corrupt_sealed_and_unreadable_cache_is_never_treated_as_empty_or_overwritten() {
+    let _cleanup = Cleanup;
+    let world = World::new();
+    let data_dir = world.data_dir();
+    let path = cache_path(&data_dir);
+    std::fs::create_dir_all(path.parent().expect("hq parent")).expect("mkdir");
+
+    let valid_entry = CachedDriveSettings {
+        server: SERVER.to_owned(),
+        account_id: None,
+        actor_id: "ana".to_owned(),
+        domain: "alpha".to_owned(),
+        drive: "alpha".to_owned(),
+        content_id: None,
+        text: "[settings]\n\"recording.fps\" = 60\n".to_owned(),
+    };
+
+    // 1. Corrupt JSON: explicitly reported as Corrupt, never overwritten, never deleted.
+    let corrupt_bytes = b"{not valid json";
+    std::fs::write(&path, corrupt_bytes).expect("write corrupt");
+    assert!(
+        matches!(load_cached(&data_dir), CacheRead::Corrupt(_)),
+        "corrupt JSON must not look absent"
+    );
+    let facts = boot_device_facts(&data_dir, "alpha-box", DeviceClass::Desktop);
+    assert!(!install_cached_at_boot(&data_dir, &facts));
+    assert!(
+        save_cached(&data_dir, &valid_entry).is_err(),
+        "save_cached must refuse to overwrite corrupt JSON"
+    );
+    clear(&data_dir);
+    assert_eq!(
+        std::fs::read(&path).expect("still present"),
+        corrupt_bytes,
+        "clear must not delete corrupt JSON"
+    );
+
+    // Live `evaluate` with a valid drive file installs layers in memory while
+    // leaving the corrupt cache file untouched on disk.
+    let server = DriveServer::of(&["alpha"]);
+    server.seed_drive("alpha", "alpha");
+    world.paired(SERVER, &["alpha"]);
+    let hq = start_hq(
+        &world,
+        &server,
+        Some(vec![entry("alpha", Personal)]),
+        "alpha-box",
+    )
+    .await;
+    server.put_keeper_toml("alpha", "[settings]\n\"recording.fps\" = 45\n", Some(&hq));
+    let Evaluation::Install {
+        layers: Some(layers),
+        ..
+    } = evaluate(
+        &hq,
+        DeviceClass::Desktop,
+        &open_local_files,
+        &open_local_files,
+    )
+    else {
+        panic!("expected live layers from drive");
+    };
+    assert_eq!(layers.overrides["recording.fps"].value, "45");
+    assert_eq!(
+        std::fs::read(&path).expect("corrupt file untouched"),
+        corrupt_bytes
+    );
+    // Even after confirmed deletion on drive, corrupt cache stays untouched.
+    server.delete_keeper_toml("alpha");
+    let eval = evaluate(
+        &hq,
+        DeviceClass::Desktop,
+        &open_local_files,
+        &open_local_files,
+    );
+    assert_eq!(
+        eval,
+        Evaluation::Install {
+            layers: None,
+            retry: false,
+        }
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("corrupt file still untouched"),
+        corrupt_bytes
+    );
+    hq.shutdown().await;
+    std::fs::remove_file(&path).expect("clean up corrupt fixture");
+
+    // 2. `.kseal` companion alone (or alongside plain): reported Unreadable, untouched.
+    let sealed_path = {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(keeper_ports::sealed::SEALED_ENDING);
+        std::path::PathBuf::from(os)
+    };
+    std::fs::write(&sealed_path, b"sealed-ciphertext").expect("write sealed");
+    assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
+    assert!(save_cached(&data_dir, &valid_entry).is_err());
+    clear_cached(&data_dir);
+    assert_eq!(
+        std::fs::read(&sealed_path).expect("sealed file untouched"),
+        b"sealed-ciphertext"
+    );
+    assert!(!path.exists(), "must not create plain file beside .kseal");
+    std::fs::remove_file(&sealed_path).expect("clean up sealed fixture");
+
+    // 3. Symlink and unreadable permissions (Unix): reported Unreadable, untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let target = data_dir.join("target-outside.json");
+        std::fs::write(&target, b"keep-me").expect("target");
+        symlink(&target, &path).expect("symlink");
+        assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert!(std::fs::symlink_metadata(&path)
+            .expect("symlink untouched")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read(&target).expect("target untouched"),
+            b"keep-me"
+        );
+        std::fs::remove_file(&path).expect("remove symlink");
+
+        std::fs::write(&path, b"{}").expect("write file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(matches!(load_cached(&data_dir), CacheRead::Unreadable(_)));
+        assert!(save_cached(&data_dir, &valid_entry).is_err());
+        clear_cached(&data_dir);
+        assert!(std::fs::symlink_metadata(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore mode");
+        std::fs::remove_file(&path).expect("remove file");
+    }
 }

@@ -334,6 +334,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
             format!("{actor}.recordings.tmp")
         }
         "*.json" if file == "keeper-settings/src/publish.rs" => format!("{actor}.settings/"),
+        "copy.db" if file == "keeper-settings/src/preview.rs" => {
+            ".settings-preview-staging/".into()
+        }
         "*.part" if file == "keeper-files/src/cache.rs" => return,
         ".*.part"
             if matches!(

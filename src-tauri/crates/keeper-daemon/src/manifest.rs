@@ -213,6 +213,7 @@ pub static STORES: &[Store] = &[
 
     // Staged files that can remain after an interrupted write.
     shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell(".settings-preview-staging/", State, Rebuildable, CreateNew, Plain("ephemeral offline dry-run copy, refused on protected devices")),
     shell(".telemetry-*.tmp", State, Local, CreateNew, Plain("honour consent at startup")),
     shell(".keeper.*.tmp", State, Local, Overwrite, Sealed),
 
