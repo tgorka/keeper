@@ -225,6 +225,8 @@ fn waits(pending: &Pending) -> PutReport {
 enum StoreSays {
     /// The store was not reached: the put waits.
     Nothing,
+    /// The store was reached, and this upload's placement is not confirmed yet.
+    PlacementPending(ReplicaError),
     /// It does not take these bytes for this place, and never will.
     Refused(ReplicaError),
     /// Anything else, on this side or that: what became of them is not known, and the put is asked
@@ -238,11 +240,17 @@ const PLACE_REFUSED: &str = "files.invalid_request";
 
 impl StoreSays {
     fn of(error: ReplicaError) -> Self {
+        let placement_pending = matches!(
+            &error,
+            ReplicaError::Remote { code, .. } if code == keeper_ports::transfer::PLACEMENT_PENDING
+        );
         let refused = matches!(
             &error,
             ReplicaError::Remote { code, retryable: false, .. } if code == PLACE_REFUSED
         );
-        if unreachable(&error) {
+        if placement_pending {
+            Self::PlacementPending(error)
+        } else if unreachable(&error) {
             Self::Nothing
         } else if refused {
             Self::Refused(error)
@@ -250,6 +258,14 @@ impl StoreSays {
             Self::Uncertain(error)
         }
     }
+}
+
+/// How [`Files::recover_staged`] ended for a queued put's handoff.
+enum Recovered {
+    Done,
+    Unreached,
+    /// Placement of a conflict copy is pending: keep waiting without blocking later saves.
+    Held,
 }
 
 impl Files {
@@ -329,10 +345,29 @@ impl Files {
     /// drive as this device has it and in its queue. Asked with the queue's
     /// lock held.
     fn still_relied(&self, op: &PendingOp, relies: Relies<'_>) -> Result<(), FilesError> {
+        let waiting = self.queue.load()?;
+        self.still_relied_with(op, relies, &waiting)
+    }
+
+    fn still_relied_with(
+        &self,
+        op: &PendingOp,
+        relies: Relies<'_>,
+        waiting: &[Pending],
+    ) -> Result<(), FilesError> {
         match (relies, op) {
             (Relies::Nothing, _) => Ok(()),
             (Relies::On(expected), PendingOp::Replace { entry_id, .. }) => {
-                self.still_at(entry_id, expected)
+                let revision = self.revision_of(entry_id)?;
+                let has_waiting = waiting.iter().any(|earlier| earlier.entry_id() == entry_id);
+                if has_waiting || revision.as_deref() != Some(expected) {
+                    return Err(FilesError::Changed {
+                        entry_id: entry_id.to_owned(),
+                        revision,
+                        waiting: has_waiting,
+                    });
+                }
+                Ok(())
             }
             (Relies::On(_), PendingOp::Create { entry_id, .. }) => Err(FilesError::Changed {
                 entry_id: entry_id.clone(),
@@ -352,7 +387,6 @@ impl Files {
                 if let Some(there) = self.child_by_fold(parent_id, &fold)? {
                     return Err(FilesError::Exists(there.id));
                 }
-                let waiting = self.queue.load()?;
                 match waiting.iter().find(|earlier| same_place(&earlier.op, op)) {
                     Some(earlier) => Err(FilesError::Exists(earlier.entry_id().to_owned())),
                     None => Ok(()),
@@ -605,22 +639,25 @@ impl Files {
             refused: None,
             written,
             landed: false,
+            domain: None,
+            membership: None,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
         // than racing it into a conflict copy of the person's own bytes.
         let _queue_guard = self.lock_queue();
-        // Again, in the step that writes it: the bytes took their time.
-        self.still_relied(&pending.op, relies)?;
-        let mut waiting = self.queue.load()?;
-        waiting.retain(|earlier| {
-            !matches!(earlier.body, Some(PendingBody::Source(_)))
-                || !same_place(&earlier.op, &pending.op)
-                // Preserve a started handoff even when offline or its directory is unreadable.
-                || !matches!(self.queue.handoff(&earlier.request_id).try_exists(), Ok(false))
-        });
-        self.queue
-            .save(waiting.iter().chain(std::iter::once(&pending)))?;
+        // Again, in the step that writes it, serialized under the queue file lock.
+        self.queue.mutate(|waiting| {
+            self.still_relied_with(&pending.op, relies, waiting)?;
+            waiting.retain(|earlier| {
+                !matches!(earlier.body, Some(PendingBody::Source(_)))
+                    || !same_place(&earlier.op, &pending.op)
+                    // Preserve a started handoff even when offline or its directory is unreadable.
+                    || !matches!(self.queue.handoff(&earlier.request_id).try_exists(), Ok(false))
+            });
+            waiting.push(pending.clone());
+            Ok((true, ()))
+        })?;
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
@@ -875,10 +912,10 @@ impl Files {
     }
 
     /// Take over what a commit cut short had already stored of `pending`'s
-    /// bytes, if anything; `false` when that cannot be asked now.
-    fn recover_staged(&self, pending: &mut Pending) -> Result<bool, FilesError> {
+    /// bytes, if anything.
+    fn recover_staged(&self, pending: &mut Pending) -> Result<Recovered, FilesError> {
         let Some(transfer) = &self.transfer else {
-            return Ok(false);
+            return Ok(Recovered::Unreached);
         };
         let handoff = self.queue.handoff(&pending.request_id);
         match transfer.recover_put(&handoff, &pending.content_id, pending.size) {
@@ -886,11 +923,18 @@ impl Files {
                 // Historic send counters belong to the handoff, not to this replay call.
                 pending.body = PendingBody::after_stage(staged).2;
                 self.queue.settle(&pending.request_id, Some(pending))?;
-                Ok(true)
+                Ok(Recovered::Done)
             }
-            Ok(None) => Ok(true),
-            Err(error) if unreachable(&error) => Ok(false),
-            Err(error) => Err(error.into()),
+            Ok(None) => Ok(Recovered::Done),
+            Err(error) => match StoreSays::of(error) {
+                StoreSays::Nothing => Ok(Recovered::Unreached),
+                StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
+                    tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                    Ok(Recovered::Held)
+                }
+                StoreSays::PlacementPending(_) => Ok(Recovered::Unreached),
+                StoreSays::Refused(error) | StoreSays::Uncertain(error) => Err(error.into()),
+            },
         }
     }
 
@@ -945,8 +989,13 @@ impl Files {
             if matches!(pending.body, Some(PendingBody::Source(_)))
                 && self.goes_into_temp(&pending)?
             {
-                if !self.recover_staged(&mut pending)? {
-                    return Ok(report);
+                match self.recover_staged(&mut pending)? {
+                    Recovered::Done => {}
+                    Recovered::Unreached => return Ok(report),
+                    Recovered::Held => {
+                        report.held = true;
+                        return Ok(report);
+                    }
                 }
                 if matches!(pending.body, Some(PendingBody::Source(_))) {
                     self.queue.settle(&pending.request_id, None)?;
@@ -958,7 +1007,9 @@ impl Files {
             match self.revive_parent(&mut pending)? {
                 Parent::Ready => {}
                 Parent::Waiting => return Ok(report),
-                Parent::Refused(reason) => return self.keep_refused(pending, report, reason),
+                Parent::Refused(reason) => {
+                    return self.keep_refused(pending, report, reason, false);
+                }
                 Parent::Dropped(why) => {
                     self.queue.settle(&pending.request_id, None)?;
                     crate::queue::Queue::release_handoff(&self.queue.handoff(&pending.request_id))?;
@@ -975,14 +1026,21 @@ impl Files {
                         return Ok(report);
                     }
                     // The file keeps what it has, and the person their bytes.
-                    Err(FilesError::Marked(why)) => return self.keep_refused(pending, report, why),
+                    Err(FilesError::Marked(why)) => {
+                        return self.keep_refused(pending, report, why, false);
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            if matches!(pending.body, Some(PendingBody::Source(_)))
-                && !self.recover_staged(&mut pending)?
-            {
-                return Ok(report);
+            if matches!(pending.body, Some(PendingBody::Source(_))) {
+                match self.recover_staged(&mut pending)? {
+                    Recovered::Done => {}
+                    Recovered::Unreached => return Ok(report),
+                    Recovered::Held => {
+                        report.held = true;
+                        return Ok(report);
+                    }
+                }
             }
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
                 let Some(transfer) = &self.transfer else {
@@ -1026,8 +1084,14 @@ impl Files {
                     }
                     Err(error) => match StoreSays::of(error) {
                         StoreSays::Nothing => return Ok(report),
+                        StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
+                            tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                            report.held = true;
+                            return Ok(report);
+                        }
+                        StoreSays::PlacementPending(_) => return Ok(report),
                         StoreSays::Refused(why) if pending.conflict_of.is_some() => {
-                            return self.keep_refused(pending, report, why.to_string());
+                            return self.keep_refused(pending, report, why.to_string(), false);
                         }
                         StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
                             return Err(error.into());
@@ -1063,8 +1127,14 @@ impl Files {
                         }
                         return match StoreSays::of(error) {
                             StoreSays::Nothing => Ok(report),
+                            StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
+                                tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                                report.held = true;
+                                Ok(report)
+                            }
+                            StoreSays::PlacementPending(_) => Ok(report),
                             StoreSays::Refused(why) if pending.conflict_of.is_some() => {
-                                self.keep_refused(pending, report, why.to_string())
+                                self.keep_refused(pending, report, why.to_string(), false)
                             }
                             StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
                                 Err(error.into())
@@ -1123,7 +1193,7 @@ impl Files {
                     // away, only named and sent again.
                     Outcome::Rejected if pending.conflict_of.is_some() => {
                         let reason = receipt.reason.unwrap_or_else(|| "rejected".to_owned());
-                        return self.keep_refused(pending, report, reason);
+                        return self.keep_refused(pending, report, reason, true);
                     }
                     Outcome::Rejected => {
                         self.queue.settle(&pending.request_id, None)?;
@@ -1289,6 +1359,8 @@ impl Files {
             refused: None,
             written: pending.written,
             landed: false,
+            domain: None,
+            membership: None,
         })
     }
 
@@ -1367,20 +1439,28 @@ impl Files {
     }
 
     /// `pending` stays in the queue under `reason`, to be sent again by the
-    /// next flush; the card names its path meanwhile. A refused request is
-    /// final on the server (asked again, it answers the same receipt), so
-    /// the retry goes under a request id of its own.
+    /// next flush; the card names its path meanwhile. `rotate_request`: set
+    /// only when the server returned a final `Rejected` receipt for
+    /// `pending.request_id` itself (asked again, it answers the same receipt);
+    /// refusals of parent revival, mark removal, or upload grants never
+    /// resolved `pending.request_id` and keep both it and its handoff intact.
     fn keep_refused(
         &self,
         mut pending: Pending,
         mut report: PutReport,
         reason: String,
+        rotate_request: bool,
     ) -> Result<PutReport, FilesError> {
         tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
-        let refused = std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string());
-        crate::queue::Queue::release_handoff(&self.queue.handoff(&refused))?;
+        let previous = if rotate_request {
+            let refused = std::mem::replace(&mut pending.request_id, ulid::Ulid::new().to_string());
+            crate::queue::Queue::release_handoff(&self.queue.handoff(&refused))?;
+            refused
+        } else {
+            pending.request_id.clone()
+        };
         pending.refused = Some(reason.clone());
-        self.queue.settle(&refused, Some(&pending))?;
+        self.queue.settle(&previous, Some(&pending))?;
         report.outcome = PutOutcome::Refused { reason };
         Ok(report)
     }

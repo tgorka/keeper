@@ -201,16 +201,16 @@ impl Files {
         }
     }
 
-    /// Join, and bring the file's draft home, unless another process does (`drafts` is false);
-    /// the caller holds [`Self::bringing`].
+    /// Join, always enabling this session's own draft persistence, and bring prior drafts home
+    /// when `recover_prior` is true (this process holds the entry lock).
     fn join_held(
         &self,
         entry_id: &str,
         unsaved: Option<LiveUnsavedDraft>,
         coalesce_window: Duration,
-        drafts: bool,
+        recover_prior: bool,
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
-        if drafts {
+        if recover_prior {
             // Before the server is asked, which may have closed the draft's opening by now.
             self.note_arrivals(&LiveDrafts::of(self), entry_id);
         }
@@ -224,9 +224,7 @@ impl Files {
         let Some(mut session) = session else {
             return (answer, None);
         };
-        if drafts {
-            session.keep_drafts_in(LiveDrafts::of(self));
-        }
+        session.keep_drafts_in(LiveDrafts::of(self), recover_prior);
         let session = Arc::new(Mutex::new(session));
         self.open_live()
             .insert(entry_id.to_owned(), Arc::downgrade(&session));

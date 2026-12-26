@@ -2619,11 +2619,11 @@ impl LiveSession {
     // A page that is left, comes back, or finds its file under another roof
     // -----------------------------------------------------------------------
 
-    /// Keep unsent work in `drafts` from now on, and take over what an earlier session on this
-    /// file left there. Words that cannot be merged for certain are set aside for a copy beside the
-    /// file ([`crate::Files::place_copies`]).
-    pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts) {
-        let mut left = if self.role == LiveRole::Editor {
+    /// Keep unsent work in `drafts` from now on, and when `recover_prior` is true take over what
+    /// an earlier session on this file left there. Words that cannot be merged for certain are set
+    /// aside for a copy beside the file ([`crate::Files::place_copies`]).
+    pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts, recover_prior: bool) {
+        let mut left = if recover_prior && self.role == LiveRole::Editor {
             drafts.of_actor(&self.entry_id, &self.source.actor)
         } else {
             Vec::new()
@@ -2647,8 +2647,10 @@ impl LiveSession {
         }
         if goes_on < left.len() {
             let (place, draft) = left.swap_remove(goes_on);
-            self.draft_place = Some(place.clone());
-            match self.take_over(&draft) {
+            // Keep this session's own unique draft place separate from `place` so we never
+            // clobber or unlink a concurrent writer's file.
+            self.draft_place = None;
+            match self.take_over(&place, &draft) {
                 Taken::Over => {}
                 Taken::DoesNotFit => self.draft_place = None,
                 Taken::Doubtful => {
@@ -2673,7 +2675,7 @@ impl LiveSession {
         }
     }
 
-    fn take_over(&mut self, draft: &LiveDraft) -> Taken {
+    fn take_over(&mut self, prior_place: &Path, draft: &LiveDraft) -> Taken {
         let same_opening = draft.opened_at_ms == self.opened_at_ms
             && draft.opened_by_actor == self.opened_by_actor;
         if !same_opening {
@@ -2742,15 +2744,17 @@ impl LiveSession {
             self.doc.note_holds(&self.source.client, &held);
             self.pending_local_edits |= !held.is_empty();
         }
-        // It is there until what was just merged has arrived.
-        self.draft_kept = Some((0, Instant::now()));
         // The refusals of its old commits are answered by this.
         self.handled_refused_commits
             .extend(draft.commits.iter().cloned());
         // From here it is a draft of this opening and of what is known of it now, on the disk
-        // before anything is sent. Taken over once more as it was, it would be compared with what
-        // others have made of the text by then, also for what this opening's row has already.
-        self.keep_owed(Keep::Now);
+        // under this session's own path before anything is sent. Only once our new draft is
+        // durably on disk (or everything already arrived) do we remove the prior draft file.
+        self.draft_kept = None;
+        let kept = self.keep_owed(Keep::Now);
+        if kept {
+            LiveDrafts::remove(prior_place);
+        }
         let _ = self.push(standing);
         self.keep_owed(Keep::Looking);
         Taken::Over
@@ -2990,15 +2994,11 @@ impl LiveSession {
                 owed.push(commit.clone());
             }
         }
-        // Found when there is something to put there: never where another draft lies.
-        let place = match self.draft_place.take() {
-            Some(place) => Some(place),
-            None => drafts.free_place(&self.entry_id, &self.source.actor),
-        };
-        let Some(place) = place else {
-            tracing::warn!(entry_id = %self.entry_id, "files: no place for a live draft");
-            return self.draft_was_not_kept();
-        };
+        // Each session gets its own unique draft pathname so concurrent writers never collide.
+        let place = self
+            .draft_place
+            .take()
+            .unwrap_or_else(|| drafts.new_place(&self.entry_id));
         let text = self.doc.text();
         let draft = LiveDraft {
             entry_id: self.entry_id.clone(),
@@ -3011,6 +3011,8 @@ impl LiveSession {
             text,
             crdt: hex::encode(self.doc.encode_full_state()),
             commits: owed,
+            membership: None,
+            membership_unverified: false,
         };
         match drafts.save(&place, &draft) {
             Ok(()) => {

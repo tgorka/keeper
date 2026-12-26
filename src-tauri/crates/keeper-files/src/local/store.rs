@@ -285,34 +285,32 @@ impl LocalStore {
         .map_err(db_err)
     }
 
+    /// The domain this store belongs to.
+    pub(crate) fn domain(&self) -> &str {
+        &self.domain
+    }
+
     /// How often the domain was left on this device, by whichever process.
     pub(crate) fn departures(&self) -> Result<i64, FilesError> {
         departures(&self.conn(), &self.departures_key()).map_err(db_err)
     }
 
-    /// Run `write` unless the domain was left, or was since there were `departures`. Leaving, of
-    /// this process or of another, waits for its end, and so does every other writer of this
-    /// store: it is for a file or two. `write` itself never asks this store, which it has locked.
-    /// `None`: it did not run.
-    pub(crate) fn while_held<T>(
-        &self,
-        departures_then: i64,
-        write: impl FnOnce() -> T,
-    ) -> Result<Option<T>, FilesError> {
-        let mut conn = self.conn();
-        // At once the only writer, before anything is read.
-        let held = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let marked: bool = held
+    /// Whether the domain is still held at `departures_then` (not marked left, and `departures`
+    /// has not moved). Read-only and never held across disk I/O or `sync_all`.
+    pub(crate) fn is_held(&self, departures_then: i64) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        let marked: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
                 params![self.left_key()],
                 |row| row.get(0),
             )
             .map_err(db_err)?;
-        let now = departures(&held, &self.departures_key()).map_err(db_err)?;
-        Ok((!marked && now == departures_then).then(write))
+        if marked {
+            return Ok(false);
+        }
+        let now = departures(&conn, &self.departures_key()).map_err(db_err)?;
+        Ok(now == departures_then)
     }
 
     /// The `meta` key that counts the departures: unlike the mark it stays when the domain is
@@ -321,15 +319,52 @@ impl LocalStore {
         format!("departures:{}:{}", self.server, self.domain)
     }
 
+    /// The `meta` key recording that a full directory purge for this departure has not finished.
+    fn purge_key(&self) -> String {
+        format!("purge_pending:{}:{}", self.server, self.domain)
+    }
+
+    /// Whether an earlier `leave` recorded a full directory purge that did not finish.
+    pub(crate) fn purge_pending(&self) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+            params![self.purge_key()],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Record that the full directory purge for a departure finished.
+    pub(crate) fn clear_purge_pending(&self) -> Result<(), FilesError> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![self.purge_key()])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     /// In one transaction: delete this server and domain's rows of `materialized`,
-    /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, and set `meta` key `left` to `domain`.
+    /// `pins`, `pin_rules`, `pending`, `seen`, and `brought`, set `meta` key `left` to `domain`,
+    /// and advance the departure counter.
     ///
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn mark_left(&self) -> Result<(), FilesError> {
+        self.mark_left_inner(false)
+    }
+
+    /// Like [`Self::mark_left`], and also records `purge_pending` in the same transaction so an
+    /// interrupted or failed filesystem cleanup is finished before any rejoin uses the directory.
+    pub(crate) fn mark_left_and_purge(&self) -> Result<(), FilesError> {
+        self.mark_left_inner(true)
+    }
+
+    fn mark_left_inner(&self, purge_pending: bool) -> Result<(), FilesError> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         tx.execute(
             "DELETE FROM materialized WHERE server = ?1 AND domain = ?2",
             params![&self.server, &self.domain],
@@ -376,6 +411,13 @@ impl LocalStore {
             params![self.departures_key(), left.to_string()],
         )
         .map_err(db_err)?;
+        if purge_pending {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.purge_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)
     }
 

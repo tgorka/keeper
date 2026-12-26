@@ -636,10 +636,13 @@ impl Files {
                 refused: None,
                 written: false,
                 landed: true,
+                domain: None,
+                membership: None,
             };
-            let waiting = self.queue.load()?;
-            self.queue
-                .save(waiting.iter().chain(std::iter::once(&landed)))?;
+            self.queue.mutate(|waiting| {
+                waiting.push(landed);
+                Ok((true, ()))
+            })?;
         }
         Ok(Restored::Restored)
     }

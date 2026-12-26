@@ -104,6 +104,13 @@ pub struct Pending {
     /// go of only once that mark is off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landed: bool,
+    /// The domain that queued this put, when written with membership tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// The membership generation (`departures` count) of this domain when this put was queued.
+    /// `None` only on queues written before membership generations existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<i64>,
 }
 
 impl Pending {
@@ -129,6 +136,9 @@ impl Pending {
     }
 }
 
+/// Exclusive cross-process file lock for serializing read-modify-write of the queue file.
+struct QueueLock(#[allow(dead_code)] Option<std::fs::File>);
+
 /// The queue's file.
 #[derive(Debug, Clone)]
 pub struct Queue {
@@ -153,6 +163,31 @@ impl Queue {
         self
     }
 
+    fn lock_file(&self) -> PathBuf {
+        self.file.with_added_extension("lock")
+    }
+
+    fn acquire_lock(&self) -> Result<QueueLock, FilesError> {
+        let fail = |error: std::io::Error| FilesError::storage("queue lock", &error);
+        if let Some(dir) = self.file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.lock_file())
+            .map_err(fail)?;
+        match file.lock() {
+            Ok(()) => Ok(QueueLock(Some(file))),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                tracing::warn!(%error, "files: queue lock unsupported on this volume");
+                Ok(QueueLock(None))
+            }
+            Err(error) => Err(fail(error)),
+        }
+    }
+
     /// Kept beside the queue, including offline, and isolated from other requests
     /// for the same bytes or target. A queue field is never a pathname component.
     pub(crate) fn handoff(&self, request_id: &str) -> PathBuf {
@@ -171,14 +206,72 @@ impl Queue {
         }
     }
 
-    /// Every waiting put, oldest first.
-    pub fn load(&self) -> Result<Vec<Pending>, FilesError> {
+    /// Every entry stored in the queue file without membership filtering.
+    pub(crate) fn load_raw(&self) -> Result<Vec<Pending>, FilesError> {
         match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| FilesError::Storage(format!("queue: {error}"))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(FilesError::storage("queue", &error)),
         }
+    }
+
+    /// Every waiting put of this domain and membership generation, oldest first.
+    pub fn load(&self) -> Result<Vec<Pending>, FilesError> {
+        let all = self.load_raw()?;
+        let Some(membership) = &self.membership else {
+            return Ok(all);
+        };
+        let domain = membership.domain();
+        let current = membership.departures();
+        Ok(all
+            .into_iter()
+            .filter(|pending| {
+                pending
+                    .domain
+                    .as_deref()
+                    .is_none_or(|entry_domain| entry_domain == domain)
+                    && crate::membership_matches(pending.membership, false, current)
+            })
+            .collect())
+    }
+
+    /// Remove any entries belonging to an earlier departure generation of this domain (along with
+    /// their handoffs and any `.words` files under `drafts_dir`). Fast no-op when none are stale.
+    pub(crate) fn purge_stale(&self, drafts_dir: &std::path::Path) -> Result<usize, FilesError> {
+        let Some(membership) = &self.membership else {
+            return Ok(0);
+        };
+        let domain = membership.domain();
+        let current = membership.departures();
+        let has_stale = self.load_raw()?.iter().any(|pending| {
+            pending
+                .domain
+                .as_deref()
+                .is_none_or(|entry_domain| entry_domain == domain)
+                && crate::membership_is_stale(pending.membership, current)
+        });
+        if !has_stale {
+            return Ok(0);
+        }
+        let _lock = self.acquire_lock()?;
+        let (other_domains, newer, stale, mine) = self.partition_for(self.load_raw()?, membership);
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
+        if combined.is_empty() {
+            match std::fs::remove_file(&self.file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FilesError::storage("queue", &error)),
+            }
+        } else {
+            self.write_atomic(combined.iter(), None)?;
+        }
+        let removed = stale.len();
+        self.cleanup_stale(&stale, drafts_dir);
+        Ok(removed)
     }
 
     /// Replace the queue with `pending`, durably.
@@ -189,15 +282,101 @@ impl Queue {
         &self,
         pending: impl IntoIterator<Item = &'a Pending>,
     ) -> Result<(), FilesError> {
-        match &self.membership {
-            Some(membership) => membership
-                .write(|| self.write(pending))?
-                .unwrap_or_else(|| Err(FilesError::Storage("queue: the domain was left".into()))),
-            None => self.write(pending),
+        let items: Vec<Pending> = pending.into_iter().cloned().collect();
+        self.mutate(|mine| {
+            *mine = items;
+            Ok((true, ()))
+        })
+    }
+
+    /// Read, modify, and durably write this domain's queue under an exclusive cross-process file
+    /// lock, without holding any SQLite transaction across disk `sync_all`.
+    ///
+    /// `edit` receives the current generation's waiting puts for this domain and returns
+    /// `(changed, value)`. Stale entries from earlier departure generations are purged; entries
+    /// of other domains or newer generations are preserved untouched.
+    pub(crate) fn mutate<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<Pending>) -> Result<(bool, T), FilesError>,
+    ) -> Result<T, FilesError> {
+        let _lock = self.acquire_lock()?;
+        if let Some(membership) = &self.membership {
+            if !membership.is_held()? {
+                return Err(FilesError::Storage("queue: the domain was left".into()));
+            }
+        }
+        let raw = self.load_raw()?;
+        let (other_domains, newer, stale, mut mine) = match &self.membership {
+            Some(membership) => self.partition_for(raw, membership),
+            None => (Vec::new(), Vec::new(), Vec::new(), raw),
+        };
+        let (changed, out) = edit(&mut mine)?;
+        if !changed && stale.is_empty() {
+            return Ok(out);
+        }
+        if let Some(membership) = &self.membership {
+            let domain = membership.domain();
+            let current = membership.departures();
+            for entry in &mut mine {
+                entry.domain = Some(domain.to_owned());
+                entry.membership = Some(current);
+            }
+        }
+        let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
+        self.write_atomic(combined.iter(), self.membership.as_ref())?;
+        if !stale.is_empty() {
+            let drafts_dir = self.file.with_file_name("live-drafts");
+            self.cleanup_stale(&stale, &drafts_dir);
+        }
+        Ok(out)
+    }
+
+    fn partition_for(
+        &self,
+        raw: Vec<Pending>,
+        membership: &crate::Membership,
+    ) -> (Vec<Pending>, Vec<Pending>, Vec<Pending>, Vec<Pending>) {
+        let domain = membership.domain();
+        let current = membership.departures();
+        let mut other_domains = Vec::new();
+        let mut newer = Vec::new();
+        let mut stale = Vec::new();
+        let mut mine = Vec::new();
+        for entry in raw {
+            if entry
+                .domain
+                .as_deref()
+                .is_some_and(|entry_domain| entry_domain != domain)
+            {
+                other_domains.push(entry);
+            } else if crate::membership_is_stale(entry.membership, current) {
+                stale.push(entry);
+            } else if crate::membership_matches(entry.membership, false, current) {
+                mine.push(entry);
+            } else {
+                // Newer generation than `current`: leave untouched.
+                newer.push(entry);
+            }
+        }
+        (other_domains, newer, stale, mine)
+    }
+
+    fn cleanup_stale(&self, stale: &[Pending], drafts_dir: &std::path::Path) {
+        for entry in stale {
+            let _ = Self::release_handoff(&self.handoff(&entry.request_id));
+            if let Some(PendingBody::Source(path)) = &entry.body {
+                if path.starts_with(drafts_dir) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
     }
 
-    fn write<'a>(&self, pending: impl IntoIterator<Item = &'a Pending>) -> Result<(), FilesError> {
+    fn write_atomic<'a>(
+        &self,
+        pending: impl IntoIterator<Item = &'a Pending>,
+        membership: Option<&crate::Membership>,
+    ) -> Result<(), FilesError> {
         let fail = |error: std::io::Error| FilesError::storage("queue", &error);
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(fail)?;
@@ -215,6 +394,14 @@ impl Queue {
             file.flush().map_err(fail)?;
             file.get_ref().sync_all().map_err(fail)?;
         }
+        // Re-check membership with a fast read-only query right before publishing, without
+        // having held a SQLite transaction across `sync_all`.
+        if let Some(membership) = membership {
+            if !membership.is_held()? {
+                let _ = std::fs::remove_file(&staging);
+                return Err(FilesError::Storage("queue: the domain was left".into()));
+            }
+        }
         std::fs::rename(&staging, &self.file).map_err(fail)?;
         #[cfg(unix)]
         std::fs::File::open(
@@ -229,14 +416,116 @@ impl Queue {
     }
 
     /// Replace the put whose request id is `request_id` with `next`
-    /// (`None` removes it).
+    /// (`None` removes it), re-reading the queue inside the exclusive lock so concurrent
+    /// updates from other processes are never lost.
     pub fn settle(&self, request_id: &str, next: Option<&Pending>) -> Result<(), FilesError> {
-        let all = self.load()?;
-        let index = all
-            .iter()
-            .position(|pending| pending.request_id == request_id)
-            .unwrap_or(all.len());
-        let (before, after) = all.split_at(index);
-        self.save(before.iter().chain(next).chain(after.iter().skip(1)))
+        self.mutate(|all| {
+            let changed = if let Some(index) = all
+                .iter()
+                .position(|pending| pending.request_id == request_id)
+            {
+                match next {
+                    Some(replacement) => all[index] = replacement.clone(),
+                    None => {
+                        all.remove(index);
+                    }
+                }
+                true
+            } else if let Some(replacement) = next {
+                all.push(replacement.clone());
+                true
+            } else {
+                false
+            };
+            Ok((changed, ()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    fn pending(request_id: &str, name: &str) -> Pending {
+        Pending {
+            request_id: request_id.to_owned(),
+            drive: "main".to_owned(),
+            op: PendingOp::Create {
+                entry_id: format!("e-{request_id}"),
+                parent_id: "root".to_owned(),
+                name: name.to_owned(),
+            },
+            content_id: format!("sha256:{request_id}"),
+            size: 4,
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: None,
+            membership: None,
+        }
+    }
+
+    /// Concurrent read-modify-write updates through distinct `Queue` handles (standing in for
+    /// separate processes) serialize on the queue lock and never lose an entry.
+    #[test]
+    fn concurrent_queue_updates_lose_no_entry() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("files-queue.json");
+        const WORKERS: usize = 6;
+        const ITEMS: usize = 4;
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let file = file.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let queue = Queue::new(file);
+                    barrier.wait();
+                    for item in 0..ITEMS {
+                        let req = format!("w{worker}-i{item}");
+                        let entry = pending(&req, &format!("{req}.txt"));
+                        queue
+                            .mutate(|all| {
+                                all.push(entry);
+                                Ok((true, ()))
+                            })
+                            .expect("push");
+                        if item == 0 {
+                            queue.settle(&req, None).expect("remove first");
+                        } else if item == 1 {
+                            let mut updated = pending(&req, &format!("{req}.txt"));
+                            updated.refused = Some("marked".to_owned());
+                            queue.settle(&req, Some(&updated)).expect("update second");
+                        }
+                    }
+                });
+            }
+        });
+        let loaded = Queue::new(file).load().expect("load");
+        assert_eq!(loaded.len(), WORKERS * (ITEMS - 1));
+        for worker in 0..WORKERS {
+            assert!(!loaded
+                .iter()
+                .any(|entry| entry.request_id == format!("w{worker}-i0")));
+            let second = loaded
+                .iter()
+                .find(|entry| entry.request_id == format!("w{worker}-i1"))
+                .expect("second kept");
+            assert_eq!(second.refused.as_deref(), Some("marked"));
+            for item in 2..ITEMS {
+                assert!(
+                    loaded
+                        .iter()
+                        .any(|entry| entry.request_id == format!("w{worker}-i{item}")),
+                    "lost w{worker}-i{item}"
+                );
+            }
+        }
     }
 }

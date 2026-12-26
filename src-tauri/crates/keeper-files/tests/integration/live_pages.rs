@@ -2088,7 +2088,12 @@ fn a_draft_another_process_brings_is_left_to_it() {
         .find(|path| path.extension().is_some_and(|ext| ext == "json"))
         .expect("the draft");
     // A lock belongs to whoever opened the file, so this stands in for the other process.
-    let other = std::fs::File::create(draft.with_extension("lock")).expect("the lock");
+    let stem = draft
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("stem");
+    let entry_hex = stem.split('-').next().expect("entry hash");
+    let other = std::fs::File::create(folder.join(format!("{entry_hex}.lock"))).expect("the lock");
     other.lock().expect("held");
     let before = std::fs::read(&draft).expect("the draft");
     assert_eq!(files.settle_live_drafts().expect("settles"), 1);
@@ -5244,4 +5249,380 @@ fn a_copy_nobody_can_say_anything_of_holds_up_nobody() {
     drive.files.on_round().expect("round");
     assert!(drive.files.pending().expect("queue").is_empty());
     assert_eq!(drive.copies().len(), 1);
+}
+
+/// Blocker 1: Process A has unsent edits, Process B leaves, and the store's membership table is
+/// unreadable when A closes. Even if A's fallback recreates a draft file on disk, it carries
+/// generation 0 and is rejected and purged on rejoin — never recovered or sent.
+#[test]
+fn a_departed_draft_written_while_the_store_is_unreadable_never_replays() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    append(&page, "DEPARTED_SECRET");
+    let mut session = page.lock().expect("session");
+    let replica = Arc::clone(&session.source().replica);
+    replica.close();
+    replica.join();
+    // Process B leaves and removes drafts and the replica copy (advancing departures to 1).
+    files.leave().expect("leave");
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
+    }
+    assert!(!tablet.keeps_a_draft());
+    // Store becomes unreadable when Process A closes, so the fallback writes a generation-0 draft.
+    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
+    conn.execute_batch("ALTER TABLE meta RENAME TO away")
+        .expect("hide meta");
+    session.end();
+    assert!(
+        tablet.keeps_a_draft(),
+        "fallback should have written the generation-0 draft while meta was unreadable"
+    );
+    drop(session);
+    drop(page);
+    drop(files);
+    conn.execute_batch("ALTER TABLE away RENAME TO meta")
+        .expect("restore meta");
+    drop(conn);
+    // Rejoin at generation 1: departed words must be purged and never sent or recovered.
+    server.set_offline(&tablet.token, false);
+    let fresh = tablet.start(&server);
+    assert!(
+        !tablet.keeps_a_draft(),
+        "stale generation-0 draft not purged on rejoin"
+    );
+    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
+    assert!(fresh.flush().expect("flush").is_empty());
+    let reopened = open(&fresh);
+    assert!(!text(&reopened).contains("DEPARTED_SECRET"));
+    assert!(
+        server
+            .live_text(PAGE)
+            .is_none_or(|t| !t.contains("DEPARTED_SECRET")),
+        "departed words reached server"
+    );
+}
+
+/// Blocker 2: Departure commits `mark_left` and increments `departures`, then the process is
+/// killed before deleting `files-queue.json` or `live-drafts/` (or filesystem cleanup fails).
+/// Legacy unstamped files and generation-0 files surviving on disk are all purged on rejoin
+/// and never replayed.
+#[test]
+fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
+    let drive = Drive::new();
+    // 1. Put an ordinary offline file in the queue (generation 0).
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("stale.txt");
+    std::fs::write(&local, "MUST_NOT_SEND").expect("write");
+    offline
+        .put(
+            &local,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "stale.txt".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queued");
+    drop(offline);
+    // 2. Leave an unsent live draft (generation 0) AND a legacy unstamped draft on disk.
+    drive.left_in_a_draft("STALE_DRAFT");
+    let draft_path = drive.drafts("json").pop().expect("draft");
+    let mut legacy: Value =
+        serde_json::from_slice(&std::fs::read(&draft_path).expect("read")).expect("json");
+    legacy.as_object_mut().expect("obj").remove("membership");
+    legacy["text"] = json!(format!("{TEXT}LEGACY_DRAFT\n"));
+    let legacy_path = draft_path.with_file_name("legacy-stale.json");
+    std::fs::write(&legacy_path, serde_json::to_vec(&legacy).expect("json")).expect("legacy");
+    // 3. Also strip `membership` from a second queued entry so legacy queues are tested too.
+    let mut raw_q: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&layout.queue_file).expect("queue")).expect("json");
+    let mut legacy_q = raw_q[0].clone();
+    legacy_q["request_id"] = json!("01LEGACY000000000000000000");
+    legacy_q["op"]["entry_id"] = json!("01LEGACYENTRY0000000000000");
+    legacy_q["op"]["name"] = json!("legacy-stale.txt");
+    legacy_q.as_object_mut().expect("obj").remove("membership");
+    raw_q.push(legacy_q);
+    std::fs::write(
+        &layout.queue_file,
+        serde_json::to_vec(&raw_q).expect("encode"),
+    )
+    .expect("rewrite queue");
+    // 4. Simulate interrupted departure: `fence_left` advances `departures` and marks `left`
+    //    without deleting files (same disk state as crash or failed `remove_dir_all`).
+    keeper_files::local::fence_left(&layout, SERVER, "alpha").expect("fence_left");
+    assert!(layout.queue_file.exists());
+    assert!(!drive.drafts("json").is_empty());
+    // 5. Rejoin directly via `Files::new` (generation 1): all stale queue & drafts are purged.
+    let token = drive
+        .live
+        .add_actor("ana", "tab-2", "person", "owner", "Ana");
+    let fresh_dir = TempDir::new().expect("fresh replica dir");
+    let live_source = drive
+        .live
+        .open_sqlite_client(&fresh_dir, "ana", "tab-2", &token);
+    let fresh = Files::new(
+        SERVER,
+        Source {
+            replica: Arc::new(Both {
+                files: Arc::clone(&drive.replica),
+                live: live_source.replica,
+                faults: Arc::clone(&drive.faults),
+            }),
+            ..live_source
+        },
+        Some(transfer(&drive.world, drive.state.path())),
+        &layout,
+    )
+    .expect("rejoin");
+    assert!(fresh.pending().expect("pending").is_empty());
+    assert_eq!(fresh.settle_live_drafts().expect("settle"), 0);
+    assert!(fresh.flush().expect("flush").is_empty());
+    assert!(drive.drafts("json").is_empty());
+    let (_, page) = fresh.join_live(&drive.page, None, Duration::ZERO);
+    let page = page.expect("session");
+    assert!(!text(&page).contains("STALE_DRAFT"));
+    assert!(!text(&page).contains("LEGACY_DRAFT"));
+    assert!(drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .all(|entry| entry.name != "stale.txt" && entry.name != "legacy-stale.txt"));
+}
+
+/// Blocker 3A: Two writers open the same entry over the same folder before either has a draft,
+/// write concurrently, and when the first delivers its edits it must neither overwrite nor unlink
+/// the second's draft.
+#[test]
+fn concurrent_writers_never_overwrite_or_delete_each_others_drafts() {
+    let server = world();
+    let tablet_a = Tablet::new(&server, "person-a", "tab-1");
+    let tablet_b = Tablet::new(&server, "person-b", "tab-2");
+    let files_a = tablet_a.start(&server);
+    let files_b = tablet_a.over(tablet_b.source(&server));
+    let a = open(&files_a);
+    let b = open(&files_b);
+    away(&server, &tablet_a, &a);
+    away(&server, &tablet_b, &b);
+    // Both sessions pick their draft place and write concurrently before either exists on disk.
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            append(&a, "WRITER_A");
+            a.lock().expect("a").suspend();
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            append(&b, "WRITER_B");
+            b.lock().expect("b").suspend();
+        });
+    });
+    let drafts = tablet_a.drafts("json");
+    assert_eq!(drafts.len(), 2, "two distinct draft files: {drafts:?}");
+    let contents: Vec<String> = drafts
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read"))
+        .collect();
+    assert!(contents.iter().any(|c| c.contains("WRITER_A")));
+    assert!(contents.iter().any(|c| c.contains("WRITER_B")));
+    // Writer A comes back online and delivers its edits (unlinking ONLY its own draft).
+    server.set_offline(&tablet_a.token, false);
+    until("writer A delivered and unlinked only its own draft", || {
+        tick(&a);
+        tablet_a.drafts("json").len() == 1
+    });
+    // Writer B's draft must still be intact on disk!
+    let remaining = tablet_a.drafts("json");
+    assert_eq!(remaining.len(), 1);
+    let still_b = std::fs::read_to_string(&remaining[0]).expect("read remaining");
+    assert!(
+        still_b.contains("WRITER_B"),
+        "writer A deleted writer B's draft: {still_b}"
+    );
+    // Writer B is killed offline; when B comes back online its draft is recovered intact.
+    drop(b);
+    drop(files_b);
+    server.set_offline(&tablet_b.token, false);
+    let fresh_b = tablet_a.over(tablet_b.source(&server));
+    let reopened_b = open(&fresh_b);
+    until("both writers' words stand in the page", || {
+        tick(&reopened_b);
+        tick(&a);
+        let t = text(&reopened_b);
+        t.contains("WRITER_A") && t.contains("WRITER_B")
+    });
+}
+
+/// Blocker 4: A multipart conflict recreation hits retryable `files.placement_pending` on a
+/// reachable store (plan lost and presence hidden). It stays queued under its original request
+/// with `presence_unconfirmed` persisted, while ordinary saves behind it still succeed and the
+/// round finishes cleanly.
+#[test]
+fn a_conflict_copy_with_placement_pending_holds_up_no_other_save() {
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let big = drive.state.path().join("big-recreate.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big, &bytes).expect("write big");
+    offline
+        .put(&big, &Target::Entry(drive.page.clone()), &mut |_| {})
+        .expect("queue replace");
+    drive.world.server.delete_entry("owner", &drive.page);
+    drive.replica.pull();
+    // Convert replace into a `recreates` conflict copy while offline.
+    offline.flush().expect("convert to recreate");
+    let copy = drive.files.pending().expect("pending").remove(0);
+    assert!(copy.conflict_of.is_some() && copy.recreates);
+    // Defer placement on the store so staging persists a PlacementPlan.
+    drive.world.store.defer_placement(true);
+    let first = drive.files.flush().expect("stage multipart");
+    assert_eq!(first[0].outcome, PutOutcome::Queued);
+    let plan_id = drive
+        .world
+        .store
+        .grant_requests()
+        .iter()
+        .find_map(|req| {
+            req.strip_suffix("/complete")?
+                .rsplit('/')
+                .next()
+                .map(str::to_owned)
+        })
+        .expect("completed plan");
+    // Store hides the completed plan AND presence -> `confirm_put` returns retryable
+    // `files.placement_pending` and flips `presence_unconfirmed = true`.
+    drive.world.store.complete_plan_on_store(&plan_id);
+    drive.world.store.hide_presence();
+    // Queue an ordinary save BEHIND the stuck conflict recreation.
+    let ordinary = drive.state.path().join("after-pending.txt");
+    std::fs::write(&ordinary, "ordinary save").expect("write ordinary");
+    offline
+        .put(
+            &ordinary,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "after-pending.txt".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue ordinary");
+    drop(offline);
+    // Run two rounds: ordinary.txt must succeed, the round must finish cleanly, and the copy
+    // must remain queued under its original request with `presence_unconfirmed` persisted.
+    for _ in 0..2 {
+        drive.files.on_round().expect("round must not stall");
+        let waiting = drive.files.pending().expect("pending");
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].request_id, copy.request_id);
+        assert!(waiting[0].refused.is_none());
+        assert!(matches!(
+            waiting[0].body,
+            Some(keeper_files::queue::PendingBody::Placement { ref plan, .. })
+                if plan.presence_unconfirmed
+        ));
+    }
+    assert!(drive
+        .world
+        .server
+        .entries()
+        .iter()
+        .any(|entry| entry.name == "after-pending.txt"));
+}
+
+/// Soon #1: When another process holds the entry's draft lock past the wait timeout, joining still
+/// enables persisting this session's own NEW edits into its own unique draft file without touching
+/// the locked prior draft.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_locked_prior_draft_does_not_stop_new_edits_from_being_kept() {
+    let (server, tablet, source, _theirs, _theirs_files) = a_draft_for_another_opening();
+    let files = tablet.over(source);
+    let folder = tablet.dir.path().join("files").join("live-drafts");
+    let prior = tablet.drafts("json").pop().expect("prior draft");
+    let before = std::fs::read(&prior).expect("prior bytes");
+    let stem = prior.file_stem().and_then(|s| s.to_str()).expect("stem");
+    let entry_hex = stem.split('-').next().expect("entry hash");
+    let other = std::fs::File::create(folder.join(format!("{entry_hex}.lock"))).expect("lock");
+    other.lock().expect("held by another process");
+    // Join times out waiting on `alone`, yet the session must still persist its own new edits.
+    let (_, page) = join(&files);
+    away(&server, &tablet, &page);
+    append(&page, "NEW_WHILE_LOCKED");
+    page.lock().expect("session").suspend();
+    assert_eq!(
+        std::fs::read(&prior).expect("prior untouched"),
+        before,
+        "prior draft was modified while locked"
+    );
+    let all = tablet.drafts("json");
+    assert_eq!(all.len(), 2, "new session wrote its own draft: {all:?}");
+    assert!(all
+        .iter()
+        .filter(|p| **p != prior)
+        .any(|p| std::fs::read_to_string(p)
+            .expect("read")
+            .contains("NEW_WHILE_LOCKED")));
+    drop(other);
+}
+
+/// Soon #2: When reviving a deleted parent folder for a conflict copy is refused by the server,
+/// the copy's own `request_id` and staged handoff must NOT be rotated or deleted.
+#[test]
+fn a_refused_parent_revival_keeps_the_copys_request_id_and_handoff() {
+    use sha2::Digest as _;
+    let drive = Drive::new();
+    // Create a file inside a subfolder so deleting the subfolder forces parent revival.
+    let sub = drive.world.server.mkdir("owner", &drive.world.root, "sub");
+    let sub_page = drive.world.file(&sub, "note.txt", b"original");
+    drive.replica.pull();
+    let layout = Layout::under(drive.state.path());
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    let local = drive.state.path().join("edited.txt");
+    std::fs::write(&local, "my local change").expect("write");
+    offline
+        .put(&local, &Target::Entry(sub_page.clone()), &mut |_| {})
+        .expect("queue replace");
+    // Delete the file and its folder, then place a regular FILE named "sub" so reviving folder
+    // "sub" is refused by the server!
+    drive.world.server.delete_entry("owner", &sub_page);
+    drive.world.server.delete_entry("owner", &sub);
+    drive.world.file(&drive.world.root, "sub", b"blocking file");
+    drive.replica.pull();
+    // Convert to a conflict recreation while offline so it has a conflict_of and request_id.
+    offline.flush().expect("convert to recreate");
+    drop(offline);
+    let copy = drive.files.pending().expect("pending").remove(0);
+    assert!(copy.conflict_of.is_some());
+    // Plant a staged handoff under the copy's request_id to prove it is not removed.
+    let handoff = layout.queue_file.with_added_extension(format!(
+        "{:x}.handoff",
+        sha2::Sha256::digest(copy.request_id.as_bytes())
+    ));
+    std::fs::write(&handoff, b"staged-handoff").expect("plant handoff");
+    let reports = drive.files.flush().expect("flush");
+    assert!(
+        matches!(reports[0].outcome, PutOutcome::Refused { .. }),
+        "expected parent revival refusal, got {reports:?}"
+    );
+    let still = drive.files.pending().expect("pending");
+    assert_eq!(still.len(), 1);
+    assert_eq!(
+        still[0].request_id, copy.request_id,
+        "parent revival refusal must not rotate the copy's request_id"
+    );
+    assert!(still[0].refused.is_some());
+    assert!(
+        handoff.exists(),
+        "parent revival refusal must not delete the copy's staged handoff"
+    );
 }

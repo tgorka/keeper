@@ -439,25 +439,14 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-/// Delete this device's state of a domain the person left (114.5's "left",
-/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
-/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
-/// store remembers the domain was left, so every later call refuses with
-/// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
-/// where they are.
-pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
-    // A domain this device never opened for files has nothing here; nothing
-    // is created for it.
-    if !layout.local_db.parent().is_some_and(Path::is_dir) {
-        return Ok(());
-    }
-    let store = LocalStore::open(&layout.local_db, server, domain)?;
-    // From here on nobody who began before writes into what is taken away now.
-    store.mark_left()?;
+/// Delete all per-domain filesystem state under `layout`.
+pub(crate) fn purge_layout(layout: &Layout) -> Result<(), FilesError> {
     remove_tree(&layout.cache_dir)?;
     remove_tree(&layout.plans_dir)?;
     remove_tree(&layout.live_drafts_dir())?;
     remove_file(&layout.queue_file)?;
+    remove_file(&layout.queue_file.with_added_extension("lock"))?;
+    remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
         layout.queue_file.file_name().and_then(|name| name.to_str()),
@@ -473,6 +462,27 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
             }
         }
     }
+    Ok(())
+}
+
+/// Delete this device's state of a domain the person left (114.5's "left",
+/// DF/AD-13): the cache directory, the upload plans, the waiting puts and
+/// their handoffs, and its rows of `materialized`, `pins` and `pending`; the
+/// store remembers the domain was left, so every later call refuses with
+/// [`keeper_files_api::local::LEFT_SENTENCE`]. Files in a drive's folder stay
+/// where they are.
+pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
+    // A domain this device never opened for files has nothing here; nothing
+    // is created for it.
+    if !layout.local_db.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    // From here on nobody who began before writes into what is taken away now,
+    // and any crash before `purge_layout` finishes is completed before rejoin.
+    store.mark_left_and_purge()?;
+    purge_layout(layout)?;
+    store.clear_purge_pending()?;
     Ok(())
 }
 
@@ -509,8 +519,17 @@ pub fn clear_left(layout: &Layout, server: &str, domain: &str) -> Result<(), Fil
     if !layout.local_db.is_file() {
         return Ok(());
     }
-    let store = LocalStore::open(&layout.local_db, server, domain)?;
+    let store = std::sync::Arc::new(LocalStore::open(&layout.local_db, server, domain)?);
+    if store.purge_pending()? {
+        purge_layout(layout)?;
+        store.clear_purge_pending()?;
+    }
     let _ = store.clear_left()?;
+    let membership = crate::Membership::now(&store)?;
+    let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
+    let _ = queue.purge_stale(&layout.live_drafts_dir());
+    #[cfg(feature = "module")]
+    crate::live_draft::LiveDrafts::new(layout, &store, membership).purge_stale(&queue);
     Ok(())
 }
 fn remove_tree(path: &Path) -> Result<(), FilesError> {

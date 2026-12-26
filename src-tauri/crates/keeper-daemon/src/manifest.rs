@@ -295,6 +295,7 @@ pub static STORES: &[Store] = &[
     // A queued put can refer to the only body in the cache.
     daemon("files", "hq/servers/*/*/*.files/files.sqlite", Database, Local, SqliteWal, Close::Database),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json", State, Unsent, Replace, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/files-queue.json.lock", Lock, Rebuildable, FileLock, Plain("coordinate access to the queue")),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.handoff", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/plans/", State, Unsent, Replace, Sealed),
     daemon("files", "hq/servers/*/*/*.files/live-drafts/*.json", State, Unsent, Replace, Sealed),

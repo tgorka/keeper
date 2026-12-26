@@ -59,6 +59,15 @@ pub(crate) struct LiveDraft {
     pub crdt: String,
     /// The outbox commits that carried it, as far as they had not arrived.
     pub commits: Vec<String>,
+    /// The membership generation (`departures` count) of this domain when this draft was written.
+    /// `None` only on legacy drafts from before generations existed, or while `membership_unverified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<i64>,
+    /// Set when the draft was written without knowing which membership generation held the domain
+    /// (for example after `held_again` while the store could not be read). Ineligible for recovery
+    /// until overwritten once validated against the current generation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub membership_unverified: bool,
 }
 
 /// One edit on its way ([`Sent`]), as what it changed.
@@ -92,6 +101,20 @@ impl LiveDraft {
         self.ground_is_sure && self.text == self.synced_text
     }
 
+    /// Whether this draft belongs to `current_departures` and may be recovered.
+    pub(crate) fn belongs_to(&self, current_departures: i64) -> bool {
+        crate::membership_matches(
+            self.membership,
+            self.membership_unverified,
+            current_departures,
+        )
+    }
+
+    /// Whether this draft is provably from an earlier (departed) generation and may be purged.
+    pub(crate) fn is_stale(&self, current_departures: i64) -> bool {
+        crate::membership_is_stale(self.membership, current_departures)
+    }
+
     /// The edits that were on their way, each with the text after it.
     pub(crate) fn sent(&self) -> Vec<Sent> {
         let mut sent: Vec<Sent> = Vec::new();
@@ -117,10 +140,6 @@ pub(crate) struct DraftHold(#[allow(dead_code)] Option<std::fs::File>);
 /// Another process brings the draft home.
 pub(crate) struct HeldElsewhere;
 
-/// How many places there are beside a file's own. One is used where somebody else's draft, or one
-/// that cannot be read, is at the file's own; more only where that happens again.
-const PLACES: usize = 8;
-
 /// The ending of a draft whose words go beside the file ([`Files::place_copies`]).
 const ASIDE: &str = "copy";
 /// The ending of those words as a file, while they wait to be sent.
@@ -140,7 +159,7 @@ impl LiveDrafts {
         Self::new(&files.layout, &files.local, files.membership.clone())
     }
 
-    fn new(layout: &Layout, store: &Arc<LocalStore>, membership: Membership) -> Self {
+    pub(crate) fn new(layout: &Layout, store: &Arc<LocalStore>, membership: Membership) -> Self {
         Self {
             dir: dir_of(layout),
             store: Arc::clone(store),
@@ -164,7 +183,7 @@ impl LiveDrafts {
     /// written any more. A store that cannot be read says nothing of the kind.
     pub(crate) fn left(&self) -> bool {
         self.membership()
-            .is_some_and(|membership| matches!(membership.write(|| ()), Ok(None)))
+            .is_some_and(|membership| matches!(membership.is_held(), Ok(false)))
     }
 
     /// The domain is held again, and what is open in it goes on.
@@ -178,21 +197,59 @@ impl LiveDrafts {
             .join(format!("{:x}.json", Sha256::digest(entry_id.as_bytes())))
     }
 
-    /// Where a draft of `actor` for `entry_id` may be: at the file's own place, which every keeper
-    /// knows, and beside it, where that one is taken by a draft that must stay.
-    fn places(&self, entry_id: &str, actor: &str) -> impl Iterator<Item = PathBuf> + '_ {
-        let beside = Sha256::digest(format!("{entry_id}\0{actor}").as_bytes());
-        std::iter::once(self.path(entry_id))
-            .chain((1..=PLACES).map(move |n| self.dir.join(format!("{beside:x}-{n}.json"))))
+    /// A fresh pathname for one session's own draft of `entry_id`: two concurrent writers or
+    /// processes never pick the same pathname and never overwrite or unlink each other's draft.
+    pub(crate) fn new_place(&self, entry_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{:x}-{}.json",
+            Sha256::digest(entry_id.as_bytes()),
+            ulid::Ulid::new()
+        ))
     }
 
-    /// The drafts of `actor` for `entry_id`, each with its place, the one written last first. One
-    /// that cannot be read, or is somebody else's, stays where it is.
+    /// Every existing `.json` draft file on disk that may belong to `(entry_id, actor)`: both
+    /// session-unique `<entry_hex>-<ulid>.json` files and legacy `<entry_hex>.json` /
+    /// `<actor_hex>-<n>.json` files.
+    fn candidates(&self, entry_id: &str, actor: &str) -> Vec<PathBuf> {
+        let entry_hex = format!("{:x}", Sha256::digest(entry_id.as_bytes()));
+        let entry_prefix = format!("{entry_hex}-");
+        let actor_prefix = format!(
+            "{:x}-",
+            Sha256::digest(format!("{entry_id}\0{actor}").as_bytes())
+        );
+        self.with_ending("json")
+            .into_iter()
+            .filter(|path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| {
+                        stem == entry_hex
+                            || stem.starts_with(&entry_prefix)
+                            || stem.starts_with(&actor_prefix)
+                    })
+            })
+            .collect()
+    }
+
+    /// The drafts of `actor` for `entry_id` belonging to the current membership generation, each
+    /// with its place, the one written last first. Stale drafts from departed generations are
+    /// purged; unverified or unreadable drafts, or somebody else's, are skipped.
     pub(crate) fn of_actor(&self, entry_id: &str, actor: &str) -> Vec<(PathBuf, LiveDraft)> {
+        let Some(current) = self.membership().map(|m| m.departures()) else {
+            return Vec::new();
+        };
         let mut found: Vec<(PathBuf, LiveDraft)> = self
-            .places(entry_id, actor)
-            .filter_map(|path| read(&path).map(|draft| (path, draft)))
-            .filter(|(_, draft)| draft.entry_id == entry_id && draft.actor == actor)
+            .candidates(entry_id, actor)
+            .into_iter()
+            .filter_map(|path| {
+                let draft = read(&path)?;
+                if draft.is_stale(current) {
+                    Self::remove(&path);
+                    return None;
+                }
+                (draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current))
+                    .then_some((path, draft))
+            })
             .collect();
         if found.len() > 1 {
             found.sort_by_key(|(path, _)| std::cmp::Reverse(crate::put::mtime_ms(path)));
@@ -219,12 +276,6 @@ impl LiveDrafts {
             .collect()
     }
 
-    /// A place where a new draft of `actor` for `entry_id` takes the place of nothing.
-    pub(crate) fn free_place(&self, entry_id: &str, actor: &str) -> Option<PathBuf> {
-        self.places(entry_id, actor)
-            .find(|path| matches!(path.try_exists(), Ok(false)))
-    }
-
     /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second
     /// keeper on the same folder, which Linux has where no session bus tells them of each other,
     /// would bring its words home as well. The system lets go of it when the process ends, however
@@ -236,10 +287,9 @@ impl LiveDrafts {
         wait: Duration,
     ) -> Result<DraftHold, HeldElsewhere> {
         // Nothing to bring: nothing to take. Elsewhere keeper is one process.
-        let nothing = !self
-            .places(entry_id, actor)
-            .any(|path| !matches!(path.try_exists(), Ok(false)));
-        if !cfg!(any(target_os = "linux", target_os = "macos")) || nothing {
+        if !cfg!(any(target_os = "linux", target_os = "macos"))
+            || self.candidates(entry_id, actor).is_empty()
+        {
             return Ok(DraftHold(None));
         }
         let path = self.path(entry_id).with_extension("lock");
@@ -269,29 +319,116 @@ impl LiveDrafts {
     }
 
     pub(crate) fn all(&self) -> Vec<LiveDraft> {
-        let drafts = self.with_ending("json");
-        drafts.iter().filter_map(|path| read(path)).collect()
+        let Some(current) = self.membership().map(|m| m.departures()) else {
+            return Vec::new();
+        };
+        self.with_ending("json")
+            .into_iter()
+            .filter_map(|path| {
+                let draft = read(&path)?;
+                if draft.is_stale(current) {
+                    Self::remove(&path);
+                    return None;
+                }
+                draft.belongs_to(current).then_some(draft)
+            })
+            .collect()
+    }
+
+    /// Purge drafts and conflict copies from earlier departure generations, plus orphaned `.words`
+    /// files that belong to neither a `.copy` nor any queued put.
+    pub(crate) fn purge_stale(&self, queue: &crate::queue::Queue) {
+        let Some(current) = self.membership().map(|m| m.departures()) else {
+            return;
+        };
+        for path in self.with_ending("json") {
+            if read(&path).is_some_and(|draft| draft.is_stale(current)) {
+                Self::remove(&path);
+            }
+        }
+        for path in self.with_ending(ASIDE) {
+            if read(&path).is_some_and(|draft| draft.is_stale(current)) {
+                Self::remove(&path.with_extension(WORDS));
+                Self::remove(&path);
+            }
+        }
+        let words = self.with_ending(WORDS);
+        if !words.is_empty() {
+            let queued_paths: std::collections::HashSet<PathBuf> = queue
+                .load_raw()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|pending| match pending.body {
+                    Some(PendingBody::Source(path)) => Some(path),
+                    _ => None,
+                })
+                .collect();
+            for path in words {
+                if !path.with_extension(ASIDE).exists() && !queued_paths.contains(&path) {
+                    Self::remove(&path);
+                }
+            }
+        }
     }
 
     /// Keep `draft` at `path`, whole or not at all, and on the disk when this returns.
+    /// Stamps the current membership generation without holding a SQLite transaction across disk
+    /// `sync_all`. If membership cannot be read after `held_again`, the draft is marked unverified
+    /// so it is ineligible for recovery until validated on a later write.
     pub(crate) fn save(&self, path: &Path, draft: &LiveDraft) -> Result<(), FilesError> {
-        let bytes = serde_json::to_vec(draft)
+        let mut stamped = draft.clone();
+        let known = self.membership();
+        match &known {
+            Some(membership) => match membership.is_held() {
+                Ok(false) => {
+                    return Err(FilesError::Storage(
+                        "live draft: the domain was left".into(),
+                    ));
+                }
+                Ok(true) | Err(_) => {
+                    stamped.membership = Some(membership.departures());
+                    stamped.membership_unverified = false;
+                }
+            },
+            None => {
+                stamped.membership = None;
+                stamped.membership_unverified = true;
+            }
+        }
+        let bytes = serde_json::to_vec(&stamped)
             .map_err(|_| FilesError::Storage("live draft: not written".to_owned()))?;
-        self.write(path, &bytes)
+        write_whole(&self.dir, path, &bytes)?;
+        if let Some(membership) = &known {
+            if matches!(membership.is_held(), Ok(false)) {
+                Self::remove(path);
+                return Err(FilesError::Storage(
+                    "live draft: the domain was left".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
-    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
-        let written = self
-            .membership()
-            .map(|membership| membership.write(|| write_whole(&self.dir, path, bytes)));
-        match written {
-            Some(Ok(Some(written))) => written,
-            Some(Ok(None)) => Err(FilesError::Storage(
+    /// Write conflict-copy `.words` bytes only while membership is confirmed held.
+    fn write_words(&self, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
+        let Some(membership) = self.membership() else {
+            return Err(FilesError::Storage(
                 "live draft: the domain was left".into(),
-            )),
-            // Nobody can say that it was left: the words are not given up for that.
-            Some(Err(_)) | None => write_whole(&self.dir, path, bytes),
+            ));
+        };
+        if !membership.is_held()? {
+            return Err(FilesError::Storage(
+                "live draft: the domain was left".into(),
+            ));
         }
+        write_whole(&self.dir, path, bytes)?;
+        if matches!(membership.is_held(), Ok(false)) {
+            Self::remove(path);
+            return Err(FilesError::Storage(
+                "live draft: the domain was left".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn remove(path: &Path) {
@@ -391,50 +528,62 @@ impl Files {
     /// stay here, or a disk. Takes the queue's lock.
     pub(crate) fn place_copies(&self) -> Result<usize, FilesError> {
         let drafts = LiveDrafts::of(self);
-        let mut aside = drafts.with_ending(ASIDE);
+        let current = self.membership.departures();
+        let raw_aside = drafts.with_ending(ASIDE);
+        if raw_aside.is_empty() {
+            return Ok(0);
+        }
+        let mut aside = Vec::with_capacity(raw_aside.len());
+        for mut path in raw_aside {
+            if let Some(draft) = read(&path) {
+                if draft.is_stale(current) {
+                    LiveDrafts::remove(&path.with_extension(WORDS));
+                    LiveDrafts::remove(&path);
+                    continue;
+                }
+                if !draft.belongs_to(current) {
+                    continue;
+                }
+                let stem = path.file_stem().and_then(|stem| stem.to_str());
+                if stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err()) {
+                    // Under a name that is no copy's: it gets its own.
+                    path = drafts.set_aside(&path, &draft)?;
+                }
+            }
+            aside.push(path);
+        }
         if aside.is_empty() {
             return Ok(0);
         }
-        for path in &mut aside {
-            let stem = path.file_stem().and_then(|stem| stem.to_str());
-            if stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err()) {
-                // Under a name that is no copy's: it gets its own.
-                if let Some(draft) = read(path) {
-                    *path = drafts.set_aside(path, &draft)?;
-                }
-            }
-        }
         let _queue_guard = self.lock_queue();
-        let mut queue = self.queue.load()?;
-        let before = queue.len();
-        let mut waiting = 0;
-        for path in aside {
-            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if queue.iter().any(|one| one.entry_id() == id) {
-                continue;
-            }
-            if self.entry(id)?.is_some() {
-                // The draft last: killed between the two, it is found here once more.
-                LiveDrafts::remove(&path.with_extension(WORDS));
-                LiveDrafts::remove(&path);
-                continue;
-            }
-            match self.copy_of(&drafts, &path, id, &queue) {
-                Ok(Some(copy)) => queue.push(copy),
-                Ok(None) => waiting += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "files: the words of a live draft were not put beside its file");
-                    waiting += 1;
+        self.queue.mutate(|queue| {
+            let before = queue.len();
+            let mut waiting = 0;
+            for path in &aside {
+                let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                if queue.iter().any(|one| one.entry_id() == id) {
+                    continue;
+                }
+                if self.entry(id)?.is_some() {
+                    // The draft last: killed between the two, it is found here once more.
+                    LiveDrafts::remove(&path.with_extension(WORDS));
+                    LiveDrafts::remove(path);
+                    continue;
+                }
+                match self.copy_of(&drafts, path, id, queue) {
+                    Ok(Some(copy)) => queue.push(copy),
+                    Ok(None) => waiting += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, "files: the words of a live draft were not put beside its file");
+                        waiting += 1;
+                    }
                 }
             }
-        }
-        // Once, however many there are.
-        if queue.len() > before {
-            self.queue.save(&queue)?;
-        }
-        Ok(waiting)
+            // Once, however many there are.
+            Ok((queue.len() > before, waiting))
+        })
     }
 
     /// The put that brings the words at `path` into the drive as the entry `id`. `None`: not now.
@@ -445,7 +594,10 @@ impl Files {
         id: &str,
         queue: &[Pending],
     ) -> Result<Option<Pending>, FilesError> {
-        let Some(draft) = read(path).filter(|draft| draft.actor == self.source.actor) else {
+        let current = self.membership.departures();
+        let Some(draft) = read(path)
+            .filter(|draft| draft.actor == self.source.actor && draft.belongs_to(current))
+        else {
             return Ok(None);
         };
         let Some(original) = self.entry(&draft.entry_id)? else {
@@ -473,6 +625,8 @@ impl Files {
             refused: None,
             written: false,
             landed: false,
+            domain: None,
+            membership: None,
         };
         let mut copy = self.conflict_copy_among(&refused, queue)?;
         copy.request_id = first_request(id);
@@ -483,7 +637,7 @@ impl Files {
             return Ok(None);
         }
         let words = path.with_extension(WORDS);
-        drafts.write(&words, draft.text.as_bytes())?;
+        drafts.write_words(&words, draft.text.as_bytes())?;
         copy.body = Some(PendingBody::Source(words));
         Ok(Some(copy))
     }
@@ -505,6 +659,8 @@ mod tests {
             text: "one\ntwo\n".to_owned(),
             crdt: "00".to_owned(),
             commits: vec!["c1".to_owned()],
+            membership: Some(0),
+            membership_unverified: false,
         }
     }
 
@@ -522,7 +678,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
         let mut drafts = drafts_of(&layout);
-        let place = drafts.free_place("e", "ana").expect("free");
+        let place = drafts.new_place("e");
         drafts.save(&place, &draft("e")).expect("saved");
         crate::local::leave(&layout, "https://hq.example/", "alpha").expect("left");
         assert!(drafts.save(&place, &draft("e")).is_err());
@@ -535,13 +691,13 @@ mod tests {
     }
 
     /// The domain is held again while its store cannot be asked since when: that is asked again, and
-    /// an open file has its drafts.
+    /// an open file has its drafts. Unverified drafts are never recovered until validated.
     #[test]
     fn a_domain_held_again_is_asked_for_until_it_is_known() {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
         let mut drafts = drafts_of(&layout);
-        let place = drafts.free_place("e", "ana").expect("free");
+        let place = drafts.new_place("e");
         let at = "https://hq.example/";
         crate::local::leave(&layout, at, "alpha").expect("left");
         crate::local::clear_left(&layout, at, "alpha").expect("cleared");
@@ -552,11 +708,18 @@ mod tests {
         };
         rename("meta", "away");
         drafts.held_again();
-        // Nobody can say anything: the words are kept.
+        // Nobody can say anything: the words are kept, marked unverified (ineligible for recovery).
         drafts.save(&place, &draft("e")).expect("saved");
+        let written = read(&place).expect("written");
+        assert!(written.membership_unverified && written.membership.is_none());
         rename("away", "meta");
+        // Still ineligible until overwritten with the current generation.
+        let fresh = drafts_of(&layout);
+        assert!(fresh.of_actor("e", "ana").is_empty());
+        // Now `drafts` asks the store, validates the generation, and overwrites the draft.
         drafts.save(&place, &draft("e")).expect("saved");
         assert!(!drafts.left());
+        assert_eq!(fresh.of_actor("e", "ana").len(), 1);
         // And now it is known: the next leaving is one.
         crate::local::leave(&layout, at, "alpha").expect("left");
         assert!(drafts.left() && drafts.save(&place, &draft("e")).is_err());
@@ -578,7 +741,7 @@ mod tests {
         assert!(drafts.all().is_empty());
 
         let hostile = "../../escape";
-        let place = drafts.free_place(hostile, "ana").expect("free");
+        let place = drafts.new_place(hostile);
         drafts.save(&place, &draft(hostile)).expect("saved");
         assert!(any_kept(&layout));
         assert!(!dir.path().join("escape.json").exists());
@@ -607,10 +770,76 @@ mod tests {
         assert!(drafts.of_actor("e", "ana").is_empty());
         assert!(path.is_file());
         // A new one goes beside it, and is found there.
-        let beside = drafts.free_place("e", "ana").expect("free");
+        let beside = drafts.new_place("e");
         assert!(beside != path);
         drafts.save(&beside, &draft("e")).expect("saved");
         assert!(drafts.of_actor("e", "ana") == vec![(beside, draft("e"))]);
         assert_eq!(std::fs::read(&path).expect("there"), b"{\"entry_id\":");
+    }
+
+    /// Process A loses access to the store after Process B leaves (e.g. `meta` unreadable or
+    /// locked): even if A's fallback writes to disk, its draft carries generation 0 and is
+    /// rejected and purged once the domain rejoins at generation 1.
+    #[test]
+    fn a_draft_written_after_departure_while_store_is_unreadable_is_purged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let at = "https://hq.example/";
+        let old_drafts = drafts_of(&layout);
+        let place = old_drafts.new_place("e");
+        crate::local::leave(&layout, at, "alpha").expect("left");
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+        conn.execute_batch("ALTER TABLE meta RENAME TO away")
+            .expect("hide meta");
+        // Fallback writes with old_drafts's generation (0).
+        old_drafts.save(&place, &draft("e")).expect("fallback");
+        let written = read(&place).expect("written");
+        assert_eq!(written.membership, Some(0));
+        conn.execute_batch("ALTER TABLE away RENAME TO meta")
+            .expect("restore meta");
+        // Even without clear_left deleting it first, a rejoined generation-1 handle rejects and
+        // purges the generation-0 draft.
+        let store = Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("store"));
+        let _ = store.clear_left().expect("clear");
+        let rejoined = LiveDrafts::new(&layout, &store, Membership::now(&store).expect("gen 1"));
+        assert!(rejoined.of_actor("e", "ana").is_empty());
+        assert!(rejoined.all().is_empty());
+        assert!(!place.exists(), "stale generation-0 draft was not purged");
+    }
+
+    /// When `leave()` fails mid-cleanup (e.g. `remove_dir_all` returns permission denied),
+    /// `purge_pending` stays recorded in SQLite so the next `clear_left` / rejoin completes the
+    /// filesystem purge before clearing the departure marker.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_leave_cleanup_is_finished_on_rejoin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let at = "https://hq.example/";
+        let drafts = drafts_of(&layout);
+        let place = drafts.new_place("e");
+        drafts.save(&place, &draft("e")).expect("saved");
+        std::fs::create_dir_all(&layout.plans_dir).expect("plans");
+        let stuck = layout.plans_dir.join("part.plan");
+        std::fs::write(&stuck, b"plan").expect("write plan");
+        // Make `plans_dir` non-writable so `leave()` fails inside `remove_tree(&plans_dir)`
+        // AFTER `mark_left_and_purge` has already committed.
+        std::fs::set_permissions(&layout.plans_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod 500");
+        let failed = crate::local::leave(&layout, at, "alpha");
+        std::fs::set_permissions(&layout.plans_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        assert!(
+            failed.is_err(),
+            "leave should fail when plans_dir cannot be removed"
+        );
+        assert!(place.exists(), "draft survived failed leave cleanup");
+        assert!(stuck.exists(), "plan survived failed leave cleanup");
+        // Rejoin finishes the pending purge and clears both the stale draft and the plan.
+        crate::local::clear_left(&layout, at, "alpha").expect("rejoin finishes purge");
+        assert!(!place.exists(), "stale draft was not purged on rejoin");
+        assert!(!stuck.exists(), "stale plan was not purged on rejoin");
     }
 }
