@@ -63,6 +63,18 @@ describe("the page's bars", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("takes the Text tool's hint away when a box opens, and no other words", () => {
+    open();
+    key("t");
+    expect(screen.getByText("Tap where you want to type.")).toBeVisible();
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    expect(screen.getByRole("textbox")).toBeVisible();
+    expect(screen.queryByText("Tap where you want to type.")).toBeNull();
+    act(() => surface.props?.onSay?.("Only empty rows can be removed."));
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 300 }));
+    expect(screen.getByText("Only empty rows can be removed.")).toBeVisible();
+  });
+
   it("moves along a bar with the arrows, with one tab stop", () => {
     open();
     const rail = screen.getByRole("toolbar", { name: "Writing tools" });
