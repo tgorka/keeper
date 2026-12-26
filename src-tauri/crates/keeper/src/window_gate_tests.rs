@@ -158,6 +158,7 @@ fn a_journey_window_has_the_flags_and_not_the_device() {
         "device_source",
         "device_source_sync",
         "device_source_automatic",
+        "device_source_seen",
         "keeper_windows",
         "keeper_window_show",
     ] {
