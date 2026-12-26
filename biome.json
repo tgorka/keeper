@@ -36,6 +36,7 @@
       "!src-tauri/crates/keeper-agents/tests/fixtures/agents/sessions/**/log/blobs",
       "!tools/matrix-sdk-ui",
       "!tools/syncular-client",
+      "!tools/wry",
       "!src-tauri/crates/keeper-ported/tests/fixtures/okf",
       "!catalogue/modules/*.json",
       "!catalogue/shell-registry.json"

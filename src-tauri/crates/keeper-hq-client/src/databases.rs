@@ -302,6 +302,17 @@ pub struct Authorization {
     pub delegated: BTreeMap<String, Vec<String>>,
 }
 
+/// Put on the disk what was renamed or removed in `server`'s directory.
+#[cfg(unix)]
+fn sync_server_dir(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+    std::fs::File::open(server_dir(data_dir, server))?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_server_dir(_data_dir: &Path, _server: &ServerUrl) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("authorization.json")
 }
@@ -347,15 +358,32 @@ impl Authorization {
             .unwrap_or_default()
     }
 
+    /// Keep it for `server`: on the disk when this returns, not only in the
+    /// system's memory, as what a device may read after a restart hangs on it.
     pub fn save(&self, data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+        use std::io::Write as _;
         let path = authorization_file(data_dir, server);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(server_dir(data_dir, server))?;
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let staged = path.with_extension("json.new");
-        std::fs::write(&staged, bytes)?;
-        std::fs::rename(staged, path)
+        let written = std::fs::File::create(&staged)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| std::fs::rename(&staged, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written?;
+        sync_server_dir(data_dir, server)
+    }
+
+    /// Keep nothing for `server` any more: until it answers again, no replica
+    /// of it opens by its last word.
+    pub fn forget(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+        match std::fs::remove_file(authorization_file(data_dir, server)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        sync_server_dir(data_dir, server)
     }
 }
 

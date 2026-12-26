@@ -77,6 +77,7 @@ export class FakeShelf implements Shelf {
   /** Thrown by every reading while it is set. */
   broken: Error | null = null;
   private listeners = new Set<() => void>();
+  private watchers = new Set<(connected: boolean) => void>();
 
   constructor(contents: FakeContents = {}) {
     this.drivesHere = contents.drives ?? [HOME];
@@ -147,6 +148,15 @@ export class FakeShelf implements Shelf {
   open = (): never => {
     throw new Error("the shelf opens no page by itself");
   };
+
+  watchLink(_place: ShelfPlace, told: (connected: boolean) => void) {
+    this.watchers.add(told);
+    return () => this.watchers.delete(told);
+  }
+  /** The server of its drives is there, or gone. */
+  link(connected: boolean) {
+    for (const told of this.watchers) told(connected);
+  }
 
   subscribe(listener: () => void) {
     this.listeners.add(listener);

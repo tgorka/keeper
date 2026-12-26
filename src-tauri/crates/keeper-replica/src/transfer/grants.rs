@@ -297,14 +297,24 @@ fn validate_blob_id(content_id: &str) -> Result<(), ReplicaError> {
     Ok(())
 }
 
+/// The server was not heard: nothing came back, or something that is not its
+/// answer.
+fn unheard(message: String) -> ReplicaError {
+    ReplicaError::Unheard {
+        code: TRANSPORT_FAILED.to_owned(),
+        message,
+        retryable: true,
+    }
+}
+
+/// The server's answer. What a hotel's or a train's network says in its place —
+/// a sign-in page under 200, a redirect to one, half a body — is no answer of
+/// the server's, so no refusal either ([`ReplicaError::Unheard`]). A 401, 403,
+/// 404 or 410 is a refusal whatever its body says.
 fn decode_json_response(
     result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Value, ReplicaError> {
-    let response = result.map_err(|err| ReplicaError::Unheard {
-        code: TRANSPORT_FAILED.to_owned(),
-        message: format!("grant request failed: {err}"),
-        retryable: true,
-    })?;
+    let response = result.map_err(|err| unheard(format!("grant request failed: {err}")))?;
     let status = response.status().as_u16();
     let body_result = response.into_body().read_to_string();
 
@@ -332,6 +342,9 @@ fn decode_json_response(
 
     if !(200..300).contains(&status) {
         let parsed = body_result.ok().and_then(|text| parse_error_body(&text));
+        if parsed.is_none() && status < 500 && !matches!(status, 404 | 410) {
+            return Err(unheard(format!("HTTP {status}, and not from the server")));
+        }
         let code = parsed
             .as_ref()
             .and_then(|err| err.code.as_deref())
@@ -349,10 +362,10 @@ fn decode_json_response(
         });
     }
 
-    let body = body_result
-        .map_err(|err| ReplicaError::Client(format!("unreadable grant response body: {err}")))?;
+    let body =
+        body_result.map_err(|err| unheard(format!("unreadable grant response body: {err}")))?;
     serde_json::from_str(&body)
-        .map_err(|err| ReplicaError::Client(format!("invalid grant response JSON: {err}")))
+        .map_err(|err| unheard(format!("invalid grant response JSON: {err}")))
 }
 
 #[derive(Deserialize)]
@@ -474,7 +487,7 @@ fn parse_upload_grant(value: Value) -> Result<UploadGrant, ReplicaError> {
 
 fn parse_signed_url(value: Value) -> Result<SignedUrl, ReplicaError> {
     let wire: SignedUrlWire = serde_json::from_value(value)
-        .map_err(|err| ReplicaError::Client(format!("invalid signed url response: {err}")))?;
+        .map_err(|err| unheard(format!("invalid signed url response: {err}")))?;
     if wire.url.is_empty() {
         return Err(ReplicaError::Client("signed url is empty".to_owned()));
     }
@@ -486,7 +499,7 @@ fn parse_signed_url(value: Value) -> Result<SignedUrl, ReplicaError> {
 
 fn parse_blob_signed_url(value: Value) -> Result<SignedUrl, ReplicaError> {
     let wire: BlobSignedUrlWire = serde_json::from_value(value)
-        .map_err(|err| ReplicaError::Client(format!("invalid signed url response: {err}")))?;
+        .map_err(|err| unheard(format!("invalid signed url response: {err}")))?;
     if wire.url.is_empty() {
         return Err(ReplicaError::Client("signed url is empty".to_owned()));
     }
@@ -568,6 +581,69 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A server that says `answer`, whole, to one request and hangs up; its base URL.
+    fn says(answer: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base = format!("http://{}/tgdrive", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let mut asked = [0_u8; 4096];
+            let _ = stream.read(&mut asked);
+            let _ = stream.write_all(answer.as_bytes());
+        });
+        base
+    }
+
+    fn asked(answer: &'static str) -> Result<SignedUrl, ReplicaError> {
+        let grants =
+            HttpGrants::new(&says(answer), "token", Duration::from_secs(5)).expect("a base url");
+        let entry_id = "e1";
+        grants.grant_download("sha256:00", Some(DownloadReference::Entry { entry_id }))
+    }
+
+    #[test]
+    fn what_a_hotel_s_network_says_is_no_answer_of_the_server_s() {
+        for answer in [
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 21\r\n\r\n<html>Welcome!</html>",
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 15\r\n\r\n{\"login\": true}",
+            // Half of it, and the line is gone.
+            "HTTP/1.1 200 OK\r\ncontent-length: 90\r\n\r\n{\"url\": \"https://st",
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/login\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 3\r\n\r\nno\n",
+            "HTTP/1.1 511 Network Authentication Required\r\ncontent-length: 0\r\n\r\n",
+        ] {
+            let error = asked(answer).expect_err(answer);
+            let unheard = matches!(error, ReplicaError::Unheard { retryable: true, .. });
+            let passing = matches!(error, ReplicaError::Remote { retryable: true, .. });
+            assert!(unheard || passing, "{answer}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn the_server_s_no_stays_a_no() {
+        for answer in [
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 410 Gone\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 25\r\n\r\n{\"code\": \"files.invalid\"}",
+        ] {
+            let error = asked(answer).expect_err(answer);
+            assert!(
+                matches!(
+                    error,
+                    ReplicaError::Remote {
+                        retryable: false,
+                        ..
+                    }
+                ),
+                "{answer}: {error:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_upload_grant_present() {

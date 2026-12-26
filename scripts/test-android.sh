@@ -12,6 +12,7 @@
 #   WALK_LINK       a pairing link (keeper://agents/pair?…) of a throwaway agents server
 #                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
 #                   emulator only, because it begins with keeper's data cleared
+#   WALK_LINK_2     a second such link, for the walk's other device (`h4`)
 #   UPDATE_FROM     with WALK_LINK: an earlier keeper APK. It is paired and written with
 #                   first, then <keeper apk> goes over it, and all of it must be there
 #
@@ -33,10 +34,13 @@ if [ -n "${WALK_LINK:-}" ]; then
   [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" = 1 ] ||
     { echo "the walk clears keeper's data, so it runs on an emulator only" >&2; exit 1; }
   CLASS=dev.tgorka.keeper.KeeperbookWalkTest
-  "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+  # Cases that are named go on from what the walk before them left.
+  [ $# -gt 0 ] || "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
   # The shell on the device reads the line again: the link goes in its quotes.
   RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
 fi
+# The word `h2k` writes, `h2l` and `h4` look for: another one where they run again on the same page.
+[ -z "${WORD:-}" ] || RUNNER="-e word $WORD $RUNNER"
 
 if [ -n "${UPDATE_FROM:-}" ] && [ -n "${WALK_LINK:-}" ]; then
   "$ADB" uninstall dev.tgorka.keeper </dev/null
@@ -58,7 +62,7 @@ CASES=("$@")
 if [ ${#CASES[@]} -eq 0 ]; then
   while read -r name; do CASES+=("$name"); done < <(
     "$ADB" shell am instrument -w -r -e log true -e class "$CLASS" "$RUNNER" </dev/null |
-      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: test=//p' | sort -u
+      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: test=//p' | LC_ALL=C sort -u
   )
 fi
 [ ${#CASES[@]} -gt 0 ] || { echo "no cases found" >&2; exit 1; }
@@ -109,6 +113,13 @@ for name in "${CASES[@]}"; do
     fi
     continue
   fi
+  if [ "$name" = h4_anotherDeviceHasItAll ]; then
+    # What it is to find comes from the server alone: a new device, paired as the walk paired the first.
+    pictures
+    "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+    "$ADB" shell timeout 100 am instrument -w -r -e older yes -e walkLink "'${WALK_LINK_2:-}'" \
+      -e class "$CLASS#a2_aPairingLinkDuringTheSetupPairs" "${RUNNER##* }" </dev/null >/dev/null || true
+  fi
   case "$name" in
     keeperShowsItsFirstPage | theWayFromTheFirstStartToTheShelf)
       # These want a keeper nobody has used. Its data is cleared only on an emulator.
@@ -122,7 +133,34 @@ for name in "${CASES[@]}"; do
       ;;
   esac
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+  if [ "$name" = g1_keeperStandsStillAfterALine ]; then
+    # It never answers: its verdict is what `g2` finds.
+    lines=""
+    for one in 0:0.1 100:0.2 300:0.3 500:0.4; do
+      "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+      "$ADB" shell timeout 120 am instrument -w -r -e freezeAfter "${one%:*}" -e line "${one#*:}" \
+        -e class "$CLASS#$name" "$RUNNER" </dev/null >/dev/null || true
+      lines="$lines${lines:+,}${one#*:}"
+    done
+    RUNNER="-e lines $lines $RUNNER"
+    echo "done  $name, four times ($((SECONDS - started)) s)"
+    continue
+  fi
+  # Started with no server within reach: the ways to this computer are cut and laid again.
+  ways=""
+  if [[ "$name" =~ ^h(1|2[kl]?|5)_ ]]; then
+    ways="$("$ADB" reverse --list </dev/null | tr -d '\r' | awk 'NF == 3 {print $2 "=" $3}')"
+    "$ADB" reverse --remove-all </dev/null
+  fi
   answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  if [ "$name" = h2k_keeperIsKilledWithTheLastLetter ]; then
+    for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
+    # It dies in the middle, so there is no answer: 1 is "it began", and any other word is a fault of its own.
+    grep -q "STATUS_CODE: -2" <<<"$answer" && { FAILED=$((FAILED + 1)); echo "FAIL  $name"; grep "stack=" <<<"$answer"; } ||
+      echo "done  $name ($((SECONDS - started)) s)"
+    continue
+  fi
+  for way in $ways; do "$ADB" reverse "${way%%=*}" "${way#*=}" </dev/null >/dev/null; done
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.

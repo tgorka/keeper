@@ -33,7 +33,7 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
-import type { FollowLink } from "./link";
+import { type FollowLink, followStatus } from "./link";
 import { pageMap } from "./on-the-map";
 import {
   editedHere,
@@ -789,6 +789,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       });
       return session;
     },
+    watchLink: ({ domain }, told) =>
+      (options.follow ?? followStatus)((linked) => {
+        const connected = linked(domain);
+        if (connected !== null) told(connected);
+      }),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;
