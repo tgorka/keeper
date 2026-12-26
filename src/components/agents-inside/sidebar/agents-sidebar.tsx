@@ -34,7 +34,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { artSources } from "@/components/graph-journey/art";
 import { Kbd } from "@/components/ui/kbd";
 import { useMedia } from "@/hooks/use-media";
 import { linuxChords } from "@/lib/chord";
@@ -161,8 +160,6 @@ function onLineKeys(
 
 // ── The parts ────────────────────────────────────────────────────────────────────────────────
 
-const BRIDGE = artSources("bridge");
-
 function Banner({ short }: { short: boolean }) {
   return (
     <header
@@ -171,16 +168,7 @@ function Banner({ short }: { short: boolean }) {
         short ? "h-13" : "h-30",
       )}
     >
-      {BRIDGE !== null && (
-        <picture>
-          <source type="image/avif" srcSet={BRIDGE.avif} sizes="540px" />
-          <img
-            alt=""
-            src={BRIDGE.fallback}
-            className="absolute inset-0 -z-10 size-full object-cover object-top"
-          />
-        </picture>
-      )}
+      <div aria-hidden="true" className="river-bridge absolute inset-0 -z-10 bg-top" />
       <h2 className="absolute bottom-2.5 left-4 font-heading text-display">Companion</h2>
     </header>
   );

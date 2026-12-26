@@ -1,3 +1,5 @@
+@import "../graph-journey/bridge.css";
+
 /* The menu beside the companion wears the river's ground, as it does beside the map
  * (`graph-journey/writing-stone.css`, which the map's own chunk brings and this view cannot count on). */
 nav[data-companion-menu] {
@@ -65,8 +67,7 @@ nav[data-companion-menu] [data-slot="companion-count"] {
   z-index: -1;
   width: 68%;
   height: 100%;
-  object-fit: cover;
-  object-position: 50% 22%;
+  background-position: 50% 22%;
   opacity: 0.75;
   mask-image: linear-gradient(90deg, transparent, black 34% 62%, transparent);
 }

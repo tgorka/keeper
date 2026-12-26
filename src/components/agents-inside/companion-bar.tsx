@@ -5,7 +5,6 @@
  */
 import { Minimize2, PanelLeftClose, PanelLeftOpen, SquareArrowOutUpRight } from "lucide-react";
 import type { Ref } from "react";
-import { artSources } from "@/components/graph-journey/art";
 import { VIEW_NAME } from "@/lib/go-to-view";
 import {
   detachCompanion,
@@ -30,7 +29,6 @@ export const detach = () =>
     NOT_DETACHED,
   );
 
-const BRIDGE = artSources("bridge");
 const BUTTON =
   "flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-sm outline-none [&_svg]:size-4 [&_svg]:shrink-0";
 
@@ -54,12 +52,7 @@ export function CompanionBar({
       data-slot="companion-bar"
       className="companion-bar relative isolate flex h-10 shrink-0 items-center gap-2 overflow-hidden border-b pr-2 pl-3"
     >
-      {folded && BRIDGE !== null && (
-        <picture>
-          <source type="image/avif" srcSet={BRIDGE.avif} sizes="1024px" />
-          <img alt="" src={BRIDGE.fallback} className="companion-bar-art" />
-        </picture>
-      )}
+      {folded && <div aria-hidden="true" className="companion-bar-art river-bridge" />}
       <button
         ref={toggle}
         type="button"
