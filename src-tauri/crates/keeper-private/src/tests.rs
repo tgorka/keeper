@@ -4304,4 +4304,279 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         )
         .expect("cold open historical Replace must warm and pass");
     assert_eq!(rows.len(), 1);
+
+    // Case 3 (P0-3: empty or truncated/lagging files.history MUST fail closed instead of
+    // fabricating meta.content -> Roles::NONE via replay.snapshot(meta)).
+    let trunc_id = id("trncprv");
+    let trunc_ev = id("evtrn2");
+    tables.put(
+        "files_entries",
+        json!({"id": trunc_id, "parent_id": root, "name": "x.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": priv_cid, "size": priv_bytes.len()}),
+    );
+    // 3a. Empty history page for `trunc_id` -> Restore MUST reject as private.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": trunc_ev,
+        "status": "ready",
+        "plan": [{"op": "restore", "id": trunc_id, "expected_revision": "2"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let err = lesser
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": trunc_ev}),
+        )
+        .expect_err("empty files.history must fail closed on files.preview_reversal");
+    assert!(matches!(
+        err,
+        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+    ));
+
+    // 3b. Lagging/truncated history (only rev 1 `x.bin`, missing rev 2..4 where it was `.md`)
+    // with `expected_revision: "4"` -> MUST reject as private.
+    let fresh_door = Door::new(None, shelf.clone());
+    let trunc_replica = Arc::new(ScriptedHistoryReplica {
+        tables: tables.clone(),
+        events: Mutex::new(vec![history_ev(
+            1,
+            &id("evtr1"),
+            json!([op_create_file(
+                &trunc_id,
+                &root,
+                "x.bin",
+                &priv_cid,
+                priv_bytes.len(),
+            )]),
+        )]),
+        head_seq: Mutex::new(1),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let trunc_source = Source {
+        database: DOMAIN.to_owned(),
+        replica: trunc_replica,
+        actor: "ana".to_owned(),
+        client: "cli".to_owned(),
+    };
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": trunc_ev,
+        "status": "ready",
+        "plan": [{"op": "restore", "id": trunc_id, "expected_revision": "4"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let err = fresh_door
+        .source(SERVER, &trunc_source)
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": trunc_ev}),
+        )
+        .expect_err("lagging files.history missing expected_revision must fail closed");
+    assert!(matches!(
+        err,
+        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+    ));
+}
+
+#[test]
+fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() {
+    let world = World::five();
+    let assert_private = |row: Value| {
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("preview").clone()];
+        let err = world
+            .lesser()
+            .replica
+            .remote_query("graph.preview_reversal", json!({}))
+            .expect_err("graph.preview_reversal must reject");
+        assert!(
+            matches!(
+                err,
+                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+            ),
+            "expected private rejection, got {err:?}"
+        );
+    };
+
+    // Make a veiled Collection `veiled_col` containing private node `nprops` with model prose.
+    let veiled_col = id("veiled");
+    let veiled_content = id("vcntnt");
+    let priv_tag = id("tpriv");
+    let secret_tag = id("tsecrt");
+    let once_node = id("oncen");
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": veiled_col, "kind": "Collection", "title": "Folder",
+            "description": "AI summary of secret child", "lifecycle": "active",
+            "properties": json!({"okf:generator": "okf.describe"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_edges",
+        json!({"id": id("evld"), "from_id": veiled_col, "to_id": id("nprops"),
+            "type": "contains", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": veiled_content, "owner_node_id": veiled_col,
+            "body": json!({"inline_text": "AI summary"}).to_string(),
+            "generated_by": "okf.describe"}),
+    );
+    world
+        .tables
+        .put("kg_tags", json!({"id": priv_tag, "text": "private"}));
+    world.tables.put(
+        "kg_tags",
+        json!({"id": secret_tag, "text": "secret-client"}),
+    );
+    world.tables.put(
+        "kg_node_tags",
+        json!({"node_id": id("nprops"), "tag_id": secret_tag}),
+    );
+    // `once_node` is currently open, but `kg_event_ops` records it once had `#private`.
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": once_node, "kind": "Resource", "title": "Sanitized", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": id("oponc"), "event_id": id("evonc"), "entity_type": "node_tag",
+            "entity_id": once_node, "operation": "create",
+            "after_value": json!({"node_id": once_node, "tag_id": priv_tag}).to_string()}),
+    );
+
+    // P0-1a: veiled folder's generated content in `plan.ops` / `plan.retained` (without `generated_by`)
+    assert_private(json!({
+        "target_event_id": id("evv1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evv1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": veiled_content, "owner_node_id": veiled_col, "revision": "1",
+                "body": {"inline_text": "leaked AI summary"}}],
+            "ops": [{"entity_type": "node", "entity_id": veiled_col, "operation": "update",
+                "before_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null},
+                "after_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null}}]
+        }
+    }));
+
+    // P0-1b: veiled folder's `description` / `okf:generated_title` in `before_value`/`after_value`
+    assert_private(json!({
+        "target_event_id": id("evv2"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evv2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": veiled_col, "operation": "update",
+                "before_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": "AI summary mentioning secret child"},
+                "after_value": {"id": veiled_col, "title": "Folder", "lifecycle": "active",
+                    "description": null}}]
+        }
+    }));
+
+    // P0-2a: re-applying `#private` tag (`tag_id` in `hidden.marks`)
+    assert_private(json!({
+        "target_event_id": id("evt1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node_tag", "entity_id": null, "operation": "create",
+                "after_value": {"id": null, "node_id": id("nopen"), "tag_id": priv_tag}}]
+        }
+    }));
+
+    // P0-2b: private-only tag in `plan.retained`
+    assert_private(json!({
+        "target_event_id": id("evt2"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": secret_tag, "text": "secret-client"}],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    }));
+
+    // P0-2c: `once_marked` node history leak
+    assert_private(json!({
+        "target_event_id": id("evt3"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt3"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": once_node, "operation": "update"}]
+        }
+    }));
+
+    // P0-2d: unheard `tag_id`
+    assert_private(json!({
+        "target_event_id": id("evt4"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evt4"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node_tag", "entity_id": null, "operation": "create",
+                "after_value": {"id": null, "node_id": id("nopen"), "tag_id": id("tunhrd")}}]
+        }
+    }));
+
+    // P1-4: unheard `resource_node_id` in `kg_contents` reference body
+    assert_private(json!({
+        "target_event_id": id("evr1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evr1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [{"id": id("cntref"), "owner_node_id": id("nopen"), "revision": "1",
+                "body": {"reference": {"resource_node_id": id("nheard"), "observed_revision": "1"}}}],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    }));
 }

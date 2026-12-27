@@ -2110,19 +2110,29 @@ impl Lesser {
     }
 
     /// Warm `unread` batches locally first (`read_here`) and then via bounded
-    /// fetches (`bring`), returning `true` when at least one new verdict was
-    /// recorded.
-    fn warm_unread_batch(&self, unread: &[Unread]) -> Result<bool, ReplicaError> {
+    /// fetches (`bring`), skipping any `files_entry_sources`-labelled entries so
+    /// a labelled entry never trips `rests`, and returning `true` when at least
+    /// one new verdict was recorded.
+    fn warm_unread_batch(&self, hidden: &Hidden, unread: &[Unread]) -> Result<bool, ReplicaError> {
         if unread.is_empty() {
             return Ok(false);
         }
         cancel::check()?;
-        let looked = self.door.read_here(&self.server, &self.domain, unread);
+        let labelled = labelled_entries(self.inner.as_ref(), hidden)?;
+        let eligible: Vec<Unread> = unread
+            .iter()
+            .filter(|u| !labelled.contains(&u.entry))
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return Ok(false);
+        }
+        let looked = self.door.read_here(&self.server, &self.domain, &eligible);
         if looked.cancelled {
             return Err(cancel::too_long());
         }
         let mut warmed = looked.judged;
-        let still_unread: Vec<Unread> = unread
+        let still_unread: Vec<Unread> = eligible
             .iter()
             .filter(|u| !self.door.judged.has(&u.content))
             .cloned()
@@ -2143,8 +2153,8 @@ impl Lesser {
 
     /// Atomically validate, warm, and filter a `files.preview_reversal` or
     /// `graph.preview_reversal` response. Fails closed with `CODE` on empty,
-    /// multi-row, malformed, unheard, private, or historically unprovable
-    /// previews.
+    /// multi-row, malformed, unheard, private, veiled, once-marked, or
+    /// historically unprovable previews.
     fn filter_preview_reversal(
         &self,
         operation_id: &str,
@@ -2190,7 +2200,16 @@ impl Lesser {
                     plan_contents.insert(cid);
                 }
             }
-            // Warm live unread files touched directly by the plan or sharing content with it.
+            if let Some(detail_entry) = value
+                .get("detail")
+                .and_then(|d| d.get("entity_id"))
+                .and_then(Value::as_str)
+                .filter(|id| hidden.meta.entry_meta.contains_key(*id))
+            {
+                plan_entries.insert(detail_entry);
+            }
+            // Warm live unread files touched directly by the plan, conflict detail,
+            // or sharing content with the plan.
             let live_unread: Vec<Unread> = hidden
                 .unread
                 .iter()
@@ -2200,7 +2219,7 @@ impl Lesser {
                 })
                 .cloned()
                 .collect();
-            if self.warm_unread_batch(&live_unread)? {
+            if self.warm_unread_batch(&hidden, &live_unread)? {
                 hidden = self
                     .door
                     .current(&self.server, &self.domain, self.inner.as_ref())?;
@@ -2208,7 +2227,8 @@ impl Lesser {
             }
 
             // Reconstruct historical filename roles for every file entry touched by the plan
-            // so renamed historical revisions (e.g. private .md -> .bin -> replaced) cannot
+            // strictly from validated server history (`snapshot(None)`), failing closed on
+            // empty, incomplete, or lagging history so renamed historical revisions cannot
             // bypass privacy and open historical revisions can be warmed before judgement.
             let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
             let mut checked_contents: Vec<(String, String, Roles, Option<u64>)> = Vec::new();
@@ -2220,6 +2240,7 @@ impl Lesser {
                     return Err(private());
                 };
                 let meta = hidden.meta.entry_meta.get(entry_id);
+                let op_kind = op_map.get("op").and_then(Value::as_str);
                 let op_content = op_map.get("content_id").and_then(Value::as_str);
                 let op_name = op_map.get("name").and_then(Value::as_str);
                 let op_size = op_map.get("size").and_then(Value::as_u64);
@@ -2238,17 +2259,29 @@ impl Lesser {
                         .cloned();
                     let (replay, last_event) = self.fetch_entry_history(entry_id, cached);
                     cancel::check()?;
-                    let snap = Arc::new(replay.snapshot(meta));
-                    if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
-                        self.cache_history(entry_id, CachedHistory { replay, last_event });
-                    } else {
+                    let Some(last_event) = last_event.filter(|_| !replay.is_incomplete()) else {
                         self.evict_history(entry_id);
-                    }
+                        return Err(private());
+                    };
+                    let snap = Arc::new(replay.snapshot(None));
+                    self.cache_history(entry_id, CachedHistory { replay, last_event });
                     histories.insert(entry_id.to_owned(), snap);
                 }
                 let hist = histories.get(entry_id).ok_or_else(private)?;
                 if hist.incomplete {
                     return Err(private());
+                }
+                // Verify `expected_revision` exists in replayed history so lagging/truncated
+                // history cannot drop intermediate renames (e.g. `.bin -> .md -> .bin`).
+                match op_map.get("expected_revision") {
+                    Some(Value::String(exp_rev)) => {
+                        if !hist.rev_content.contains_key(exp_rev) {
+                            return Err(private());
+                        }
+                    }
+                    Some(_) => return Err(private()),
+                    None if op_kind != Some("create") => return Err(private()),
+                    None => {}
                 }
                 let mut current_and_op_roles = Roles::NONE;
                 if let Some(meta) = meta.filter(|m| m.file) {
@@ -2259,8 +2292,8 @@ impl Lesser {
                 }
                 if let Some(cid) = op_content {
                     let Some((hist_roles, hist_size)) = hist.content_roles.get(cid) else {
-                        // A Replace (or other file op carrying content_id) must match a
-                        // content revision proved by the entry's validated history.
+                        // Every file op carrying `content_id` must match a content revision
+                        // proved by the entry's validated server history.
                         return Err(private());
                     };
                     let mut roles = *hist_roles;
@@ -2314,7 +2347,7 @@ impl Lesser {
                     });
                 }
             }
-            if self.warm_unread_batch(&to_warm)? {
+            if self.warm_unread_batch(&hidden, &to_warm)? {
                 hidden = self
                     .door
                     .current(&self.server, &self.domain, self.inner.as_ref())?;
@@ -2333,25 +2366,26 @@ impl Lesser {
                 }
             }
         } else {
-            if !validate_graph_preview(&value, params, &hidden.meta.known) {
+            if !validate_graph_preview(&value, params, &hidden.meta.known, &hidden.meta.known_tags)
+            {
                 return Err(private());
             }
-            // Warm any live unread open file referenced directly or via a bound node.
+            // Warm any live unread open file referenced directly or via `hidden.of_entry`.
             if !hidden.unread.is_empty() {
                 let mut ref_ids = HashSet::new();
                 all_ids(&value, &mut ref_ids);
-                let bound_entries =
-                    bound_entries_for_nodes(self.inner.as_ref(), &hidden, &ref_ids)?;
                 let live_unread: Vec<Unread> = hidden
                     .unread
                     .iter()
                     .filter(|u| {
                         ref_ids.contains(u.entry.as_str())
-                            || bound_entries.contains(u.entry.as_str())
+                            || hidden.of_entry.get(&u.entry).is_some_and(|nodes| {
+                                nodes.iter().any(|n| ref_ids.contains(n.as_str()))
+                            })
                     })
                     .cloned()
                     .collect();
-                if self.warm_unread_batch(&live_unread)? {
+                if self.warm_unread_batch(&hidden, &live_unread)? {
                     hidden = self
                         .door
                         .current(&self.server, &self.domain, self.inner.as_ref())?;
@@ -2362,6 +2396,16 @@ impl Lesser {
 
         let mut ids = HashSet::new();
         all_ids(&value, &mut ids);
+        if operation_id == "graph.preview_reversal"
+            && (ids
+                .iter()
+                .any(|id| hidden.tags.contains(id) || hidden.marks.contains(id))
+                || marks(&value)
+                || touches_veiled_preview(&value, &hidden, &ids, self.inner.as_ref())?
+                || touches_once_marked_preview(&hidden, &ids, self.inner.as_ref())?)
+        {
+            return Err(private());
+        }
         let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
         cancel::check()?;
         let sight = Sight {
@@ -2608,29 +2652,132 @@ impl Replica for Lesser {
     }
 }
 
-/// Entry ids bound via `kg_file_refs` to any node id in `ids`.
-fn bound_entries_for_nodes(
-    replica: &dyn Replica,
+/// Whether `graph.preview_reversal` touches a `hidden.veiled` node's
+/// description/generated fields or any `kg_contents` owned by a veiled node.
+fn touches_veiled_preview(
+    value: &Value,
     hidden: &Hidden,
     ids: &HashSet<String>,
-) -> Result<HashSet<String>, ReplicaError> {
-    let mut out = HashSet::new();
-    if ids.is_empty() || !hidden.meta.columns.contains_key("kg_file_refs") {
-        return Ok(out);
+    replica: &dyn Replica,
+) -> Result<bool, ReplicaError> {
+    if hidden.veiled.is_empty() {
+        return Ok(false);
     }
-    cancel::check()?;
-    let list: Vec<&String> = ids.iter().collect();
-    let ids_json = json!(json!(list).to_string());
-    let rows = replica.query(
-        "SELECT entry_id FROM kg_file_refs WHERE node_id IN (SELECT value FROM json_each(?1))",
-        &[ids_json],
-    )?;
-    for row in rows {
-        if let Some(eid) = row.get("entry_id").and_then(Value::as_str) {
-            out.insert(eid.to_owned());
+    if veiled_in_value(value, &hidden.veiled) {
+        return Ok(true);
+    }
+    if !ids.is_empty() && hidden.meta.columns.contains_key("kg_contents") {
+        cancel::check()?;
+        let id_list: Vec<&String> = ids.iter().collect();
+        let veiled_list: Vec<&String> = hidden.veiled.iter().collect();
+        let rows = replica.query(
+            "SELECT 1 FROM kg_contents \
+             WHERE id IN (SELECT value FROM json_each(?1)) \
+               AND owner_node_id IN (SELECT value FROM json_each(?2)) \
+             LIMIT 1",
+            &[
+                json!(json!(id_list).to_string()),
+                json!(json!(veiled_list).to_string()),
+            ],
+        )?;
+        if !rows.is_empty() {
+            return Ok(true);
         }
     }
-    Ok(out)
+    Ok(false)
+}
+
+/// Recursively detect veiled content owners or veiled node description/generated
+/// prose anywhere in a `graph.preview_reversal` value.
+fn veiled_in_value(value: &Value, veiled: &HashSet<String>) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|v| veiled_in_value(v, veiled)),
+        Value::Object(map) => {
+            if map
+                .get("owner_node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| veiled.contains(id))
+            {
+                return true;
+            }
+            let is_veiled_node = map
+                .get("entity_id")
+                .or_else(|| map.get("id"))
+                .or_else(|| map.get("node_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| veiled.contains(id));
+            if is_veiled_node && has_non_null_veiled_field(value) {
+                return true;
+            }
+            map.values().any(|v| veiled_in_value(v, veiled))
+        }
+        _ => false,
+    }
+}
+
+fn has_non_null_veiled_field(value: &Value) -> bool {
+    const VEILED_FIELDS: [&str; 6] = [
+        "description",
+        "description_source_id",
+        "summary",
+        "generated_title",
+        "okf:summary",
+        "okf:generated_title",
+    ];
+    match value {
+        Value::Array(items) => items.iter().any(has_non_null_veiled_field),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (VEILED_FIELDS.contains(&k.as_str()) && !v.is_null()) || has_non_null_veiled_field(v)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `graph.preview_reversal` references any node (or content owned by a
+/// node) that ever carried a `#private` mark in local `kg_event_ops`.
+fn touches_once_marked_preview(
+    hidden: &Hidden,
+    ids: &HashSet<String>,
+    replica: &dyn Replica,
+) -> Result<bool, ReplicaError> {
+    if hidden.marks.is_empty()
+        || ids.is_empty()
+        || !hidden.meta.columns.contains_key("kg_event_ops")
+    {
+        return Ok(false);
+    }
+    let mut nodes: HashSet<String> = ids.clone();
+    if hidden.meta.columns.contains_key("kg_contents") {
+        cancel::check()?;
+        let id_list: Vec<&String> = ids.iter().collect();
+        let rows = replica.query(
+            "SELECT owner_node_id FROM kg_contents WHERE id IN (SELECT value FROM json_each(?1))",
+            &[json!(json!(id_list).to_string())],
+        )?;
+        for row in rows {
+            if let Some(owner) = row.get("owner_node_id").and_then(Value::as_str) {
+                nodes.insert(owner.to_owned());
+            }
+        }
+    }
+    cancel::check()?;
+    let marks_list: Vec<&String> = hidden.marks.iter().collect();
+    let nodes_list: Vec<&String> = nodes.iter().collect();
+    let rows = replica.query(
+        "SELECT 1 FROM kg_event_ops \
+         WHERE entity_type = 'node_tag' \
+           AND json_valid(coalesce(after_value, before_value)) \
+           AND json_extract(coalesce(after_value, before_value), '$.tag_id') \
+               IN (SELECT value FROM json_each(?1)) \
+           AND json_extract(coalesce(after_value, before_value), '$.node_id') \
+               IN (SELECT value FROM json_each(?2)) \
+         LIMIT 1",
+        &[
+            json!(json!(marks_list).to_string()),
+            json!(json!(nodes_list).to_string()),
+        ],
+    )?;
+    Ok(!rows.is_empty())
 }
 
 /// Validate a `files.preview_reversal` row structurally and reject any `WireOp`
@@ -2726,9 +2873,15 @@ fn unheard_entry_fields(
 }
 
 /// Validate a `graph.preview_reversal` row structurally and reject any unheard
-/// node/entry id (including `Expected`, conflict `detail.entity`, `$ref`, edge
-/// endpoints, content owners, and `files:` locators).
-fn validate_graph_preview(value: &Value, params: &Value, known: &HashSet<String>) -> bool {
+/// node/entry/tag id (including `Expected`, conflict `detail.entity`, `$ref`,
+/// edge endpoints, content owners, `resource_node_id`, tag images, and `files:`
+/// locators).
+fn validate_graph_preview(
+    value: &Value,
+    params: &Value,
+    known: &HashSet<String>,
+    known_tags: &HashSet<String>,
+) -> bool {
     let Some(fields) = value.as_object() else {
         return false;
     };
@@ -2788,13 +2941,18 @@ fn validate_graph_preview(value: &Value, params: &Value, known: &HashSet<String>
         (_, None | Some(Value::Null)) => {}
         _ => return false,
     }
-    !unheard_graph_preview(value, known)
+    !unheard_graph_preview(value, known, known_tags)
 }
 
-/// Whether a `graph.preview_reversal` value names any node/entry id (including
-/// `entity_type: "node"|"entry"` under either `entity_id` or `id`, node images,
-/// edge endpoints, content owners, and `files:` locators) absent from `known`.
-fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
+/// Whether a `graph.preview_reversal` value names any node/entry/tag id
+/// (including `entity_type: "node"|"entry"|"tag"` under either `entity_id` or
+/// `id`, node/tag images, edge endpoints, content owners, `resource_node_id`,
+/// `tag_id`, and `files:` locators) absent from `known`/`known_tags`.
+fn unheard_graph_preview(
+    value: &Value,
+    known: &HashSet<String>,
+    known_tags: &HashSet<String>,
+) -> bool {
     match value {
         Value::String(text) => {
             text.starts_with("files:")
@@ -2802,7 +2960,9 @@ fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
                     .into_iter()
                     .any(|id| keeper_graph_protocol::is_ulid(id) && !known.contains(id))
         }
-        Value::Array(items) => items.iter().any(|v| unheard_graph_preview(v, known)),
+        Value::Array(items) => items
+            .iter()
+            .any(|v| unheard_graph_preview(v, known, known_tags)),
         Value::Object(map) => {
             for key in [
                 "node_id",
@@ -2811,6 +2971,7 @@ fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
                 "to_id",
                 "owner_node_id",
                 "merged_into_id",
+                "resource_node_id",
             ] {
                 if let Some(id) = map.get(key).and_then(Value::as_str) {
                     if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
@@ -2818,24 +2979,48 @@ fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
                     }
                 }
             }
-            if matches!(
-                map.get("entity_type").and_then(Value::as_str),
-                Some("node" | "entry")
-            ) {
-                let mut saw_id = false;
-                for key in ["entity_id", "id"] {
-                    if let Some(raw) = map.get(key).filter(|v| !v.is_null()) {
-                        saw_id = true;
-                        match raw.as_str() {
-                            Some(id)
-                                if keeper_graph_protocol::is_ulid(id) && known.contains(id) => {}
-                            _ => return true,
+            if let Some(raw_tag) = map.get("tag_id").filter(|v| !v.is_null()) {
+                match raw_tag.as_str() {
+                    Some(id) if keeper_graph_protocol::is_ulid(id) && known_tags.contains(id) => {}
+                    _ => return true,
+                }
+            }
+            match map.get("entity_type").and_then(Value::as_str) {
+                Some("node" | "entry") => {
+                    let mut saw_id = false;
+                    for key in ["entity_id", "id"] {
+                        if let Some(raw) = map.get(key).filter(|v| !v.is_null()) {
+                            saw_id = true;
+                            match raw.as_str() {
+                                Some(id)
+                                    if keeper_graph_protocol::is_ulid(id) && known.contains(id) => {
+                                }
+                                _ => return true,
+                            }
                         }
                     }
+                    if !saw_id {
+                        return true;
+                    }
                 }
-                if !saw_id {
-                    return true;
+                Some("tag") => {
+                    let mut saw_id = false;
+                    for key in ["entity_id", "id"] {
+                        if let Some(raw) = map.get(key).filter(|v| !v.is_null()) {
+                            saw_id = true;
+                            match raw.as_str() {
+                                Some(id)
+                                    if keeper_graph_protocol::is_ulid(id)
+                                        && known_tags.contains(id) => {}
+                                _ => return true,
+                            }
+                        }
+                    }
+                    if !saw_id {
+                        return true;
+                    }
                 }
+                _ => {}
             }
             if map.contains_key("title") && map.contains_key("lifecycle") {
                 match map.get("id").and_then(Value::as_str) {
@@ -2843,7 +3028,18 @@ fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
                     _ => return true,
                 }
             }
-            map.values().any(|v| unheard_graph_preview(v, known))
+            if map.contains_key("text")
+                && map.contains_key("id")
+                && !map.contains_key("lifecycle")
+                && !map.contains_key("owner_node_id")
+            {
+                match map.get("id").and_then(Value::as_str) {
+                    Some(id) if keeper_graph_protocol::is_ulid(id) && known_tags.contains(id) => {}
+                    _ => return true,
+                }
+            }
+            map.values()
+                .any(|v| unheard_graph_preview(v, known, known_tags))
         }
         _ => false,
     }

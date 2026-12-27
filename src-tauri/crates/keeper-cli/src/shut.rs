@@ -337,15 +337,48 @@ impl Shut {
                     )
                 };
                 let lesser = door.source(server, source);
-                match lesser.replica.remote_query(preview_op, preview_params) {
-                    Ok(rows) if rows.len() == 1 => {}
+                let rows = match lesser.replica.remote_query(preview_op, preview_params) {
+                    Ok(rows) if rows.len() == 1 => rows,
                     Ok(_) => return Err(refused()),
                     Err(error) => return Err(preview_error(spec.id, preview_op, &error)),
+                };
+                // Enforce `hidden.holding` on mutated target folders/collections
+                // (not `parent_id`, so open files inside a shared root stay reversible
+                // while mutating a container holding a private child is refused).
+                let targets = planned_targets(spec.id, &rows[0]);
+                if !targets.is_empty() && known(door.names(server, source, &json!(targets), true))?
+                {
+                    return Err(refused());
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Target entry/entity ids directly mutated by a validated reversal preview.
+fn planned_targets(verb_id: &str, row: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if verb_id == "files.reverse" {
+        if let Some(ops) = row.get("plan").and_then(Value::as_array) {
+            for op in ops {
+                if let Some(id) = op.get("id").and_then(Value::as_str) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+    } else if let Some(ops) = row
+        .get("plan")
+        .and_then(|plan| plan.get("ops"))
+        .and_then(Value::as_array)
+    {
+        for op in ops {
+            if let Some(id) = op.get("entity_id").and_then(Value::as_str) {
+                out.push(id.to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// Map a `preview_reversal` admission error to the same `OpError` code/reason
@@ -589,6 +622,136 @@ mod tests {
             &json!({"event_id": "zzzzzzzzzzzzzzzzzzzzzzzzzz"}),
         )
         .expect("invalid ULID skips preview so verb returns invalid_change");
+    }
+
+    #[test]
+    fn admit_refuses_reversing_mutation_of_holding_folder_and_collection() {
+        use keeper_runtime_api::{CliHint, Kind, Schema};
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let root = "01J0000000000000000000R00T";
+        let folder = "01J00000000000000000F01DER";
+        let priv_file = "01J00000000000000000PR1VMD";
+        let col = "01J00000000000000000C011EC";
+        let priv_node = "01J00000000000000000PR1VND";
+        let event_id = "01J00000000000000000EVH01D";
+
+        // Folder holds an unread `.md` file -> `folder ∈ hidden.holding`, `folder ∉ hidden.entries`.
+        tables.put(
+            "files_entries",
+            json!({"id": root, "parent_id": root, "name": "notes", "kind": "dir",
+                "domain": "mine", "drive_key": "mine/notes", "lifecycle": "live"}),
+        );
+        tables.put(
+            "files_entries",
+            json!({"id": folder, "parent_id": root, "name": "sub", "kind": "dir",
+                "domain": "mine", "drive_key": "mine/notes", "lifecycle": "live"}),
+        );
+        tables.put(
+            "files_entries",
+            json!({"id": priv_file, "parent_id": folder, "name": "secret.md", "kind": "file",
+                "domain": "mine", "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": "sha256:aaaa", "size": 10}),
+        );
+        // Non-veiled Collection holds a `#private` node -> `col ∈ hidden.holding`, `col ∉ hidden.nodes`.
+        tables.put(
+            "kg_nodes",
+            json!({"id": col, "kind": "Collection", "title": "Box", "lifecycle": "active"}),
+        );
+        tables.put(
+            "kg_nodes",
+            json!({"id": priv_node, "kind": "Resource", "title": "Secret #private", "lifecycle": "active"}),
+        );
+        tables.put(
+            "kg_edges",
+            json!({"id": "01J00000000000000000EDGE01", "from_id": col, "to_id": priv_node,
+                "type": "contains", "lifecycle": "active"}),
+        );
+
+        let tables_ref = Arc::clone(&tables);
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: tables,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let shut = Shut {
+            door: Door::unread(),
+            server: "https://hq.example".to_owned(),
+            sources: vec![source.clone()],
+        };
+        let make_spec = |id: &'static str| OperationSpec {
+            id,
+            kind: Kind::Command,
+            effect: Effect::Decide,
+            summary: "reverse",
+            scope: Scope::Domain("/target"),
+            private: Private::NotReached,
+            proposal: ProposalForm::None,
+            input: Schema::default,
+            output: Schema::default,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &["reverse"],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        };
+
+        // 1. files.reverse moving holding folder `folder` MUST be refused.
+        *tables_ref.remote.lock().expect("remote") = vec![json!({
+            "target_event_id": event_id,
+            "status": "ready",
+            "plan": [{"op": "move", "id": folder, "expected_revision": "2",
+                "parent_id": root, "name": "sub-old"}],
+            "code": null,
+            "detail": null
+        })
+        .as_object()
+        .expect("preview")
+        .clone()];
+        let err = shut
+            .admit(
+                &make_spec("files.reverse"),
+                &source,
+                &json!({"event_id": event_id}),
+            )
+            .expect_err("reversing move of holding folder must be refused");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+
+        // 2. graph.reverse updating holding Collection `col` MUST be refused.
+        *tables_ref.remote.lock().expect("remote") = vec![json!({
+            "target_event_id": event_id,
+            "outcome": "ready",
+            "reason": null,
+            "detail": null,
+            "expected": [{"entity_type": "node", "id": col, "revision": "2", "lifecycle_revision": "1"}],
+            "plan": {
+                "target_event_id": event_id,
+                "target_delta_digest": "d",
+                "target_graph_seq": "2",
+                "retained": [],
+                "ops": [{"entity_type": "node", "entity_id": col, "operation": "update"}]
+            }
+        })
+        .as_object()
+        .expect("preview")
+        .clone()];
+        let err = shut
+            .admit(
+                &make_spec("graph.reverse"),
+                &source,
+                &json!({"event_id": event_id}),
+            )
+            .expect_err("reversing update of holding collection must be refused");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
     }
 
     #[test]
