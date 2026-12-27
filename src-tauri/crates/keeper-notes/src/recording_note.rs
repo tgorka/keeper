@@ -215,7 +215,7 @@ pub fn compose(facts: &SessionFacts<'_>, taken: &[String]) -> NoteStub {
     let date = start.or(end).map(iso_date).unwrap_or_default();
     let title = title_of(facts, &date);
 
-    let mut pairs: Vec<(String, FieldValue)> = Vec::with_capacity(10);
+    let mut pairs: Vec<(String, FieldValue)> = Vec::with_capacity(12);
     pairs.push(("title".to_owned(), FieldValue::Str(title.clone())));
     push_text(&mut pairs, "date", &date);
     if let Some(stamp) = start {
@@ -223,6 +223,12 @@ pub fn compose(facts: &SessionFacts<'_>, taken: &[String]) -> NoteStub {
     }
     if let Some(stamp) = end {
         push_text(&mut pairs, "end", &clock(stamp));
+    }
+    if let Some(raw) = valid_rfc3339(facts.started_at) {
+        push_text(&mut pairs, "started_at", raw);
+    }
+    if let Some(raw) = valid_rfc3339(facts.ended_at) {
+        push_text(&mut pairs, "ended_at", raw);
     }
     if let Some(text) = duration_text(facts.started_ms, facts.ended_ms) {
         push_text(&mut pairs, "duration", &text);
@@ -314,6 +320,12 @@ pub fn compose(facts: &SessionFacts<'_>, taken: &[String]) -> NoteStub {
         contents,
         body_offset,
     }
+}
+
+fn valid_rfc3339(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| {
+        keeper_graph_protocol::okf::admits_timestamp(&serde_json::Value::String((*s).to_owned()))
+    })
 }
 
 /// What the stub calls the session, in its `title:` field and its heading.
@@ -486,6 +498,16 @@ mod tests {
             "a clock value keeps every colon after the first"
         );
         assert_eq!(fm.as_string("end"), Some("15:07"));
+        assert_eq!(
+            fm.as_string("started_at"),
+            Some("2026-08-08T14:23:45+02:00"),
+            "full RFC 3339 start timestamp with explicit offset survives round trip"
+        );
+        assert_eq!(
+            fm.as_string("ended_at"),
+            Some("2026-08-08T15:07:45+02:00"),
+            "full RFC 3339 end timestamp with explicit offset survives round trip"
+        );
         assert_eq!(fm.as_string("duration"), Some("44m"));
         assert_eq!(fm.as_string("participants"), Some("Jane Doe, Sam"));
         assert_eq!(
@@ -1128,6 +1150,8 @@ mod tests {
         assert_eq!(fm.as_string("title"), Some(ID));
         assert_eq!(fm.get("date"), None);
         assert_eq!(fm.get("start"), None);
+        assert_eq!(fm.get("started_at"), None);
+        assert_eq!(fm.get("ended_at"), None);
         assert_eq!(fm.get("duration"), None);
         assert_eq!(
             stub.filename, "untitled.md",
@@ -1153,7 +1177,29 @@ mod tests {
         assert_eq!(fm.as_string("date"), Some("2026-08-08"));
         assert_eq!(fm.as_string("start"), Some("23:40"));
         assert_eq!(fm.as_string("end"), Some("00:20"));
+        assert_eq!(
+            fm.as_string("started_at"),
+            Some("2026-08-08T23:40:00+02:00")
+        );
+        assert_eq!(fm.as_string("ended_at"), Some("2026-08-09T00:20:00+02:00"));
         assert_eq!(fm.as_string("duration"), Some("40m"));
+
+        // Non-RFC-3339 stamps (missing timezone offset or malformed) are never emitted as
+        // `started_at` / `ended_at`.
+        let bad = compose(
+            &SessionFacts {
+                started_at: Some("2026-08-08T23:40:00"),
+                ended_at: Some("not-a-timestamp"),
+                ..facts()
+            },
+            &[],
+        );
+        let (bad_fm, _) = Frontmatter::parse(&bad.contents);
+        assert_eq!(bad_fm.as_string("date"), Some("2026-08-08"));
+        assert_eq!(bad_fm.as_string("start"), Some("23:40"));
+        assert_eq!(bad_fm.get("end"), None);
+        assert_eq!(bad_fm.get("started_at"), None);
+        assert_eq!(bad_fm.get("ended_at"), None);
     }
 
     /// The local calendar is what the note's date must be right about. This is

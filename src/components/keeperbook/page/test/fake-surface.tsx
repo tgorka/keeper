@@ -45,6 +45,7 @@ export function PageSurface(props: PageSurfaceProps & { readonly ref?: Ref<Surfa
         record("changeRows")(rows);
         return rows > 0 ? rows : 0;
       },
+      finishGesture: record("finishGesture"),
       cancelGesture: () => {
         const was = surface.gesture;
         surface.gesture = false;

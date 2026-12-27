@@ -14,6 +14,7 @@ import type { ChangeSet } from "@codemirror/state";
 import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live/live-file";
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
+import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
@@ -545,6 +546,7 @@ export class Page {
     }
     // Before anything is sent: what is sent and not written down would be lost with its answer.
     this.journal.act(act, this.stand(before));
+    workBegan();
     this.watch(act);
     if (act.meta !== undefined) this.journal.update({ title: act.meta.after.title });
     if (kept) this.aside.push(act);
@@ -612,6 +614,7 @@ export class Page {
     if (elements.length === 0) return;
     const act: PageAct = { elements };
     this.journal.act(act, this.stand(text));
+    workBegan();
     this.accept(replay(text, [act], { mayBeThere: () => false }));
     if (this.live !== null) this.handOver(this.live);
     else this.saveSoon();
@@ -1721,14 +1724,20 @@ export class Page {
     if (live !== null) await live.session.abandon();
   }
 
-  /** Writes down what the disk has not taken of a page that ended; whether it has everything now. */
+  /** Writes down once more what the disk has not taken; whether it has everything now. */
+  async written(): Promise<boolean> {
+    await this.journal.settled();
+    await this.journal.again(this.stand(this.inner.text));
+    return this.journal.kept;
+  }
+
+  /** The same for a page that ended: once the disk has all of it, its name is let go. */
   keep(): Promise<boolean> {
     this.keeping ??= (async () => {
-      await this.journal.settled();
-      await this.journal.again(this.stand(this.inner.text));
+      const kept = await this.written();
       this.letGo();
       this.keeping = null;
-      return this.journal.kept;
+      return kept;
     })();
     return this.keeping;
   }

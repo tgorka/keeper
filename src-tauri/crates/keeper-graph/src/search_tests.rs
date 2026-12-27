@@ -449,11 +449,68 @@ async fn a_tag_and_a_topic_let_through_what_lies_below_them() {
         (json!({"tags": ["sea"]}), both.clone()),
         (json!({"tags": ["sea/pilots"]}), vec!["Pilot station"]),
         (json!({"collection": id(TOPIC)}), both),
+        (json!({"excluded_tags": ["sea"]}), vec!["Notes"]),
+        (
+            json!({"excluded_tags": ["sea/pilots"]}),
+            vec!["Tide table", "Notes"],
+        ),
+        (
+            json!({"tags": ["sea"], "excluded_tags": ["sea/pilots"]}),
+            vec!["Tide table"],
+        ),
     ] {
         let mut input = filter.clone();
         input["text"] = json!("water");
         assert_eq!(shown(&w.search(input).await), found, "{filter}");
     }
+}
+
+#[tokio::test]
+async fn excluded_tags_keeps_un_noded_files_lifts_nearest_cap_and_works_without_index() {
+    let w = World::new();
+    w.rank(vec![
+        hit(Some(TIDES), Some(TIDES_FILE), 700, "Tide table"),
+        hit(None, Some(LOOSE), 600, "umowa najmu [kopia] + ąęś.txt"),
+        hit(Some(PILOT), None, 500, "Pilot station"),
+    ]);
+
+    // Unfiltered search sets `nearest = Some(NEAREST_ASKED)` and `nodes = false`.
+    const LOOSE_SHOWN: &str = "Łódź & spółka #2/100% pewne?|umowa najmu [kopia] + ąęś.txt";
+    let plain = w.search(json!({"text": "water", "mode": "meaning"})).await;
+    assert_eq!(shown(&plain), ["Tide table", LOOSE_SHOWN, "Pilot station"]);
+    let last_plain = w.told.asked().pop().expect("asked plain").2;
+    assert!(!last_plain.nodes);
+    assert_eq!(last_plain.nearest, Some(NEAREST_ASKED));
+
+    // `excluded_tags` alone keeps un-noded files (`nodes = false`), drops noded files carrying
+    // `#sea`, and lifts the `nearest` pre-filter cap (`nearest = None`) so semantic hits are not
+    // truncated before post-ranking tag exclusion.
+    let excluded = w
+        .search(json!({"text": "water", "mode": "meaning", "excluded_tags": ["sea"]}))
+        .await;
+    assert_eq!(shown(&excluded), [LOOSE_SHOWN, "Pilot station"]);
+    let last_excl = w.told.asked().pop().expect("asked excluded").2;
+    assert!(!last_excl.nodes);
+    assert_eq!(last_excl.nearest, None);
+
+    // Invalid `excluded_tags` is refused at `/excluded_tags`.
+    let err = ask(&w.d, json!({"text": "water", "excluded_tags": ["!!"]}))
+        .await
+        .expect_err("invalid excluded tag");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.reason, "/excluded_tags");
+
+    // Without a search index (`by_name` fallback), `excluded_tags` still filters nodes.
+    let no_index = dispatcher(Arc::clone(&w.replica) as Arc<dyn Replica>, None);
+    let all = ask(&no_index, json!({"text": "t"}))
+        .await
+        .expect("by_name all");
+    assert!(shown(&all).contains(&"Tide table".to_owned()));
+    let without_sea = ask(&no_index, json!({"text": "t", "excluded_tags": ["sea"]}))
+        .await
+        .expect("by_name without sea");
+    assert!(!shown(&without_sea).contains(&"Tide table".to_owned()));
+    assert!(shown(&without_sea).contains(&"Pilot station".to_owned()));
 }
 
 /// E05-REQ-07, JS/AD-1: whatever the index still holds, the rows decide.

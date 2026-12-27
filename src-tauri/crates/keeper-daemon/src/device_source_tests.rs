@@ -119,7 +119,11 @@ async fn a_press_files_a_recording_with_its_page_and_the_next_brings_nothing() {
     let front = Frontmatter::parse(&text).0;
     for (key, value) in [
         ("title", "Omi 2026-12-25 02:03"),
+        ("date", "2026-12-25"),
         ("start", "02:03"),
+        ("end", "02:05"),
+        ("started_at", "2026-12-25T02:03:07.480-08:00"),
+        ("ended_at", "2026-12-25T02:05:55.120-08:00"),
         ("duration", "2m"),
         ("source", "omi"),
         ("device", "Omi"),

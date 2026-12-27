@@ -296,9 +296,38 @@
 /* A drive is asked unless it is taken out; a filter that is on says so in the search's colour. */
 .journey-search-where .journey-search-rule ~ .journey-chip-on,
 .journey-search-where:not(:has(.journey-search-rule)) .journey-chip-on,
+.journey-search-where .journey-tag-chip,
 .journey-found-filters .journey-chip-button {
   background: color-mix(in srgb, var(--river-lantern) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-lantern) 62%, transparent);
+}
+
+.journey-search-where .journey-tag-chip {
+  border-radius: 999px;
+  color: var(--journey-ink);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+
+.journey-search-where .journey-tag-chip-excluded,
+.journey-found-filters .journey-chip-excluded {
+  background: color-mix(in srgb, var(--river-flag) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--river-flag) 72%, transparent);
+  color: color-mix(in srgb, var(--river-flag) 30%, var(--journey-ink));
+}
+
+.journey-search-where .journey-tag-chip > .journey-tag-chip-toggle {
+  padding: 3px 4px 3px 11px;
+  border-radius: 999px 0 0 999px;
+}
+
+.journey-search-where .journey-tag-chip > .journey-tag-chip-remove {
+  padding: 3px 8px 3px 4px;
+  border-radius: 0 999px 999px 0;
+}
+
+.journey-search-where .journey-tag-chip > button:hover {
+  background: color-mix(in srgb, var(--journey-ink) 12%, transparent);
 }
 
 /* As wide as what it says, and never less than what it asks for. */

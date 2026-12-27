@@ -18,6 +18,7 @@ import {
   failedChatDrafts,
   followFailedChatDrafts,
   hasActiveChatWrites,
+  lostWorkRevision,
   writeAllNow,
 } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
@@ -261,6 +262,7 @@ export function startCloseReport(): CloseReport {
       return await look();
     }
     const reason = said.kind === "locking" ? "lock" : "quit";
+    const lostBefore = lostWorkRevision();
     numbered(said);
     // Synchronously snapshot every mounted dirty `useKeptDraft` editor (sessions, graph nodes,
     // recording notes, embedded files) before dispatching the flush so none stay page-only.
@@ -273,7 +275,7 @@ export function startCloseReport(): CloseReport {
     const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
     const remainingMs = () => Math.max(0, deadline - Date.now());
     const runBoundedWriting = () => {
-      const writing = writeAllNow(reason).then(() => draftsWritten());
+      const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);
       beforeChatRev = chatDraftRevision();
       return remainingMs() <= 0
         ? Promise.resolve(false)
@@ -351,6 +353,7 @@ export function startCloseReport(): CloseReport {
     const confirmedList = [...confirmedIds];
     const all =
       draftsOk &&
+      lostWorkRevision() === lostBefore &&
       flushed &&
       !missedEdit &&
       !missedChat &&

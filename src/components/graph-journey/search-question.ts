@@ -29,6 +29,8 @@ export interface SearchQuestion {
   kind: "Collection" | "Resource" | null;
   priorities: GraphRiverPriority[];
   tags: string[];
+  /** Tags excluded from matches (and any tags below them). */
+  excludedTags?: string[];
   /** `key=value` pairs. */
   properties: string[];
   /**
@@ -48,5 +50,6 @@ export const NO_QUESTION: SearchQuestion = {
   kind: null,
   priorities: [],
   tags: [],
+  excludedTags: [],
   properties: [],
 };
