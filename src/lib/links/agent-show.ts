@@ -13,6 +13,8 @@
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { type EntryPlace, openOnItsStone, withNode } from "@/lib/open-entry";
+import { canLandOnRiverNow } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { inClient } from "@/lib/stores/companion-inside";
 import { type FilesTarget, filesTargetStore } from "@/lib/stores/files-target";
@@ -159,33 +161,32 @@ function openPathTarget(
   commitActive: () => void,
   token: number,
 ): void {
-  if (!canShowView("files")) {
-    return;
-  }
-  if (event.drive !== undefined && event.folder !== undefined && event.entryId !== undefined) {
-    const place: Omit<FilesTarget, "seq"> = {
-      domain: event.domain,
-      drive: event.drive,
-      folder: event.folder,
-      entryId: event.entryId,
-      // It was asked for itself: a file opens, as one a link leads to does.
-      open: true,
-    };
-    switchViewKeepingDrafts("files", () => {
-      if (token !== pendingApplyToken) return;
-      commitActive();
-      filesTargetStore.getState().show(place);
-    });
-    return;
-  }
-  void findInDrives(event.domain, event.path)
-    .then((place) => {
-      if (place === null || token !== pendingApplyToken) return;
+  const { domain, drive, folder, entryId } = event;
+  const known =
+    drive !== undefined && folder !== undefined && entryId !== undefined
+      ? { domain, drive, folder, entryId }
+      : null;
+  /** It was asked for itself: a file opens, as one a link leads to does. */
+  const show = ({ node, ...target }: EntryPlace) => {
+    if (token !== pendingApplyToken) return;
+    const inFiles = () => {
+      if (token !== pendingApplyToken || !canShowView("files")) return;
       switchViewKeepingDrafts("files", () => {
         if (token !== pendingApplyToken) return;
         commitActive();
-        filesTargetStore.getState().show({ ...place, open: true });
+        filesTargetStore.getState().show({ ...target, open: true });
       });
+    };
+    if (!openOnItsStone({ ...target, node }, inFiles, commitActive)) inFiles();
+  };
+  if (known !== null && !canLandOnRiverNow()) {
+    show({ ...known, node: null });
+    return;
+  }
+  // Rust may name the place, never the node: that is in the listing of the folder.
+  void (known !== null ? withNode(known) : findInDrives(domain, event.path))
+    .then((place) => {
+      if (place !== null) show(place);
     })
     .catch(logFailure("window.show.path"));
 }

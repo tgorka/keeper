@@ -79,6 +79,7 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { openSetting } from "@/lib/open-setting";
 import {
   type LocatedRiverNode,
+  type RequestRiverNodeOptions,
   useRequestedNode,
   useRequestedPlace,
 } from "@/lib/places/requested-place";
@@ -2759,7 +2760,11 @@ export default function RiverView({
     },
     [],
   );
-  const followNodeLink = async (link: string): Promise<LocatedRiverNode | null> => {
+  type HowToNode = Pick<RequestRiverNodeOptions, "open" | "onMissing">;
+  const followNodeLink = async (
+    link: string,
+    { open, onMissing }: HowToNode,
+  ): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
       awaitingNodeArrival.current = null;
@@ -2769,10 +2774,18 @@ export default function RiverView({
     const state = await places.links.read(link);
     if (asked !== walk.ticket()) return null;
     if (typeof state === "string") {
-      setRefusal(ASTRAY[state]);
+      if (onMissing === undefined) setRefusal(ASTRAY[state]);
+      else onMissing();
       return null;
     }
-    return new Promise<LocatedRiverNode | null>((resolve) => {
+    return new Promise<LocatedRiverNode | null>((done) => {
+      const resolve = (located: LocatedRiverNode | null) => {
+        const { node, path } = state.hit;
+        if (located !== null && open && node.kind !== "Collection") {
+          openedNow.current(node, path, "inside");
+        }
+        done(located);
+      };
       file.leave(
         () => {
           const liveFrame = frameRef.current;
@@ -2813,8 +2826,11 @@ export default function RiverView({
       );
     });
   };
-  const goNodeLink = async (link: string): Promise<LocatedRiverNode | null> => {
-    const located = await followNodeLink(link);
+  const goNodeLink = async (
+    link: string,
+    how: HowToNode = {},
+  ): Promise<LocatedRiverNode | null> => {
+    const located = await followNodeLink(link, how);
     // A room that was left for it gave the focus to nobody, for where it led would have it.
     if (located === null && document.activeElement === document.body) {
       viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });

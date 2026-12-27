@@ -5,10 +5,10 @@
  */
 import type { PlaceTarget } from "@/components/graph-journey/places/contract";
 import { goToView } from "@/lib/go-to-view";
+import { openEntry } from "@/lib/open-entry";
 import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
-import { showEntryInFiles } from "@/lib/stores/files-target";
 import type { PrimaryView } from "@/lib/stores/primary-view";
 
 export type Lead =
@@ -45,7 +45,7 @@ function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
       return;
     case "files": {
       const { domain, drive, folder, entryId } = lead;
-      showEntryInFiles({ domain, drive, folder, entryId });
+      void openEntry({ domain, drive, folder, entryId });
       return;
     }
     case "view":

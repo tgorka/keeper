@@ -144,7 +144,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     primaryViewStore.setState({ view: "files" });
     filesTargetStore.getState().show(before);
     const place = { domain: "alpha", drive: "notes", folder: "docs", entryId: "e-1" };
-    vi.mocked(findInDrives).mockResolvedValueOnce(place);
+    vi.mocked(findInDrives).mockResolvedValueOnce({ ...place, node: null });
     agentShowStore.getState().receive({
       seq: 1,
       server: "https://hq.example",
