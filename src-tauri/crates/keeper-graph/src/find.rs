@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
     Find, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphPlacedNodeVm, GraphRiverNodeVm,
-    RIVER_LIMITS,
+    Until, RIVER_LIMITS,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::OpError;
@@ -392,6 +392,21 @@ fn body(reader: &Reader<'_>, parsed: &Parsed, scope: Option<&Scope>) -> Sql {
 /// collection here; [`RiverError::NotHere`] when the domain's graph rows
 /// are not on this device; [`RiverError::Replica`] when they cannot be read.
 pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError> {
+    let Some(found) = find_until(source, parsed, None)? else {
+        return Err(RiverError::Replica("search cancelled".to_owned()));
+    };
+    Ok(found)
+}
+
+/// [`find`], stopping early and returning `Ok(None)` when `until` has passed.
+pub(crate) fn find_until(
+    source: &Source,
+    parsed: &Parsed,
+    until: Option<&Until>,
+) -> Result<Option<GraphFindVm>, RiverError> {
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let graph = Graph::new(source.replica.as_ref(), &source.database);
     let reader = Reader {
         graph: &graph,
@@ -399,6 +414,9 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     };
     let revision = source.replica.state().rows.to_string();
     let scope = scope(&reader, parsed)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let mut from = body(&reader, parsed, scope.as_ref());
     if let Some(scope) = scope.as_ref().filter(|_| parsed.lists()) {
         let (row, bound) = river::a_row_of(&scope.collection, &source.database);
@@ -411,7 +429,13 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         }
         (None, _) => Sort::Updated,
     };
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let node_sql = reader.node_sql()?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let mut page = Sql::default();
     match sort.sql() {
         None => {
@@ -447,6 +471,9 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         }
     }
     let mut hits = reader.items(&reader.query(&page.text, &page.params)?);
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let more = hits.len() > parsed.limit;
     hits.truncate(parsed.limit);
     let mut total = Sql::default();
@@ -456,11 +483,26 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
         .query(&total.text, &total.params)?
         .first()
         .map_or(0, |row| river::count(row, "n"));
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let ids: Vec<String> = hits.iter().map(|hit| hit.node.id.clone()).collect();
     let incoming = reader.links_in(&ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let variants = reader.variants_of(&ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let mut extensions = file_extensions(&reader, &ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let holders = shown_in(&reader, parsed, scope.as_ref(), &ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     // Of a topic's list: the module of each, and which of them it contains; what
     // else is in it carries its tag.
     let topic = scope.as_ref().map(|scope| &scope.collection);
@@ -472,21 +514,28 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
             }
             None => (HashMap::new(), None),
         };
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let root = reader.root()?;
     let mut groups: Vec<GraphFindGroupVm> = Vec::new();
     let mut at: HashMap<Option<String>, usize> = HashMap::new();
     for hit in hits {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         let holder = holders.get(hit.id());
         let key = holder.map(|h| h.node.id.clone());
         let index = match at.get(&key) {
             Some(index) => *index,
             None => {
                 let path: Vec<GraphRiverNodeVm> = match holder {
-                    Some(holder) => reader
-                        .path(root.as_ref(), holder)?
-                        .into_iter()
-                        .map(|item| item.node)
-                        .collect(),
+                    Some(holder) => {
+                        let Some(items) = reader.path_until(root.as_ref(), holder, until)? else {
+                            return Ok(None);
+                        };
+                        items.into_iter().map(|item| item.node).collect()
+                    }
                     None => Vec::new(),
                 };
                 groups.push(GraphFindGroupVm {
@@ -509,14 +558,17 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
             node: hit.node,
         });
     }
-    Ok(GraphFindVm {
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
+    Ok(Some(GraphFindVm {
         ok: true,
         domain: source.database.clone(),
         revision,
         groups,
         count,
         next: more.then(|| parsed.offset.saturating_add(parsed.limit).to_string()),
-    })
+    }))
 }
 
 /// The collection a search goes under, which must be an active one here.
@@ -566,16 +618,21 @@ fn shown_in(
 /// How many ids one statement is given.
 const AMONG: usize = 500;
 
-/// Those of `ids` that are nodes `parsed` lets through under `scope`.
+/// Those of `ids` that are nodes `parsed` lets through under `scope`, stopping
+/// early with `Ok(None)` when `until` has passed.
 pub(crate) fn among(
     reader: &Reader<'_>,
     parsed: &Parsed,
     scope: Option<&Scope>,
     ids: &[String],
-) -> Result<HashSet<String>, RiverError> {
+    until: Option<&Until>,
+) -> Result<Option<HashSet<String>>, RiverError> {
     let from = body(reader, parsed, scope);
     let mut through = HashSet::with_capacity(ids.len());
     for part in ids.chunks(AMONG) {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         let mut sql = Sql::default();
         sql.push("SELECT DISTINCT n.id AS id", []);
         sql.push(&from.text, from.params.iter().cloned());
@@ -586,20 +643,28 @@ pub(crate) fn among(
         let rows = reader.query(&sql.text, &sql.params)?;
         through.extend(rows.iter().filter_map(|row| river::text(row, "id")));
     }
-    Ok(through)
+    Ok(Some(through))
 }
 
 /// The nodes `ids`, hits of `parsed` under `scope`, with where each sits.
+/// Returns `Ok(None)` when `until` has passed.
 pub(crate) fn placed(
     reader: &Reader<'_>,
     parsed: &Parsed,
     scope: Option<&Scope>,
     ids: &[String],
-) -> Result<HashMap<String, GraphPlacedNodeVm>, RiverError> {
+    until: Option<&Until>,
+) -> Result<Option<HashMap<String, GraphPlacedNodeVm>>, RiverError> {
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Some(HashMap::new()));
     }
     let node_sql = reader.node_sql()?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let sql = format!(
         "SELECT {node_sql} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
         river::placeholders(ids.len())
@@ -608,16 +673,33 @@ pub(crate) fn placed(
         .chain(river::ids(ids))
         .collect();
     let nodes = reader.items(&reader.query(&sql, &params)?);
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let holders = shown_in(reader, parsed, scope, ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let incoming = reader.links_in(ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let mut extensions = file_extensions(reader, ids)?;
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     let root = reader.root()?;
     let mut paths: HashMap<&str, Vec<GraphRiverNodeVm>> = HashMap::new();
     let mut placed = HashMap::with_capacity(nodes.len());
     for item in nodes {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         let holder = holders.get(item.id());
         if let Some(holder) = holder.filter(|holder| !paths.contains_key(holder.id())) {
-            let path = reader.path(root.as_ref(), holder)?;
+            let Some(path) = reader.path_until(root.as_ref(), holder, until)? else {
+                return Ok(None);
+            };
             paths.insert(
                 holder.id(),
                 path.into_iter().map(|item| item.node).collect(),
@@ -636,7 +718,10 @@ pub(crate) fn placed(
             },
         );
     }
-    Ok(placed)
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
+    Ok(Some(placed))
 }
 
 /// A display title often drops the extension. Look up only this page's live

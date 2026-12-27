@@ -209,6 +209,9 @@ pub struct Composed {
     pub host: Arc<GraphWireHost>,
     /// Sends the graph edits kept on this device, once a binding is live.
     pub(crate) graph_edits: keeper_graph::module::Sender,
+    /// Plan for quiet background warming of `private.db`, started only on live
+    /// bindings ([`Core::bind_all`]).
+    pub(crate) private_warm: crate::private_warm::WarmPlan,
 }
 
 /// The modules a switch-on binds to this device's domains, in the list's
@@ -389,7 +392,12 @@ fn bind(
     relayed: &Arc<RwLock<Vec<String>>>,
     search: Arc<dyn keeper_graph_api::SearchIndex>,
     live: &Arc<keeper_files::module::LiveRegistry>,
-) -> (AppInfo, Domains, Arc<GraphWireHost>) {
+) -> (
+    AppInfo,
+    Domains,
+    Arc<GraphWireHost>,
+    crate::private_warm::WarmPlan,
+) {
     let hq = shell.hq();
     let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
@@ -615,6 +623,12 @@ fn bind(
                 .unwrap_or_default())
         }) as Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>
     });
+    let warm_plan = crate::private_warm::WarmPlan {
+        door: door.clone(),
+        server: server.clone(),
+        hq: hq.clone(),
+        sources: sources.clone(),
+    };
     let notes =
         keeper_core_adapter::notes::NotesModule::new(vaults, reach).behind(Arc::new(NotesDoor {
             door: door.clone(),
@@ -632,7 +646,7 @@ fn bind(
         rooms,
         hq: hq.map(|hq| (hq, server)),
     };
-    (info, domains, host)
+    (info, domains, host, warm_plan)
 }
 
 impl Holder for dyn Shell {
@@ -672,7 +686,7 @@ impl Core {
     /// host answers the section's reach list, its dispatcher decides the
     /// socket's proposals), and each binding's.
     pub fn compose(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<Composed, String> {
-        let (mut info, domains, host) = bind(
+        let (mut info, domains, host, private_warm) = bind(
             data_dir,
             shell,
             self.state,
@@ -701,6 +715,7 @@ impl Core {
             local,
             host,
             graph_edits,
+            private_warm,
         })
     }
 
@@ -750,6 +765,10 @@ impl Core {
                 crate::search::domains(&dir, &server, &hq, &ports, fetcher)
             }
         });
+        // Quietly warm `private.db` from files already on this device so wide
+        // CLI/MCP queries (like `graph.search`) do not stall on a cold cache.
+        self.private_warm
+            .bind(composed.private_warm, Arc::clone(shell));
         Ok(())
     }
 
@@ -794,11 +813,12 @@ impl Core {
         Arc::clone(&self.host) as Arc<dyn WireHost>
     }
 
-    /// End the search index's background work, for good, before the replicas
-    /// it follows close: some tenths of a second at most, blocking. No later
-    /// binding opens one.
+    /// End the search index's and private cache warmer's background work, for
+    /// good, before the replicas they follow close: some tenths of a second at
+    /// most, blocking. No later binding opens either.
     pub fn stop_search(&self) {
         self.search.stop();
+        self.private_warm.stop();
     }
 
     /// Serve `<data dir>/wire/wire.sock` while the switch is on, under

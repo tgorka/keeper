@@ -42,14 +42,17 @@ pub(crate) fn concerns(sql: &str) -> bool {
 pub(crate) fn over(sql: &str, hidden: &Hidden, told: &dyn Told) -> Option<String> {
     let mut tables: Vec<&str> = TABLES
         .into_iter()
-        .filter(|table| names(sql, table) && hidden.columns.contains_key(*table))
+        .filter(|table| names(sql, table) && hidden.meta.columns.contains_key(*table))
         .collect();
     // An event is there for its operations.
     for (events, ops) in [
         ("kg_events", "kg_event_ops"),
         ("files_events", "files_event_ops"),
     ] {
-        if tables.contains(&events) && !tables.contains(&ops) && hidden.columns.contains_key(ops) {
+        if tables.contains(&events)
+            && !tables.contains(&ops)
+            && hidden.meta.columns.contains_key(ops)
+        {
             tables.push(ops);
         }
     }
@@ -175,6 +178,7 @@ fn body(table: &str, hidden: &Hidden) -> Option<String> {
     let rooms = !hidden.rooms.is_empty();
     let has = |column: &str| {
         hidden
+            .meta
             .columns
             .get(table)
             .is_some_and(|all| all.iter().any(|name| name == column))
@@ -195,7 +199,7 @@ fn body(table: &str, hidden: &Hidden) -> Option<String> {
             if !veiled {
                 return Some(from(&[without("id", NODES)]));
             }
-            let columns = hidden.columns.get(table)?;
+            let columns = hidden.meta.columns.get(table)?;
             let shown: Vec<String> = columns
                 .iter()
                 .map(|column| match column.as_str() {
@@ -248,7 +252,7 @@ fn body(table: &str, hidden: &Hidden) -> Option<String> {
         "kg_proposal_reviewers" | "files_proposal_reviewers" => {
             let proposals = table.strip_suffix("_proposal_reviewers")?;
             let proposals = format!("{proposals}_proposals");
-            hidden.columns.contains_key(&proposals).then(|| {
+            hidden.meta.columns.contains_key(&proposals).then(|| {
                 from(&[format!(
                     "NOT EXISTS (SELECT 1 FROM main.{proposals} p \
                        WHERE p.proposal_id = main.{table}.proposal_id \
@@ -264,7 +268,7 @@ fn body(table: &str, hidden: &Hidden) -> Option<String> {
             if !entries {
                 return None;
             }
-            let columns = hidden.columns.get(table)?;
+            let columns = hidden.meta.columns.get(table)?;
             let shown: Vec<String> = columns
                 .iter()
                 .map(|column| match column.as_str() {
@@ -293,6 +297,7 @@ fn body(table: &str, hidden: &Hidden) -> Option<String> {
 /// An event with those of its operations that are shown, and none without any.
 fn with_operations(table: &str, operations: &str, hidden: &Hidden) -> String {
     let shown: Vec<String> = hidden
+        .meta
         .columns
         .get(table)
         .into_iter()
@@ -315,7 +320,7 @@ fn with_operations(table: &str, operations: &str, hidden: &Hidden) -> String {
 /// not of its nodes, their relations, texts and tags, and nothing a node said
 /// while it had the mark.
 fn graph_operations(hidden: &Hidden) -> Vec<String> {
-    let has = |table: &str| hidden.columns.contains_key(table);
+    let has = |table: &str| hidden.meta.columns.contains_key(table);
     let image = |key: &str| {
         format!(
             "coalesce(CASE WHEN json_valid({IMAGE}) THEN json_extract({IMAGE}, '$.{key}') END, '')"
@@ -447,11 +452,14 @@ mod tests {
         let columns = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
         Hidden {
             nodes: HashSet::from(["it's".to_owned()]),
-            columns: [
-                ("kg_nodes".to_owned(), columns(&["id", "title"])),
-                ("kg_edges".to_owned(), columns(&["id", "from_id", "to_id"])),
-            ]
-            .into(),
+            meta: std::sync::Arc::new(crate::rows::RowsMeta {
+                columns: [
+                    ("kg_nodes".to_owned(), columns(&["id", "title"])),
+                    ("kg_edges".to_owned(), columns(&["id", "from_id", "to_id"])),
+                ]
+                .into(),
+                ..crate::rows::RowsMeta::default()
+            }),
             ..Hidden::default()
         }
     }

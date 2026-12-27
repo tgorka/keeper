@@ -110,7 +110,7 @@ impl Sight<'_> {
         }
         if self.from_elsewhere {
             let unheard = |key: &str| {
-                of(key).is_some_and(|id| is_ulid(id) && !self.hidden.known.contains(id))
+                of(key).is_some_and(|id| is_ulid(id) && !self.hidden.meta.known.contains(id))
             };
             let image = fields.contains_key("title") && fields.contains_key("lifecycle");
             let operation = of("entity_type") == Some("node") && unheard("entity_id");
@@ -129,6 +129,7 @@ impl Sight<'_> {
             .or_else(|| of("entity_id"))
             .or_else(|| of("id"))?;
         self.hidden
+            .meta
             .entry_meta
             .get(entry)
             .map(|meta| meta.name.as_str())
@@ -141,7 +142,7 @@ impl Sight<'_> {
             .or_else(|| of("entity_id"))
             .or_else(|| of("id"));
         entry.is_some_and(|entry| {
-            self.hidden.known.contains(entry) && !self.hidden.readable.contains(entry)
+            self.hidden.meta.known.contains(entry) && !self.hidden.meta.readable.contains(entry)
         })
     }
 
@@ -2102,7 +2103,7 @@ pub(crate) fn filter_files_history(
             }
             return true;
         }
-        if let Some(meta) = hidden.entry_meta.get(entity_id).filter(|m| m.file) {
+        if let Some(meta) = hidden.meta.entry_meta.get(entity_id).filter(|m| m.file) {
             let roles = Roles::of_name(&meta.name);
             if roles.is_none() {
                 return judged.is_all_private(cid);
@@ -2569,7 +2570,10 @@ mod tests {
     fn look(from_elsewhere: bool, check: impl FnOnce(&Sight<'_>)) {
         let hidden = Hidden {
             nodes: HashSet::from([LEFT.to_owned()]),
-            known: HashSet::from([LEFT.to_owned(), OPEN.to_owned()]),
+            meta: std::sync::Arc::new(crate::rows::RowsMeta {
+                known: HashSet::from([LEFT.to_owned(), OPEN.to_owned()]),
+                ..crate::rows::RowsMeta::default()
+            }),
             ..Hidden::default()
         };
         check(&Sight {
@@ -2674,7 +2678,10 @@ mod tests {
     fn a_veiled_folder_loses_its_generated_description_and_properties() {
         let hidden = Hidden {
             veiled: HashSet::from([OPEN.to_owned()]),
-            known: HashSet::from([OPEN.to_owned()]),
+            meta: std::sync::Arc::new(crate::rows::RowsMeta {
+                known: HashSet::from([OPEN.to_owned()]),
+                ..crate::rows::RowsMeta::default()
+            }),
             ..Hidden::default()
         };
         let sight = Sight {

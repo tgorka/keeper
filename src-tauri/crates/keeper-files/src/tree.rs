@@ -171,6 +171,11 @@ pub(crate) fn query_drives(
     source: &keeper_ports::Source,
     domain: &str,
 ) -> Result<Vec<Drive>, FilesError> {
+    if keeper_private::deadline_over() {
+        return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+            "search_too_long".to_owned(),
+        )));
+    }
     let rows = source.replica.query(
         "SELECT drives FROM files_head WHERE id = ?",
         &[json!(domain)],
@@ -193,6 +198,11 @@ pub(crate) fn query_entry(
     source: &keeper_ports::Source,
     id: &str,
 ) -> Result<Option<Entry>, FilesError> {
+    if keeper_private::deadline_over() {
+        return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+            "search_too_long".to_owned(),
+        )));
+    }
     let rows = source
         .replica
         .query("SELECT * FROM files_entries WHERE id = ?", &[json!(id)])?;
@@ -287,6 +297,11 @@ pub(crate) fn path_through_in(
         }
         if below.len() == MAX_DEPTH {
             return Err(too_deep());
+        }
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
         }
         let parent_id = current.parent_id.clone();
         below.push(current);

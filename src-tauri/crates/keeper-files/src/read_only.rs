@@ -21,7 +21,7 @@ use keeper_ports::Source;
 use rusqlite::{params, TransactionBehavior};
 
 use crate::folder::{DirHandle, Marker};
-use crate::local::store::{db_err, LocalStore, BUSY_TIMEOUT};
+use crate::local::store::{db_err, LocalStore};
 use crate::local::{query_labelled_entries, DOMAIN_WIDE};
 use crate::tree::{
     is_for_logs, path_through_in, query_drives, query_entry, resolve_path_in, Folders,
@@ -309,7 +309,7 @@ impl<'a> ZeroBusyTimeoutGuard<'a> {
 
 impl Drop for ZeroBusyTimeoutGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
+        let _ = crate::local::store::install_busy_handler(self.conn);
     }
 }
 
@@ -323,12 +323,12 @@ fn capture_coherent_snapshot(
     owner_epoch: u64,
     conn: &mut rusqlite::Connection,
 ) -> Option<(DbStat, RawFileBindings)> {
-    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+    if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         return None;
     }
     let guard = ZeroBusyTimeoutGuard::new(conn).ok()?;
     for _ in 0..2 {
-        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
             return None;
         }
         // Reserve SQLite's `WAL_WRITE_LOCK` without blocking so no external
@@ -339,20 +339,35 @@ fn capture_coherent_snapshot(
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .ok()?;
+        if keeper_private::deadline_over() {
+            let _ = tx.rollback();
+            return None;
+        }
         let dv_before = data_version(&tx).ok()?;
+        if keeper_private::deadline_over() {
+            let _ = tx.rollback();
+            return None;
+        }
         let raw = read_all_bindings_tx(&tx).ok()?;
+        if keeper_private::deadline_over() {
+            let _ = tx.rollback();
+            return None;
+        }
         let stat_before = read_db_stat(key).ok()??;
         // Read-only transaction: rollback writes zero bytes to the database or
         // WAL and immediately releases `WAL_WRITE_LOCK`.
         tx.rollback().ok()?;
         #[cfg(test)]
         tests::invoke_after_read_hook(key);
-        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
             return None;
         }
         let stat_after = read_db_stat(key).ok()??;
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let dv_after = data_version(guard.conn).ok()?;
-        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
             return None;
         }
         if dv_before == dv_after && stat_before == stat_after {
@@ -363,15 +378,37 @@ fn capture_coherent_snapshot(
 }
 
 fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBindings, FilesError> {
+    let too_long = || {
+        FilesError::Replica(keeper_ports::ReplicaError::Client(
+            "search_too_long".to_owned(),
+        ))
+    };
+    if keeper_private::deadline_over() {
+        return Err(too_long());
+    }
     let left_keys: HashSet<String> = {
         let mut stmt = tx
             .prepare("SELECT key FROM meta WHERE key >= 'left:' AND key < 'left;'")
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(db_err)?;
-        rows.collect::<Result<HashSet<_>, _>>().map_err(db_err)?
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        let mut out = HashSet::new();
+        loop {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
+            let Some(row) = rows.next().map_err(db_err)? else {
+                break;
+            };
+            out.insert(row.get::<_, String>(0).map_err(db_err)?);
+        }
+        out
     };
+    if keeper_private::deadline_over() {
+        return Err(too_long());
+    }
 
     let drive_rows: Vec<(String, String, String, String)> = {
         let mut stmt = tx
@@ -381,16 +418,33 @@ fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBinding
                  ORDER BY server, domain, drive",
             )
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(db_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        let mut out = Vec::new();
+        loop {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
+            let Some(row) = rows.next().map_err(db_err)? else {
+                break;
+            };
+            out.push((
+                row.get(0).map_err(db_err)?,
+                row.get(1).map_err(db_err)?,
+                row.get(2).map_err(db_err)?,
+                row.get(3).map_err(db_err)?,
+            ));
+        }
+        out
     };
 
     let mut candidates: HashMap<(String, String), Vec<DriveCandidate>> = HashMap::new();
     for (server, domain, drive, folder) in drive_rows {
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         if drive == DOMAIN_WIDE || is_for_logs(&drive) || drive == RESERVED_DRIVE {
             continue;
         }
@@ -442,6 +496,14 @@ pub(crate) fn refresh_bindings_from_conn(
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if keeper_private::deadline_over() {
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
     if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         bindings_cache()
             .lock()
@@ -499,6 +561,16 @@ pub(crate) fn sync_bindings_on_close(
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if keeper_private::deadline_over() {
+        drop(conn);
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
 
     if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         drop(conn);
@@ -1810,5 +1882,270 @@ mod tests {
             let observed = task.await.expect("waiter task");
             assert!(observed > rev_before);
         });
+    }
+
+    #[test]
+    fn sync_bindings_on_close_runs_zero_sqlite_statements_when_deadline_over() {
+        use super::{current_cache_epoch, sync_bindings_on_close};
+        use rusqlite::hooks::Authorization;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, "https://hq.example", "mine")
+            .expect("open");
+        drop(store);
+
+        // Control: uncancelled close executes SQLite checkpoint + snapshot reads.
+        let control_stmts = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            let counter = Arc::clone(&control_stmts);
+            conn.authorizer(Some(move |_ctx: rusqlite::hooks::AuthContext<'_>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+            sync_bindings_on_close(&layout.local_db, current_cache_epoch(), conn);
+        }
+        assert!(
+            control_stmts.load(Ordering::SeqCst) > 0,
+            "uncancelled sync_bindings_on_close control must execute SQLite statements"
+        );
+
+        // Cancelled close must execute ZERO SQLite statements and invalidate cache.
+        let cancelled_stmts = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            let counter = Arc::clone(&cancelled_stmts);
+            conn.authorizer(Some(move |_ctx: rusqlite::hooks::AuthContext<'_>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+            let expired = Arc::new(AtomicBool::new(true));
+            keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                expired,
+                || {
+                    sync_bindings_on_close(&layout.local_db, current_cache_epoch(), conn);
+                },
+            );
+        }
+        assert_eq!(
+            cancelled_stmts.load(Ordering::SeqCst),
+            0,
+            "cancelled sync_bindings_on_close must execute ZERO SQLite statements"
+        );
+    }
+
+    #[test]
+    fn capture_coherent_snapshot_aborts_after_data_version_with_only_rollback() {
+        use super::{capture_coherent_snapshot, current_cache_epoch};
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, "https://hq.example", "mine")
+            .expect("open");
+        for i in 0..3 {
+            let folder = dir.path().join(format!("drive-{i}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            store.set_folder(&format!("d{i}"), &folder).expect("bind");
+        }
+        drop(store);
+
+        let off = Arc::new(AtomicBool::new(false));
+        let non_rollback_after_cancel = Arc::new(AtomicUsize::new(0));
+        let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+        {
+            let off_hook = Arc::clone(&off);
+            let after_hook = Arc::clone(&non_rollback_after_cancel);
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                let is_rollback = matches!(
+                    ctx.action,
+                    AuthAction::Transaction {
+                        operation: rusqlite::hooks::TransactionOperation::Rollback,
+                        ..
+                    }
+                );
+                if off_hook.load(Ordering::SeqCst) && !is_rollback {
+                    after_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                if matches!(
+                    ctx.action,
+                    AuthAction::Pragma {
+                        pragma_name: "data_version",
+                        ..
+                    }
+                ) {
+                    off_hook.store(true, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+        }
+
+        let snap = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || capture_coherent_snapshot(&layout.local_db, current_cache_epoch(), &mut conn),
+        );
+        assert!(snap.is_none(), "cancelled snapshot capture must abort");
+        assert!(off.load(Ordering::SeqCst), "data_version trigger fired");
+        assert_eq!(
+            non_rollback_after_cancel.load(Ordering::SeqCst),
+            0,
+            "zero reads or pragmas may run after data_version cancellation (only ROLLBACK cleanup)"
+        );
+        assert!(
+            conn.is_autocommit(),
+            "transaction must be cleanly rolled back so WAL_WRITE_LOCK is released"
+        );
+    }
+
+    #[test]
+    fn read_all_bindings_tx_aborts_after_prepare_and_between_rows() {
+        use super::read_all_bindings_tx;
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, "https://hq.example", "mine")
+            .expect("open");
+        for i in 0..50 {
+            let folder = dir.path().join(format!("drive-{i:03}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            store
+                .set_folder(&format!("d{i:03}"), &folder)
+                .expect("bind");
+        }
+        drop(store);
+
+        // 1. Cancel during `SELECT key FROM meta` preparation: `drives` SELECT
+        // must never even be prepared or executed.
+        for target_table in ["meta", "drives"] {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel_auths = Arc::new(AtomicUsize::new(0));
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            {
+                let off_hook = Arc::clone(&off);
+                let after_hook = Arc::clone(&after_cancel_auths);
+                let target = target_table.to_owned();
+                conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                    let is_rollback = matches!(
+                        ctx.action,
+                        AuthAction::Transaction {
+                            operation: rusqlite::hooks::TransactionOperation::Rollback,
+                            ..
+                        }
+                    );
+                    let is_read_of_target = matches!(
+                        ctx.action,
+                        AuthAction::Read { table_name, .. } if table_name == target
+                    );
+                    if off_hook.load(Ordering::SeqCst) && !is_rollback && !is_read_of_target {
+                        after_hook.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if is_read_of_target {
+                        off_hook.store(true, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }))
+                .expect("authorizer");
+            }
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("tx");
+            let err = keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                Arc::clone(&off),
+                || read_all_bindings_tx(&tx),
+            )
+            .expect_err("prepare-time cancellation must abort");
+            tx.rollback().expect("rollback");
+            assert!(
+                matches!(
+                    err,
+                    FilesError::Replica(keeper_ports::ReplicaError::Client(ref msg))
+                        if msg == "search_too_long"
+                ),
+                "{target_table}: unexpected error {err:?}"
+            );
+            assert!(off.load(Ordering::SeqCst), "{target_table}: trigger fired");
+            assert_eq!(
+                after_cancel_auths.load(Ordering::SeqCst),
+                0,
+                "{target_table}: zero subsequent statements after prepare cancellation"
+            );
+        }
+
+        // 2. Cancel on the first row stepped in `drives` via progress_handler:
+        // remaining rows must not be stepped (verified via progress step count).
+        let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+        let off = Arc::new(AtomicBool::new(false));
+        let steps_after_cancel = Arc::new(AtomicUsize::new(0));
+        let rows_started = Arc::new(AtomicBool::new(false));
+        {
+            let off_hook = Arc::clone(&off);
+            let started = Arc::clone(&rows_started);
+            let after = Arc::clone(&steps_after_cancel);
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "drives",
+                        ..
+                    }
+                ) {
+                    started.store(true, Ordering::SeqCst);
+                }
+                if off_hook.load(Ordering::SeqCst)
+                    && !matches!(
+                        ctx.action,
+                        AuthAction::Transaction {
+                            operation: rusqlite::hooks::TransactionOperation::Rollback,
+                            ..
+                        }
+                    )
+                {
+                    after.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+        }
+        {
+            let off_prog = Arc::clone(&off);
+            let started = Arc::clone(&rows_started);
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    if started.load(Ordering::SeqCst) {
+                        off_prog.store(true, Ordering::SeqCst);
+                    }
+                    false
+                }),
+            )
+            .expect("progress");
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("tx");
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || read_all_bindings_tx(&tx),
+        )
+        .expect_err("mid-iteration cancellation must abort");
+        tx.rollback().expect("rollback");
+        assert!(matches!(
+            err,
+            FilesError::Replica(keeper_ports::ReplicaError::Client(ref msg))
+                if msg == "search_too_long"
+        ));
+        assert_eq!(steps_after_cancel.load(Ordering::SeqCst), 0);
     }
 }
