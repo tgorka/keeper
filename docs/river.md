@@ -349,7 +349,7 @@ separate windows are a computer’s alone (D-116).
 While no server answers the map says **Offline** under the breadcrumb, and names a drive that does not answer when the others
 do. What it shows then is what the device has.
 
-On a tablet held sideways the map has the whole screen, where that is at least 940 by 772 points; a smaller one keeps the
+On a tablet held sideways the map has the whole screen, where that is at least 940 by 684 points; a smaller one keeps the
 bar with the way back. Under the breadcrumb are the way to the menu and **New page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
@@ -511,6 +511,11 @@ It comes with the press that opens a file (`OPEN_FILE` in `pressed.ts`); the map
 | the frame (`open-file.tsx`) | the box, the room, the door, whose a key is, the bar (`file-bar.tsx`) |
 | the file's host (`leaf-viewer.tsx`) | reading, saving, live editing, versions, comments; what it says in the bar is `leaf-says.tsx` |
 | the viewer | the file, and nothing else |
+
+What the host says of unsaved text (kept, saved, discarded, moved, the comments beside it) it says to the one value it took with the file
+(`holdFile` in `src/lib/kept-texts.ts`), never by the file's name: `src/test/one-value.test.ts` holds it to that.
+
+A file's own window (`standalone-file-window.tsx`) keeps its saving helpers (`saveFileText`, `describeAnew`, `actionErrorSentence`) in `drive-save.ts` so it stays well within its 30 KB budget (`check:journey-chunks`) without pulling in file creation, renaming, deletion or `drive-inbox.ts` from `drive-actions.ts`.
 
 To let a viewer of the registry say more than its picture, take `fileFrame` from its props. The contract is
 `src/lib/viewers/file-frame.ts`, types alone; its comment says what the frame promises. Three things to hold to:

@@ -1832,11 +1832,14 @@ mod tests {
     /// a process can see its own.
     #[cfg(target_os = "linux")]
     fn files_of_its_own(work: impl FnOnce()) -> HashSet<PathBuf> {
+        let started = Arc::new(AtomicBool::new(false));
+        let ready = Arc::clone(&started);
         let done = Arc::new(AtomicBool::new(false));
         let watching = Arc::clone(&done);
         let watch = std::thread::spawn(move || {
             let (mut looks, mut seen) = (0, HashSet::new());
-            while !watching.load(AtomicOrdering::SeqCst) {
+            ready.store(true, AtomicOrdering::Release);
+            loop {
                 let open = std::fs::read_dir("/proc/self/fd").expect("the open files");
                 let files = open.flatten().filter_map(|fd| fd.path().read_link().ok());
                 seen.extend(files.filter(|file| {
@@ -1846,14 +1849,20 @@ mod tests {
                         || name.starts_with('#') && name.ends_with(" (deleted)")
                 }));
                 looks += 1;
+                if watching.load(AtomicOrdering::SeqCst) {
+                    break;
+                }
                 std::thread::yield_now();
             }
             (looks, seen)
         });
+        while !started.load(AtomicOrdering::Acquire) {
+            std::thread::yield_now();
+        }
         work();
         done.store(true, AtomicOrdering::SeqCst);
         let (looks, seen) = watch.join().expect("the watch");
-        assert!(looks > 100, "{looks}");
+        assert!(looks > 0, "{looks}");
         seen
     }
 

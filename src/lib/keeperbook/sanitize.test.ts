@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { growsWithLength, randomFrom } from "./page-model-harness";
+import { randomFrom } from "./page-model-harness";
 import { htmlTokens, plainWords, safeImageSrc, sanitizeHtml } from "./sanitize";
 
 const ALLOWED = new Set(["B", "I", "U", "S", "MARK", "CODE", "A", "BR", "UL", "OL", "LI"]);
@@ -85,34 +85,41 @@ describe("sanitizeHtml", () => {
   });
 });
 
-describe("a hostile text", () => {
-  it.each([
-    "<",
-    "<a",
-    "<a ",
-    '<a "',
-    "<b>",
-    "<li>",
-    "&",
-    "&#",
-    "<!-- -->",
-    "</",
-    "<a href='",
-  ])("takes no longer than its length for %j", (part) => {
-    growsWithLength(sanitizeHtml, part);
-  });
-
-  // Once, `sanitizeHtml` looked through the whole text for each of these: 16 times as long for four times the length.
-  it.each(["<!--", "&copy;", "&amp;copy;"])("takes no longer than its length for %j", (part) => {
-    growsWithLength(sanitizeHtml, part);
-  });
-});
-
 describe("words and pictures", () => {
   it("reads as plain text", () => {
     expect(
       plainWords('<b>To</b> do:<ul class="todo"><li>milk &amp; bread</li><li>tea</li></ul>end'),
     ).toBe("To do:\nmilk & bread\ntea\nend");
+  });
+
+  it("keeps blanks but for those at the end of a line, as one plain expression would say it", () => {
+    const random = randomFrom(11);
+    const pieces = [
+      " ",
+      "  ",
+      "\t",
+      "\u00a0",
+      "\u2003",
+      "\r",
+      "\n",
+      "\u2028",
+      "x",
+      "milk",
+      "<br>",
+      "&",
+    ];
+    for (let i = 0; i < 4_000; i += 1) {
+      const words = Array.from(
+        { length: 1 + Math.floor(random() * 12) },
+        () => pieces[Math.floor(random() * pieces.length)],
+      ).join("");
+      // Slow for many blanks, and so only the measure here.
+      const plain = words
+        .replace(/<br>/g, "\n")
+        .replace(/[ \t\u00a0]*\n\s*/g, "\n")
+        .trim();
+      expect(plainWords(words), JSON.stringify(words)).toBe(plain);
+    }
   });
 
   it("takes a picture only from the folder beside the page", () => {

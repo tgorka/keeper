@@ -1,5 +1,6 @@
 package dev.tgorka.keeper
 
+import android.accessibilityservice.AccessibilityService
 import android.app.UiAutomation
 import android.content.Intent
 import android.graphics.Color
@@ -12,6 +13,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -343,6 +346,87 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("saved, here or there") { savedHere() || saved() }
   }
 
+  /**
+   * Android's clock and the line at the foot can be read on whatever is under them: a dark paper chosen on
+   * the page, the map after it, and a device that turns to its own night and back while keeper is open.
+   */
+  @Test
+  fun f2a_theClockCanBeReadOnEveryGround() {
+    assumeNotNull(link)
+    openThePage()
+    until("dark signs on light paper") { signs() == "dark, dark" }
+    touch("Dark paper")
+    until("light signs on dark paper") { signs() == "light, light" }
+    picture("clock-1-dark-paper")
+    touch("Light paper")
+    until("dark signs again") { signs() == "dark, dark" }
+    view("keeper://view/journey")
+    until("dark signs on the map by day") { has("Options") && signs() == "dark, dark" }
+    picture("clock-2-day-map")
+    try {
+      shell("cmd uimode night yes")
+      until("light signs in the device's night") { signs() == "light, light" }
+      picture("clock-3-night")
+    } finally {
+      shell("cmd uimode night no")
+    }
+    until("dark signs by day") { signs() == "dark, dark" }
+  }
+
+  /** What Android draws the clock and the line at the foot with, as it was told last. */
+  private fun signs(): String {
+    var said = ""
+    instrumentation.runOnMainSync {
+      val bars = WindowCompat.getInsetsController(front!!.window, front!!.window.decorView)
+      said = listOf(bars.isAppearanceLightStatusBars, bars.isAppearanceLightNavigationBars)
+        .joinToString { onLight -> if (onLight) "dark" else "light" }
+    }
+    return said
+  }
+
+  /**
+   * Every screen Keeperbook needs, at each size of the display and the text a person can set, sideways
+   * and upright: nothing cut, nothing under a bar, every button pressable. `SIZES` of
+   * `scripts/test-android.sh` names others than these.
+   */
+  @Test
+  fun f3_everyScreenIsWholeAtEverySize() {
+    assumeNotNull(link)
+    val sizes = InstrumentationRegistry.getArguments().getString("sizes") ?: "320:1.0,320:1.3,360:1.0,360:1.3"
+    openThePage()
+    val faults = mutableListOf<String>()
+    try {
+      for (size in sizes.split(',')) {
+        val (density, text) = size.split(':')
+        larger(density.toInt(), text)
+        // The page is the one that was open, whatever became of the display.
+        assertTrue("the page is open at $size", js("!!document.querySelector('[aria-label=\"Writing area\"]')") == "true")
+        faults += faultsBothWays("size-$size-page")
+        faults += menus("size-$size", listOf("Make room", "More"))
+        for ((name, link, shows) in SCREENS) {
+          view(link)
+          until("$name at $size") { says(shows) }
+          faults += faultsBothWays("size-$size-$name")
+          if (name == "map") faults += menus("size-$size", listOf("Options"))
+        }
+        // Keeperbook comes back with the page that was open.
+        view(SHELF)
+        until("Keeperbook") { has("Shelf") || tiles() > 0 }
+        if (has("Shelf")) touch("Shelf")
+        until("the page on the shelf") { js("document.querySelectorAll('[data-page-tile]').length").toInt() > 0 }
+        faults += faultsBothWays("size-$size-shelf")
+        touch(of("document.querySelector('[data-page-tile]')"))
+        until("the page again") { has("Pen only") }
+      }
+    } finally {
+      asItWas()
+      val report = File(app.getExternalFilesDir(null), "device-test/sizes.txt")
+      report.parentFile?.mkdirs()
+      report.writeText(faults.joinToString("\n"))
+    }
+    assertEquals("nothing cut or covered", "", faults.joinToString("\n"))
+  }
+
   /** Everything written in between was sent once the server was there, and is there in a new keeper. */
   @Test
   fun f2_whatWasWrittenUnderTheChangesIsThere() {
@@ -359,6 +443,395 @@ class KeeperbookWalkTest : KeeperOnDevice() {
       }
     val lines = rows.zipWithNext().count { (a, b) -> b - a > 20 } + if (rows.isEmpty()) 0 else 1
     assertEquals("eight lines, in the rows $rows", 8, lines)
+  }
+
+  /**
+   * A page pressed on the map opens over it, sideways and upright: a stroke right after it opened lies
+   * under the pen, wet and dry, and the arrow leads to the row it was opened from. Android's Back in
+   * the middle of a stroke does nothing, the next one leads to the map, and nothing of the stroke lies there.
+   */
+  @Test
+  fun f4_aPagePressedOnTheMapOpensOverIt() {
+    assumeNotNull(link)
+    openThePage()
+    val title = title()
+    try {
+      for ((turn, line) in listOf(0 to 0.82f, 1 to 0.9f)) {
+        instrumentation.uiAutomation.setRotation(turn)
+        SystemClock.sleep(2_000)
+        view("keeper://view/journey")
+        onTheMap(title)
+        picture("press-$turn-1-map")
+        touch("Open $title")
+        until("the page over the map") { surfaces() == 1 && has("Pen only") }
+        val paper = paper()
+        val y = paper.top + paper.height() * line
+        val from = paper.left + paper.width() * 0.25f
+        val span = minOf(400f, paper.width() * 0.5f)
+        val firstSpan = minOf(300f, span)
+        val pen = Pen(PEN)
+        pen.down(from, y)
+        pen.to(from + firstSpan, y)
+        val wet = inkBox(y)
+        picture("press-$turn-2-wet")
+        pen.up()
+        SystemClock.sleep(3_000)
+        val dry = inkBox(y)
+        picture("press-$turn-3-dry")
+        val said = "pen $from..${from + firstSpan} at $y, wet $wet, dry $dry"
+        assertTrue("both lines: $said", wet != null && dry != null)
+        assertTrue("wet under the pen: $said", abs(wet!!.centerY() - y) <= 3 && abs(wet.left - from) <= 6)
+        assertTrue("dry where it was wet: $said", abs(wet.centerY() - dry!!.centerY()) <= 2 && abs(wet.left - dry.left) <= 3)
+        touch("Back to the river")
+        backOnTheMap(title)
+        picture("press-$turn-4-back")
+
+        touch("Open $title")
+        until("the page again") { surfaces() == 1 && has("Pen only") }
+        SystemClock.sleep(1_000)
+        // Stay more than 120 px above `y` so `inkBox(low)` (±60 px) never sees the first stroke.
+        val low = y - 140
+        pen.down(from, low)
+        pen.to(from + span * 0.5f, low)
+        // Under the pen Back is nothing, and the stroke goes on; the next one leaves the page.
+        instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        SystemClock.sleep(500)
+        assertTrue("the page is still open", js("!!document.querySelector('[aria-label=\"Writing area\"]')") == "true")
+        pen.to(from + span, low)
+        pen.up()
+        SystemClock.sleep(1_000)
+        val kept = inkBox(low)
+        assertTrue("all of the stroke is there: $kept (span $span)", kept != null && kept.width() >= (span * 0.9f).toInt())
+        instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        backOnTheMap(title)
+        SystemClock.sleep(300)
+        picture("press-$turn-5-back-under-the-pen")
+        val shot = screen()
+        val end = (span - 20f).toInt().coerceAtLeast(40)
+        val points = (0..end step 4).toList()
+        val left = points.count { reddish(shot.getPixel((from + it).toInt(), low.toInt())) }
+        assertTrue("nothing of the stroke on the map: $left of ${points.size} points", left < points.size / 2)
+      }
+    } finally {
+      instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+    }
+  }
+
+  /**
+   * "Pen only" on the map, sideways and upright: a finger and a whole hand open nothing, the pen does, the
+   * switch answers the finger. It is the page's own setting.
+   */
+  @Test
+  fun f5_withPenOnlyTheMapAnswersThePenAlone() {
+    assumeNotNull(link)
+    openThePage()
+    val title = title()
+    try {
+      for (turn in 0..1) {
+        turned(turn)
+        view("keeper://view/journey")
+        onTheMap(title)
+        if (penOnly() != "\"true\"") touch("Pen only")
+        until("the switch is on") { penOnly() == "\"true\"" }
+        val row = button("Open $title")
+        touch(row)
+        until("the hint", 1_500) { says(HINT) }
+        picture("lock-$turn-1-hint")
+        until("the hint goes", 4_000) { !says(HINT) }
+        touch(row)
+        SystemClock.sleep(600)
+        assertTrue("it is said once", !says(HINT))
+        hand(row)
+        SystemClock.sleep(800)
+        assertEquals("no finger and no hand opened the page", 0, surfaces())
+
+        touch(row, PEN)
+        until("the pen opened it") { surfaces() == 1 && has("Undo") }
+        assertEquals("one setting", "\"true\"", penOnly())
+        touch("Pen only")
+        until("off on the page") { penOnly() == "\"false\"" }
+        touch("Back to the river")
+        backOnTheMap(title)
+        assertEquals("and on the map", "\"false\"", penOnly())
+
+        // The pen hovers over the map and the hand lies beside it: nothing opens, though nothing is locked.
+        val pen = Pen(PEN)
+        pen.hover(row.centerX(), row.centerY() - 200, 400)
+        hand(row)
+        pen.leave()
+        SystemClock.sleep(800)
+        assertEquals("the hand that holds the pen opens nothing", 0, surfaces())
+
+        // keeper went behind another app while the pen was near, and nobody told of its end.
+        pen.hover(row.centerX(), row.centerY() - 200, 400)
+        instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        until("keeper is behind") { front == null }
+        tap(KEEPER)
+        until("the map again") { front != null && has("Options") }
+        SystemClock.sleep(500)
+        touch(button("Open $title"))
+        until("a finger opens it again", 5_000) { surfaces() == 1 }
+        pen.leave()
+        touch("Back to the river")
+        backOnTheMap(title)
+
+        touch("Pen only")
+        until("on again") { penOnly() == "\"true\"" }
+        picture("lock-$turn-2-end")
+      }
+    } finally {
+      asItWas()
+    }
+  }
+
+  /** The switch was left on: another start of keeper knows it, on the map and on the page. */
+  @Test
+  fun f6_penOnlyIsStillOnAfterAnotherStart() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
+    view("keeper://view/journey")
+    until("the map", 30_000) { has("Options") && has("Pen only") }
+    assertEquals("on the map", "\"true\"", penOnly())
+    openThePage()
+    assertEquals("on the page", "\"true\"", penOnly())
+    touch("Pen only")
+    until("off") { penOnly() == "\"false\"" }
+  }
+
+  /**
+   * The pen's settings on the map, by finger with "Pen only" on: what is chosen there is the next stroke's on
+   * a page, and what is chosen on a page stands in the map's panel. Whole at a large display and text.
+   */
+  @Test
+  fun f7_thePensSettingsAreOneOnTheMapAndOnThePage() {
+    assumeNotNull(link)
+    openThePage()
+    val title = title()
+    val faults = mutableListOf<String>()
+    try {
+      view("keeper://view/journey")
+      onTheMap(title)
+      if (penOnly() != "\"true\"") touch("Pen only")
+      until("the switch is on") { penOnly() == "\"true\"" }
+      settings()
+      listOf("Pen 3", "Red", "Width 8").forEach { inPanel(it) }
+      picture("pen-1-map")
+      closed()
+      val row = button("Open $title")
+      touch(row, PEN)
+      until("the page") { surfaces() == 1 && has("Undo") }
+      assertEquals("the page's pen", "\"true\"", js("$BUTTONS.find((b) => $NAME(b) === 'Pen 3, Red, 8')?.ariaPressed"))
+      val broad = height(0.12f)
+      touch("Pen", exactly = true)
+      until("the page's panel") { js("!!document.querySelector('[data-radix-popper-content-wrapper]')") == "true" }
+      inPanel("Width 1.2")
+      closed()
+      val narrow = height(0.2f)
+      assertTrue("as broad as was chosen on the map: $broad, then $narrow", broad > narrow * 2)
+      touch("Back to the river")
+      backOnTheMap(title)
+      settings()
+      assertEquals("the page's choice on the map", "\"true\"", pressedInPanel("Width 1.2"))
+      closed()
+
+      for (size in listOf("360:1.3", "400:1.3")) {
+        larger(size.substringBefore(':').toInt(), size.substringAfter(':'))
+        for (turn in 0..1) {
+          turned(turn)
+          val at = "panel-$size-${if (turn == 0) "side" else "up"}"
+          settings()
+          faults += faults("$at-pen")
+          closed()
+          touch("Options")
+          until("the map's menu") { js("!!document.querySelector('[role=menu]')") == "true" }
+          faults += faults("$at-options")
+          closed()
+        }
+      }
+    } finally {
+      asItWas()
+    }
+    assertEquals("nothing cut or covered", "", faults.joinToString("\n"))
+  }
+
+  /** The pen of [f7_thePensSettingsAreOneOnTheMapAndOnThePage] is the one another start of keeper writes with. */
+  @Test
+  fun f8_thePensSettingsAreThereAfterAnotherStart() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
+    view("keeper://view/journey")
+    until("the map", 30_000) { has("Options") && has("Pen settings") }
+    settings()
+    for (kept in listOf("Pen 3", "Red", "Width 1.2")) assertEquals(kept, "\"true\"", pressedInPanel(kept))
+    listOf("Width 2.4").forEach { inPanel(it) }
+    closed()
+    if (penOnly() == "\"true\"") touch("Pen only")
+    until("off, as the next cases want it") { penOnly() == "\"false\"" }
+  }
+
+  /** "Pen only" is switched on, and keeper is ended the next moment, from the front: nothing had told it. */
+  @Test
+  fun f8a_keeperIsEndedRightAfterTheSwitch() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
+    view("keeper://view/journey")
+    until("the map", 30_000) { has("Options") && has("Pen only") }
+    // Whatever was written before is on the disk, so that only this press is at stake.
+    SystemClock.sleep(31_000)
+    assertEquals("off at first", "\"false\"", penOnly())
+    touch("Pen only")
+    until("on") { penOnly() == "\"true\"" }
+    // Give PagePlugin.keep's CookieManager.flush() room under heavy emulator I/O before killing the process.
+    SystemClock.sleep(1_000)
+    Process.killProcess(Process.myPid())
+  }
+
+  @Test
+  fun f8b_theSwitchIsAsItWasLeft() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
+    view("keeper://view/journey")
+    until("the map", 30_000) { has("Options") && has("Pen only") }
+    assertEquals("still on", "\"true\"", penOnly())
+    touch("Pen only")
+    until("off, as the next cases want it") { penOnly() == "\"false\"" }
+  }
+
+  private fun title() =
+    js("$BUTTONS.map($NAME).find((n) => n.startsWith('Rename page, '))").trim('"').substringAfter(", ")
+
+  private fun button(label: String) = of("$BUTTONS.find((b) => $NAME(b) === ${JSONObject.quote(label)})")
+
+  /** Opens the pen's settings on the map with a finger. */
+  private fun settings() {
+    touch("Pen settings")
+    until("the panel") { js("!!document.querySelector('[data-radix-popper-content-wrapper]')") == "true" }
+    painted()
+  }
+
+  private fun panel(label: String) =
+    "[...document.querySelectorAll('[data-radix-popper-content-wrapper] button')].find((b) => $NAME(b) === '$label')"
+
+  private fun pressedInPanel(label: String) = js("${panel(label)}?.ariaPressed")
+
+  private fun inPanel(label: String) {
+    js("${panel(label)}?.scrollIntoView({block:'nearest'})")
+    SystemClock.sleep(200)
+    touch(of(panel(label)))
+    until("$label is chosen", 3_000) { pressedInPanel(label) == "\"true\"" }
+  }
+
+  private fun closed() {
+    instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_ESCAPE)
+    until("nothing is open over it", 5_000) {
+      js("!document.querySelector('[data-radix-popper-content-wrapper],[role=menu]')") == "true"
+    }
+  }
+
+  /** How high a level line of the pen in hand is on the paper, in the glass's pixels. */
+  private fun height(line: Float): Int {
+    val paper = paper()
+    val y = paper.top + paper.height() * line
+    stroke(PEN, 0, paper.left + paper.width() * 0.3f to y, paper.left + paper.width() * 0.5f to y)
+    SystemClock.sleep(2_500)
+    picture("pen-line-$line")
+    val at = (paper.left + paper.width() * 0.4f).toInt()
+    val shot = screen()
+    return (y.toInt() - 40..y.toInt() + 40).count { reddish(shot.getPixel(at, it)) }
+  }
+
+  /** Four broad touches at once around [row], as the side of a hand that comes down and goes. */
+  private fun hand(row: RectF) {
+    val began = SystemClock.uptimeMillis()
+    val places = listOf(0f to 0f, 70f to 40f, 130f to 90f, 60f to 120f).map { (x, y) -> row.centerX() + x to row.centerY() + y }
+    fun send(action: Int, count: Int) {
+      val event =
+        MotionEvent.obtain(
+          began,
+          SystemClock.uptimeMillis(),
+          action,
+          count,
+          Array(count) { at -> MotionEvent.PointerProperties().also { it.id = at; it.toolType = FINGER } },
+          Array(count) { at ->
+            MotionEvent.PointerCoords().also {
+              it.x = places[at].first
+              it.y = places[at].second
+              it.pressure = 0.8f
+              it.size = 0.6f
+              it.touchMajor = 160f
+              it.touchMinor = 90f
+            }
+          },
+          0,
+          0,
+          1f,
+          1f,
+          0,
+          0,
+          InputDevice.SOURCE_TOUCHSCREEN,
+          0,
+        )
+      assertTrue(instrumentation.uiAutomation.injectInputEvent(event, true))
+      event.recycle()
+      SystemClock.sleep(25)
+    }
+    send(MotionEvent.ACTION_DOWN, 1)
+    for (at in 1 until places.size) {
+      send(MotionEvent.ACTION_POINTER_DOWN or (at shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), at + 1)
+    }
+    repeat(3) { send(MotionEvent.ACTION_MOVE, places.size) }
+    for (at in places.size - 1 downTo 1) {
+      send(MotionEvent.ACTION_POINTER_UP or (at shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), at + 1)
+    }
+    send(MotionEvent.ACTION_UP, 1)
+  }
+
+  /** Each menu open, sideways and upright: its last row is the first to lie under a bar. */
+  private fun menus(name: String, buttons: List<String>): List<String> =
+    (0..1).flatMap { turn ->
+      turned(turn)
+      buttons.flatMap { button ->
+        touch(button)
+        // The tool that is in hand already opens its menu; another is taken first.
+        if (!open()) touch(button)
+        until("the menu of $button") { open() }
+        val found = faults("$name-${button.replace(" ", "-")}-${if (turn == 0) "side" else "up"}")
+        closed()
+        found
+      }
+    }
+
+  private fun open() = js("!!document.querySelector('$OPEN')") == "true"
+
+  /**
+   * Into the map's folders until the page's own row is there: the notebooks' first. A throwaway server
+   * makes no map, so its rows are put into the device's replica before this case.
+   */
+  private fun onTheMap(title: String) {
+    val been = mutableSetOf<String>()
+    until("the map", 30_000) { has("Options") }
+    for (step in 1..8) {
+      SystemClock.sleep(2_000)
+      if (has("Open $title")) return
+      val folders = JSONArray(js("$BUTTONS.map($NAME).filter((n) => n.startsWith('Enter '))"))
+      val next = (0 until folders.length()).map { folders.getString(it) }
+          .sortedBy { NOTEBOOKS.indexOf(it.removePrefix("Enter ")).let { at -> if (at < 0) 9 else -at } }
+          .firstOrNull { been.add(it) } ?: break
+      touch(next)
+    }
+    picture("failed")
+    throw AssertionError("no row of $title on the map; been in $been")
+  }
+
+  private fun backOnTheMap(title: String) {
+    until("the map again") { surfaces() == 0 && has("Options") }
+    until("the row it was opened from has the focus", 5_000) {
+      js("($NAME)(document.activeElement).includes(${JSONObject.quote(title)})") == "true"
+    }
   }
 
   /**
@@ -495,6 +968,28 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     quickWorkIsThere()
   }
 
+  /** The shelf's order settles before a finger can reach it: a page that moves under it opens the wrong one. */
+  @Test
+  fun h2_zTheShelfHoldsStill() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("both on the shelf", 60_000) { tiles() == 2 }
+    val first = SystemClock.uptimeMillis()
+    var order = titles()
+    var settled = 0L
+    while (SystemClock.uptimeMillis() < first + 5_000) {
+      val now = titles()
+      if (now != order) settled = SystemClock.uptimeMillis() - first
+      order = now
+      SystemClock.sleep(20)
+    }
+    assertTrue("the last move $settled ms after the first tiles", settled < 300)
+  }
+
+  private fun titles() =
+    js("[...document.querySelectorAll('[data-page-tile]')].map((t) => t.innerText.split('\\n')[0]).join(' | ')")
+
   /** The word that is written, another one where the case is run again on the same page. */
   private val quick get() = InstrumentationRegistry.getArguments().getString("word") ?: "quick"
 
@@ -563,7 +1058,22 @@ class KeeperbookWalkTest : KeeperOnDevice() {
 
   private fun openFromTheShelf(title: String) {
     until("$title on the shelf", 10_000) { js("!!${tile(title)}") == "true" }
-    touch(of(tile(title)))
+    // Wait for the offline subtitle and initial shelf ordering to settle before tapping.
+    var box = of(tile(title))
+    var stillSince = SystemClock.uptimeMillis()
+    until("$title holds still on the shelf", 5_000) {
+      if (js("!!${tile(title)}") != "true") {
+        stillSince = SystemClock.uptimeMillis()
+        return@until false
+      }
+      val now = of(tile(title))
+      if (now != box) {
+        box = now
+        stillSince = SystemClock.uptimeMillis()
+      }
+      SystemClock.uptimeMillis() - stillSince >= 500
+    }
+    touch(box)
     until("the page $title", 60_000) { has("Pen only") }
     SystemClock.sleep(1_500)
     touch("Pen 3, ")
@@ -696,6 +1206,13 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     return if (found.right < 0) null else found
   }
 
+  private fun view(link: String) {
+    app.startActivity(
+      Intent(Intent.ACTION_VIEW, Uri.parse(link)).setPackage(app.packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+    SystemClock.sleep(1_500)
+  }
+
   /** What a camera app sends for the code it read. */
   private fun scan(more: Int = 0) {
     app.startActivity(
@@ -717,15 +1234,16 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun saved() = js("[...document.querySelectorAll('[title]')].some((e) => /^Saved/.test(e.title))") == "true"
 
   /** A finger on the middle of the button whose name begins so. */
-  private fun touch(label: String) {
-    val button = "$BUTTONS.find((b) => $NAME(b).startsWith(${JSONObject.quote(label)}))"
+  private fun touch(label: String, exactly: Boolean = false) {
+    val fits = if (exactly) "=== ${JSONObject.quote(label)}" else ".startsWith(${JSONObject.quote(label)})"
+    val button = "$BUTTONS.find((b) => $NAME(b)$fits)"
     js("$button?.scrollIntoView({block:'nearest'})")
     SystemClock.sleep(200)
     touch(of(button))
   }
 
-  private fun touch(at: RectF) {
-    val finger = Pen(FINGER)
+  private fun touch(at: RectF, tool: Int = FINGER) {
+    val finger = Pen(tool)
     finger.down(at.centerX(), at.centerY())
     SystemClock.sleep(60)
     finger.up()
@@ -791,6 +1309,18 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    /** A name, its link, and words that only it shows. */
+    val SCREENS =
+      listOf(
+        Triple("settings", "keeper://view/settings", "Account"),
+        Triple("map", "keeper://view/journey", "Options"),
+      )
+    /** `PEN_ONLY_HINT` of `map-pen-only.tsx`. */
+    const val HINT = "Use the pen on the map, or turn off Pen only."
+    /** A menu or a panel. */
+    const val OPEN = "[data-radix-popper-content-wrapper],[role=menu]"
+    /** The folders a new page lies in, from the drive's own to the notebook. */
+    val NOTEBOOKS = listOf("wiki", "notebooks", "My notebook")
     const val OFFLINE_SHELF = "Offline · Showing what is on this device"
     const val COLOURS =
       "{\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.system_palette\":\"B02020\"}"
@@ -801,7 +1331,8 @@ class KeeperbookWalkTest : KeeperOnDevice() {
       "\"configuration\":[{\"type\":100,\"data\":[1,2]},{\"type\":101,\"data\":[272,273]},{\"type\":102,\"data\":[0,1]}]"
     const val PAIR = "Pair this device"
     const val BOX = "[role=textbox]"
-    const val BUTTONS = "[...document.querySelectorAll('button')]"
+    /** Those a person can press: under a page the map's bar is still there, and inert. */
+    const val BUTTONS = "[...document.querySelectorAll('button')].filter((b) => !b.closest('[inert]'))"
     const val NAME = "((b) => (b.ariaLabel ?? b.innerText).trim())"
   }
 }

@@ -500,3 +500,244 @@ fn a_file_changed_while_its_card_waits_is_not_said_to_wait() {
     assert_eq!(device.state(CARD_KEY, OTHER).state, State::Waiting);
     assert_eq!(device.state(CARD_KEY, CARD), not(NotPublished::NotSaved));
 }
+
+/// S1: corrupt JSON, key mismatches (including lossy hyphen lookalikes),
+/// `.kseal` companions (both lowercase and uppercase `.KSEAL`), symlinks,
+/// dangling ancestor symlinks, unlistable directories, and unreadable waiting
+/// files are never treated as absent, never overwritten by `save`, and never
+/// deleted by `save` or `drop_waiting`.
+#[test]
+fn corrupt_sealed_and_unreadable_waiting_files_fail_closed_and_stay_untouched() {
+    use keeper_settings::publish::drop_waiting;
+
+    let hub = Hub::new();
+    let device = Device::new(&hub, "ana.1");
+    device.online(false);
+
+    // Production filename for `CARD_KEY` (`"drive/card.toml"`): `drive-card.toml.json`.
+    let card_file = device.waiting.path().join("drive-card.toml.json");
+
+    // 1. Corrupt JSON: publication, save, send_waiting, and drop_waiting all
+    //    fail closed without deleting or overwriting the file.
+    let corrupt = b"{broken json";
+    std::fs::write(&card_file, corrupt).expect("write corrupt");
+    assert!(device.with(|t| publication(t, CARD_KEY, CARD)).is_err());
+    assert!(device.with(|t| save(t, CARD_KEY, CARD, 9)).is_err());
+    assert_eq!(
+        std::fs::read(&card_file).expect("still present"),
+        corrupt,
+        "save must not overwrite or delete corrupt waiting file"
+    );
+    device.online(true);
+    assert!(send_waiting(&device.source, device.waiting.path(), 10).is_err());
+    assert!(drop_waiting(device.waiting.path()).is_err());
+    assert_eq!(
+        std::fs::read(&card_file).expect("drop_waiting keeps corrupt"),
+        corrupt
+    );
+    std::fs::remove_file(&card_file).expect("remove corrupt");
+
+    // 2. Mismatched `key` inside waiting JSON — BOTH a different canonical key
+    //    AND a lossy hyphen lookalike (`"drive-card.toml"` vs `"drive/card.toml"`) —
+    //    fail closed (never treated as None, never overwritten or deleted by drop_waiting).
+    for mismatched in [
+        br#"{"key":"drive/other.toml","text":"version = 1\n","base_version":0}"#.as_slice(),
+        br#"{"key":"drive-card.toml","text":"version = 1\n","base_version":0}"#.as_slice(),
+    ] {
+        std::fs::write(&card_file, mismatched).expect("write mismatched");
+        device.online(false);
+        assert!(device.with(|t| publication(t, CARD_KEY, CARD)).is_err());
+        assert!(device.with(|t| save(t, CARD_KEY, CARD, 11)).is_err());
+        assert!(
+            drop_waiting(device.waiting.path()).is_err(),
+            "drop_waiting must reject key-mismatched waiting file"
+        );
+        assert_eq!(
+            std::fs::read(&card_file).expect("mismatched file untouched"),
+            mismatched
+        );
+        std::fs::remove_file(&card_file).expect("remove mismatched");
+    }
+
+    // 3. `.kseal` companion files (lowercase, uppercase `.KSEAL`, Unicode
+    //    Kelvin sign `.Kseal`, long-s `.kſeal`, and a sealed connection waiting
+    //    file): never mistaken for absent, never overwritten, never deleted.
+    for sealed_name in [
+        "drive-card.toml.json.kseal",
+        "drive-card.toml.json.KSEAL",
+        "drive-card.toml.json.\u{212A}seal",
+        "drive-card.toml.json.k\u{017F}eal",
+    ] {
+        let sealed_card = device.waiting.path().join(sealed_name);
+        std::fs::write(&sealed_card, b"sealed-waiting").expect("write sealed");
+        device.online(false);
+        assert!(device.with(|t| publication(t, CARD_KEY, CARD)).is_err());
+        assert!(device.with(|t| save(t, CARD_KEY, CARD, 12)).is_err());
+        assert!(
+            !card_file.exists(),
+            "must not create plain file beside {sealed_name}"
+        );
+        assert!(drop_waiting(device.waiting.path()).is_err());
+        assert_eq!(
+            std::fs::read(&sealed_card).expect("sealed file untouched"),
+            b"sealed-waiting"
+        );
+        std::fs::remove_file(&sealed_card).expect("remove sealed");
+    }
+
+    let sealed_conn = device
+        .waiting
+        .path()
+        .join("connections-mail.toml.json.kseal");
+    std::fs::write(&sealed_conn, b"sealed-conn").expect("write sealed conn");
+    device.online(true);
+    assert!(
+        send_waiting(&device.source, device.waiting.path(), 13).is_err(),
+        "sealed connection waiting file must surface and fail closed"
+    );
+    assert!(drop_waiting(device.waiting.path()).is_err());
+    assert!(sealed_conn.exists());
+    std::fs::remove_file(&sealed_conn).expect("remove sealed conn");
+
+    // 4. Mixed-directory partial cleanup: `drop_waiting` deletes verified
+    //    siblings, preserves blocked entries, leaves the directory intact, and
+    //    returns an error.
+    device.online(false);
+    device.save(CARD_KEY, CARD);
+    assert!(card_file.exists());
+    let blocked_sealed = device
+        .waiting
+        .path()
+        .join("keeper-channels.toml.json.kseal");
+    std::fs::write(&blocked_sealed, b"sealed-channels").expect("write blocked sibling");
+    assert!(drop_waiting(device.waiting.path()).is_err());
+    assert!(
+        !card_file.exists(),
+        "verified waiting sibling is cleaned during drop_waiting"
+    );
+    assert_eq!(
+        std::fs::read(&blocked_sealed).expect("blocked sibling stays intact"),
+        b"sealed-channels"
+    );
+    assert!(device.waiting.path().exists());
+    std::fs::remove_file(&blocked_sealed).expect("clean blocked sibling");
+
+    // 5. Symlink, unreadable permissions, dangling ancestor symlink, and
+    //    searchable-but-unlistable (0111) directory (Unix): all fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let outside = tempfile::NamedTempFile::new().expect("outside");
+        std::fs::write(outside.path(), b"outside-data").expect("write outside");
+        symlink(outside.path(), &card_file).expect("symlink");
+        device.online(false);
+        assert!(device.with(|t| publication(t, CARD_KEY, CARD)).is_err());
+        assert!(device.with(|t| save(t, CARD_KEY, CARD, 14)).is_err());
+        assert!(drop_waiting(device.waiting.path()).is_err());
+        assert!(std::fs::symlink_metadata(&card_file)
+            .expect("symlink untouched")
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read(outside.path()).expect("outside untouched"),
+            b"outside-data"
+        );
+        std::fs::remove_file(&card_file).expect("remove symlink");
+
+        std::fs::write(&card_file, b"{}").expect("write file");
+        std::fs::set_permissions(&card_file, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        assert!(device.with(|t| publication(t, CARD_KEY, CARD)).is_err());
+        assert!(device.with(|t| save(t, CARD_KEY, CARD, 15)).is_err());
+        assert!(drop_waiting(device.waiting.path()).is_err());
+        assert!(std::fs::symlink_metadata(&card_file).is_ok());
+        std::fs::set_permissions(&card_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore mode");
+        std::fs::remove_file(&card_file).expect("remove file");
+
+        // Dangling ancestor symlink must fail closed rather than look absent
+        // (reconnect first so `send_waiting` does not short-circuit offline!).
+        device.online(true);
+        let parent_tmp = tempfile::tempdir().expect("parent tmp");
+        let broken_ancestor = parent_tmp.path().join("broken-link");
+        symlink(parent_tmp.path().join("does-not-exist"), &broken_ancestor)
+            .expect("create broken ancestor symlink");
+        let under_broken = broken_ancestor.join("waiting");
+        assert!(
+            send_waiting(&device.source, &under_broken, 16).is_err(),
+            "missing descendant under dangling ancestor symlink must fail closed"
+        );
+        assert!(drop_waiting(&under_broken).is_err());
+
+        // Searchable-but-unlistable (0111) directory must fail closed.
+        let unlistable = parent_tmp.path().join("unlistable");
+        std::fs::create_dir(&unlistable).expect("mkdir unlistable");
+        std::fs::set_permissions(&unlistable, std::fs::Permissions::from_mode(0o111))
+            .expect("chmod 0111");
+        assert!(
+            send_waiting(&device.source, &unlistable, 17).is_err(),
+            "unlistable directory must fail closed"
+        );
+        assert!(drop_waiting(&unlistable).is_err());
+        std::fs::set_permissions(&unlistable, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700");
+
+        // Symlinked waiting directory must be refused by `drop_waiting` so it
+        // cannot delete valid files outside the waiting directory.
+        let outside_dir = tempfile::tempdir().expect("outside dir");
+        let outside_waiting = outside_dir.path().join("drive-card.toml.json");
+        std::fs::write(
+            &outside_waiting,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed outside waiting file");
+        let linked_waiting = parent_tmp.path().join("linked-waiting");
+        symlink(outside_dir.path(), &linked_waiting).expect("symlink waiting dir");
+        assert!(
+            drop_waiting(&linked_waiting).is_err(),
+            "drop_waiting must refuse a symlinked waiting directory"
+        );
+        assert!(
+            outside_waiting.exists(),
+            "drop_waiting must not delete files inside a symlink target"
+        );
+        assert!(std::fs::symlink_metadata(&linked_waiting)
+            .expect("symlink untouched")
+            .file_type()
+            .is_symlink());
+
+        // `drop_waiting_under` must ALSO refuse any symlinked intermediate
+        // ancestor below `root` (e.g., symlinked server or database folder).
+        let nested_root = tempfile::tempdir().expect("nested root");
+        let outside_ancestor = tempfile::tempdir().expect("outside ancestor");
+        let outside_nested_waiting = outside_ancestor.path().join("ana.settings");
+        std::fs::create_dir_all(&outside_nested_waiting).expect("mkdir nested outside");
+        let outside_nested_card = outside_nested_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &outside_nested_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed nested outside card");
+        let linked_ancestor = nested_root.path().join("crew");
+        symlink(outside_ancestor.path(), &linked_ancestor).expect("symlink ancestor");
+        assert!(
+            keeper_settings::publish::drop_waiting_under(
+                nested_root.path(),
+                &linked_ancestor.join("ana.settings"),
+            )
+            .is_err(),
+            "drop_waiting_under must refuse symlinked intermediate ancestor"
+        );
+        assert!(
+            outside_nested_card.exists(),
+            "drop_waiting_under must not delete files through symlinked ancestor"
+        );
+    }
+
+    // 6. Valid waiting file is cleanly removed by `drop_waiting`.
+    device.online(false);
+    device.save(CARD_KEY, CARD);
+    assert_eq!(waits(device.waiting.path()), 1);
+    drop_waiting(device.waiting.path()).expect("valid waiting dir drops cleanly");
+    assert!(!device.waiting.path().exists());
+}

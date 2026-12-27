@@ -91,6 +91,11 @@ const ZOOM_REST_MS = 140;
 /** Time in a frame for tiles nobody sees yet. */
 const SPARE_MS = 5;
 const FAR = 1e7;
+/** Somebody who opens a page by a press may press twice, as one does with files: so long the second one still comes. */
+const OPENING_MS = 600;
+/** The longest such a press lasts, and how far its tip slips, in screen pixels. */
+const PRESS_MS = 400;
+const PRESS_SLIP = 3;
 
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
 
@@ -109,6 +114,9 @@ export class Stage {
   selected: ReadonlySet<string> = new Set();
   /** What is held on the page. The stage alone owns it: see {@link hold} and {@link endGesture}. */
   private held: Gesture | null = null;
+  private readonly openedAt = performance.now();
+  /** When what is or was held last began. */
+  private heldAt = 0;
   /** Whether a pen hovers: answered by the pointer input. */
   penNear: () => boolean = () => false;
 
@@ -563,6 +571,7 @@ export class Stage {
     const { y } = this.toPage(at.x, at.y);
     const gesture = make(new Frame(this.view, this.layout.doc.meta.width, this.layout, y));
     this.held = gesture;
+    this.heldAt = performance.now();
     gesture.open();
     this.redrawOverlay();
     this.tellHeld();
@@ -700,6 +709,9 @@ export class Stage {
     kind: "add" | "replace",
     { begun = false, width = 0 }: { readonly begun?: boolean; readonly width?: number } = {},
   ): { readonly elements: readonly PageElement[]; readonly kept: boolean } | null {
+    if (begun && kind === "add" && loose.every(({ element }) => this.isOpeningPress(element))) {
+      return null;
+    }
     // Beyond the last row a place is told from that row; the model finds the band that comes with this act.
     const elements = loose.map(({ element, y }) => settle(this.layout, element, y));
     const height = this.measure();
@@ -724,6 +736,25 @@ export class Stage {
       this.say("Kept the board wide to show all your work.");
     }
     return { elements: now, kept: outcome === "kept" };
+  }
+
+  /**
+   * Whether what was just written is only the second press of a double click or a double tap that opened this page: a dot, made
+   * right after the page came. Whoever begins to write at once moves, and loses nothing.
+   */
+  private isOpeningPress(element: PageElement): boolean {
+    if (
+      element.type !== "stroke" ||
+      this.heldAt - this.openedAt >= OPENING_MS ||
+      performance.now() - this.heldAt >= PRESS_MS
+    ) {
+      return false;
+    }
+    // Tenths of a unit from the first point.
+    const slip = (PRESS_SLIP * 10) / this.view.scale;
+    return element.points.every(
+      (_, i, all) => i % 2 === 1 || Math.hypot(all[i], all[i + 1]) <= slip,
+    );
   }
 
   private changed(change: PageChange): void {
