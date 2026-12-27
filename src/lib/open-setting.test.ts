@@ -15,6 +15,7 @@ import {
   type LocatedRiverNode,
   requestedNodeStore,
   requestedPlaceStore,
+  requestRiverNode,
   resetRequestedPlaceForTest,
   useRequestedNode,
   useRequestedPlace,
@@ -297,7 +298,7 @@ describe("openProposedTexts (E02-REQ-06)", () => {
       }),
     ).toBe(true);
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
-    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study", expect.any(Function));
 
     await act(async () => {});
 
@@ -325,6 +326,34 @@ describe("openProposedTexts (E02-REQ-06)", () => {
     expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(askedTextsStore.getState().folder).toBe("m-study");
+    unmount();
+  });
+
+  it("has the texts in Settings where the map does not know their folder", async () => {
+    let ask = 0;
+    const { unmount } = renderHook(() =>
+      useRequestedNode(async (_, onMissing) => {
+        ask += 1;
+        const mine = ask;
+        // The second is overtaken by a third before the map says so.
+        if (mine === 2) requestRiverNode("keeper://d/alpha/node/m-other");
+        if (mine < 3) onMissing?.();
+        return null;
+      }, false),
+    );
+    const lead = { folder: "m-study", domain: "alpha", server: "https://hq.example" };
+    openProposedTexts(lead);
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(askedTextsStore.getState().folder).toBe("m-study");
+
+    askedTextsStore.setState({ folder: null });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    openProposedTexts(lead);
+    await act(async () => {});
+    expect(ask).toBe(3);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(askedTextsStore.getState().folder).toBeNull();
     unmount();
   });
 
@@ -359,7 +388,7 @@ describe("openProposedTexts (E02-REQ-06)", () => {
       }),
     ).toBe(true);
     await act(async () => {});
-    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study", expect.any(Function));
     expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
     unmount();
   });

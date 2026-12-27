@@ -125,8 +125,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
     coexist cleanly with `PlaceStrip`, close on **Back to folder**, **Escape**, or navigating off the folder, and immediately trigger
     `refreshTexts()` and a refresh of the folder shown on Approve, Refuse, or Undo. A drive's own folder is folded into the root, so its
     texts open there; the panel names its drive where the map holds several. When the River is unavailable, no folder link/domain is known,
-    or the link was found on another server's drive of the same name, `openProposedTexts` falls back to Settings › Local socket
-    (`askForTexts`) inside `goToView`'s `onCommit`. What comes late takes the focus from nobody who has begun to write.
+    the map does not know the folder, or it found it on another server's drive of the same name, `openProposedTexts` falls back to
+    Settings › Local socket (`askForTexts`) inside `goToView`'s `onCommit`. What comes late takes the focus from nobody who has begun to write.
 - **The choices of Home stand on the Settings stone too (all-in-river Epic 2, Story 2.4: E02-REQ-08).** The channel, the features shown and
   the settings that could not be used are one component, `HomeChoices` (`src/components/home/home-choices.tsx`), drawn by `HomePane` and by
   the stone's body for the category `home` (`HOME_CHOICES` in `src/lib/settings-surface.ts`). That category is the stone's own and not the

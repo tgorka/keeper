@@ -94,7 +94,8 @@ export function openProposedTexts({
   if (resolvedLink !== null) {
     const landed = landOnRiverNodeNow(resolvedLink, {
       onArrive: (located) => {
-        // A link names no server: of two with a drive of one name it may have found the other's.
+        // A link names no server: of two with a drive of one name it finds the first one's, which
+        // seldom knows the node (`onMissing`) and must not be decided for if it does.
         if (server !== undefined && located.server !== server) {
           inSettings();
           return;
@@ -106,6 +107,7 @@ export function openProposedTexts({
           title: title ?? located.title,
         });
       },
+      onMissing: inSettings,
     });
     if (landed) {
       return true;
