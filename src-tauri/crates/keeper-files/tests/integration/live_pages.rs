@@ -7845,3 +7845,381 @@ fn departed_recover_put_outcomes_never_start_stage_put_and_clean_locks() {
         );
     }
 }
+
+/// Blocker 2 (re-check #8): When a sibling domain quarantines an unstamped `Source` put while
+/// `recover_put()` is in flight and `recover_put()` returns `Ok(None)` (`Recovered::Done`),
+/// atomic `claim_legacy_put()` MUST observe `ambiguous_owner = true`, prevent `stage_put()` from
+/// uploading any bytes, and remove the request lock cleanly.
+#[cfg(unix)]
+#[test]
+fn sibling_quarantine_during_recover_put_prevents_stage_put() {
+    use keeper_files::local::LocalStore;
+    use keeper_files::queue::Queue;
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+    use sha2::Digest as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    struct PauseRecoverNone {
+        inner: Arc<dyn ScopedFileTransfer>,
+        barrier: Arc<Barrier>,
+        stage_calls: Arc<AtomicUsize>,
+    }
+
+    impl ScopedFileTransfer for PauseRecoverNone {
+        fn stage_put(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&std::path::Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            self.stage_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .stage_put(file, media_type, target, handoff, progress)
+        }
+
+        fn recover_put(
+            &self,
+            _handoff: &std::path::Path,
+            _content_id: &str,
+            _size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.barrier.wait();
+            self.barrier.wait();
+            Ok(None)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    std::fs::write(drive.state.path().join("beta.sqlite"), b"").expect("beta replica");
+    let src = drive.state.path().join("quarantine-recover.bin");
+    std::fs::write(&src, b"surviving local source bytes").expect("write source");
+
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    offline
+        .put(
+            &src,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "quarantine-recover.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    let req_id = drive.files.pending().expect("pending")[0]
+        .request_id
+        .clone();
+
+    let queue = Queue::new(layout.queue_file.clone());
+    let mut p = queue.load().expect("load").remove(0);
+    p.domain = None;
+    p.membership = None;
+    let alpha = LocalStore::open(&layout.local_db, SERVER, "alpha").expect("alpha");
+    alpha.delete_pending(&req_id).expect("delete pending");
+    alpha.pin(DRIVE, p.entry_id(), 1).expect("alpha pin");
+    queue.save([&p]).expect("save unstamped");
+    assert_eq!(drive.files.pending().expect("initial").len(), 1);
+    let beta = LocalStore::open(&layout.local_db, SERVER, "beta").expect("beta");
+
+    let req_lock = layout.queue_file.with_added_extension(format!(
+        "{:x}.lock",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+    let barrier = Arc::new(Barrier::new(2));
+    let stage_calls = Arc::new(AtomicUsize::new(0));
+    let recoverer = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(Arc::new(PauseRecoverNone {
+            inner: transfer(&drive.world, drive.state.path()),
+            barrier: Arc::clone(&barrier),
+            stage_calls: Arc::clone(&stage_calls),
+        })),
+        &layout,
+    )
+    .expect("recoverer");
+
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| recoverer.flush());
+        barrier.wait();
+        beta.pin(DRIVE, p.entry_id(), 1).expect("beta pin");
+        let fence_res = keeper_files::local::fence_left(&layout, SERVER, "beta");
+        barrier.wait();
+        let outcome = handle.join().expect("join").expect("flush held");
+        fence_res.expect("fence");
+        assert_eq!(outcome.len(), 1);
+        assert!(outcome[0].held, "quarantined put must be held");
+    });
+
+    let raw = queue.load().expect("read raw queue");
+    assert!(raw[0].ambiguous_owner, "entry remains quarantined");
+    assert!(beta.pins(DRIVE).expect("beta pins").is_empty());
+    assert_eq!(
+        stage_calls.load(Ordering::SeqCst),
+        0,
+        "stage_put must NEVER upload bytes for a put quarantined during recover_put"
+    );
+    assert!(
+        !req_lock.exists(),
+        "request lock cleaned up after quarantine abort"
+    );
+}
+
+/// Soon #2 (re-check #8): When `confirm_put()` fails after flipping `plan.presence_unconfirmed`
+/// (`probe_changed == true`) and persisting that probe update via `queue.settle()` fails with a
+/// storage error while the domain is still held, `flush()` MUST preserve and propagate that
+/// settlement storage error instead of swallowing it.
+#[cfg(unix)]
+#[test]
+fn confirm_put_probe_change_preserves_settlement_storage_error() {
+    use keeper_files::queue::{PendingBody, Queue};
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+
+    struct ProbeChangeAndBreakQueue {
+        inner: Arc<dyn ScopedFileTransfer>,
+        queue_lock: std::path::PathBuf,
+    }
+
+    impl ScopedFileTransfer for ProbeChangeAndBreakQueue {
+        fn stage_put(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&std::path::Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            self.inner
+                .stage_put(file, media_type, target, handoff, progress)
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &std::path::Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.inner.recover_put(handoff, content_id, size)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            _content_id: &str,
+            _size: u64,
+            _media_type: Option<&str>,
+            _target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            plan.presence_unconfirmed = !plan.presence_unconfirmed;
+            // Make `self.queue.settle()` fail with a storage error (`IsADirectory`) while the
+            // domain is still held.
+            let _ = std::fs::remove_file(&self.queue_lock);
+            std::fs::create_dir(&self.queue_lock).expect("break queue lock");
+            Err(ReplicaError::NotSyncing)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let src = drive.state.path().join("confirm-err.bin");
+    std::fs::write(&src, b"confirm placement bytes").expect("write source");
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    offline
+        .put(
+            &src,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "confirm-err.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+
+    // Move queued entry directly into `Placement` with `presence_unconfirmed: true`.
+    let queue = Queue::new(layout.queue_file.clone());
+    let mut p = queue.load().expect("load").remove(0);
+    p.body = Some(PendingBody::Placement {
+        plan: PlacementPlan {
+            plan_id: "plan-1".to_owned(),
+            part_bytes: 23,
+            parts: Vec::new(),
+            presence_unconfirmed: true,
+        },
+        bytes_sent: 23,
+        parts_sent: 1,
+        parts_skipped: 0,
+    });
+    queue.save([&p]).expect("save placement");
+
+    let queue_lock = layout.queue_file.with_added_extension("lock");
+    let flusher = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(Arc::new(ProbeChangeAndBreakQueue {
+            inner: transfer(&drive.world, drive.state.path()),
+            queue_lock: queue_lock.clone(),
+        })),
+        &layout,
+    )
+    .expect("flusher");
+
+    let result = flusher.flush();
+    let _ = std::fs::remove_dir(&queue_lock);
+    assert!(
+        result.is_err(),
+        "settlement storage error after changed-placement probe must be preserved, got {result:?}"
+    );
+}

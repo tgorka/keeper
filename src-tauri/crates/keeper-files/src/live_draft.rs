@@ -780,15 +780,76 @@ impl LiveDrafts {
         Ok(aside)
     }
 
+    /// Destination path for a set-aside conflict copy of `draft`.
+    fn copy_path_for(&self, draft: &LiveDraft) -> PathBuf {
+        self.dir.join(copy_id(draft)).with_extension(ASIDE)
+    }
+
+    /// Move `from` to `to` without overwriting an existing destination. Returns `Ok(true)` if
+    /// moved (or already at `to`), or `Ok(false)` if `to` already exists (leaving both files
+    /// untouched).
+    fn rename_no_replace(from: &Path, to: &Path) -> Result<bool, FilesError> {
+        if from == to {
+            return Ok(true);
+        }
+        let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+        match std::fs::symlink_metadata(to) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(fail(error)),
+        }
+        #[cfg(unix)]
+        {
+            match std::fs::hard_link(from, to) {
+                Ok(()) => {
+                    match std::fs::remove_file(from) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(fail(error)),
+                    }
+                    Ok(true)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Fallback when hard links are disallowed on this filesystem: recheck absent
+                    // right before rename (callers hold `files-queue.json.lock`).
+                    match std::fs::symlink_metadata(to) {
+                        Ok(_) => return Ok(false),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(fail(err)),
+                    }
+                    std::fs::rename(from, to).map_err(fail)?;
+                    Ok(true)
+                }
+                Err(error) => Err(fail(error)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::rename(from, to).map_err(fail)?;
+            Ok(true)
+        }
+    }
+
     /// The words of `draft`, which lies at `path`, go beside the file. Decided for good: from here
-    /// on it is no draft that anybody merges, and it lies under the id of its copy.
+    /// on it is no draft that anybody merges, and it lies under the id of its copy. Never
+    /// overwrites an existing destination file (such as a quarantined `.copy`).
     pub(crate) fn set_aside_path(
         &self,
         path: &Path,
         draft: &LiveDraft,
     ) -> Result<PathBuf, FilesError> {
-        let aside = self.dir.join(copy_id(draft)).with_extension(ASIDE);
-        std::fs::rename(path, &aside).map_err(|error| FilesError::storage("live draft", &error))?;
+        let aside = self.copy_path_for(draft);
+        if !Self::rename_no_replace(path, &aside)? {
+            return Err(FilesError::Storage(
+                "live draft: conflict copy destination already exists".to_owned(),
+            ));
+        }
         Ok(aside)
     }
 
@@ -1209,6 +1270,13 @@ fn first_request(copy: &str) -> String {
     ulid::Ulid::from_parts(id.timestamp_ms(), !id.random()).to_string()
 }
 
+struct AsideSnapshot {
+    path: PathBuf,
+    original_entry_id: String,
+    size: u64,
+    content_id: String,
+}
+
 struct StagedCopy {
     path: PathBuf,
     copy: Pending,
@@ -1239,16 +1307,17 @@ impl Files {
         if raw_aside.is_empty() {
             return Ok(0);
         }
-        let mut aside = Vec::with_capacity(raw_aside.len());
-        for mut path in raw_aside {
+        let mut aside: Vec<AsideSnapshot> = Vec::with_capacity(raw_aside.len());
+        for path in raw_aside {
             let Some(draft) = read(&path) else {
                 continue;
             };
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             let needs_rename = stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err());
-            if needs_rename && draft.domain.is_none() {
-                // Keep classification + rename atomic under `files-queue.json.lock` so a
-                // concurrently quarantined unstamped `.copy` is never renamed.
+            if needs_rename {
+                // Keep non-ULID classification + destination check + non-overwriting publish
+                // atomic under `files-queue.json.lock` so an existing or quarantined destination
+                // `.copy` is NEVER overwritten.
                 let Ok(_lock) = crate::queue::lock_queue_file(&drafts.queue_file()) else {
                     continue;
                 };
@@ -1267,19 +1336,30 @@ impl Files {
                 if !fresh.belongs_to(current) {
                     continue;
                 }
-                path = drafts.set_aside_path(&path, &fresh)?;
-                aside.push(path);
+                let dest = drafts.copy_path_for(&fresh);
+                if !LiveDrafts::rename_no_replace(&path, &dest)? {
+                    // Destination already exists (possibly quarantined or incompatible): preserve
+                    // both files untouched and skip publication.
+                    continue;
+                }
+                aside.push(AsideSnapshot {
+                    path: dest,
+                    original_entry_id: fresh.entry_id,
+                    size: fresh.text.len() as u64,
+                    content_id: crate::live_editor::sha256_content_id(&fresh.text),
+                });
                 continue;
             }
             let Some(draft) = drafts.inspect_and_prune_stale(&path, domain, current, true, draft)
             else {
                 continue;
             };
-            if needs_rename {
-                // Under a name that is no copy's: it gets its own.
-                path = drafts.set_aside_path(&path, &draft)?;
-            }
-            aside.push(path);
+            aside.push(AsideSnapshot {
+                path,
+                original_entry_id: draft.entry_id,
+                size: draft.text.len() as u64,
+                content_id: crate::live_editor::sha256_content_id(&draft.text),
+            });
         }
         if aside.is_empty() {
             return Ok(0);
@@ -1290,7 +1370,8 @@ impl Files {
         let mut seen_queue = self.queue.load()?;
         let mut staged: Vec<StagedCopy> = Vec::new();
         let mut waiting = 0;
-        for path in &aside {
+        for snapshot in &aside {
+            let path = &snapshot.path;
             let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
@@ -1298,8 +1379,8 @@ impl Files {
                 continue;
             }
             if self.entry(id)?.is_some() {
-                // Revalidate ownership, quarantine, and membership under `files-queue.json.lock`
-                // before destructively removing the `.copy` and its `.words`.
+                // Revalidate membership, ownership, quarantine, AND content identity under
+                // `files-queue.json.lock` before destructively removing the `.copy` and `.words`.
                 before_phase1_remove(path);
                 let _lock = crate::queue::lock_queue_file(&drafts.queue_file())?;
                 if matches!(self.membership.is_held(), Ok(true))
@@ -1308,6 +1389,10 @@ impl Files {
                         drafts.draft_owned_by_us(&fresh, domain, is_shared)
                             && fresh.actor == self.source.actor
                             && fresh.belongs_to(current)
+                            && fresh.entry_id == snapshot.original_entry_id
+                            && fresh.text.len() as u64 == snapshot.size
+                            && crate::live_editor::sha256_content_id(&fresh.text)
+                                == snapshot.content_id
                     })
                 {
                     LiveDrafts::remove(&path.with_extension(WORDS));
@@ -3294,5 +3379,174 @@ mod tests {
             drop(claimed);
         });
         assert!(read(&legacy_path).expect("read legacy").ambiguous_owner);
+    }
+
+    /// Blocker 3 (re-check #8): Normalizing a non-ULID `.copy` whose deterministic destination
+    /// already exists (e.g. a quarantined `.copy`) MUST NEVER overwrite the destination, MUST
+    /// preserve both files untouched, and MUST publish nothing to `files-queue.json`.
+    #[test]
+    fn non_ulid_copy_never_overwrites_quarantined_destination() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+        let server = FilesServer::new("alpha");
+        let root = server.create_drive("owner", "notes");
+        let orig_id = server.create_file(
+            "owner",
+            &root,
+            "page.md",
+            &format!("sha256:{}", "1".repeat(64)),
+            4,
+        );
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units("alpha", "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let files = Files::new(at, replica.source("alpha"), None, &layout)
+            .expect("files")
+            .with_receipt_wait(Duration::from_millis(500));
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        alpha_store.pin("notes", &orig_id, 1).expect("alpha pin");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let mut copy_draft = draft(&orig_id);
+        copy_draft.domain = None;
+        copy_draft.membership = None;
+        let ulid_name = copy_id(&copy_draft);
+        let dest_path = drafts_dir.join(format!("{ulid_name}.{ASIDE}"));
+        let legacy_path = drafts_dir.join("legacy.copy");
+
+        let mut quarantined = copy_draft.clone();
+        quarantined.ambiguous_owner = true;
+        std::fs::write(&dest_path, serde_json::to_vec(&quarantined).expect("json"))
+            .expect("write quarantined destination");
+        std::fs::write(&legacy_path, serde_json::to_vec(&copy_draft).expect("json"))
+            .expect("write legacy source");
+
+        files.place_copies().expect("place_copies");
+
+        let fresh_dest = read(&dest_path).expect("destination preserved");
+        assert!(
+            fresh_dest.ambiguous_owner,
+            "quarantined destination must never be overwritten"
+        );
+        assert!(
+            legacy_path.is_file(),
+            "non-ULID source file must stay preserved when destination exists"
+        );
+        assert!(
+            files.pending().expect("pending").is_empty(),
+            "nothing may be published when destination is quarantined"
+        );
+
+        // `set_aside_path` itself also refuses to overwrite an existing destination.
+        let drafts = LiveDrafts::of(&files);
+        assert!(
+            drafts.set_aside_path(&legacy_path, &copy_draft).is_err(),
+            "set_aside_path must refuse to overwrite existing destination"
+        );
+        assert!(read(&dest_path).expect("dest intact").ambiguous_owner);
+        assert!(legacy_path.is_file());
+    }
+
+    /// Blocker 4 (re-check #8): If a `.copy` file's content changes before Phase 1's locked
+    /// destructive removal (`self.entry(id)?.is_some()`), Phase 1 MUST verify content identity
+    /// under `files-queue.json.lock` and preserve the replacement `.copy` and its `.words`.
+    #[test]
+    fn changed_copy_content_before_phase1_removal_is_preserved() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+        let server = FilesServer::new("alpha");
+        let root = server.create_drive("owner", "notes");
+        let landed_copy_id = server.create_file(
+            "owner",
+            &root,
+            "page (conflict).md",
+            &format!("sha256:{}", "2".repeat(64)),
+            4,
+        );
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units("alpha", "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let files = Files::new(at, replica.source("alpha"), None, &layout)
+            .expect("files")
+            .with_receipt_wait(Duration::from_millis(500));
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        alpha_store
+            .pin("notes", "e-orig-changed", 1)
+            .expect("alpha pin");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let mut copy_draft = draft("e-orig-changed");
+        copy_draft.domain = None;
+        copy_draft.membership = None;
+        let copy_path = drafts_dir.join(format!("{landed_copy_id}.{ASIDE}"));
+        let words_path = copy_path.with_extension(WORDS);
+        std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+            .expect("write copy");
+        std::fs::write(&words_path, b"existing words").expect("write words");
+
+        let mut hooked = false;
+        files
+            .place_copies_with_hooks(
+                |_| {
+                    hooked = true;
+                    copy_draft.text = "different unsaved words".to_owned();
+                    std::fs::write(
+                        &copy_path,
+                        serde_json::to_vec(&copy_draft).expect("serialize replacement"),
+                    )
+                    .expect("replace copy");
+                },
+                || {},
+            )
+            .expect("place_copies");
+
+        assert!(hooked);
+        assert!(
+            copy_path.is_file(),
+            "replacement .copy with changed content must NOT be deleted"
+        );
+        assert_eq!(
+            read(&copy_path).expect("read replacement").text,
+            "different unsaved words"
+        );
+        assert!(words_path.is_file());
     }
 }

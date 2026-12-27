@@ -242,6 +242,94 @@ fn fire_find_current_hook(queue_file: &std::path::Path) {
     }
 }
 
+#[cfg(test)]
+static CLAIM_LEGACY_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, FindCurrentHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test-only one-shot guard firing right before `Queue::claim_legacy_put()` acquires
+/// `files-queue.json.lock`.
+#[cfg(test)]
+pub(crate) struct ClaimLegacyHookGuard(PathBuf);
+
+#[cfg(test)]
+impl ClaimLegacyHookGuard {
+    pub(crate) fn on(queue_file: &std::path::Path, hook: impl FnOnce() + Send + 'static) -> Self {
+        let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+        CLAIM_LEGACY_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        Self(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClaimLegacyHookGuard {
+    fn drop(&mut self) {
+        CLAIM_LEGACY_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn fire_claim_legacy_hook(queue_file: &std::path::Path) {
+    let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+    let hook = CLAIM_LEGACY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+static AFTER_CLAIM_LEGACY_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, FindCurrentHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test-only one-shot guard firing right after `Queue::claim_legacy_put()` commits and releases
+/// `files-queue.json.lock`.
+#[cfg(test)]
+pub(crate) struct AfterClaimLegacyHookGuard(PathBuf);
+
+#[cfg(test)]
+impl AfterClaimLegacyHookGuard {
+    pub(crate) fn on(queue_file: &std::path::Path, hook: impl FnOnce() + Send + 'static) -> Self {
+        let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+        AFTER_CLAIM_LEGACY_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        Self(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterClaimLegacyHookGuard {
+    fn drop(&mut self) {
+        AFTER_CLAIM_LEGACY_HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn fire_after_claim_legacy_hook(queue_file: &std::path::Path) {
+    let key = std::fs::canonicalize(queue_file).unwrap_or_else(|_| queue_file.to_path_buf());
+    let hook = AFTER_CLAIM_LEGACY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Exclusive cross-process file lock for serializing staging, handoff recovery, and destructive
 /// settlement of one queued `request_id`. Always acquired OUTSIDE [`QueueLock`].
 pub(crate) struct RequestLock {
@@ -697,6 +785,34 @@ impl Queue {
         let removed = stale.len();
         self.cleanup_stale(&stale, drafts_dir);
         Ok(removed)
+    }
+
+    /// Atomically verify membership (`is_held()`) and exclusive ownership of `request_id` under
+    /// `files-queue.json.lock`, durably stamping `domain` and `membership` onto disk (with
+    /// directory fsync) before returning the claimed [`Pending`]. Returns `Ok(None)` if the entry
+    /// is missing, quarantined (`ambiguous_owner == true`), stale, or owned by another domain.
+    pub(crate) fn claim_legacy_put(&self, request_id: &str) -> Result<Option<Pending>, FilesError> {
+        #[cfg(test)]
+        fire_claim_legacy_hook(&self.file);
+        let domain = self.membership.as_ref().map(|m| m.domain().to_owned());
+        let current = self.membership.as_ref().map(crate::Membership::departures);
+        let claimed = self.mutate(|mine| {
+            let Some(entry) = mine.iter_mut().find(|p| p.request_id == request_id) else {
+                return Ok((false, None));
+            };
+            let needs_stamp =
+                domain.is_some() && (entry.domain.is_none() || entry.membership.is_none());
+            if needs_stamp {
+                entry.domain.clone_from(&domain);
+                entry.membership = current;
+            }
+            Ok((needs_stamp, Some(entry.clone())))
+        })?;
+        #[cfg(test)]
+        if claimed.is_some() {
+            fire_after_claim_legacy_hook(&self.file);
+        }
+        Ok(claimed)
     }
 
     /// Replace the queue with `pending`, durably.
@@ -1386,5 +1502,237 @@ mod tests {
             loaded.is_empty(),
             "load() must reread under queue lock and reject newly quarantined unstamped put"
         );
+    }
+
+    /// Blocker 1 (re-check #8): Atomic `claim_legacy_put()` before `send()` eliminates the TOCTOU
+    /// window permanently under both `fence_left()` and full `leave()`:
+    /// - If Beta quarantines before `claim_legacy_put()` acquires `files-queue.json.lock`, Alpha
+    ///   observes `ambiguous_owner == true` and submits 0 puts to the server.
+    /// - If Beta fences/leaves after `claim_legacy_put()` commits, the entry is already durably
+    ///   stamped `domain = Some("alpha")` on disk, so Beta never quarantines it and no quarantined
+    ///   put ever reaches the server.
+    #[test]
+    fn atomic_claim_legacy_put_eliminates_send_toctou_under_fence_and_leave() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        for (use_full_leave, fence_before_claim) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = crate::Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = crate::Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let alpha_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"),
+            );
+            let beta_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "beta").expect("beta store"),
+            );
+            let entry_id = "01J0000000000000000000KB02";
+            let req_id = "01J0000000000000000000KB03";
+            alpha_store.pin("notes", entry_id, 1).expect("alpha pin");
+
+            let content_id = format!("sha256:{}", "a".repeat(64));
+            server.add_object(&content_id);
+            let unstamped = Pending {
+                request_id: req_id.to_owned(),
+                drive: "notes".to_owned(),
+                op: PendingOp::Create {
+                    entry_id: entry_id.to_owned(),
+                    parent_id: root.clone(),
+                    name: "raced.txt".to_owned(),
+                },
+                content_id,
+                size: 4,
+                mtime_ms: None,
+                body: None,
+                conflict_of: None,
+                recreates: false,
+                refused: None,
+                written: false,
+                landed: false,
+                domain: None,
+                membership: None,
+                ambiguous_owner: false,
+            };
+            Queue::new(layout.queue_file.clone())
+                .save(std::slice::from_ref(&unstamped))
+                .expect("seed queue");
+
+            let hook_layout = layout.clone();
+            let hook_beta = Arc::clone(&beta_store);
+            let run_beta_depart = move || {
+                hook_beta
+                    .pin("notes", entry_id, 1)
+                    .expect("beta gains evidence");
+                if use_full_leave {
+                    crate::local::leave(&hook_layout, at, "beta").expect("beta leave");
+                } else {
+                    crate::local::fence_left(&hook_layout, at, "beta").expect("beta fence");
+                }
+            };
+            let (_before, _after) = if fence_before_claim {
+                (
+                    Some(ClaimLegacyHookGuard::on(
+                        &layout.queue_file,
+                        run_beta_depart,
+                    )),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    Some(AfterClaimLegacyHookGuard::on(
+                        &layout.queue_file,
+                        run_beta_depart,
+                    )),
+                )
+            };
+
+            let calls_before = replica.requests();
+            let reports = files.flush().expect("flush completes");
+            assert_eq!(reports.len(), 1);
+            assert!(beta_store.pins("notes").expect("beta pins").is_empty());
+
+            let raw = Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("load_raw");
+            let on_server = server.entries().iter().any(|e| e.id == entry_id);
+            if fence_before_claim {
+                assert!(reports[0].held);
+                assert!(!on_server, "quarantined put must NEVER reach server");
+                assert_eq!(
+                    replica.requests(),
+                    calls_before,
+                    "0 RPC requests when quarantined before claim"
+                );
+                assert_eq!(raw.len(), 1);
+                assert!(raw[0].ambiguous_owner);
+            } else {
+                // Alpha's atomic claim stamped `domain = Some("alpha")` before Beta departed, so
+                // Beta did NOT quarantine it and Alpha cleanly accepted & settled its own put.
+                assert!(!reports[0].held);
+                assert!(on_server);
+                assert!(raw.is_empty());
+            }
+            assert!(
+                !Queue::new(layout.queue_file.clone())
+                    .request_lock_path(req_id)
+                    .exists(),
+                "request lock must never leak"
+            );
+        }
+    }
+
+    /// Soon #1 (re-check #8): Departure (`leave()` or `fence_left()`) completing while `send()` is
+    /// in flight (causing post-`Accepted` settlement to fail with departure) MUST remove the
+    /// per-request `.lock` file instead of leaving an orphan lock behind.
+    #[test]
+    fn departure_during_send_cleans_up_request_lock() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        for use_full_leave in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = crate::Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = crate::Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let entry_id = "01J0000000000000000000KB12";
+            let req_id = "01J0000000000000000000KB13";
+            let alpha_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"),
+            );
+            alpha_store.pin("notes", entry_id, 1).expect("alpha pin");
+
+            let content_id = format!("sha256:{}", "b".repeat(64));
+            let queued = Pending {
+                request_id: req_id.to_owned(),
+                drive: "notes".to_owned(),
+                op: PendingOp::Create {
+                    entry_id: entry_id.to_owned(),
+                    parent_id: root.clone(),
+                    name: "send-depart.txt".to_owned(),
+                },
+                content_id,
+                size: 4,
+                mtime_ms: None,
+                body: None,
+                conflict_of: None,
+                recreates: false,
+                refused: None,
+                written: false,
+                landed: false,
+                domain: Some("alpha".to_owned()),
+                membership: Some(0),
+                ambiguous_owner: false,
+            };
+            Queue::new(layout.queue_file.clone())
+                .save(std::slice::from_ref(&queued))
+                .expect("seed queue");
+
+            let lo = layout.clone();
+            server.set_objects(move |_| {
+                if use_full_leave {
+                    crate::local::leave(&lo, at, "alpha").expect("leave during send");
+                } else {
+                    crate::local::fence_left(&lo, at, "alpha").expect("fence during send");
+                }
+                true
+            });
+
+            let result = files.flush();
+            assert!(
+                result.is_err(),
+                "flush must fail once domain departed during send (full_leave={use_full_leave})"
+            );
+            assert!(crate::local::has_left(&layout, at, "alpha"));
+            let queue = Queue::new(layout.queue_file.clone());
+            assert!(queue.load_raw().expect("read").is_empty());
+            assert!(
+                !queue.request_lock_path(req_id).exists(),
+                "orphan request lock after send departure (full_leave={use_full_leave})"
+            );
+        }
     }
 }
