@@ -4,10 +4,12 @@
 //! (`AD-24` ¶57–62).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,12 +19,15 @@ use std::time::Duration;
 use keeper_paths::protection::{envelope_folder, folder_config, PAIR_MARKER, PAIR_SEALED};
 use keeper_vault::pair::{self, PairPlace, PairRefused, Phase};
 use keeper_vault::{Dir, FileName, Folder, FolderId, Purpose, SealedFiles};
+use rustix::fs::{self as rfs, FileType, Mode, OFlags};
+use rustix::io::Errno;
 use rustix::net::{
     sendmsg, socketpair, AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
     SocketFlags, SocketType,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixListener;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::Device;
@@ -32,11 +37,13 @@ use crate::durability::{
     DIRIV_NAME, LONGNAME_PREFIX, LONGNAME_SUFFIX, MAX_SUN_PATH_BYTES,
 };
 use crate::folder::{
-    check_gocryptfs_version, clean_closed_folder, drive_label, find_busy_holders,
+    assert_bare_locked_at, check_bare_entries, check_gocryptfs_version,
+    check_sentinel_owner_and_type, classify_expected_fuse_mount, classify_mount_status,
+    clean_closed_folder, combine_mount_and_cleanup, drive_label, find_busy_holders, find_gocryptfs,
     inspect_mountinfo, mount_status, parse_gocryptfs_version, parse_mountinfo, prepare_bare_folder,
-    recv_fuse_fd, recv_fuse_fd_async, sentinel_path, spawn_stderr_drain,
+    recv_fuse_fd, recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
     stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare, BusyScan,
-    FolderConfig, FolderError, HolderKind,
+    FolderConfig, FolderError, HolderKind, MountStatus,
 };
 
 #[test]
@@ -57,12 +64,22 @@ fn gocryptfs_version_parser_enforces_2_7_0_minimum() {
         ),
         ("gocryptfs v2.7.1; go-fuse v2.8.0", Some((2, 7, 1))),
         ("gocryptfs 2.8.0-rc1; go-fuse v2.8.0", Some((2, 8, 0))),
+        ("gocryptfs 2.8.0-rc.1; go-fuse v2.8.0", Some((2, 8, 0))),
+        ("gocryptfs 2.8.0-0; go-fuse v2.8.0", Some((2, 8, 0))),
+        ("gocryptfs 2.8.0-0a; go-fuse v2.8.0", Some((2, 8, 0))),
         ("gocryptfs 2.8.0+dfsg; go-fuse v2.8.0", Some((2, 8, 0))),
+        ("gocryptfs 2.8.0+001; go-fuse v2.8.0", Some((2, 8, 0))),
         ("gocryptfs v3.0; go-fuse v3.0", Some((3, 0, 0))),
-        // Refused: older than 2.7.0, prerelease of 2.7.0, or malformed suffix/build.
+        // Refused: older than 2.7.0, leading zeroes (#15), prerelease of 2.7.0, or malformed suffix/build.
         ("gocryptfs v2.6.1; go-fuse v2.7.0", None),
         ("gocryptfs v2.5.1; go-fuse v2.5.0", None),
         ("gocryptfs v2.4.0; go-fuse v2.4.0", None),
+        ("gocryptfs v02.7.0; go-fuse v2.8.0", None),
+        ("gocryptfs v2.07.0; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.00; go-fuse v2.8.0", None),
+        ("gocryptfs v2.8.0-01; go-fuse v2.8.0", None),
+        ("gocryptfs v2.8.0-rc.01; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0-03-gabcdef; go-fuse v2.8.0", None),
         ("gocryptfs v2.7.0-rc1; go-fuse v2.8.0", None),
         ("gocryptfs v2.7.0-rc1+1; go-fuse v2.8.0", None),
         ("gocryptfs v2.7.0-beta2; go-fuse v2.8.0", None),
@@ -89,6 +106,11 @@ fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
 106 32 0:55 / /home/alice/my\\040keeper\\134dir rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
 107 32 0:27 /srv/bind /home/alice/bind-target rw,relatime - ext4 /dev/vda2 rw
 108 32 0:60 / /home/alice/parent/nested rw,nosuid,nodev - tmpfs tmpfs rw
+109 32 0:61 / /home/alice/foreign-fuse rw,nosuid,nodev - fuse.gocryptfs other-src rw
+110 32 0:62 / /home/alice/stacked rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+111 110 0:27 /srv/bind /home/alice/stacked rw,relatime - ext4 /dev/vda2 rw
+112 32 0:63 / /home/alice/with-nested rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+113 112 0:64 / /home/alice/with-nested/sub rw,nosuid,nodev - tmpfs tmpfs rw
 ";
     assert!(parse_mountinfo(sample, Path::new("/home/alice/keeper")));
     assert!(!parse_mountinfo(sample, Path::new("/home/alice/keep")));
@@ -101,23 +123,131 @@ fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
         Path::new("/home/alice/my keeper\\dir")
     ));
 
-    // Exact FUSE mount vs bind mount vs nested mount under target (B4).
+    // Exact keeper FUSE mount vs foreign FUSE, bind, stacked, and nested mounts (B4).
     let (exact_fuse, nested_fuse) = inspect_mountinfo(sample, Path::new("/home/alice/keeper"));
     assert!(exact_fuse.as_ref().is_some_and(|e| e.is_fuse()));
+    assert!(exact_fuse
+        .as_ref()
+        .is_some_and(|e| e.is_expected_keeper_fuse()));
     assert!(!nested_fuse);
+    assert!(classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Ok(true)).unwrap());
+    assert!(!classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Ok(false)).unwrap());
+    assert!(
+        !classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Err(Errno::NOTCONN))
+            .unwrap()
+    );
+
+    let (exact_foreign, nested_foreign) =
+        inspect_mountinfo(sample, Path::new("/home/alice/foreign-fuse"));
+    assert!(exact_foreign.as_ref().is_some_and(|e| e.is_fuse()));
+    assert!(!exact_foreign
+        .as_ref()
+        .is_some_and(|e| e.is_expected_keeper_fuse()));
+    assert!(
+        !classify_expected_fuse_mount(exact_foreign.as_ref(), nested_foreign, Ok(true)).unwrap()
+    );
 
     let (exact_bind, nested_bind) = inspect_mountinfo(sample, Path::new("/home/alice/bind-target"));
     assert!(exact_bind.as_ref().is_some_and(|e| !e.is_fuse()));
     assert!(!nested_bind);
+    assert!(!classify_expected_fuse_mount(exact_bind.as_ref(), nested_bind, Ok(true)).unwrap());
+
+    let (exact_stacked, nested_stacked) =
+        inspect_mountinfo(sample, Path::new("/home/alice/stacked"));
+    assert!(
+        !classify_expected_fuse_mount(exact_stacked.as_ref(), nested_stacked, Ok(true)).unwrap()
+    );
+
+    let (exact_wn, nested_wn) = inspect_mountinfo(sample, Path::new("/home/alice/with-nested"));
+    assert!(nested_wn);
+    assert!(!classify_expected_fuse_mount(exact_wn.as_ref(), nested_wn, Ok(true)).unwrap());
 
     let (exact_parent, nested_parent) = inspect_mountinfo(sample, Path::new("/home/alice/parent"));
     assert!(exact_parent.is_none());
     assert!(nested_parent);
 
+    // B4: ONLY `ENOTCONN` on an exact non-nested FUSE mount classifies as `Dead`;
+    // any other `statfs` error (EIO, ECONNABORTED, EACCES) propagates as `Err`!
+    assert_eq!(
+        classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::NOTCONN)).unwrap(),
+        MountStatus::Dead
+    );
+    assert!(classify_mount_status(exact_fuse.as_ref(), true, Err(Errno::NOTCONN)).is_err());
+    assert!(classify_mount_status(exact_bind.as_ref(), false, Err(Errno::NOTCONN)).is_err());
+    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::IO)).is_err());
+    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::CONNABORTED)).is_err());
+    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::ACCESS)).is_err());
+
     // Non-canonical trailing slash / dot segments are refused by `mount_status` (B4).
     assert!(mount_status(Path::new("/home/alice/keeper/")).is_err());
     assert!(mount_status(Path::new("/home/alice/./keeper")).is_err());
     assert!(mount_status(Path::new("/home/alice//keeper")).is_err());
+}
+
+/// B4: post-unmount verification checks the visible `mount_point` path (not
+/// only `fstat` on the pinned `bare_fd`), catching a swapped writable or
+/// different-inode directory placed at `mount_point`.
+#[test]
+fn assert_bare_locked_at_catches_swapped_visible_mount_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mount = root.join("keeper");
+    prepare_bare_folder(&mount).unwrap();
+
+    let bare_fd = rfs::open(
+        &mount,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let st = rfs::fstat(&bare_fd).unwrap();
+    let bare_id = (st.st_dev, st.st_ino);
+
+    // Untouched locked bare folder passes.
+    assert_bare_locked_at(&mount, &bare_fd, bare_id).unwrap();
+
+    // Rename the original `0000` bare folder away and put a writable `0700`
+    // directory at `mount_point`: `bare_fd` itself is still `0000`, yet
+    // `assert_bare_locked_at` MUST refuse!
+    let moved = root.join("keeper-moved");
+    fs::rename(&mount, &moved).unwrap();
+    fs::create_dir(&mount).unwrap();
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(
+            assert_bare_locked_at(&mount, &bare_fd, bare_id),
+            Err(FolderError::UnmountFailed(_))
+        ),
+        "swapped writable directory at mount_point must be rejected"
+    );
+
+    // Even if the decoy directory is also `0000`, its inode differs -> refused!
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        matches!(
+            assert_bare_locked_at(&mount, &bare_fd, bare_id),
+            Err(FolderError::UnmountFailed(_))
+        ),
+        "swapped different-inode directory at mount_point must be rejected"
+    );
+
+    // Cleanup permissions so tempdir drops cleanly.
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Important #9: `combine_mount_and_cleanup` propagates cleanup failures as
+    // `UnmountFailed` instead of swallowing them behind `MountFailed`.
+    assert!(matches!(
+        combine_mount_and_cleanup(FolderError::MountFailed("boom".into()), Ok(())),
+        FolderError::MountFailed(_)
+    ));
+    assert!(matches!(
+        combine_mount_and_cleanup(
+            FolderError::MountFailed("boom".into()),
+            Err(FolderError::UnmountFailed("stuck".into())),
+        ),
+        FolderError::UnmountFailed(_)
+    ));
 }
 
 #[test]
@@ -286,6 +416,43 @@ async fn bare_folder_requires_exact_sentinel_and_always_restores_0000() {
 
     // Restore permissions so tempdir cleanup succeeds.
     fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Important #7: bare-folder entry validator strictly rejects `DT_UNKNOWN`
+    // (as well as empty, extra, and non-regular entries) without opening `+x`,
+    // and sentinel owner/type check rejects wrong UIDs and non-regular modes.
+    check_bare_entries(&[(OsString::from(".keeper-closed"), FileType::RegularFile)]).unwrap();
+    assert!(matches!(
+        check_bare_entries(&[(OsString::from(".keeper-closed"), FileType::Unknown)]),
+        Err(FolderError::BareFolderDamaged(_))
+    ));
+    assert!(matches!(
+        check_bare_entries(&[(OsString::from(".keeper-closed"), FileType::Symlink)]),
+        Err(FolderError::BareFolderDamaged(_))
+    ));
+    assert!(matches!(
+        check_bare_entries(&[]),
+        Err(FolderError::BareFolderDamaged(_))
+    ));
+    assert!(matches!(
+        check_bare_entries(&[
+            (OsString::from(".keeper-closed"), FileType::RegularFile),
+            (OsString::from("extra"), FileType::RegularFile),
+        ]),
+        Err(FolderError::BareFolderNotEmpty)
+    ));
+
+    let uid = rustix::process::geteuid().as_raw();
+    let reg_mode = 0o100_400;
+    let link_mode = 0o120_777;
+    check_sentinel_owner_and_type(reg_mode, uid, uid).unwrap();
+    assert!(matches!(
+        check_sentinel_owner_and_type(reg_mode, uid.wrapping_add(1), uid),
+        Err(FolderError::BareFolderDamaged(_))
+    ));
+    assert!(matches!(
+        check_sentinel_owner_and_type(link_mode, uid, uid),
+        Err(FolderError::BareFolderDamaged(_))
+    ));
 }
 
 /// B5: because `verify_and_lock_bare` uses `0400` (read without search `x`),
@@ -397,14 +564,15 @@ async fn non_dumpable_gocryptfs_staging_validates_runtime_dir_refreshes_same_ino
     // Leftover interrupted stage file is cleaned up and replaced cleanly.
     fs::write(runtime.join("gocryptfs-stage"), b"partial-junk").unwrap();
     let staged = stage_non_dumpable_gocryptfs(&src, &runtime).unwrap();
-    let meta1 = fs::symlink_metadata(&staged).unwrap();
+    let meta1 = fs::symlink_metadata(&staged.path).unwrap();
     assert_eq!(meta1.mode() & 0o777, 0o111);
     let ino1 = meta1.ino();
+    assert_eq!(rfs::fstat(&staged.fd).unwrap().st_ino, ino1);
 
-    // Unchanged source reuses the existing 0111 staged file.
+    // Unchanged source reuses the existing 0111 staged file and pins its fd.
     let staged2 = stage_non_dumpable_gocryptfs(&src, &runtime).unwrap();
-    assert_eq!(staged2, staged);
-    assert_eq!(fs::symlink_metadata(&staged2).unwrap().ino(), ino1);
+    assert_eq!(staged2.path, staged.path);
+    assert_eq!(rfs::fstat(&staged2.fd).unwrap().st_ino, ino1);
 
     // Same-inode, SAME-SIZE in-place overwrite (Important #8!) MUST refresh the
     // staged copy via mtime/ctime in the fingerprint.
@@ -423,16 +591,54 @@ async fn non_dumpable_gocryptfs_staging_validates_runtime_dir_refreshes_same_ino
     assert_eq!(fs::symlink_metadata(&src).unwrap().ino(), src_ino_before);
 
     let staged3 = stage_non_dumpable_gocryptfs(&src, &runtime).unwrap();
-    let meta3 = fs::symlink_metadata(&staged3).unwrap();
+    let meta3 = fs::symlink_metadata(&staged3.path).unwrap();
     assert_eq!(meta3.mode() & 0o777, 0o111);
     assert_ne!(meta3.ino(), ino1);
+    assert_eq!(rfs::fstat(&staged3.fd).unwrap().st_ino, meta3.ino());
+    drop((staged, staged2, staged3));
 
-    // Checking `--version` on an executable with `2.6.1` refuses `GocryptfsTooOld`.
-    let err = check_gocryptfs_version(&src).await.unwrap_err();
-    assert!(matches!(err, FolderError::GocryptfsTooOld { .. }), "{err}");
+    // Important #10: stage a real ELF binary (`current_exe`) as `0111`, then
+    // verify `check_gocryptfs_version(&staged)` executes the exact pinned
+    // `O_PATH` descriptor (`/proc/self/fd/<fd>`) EVEN AFTER `staged.path` is
+    // unlinked and replaced on disk (zero TOCTOU between `--version` and exec).
+    let elf_rt = root.join("rt-elf");
+    fs::create_dir(&elf_rt).unwrap();
+    fs::set_permissions(&elf_rt, fs::Permissions::from_mode(0o700)).unwrap();
+    let current_elf = std::env::current_exe().unwrap();
+    let staged_elf = stage_non_dumpable_gocryptfs(&current_elf, &elf_rt).unwrap();
+    let err = check_gocryptfs_version(&staged_elf).await.unwrap_err();
+    assert!(
+        matches!(err, FolderError::GocryptfsTooOld { .. }),
+        "staged 0111 ELF must execute via /proc/self/fd and fail version check, got {err}"
+    );
+    fs::remove_file(&staged_elf.path).unwrap();
+    fs::write(&staged_elf.path, b"not-an-executable").unwrap();
+    let err_after_swap = check_gocryptfs_version(&staged_elf).await.unwrap_err();
+    assert!(
+        matches!(err_after_swap, FolderError::GocryptfsTooOld { .. }),
+        "pinned fd must still execute original 0111 ELF after path swap, got {err_after_swap}"
+    );
 
-    // Restore readable mode for tempdir cleanup.
-    fs::set_permissions(&staged3, fs::Permissions::from_mode(0o700)).unwrap();
+    // When real `gocryptfs >= 2.7.0` is available in PATH, prove positive
+    // version verification on the real `0111` staged ELF survives path swap!
+    if let Ok(real_gf) = find_gocryptfs() {
+        let gf_rt = root.join("rt-gf");
+        fs::create_dir(&gf_rt).unwrap();
+        fs::set_permissions(&gf_rt, fs::Permissions::from_mode(0o700)).unwrap();
+        let staged_gf = stage_non_dumpable_gocryptfs(&real_gf, &gf_rt).unwrap();
+        let ver = check_gocryptfs_version(&staged_gf).await.unwrap();
+        assert!(ver >= (2, 7, 0), "unexpected gocryptfs version {ver:?}");
+        // Replace `staged_gf.path` with a different binary: pinned fd STILL
+        // executes the exact staged `gocryptfs` inode and reports the same version!
+        fs::remove_file(&staged_gf.path).unwrap();
+        fs::copy(&current_elf, &staged_gf.path).unwrap();
+        fs::set_permissions(&staged_gf.path, fs::Permissions::from_mode(0o111)).unwrap();
+        assert_eq!(check_gocryptfs_version(&staged_gf).await.unwrap(), ver);
+        fs::set_permissions(&staged_gf.path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Restore readable modes for tempdir cleanup.
+    let _ = fs::set_permissions(runtime.join("gocryptfs"), fs::Permissions::from_mode(0o700));
 }
 
 /// Important #9: draining stderr immediately prevents a noisy child from
@@ -574,9 +780,39 @@ fn busy_holder_scan_sees_open_file_in_child_process_and_redacts_filenames() {
     assert!(BusyScan {
         holders: Vec::new(),
         unreadable_same_uid: 1,
+        proc_errors: 0,
         proc_unreadable: false,
     }
     .is_incomplete());
+    assert!(BusyScan {
+        holders: Vec::new(),
+        unreadable_same_uid: 0,
+        proc_errors: 1,
+        proc_unreadable: false,
+    }
+    .is_incomplete());
+
+    // Important #11: synthetic `/proc` tree proving non-`ENOENT`/`ESRCH` errors
+    // in `symlink_metadata`, `read_dir(fd)`, and `read_link(fd)` are ALL
+    // recorded so `BusyScan::is_incomplete()` is always accurate.
+    {
+        let fake_proc = root.join("fake-proc");
+        let p_bad_fd_link = fake_proc.join("999001");
+        fs::create_dir_all(p_bad_fd_link.join("fd")).unwrap();
+        // Regular file (not a symlink) inside `fd/` makes `read_link` return EINVAL.
+        fs::write(p_bad_fd_link.join("fd/3"), b"not-a-link").unwrap();
+        let scan_fd_err = scan_proc_root(&fake_proc, &root, &[]);
+        assert!(scan_fd_err.unreadable_same_uid >= 1, "{scan_fd_err:?}");
+        assert!(scan_fd_err.is_incomplete(), "{scan_fd_err:?}");
+
+        // Mode `0400` on `fake_proc`: `read_dir` succeeds, `symlink_metadata` on
+        // child `999001` fails with `EACCES` -> `proc_errors >= 1`, `is_incomplete()`.
+        fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o400)).unwrap();
+        let scan_meta_err = scan_proc_root(&fake_proc, &root, &[]);
+        fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(scan_meta_err.proc_errors >= 1, "{scan_meta_err:?}");
+        assert!(scan_meta_err.is_incomplete(), "{scan_meta_err:?}");
+    }
 
     // Spawn a child holding `file` open via stdin and standing in `drive` as cwd.
     let opened = fs::File::open(&file).unwrap();
@@ -655,8 +891,28 @@ fn durability_enforces_required_metadata_and_detects_all_longname_orphan_modes()
     fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [1u8; 15]).unwrap();
     assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).is_err());
 
-    // Exact 16-byte `diriv` -> succeeds for both directory and valid longname leaf!
+    // B1: all-zero 16-byte `gocryptfs.diriv` on leaf directory (rejected by
+    // `gocryptfs 2.7.0` `diriv.go:57`) -> MUST FAIL!
+    fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [0u8; 16]).unwrap();
+    assert!(
+        flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).is_err(),
+        "all-zero 16-byte leaf diriv must be refused"
+    );
+    // B1: all-zero 16-byte `gocryptfs.diriv` on root ancestor -> MUST FAIL!
     fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [1u8; 16]).unwrap();
+    fs::write(cipher.join(DIRIV_NAME), [0u8; 16]).unwrap();
+    assert!(
+        flush_ciphertext_rel(
+            &cipher,
+            Path::new(&format!("enc_drive_a/{ok_name}")),
+            dev_ino
+        )
+        .is_err(),
+        "all-zero 16-byte ancestor diriv must be refused"
+    );
+    fs::write(cipher.join(DIRIV_NAME), [1u8; 16]).unwrap();
+
+    // Exact non-zero 16-byte `diriv` -> succeeds for both directory and valid longname leaf!
     flush_ciphertext_rel(
         &cipher,
         Path::new(&format!("enc_drive_a/{ok_name}")),
@@ -718,21 +974,41 @@ fn durability_enforces_required_metadata_and_detects_all_longname_orphan_modes()
     fs::remove_dir_all(&long_dir_path).unwrap();
     fs::remove_file(&long_dir_sidecar).unwrap();
 
-    // B2: clean scan when sidecar is valid AND `decrypt` decodes the full entry!
+    // B2: clean scan when sidecar is valid AND `decrypt` + `encrypt` round-trip matches!
     let ok_rel = format!("enc_drive_a/{ok_name}");
-    let map: HashMap<&str, &str> = [
+    let swapped_name = format!("{LONGNAME_PREFIX}swappedhash");
+    let swapped_rel = format!("enc_drive_f/{swapped_name}");
+    let dec_map: HashMap<&str, &str> = [
         ("enc_drive_a", "drive-a"),
         (ok_rel.as_str(), "drive-a/very-long-ok.md"),
         ("enc_drive_b", "drive-b"),
         ("enc_drive_c/nested", "drive-c/sub"),
         ("enc_drive_d", "drive-d"),
         ("enc_drive_e", "drive-e"),
+        ("enc_drive_f", "drive-f"),
+        // Simulates `gocryptfs 2.7.0` `DecryptPath` decoding a swapped valid
+        // `.name` sidecar from another file in the same dir without checking hash:
+        (swapped_rel.as_str(), "drive-f/different-long-file.md"),
     ]
     .into_iter()
     .collect();
-    let clean = scan_longname_orphans(&cipher, dev_ino, |rel| {
-        map.get(rel).map(|s| (*s).to_owned())
-    })
+    let enc_map: HashMap<&str, &str> = [
+        ("drive-a/very-long-ok.md", ok_rel.as_str()),
+        (
+            "drive-f/different-long-file.md",
+            "enc_drive_f/gocryptfs.longname.otherhash",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let no_cancel = AtomicBool::new(false);
+    let clean = scan_longname_orphans(
+        &cipher,
+        dev_ino,
+        &no_cancel,
+        |rel| dec_map.get(rel).map(|s| (*s).to_owned()),
+        |plain| enc_map.get(plain).map(|s| (*s).to_owned()),
+    )
     .unwrap();
     assert!(clean.is_clean(), "{clean:?}");
 
@@ -779,12 +1055,28 @@ fn durability_enforces_required_metadata_and_detects_all_longname_orphan_modes()
     fs::write(&unread_sidecar, b"ValidBytesButUnreadable").unwrap();
     fs::set_permissions(&unread_sidecar, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let found = scan_longname_orphans(&cipher, dev_ino, |rel| {
-        map.get(rel).map(|s| (*s).to_owned())
-    })
+    // 5) B2: valid `.name` sidecar swapped from another file in the same dir:
+    //    `DecryptPath` succeeds, but `EncryptPath(DecryptPath(cipher)) != cipher` -> orphan for `drive-f`!
+    fs::create_dir_all(cipher.join("enc_drive_f")).unwrap();
+    fs::write(cipher.join("enc_drive_f").join(&swapped_name), b"body").unwrap();
+    fs::write(
+        cipher
+            .join("enc_drive_f")
+            .join(format!("{swapped_name}{LONGNAME_SUFFIX}")),
+        b"ValidSidecarFromAnotherFile_9999",
+    )
+    .unwrap();
+
+    let found = scan_longname_orphans(
+        &cipher,
+        dev_ino,
+        &no_cancel,
+        |rel| dec_map.get(rel).map(|s| (*s).to_owned()),
+        |plain| enc_map.get(plain).map(|s| (*s).to_owned()),
+    )
     .unwrap();
     fs::set_permissions(&unread_sidecar, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(found.orphans, 4);
+    assert_eq!(found.orphans, 5);
     assert_eq!(
         found.held_drives,
         vec![
@@ -792,13 +1084,59 @@ fn durability_enforces_required_metadata_and_detects_all_longname_orphan_modes()
             "drive-c".to_owned(),
             "drive-d".to_owned(),
             "drive-e".to_owned(),
+            "drive-f".to_owned(),
         ]
     );
 
     // If decryption of an orphan's parent fails, fail closed with `["*"]`.
-    let fail_closed = scan_longname_orphans(&cipher, dev_ino, |_| None).unwrap();
-    assert_eq!(fail_closed.orphans, 5);
+    let fail_closed =
+        scan_longname_orphans(&cipher, dev_ino, &no_cancel, |_| None, |_| None).unwrap();
+    assert_eq!(fail_closed.orphans, 6);
     assert_eq!(fail_closed.held_drives, vec![ALL_DRIVES.to_owned()]);
+
+    // #8: cooperative cancellation flag stops the scan immediately with `Interrupted`.
+    let cancel_now = AtomicBool::new(true);
+    let cancelled_err =
+        scan_longname_orphans(&cipher, dev_ino, &cancel_now, |_| None, |_| None).unwrap_err();
+    assert_eq!(cancelled_err.kind(), io::ErrorKind::Interrupted);
+
+    let cancel_mid = AtomicBool::new(false);
+    let mid_err = scan_longname_orphans(
+        &cipher,
+        dev_ino,
+        &cancel_mid,
+        |rel| {
+            cancel_mid.store(true, Ordering::SeqCst);
+            dec_map.get(rel).map(|s| (*s).to_owned())
+        },
+        |plain| enc_map.get(plain).map(|s| (*s).to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(mid_err.kind(), io::ErrorKind::Interrupted);
+
+    // B2: non-UTF-8 entry name fails conservatively with `Err` (propagating to `["*"]`).
+    let bad_utf8 = cipher.join(OsString::from_vec(vec![0xff, 0xfe, b'x']));
+    fs::write(&bad_utf8, b"bad").unwrap();
+    assert!(scan_longname_orphans(&cipher, dev_ino, &no_cancel, |_| None, |_| None).is_err());
+    fs::remove_file(&bad_utf8).unwrap();
+
+    // #8: lazy subdir opening handles 256 sibling dirs cleanly while rejecting
+    // excessive nesting depth (> 128) conservatively.
+    let wide = tempfile::tempdir().unwrap();
+    for i in 0..256 {
+        fs::create_dir(wide.path().join(format!("sub-{i:03}"))).unwrap();
+    }
+    let wide_scan =
+        scan_longname_orphans(wide.path(), None, &no_cancel, |_| None, |_| None).unwrap();
+    assert!(wide_scan.is_clean());
+
+    let deep = tempfile::tempdir().unwrap();
+    let mut cursor = deep.path().to_path_buf();
+    for i in 0..132 {
+        cursor.push(format!("d{i}"));
+        fs::create_dir(&cursor).unwrap();
+    }
+    assert!(scan_longname_orphans(deep.path(), None, &no_cancel, |_| None, |_| None).is_err());
 }
 
 #[tokio::test]
@@ -819,9 +1157,11 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
     fs::write(&sidecar_path, b"ValidEncryptedName_0123").unwrap();
 
     let decode_ok = Arc::new(AtomicBool::new(true));
+    let swapped_sidecar = Arc::new(AtomicBool::new(false));
     let listener = UnixListener::bind(&ctl).unwrap();
     let long_for_srv = Arc::new(long.clone());
     let decode_srv = decode_ok.clone();
+    let swapped_srv = swapped_sidecar.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -829,6 +1169,7 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
             };
             let long_name = long_for_srv.clone();
             let decode_flag = decode_srv.clone();
+            let swapped_flag = swapped_srv.clone();
             tokio::spawn(async move {
                 let mut req = Vec::new();
                 let _ = stream.read_to_end(&mut req).await;
@@ -836,6 +1177,8 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
                 let reply = if let Some(plain) = json.get("EncryptPath").and_then(|v| v.as_str()) {
                     if plain == "my-drive/very-long-name" {
                         format!(r#"{{"Result":"enc_drive/{long_name}","ErrNo":0}}"#)
+                    } else if plain == "my-drive/other-long-name" {
+                        format!(r#"{{"Result":"enc_drive/{LONGNAME_PREFIX}other999","ErrNo":0}}"#)
                     } else if plain == ".keeper-internal" {
                         r#"{"Result":"enc_internal","ErrNo":0}"#.to_owned()
                     } else {
@@ -847,7 +1190,11 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
                     } else if enc == format!("enc_drive/{long_name}")
                         && decode_flag.load(Ordering::SeqCst)
                     {
-                        r#"{"Result":"my-drive/very-long-name","ErrNo":0}"#.to_owned()
+                        if swapped_flag.load(Ordering::SeqCst) {
+                            r#"{"Result":"my-drive/other-long-name","ErrNo":0}"#.to_owned()
+                        } else {
+                            r#"{"Result":"my-drive/very-long-name","ErrNo":0}"#.to_owned()
+                        }
                     } else {
                         r#"{"ErrNo":-1,"ErrText":"bad message"}"#.to_owned()
                     }
@@ -867,12 +1214,34 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
     assert!(encrypt_path(&ctl, "missing").await.is_err());
     assert_eq!(decrypt_path(&ctl, "enc_drive").await.unwrap(), "my-drive");
 
-    // Valid sidecar + valid DecryptPath -> flush succeeds and scan is clean!
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+
+    // Valid sidecar + valid DecryptPath/EncryptPath round-trip -> flush succeeds and scan is clean!
     flush_ciphertext(&cipher, None, &ctl, "my-drive/very-long-name")
         .await
         .unwrap();
-    let clean = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
+    let clean = scan_orphans_with_ctl(&cipher, None, &ctl, cancel_flag.clone(), cancel_rx.clone())
+        .await
+        .unwrap();
     assert!(clean.is_clean(), "{clean:?}");
+
+    // B2: swapped valid `.name` sidecar (DecryptPath succeeds with another file's
+    // plaintext, EncryptPath yields a different hash) -> BOTH flush AND scan refuse/detect!
+    swapped_sidecar.store(true, Ordering::SeqCst);
+    assert!(
+        flush_ciphertext(&cipher, None, &ctl, "my-drive/very-long-name")
+            .await
+            .is_err(),
+        "swapped valid .name sidecar must be refused by flush_ciphertext"
+    );
+    let swapped_scan =
+        scan_orphans_with_ctl(&cipher, None, &ctl, cancel_flag.clone(), cancel_rx.clone())
+            .await
+            .unwrap();
+    assert_eq!(swapped_scan.orphans, 1);
+    assert_eq!(swapped_scan.held_drives, vec!["my-drive".to_owned()]);
+    swapped_sidecar.store(false, Ordering::SeqCst);
 
     // B1 + B2: corrupt non-empty sidecar (DecryptPath fails) -> flush MUST FAIL
     // and scan MUST detect the orphan and attribute `my-drive`!
@@ -883,7 +1252,9 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
             .is_err(),
         "undecryptable longname sidecar must be refused by flush_ciphertext"
     );
-    let scan = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
+    let scan = scan_orphans_with_ctl(&cipher, None, &ctl, cancel_flag.clone(), cancel_rx.clone())
+        .await
+        .unwrap();
     assert_eq!(scan.orphans, 1);
     assert_eq!(scan.held_drives, vec!["my-drive".to_owned()]);
 
@@ -896,7 +1267,9 @@ async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orp
             .is_err(),
         "0-byte .name sidecar must be refused by flush_ciphertext"
     );
-    let scan2 = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
+    let scan2 = scan_orphans_with_ctl(&cipher, None, &ctl, cancel_flag, cancel_rx)
+        .await
+        .unwrap();
     assert_eq!(scan2.orphans, 1);
     assert_eq!(scan2.held_drives, vec!["my-drive".to_owned()]);
     server.abort();

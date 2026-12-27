@@ -7,25 +7,30 @@
 //!    power cut the `.name` file stays at 0 bytes and the entry disappears
 //!    from listings. [`flush_ciphertext`] maps a plaintext relative path via
 //!    `-ctlsock` `EncryptPath`, verifies that every `gocryptfs.longname.*`
-//!    component decodes cleanly via `DecryptPath`, and walks from an anchored
-//!    `cipher_dir` descriptor (`O_NOFOLLOW`) to verify and `fsync` every
-//!    required `.name` sidecar, 16-byte `gocryptfs.diriv`, leaf entry, and
-//!    ancestor directory up to `cipher_dir`. Missing, symlinked, empty, or
-//!    corrupt metadata is always refused.
+//!    component decodes cleanly via `DecryptPath` and round-trips back to the
+//!    exact ciphertext path, and walks from an anchored `cipher_dir` descriptor
+//!    (`O_NOFOLLOW`) to verify and `fsync` every required `.name` sidecar,
+//!    non-zero 16-byte `gocryptfs.diriv`, leaf entry, and ancestor directory up
+//!    to `cipher_dir`. Missing, symlinked, empty, all-zero, or corrupt metadata
+//!    is always refused.
 //! 2. **AD-5:** A person's rename to a long name right before a cut bypasses
 //!    the flush and looks like a deletion on restart. [`scan_longname_orphans`]
 //!    walks the ciphertext tree anchored on `cipher_dir` (`O_NOFOLLOW`) on
-//!    every open, validates each `gocryptfs.longname.*` sidecar (exists,
-//!    regular, readable, non-empty base64url, AND decrypts cleanly via
-//!    `-ctlsock` `DecryptPath`), and reports affected drive prefixes (or
-//!    [`ALL_DRIVES`] fail-closed).
+//!    every open with bounded open-fd depth, `(st_dev, st_ino)` cycle tracking,
+//!    and cooperative cancellation, validates each `gocryptfs.longname.*`
+//!    sidecar (exists, regular, readable, non-empty base64url, AND full
+//!    round-trip `EncryptPath(DecryptPath(cipher)) == cipher`), and reports
+//!    affected drive prefixes (or [`ALL_DRIVES`] fail-closed on any traversal or
+//!    attribution error).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_paths::protection::HIDDEN_DIR;
@@ -33,6 +38,7 @@ use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 /// Prefix of ciphertext longname entries created by `gocryptfs` (LongNames).
@@ -50,6 +56,9 @@ const CTL_TIMEOUT: Duration = Duration::from_secs(5);
 const MOST_CTL_REPLY: usize = 64 * 1024;
 const MOST_REL_PATH: usize = 4096;
 const MOST_NAME_SIDECAR: usize = 4096;
+/// Upper bound on nested directory depth during orphan scanning (keeps open
+/// descriptor count strictly bounded).
+const MAX_SCAN_DEPTH: usize = 128;
 /// Linux `sockaddr_un.sun_path` limit (108 bytes including NUL terminator).
 pub(crate) const MAX_SUN_PATH_BYTES: usize = 107;
 
@@ -196,8 +205,8 @@ fn is_longname_entry(name: &str) -> bool {
 }
 
 /// Checks that a `.name` sidecar payload is non-empty and consists strictly of
-/// valid URL-safe base64 characters (`gocryptfs` writes unpadded/padded
-/// base64url encrypted names).
+/// valid URL-safe base64 characters (`gocryptfs` writes base64url encrypted
+/// names).
 fn is_valid_sidecar_bytes(bytes: &[u8]) -> bool {
     !bytes.is_empty()
         && bytes.len() <= MOST_NAME_SIDECAR
@@ -243,8 +252,9 @@ fn check_and_sync_sidecar_at(parent_fd: &OwnedFd, entry_name: &str, sync: bool) 
     Ok(())
 }
 
-/// Opens, validates (regular file, exact 16 bytes), and `fsync`s
-/// `gocryptfs.diriv` anchored at `dir_fd` (never following symlinks).
+/// Opens, validates (regular file, exact 16 non-zero bytes matching
+/// `gocryptfs` `diriv.go:57`), and `fsync`s `gocryptfs.diriv` anchored at
+/// `dir_fd` (never following symlinks).
 fn sync_required_diriv_at(dir_fd: &OwnedFd) -> io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = rfs::openat(dir_fd, DIRIV_NAME, flags, Mode::empty())?;
@@ -261,7 +271,22 @@ fn sync_required_diriv_at(dir_fd: &OwnedFd) -> io::Result<()> {
             "gocryptfs.diriv must be exactly 16 bytes",
         ));
     }
-    File::from(fd).sync_all()
+    let mut file = File::from(fd);
+    let mut buf = Vec::with_capacity(17);
+    file.by_ref().take(17).read_to_end(&mut buf)?;
+    if buf.len() != DIRIV_LEN as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gocryptfs.diriv read length did not equal 16 bytes",
+        ));
+    }
+    if buf.iter().all(|&b| b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gocryptfs.diriv is all-zero",
+        ));
+    }
+    file.sync_all()
 }
 
 /// Opens `cipher_dir` anchored without following symlinks and verifies its
@@ -269,7 +294,7 @@ fn sync_required_diriv_at(dir_fd: &OwnedFd) -> io::Result<()> {
 fn open_anchored_cipher_dir(
     cipher_dir: &Path,
     expected_dev_ino: Option<(u64, u64)>,
-) -> io::Result<OwnedFd> {
+) -> io::Result<(OwnedFd, (u64, u64))> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = rfs::open(cipher_dir, flags, Mode::empty())?;
     let stat = rfs::fstat(&fd)?;
@@ -279,23 +304,24 @@ fn open_anchored_cipher_dir(
             "cipher_dir is not a directory",
         ));
     }
-    if let Some((dev, ino)) = expected_dev_ino {
-        if (stat.st_dev, stat.st_ino) != (dev, ino) {
+    let actual = (stat.st_dev, stat.st_ino);
+    if let Some(expected) = expected_dev_ino {
+        if actual != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "cipher_dir identity changed",
             ));
         }
     }
-    Ok(fd)
+    Ok((fd, actual))
 }
 
 /// Flushes ciphertext metadata for plaintext relative path `rel_path` (`Q-9`):
 /// translates via `-ctlsock` `EncryptPath`, verifies every `gocryptfs.longname.*`
-/// component decodes cleanly via `DecryptPath`, then walks from an anchored
-/// `cipher_dir` descriptor to verify and `fsync` every required `.name`
-/// sidecar, 16-byte `gocryptfs.diriv`, leaf entry, and ancestor directory up
-/// to `cipher_dir`.
+/// component decodes cleanly via `DecryptPath` AND round-trips back via
+/// `EncryptPath`, then walks from an anchored `cipher_dir` descriptor to verify
+/// and `fsync` every required `.name` sidecar, non-zero 16-byte
+/// `gocryptfs.diriv`, leaf entry, and ancestor directory up to `cipher_dir`.
 pub(crate) async fn flush_ciphertext(
     cipher_dir: &Path,
     expected_dev_ino: Option<(u64, u64)>,
@@ -307,8 +333,8 @@ pub(crate) async fn flush_ciphertext(
     let cipher_rel = encrypt_path(ctl_path, plain_str).await?;
     let clean_cipher = validate_relative(&cipher_rel)?;
 
-    // Verify cryptographic decodability of every longname component along the
-    // ciphertext path before claiming Q-9 durability.
+    // Verify cryptographic decodability AND hash match of every longname
+    // component along the ciphertext path before claiming Q-9 durability.
     let plain_parts: Vec<&str> = plain_str.split('/').collect();
     let cipher_parts: Vec<&str> = cipher_rel.split('/').collect();
     if plain_parts.len() != cipher_parts.len() {
@@ -332,6 +358,12 @@ pub(crate) async fn flush_ciphertext(
                     "longname sidecar did not decode to the expected plaintext path".into(),
                 ));
             }
+            let re_encrypted = encrypt_path(ctl_path, &decoded).await?;
+            if re_encrypted != cipher_prefix {
+                return Err(DurabilityError::Damaged(
+                    "longname sidecar hash did not match its ciphertext entry".into(),
+                ));
+            }
         }
     }
 
@@ -346,8 +378,9 @@ pub(crate) async fn flush_ciphertext(
 
 /// Pure fd-anchored filesystem part of Q-9: walks from `cipher_dir` using
 /// `openat(..., O_NOFOLLOW)`, requiring every ancestor and leaf ciphertext
-/// object, every 16-byte `gocryptfs.diriv`, and every non-empty valid `.name`
-/// sidecar to exist and be regular, then `fsync`s leaf and all ancestor dirs.
+/// object, every non-zero 16-byte `gocryptfs.diriv`, and every non-empty valid
+/// `.name` sidecar to exist and be regular, then `fsync`s leaf and all
+/// ancestor dirs.
 pub(crate) fn flush_ciphertext_rel(
     cipher_dir: &Path,
     cipher_rel: &Path,
@@ -372,7 +405,7 @@ pub(crate) fn flush_ciphertext_rel(
         ));
     }
 
-    let root_fd = open_anchored_cipher_dir(cipher_dir, expected_dev_ino)?;
+    let (root_fd, _) = open_anchored_cipher_dir(cipher_dir, expected_dev_ino)?;
     sync_required_diriv_at(&root_fd)?;
     let mut dirs: Vec<OwnedFd> = vec![root_fd];
 
@@ -446,99 +479,115 @@ impl OrphanScan {
     }
 }
 
-/// Walks `cipher_dir` anchored via `openat(..., O_NOFOLLOW)`, looking for
-/// `gocryptfs.longname.*` entries whose `.name` sidecar is missing, symlinked,
-/// unreadable, 0 bytes, malformed, or fails cryptographic `decrypt` (`AD-5`,
-/// `Q-9`).
+struct ScanFrame {
+    dir_fd: OwnedFd,
+    rel: String,
+    pending_subdirs: Vec<String>,
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "longname orphan scan cancelled",
+        ));
+    }
+    Ok(())
+}
+
+/// Walks `cipher_dir` anchored via `openat(..., O_NOFOLLOW)` with bounded
+/// open-fd depth (opening subdirectories lazily one at a time along the active
+/// root-to-leaf path), `(st_dev, st_ino)` cycle detection, and cooperative
+/// cancellation (`cancel`).
 ///
-/// `decrypt` maps a ciphertext relative path (POSIX `/`-separated) to its
-/// plaintext relative path. Every longname entry is validated by calling
-/// `decrypt` on its full ciphertext path; when an orphan is detected, its
-/// parent directory is resolved via `decrypt` to attribute the affected drive
-/// prefix, failing closed to [`ALL_DRIVES`] (`"*"`) if attribution fails or
-/// the orphan lies at the mount root or inside [`HIDDEN_DIR`].
+/// For every `gocryptfs.longname.*` entry, validates its `.name` sidecar
+/// (exists, regular, readable, non-empty base64url) AND verifies the full
+/// round-trip `encrypt(decrypt(entry_rel)) == entry_rel` (catching swapped
+/// valid `.name` sidecars whose hash disagrees with `gocryptfs.longname.<hash>`
+/// because `gocryptfs 2.7.0`'s `DecryptPath` does not verify the hash).
+///
+/// Any non-UTF-8 entry name, `DT_UNKNOWN` classification error, bind-mount
+/// cycle, or depth overflow propagates `Err` so callers fail closed to `["*"]`.
 pub(crate) fn scan_longname_orphans(
     cipher_dir: &Path,
     expected_dev_ino: Option<(u64, u64)>,
+    cancel: &AtomicBool,
     mut decrypt: impl FnMut(&str) -> Option<String>,
+    mut encrypt: impl FnMut(&str) -> Option<String>,
 ) -> io::Result<OrphanScan> {
+    check_cancelled(cancel)?;
     let mut orphans = 0usize;
     let mut hold_all = false;
     let mut drives = BTreeSet::new();
-    let root_fd = open_anchored_cipher_dir(cipher_dir, expected_dev_ino)?;
-    let mut stack: Vec<(OwnedFd, String)> = vec![(root_fd, String::new())];
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
 
-    while let Some((dir_fd, rel)) = stack.pop() {
-        let mut longnames = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in rfs::Dir::read_from(&dir_fd)? {
-            let entry = entry?;
-            let raw_name = entry.file_name().to_bytes();
-            if raw_name == b"." || raw_name == b".." {
-                continue;
-            }
-            let Ok(name) = std::str::from_utf8(raw_name) else {
-                continue;
-            };
-            let is_dir = match entry.file_type() {
-                FileType::Directory => true,
-                FileType::Unknown => rfs::statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map(|st| FileType::from_raw_mode(st.st_mode) == FileType::Directory)
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if is_dir {
-                subdirs.push(name.to_owned());
-            }
-            if is_longname_entry(name) {
-                longnames.push(name.to_owned());
-            }
-        }
+    let (root_fd, root_id) = open_anchored_cipher_dir(cipher_dir, expected_dev_ino)?;
+    visited.insert(root_id);
 
-        for name in longnames {
-            let entry_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            let sidecar_ok = check_and_sync_sidecar_at(&dir_fd, &name, false).is_ok();
-            let decrypt_ok =
-                sidecar_ok && decrypt(&entry_rel).is_some_and(|plain| !plain.is_empty());
-            if !decrypt_ok {
-                orphans += 1;
-                if rel.is_empty() {
-                    hold_all = true;
-                } else if let Some(plain_dir) = decrypt(&rel) {
-                    let first = Path::new(&plain_dir).components().find_map(|c| match c {
-                        Component::Normal(part) => part.to_str().map(str::to_owned),
-                        _ => None,
-                    });
-                    match first {
-                        Some(drive) if drive != HIDDEN_DIR => {
-                            drives.insert(drive);
-                        }
-                        _ => hold_all = true,
-                    }
-                } else {
-                    hold_all = true;
-                }
-            }
-        }
+    let mut stack: Vec<ScanFrame> = Vec::new();
+    let first_frame = scan_one_dir(
+        root_fd,
+        String::new(),
+        cancel,
+        &mut decrypt,
+        &mut encrypt,
+        &mut orphans,
+        &mut hold_all,
+        &mut drives,
+    )?;
+    stack.push(first_frame);
 
-        for sub in subdirs {
-            let child_fd = rfs::openat(
-                &dir_fd,
-                sub.as_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            let child_rel = if rel.is_empty() {
-                sub
-            } else {
-                format!("{rel}/{sub}")
-            };
-            stack.push((child_fd, child_rel));
+    while !stack.is_empty() {
+        check_cancelled(cancel)?;
+        let depth = stack.len();
+        let Some(top) = stack.last_mut() else {
+            break;
+        };
+        let Some(sub) = top.pending_subdirs.pop() else {
+            stack.pop();
+            continue;
+        };
+        if depth >= MAX_SCAN_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ciphertext directory depth exceeded scan limit",
+            ));
         }
+        let child_fd = rfs::openat(
+            &top.dir_fd,
+            sub.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = rfs::fstat(&child_fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ciphertext child changed from directory",
+            ));
+        }
+        if !visited.insert((stat.st_dev, stat.st_ino)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory cycle detected in ciphertext tree",
+            ));
+        }
+        let child_rel = if top.rel.is_empty() {
+            sub
+        } else {
+            format!("{}/{sub}", top.rel)
+        };
+        let frame = scan_one_dir(
+            child_fd,
+            child_rel,
+            cancel,
+            &mut decrypt,
+            &mut encrypt,
+            &mut orphans,
+            &mut hold_all,
+            &mut drives,
+        )?;
+        stack.push(frame);
     }
 
     let held_drives = if hold_all {
@@ -552,21 +601,142 @@ pub(crate) fn scan_longname_orphans(
     })
 }
 
-/// Async wrapper around [`scan_longname_orphans`] that validates longnames and
-/// resolves affected parent directories through `gocryptfs -ctlsock`
-/// `DecryptPath`.
+#[allow(clippy::too_many_arguments)]
+fn scan_one_dir(
+    dir_fd: OwnedFd,
+    rel: String,
+    cancel: &AtomicBool,
+    decrypt: &mut impl FnMut(&str) -> Option<String>,
+    encrypt: &mut impl FnMut(&str) -> Option<String>,
+    orphans: &mut usize,
+    hold_all: &mut bool,
+    drives: &mut BTreeSet<String>,
+) -> io::Result<ScanFrame> {
+    let mut longnames = Vec::new();
+    let mut pending_subdirs = Vec::new();
+    for entry in rfs::Dir::read_from(&dir_fd)? {
+        check_cancelled(cancel)?;
+        let entry = entry?;
+        let raw_name = entry.file_name().to_bytes();
+        if raw_name == b"." || raw_name == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(raw_name).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-UTF-8 entry in ciphertext directory",
+            )
+        })?;
+        let is_dir = match entry.file_type() {
+            FileType::Directory => true,
+            FileType::Unknown => {
+                let st = rfs::statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                FileType::from_raw_mode(st.st_mode) == FileType::Directory
+            }
+            _ => false,
+        };
+        if is_dir {
+            pending_subdirs.push(name.to_owned());
+        }
+        if is_longname_entry(name) {
+            longnames.push(name.to_owned());
+        }
+    }
+
+    for name in longnames {
+        check_cancelled(cancel)?;
+        let entry_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        let sidecar_ok = check_and_sync_sidecar_at(&dir_fd, &name, false).is_ok();
+        let round_trip_ok = sidecar_ok
+            && decrypt(&entry_rel)
+                .filter(|plain| !plain.is_empty())
+                .and_then(|plain| encrypt(&plain))
+                .is_some_and(|re_enc| re_enc == entry_rel);
+        check_cancelled(cancel)?;
+        if !round_trip_ok {
+            *orphans += 1;
+            if rel.is_empty() {
+                *hold_all = true;
+            } else if let Some(plain_dir) = decrypt(&rel) {
+                check_cancelled(cancel)?;
+                let first = Path::new(&plain_dir).components().find_map(|c| match c {
+                    Component::Normal(part) => part.to_str().map(str::to_owned),
+                    _ => None,
+                });
+                match first {
+                    Some(drive) if drive != HIDDEN_DIR => {
+                        drives.insert(drive);
+                    }
+                    _ => *hold_all = true,
+                }
+            } else {
+                check_cancelled(cancel)?;
+                *hold_all = true;
+            }
+        }
+    }
+
+    Ok(ScanFrame {
+        dir_fd,
+        rel,
+        pending_subdirs,
+    })
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|&v| v).await;
+}
+
+/// Async wrapper around [`scan_longname_orphans`] that validates longnames via
+/// `DecryptPath` + `EncryptPath` round-trip, checks `cancel` cooperatively
+/// inside the blocking worker thread, and cancels in-flight `-ctlsock` RPCs
+/// immediately when `cancel_rx` turns `true`.
 pub(crate) async fn scan_orphans_with_ctl(
     cipher_dir: &Path,
     expected_dev_ino: Option<(u64, u64)>,
     ctl_path: &Path,
+    cancel: Arc<AtomicBool>,
+    cancel_rx: watch::Receiver<bool>,
 ) -> io::Result<OrphanScan> {
     let cipher_dir = cipher_dir.to_path_buf();
     let ctl_path = ctl_path.to_path_buf();
     let handle = tokio::runtime::Handle::current();
+    let mut dec_rx = cancel_rx.clone();
+    let mut enc_rx = cancel_rx;
+    let dec_flag = cancel.clone();
+    let enc_flag = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        scan_longname_orphans(&cipher_dir, expected_dev_ino, |cipher_rel| {
-            handle.block_on(decrypt_path(&ctl_path, cipher_rel)).ok()
-        })
+        scan_longname_orphans(
+            &cipher_dir,
+            expected_dev_ino,
+            &cancel,
+            |cipher_rel| {
+                handle.block_on(async {
+                    tokio::select! {
+                        res = decrypt_path(&ctl_path, cipher_rel) => res.ok(),
+                        () = wait_cancelled(&mut dec_rx) => {
+                            dec_flag.store(true, Ordering::SeqCst);
+                            None
+                        }
+                    }
+                })
+            },
+            |plain_rel| {
+                handle.block_on(async {
+                    tokio::select! {
+                        res = encrypt_path(&ctl_path, plain_rel) => res.ok(),
+                        () = wait_cancelled(&mut enc_rx) => {
+                            enc_flag.store(true, Ordering::SeqCst);
+                            None
+                        }
+                    }
+                })
+            },
+        )
     })
     .await
     .map_err(|err| io::Error::other(err.to_string()))?

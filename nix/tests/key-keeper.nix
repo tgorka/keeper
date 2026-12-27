@@ -509,7 +509,9 @@ pkgs.testers.runNixOSTest {
         limits = machine.succeed(f"grep -i core /proc/{gf}/limits")
         assert re.search(r"size\s+0\s+0", limits), limits
         for look in ("ls /proc/{0}/fd", "head -c 1 /proc/{0}/environ", "head -c 1 /proc/{0}/maps"):
-            machine.fail(AS + look.format(gf))
+            code, out = machine.execute(AS + look.format(gf) + " 2>&1")
+            assert code != 0, (look, out)
+            assert "Permission denied" in out, (look, out)
 
         user_sh(f"mkdir -p {mount}/drive-a && printf 'hello-2.2\\n' > {mount}/drive-a/hello.md")
         ident_before = user(f"stat -c '%i|%W' {mount}/drive-a/hello.md")
@@ -616,6 +618,39 @@ pkgs.testers.runNixOSTest {
         dumps = machine.succeed("coredumpctl list --no-pager")
         assert "coreutils" in dumps, dumps
         assert "gocryptfs" not in dumps, dumps
+
+        # Direct signal-6 (SIGABRT) proof on the exact staged `0111` gocryptfs
+        # binary under the same `RLIMIT_CORE = (0, 0)` inherited from
+        # `keeper-key` (`leave_no_dumps()` + `LimitCORE=0`): `keeper-key` runs
+        # gocryptfs with `GOTRACEBACK=none` (Go turns SIGABRT into exit 2).
+        # Re-running the staged `0111` binary with `RLIMIT_CORE=(0, 0)` and
+        # `GOTRACEBACK=crash` kills it by actual signal 6 (rc == -6) and proves
+        # zero corefile is written (no `present` dump in `coredumpctl` and no
+        # file in `/var/lib/systemd/coredump`, unlike `coreutils`).
+        sig6_py = (
+            "import os, resource, shutil, signal, subprocess, tempfile, time; "
+            "resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); "
+            "d = tempfile.mkdtemp(prefix='gf-sig6-'); "
+            "p = subprocess.Popen(['/run/user/1000/keeper-key/gocryptfs', '-init', d], "
+            "stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+            "env={'GOTRACEBACK': 'crash'}); "
+            "time.sleep(0.4); "
+            "os.kill(p.pid, signal.SIGABRT); "
+            "rc = p.wait(); "
+            "shutil.rmtree(d, ignore_errors=True); "
+            "print(f'rc={rc}')"
+        )
+        sig6_out = user("python3 -c " + shlex.quote(sig6_py))
+        assert sig6_out == "rc=-6", f"expected signal 6 (SIGABRT, rc=-6), got {sig6_out!r}"
+        time.sleep(1)
+        dumps = machine.succeed("coredumpctl list --no-pager")
+        print(dumps)
+        assert "coreutils" in dumps and "present" in dumps, dumps
+        gf_dumps = [ln for ln in dumps.splitlines() if "gocryptfs" in ln]
+        assert all("present" not in ln.split() for ln in gf_dumps), dumps
+        corefiles = machine.succeed("ls /var/lib/systemd/coredump/ 2>/dev/null || true")
+        assert "coreutils" in corefiles, corefiles
+        assert "gocryptfs" not in corefiles, corefiles
 
         # Next unlock recovers cleanly from the unclean stop.
         assert person_unlocks()
