@@ -164,21 +164,49 @@ pub fn can_get_token(
     }
 }
 
+/// Read-only equivalent of [`load_session`] using
+/// [`Platform::keychain_get_readonly`] so Linux never migrates or deletes
+/// legacy keyutils items during read-only preview.
+fn load_session_readonly(
+    platform: &dyn Platform,
+    source: &ForgeSource,
+) -> Result<Option<StoredForgeToken>, ForgeError> {
+    let Some(client_id) = source.client_id.as_deref() else {
+        return Ok(None);
+    };
+    let key = session_key(&source.id, client_id);
+    let Some(raw) = platform
+        .keychain_get_readonly(&key)
+        .map_err(keychain_error)?
+    else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<StoredForgeToken>(&raw) {
+        Ok(stored) if stored.client_id == client_id => Ok(Some(stored)),
+        _ => Ok(None),
+    }
+}
+
+fn has_connection_readonly(platform: &dyn Platform, source: &ForgeSource) -> bool {
+    matches!(load_session_readonly(platform, source), Ok(Some(_)))
+}
+
 /// Read-only equivalent of [`can_get_token`]: never validates or mutates the
 /// account session keychain item (uses caller-supplied in-memory
 /// `account_signed_in` instead of calling `session::identity` / `session::bound`,
-/// which can delete a mismatched keychain item).
+/// which can delete a mismatched keychain item) and uses
+/// [`Platform::keychain_get_readonly`] (zero Linux Secret Service migration).
 fn can_get_token_readonly(
     platform: &dyn Platform,
     source: &ForgeSource,
     account_signed_in: bool,
 ) -> bool {
     match source.via {
-        TokenVia::DeviceFlow => has_connection(platform, source),
+        TokenVia::DeviceFlow => has_connection_readonly(platform, source),
         TokenVia::Broker => {
             account_signed_in
                 || (source.own_via() == Some(TokenVia::DeviceFlow)
-                    && has_connection(platform, source))
+                    && has_connection_readonly(platform, source))
         }
         TokenVia::AccountForge => false,
     }
@@ -294,6 +322,77 @@ mod tests {
                 .as_deref(),
             Some(mismatched),
             "token_origins_readonly must never delete or mutate keychain sessions"
+        );
+    }
+
+    #[test]
+    fn token_origins_readonly_uses_only_keychain_get_readonly() {
+        use std::path::{Path, PathBuf};
+
+        struct StrictlyReadOnlyPlatform {
+            inner: testing::FakePlatform,
+        }
+
+        impl Platform for StrictlyReadOnlyPlatform {
+            fn data_dir(&self) -> Result<PathBuf, crate::error::CoreError> {
+                self.inner.data_dir()
+            }
+            fn keychain_set(&self, _: &str, _: &str) -> Result<(), crate::error::CoreError> {
+                panic!("keychain_set must never be called by token_origins_readonly");
+            }
+            fn keychain_get(&self, _: &str) -> Result<Option<String>, crate::error::CoreError> {
+                panic!("mutating keychain_get must never be called by token_origins_readonly");
+            }
+            fn keychain_get_readonly(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, crate::error::CoreError> {
+                self.inner.keychain_get(key)
+            }
+            fn keychain_delete(&self, _: &str) -> Result<(), crate::error::CoreError> {
+                panic!("keychain_delete must never be called by token_origins_readonly");
+            }
+            fn open_url(&self, url: &str) -> Result<(), crate::error::CoreError> {
+                self.inner.open_url(url)
+            }
+            fn notify(
+                &self,
+                title: &str,
+                body: &str,
+                target: &crate::vm::NotifyTarget,
+            ) -> Result<(), crate::error::CoreError> {
+                self.inner.notify(title, body, target)
+            }
+            fn sidecar_path(&self, name: &str) -> Result<PathBuf, crate::error::CoreError> {
+                self.inner.sidecar_path(name)
+            }
+            fn exclude_from_backup(&self, path: &Path) -> Result<(), crate::error::CoreError> {
+                self.inner.exclude_from_backup(path)
+            }
+            fn set_badge_count(&self, count: Option<u32>) -> Result<(), crate::error::CoreError> {
+                self.inner.set_badge_count(count)
+            }
+        }
+
+        let extra = r#", "forges": [ { "kind": "github", "id": "ghe",
+            "web_base": "https://ghe.acme.dev",
+            "api_base": "https://ghe.acme.dev/api/v3",
+            "client_id": "Iv1.ghe" } ]"#;
+        let inner = testing::FakePlatform::default();
+        let d = testing::signed_in_account(&inner, extra);
+        let ghe = crate::forges::find(&sources(Some(&d), None), "ghe")
+            .cloned()
+            .expect("ghe");
+        let token = StoredForgeToken {
+            client_id: "Iv1.ghe".to_owned(),
+            ..stored(None, None)
+        };
+        store_session(&inner, &ghe, &token).expect("seed ghe token");
+
+        let strict = StrictlyReadOnlyPlatform { inner };
+        assert_eq!(
+            token_origins_readonly(&strict, Some(&d), false, None),
+            [("ghe".to_owned(), "https://ghe.acme.dev".to_owned())]
         );
     }
 }

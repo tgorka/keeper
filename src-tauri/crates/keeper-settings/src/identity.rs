@@ -9,7 +9,7 @@
 use std::io;
 use std::path::Path;
 
-use keeper_paths::identity::claim_device_id;
+use keeper_paths::identity::{claim_device_id, read_device_id};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::SettingsError;
@@ -17,47 +17,27 @@ use crate::SettingsError;
 /// File name inside `data_dir` holding this install's device id.
 pub const IDENTITY_FILE: &str = keeper_paths::identity::DEVICE_ID_FILE;
 
-/// Maximum byte size accepted for `settings-device-id`.
-const MAX_IDENTITY_BYTES: usize = 4096;
-
 const SYNC_DB_FILE: &str = "sync.db";
 
 /// Reads `settings-device-id` strictly read-only without following symbolic
-/// links (atomic `openat(O_NOFOLLOW)` + `fstat` on Unix), never creating
-/// files on disk.
+/// links (delegating to [`keeper_paths::identity::read_device_id`], which uses
+/// atomic `openat(O_NOFOLLOW)` + `fstat` regular-file verification on Unix)
+/// and never creates files on disk.
 ///
 /// Returns `Ok(None)` when the file is absent or empty.
 ///
 /// # Errors
 ///
 /// Returns [`SettingsError::Identity`] if the identity path is a symbolic link
-/// (live or dangling), is not a regular file, exceeds [`MAX_IDENTITY_BYTES`],
-/// is not valid UTF-8, or cannot be read.
+/// (live or dangling), is not a regular file, exceeds the size limit, is not
+/// valid UTF-8, or cannot be read.
 pub fn read_device_id_nofollow(data_dir: &Path) -> Result<Option<String>, SettingsError> {
-    let io_err = |error: io::Error| {
+    read_device_id(data_dir).map_err(|error| {
         SettingsError::Identity(format!(
             "{}: {error}",
             data_dir.join(IDENTITY_FILE).display()
         ))
-    };
-    let Some(bytes) =
-        keeper_ports::read_regular_file_nofollow(data_dir, IDENTITY_FILE, MAX_IDENTITY_BYTES)
-            .map_err(io_err)?
-    else {
-        return Ok(None);
-    };
-    let text = String::from_utf8(bytes).map_err(|error| {
-        SettingsError::Identity(format!(
-            "{}: invalid UTF-8: {error}",
-            data_dir.join(IDENTITY_FILE).display()
-        ))
-    })?;
-    let id = text.trim();
-    if id.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(id.to_owned()))
-    }
+    })
 }
 
 fn legacy_sync_db_id(data_dir: &Path) -> Result<Option<String>, SettingsError> {
@@ -110,14 +90,14 @@ fn legacy_sync_db_id(data_dir: &Path) -> Result<Option<String>, SettingsError> {
 }
 
 /// Return this install's device id from `data_dir`, adopting `sync.db`'s id or
-/// minting a ULID once on first call. Refuses symbolic links on
-/// `settings-device-id` (live or dangling) atomically before any read or claim.
+/// minting a ULID once on first call. Both read and claim enforce atomic
+/// `O_NOFOLLOW` + regular-file verification inside `keeper-paths::identity`.
 ///
 /// # Errors
 ///
-/// Returns [`SettingsError::Identity`] if the identity file or legacy `sync.db`
-/// is a symbolic link or cannot be read, or if the identity file cannot be
-/// created.
+/// Returns [`SettingsError::Identity`] if the identity file, any claim
+/// sidecar, or legacy `sync.db` is a symbolic link or cannot be read, or if
+/// the identity file cannot be created.
 pub fn device_id(data_dir: &Path) -> Result<String, SettingsError> {
     let io_err = |error: io::Error| {
         SettingsError::Identity(format!(
@@ -127,17 +107,6 @@ pub fn device_id(data_dir: &Path) -> Result<String, SettingsError> {
     };
     if let Some(id) = read_device_id_nofollow(data_dir)? {
         return Ok(id);
-    }
-    // Also refuse symlinked sidecars before `claim_device_id` can touch them.
-    for sidecar in [
-        "settings-device-id.recovered",
-        keeper_paths::identity::LOCK_FILE,
-        ".settings-device-id.tmp",
-    ] {
-        let _ = keeper_ports::read_regular_file_nofollow(data_dir, sidecar, MAX_IDENTITY_BYTES)
-            .map_err(|error| {
-                SettingsError::Identity(format!("{}: {error}", data_dir.join(sidecar).display()))
-            })?;
     }
     let candidate = match legacy_sync_db_id(data_dir)? {
         Some(existing) => existing,

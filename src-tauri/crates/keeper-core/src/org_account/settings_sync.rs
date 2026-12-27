@@ -956,6 +956,76 @@ pub fn listening_off(device_file: &Values, stored_wake: Option<&str>) -> bool {
         && stored_wake != Some("1")
 }
 
+/// Strictly read-only single-key lookup against `data_dir/keeper.db`'s
+/// `settings` table (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX |
+/// SQLITE_OPEN_NOFOLLOW`). Performs zero directory creation, zero WAL/DDL
+/// writes, and zero unrelated settings/provider scans.
+///
+/// Returns `Ok(None)` when `keeper.db` or its `settings` table or `key` does
+/// not exist yet.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Internal`] if `keeper.db` is a symbolic link or
+/// non-regular file, or if opening/querying it read-only fails.
+pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String>, CoreError> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let db_path = data_dir.join("keeper.db");
+    match std::fs::symlink_metadata(&db_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CoreError::Internal(format!(
+                "could not inspect {}: {error}",
+                db_path.display()
+            )));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(CoreError::Internal(format!(
+                "{}: symbolic link or non-regular file refused",
+                db_path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| CoreError::Internal(format!("could not open keeper.db read-only: {error}")))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| {
+            CoreError::Internal(format!("could not set keeper.db busy timeout: {error}"))
+        })?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            CoreError::Internal(format!("could not read keeper.db schema: {error}"))
+        })?;
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        rusqlite::params![key],
+        |row| row.get::<_, String>(0),
+    )
+    .map(Some)
+    .or_else(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(CoreError::Internal(format!(
+            "could not read setting: {other}"
+        ))),
+    })
+}
+
 /// Strictly read-only snapshot of `keeper.db`'s `settings` and `bot_providers`
 /// rows for live preview (Story S2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2726,6 +2796,35 @@ mod move_sides_tests {
         assert!(
             read_keeper_db_readonly(dir.path(), &[]).is_err(),
             "symlinked keeper.db must be refused"
+        );
+        assert!(
+            read_setting_readonly(dir.path(), "favorites_collapsed").is_err(),
+            "single-key readonly reader must also refuse symlinked keeper.db"
+        );
+    }
+
+    #[test]
+    fn read_setting_readonly_reads_single_key_without_touching_disk() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("absent-dir");
+        assert_eq!(
+            read_setting_readonly(&missing, "account.settings_preview_opt_in")
+                .expect("absent reads none"),
+            None
+        );
+        assert!(!missing.exists());
+
+        let dir = tempfile::tempdir().expect("dir");
+        registry::set_setting(dir.path(), "account.settings_preview_opt_in", "0").expect("set");
+        assert_eq!(
+            read_setting_readonly(dir.path(), "account.settings_preview_opt_in")
+                .expect("read opt-out")
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            read_setting_readonly(dir.path(), "nonexistent.key").expect("missing key"),
+            None
         );
     }
 }

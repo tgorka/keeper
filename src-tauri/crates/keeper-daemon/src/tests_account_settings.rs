@@ -1166,10 +1166,26 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     assert!(!off.opted_in);
     assert_eq!(off.status, OptInBindStatus::NotOptedIn);
     assert!(!headless_b.store().account_settings_preview_opted_in());
+    assert_eq!(
+        headless_b
+            .store()
+            .account_settings_preview_opt_in_raw()
+            .as_deref(),
+        Some("0"),
+        "explicit opt-out must persist '0' durably in wire/state.db"
+    );
     assert!(headless_b
         .store()
         .account_settings_preview_machine()
         .is_none());
+    // Calling arrivals_read after opt-out MUST NOT re-subscribe settings_owner.
+    assert!(call(
+        &channel_b,
+        "arrivals_read",
+        json!({"device": bound_device_id, "recordings": false, "folders": []}),
+    )
+    .await
+    .is_err());
     assert!(
         link_b
             .source

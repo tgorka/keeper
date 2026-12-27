@@ -764,13 +764,21 @@ impl StateStore {
         self.read("wire.web").as_deref() == Some("on")
     }
 
+    /// Raw stored Story S2 opt-in decision (`Some("1")` = opted in,
+    /// `Some("0")` = explicitly opted out, `None` = never set).
+    #[must_use]
+    pub fn account_settings_preview_opt_in_raw(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
     /// Whether this device explicitly opted in to Story S2 `settings_owner`
     /// pull and `settings_devices` binding (default `false`: unopted devices
     /// never subscribe `settings_owner` or write `settings_devices`).
     #[must_use]
     pub fn account_settings_preview_opted_in(&self) -> bool {
-        self.read(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
-            .is_some_and(|value| value.trim() == "1")
+        self.account_settings_preview_opt_in_raw().as_deref() == Some("1")
     }
 
     /// Non-secret machine fingerprint saved alongside Story S2 opt-in, if any.
@@ -815,11 +823,14 @@ impl StateStore {
             }
         } else {
             tx.execute(
-                "DELETE FROM settings WHERE key IN (?1, ?2)",
-                [
-                    ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
-                    ACCOUNT_SETTINGS_PREVIEW_MACHINE,
-                ],
+                "INSERT INTO settings(key, value) VALUES (?1, '0') \
+                 ON CONFLICT(key) DO UPDATE SET value = '0'",
+                [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
+            )
+            .map_err(|error| self.sqlite(error))?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                [ACCOUNT_SETTINGS_PREVIEW_MACHINE],
             )
             .map_err(|error| self.sqlite(error))?;
         }
@@ -916,6 +927,87 @@ pub fn mode_before_state(lock: &DataLock) -> Result<Option<DaemonMode>, StateErr
         .find_map(|(_, value)| DaemonMode::parse(value.trim()))
         .unwrap_or(DaemonMode::Embedded);
     Ok(Some(mode))
+}
+
+/// Strictly read-only single-key lookup against `<data_dir>/wire/state.db`'s
+/// `settings` table (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX |
+/// SQLITE_OPEN_NOFOLLOW`), used by embedded mode to honor desktop preview
+/// opt-in/opt-out decisions written in daemon mode (Story S2).
+///
+/// Returns `Ok(None)` when `data_dir`, `wire/`, `wire/state.db`, the `settings`
+/// table, or `key` does not exist yet. Refuses symbolic links on `wire/` or
+/// `wire/state.db` fail-closed.
+pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String>, StateError> {
+    let path = data_dir.join(STATE_DB);
+    if let Some(wire_dir) = path.parent() {
+        match std::fs::symlink_metadata(wire_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(StateError::Io {
+                    path: wire_dir.to_path_buf(),
+                    error,
+                });
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(StateError::Io {
+                    path: wire_dir.to_path_buf(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "wire directory is a symbolic link or not a directory",
+                    ),
+                });
+            }
+            Ok(_) => {}
+        }
+    }
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StateError::Io { path, error }),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(StateError::Io {
+                path,
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "wire/state.db is a symbolic link or not a regular file",
+                ),
+            });
+        }
+        Ok(_) => {}
+    }
+    let dir = std::fs::canonicalize(data_dir).map_err(|error| StateError::Io {
+        path: data_dir.to_path_buf(),
+        error,
+    })?;
+    let db_path = dir.join(STATE_DB);
+    store::opened(STATE_DB);
+    let sqlite = |error| StateError::Sqlite {
+        path: db_path.clone(),
+        error,
+    };
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(sqlite)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite)?;
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite)?;
+    if table.is_none() {
+        return Ok(None);
+    }
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(sqlite)
 }
 
 /// `keys`' values in `<data_dir>/keeper.db`'s `settings` table, opened

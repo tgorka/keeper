@@ -206,28 +206,18 @@ fn this_device(dir: &Path) -> Option<String> {
     if let Some(id) = crate::account_move::bound_id(dir, &account) {
         return Some(id);
     }
-    keeper_core::org_account::settings_sync::read_keeper_db_readonly(
-        dir,
-        &[
-            "account.settings_preview_opt_in",
-            "account.settings_bound_device_id",
-        ],
-    )
-    .ok()
-    .and_then(|snap| {
-        let opted_in = snap
-            .settings
-            .get("account.settings_preview_opt_in")
-            .is_some_and(|v| v.trim() == "1");
-        if opted_in {
-            snap.settings
-                .get("account.settings_bound_device_id")
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        } else {
-            None
-        }
-    })
+    let opted_in = crate::account_move::preview_opt_in_decision(dir)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if opted_in {
+        crate::account_move::preview_bound_device_decision(dir)
+            .ok()
+            .flatten()
+    } else {
+        None
+    }
 }
 
 /// One drive as it was read: [`keeper_daemon::window::arrivals::ArrivalsDrive`], which
@@ -275,6 +265,38 @@ mod drives {
         Ok(read.collect())
     }
 
+    /// Subscribes `settings_owner` on the embedded personal domain ONLY when
+    /// Story S2 preview/opt-out control is NOT active, serialized under
+    /// `EMBEDDED_SUBSCRIBE_LOCK` against concurrent opt-out. When S2 preview
+    /// control is active (`"1"` or `"0"`), the S2 binder is the sole owner of
+    /// `settings_owner` subscriptions and arrivals never subscribes.
+    fn subscribe_if_legacy_embedded(dir: Option<&std::path::Path>, service: &keeper_hq_client::Hq) {
+        let Some(dir) = dir else {
+            return;
+        };
+        crate::account_ipc::with_embedded_subscribe_lock(|| {
+            if crate::account_move::preview_gate_active(dir) {
+                return;
+            }
+            let domain = service
+                .domains()
+                .borrow()
+                .domains
+                .iter()
+                .find(|entry| {
+                    entry.kind == keeper_accounts_api::DomainKind::Personal
+                        && entry.files_writes.is_some()
+                })
+                .map(|entry| entry.name.clone());
+            if let Some(link) = domain.and_then(|d| service.domain_link(&d)) {
+                let _ = link
+                    .source
+                    .replica
+                    .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor));
+            }
+        });
+    }
+
     fn asked(
         dir: Option<&std::path::Path>,
         ask: &ArrivalsAsk,
@@ -286,9 +308,9 @@ mod drives {
         }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
+        subscribe_if_legacy_embedded(dir, &service);
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        let allow_subscribe = dir.is_some_and(|d| !crate::account_move::preview_opted_out(d));
-        arrivals::read_with_subscribe(&service, open, ask, allow_subscribe)
+        arrivals::read_with_subscribe(&service, open, ask, false)
     }
 
     pub(super) fn say(
@@ -308,17 +330,9 @@ mod drives {
         }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
+        subscribe_if_legacy_embedded(Some(dir), &service);
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        let allow_subscribe = !crate::account_move::preview_opted_out(dir);
-        arrivals::say_with_subscribe(
-            &service,
-            open,
-            device,
-            drive,
-            transcribes,
-            now_ms,
-            allow_subscribe,
-        )
+        arrivals::say_with_subscribe(&service, open, device, drive, transcribes, now_ms, false)
     }
 }
 

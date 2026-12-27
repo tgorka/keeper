@@ -5248,6 +5248,7 @@ dependencies = [
 name = "keeper-paths"
 version = "0.14.4"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

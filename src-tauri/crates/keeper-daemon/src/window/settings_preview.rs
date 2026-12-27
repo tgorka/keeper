@@ -290,15 +290,7 @@ pub fn try_opt_in_bind(
         return Ok(OptInBindStatus::WaitingForGrant { domain });
     }
     let install_id = identity::device_id(data_dir).map_err(|error| error.to_string())?;
-    let existing_machine = device::devices(source.replica.as_ref(), &source.actor)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|row| row.client_id == source.client)
-        .and_then(|row| row.machine);
-    // Preserve an existing bound row's machine fingerprint so a differing
-    // cached fingerprint never triggers a spurious rewrite on an already-bound
-    // row; use the cached fingerprint when creating, adopting, or backfilling.
-    let machine = existing_machine.or_else(|| store.account_settings_preview_machine());
+    let machine = store.account_settings_preview_machine();
     let host_name = crate::daemon_hq::device_hosts(data_dir).name;
     let name = if host_name.trim().is_empty() {
         "keeper".to_owned()
@@ -314,7 +306,11 @@ pub fn try_opt_in_bind(
         machine,
     };
 
-    match moved::link(source.clone(), &this, now_ms).map_err(|error| error.to_string())? {
+    // Fingerprint preservation is decided inside `moved::link_preserving_machine`
+    // from the exact same `devices()` row snapshot used for the binding write.
+    match moved::link_preserving_machine(source.clone(), &this, now_ms)
+        .map_err(|error| error.to_string())?
+    {
         None => {
             if nudge_sync {
                 source.replica.sync_now();
@@ -587,23 +583,43 @@ pub async fn follow_opt_in(
         } else if !store.account_settings_preview_opted_in() {
             nudged = None;
             bound_ok = None;
-            // Ensure any personal domain that opened after opt-out (or across
-            // restart) releases its explicit `settings_owner` subscription.
+            // Ensure any personal domain that opened after opt-out (or whose
+            // replica still reports `settings_owner` granted) releases its
+            // explicit `settings_owner` subscription.
             let key = personal_domain(&hq).and_then(|d| {
                 hq.domain_link(&d)
                     .or_else(|| hq.domain_here(&d))
                     .map(|link| (d, link.source.actor, link.source.client))
             });
-            if key.is_some() && unsubscribed_when_off != key {
+            if let Some(cur_key) = key {
                 let hq_step = Arc::clone(&hq);
+                let already_done = unsubscribed_when_off.as_ref() == Some(&cur_key);
                 let result = tokio::task::spawn_blocking(move || {
                     let _held = guard;
+                    if already_done {
+                        let still_granted = personal_domain(&hq_step)
+                            .and_then(|d| {
+                                hq_step.domain_link(&d).or_else(|| hq_step.domain_here(&d))
+                            })
+                            .is_some_and(|link| {
+                                link.source
+                                    .replica
+                                    .granted(VALUES, "settings_owner")
+                                    .is_ok_and(|owners| {
+                                        owners.iter().any(|owner| owner == &link.source.actor)
+                                    })
+                            });
+                        if !still_granted {
+                            return Ok(());
+                        }
+                    }
                     unsubscribe_settings_owner(&hq_step)
                 })
                 .await;
                 match result {
-                    Ok(Ok(())) => unsubscribed_when_off = key,
+                    Ok(Ok(())) => unsubscribed_when_off = Some(cur_key),
                     Ok(Err(error)) => {
+                        unsubscribed_when_off = None;
                         tracing::warn!(
                             target: "keeper::daemon",
                             %error,
@@ -611,6 +627,7 @@ pub async fn follow_opt_in(
                         );
                     }
                     Err(join) => {
+                        unsubscribed_when_off = None;
                         tracing::warn!(
                             target: "keeper::daemon",
                             %join,

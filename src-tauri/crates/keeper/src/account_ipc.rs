@@ -1062,29 +1062,33 @@ fn watch_hq(app: &AppHandle) {
             return;
         };
         if let Ok(data_dir) = app.state::<AppState>().platform.data_dir() {
+            // Serialize boot opt-in/opt-out reconciliation against concurrent
+            // `account_settings_preview_opt_in` transitions so an opt-in call
+            // arriving right after launch can never be undone by a stale boot
+            // read of `"0"`.
+            let _sync_gate = RUNTIME.gate.lock().await;
+            let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
             let dir_boot = data_dir.clone();
             let hq_boot = Arc::clone(&hq);
             let opt_in_state = tokio::task::spawn_blocking(move || {
                 if !crate::ipc::state::may_work_now(&dir_boot) {
                     return None;
                 }
-                settings_sync::read_keeper_db_readonly(&dir_boot, &[PREVIEW_OPT_IN_KEY])
+                let decision = crate::account_move::preview_opt_in_decision(&dir_boot)
                     .ok()
-                    .and_then(|snap| snap.settings.get(PREVIEW_OPT_IN_KEY).cloned())
+                    .flatten();
+                if decision.as_deref().map(str::trim) == Some("0") {
+                    with_embedded_subscribe_lock(|| {
+                        let _ = embedded_unsubscribe_settings_owner(&hq_boot);
+                    });
+                }
+                decision
             })
             .await
             .ok()
             .flatten();
-            match opt_in_state.as_deref().map(str::trim) {
-                Some("1") => ensure_embedded_opt_in_follower(data_dir),
-                Some("0") => {
-                    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = embedded_unsubscribe_settings_owner(&hq_boot);
-                    })
-                    .await;
-                }
-                _ => {}
+            if opt_in_state.as_deref().map(str::trim) == Some("1") {
+                ensure_embedded_opt_in_follower(data_dir);
             }
         }
         let changes = hq.changes();
@@ -1097,6 +1101,9 @@ fn watch_hq(app: &AppHandle) {
                 let Some((data_dir, account_id)) = signed_in_account(&app) else {
                     return;
                 };
+                // Serialize legacy watcher decisions against embedded preview
+                // opt-in/opt-out transitions under `RUNTIME.gate`.
+                let sync_gate = RUNTIME.gate.lock().await;
                 let hq_unsub = Arc::clone(&hq);
                 let dir_unsub = data_dir.clone();
                 let opted_out = tokio::task::spawn_blocking(move || {
@@ -1110,7 +1117,9 @@ fn watch_hq(app: &AppHandle) {
                 if opted_out {
                     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = embedded_unsubscribe_settings_owner(&hq_unsub);
+                        with_embedded_subscribe_lock(|| {
+                            let _ = embedded_unsubscribe_settings_owner(&hq_unsub);
+                        });
                     })
                     .await;
                     return;
@@ -1120,6 +1129,7 @@ fn watch_hq(app: &AppHandle) {
                 })
                 .await
                 .unwrap_or(false);
+                drop(sync_gate);
                 if !ready {
                     return;
                 }
@@ -3160,6 +3170,98 @@ const PREVIEW_BOUND_DEVICE_KEY: &str = "account.settings_bound_device_id";
 static EMBEDDED_OPT_IN_GATE: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Synchronous mutex serializing embedded `settings_owner` subscribe decisions
+/// (`account_move::seed_work_ready`, embedded `transcribe_arrivals`) against
+/// embedded opt-out (`persist "0"` + `unsubscribe`), eliminating B3 races.
+static EMBEDDED_SUBSCRIBE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn with_embedded_subscribe_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = lock(&EMBEDDED_SUBSCRIBE_LOCK);
+    f()
+}
+
+/// Persists the embedded/mobile Story S2 preview opt-in/opt-out decision.
+///
+/// On desktop (`macos`/`linux`), writes `wire/state.db` FIRST (authoritative
+/// cross-mode store shared with `keeperd`) and mirrors to `keeper.db` so
+/// switching between embedded and daemon modes preserves both opt-in (`"1"`)
+/// and explicit opt-out (`"0"`).
+fn persist_embedded_preview_opt_in(
+    data_dir: &Path,
+    enabled: bool,
+    machine: Option<&str>,
+) -> Result<(), IpcError> {
+    let flag = if enabled { "1" } else { "0" };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        // `wire/state.db` is the authoritative cross-mode decision store on
+        // desktop (checked first by both daemon and embedded modes). Mirror to
+        // `keeper.db` best-effort so a secondary mirror error never leaves
+        // `wire/state.db` committed while telling the caller opt-in failed.
+        crate::wire::persist_preview_opt_in(data_dir, enabled, machine).map_err(refusal)?;
+        if let Err(error) = registry::set_setting(data_dir, PREVIEW_OPT_IN_KEY, flag) {
+            tracing::warn!(
+                %error,
+                "settings preview: could not mirror opt-in decision into keeper.db"
+            );
+        }
+        if enabled {
+            if let Some(fp) = machine {
+                if let Err(error) = registry::set_setting(data_dir, PREVIEW_MACHINE_KEY, fp) {
+                    tracing::warn!(
+                        %error,
+                        "settings preview: could not mirror machine fingerprint into keeper.db"
+                    );
+                }
+            }
+        } else {
+            let _ = registry::delete_setting(data_dir, PREVIEW_MACHINE_KEY);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        registry::set_setting(data_dir, PREVIEW_OPT_IN_KEY, flag).map_err(to_ipc_error)?;
+        if enabled {
+            if let Some(fp) = machine {
+                registry::set_setting(data_dir, PREVIEW_MACHINE_KEY, fp).map_err(to_ipc_error)?;
+            }
+        } else {
+            let _ = registry::delete_setting(data_dir, PREVIEW_MACHINE_KEY);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn persist_embedded_preview_opt_in_for_test(
+    data_dir: &Path,
+    enabled: bool,
+    machine: Option<&str>,
+) -> Result<(), IpcError> {
+    persist_embedded_preview_opt_in(data_dir, enabled, machine)
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_runtime_gate_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+    RUNTIME.gate.lock().await
+}
+
+#[cfg(test)]
+pub(crate) async fn embedded_opt_in_serialized_for_test(
+    data_dir: PathBuf,
+    enabled: bool,
+) -> Result<(), IpcError> {
+    let _sync_gate = RUNTIME.gate.lock().await;
+    let _opt_gate = EMBEDDED_OPT_IN_GATE.lock().await;
+    tokio::task::spawn_blocking(move || {
+        with_embedded_subscribe_lock(|| persist_embedded_preview_opt_in(&data_dir, enabled, None))
+    })
+    .await
+    .map_err(|error| refusal(error.to_string()))?
+}
+
 /// Cancellation handle `(generation, quit_tx)` for the single deduplicated
 /// embedded/mobile S2 opt-in follower (binds `settings_devices` only; writes
 /// ZERO `settings_values`).
@@ -3252,15 +3354,10 @@ fn try_embedded_opt_in_bind(
     if !crate::ipc::state::may_work_now(data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
     }
-    let snap = settings_sync::read_keeper_db_readonly(
-        data_dir,
-        &[PREVIEW_OPT_IN_KEY, PREVIEW_MACHINE_KEY],
-    )
-    .map_err(to_ipc_error)?;
-    let opted_in = snap
-        .settings
-        .get(PREVIEW_OPT_IN_KEY)
-        .is_some_and(|v| v.trim() == "1");
+    let opted_in = crate::account_move::preview_opt_in_decision(data_dir)
+        .map_err(refusal)?
+        .as_deref()
+        == Some("1");
     if !opted_in {
         return Ok(keeper_settings::live_preview::OptInBindStatus::NotOptedIn);
     }
@@ -3282,10 +3379,12 @@ fn try_embedded_opt_in_bind(
     };
     let _ = keeper_settings::identity::read_device_id_nofollow(data_dir)
         .map_err(|error| refusal(error.to_string()))?;
-    link.source
-        .replica
-        .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
-        .map_err(|error| refusal(error.to_string()))?;
+    with_embedded_subscribe_lock(|| {
+        link.source
+            .replica
+            .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
+    })
+    .map_err(|error| refusal(error.to_string()))?;
     let granted = link
         .source
         .replica
@@ -3313,17 +3412,19 @@ fn try_embedded_opt_in_bind(
     } else {
         name
     };
-    let existing_machine =
-        keeper_settings::device::devices(link.source.replica.as_ref(), &link.source.actor)
-            .map_err(|error| refusal(error.to_string()))?
-            .into_iter()
-            .find(|row| row.client_id == link.source.client)
-            .and_then(|row| row.machine);
-    let cached_machine = snap
-        .settings
-        .get(PREVIEW_MACHINE_KEY)
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty());
+    let cached_machine = {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let from_wire = crate::wire::preview_machine_raw(data_dir).map_err(refusal)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let from_wire: Option<String> = None;
+        match from_wire {
+            Some(fp) => Some(fp),
+            None => settings_sync::read_setting_readonly(data_dir, PREVIEW_MACHINE_KEY)
+                .map_err(to_ipc_error)?
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+        }
+    };
     let live_machine = explicit_machine.map(str::to_owned).or(cached_machine);
     let this = keeper_settings::device::ThisDevice {
         device_id: install_id,
@@ -3331,9 +3432,11 @@ fn try_embedded_opt_in_bind(
         class: device_class().as_str().to_owned(),
         platform: std::env::consts::OS.to_owned(),
         version: KEEPER_VERSION.to_owned(),
-        machine: existing_machine.or(live_machine),
+        machine: live_machine,
     };
-    match keeper_settings::moved::link(link.source.clone(), &this, now_ms())
+    // Fingerprint preservation is decided inside `link_preserving_machine` from
+    // the exact same `devices()` row snapshot used for the binding write (B6).
+    match keeper_settings::moved::link_preserving_machine(link.source.clone(), &this, now_ms())
         .map_err(|error| refusal(error.to_string()))?
     {
         None => {
@@ -3343,6 +3446,15 @@ fn try_embedded_opt_in_bind(
             Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { domain })
         }
         Some((_, bound)) => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Err(error) =
+                crate::wire::persist_preview_bound_device(data_dir, &bound.device_id)
+            {
+                tracing::warn!(
+                    %error,
+                    "settings preview: bound device id could not be cached in wire/state.db"
+                );
+            }
             if let Err(error) =
                 registry::set_setting(data_dir, PREVIEW_BOUND_DEVICE_KEY, &bound.device_id)
             {
@@ -3429,12 +3541,10 @@ fn ensure_embedded_opt_in_follower(data_dir: PathBuf) {
                     if !crate::ipc::state::may_work_now(&dir_step) {
                         return Ok(None);
                     }
-                    let opted_in =
-                        settings_sync::read_keeper_db_readonly(&dir_step, &[PREVIEW_OPT_IN_KEY])
-                            .map_err(to_ipc_error)?
-                            .settings
-                            .get(PREVIEW_OPT_IN_KEY)
-                            .is_some_and(|v| v.trim() == "1");
+                    let opted_in = crate::account_move::preview_opt_in_decision(&dir_step)
+                        .map_err(refusal)?
+                        .as_deref()
+                        == Some("1");
                     if !opted_in {
                         return Ok(Some(
                             keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
@@ -3555,24 +3665,36 @@ pub async fn account_settings_preview_opt_in(
         .await;
     }
 
+    // Ensure embedded `wire/state.db` has settled before persisting cross-mode
+    // preview state so early calls right after launch never contend with our
+    // own startup `open_state` lock.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
+
+    // B1: serialize embedded preview transitions against legacy `sync()` /
+    // `converge()` / `account_move::{records, step, seed_work_ready}` via
+    // `RUNTIME.gate`, then acquire `EMBEDDED_OPT_IN_GATE` (fixed lock order).
+    let _sync_gate = RUNTIME.gate.lock().await;
     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
     if !enabled {
-        stop_embedded_opt_in_follower();
         let dir_off = data_dir.clone();
         return tokio::task::spawn_blocking(move || {
             if !crate::ipc::state::may_work_now(&dir_off) {
                 return Err(refusal(crate::ipc::state::locked_sentence()));
             }
-            registry::set_setting(&dir_off, PREVIEW_OPT_IN_KEY, "0").map_err(to_ipc_error)?;
-            let _ = registry::delete_setting(&dir_off, PREVIEW_MACHINE_KEY);
-            if let Some(hq) = crate::hq_ipc::service() {
-                embedded_unsubscribe_settings_owner(&hq)?;
-            }
-            let bound_device_id =
-                settings_sync::read_keeper_db_readonly(&dir_off, &[PREVIEW_BOUND_DEVICE_KEY])
-                    .ok()
-                    .and_then(|snap| snap.settings.get(PREVIEW_BOUND_DEVICE_KEY).cloned())
-                    .filter(|v| !v.trim().is_empty());
+            with_embedded_subscribe_lock(|| {
+                // Persist explicit opt-out FIRST; only stop the follower and
+                // unsubscribe after durable persistence succeeds.
+                persist_embedded_preview_opt_in(&dir_off, false, None)?;
+                stop_embedded_opt_in_follower();
+                if let Some(hq) = crate::hq_ipc::service() {
+                    embedded_unsubscribe_settings_owner(&hq)?;
+                }
+                Ok::<(), IpcError>(())
+            })?;
+            let bound_device_id = crate::account_move::preview_bound_device_decision(&dir_off)
+                .ok()
+                .flatten();
             Ok(keeper_settings::live_preview::OptInAnswer {
                 opted_in: false,
                 bound_device_id,
@@ -3583,28 +3705,38 @@ pub async fn account_settings_preview_opt_in(
         .map_err(|error| refusal(format!("account settings preview opt-out failed: {error}")))?;
     }
 
-    let dir_on = data_dir.clone();
-    let machine_on = machine.clone();
-    let answer = tokio::task::spawn_blocking(move || {
-        if !crate::ipc::state::may_work_now(&dir_on) {
+    let dir_persist = data_dir.clone();
+    let machine_persist = machine.clone();
+    tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&dir_persist) {
             return Err(refusal(crate::ipc::state::locked_sentence()));
         }
         // Validate identity path (atomic O_NOFOLLOW) before persisting opt-in.
-        let _ = keeper_settings::identity::read_device_id_nofollow(&dir_on)
+        let _ = keeper_settings::identity::read_device_id_nofollow(&dir_persist)
             .map_err(|error| refusal(error.to_string()))?;
-        registry::set_setting(&dir_on, PREVIEW_OPT_IN_KEY, "1").map_err(to_ipc_error)?;
-        if let Some(fp) = machine_on.as_deref() {
-            registry::set_setting(&dir_on, PREVIEW_MACHINE_KEY, fp).map_err(to_ipc_error)?;
-        }
-        let status = try_embedded_opt_in_bind(&dir_on, machine_on.as_deref(), true)?;
+        with_embedded_subscribe_lock(|| {
+            persist_embedded_preview_opt_in(&dir_persist, true, machine_persist.as_deref())
+        })
+    })
+    .await
+    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))??;
+
+    // Start the follower IMMEDIATELY after durable opt-in persistence succeeds
+    // (before any transient bind error can return), while `_guard` keeps it
+    // serialized behind the immediate bind attempt below.
+    ensure_embedded_opt_in_follower(data_dir.clone());
+
+    let dir_bind = data_dir.clone();
+    let machine_bind = machine.clone();
+    tokio::task::spawn_blocking(move || {
+        let status = try_embedded_opt_in_bind(&dir_bind, machine_bind.as_deref(), true)?;
         let bound_device_id = match &status {
             keeper_settings::live_preview::OptInBindStatus::Bound { device_id, .. } => {
                 Some(device_id.clone())
             }
-            _ => settings_sync::read_keeper_db_readonly(&dir_on, &[PREVIEW_BOUND_DEVICE_KEY])
+            _ => crate::account_move::preview_bound_device_decision(&dir_bind)
                 .ok()
-                .and_then(|snap| snap.settings.get(PREVIEW_BOUND_DEVICE_KEY).cloned())
-                .filter(|v| !v.trim().is_empty()),
+                .flatten(),
         };
         Ok(keeper_settings::live_preview::OptInAnswer {
             opted_in: true,
@@ -3613,9 +3745,7 @@ pub async fn account_settings_preview_opt_in(
         })
     })
     .await
-    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))??;
-    ensure_embedded_opt_in_follower(data_dir);
-    Ok(answer)
+    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))?
 }
 
 /// Live in-process account settings preview (Story S2).
@@ -3689,13 +3819,17 @@ pub async fn account_settings_preview(
                 .map_err(to_ipc_error)?;
 
             let mut keeper_settings = db_snap.settings;
-            let embedded_opted_in = keeper_settings
-                .remove(PREVIEW_OPT_IN_KEY)
-                .is_some_and(|v| v.trim() == "1");
-            let embedded_cached_bound_id = keeper_settings
-                .remove(PREVIEW_BOUND_DEVICE_KEY)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty());
+            let _ = keeper_settings.remove(PREVIEW_OPT_IN_KEY);
+            let _ = keeper_settings.remove(PREVIEW_BOUND_DEVICE_KEY);
+            // Canonical cross-mode opt-in & cached bound ID (reads
+            // `wire/state.db` first on desktop so `daemon -> embedded` reports
+            // the durable decision truthfully).
+            let embedded_opted_in = crate::account_move::preview_opt_in_decision(&data_dir)
+                .map_err(refusal)?
+                .as_deref()
+                == Some("1");
+            let embedded_cached_bound_id =
+                crate::account_move::preview_bound_device_decision(&data_dir).map_err(refusal)?;
 
             let moved = moved_key
                 .as_deref()

@@ -108,6 +108,103 @@ pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
     STATE.get().cloned()
 }
 
+fn state_for(data_dir: &Path) -> Option<Arc<keeper_daemon::state::StateStore>> {
+    let store = state()?;
+    if store.data_dir() == data_dir {
+        return Some(store);
+    }
+    match (
+        std::fs::canonicalize(store.data_dir()),
+        std::fs::canonicalize(data_dir),
+    ) {
+        (Ok(a), Ok(b)) if a == b => Some(store),
+        _ => None,
+    }
+}
+
+/// Strictly read-only lookup of the desktop installation's Story S2 preview
+/// opt-in decision (`"1"` = opted in, `"0"` = opted out, `None` = unset) from
+/// `wire/state.db` (open embedded `StateStore` if available for `data_dir`,
+/// else read-only SQLite open).
+pub(crate) fn preview_opt_in_raw(data_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(store) = state_for(data_dir) {
+        return Ok(store.account_settings_preview_opt_in_raw());
+    }
+    keeper_daemon::state::read_setting_readonly(
+        data_dir,
+        keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Strictly read-only lookup of a cached Story S2 machine fingerprint from
+/// `wire/state.db`.
+pub(crate) fn preview_machine_raw(data_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(store) = state_for(data_dir) {
+        return Ok(store.account_settings_preview_machine());
+    }
+    keeper_daemon::state::read_setting_readonly(
+        data_dir,
+        keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Strictly read-only lookup of a cached Story S2 bound device ID from
+/// `wire/state.db`.
+pub(crate) fn preview_bound_device_raw(data_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(store) = state_for(data_dir) {
+        return Ok(store.account_settings_bound_device_id());
+    }
+    keeper_daemon::state::read_setting_readonly(
+        data_dir,
+        keeper_daemon::state::ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Persists the desktop installation's Story S2 opt-in/opt-out decision into
+/// `wire/state.db` (using the open embedded `StateStore` when it belongs to
+/// `data_dir`, or a short-lived `DataLock` when invoked before `wire::start`
+/// or in isolated tests) so switching between embedded and daemon modes
+/// preserves the exact decision.
+pub(crate) fn persist_preview_opt_in(
+    data_dir: &Path,
+    enabled: bool,
+    machine: Option<&str>,
+) -> Result<(), String> {
+    if let Some(store) = state_for(data_dir) {
+        return store
+            .set_account_settings_preview_opt_in(enabled, machine)
+            .map_err(|error| error.to_string());
+    }
+    let lock = DataLock::acquire(data_dir, "keeper (settings preview)")
+        .map_err(|error| format!("could not lock wire/state.db: {error}"))?;
+    let store = keeper_daemon::state::StateStore::open(&lock).map_err(|error| error.to_string())?;
+    store
+        .set_account_settings_preview_opt_in(enabled, machine)
+        .map_err(|error| error.to_string())
+}
+
+/// Persists the bound `settings_devices.device_id` into `wire/state.db` on
+/// desktop so embedded and daemon modes see the same cached binding.
+pub(crate) fn persist_preview_bound_device(data_dir: &Path, device_id: &str) -> Result<(), String> {
+    if let Some(store) = state_for(data_dir) {
+        return store
+            .set_account_settings_bound_device_id(device_id)
+            .map_err(|error| error.to_string());
+    }
+    let lock = DataLock::acquire(data_dir, "keeper (settings preview)")
+        .map_err(|error| format!("could not lock wire/state.db: {error}"))?;
+    let store = keeper_daemon::state::StateStore::open(&lock).map_err(|error| error.to_string())?;
+    store
+        .set_account_settings_bound_device_id(device_id)
+        .map_err(|error| error.to_string())
+}
+
 /// `wire/state.db`, once its opening has settled: at once when [`STATE`] is
 /// already open, else after waiting up to `wait` for [`open_state`] or
 /// [`serves_nothing`] to finish. `None` when no store opened or `wait`
@@ -131,6 +228,32 @@ pub(crate) async fn open_state(lock: Arc<DataLock>) {
         // Story E05 S2 (D-3): the embedded app holds the store too, so the
         // agents server's settings it stores in `keeper.db` reach it.
         mirror_agent_settings(&store, lock.data_dir(), None);
+        // Story S2: if `wire/state.db` has no preview opt-in decision yet but
+        // `keeper.db` already recorded one, mirror it once into `wire/state.db`
+        // so both desktop execution modes share one durable decision.
+        if store.account_settings_preview_opt_in_raw().is_none() {
+            if let Ok(Some(raw)) = keeper_core::org_account::settings_sync::read_setting_readonly(
+                lock.data_dir(),
+                keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+            ) {
+                match raw.trim() {
+                    "1" => {
+                        let machine =
+                            keeper_core::org_account::settings_sync::read_setting_readonly(
+                                lock.data_dir(),
+                                keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                            )
+                            .ok()
+                            .flatten();
+                        let _ = store.set_account_settings_preview_opt_in(true, machine.as_deref());
+                    }
+                    "0" => {
+                        let _ = store.set_account_settings_preview_opt_in(false, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok::<_, keeper_daemon::state::StateError>(store)
     })
     .await;

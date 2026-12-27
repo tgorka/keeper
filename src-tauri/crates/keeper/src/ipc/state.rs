@@ -548,6 +548,11 @@ mod os_secrets {
         get(key)
     }
 
+    /// Non-mutating read for read-only previews.
+    pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
+        get_in_place(key)
+    }
+
     pub fn set(key: &str, value: &str) -> Result<(), String> {
         entry(key)?
             .set_password(value)
@@ -602,6 +607,16 @@ mod os_secrets {
         match test_store() {
             Some(store) => store.get(key).map_err(|error| error.to_string()),
             None => linux_secrets::get_in_place(key),
+        }
+    }
+
+    /// Strictly non-mutating, non-prompting read for read-only previews
+    /// (Story S2): never moves a legacy keyutils copy into Secret Service and
+    /// never deletes anything.
+    pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get_quiet(key),
         }
     }
 
@@ -822,6 +837,17 @@ impl Platform for DesktopPlatform {
         } else {
             os_secrets::get_in_place(key).map_err(worded)
         }
+    }
+
+    /// Non-mutating keychain read for Story S2 live preview: returns any
+    /// already-cached value, otherwise calls `os_secrets::get_quiet` (which on
+    /// Linux reads Secret Service / keyutils in-place with ZERO migration,
+    /// ZERO deletion, and ZERO unlock prompt).
+    fn keychain_get_readonly(&self, key: &str) -> Result<Option<String>, CoreError> {
+        if let Some(cached) = KEYCHAIN_CACHE.peek(key) {
+            return Ok(cached);
+        }
+        os_secrets::get_quiet(key).map_err(|error| PlatformError::Keychain(error).into())
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {

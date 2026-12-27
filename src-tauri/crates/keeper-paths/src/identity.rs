@@ -16,9 +16,12 @@
 //! [`LEGACY_RECOVERED`] name: when the file is empty and that name holds an
 //! id, the id is adopted, and the name is removed once the file holds it.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::fs;
+use std::io;
 use std::path::Path;
+
+/// Maximum byte size accepted when reading a device identity file.
+const MAX_IDENTITY_BYTES: usize = 4096;
 
 /// File name inside the app's data directory holding this install's device id.
 pub const DEVICE_ID_FILE: &str = "settings-device-id";
@@ -42,27 +45,263 @@ enum Found {
     Holds(String),
 }
 
-fn found(path: &Path) -> io::Result<Found> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            let id = text.trim();
-            Ok(if id.is_empty() {
-                Found::Empty
-            } else {
-                Found::Holds(id.to_owned())
-            })
+#[cfg(unix)]
+mod unix_io {
+    use std::fs::File;
+    use std::io::{self, ErrorKind, Read as _, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    use super::{Found, MAX_IDENTITY_BYTES};
+
+    pub(super) fn open_dir(dir: &Path) -> io::Result<Option<OwnedFd>> {
+        match fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Found::Absent),
-        Err(error) => Err(error),
     }
+
+    fn split(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidInput, "path must end with a file name")
+        })?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        Ok((parent, name))
+    }
+
+    fn ensure_regular(fd: &OwnedFd) -> io::Result<()> {
+        let st = fs::fstat(fd)?;
+        if !matches!(FileType::from_raw_mode(st.st_mode), FileType::RegularFile) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn found_in(dir_fd: Option<&OwnedFd>, path: &Path) -> io::Result<Found> {
+        let (parent, name) = split(path)?;
+        let opened_parent;
+        let folder = match dir_fd {
+            Some(fd) => fd,
+            None => match open_dir(parent)? {
+                Some(fd) => {
+                    opened_parent = fd;
+                    &opened_parent
+                }
+                None => return Ok(Found::Absent),
+            },
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match fs::openat(folder, name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(Found::Absent),
+            Err(Errno::LOOP) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure_regular(&fd)?;
+        let file = File::from(fd);
+        let limit = u64::try_from(MAX_IDENTITY_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > MAX_IDENTITY_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("identity file exceeds maximum size of {MAX_IDENTITY_BYTES} bytes"),
+            ));
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+        let id = text.trim();
+        Ok(if id.is_empty() {
+            Found::Empty
+        } else {
+            Found::Holds(id.to_owned())
+        })
+    }
+
+    pub(super) fn lock_in(dir_fd: Option<&OwnedFd>, path: &Path) -> io::Result<File> {
+        let (parent, name) = split(path)?;
+        let opened_parent;
+        let folder = match dir_fd {
+            Some(fd) => fd,
+            None => {
+                opened_parent = open_dir(parent)?.ok_or_else(|| {
+                    io::Error::new(ErrorKind::NotFound, "data directory does not exist")
+                })?;
+                &opened_parent
+            }
+        };
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match fs::openat(folder, name, flags, Mode::from_raw_mode(0o600)) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link for identity lock",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure_regular(&fd)?;
+        let file = File::from(fd);
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub(super) fn write_synced_in(
+        dir_fd: Option<&OwnedFd>,
+        path: &Path,
+        id: &str,
+    ) -> io::Result<()> {
+        let (parent, name) = split(path)?;
+        let opened_parent;
+        let folder = match dir_fd {
+            Some(fd) => fd,
+            None => {
+                opened_parent = open_dir(parent)?.ok_or_else(|| {
+                    io::Error::new(ErrorKind::NotFound, "data directory does not exist")
+                })?;
+                &opened_parent
+            }
+        };
+        let flags = OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::TRUNC
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let fd = match fs::openat(folder, name, flags, Mode::from_raw_mode(0o600)) {
+            Ok(fd) => fd,
+            Err(Errno::LOOP) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link for identity temporary file",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure_regular(&fd)?;
+        let mut file = File::from(fd);
+        file.write_all(id.as_bytes())?;
+        file.sync_all()
+    }
+
+    pub(super) fn rename_in(dir_fd: Option<&OwnedFd>, from: &Path, to: &Path) -> io::Result<()> {
+        let (from_parent, from_name) = split(from)?;
+        let (_, to_name) = split(to)?;
+        let opened_parent;
+        let folder = match dir_fd {
+            Some(fd) => fd,
+            None => {
+                opened_parent = open_dir(from_parent)?.ok_or_else(|| {
+                    io::Error::new(ErrorKind::NotFound, "data directory does not exist")
+                })?;
+                &opened_parent
+            }
+        };
+        fs::renameat(folder, from_name, folder, to_name).map_err(io::Error::from)
+    }
+
+    pub(super) fn remove_in(dir_fd: Option<&OwnedFd>, path: &Path) -> io::Result<()> {
+        let (parent, name) = split(path)?;
+        let opened_parent;
+        let folder = match dir_fd {
+            Some(fd) => fd,
+            None => match open_dir(parent)? {
+                Some(fd) => {
+                    opened_parent = fd;
+                    &opened_parent
+                }
+                None => return Err(io::Error::from(ErrorKind::NotFound)),
+            },
+        };
+        fs::unlinkat(folder, name, AtFlags::empty()).map_err(io::Error::from)
+    }
+
+    pub(super) fn sync_dir_in(dir_fd: Option<&OwnedFd>, dir: &Path) -> io::Result<()> {
+        match dir_fd {
+            Some(fd) => File::from(fd.try_clone()?).sync_all(),
+            None => File::open(dir)?.sync_all(),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn found(path: &Path) -> io::Result<Found> {
+    use std::io::Read as _;
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Found::Absent),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing symbolic link or non-regular file",
+        ));
+    }
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    let limit = u64::try_from(MAX_IDENTITY_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > MAX_IDENTITY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("identity file exceeds maximum size of {MAX_IDENTITY_BYTES} bytes"),
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let id = text.trim();
+    Ok(if id.is_empty() {
+        Found::Empty
+    } else {
+        Found::Holds(id.to_owned())
+    })
+}
+
+#[cfg(unix)]
+fn found(path: &Path) -> io::Result<Found> {
+    unix_io::found_in(None, path)
 }
 
 /// The device id `data_dir`'s identity file holds, or `None` when the file is
 /// absent or empty (an empty file is what a crashed older build left).
 ///
+/// Opens without following symbolic links (`O_NOFOLLOW` + `fstat` regular-file
+/// verification on Unix) and never creates files on disk.
+///
 /// # Errors
 ///
-/// The file exists and cannot be read.
+/// The file is a symbolic link (live or dangling), is not a regular file,
+/// exceeds the identity size bound, or cannot be read.
 pub fn read_device_id(data_dir: &Path) -> io::Result<Option<String>> {
     Ok(match found(&data_dir.join(DEVICE_ID_FILE))? {
         Found::Holds(id) => Some(id),
@@ -85,12 +324,31 @@ pub struct Claimed {
 /// `candidate` when it has none. The id is `candidate` only when this call put
 /// it there; otherwise the id the file already held.
 ///
+/// Every file open during the claim refuses symbolic links and non-regular
+/// files atomically against a pinned descriptor of `data_dir` on Unix.
+///
 /// # Errors
 ///
 /// `candidate` is blank or has surrounding whitespace, or `data_dir`, the
-/// lock or the file cannot be read or written before the id is placed.
+/// lock, temporary file, recovery sidecar, or identity file is a symbolic link
+/// / non-regular file or cannot be read or written before the id is placed.
 pub fn claim_device_id(data_dir: &Path, candidate: &str) -> io::Result<Claimed> {
-    claim(&Std, data_dir, candidate)
+    if candidate.is_empty() || candidate.trim() != candidate {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a device id is a non-blank token",
+        ));
+    }
+    fs::create_dir_all(data_dir)?;
+    #[cfg(unix)]
+    let std = {
+        let dir_fd = unix_io::open_dir(data_dir)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "data directory disappeared"))?;
+        Std { dir: Some(dir_fd) }
+    };
+    #[cfg(not(unix))]
+    let std = Std;
+    claim(&std, data_dir, candidate)
 }
 
 /// The file operations a claim makes, a seam for tests. It has no `link`:
@@ -107,11 +365,55 @@ trait Disk {
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
 }
 
+#[cfg(unix)]
+#[derive(Default)]
+struct Std {
+    dir: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
 struct Std;
 
+#[cfg(unix)]
 impl Disk for Std {
     fn lock(&self, path: &Path) -> io::Result<fs::File> {
-        let file = OpenOptions::new()
+        unix_io::lock_in(self.dir.as_ref(), path)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Found> {
+        unix_io::found_in(self.dir.as_ref(), path)
+    }
+
+    fn write_synced(&self, path: &Path, id: &str) -> io::Result<()> {
+        unix_io::write_synced_in(self.dir.as_ref(), path, id)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        unix_io::rename_in(self.dir.as_ref(), from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        unix_io::remove_in(self.dir.as_ref(), path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        unix_io::sync_dir_in(self.dir.as_ref(), dir)
+    }
+}
+
+#[cfg(not(unix))]
+impl Disk for Std {
+    fn lock(&self, path: &Path) -> io::Result<fs::File> {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing symbolic link for identity lock",
+                ));
+            }
+        }
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -126,7 +428,16 @@ impl Disk for Std {
     }
 
     fn write_synced(&self, path: &Path, id: &str) -> io::Result<()> {
-        let mut file = OpenOptions::new()
+        use std::io::Write as _;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing symbolic link for identity temporary file",
+                ));
+            }
+        }
+        let mut file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
@@ -143,12 +454,6 @@ impl Disk for Std {
         fs::remove_file(path)
     }
 
-    #[cfg(unix)]
-    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        fs::File::open(dir)?.sync_all()
-    }
-
-    #[cfg(not(unix))]
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
     }
@@ -231,31 +536,31 @@ mod tests {
     impl Disk for Recording {
         fn lock(&self, path: &Path) -> io::Result<fs::File> {
             self.note("lock", path);
-            Std.lock(path)
+            Std::default().lock(path)
         }
         fn read(&self, path: &Path) -> io::Result<Found> {
             self.note("read", path);
-            Std.read(path)
+            Std::default().read(path)
         }
         fn write_synced(&self, path: &Path, id: &str) -> io::Result<()> {
             self.note("write+sync", path);
-            Std.write_synced(path, id)
+            Std::default().write_synced(path, id)
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             self.note("rename", from);
             self.note("  to", to);
-            Std.rename(from, to)
+            Std::default().rename(from, to)
         }
         fn remove(&self, path: &Path) -> io::Result<()> {
             self.note("remove", path);
-            Std.remove(path)
+            Std::default().remove(path)
         }
         fn sync_dir(&self, dir: &Path) -> io::Result<()> {
             self.ops.borrow_mut().push("sync dir".into());
             if self.fail_dir_sync {
                 return Err(io::Error::other("injected"));
             }
-            Std.sync_dir(dir)
+            Std::default().sync_dir(dir)
         }
     }
 
@@ -369,5 +674,65 @@ mod tests {
             assert!(claim_device_id(dir.path(), blank).is_err(), "{blank:?}");
         }
         assert_eq!(entries(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claim_and_read_refuse_symlinks_and_directories_atomically() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("outside-secret");
+        fs::write(&target, "OUTSIDE-SECRET").expect("write target");
+
+        // 1. Live symlink on settings-device-id.
+        let dir = tempfile::tempdir().expect("live");
+        symlink(&target, dir.path().join(DEVICE_ID_FILE)).expect("symlink");
+        assert!(read_device_id(dir.path()).is_err());
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
+        assert_eq!(
+            fs::read_to_string(&target).expect("untouched"),
+            "OUTSIDE-SECRET"
+        );
+
+        // 2. Dangling symlink on settings-device-id.
+        let dir = tempfile::tempdir().expect("dangling");
+        symlink(
+            outside.path().join("missing"),
+            dir.path().join(DEVICE_ID_FILE),
+        )
+        .expect("dangling");
+        assert!(read_device_id(dir.path()).is_err());
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
+
+        // 3. Symlink on lock file.
+        let dir = tempfile::tempdir().expect("lock-link");
+        symlink(&target, dir.path().join(LOCK_FILE)).expect("lock symlink");
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
+        assert_eq!(
+            fs::read_to_string(&target).expect("untouched"),
+            "OUTSIDE-SECRET"
+        );
+
+        // 4. Symlink on temporary file.
+        let dir = tempfile::tempdir().expect("tmp-link");
+        symlink(&target, dir.path().join(TEMPORARY)).expect("tmp symlink");
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
+        assert_eq!(
+            fs::read_to_string(&target).expect("untouched"),
+            "OUTSIDE-SECRET"
+        );
+
+        // 5. Symlink on legacy recovered file beside empty identity file.
+        let dir = tempfile::tempdir().expect("recovered-link");
+        fs::write(dir.path().join(DEVICE_ID_FILE), b"").expect("empty id");
+        symlink(&target, dir.path().join(LEGACY_RECOVERED)).expect("recovered symlink");
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
+
+        // 6. Directory at settings-device-id.
+        let dir = tempfile::tempdir().expect("dir-at-id");
+        fs::create_dir(dir.path().join(DEVICE_ID_FILE)).expect("mkdir");
+        assert!(read_device_id(dir.path()).is_err());
+        assert!(claim_device_id(dir.path(), "01NEW").is_err());
     }
 }

@@ -1243,20 +1243,16 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         }
         "arrivals_read" => {
             let ask: arrivals::ArrivalsAsk = read_args(args)?;
-            let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
-                let allow_subscribe = store.account_settings_preview_opted_in();
-                arrivals::read_with_subscribe(
-                    &hq,
-                    |domain| read_here(&hq, domain),
-                    &ask,
-                    allow_subscribe,
-                )
-                .map_err(retry)
+                // In daemon mode `settings_preview` (`set_opt_in` / `follow_opt_in`)
+                // is the sole owner of `settings_owner` subscriptions, so arrivals
+                // calls NEVER subscribe and can never race opt-out.
+                arrivals::read_with_subscribe(&hq, |domain| read_here(&hq, domain), &ask, false)
+                    .map_err(retry)
             })
             .await
         }
@@ -1266,25 +1262,15 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 transcribes,
             } = read_args(args)?;
-            let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
-                let allow_subscribe = store.account_settings_preview_opted_in();
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let open = |domain: &str| read_here(&hq, domain);
-                arrivals::say_with_subscribe(
-                    &hq,
-                    open,
-                    &device,
-                    &drive,
-                    transcribes,
-                    now,
-                    allow_subscribe,
-                )
-                .map_err(retry)
+                arrivals::say_with_subscribe(&hq, open, &device, &drive, transcribes, now, false)
+                    .map_err(retry)
             })
             .await
         }
