@@ -1383,9 +1383,9 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
     }
 }
 
-/// Wraps ops into a `files.history` event item and stamps matching `event_id`,
-/// sequential `ordinal`, and `id = "<event_id>/<ordinal>"` onto ops that still
-/// carry the placeholder template event id.
+/// Wraps ops into a contract-faithful 25-field `files.history` event item and
+/// stamps matching `event_id`, sequential `ordinal`, and `id = "<event_id>/<ordinal>"`
+/// onto ops that still carry the placeholder template event id.
 fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
     let op_count = ops.as_array().map_or(1, |arr| arr.len().max(1));
     if let Some(arr) = ops.as_array_mut() {
@@ -1400,8 +1400,53 @@ fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
             }
         }
     }
+    let last_review_kind = ops
+        .as_array()
+        .and_then(|arr| arr.last())
+        .filter(|op| op.get("entity_type").and_then(Value::as_str) == Some("review"))
+        .and_then(|op| op.get("after_value"));
+    let (descriptor, reverses_event_id) = match last_review_kind
+        .and_then(|av| av.get("kind"))
+        .and_then(Value::as_str)
+    {
+        Some("acknowledgement") => ("files.acknowledge", Value::Null),
+        Some("reversal") => (
+            "files.reverse",
+            last_review_kind
+                .and_then(|av| av.get("target_event_id"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        ),
+        _ => ("files.change", Value::Null),
+    };
     json!({
-        "event": {"id": event_id, "seq": seq.to_string(), "op_count": op_count},
+        "event": {
+            "id": event_id,
+            "domain": DOMAIN,
+            "seq": seq.to_string(),
+            "page_key": "mine/2025-11",
+            "descriptor": descriptor,
+            "request_id": event_id,
+            "request_digest": "1".repeat(64),
+            "actor_id": "person:ana",
+            "client_id": "device",
+            "origin_class": "human",
+            "origin_actor": null,
+            "origin_chain": null,
+            "context_id": null,
+            "approval_id": null,
+            "approval_basis": {"basis": "direct"},
+            "proposal_id": null,
+            "change_set_id": null,
+            "job_id": null,
+            "job_ordinal": null,
+            "job_attempt_id": null,
+            "reverses_event_id": reverses_event_id,
+            "event_time_ms": null,
+            "recorded_at_ms": 1_795_478_400_000_i64,
+            "op_count": op_count,
+            "delta_digest": "2".repeat(64)
+        },
         "ops": ops
     })
 }
@@ -2734,22 +2779,33 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let full_review = ev(
         82,
         "01RV0000000000000000000082",
-        json!([{"id": "01RV0000000000000000000082/0", "domain": DOMAIN,
-            "event_id": "01RV0000000000000000000082", "ordinal": 0, "page_key": "mine/2025-11",
-            "entity_type": "review", "entity_id": "01K0000000000000000000S074",
-            "operation": "create", "before_revision": null, "after_revision": "1",
-            "before_value": null, "before_content_id": null, "after_content_id": null,
-            "after_value": {"id": "01K0000000000000000000S074",
-                "target_event_id": "01K0000000000000000000S031",
-                "target_delta_digest": "2".repeat(64),
-                "kind": "reversal", "reviewer_actor": "person:reviewer", "revision": "1"}}]),
+        json!([
+            {"id": "01RV0000000000000000000082/0", "domain": DOMAIN,
+             "event_id": "01RV0000000000000000000082", "ordinal": 0, "page_key": "mine/2025-11",
+             "entity_type": "entry", "entity_id": id("revopen"), "operation": "create",
+             "before_revision": null, "after_revision": "1",
+             "before_value": null, "before_content_id": null, "after_content_id": open_cid,
+             "after_value": {"kind": "file", "drive_key": "mine/notes", "parent_id": root,
+                 "name": "open.bin", "name_fold": "open.bin", "content_id": open_cid,
+                 "size": open_bin.len(), "media_type": "application/octet-stream",
+                 "mtime_ms": 1_795_478_400_000_i64, "mode": "normal", "lifecycle": "live"}},
+            {"id": "01RV0000000000000000000082/1", "domain": DOMAIN,
+             "event_id": "01RV0000000000000000000082", "ordinal": 1, "page_key": "mine/2025-11",
+             "entity_type": "review", "entity_id": "01K0000000000000000000S074",
+             "operation": "create", "before_revision": null, "after_revision": "1",
+             "before_value": null, "before_content_id": null, "after_content_id": null,
+             "after_value": {"id": "01K0000000000000000000S074",
+                 "target_event_id": "01K0000000000000000000S031",
+                 "target_delta_digest": "2".repeat(64),
+                 "kind": "reversal", "reviewer_actor": "person:reviewer", "revision": "1"}}
+        ]),
     );
     let mut bad_digest_review = full_review.clone();
     bad_digest_review["event"]["seq"] = json!("83");
-    bad_digest_review["ops"][0]["after_value"]["target_delta_digest"] = json!(priv_rep_cid);
+    bad_digest_review["ops"][1]["after_value"]["target_delta_digest"] = json!(priv_rep_cid);
     let mut bad_ordinal_review = full_review.clone();
     bad_ordinal_review["event"]["seq"] = json!("84");
-    bad_ordinal_review["ops"][0]["ordinal"] = json!({"content_id": priv_rep_cid});
+    bad_ordinal_review["ops"][1]["ordinal"] = json!({"content_id": priv_rep_cid});
     {
         let mut q = replica.pages.lock().expect("pages");
         q.push_back(page_of(

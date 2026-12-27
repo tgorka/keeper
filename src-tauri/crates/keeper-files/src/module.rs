@@ -3993,11 +3993,24 @@ mod tests {
         }
 
         // Known live directory followed immediately by `restore` must fail lifecycle replay.
+        let event_header = |ev_id: &str, seq: &str, descriptor: &str, op_count: u32| -> Value {
+            json!({
+                "id": ev_id, "domain": domain, "seq": seq, "page_key": "mine/2025-11",
+                "descriptor": descriptor, "request_id": ev_id, "request_digest": "1".repeat(64),
+                "actor_id": "person:ana", "client_id": "device", "origin_class": "human",
+                "origin_actor": null, "origin_chain": null, "context_id": null,
+                "approval_id": null, "approval_basis": {"basis": "direct"},
+                "proposal_id": null, "change_set_id": null, "job_id": null,
+                "job_ordinal": null, "job_attempt_id": null, "reverses_event_id": null,
+                "event_time_ms": null, "recorded_at_ms": 1_795_478_400_000_i64,
+                "op_count": op_count, "delta_digest": "2".repeat(64)
+            })
+        };
         let dir_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("root")}});
         let dir_page = json!({
             "events": [
                 {
-                    "event": {"id": ulid_of("ev1"), "seq": "1", "op_count": 1},
+                    "event": event_header(&ulid_of("ev1"), "1", "files.change", 1),
                     "ops": [{
                         "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
                         "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4013,7 +4026,7 @@ mod tests {
                     }]
                 },
                 {
-                    "event": {"id": ulid_of("ev2"), "seq": "2", "op_count": 1},
+                    "event": event_header(&ulid_of("ev2"), "2", "files.change", 1),
                     "ops": [{
                         "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
                         "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4035,7 +4048,7 @@ mod tests {
         // Missing envelope fields or u32-overflow ordinal on review ops must be dropped.
         let base_review = json!({
             "events": [{
-                "event": {"id": ulid_of("ev8"), "seq": "8", "op_count": 1},
+                "event": event_header(&ulid_of("ev8"), "8", "files.acknowledge", 1),
                 "ops": [{
                     "id": format!("{}/0", ulid_of("ev8")), "domain": domain,
                     "event_id": ulid_of("ev8"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4189,7 +4202,7 @@ mod tests {
             let dir_base = json!({
                 "events": [
                     {
-                        "event": {"id": ulid_of("ev1"), "seq": "1", "op_count": 1},
+                        "event": event_header(&ulid_of("ev1"), "1", "files.change", 1),
                         "ops": [{
                             "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
                             "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4205,7 +4218,7 @@ mod tests {
                         }]
                     },
                     {
-                        "event": {"id": ulid_of("ev2"), "seq": "2", "op_count": 1},
+                        "event": event_header(&ulid_of("ev2"), "2", "files.change", 1),
                         "ops": [{
                             "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
                             "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4564,6 +4577,254 @@ mod tests {
                     keeper_files_api::rules::check_event(&ev3["event"], &ev3["ops"]).is_ok(),
                     "filtered reversal event must stay valid under check_event: {ev3}"
                 );
+            }
+
+            // Round-15 invariants: full reversal validation (129-op control, reserved review
+            // slot, target/kind/descriptor checks), impossible rename-then-carry round trip,
+            // and closed `rows::Event` header checks on review-only events.
+            {
+                // 1. Reversal header & slot invariants (all 10 descriptor/target/position modes).
+                for mode in [
+                    "null-target",
+                    "absent-target",
+                    "other-target",
+                    "missing-descriptor",
+                    "numeric-descriptor",
+                    "nonreverse",
+                    "bad-target",
+                    "wrong-kind",
+                    "wrong-position",
+                    "no-review",
+                ] {
+                    let (mut bad, params, _) = run_writer("reverse", None);
+                    let e = &mut bad["events"][2];
+                    match mode {
+                        "null-target" => e["event"]["reverses_event_id"] = Value::Null,
+                        "absent-target" => {
+                            e["event"]
+                                .as_object_mut()
+                                .expect("ev")
+                                .remove("reverses_event_id");
+                        }
+                        "other-target" => {
+                            e["event"]["reverses_event_id"] = json!(ulid_of("r14ev1"))
+                        }
+                        "missing-descriptor" => {
+                            e["event"].as_object_mut().expect("ev").remove("descriptor");
+                        }
+                        "numeric-descriptor" => e["event"]["descriptor"] = json!(42),
+                        "nonreverse" => e["event"]["descriptor"] = json!("files.change"),
+                        "bad-target" => e["event"]["reverses_event_id"] = json!("oops"),
+                        "wrong-kind" => {
+                            e["ops"][1]["after_value"]["kind"] = json!("acknowledgement");
+                        }
+                        "wrong-position" => {
+                            let ops = e["ops"].as_array_mut().expect("ops");
+                            ops.reverse();
+                            ops[0]["ordinal"] = json!(0);
+                            ops[0]["id"] = json!(format!("{}/0", ulid_of("r14ev3")));
+                            ops[1]["ordinal"] = json!(1);
+                            ops[1]["id"] = json!(format!("{}/1", ulid_of("r14ev3")));
+                        }
+                        _ => {
+                            e["ops"].as_array_mut().expect("ops").pop();
+                            e["event"]["op_count"] = json!(1);
+                        }
+                    }
+                    let shown = filter_page(bad, params, false);
+                    assert!(
+                        !shown
+                            .as_array()
+                            .expect("events")
+                            .iter()
+                            .any(|ev| ev["event"]["seq"] == "3"),
+                        "invalid reversal `{mode}` must be dropped: {shown}"
+                    );
+                }
+
+                // 2. Entity-filtered reversal entry cannot occupy reserved trailing review slot.
+                for count in [2_u64, 129_u64] {
+                    let (mut bad, params, _) = run_writer("reverse", Some("r14child"));
+                    let e = &mut bad["events"][2];
+                    e["event"]["op_count"] = json!(count);
+                    e["ops"][0]["ordinal"] = json!(count - 1);
+                    e["ops"][0]["id"] = json!(format!("{}/{}", ulid_of("r14ev3"), count - 1));
+                    assert_eq!(
+                        filter_page(bad, params, false),
+                        json!([]),
+                        "entry in reserved reversal slot {count} must fail closed"
+                    );
+                }
+
+                // 3. Genuine 129-op reversal passes, while all-entry or swapped-slot 129-op fails.
+                let mut m129 = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m129.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let run129 = |m: &mut Manifest, n: &str, desc: &str, payload: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("f129e{n}")),
+                        "review_id": ulid_of("f129rev"),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        desc,
+                        &json!({"version": 1, "request_id": ulid_of(&format!("f129r{n}")), "payload": payload}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                run129(
+                    &mut m129,
+                    "1",
+                    "files.change",
+                    json!({"operations": [{"op": "create", "kind": "dir", "id": ulid_of("f129root"), "name": "notes"}]}),
+                );
+                let creates: Vec<Value> = (0..128)
+                    .map(|i| {
+                        json!({"op": "create", "kind": "dir", "id": ulid_of(&format!("f129d{i}")),
+                               "name": format!("d{i}"), "parent_id": ulid_of("f129root")})
+                    })
+                    .collect();
+                run129(
+                    &mut m129,
+                    "2",
+                    "files.change",
+                    json!({"operations": creates}),
+                );
+                run129(
+                    &mut m129,
+                    "3",
+                    "files.reverse",
+                    json!({"event_id": ulid_of("f129e2")}),
+                );
+                let p129 = json!({"version": 1, "after": "0", "limit": 50});
+                let full129 = serde_json::to_value(history(&m129, &actor, &p129).expect("history"))
+                    .expect("json");
+                assert_eq!(
+                    filter_page(full129.clone(), p129.clone(), false),
+                    full129["events"]
+                );
+                let mut all_entries = full129.clone();
+                let op127 = all_entries["events"][2]["ops"][127].clone();
+                all_entries["events"][2]["ops"][128] = op127;
+                all_entries["events"][2]["ops"][128]["entity_id"] = json!(ulid_of("f129root"));
+                all_entries["events"][2]["ops"][128]["ordinal"] = json!(128);
+                all_entries["events"][2]["ops"][128]["id"] =
+                    json!(format!("{}/128", ulid_of("f129e3")));
+                let mut swapped_slot = full129;
+                swapped_slot["events"][2]["ops"]
+                    .as_array_mut()
+                    .expect("ops")
+                    .swap(127, 128);
+                for slot in [127_u64, 128_u64] {
+                    swapped_slot["events"][2]["ops"][slot as usize]["ordinal"] = json!(slot);
+                    swapped_slot["events"][2]["ops"][slot as usize]["id"] =
+                        json!(format!("{}/{slot}", ulid_of("f129e3")));
+                }
+                for bad in [all_entries, swapped_slot] {
+                    let shown = filter_page(bad, p129.clone(), false);
+                    assert!(
+                        !shown
+                            .as_array()
+                            .expect("events")
+                            .iter()
+                            .any(|ev| ev["event"]["seq"] == "3"),
+                        "invalid 129-op reversal must be dropped"
+                    );
+                }
+
+                // 4. Impossible same-parent rename + single carry round trip to original drive.
+                let mut m_rc = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m_rc.objects.insert(old.clone());
+                let run_rc = |m: &mut Manifest, n: &str, ops: Value| {
+                    let srv: Server = serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("rce{n}")),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server");
+                    evaluate(
+                        m,
+                        &actor,
+                        "files.change",
+                        &json!({"version": 1, "request_id": ulid_of(&format!("rcr{n}")), "payload": {"operations": ops}}),
+                        &srv,
+                    )
+                    .expect("evaluate");
+                };
+                run_rc(
+                    &mut m_rc,
+                    "1",
+                    json!([
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcroot"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcdest"), "name": "dest"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("rcsub"), "parent_id": ulid_of("rcroot"), "name": "sub"},
+                        {"op": "create", "kind": "file", "id": ulid_of("rcchild"), "parent_id": ulid_of("rcsub"), "name": "old.bin", "content_id": old, "size": 3}
+                    ]),
+                );
+                run_rc(
+                    &mut m_rc,
+                    "2",
+                    json!([
+                        {"op": "move", "id": ulid_of("rcchild"), "parent_id": ulid_of("rcsub"), "name": "new.bin", "expected_revision": "1"},
+                        {"op": "move", "id": ulid_of("rcsub"), "parent_id": ulid_of("rcdest"), "name": "sub", "expected_revision": "1"}
+                    ]),
+                );
+                let rc_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("rcchild")}});
+                let mut rc_bad =
+                    serde_json::to_value(history(&m_rc, &actor, &rc_params).expect("history"))
+                        .expect("json");
+                for k in ["before_value", "after_value"] {
+                    rc_bad["events"][1]["ops"][0][k]
+                        .as_object_mut()
+                        .expect("obj")
+                        .remove("drive_key");
+                }
+                rc_bad["events"][1]["ops"][1]["after_value"]["drive_key"] =
+                    rc_bad["events"][1]["ops"][1]["before_value"]["drive_key"].clone();
+                assert_eq!(filter_page(rc_bad, rc_params, false), json!([]));
+
+                // 5. Closed `rows::Event` header validation on review-only events.
+                for mode in [
+                    "missing-seq",
+                    "numeric-seq",
+                    "null-seq",
+                    "missing-descriptor",
+                    "numeric-descriptor",
+                    "extra",
+                ] {
+                    let (mut bad, params, _) = run_writer("ack", Some("r14revB"));
+                    let e = &mut bad["events"][0];
+                    match mode {
+                        "missing-seq" => {
+                            e["event"].as_object_mut().expect("ev").remove("seq");
+                        }
+                        "numeric-seq" => e["event"]["seq"] = json!(3),
+                        "null-seq" => e["event"]["seq"] = Value::Null,
+                        "missing-descriptor" => {
+                            e["event"].as_object_mut().expect("ev").remove("descriptor");
+                        }
+                        "numeric-descriptor" => e["event"]["descriptor"] = json!(30),
+                        _ => e["event"]["extra"] = json!("field"),
+                    }
+                    assert_eq!(
+                        filter_page(bad, params, false),
+                        json!([]),
+                        "invalid review header `{mode}` must be rejected"
+                    );
+                }
             }
         }
     }

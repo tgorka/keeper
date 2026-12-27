@@ -17,8 +17,8 @@ use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
-    all_ids, canonical_seq, filter_evidence_snapshot, filter_files_history, validate_history_op,
-    validated_event_op_count, EntryHistory, HistoryReplay, Sight,
+    all_ids, canonical_seq, filter_evidence_snapshot, filter_files_history, validate_event_ops,
+    validate_history_event, EntryHistory, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
 
@@ -128,6 +128,9 @@ fn validate_history_page<'a>(
     limit: usize,
     expected_entity: Option<&str>,
 ) -> Option<(&'a [Value], u128)> {
+    if page.len() != 2 {
+        return None;
+    }
     let events = page.get("events")?.as_array()?;
     if events.len() > limit {
         return None;
@@ -138,46 +141,23 @@ fn validate_history_page<'a>(
     }
     let mut prev_seq = after_seq;
     for item in events {
-        let (seq, ev_id) = event_anchor(item)?;
-        if seq <= prev_seq {
+        let item_obj = item.as_object()?;
+        if item_obj.len() != 2 {
             return None;
         }
-        let ops = item.get("ops")?.as_array()?;
-        if ops.is_empty() {
+        let ev = validate_history_event(item_obj.get("event")?)?;
+        if ev.seq <= prev_seq {
             return None;
         }
-        let op_count = validated_event_op_count(item.get("event")?)?;
-        let op_count_usize = usize::try_from(op_count).ok()?;
-        if expected_entity.is_none() {
-            if ops.len() != op_count_usize {
-                return None;
-            }
-        } else if ops.len() > op_count_usize {
-            return None;
-        }
-        let mut prev_ordinal: Option<u32> = None;
-        let mut saw_entry = false;
-        for op in ops {
-            let map = validate_history_op(op, expected_entity)?;
-            if map.get("event_id").and_then(Value::as_str) != Some(ev_id.as_str()) {
-                return None;
-            }
-            let ord = map
-                .get("ordinal")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())?;
-            if prev_ordinal.is_some_and(|prev| ord <= prev) || ord >= op_count {
-                return None;
-            }
-            prev_ordinal = Some(ord);
-            if map.get("entity_type").and_then(Value::as_str) == Some("entry") {
-                saw_entry = true;
-            }
-        }
+        let ops = item_obj.get("ops")?.as_array()?;
+        let validated_ops = validate_event_ops(&ev, ops, expected_entity)?;
+        let saw_entry = validated_ops
+            .iter()
+            .any(|map| map.get("entity_type").and_then(Value::as_str) == Some("entry"));
         if expected_entity.is_some() && !saw_entry {
             return None;
         }
-        prev_seq = seq;
+        prev_seq = ev.seq;
     }
     if scanned_seq < prev_seq {
         return None;

@@ -633,36 +633,296 @@ pub(crate) fn is_valid_review_op(map: &Map<String, Value>) -> bool {
     }
 }
 
-/// Validates a `files.history` event header's required `op_count` against the
-/// contract's operation limit (`CHANGE_LIMIT = 128`, or `129` on a `files.reverse`
-/// event carrying its trailing `review` op outside the 128-op bound).
-pub(crate) fn validated_event_op_count(event: &Value) -> Option<u32> {
+/// Closed top-level key set of `keeper-files-api::rows::Event` (`rows.rs:97-126`).
+const EVENT_KEYS: [&str; 25] = [
+    "id",
+    "domain",
+    "seq",
+    "page_key",
+    "descriptor",
+    "request_id",
+    "request_digest",
+    "actor_id",
+    "client_id",
+    "origin_class",
+    "origin_actor",
+    "origin_chain",
+    "context_id",
+    "approval_id",
+    "approval_basis",
+    "proposal_id",
+    "change_set_id",
+    "job_id",
+    "job_ordinal",
+    "job_attempt_id",
+    "reverses_event_id",
+    "event_time_ms",
+    "recorded_at_ms",
+    "op_count",
+    "delta_digest",
+];
+
+/// Event-writing command descriptors of the files contract (`wire.rs:12-23`,
+/// `commit.rs`, `acknowledge.rs`, `decide.rs`).
+const EVENT_DESCRIPTORS: [&str; 9] = [
+    "files.change",
+    "files.put",
+    "files.move",
+    "files.delete",
+    "files.restore",
+    "files.import",
+    "files.decide",
+    "files.reverse",
+    "files.acknowledge",
+];
+
+/// Validated `files.history` event header metadata extracted by
+/// [`validate_history_event`].
+pub(crate) struct ValidatedEvent<'a> {
+    pub(crate) seq: u128,
+    pub(crate) id: &'a str,
+    pub(crate) domain: &'a str,
+    pub(crate) page_key: &'a str,
+    pub(crate) descriptor: &'a str,
+    pub(crate) reverses_event_id: Option<&'a str>,
+    pub(crate) op_count: u32,
+}
+
+fn valid_approval_basis(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    let basis = obj.get("basis")?.as_str()?;
+    let req_str = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let ok = match basis {
+        "direct" | "import" => obj.len() == 1,
+        "approval" => obj.len() == 2 && req_str("approval_id"),
+        "proposal" => {
+            const PROPOSAL_KEYS: [&str; 7] = [
+                "basis",
+                "proposal_id",
+                "proposal_revision",
+                "proposal_digest",
+                "proposer_actor",
+                "proposer_client",
+                "proposer_context",
+            ];
+            obj.keys().all(|k| PROPOSAL_KEYS.contains(&k.as_str()))
+                && req_str("proposal_id")
+                && req_str("proposal_revision")
+                && req_str("proposal_digest")
+                && req_str("proposer_actor")
+                && req_str("proposer_client")
+                && match obj.get("proposer_context") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_str().is_some_and(|s| !s.is_empty()),
+                }
+        }
+        "grant" => {
+            obj.len() == 4
+                && req_str("grant_id")
+                && req_str("grant_revision")
+                && matches!(
+                    obj.get("mode").and_then(Value::as_str),
+                    Some("ask" | "propose" | "apply")
+                )
+        }
+        "release" => {
+            obj.len() == 4
+                && req_str("release_id")
+                && req_str("released_by_actor")
+                && req_str("released_by_client")
+        }
+        _ => false,
+    };
+    ok.then_some(basis)
+}
+
+/// Validates a `files.history` event header against the closed `rows::Event`
+/// schema (`rows.rs:97-126`), `helpers::check_event` invariants, and contract
+/// `op_count` bounds (`1..=128`, or `2..=129` on `files.reverse`).
+pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>> {
     const MAX_CHANGE_OPS: u32 = 128;
     const MAX_REVERSAL_OPS: u32 = 129;
 
     let ev = event.as_object()?;
-    let reverses = match ev.get("reverses_event_id") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) if is_ulid(s) => true,
-        Some(_) => return None,
-    };
-    let is_reversal = reverses
-        && ev
-            .get("descriptor")
-            .and_then(Value::as_str)
-            .is_none_or(|d| d == "files.reverse");
-    if reverses && !is_reversal {
+    if !ev.keys().all(|k| EVENT_KEYS.contains(&k.as_str())) {
         return None;
     }
-    let max_ops = if is_reversal {
-        MAX_REVERSAL_OPS
-    } else {
-        MAX_CHANGE_OPS
+    let req_str = |k: &str| ev.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let opt_str = |k: &str| match ev.get(k) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => v.as_str().filter(|s| !s.is_empty()).map(Some),
     };
-    ev.get("op_count")
+
+    let id = req_str("id")?;
+    let domain = req_str("domain")?;
+    let seq = canonical_seq(req_str("seq")?).filter(|n| *n >= 1)?;
+    let page_key = req_str("page_key")?;
+    let descriptor = req_str("descriptor")?;
+    if !EVENT_DESCRIPTORS.contains(&descriptor) {
+        return None;
+    }
+    let _request_id = req_str("request_id")?;
+    let request_digest = req_str("request_digest")?;
+    let delta_digest = req_str("delta_digest")?;
+    if !is_hex64(request_digest) || !is_hex64(delta_digest) {
+        return None;
+    }
+    let _actor_id = req_str("actor_id")?;
+    let _client_id = req_str("client_id")?;
+    let origin_class = req_str("origin_class")?;
+    if !matches!(origin_class, "human" | "agent" | "tool" | "import" | "job") {
+        return None;
+    }
+    let _origin_actor = opt_str("origin_actor")?;
+    let has_origin_chain = ev.get("origin_chain").is_some_and(|v| !v.is_null());
+    let context_id = opt_str("context_id")?;
+    let approval_id = opt_str("approval_id")?;
+    let basis = valid_approval_basis(ev.get("approval_basis")?)?;
+    let _proposal_id = opt_str("proposal_id")?;
+    if let Some(cs) = opt_str("change_set_id")? {
+        if !is_ulid(cs) {
+            return None;
+        }
+    }
+    let job_id = opt_str("job_id")?;
+    let job_ordinal = match ev.get("job_ordinal") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().filter(|n| *n >= 0)?),
+    };
+    let job_attempt_id = opt_str("job_attempt_id")?;
+    let has_job = job_id.is_some() || job_ordinal.is_some() || job_attempt_id.is_some();
+    if has_job && origin_class != "job" {
+        return None;
+    }
+    if basis == "release" && (approval_id.is_some() || has_origin_chain || context_id.is_some()) {
+        return None;
+    }
+    match ev.get("event_time_ms") {
+        None | Some(Value::Null) => {}
+        Some(v) if v.as_i64().is_some() => {}
+        Some(_) => return None,
+    }
+    let _recorded_at_ms = ev.get("recorded_at_ms")?.as_i64()?;
+
+    let reverses_event_id = match opt_str("reverses_event_id")? {
+        None => None,
+        Some(s) if is_ulid(s) => Some(s),
+        Some(_) => return None,
+    };
+    let is_reversal = descriptor == "files.reverse";
+    if is_reversal != reverses_event_id.is_some() {
+        return None;
+    }
+    let op_count = ev
+        .get("op_count")
         .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=max_ops).contains(n))
+        .and_then(|n| u32::try_from(n).ok())?;
+    let count_ok = if is_reversal {
+        (2..=MAX_REVERSAL_OPS).contains(&op_count)
+    } else {
+        (1..=MAX_CHANGE_OPS).contains(&op_count)
+    };
+    if !count_ok {
+        return None;
+    }
+
+    Some(ValidatedEvent {
+        seq,
+        id,
+        domain,
+        page_key,
+        descriptor,
+        reverses_event_id,
+        op_count,
+    })
+}
+
+/// Validates an event's `ops` slice against its validated header: closed op
+/// schemas, matching `event_id`/`domain`/`page_key`, strictly ascending
+/// zero-based `ordinal < op_count`, exact `ops.len() == op_count` when
+/// unfiltered (`expected_entity.is_none()`), and descriptor-specific entity
+/// type, review kind, reversal target, and reserved trailing review slot rules.
+pub(crate) fn validate_event_ops<'a>(
+    ev: &ValidatedEvent<'_>,
+    ops: &'a [Value],
+    expected_entity: Option<&str>,
+) -> Option<Vec<&'a Map<String, Value>>> {
+    let op_count_usize = usize::try_from(ev.op_count).ok()?;
+    if ops.is_empty() {
+        return None;
+    }
+    if expected_entity.is_none() {
+        if ops.len() != op_count_usize {
+            return None;
+        }
+    } else if ops.len() > op_count_usize {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(ops.len());
+    let mut prev_ordinal: Option<u32> = None;
+    for op in ops {
+        let map = validate_history_op(op, expected_entity)?;
+        if map.get("event_id").and_then(Value::as_str) != Some(ev.id)
+            || map.get("domain").and_then(Value::as_str) != Some(ev.domain)
+            || map.get("page_key").and_then(Value::as_str) != Some(ev.page_key)
+        {
+            return None;
+        }
+        let ord = map
+            .get("ordinal")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())?;
+        if prev_ordinal.is_some_and(|prev| ord <= prev) || ord >= ev.op_count {
+            return None;
+        }
+        prev_ordinal = Some(ord);
+
+        let entity_type = map.get("entity_type").and_then(Value::as_str)?;
+        match ev.descriptor {
+            "files.acknowledge" => {
+                if entity_type != "review"
+                    || map
+                        .get("after_value")
+                        .and_then(|v| v.get("kind"))
+                        .and_then(Value::as_str)
+                        != Some("acknowledgement")
+                {
+                    return None;
+                }
+            }
+            "files.reverse" => {
+                let target = ev.reverses_event_id?;
+                let review_slot = ev.op_count - 1;
+                if entity_type == "entry" {
+                    if ord >= review_slot {
+                        return None;
+                    }
+                } else if entity_type == "review" {
+                    let av = map.get("after_value").and_then(Value::as_object)?;
+                    if ord != review_slot
+                        || av.get("kind").and_then(Value::as_str) != Some("reversal")
+                        || av.get("target_event_id").and_then(Value::as_str) != Some(target)
+                    {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                if entity_type != "entry" {
+                    return None;
+                }
+            }
+        }
+        out.push(map);
+    }
+    Some(out)
 }
 
 /// Validates one `files.history` operation payload against the closed contract
@@ -1422,13 +1682,13 @@ impl HistoryReplay {
                     return;
                 }
             }
-            // A single standalone carried move must change `drive_key`; an explicit
-            // `move` (`carry-back`) or 2+ nested carried moves (`double-carry`) can
-            // legitimately round-trip back to the entry's starting `drive_key`.
-            if explicit_op_kind != Some("move")
-                && carried_ops.len() == 1
-                && !carried_drive_keys_differ(bv, av)
-            {
+            // A single carried move must change `drive_key` unless either 2+ nested
+            // carried moves (`double-carry`) or an explicit cross-parent `move`
+            // (`carry-back`, `move-then-carry-back`) round-trips back to the starting drive.
+            // A same-parent rename never changes drives on its own.
+            let can_round_trip = carried_ops.len() >= 2
+                || (explicit_op_kind == Some("move") && !explicit_same_parent);
+            if !can_round_trip && !carried_drive_keys_differ(bv, av) {
                 self.mark_incomplete();
                 return;
             }
@@ -1615,68 +1875,44 @@ pub(crate) fn filter_files_history(
             _ => None,
         };
     };
+    if row.len() != 1
+        || row
+            .get("scanned_through")
+            .and_then(Value::as_str)
+            .and_then(canonical_seq)
+            .is_none()
+    {
+        return None;
+    }
 
     let mut kept_events = Vec::with_capacity(events.len());
-    'events: for event_val in events {
+    for event_val in events {
         let Value::Object(mut item) = event_val else {
             continue;
         };
-        let Some(ev) = item.get("event").filter(|v| v.is_object()) else {
+        if item.len() != 2 {
+            continue;
+        }
+        let Some(ev) = item.get("event") else {
             continue;
         };
         if local_sight.tells(ev) {
             continue;
         }
-        let Some(ev_id) = ev
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
+        let Some(validated_ev) = validate_history_event(ev) else {
             continue;
         };
-        let Some(event_op_count) = validated_event_op_count(ev) else {
+        let ev_id = validated_ev.id.to_owned();
+        let Some(ops_slice) = item.get("ops").and_then(Value::as_array) else {
             continue;
         };
+        if validate_event_ops(&validated_ev, ops_slice, expected_entity).is_none() {
+            continue;
+        }
         let Some(Value::Array(ops)) = item.remove("ops") else {
             continue;
         };
         let had = ops.len();
-        let expected_len = usize::try_from(event_op_count).ok();
-        if had == 0
-            || expected_len.is_none_or(|n| {
-                if expected_entity.is_none() {
-                    had != n
-                } else {
-                    had > n
-                }
-            })
-        {
-            continue;
-        }
-        // Verify event-level op framing (`event_id`, contract op schema, strictly
-        // ascending zero-based `ordinal < op_count`) before admitting any op from
-        // this event (including review-only events that bypass entry replay).
-        let mut prev_ordinal: Option<u32> = None;
-        for op_val in &ops {
-            let Some(op_map) = validate_history_op(op_val, expected_entity) else {
-                continue 'events;
-            };
-            if op_map.get("event_id").and_then(Value::as_str) != Some(ev_id.as_str()) {
-                continue 'events;
-            }
-            let Some(ord) = op_map
-                .get("ordinal")
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-            else {
-                continue 'events;
-            };
-            if prev_ordinal.is_some_and(|prev| ord <= prev) || ord >= event_op_count {
-                continue 'events;
-            }
-            prev_ordinal = Some(ord);
-        }
         let mut kept_ops = Vec::with_capacity(had);
         for op_val in ops {
             let Value::Object(mut op) = op_val else {
