@@ -130,7 +130,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   the stone's body for the category `home` (`HOME_CHOICES` in `src/lib/settings-surface.ts`). That category is the stone's own and not the
   registry's: only a device in an organisation has it, so on any other the stone is as it was, and the Settings room keeps leaving these
   choices to Home. A setting that could not be used leads to its folder, or, where the map has none, to this category instead of the Home
-  view. The component comes with the stone's lazy body, never with the map's first load.
+  view. River is one of the features: hidden from here it closes the map under the person, so the stone says that and that Home shows it
+  again. The map itself never imports the component; the stone's lazy body does, and Home.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with

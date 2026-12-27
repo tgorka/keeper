@@ -7,7 +7,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HOME_FAULTS_HEADING } from "@/components/home/home-choices";
+import { HOME_FAULTS_HEADING, HOME_RIVER_NOTE } from "@/components/home/home-choices";
 import { selfRestartNote } from "@/components/settings/about-section";
 import { DEVICE_NAME_SAVE, DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { SettingsStoneBody } from "@/components/settings/settings-stone-body";
@@ -16,7 +16,7 @@ import { DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { configLayersStore } from "@/lib/stores/config-layers";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
-import { hiddenViews, homeStore } from "@/lib/stores/home";
+import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { updateStore } from "@/lib/stores/update";
@@ -247,9 +247,40 @@ describe("the choices of Home on the Settings stone (all-in-river E02-REQ-08)", 
         }),
       ),
     );
-    expect(hiddenViews()).toContain("notes");
     expect(screen.getByRole("combobox", { name: "Notes" })).toHaveValue("off");
     expect(screen.getByText("Set for this device")).toBeInTheDocument();
+  });
+
+  it("says that hiding River closes the map, and only of a River that may be hidden", () => {
+    const river = { ...NOTES, id: "river", title: "River" };
+    homeStore.getState().applyHome(organised({ features: [NOTES, river] }));
+    render(<SettingsStoneBody bodyKey="home" />);
+    expect(screen.getByText(HOME_RIVER_NOTE).closest("li")).toHaveTextContent("River");
+    act(() =>
+      homeStore.getState().applyHome(organised({ features: [NOTES, { ...river, locked: true }] })),
+    );
+    expect(screen.queryByText(HOME_RIVER_NOTE)).toBeNull();
+  });
+
+  it("keeps the focus in the row when Reset goes", () => {
+    homeStore.getState().applyHome(
+      organised({
+        choices: homeChoices({
+          channels: allowed,
+          features: allowed,
+          featureOwn: [{ id: "notes", all: "off", device: null }],
+        }),
+      }),
+    );
+    render(<SettingsStoneBody bodyKey="home" />);
+    fireEvent.click(screen.getByRole("button", { name: "Reset Notes" }));
+    expect(ipc.homeChoose).toHaveBeenLastCalledWith({
+      kind: "feature",
+      feature: "notes",
+      scope: "all",
+      stage: null,
+    });
+    expect(screen.getByRole("combobox", { name: "Notes" })).toHaveFocus();
   });
 
   it("says why a choice was refused", async () => {

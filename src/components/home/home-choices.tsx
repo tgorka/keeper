@@ -68,15 +68,22 @@ function displayNameOf(home: HomeVm, domain: string | null): string | null {
   return home.drives.find((drive) => drive.domain === domain)?.displayName ?? null;
 }
 
-/** How deep a heading lies: Home begins at 2, and a stone, whose own name is a 3, at 4. */
-type HeadingLevel = 2 | 4;
+/** Beside River where these choices stand on the map: only Home could undo it then. */
+export const HOME_RIVER_NOTE = "Hiding River closes this map. Home can show it again.";
 
-/** The settings that could not be used, if any, then this device's channel and features. */
-export function HomeChoices({ home, level = 2 }: { home: HomeVm; level?: HeadingLevel }) {
+/** Moves the focus from a Reset, which goes once it is pressed, to the list it stands beside. */
+const toItsList = (reset: HTMLElement) =>
+  reset.parentElement?.querySelector<HTMLSelectElement>("select")?.focus();
+
+/**
+ * The settings that could not be used, if any, then this device's channel and features. `onMap`: they
+ * stand on a stone of the river, whose own name is a heading of level 3, so theirs begin at 4.
+ */
+export function HomeChoices({ home, onMap = false }: { home: HomeVm; onMap?: boolean }) {
   return (
     <>
       {home.faults.length > 0 && (
-        <HomeGroup heading={HOME_FAULTS_HEADING} level={level}>
+        <HomeGroup heading={HOME_FAULTS_HEADING} onMap={onMap}>
           <ul className="flex flex-col gap-2 text-sm">
             {home.faults.map((fault) => {
               const name = displayNameOf(home, fault.domain);
@@ -97,15 +104,15 @@ export function HomeChoices({ home, level = 2 }: { home: HomeVm; level?: Heading
           </ul>
         </HomeGroup>
       )}
-      <HomeGroup heading={HOME_DEVICE_HEADING} level={level}>
-        <ThisDeviceSection home={home} level={level} />
+      <HomeGroup heading={HOME_DEVICE_HEADING} onMap={onMap}>
+        <ThisDeviceSection home={home} onMap={onMap} />
       </HomeGroup>
     </>
   );
 }
 
-function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel }) {
-  const Below = level === 2 ? "h3" : "h5";
+function ThisDeviceSection({ home, onMap }: { home: HomeVm; onMap: boolean }) {
+  const Below = onMap ? "h5" : "h3";
   const { phone } = useShellLayout();
   const filesHidden = useHiddenViews().includes("files");
   const [scope, setScope] = useState<HomeScope>("all");
@@ -185,7 +192,7 @@ function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel 
                 <label
                   key={value}
                   className={cn(
-                    "inline-flex cursor-pointer items-center rounded-md px-2.5 py-1 font-medium text-xs transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
+                    "relative inline-flex cursor-pointer items-center rounded-md px-2.5 py-1 font-medium text-xs transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
                     phone ? "min-h-11" : "min-h-8",
                     checked
                       ? "bg-primary text-primary-foreground"
@@ -217,7 +224,7 @@ function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel 
             </p>
           </div>
           {canChangeChannel && (
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               <select
                 aria-label="Channel"
                 value={channelSelected}
@@ -244,7 +251,10 @@ function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel 
                   variant="ghost"
                   size="sm"
                   aria-label="Reset channel"
-                  onClick={() => void applyChoice({ kind: "channel", scope, channel: null })}
+                  onClick={({ currentTarget }) => {
+                    toItsList(currentTarget);
+                    void applyChoice({ kind: "channel", scope, channel: null });
+                  }}
                   className={phone ? "min-h-11" : "min-h-8"}
                 >
                   Reset
@@ -307,9 +317,12 @@ function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel 
                         </>
                       )}
                     </p>
+                    {onMap && editable && feature.id === "river" && (
+                      <p className="text-muted-foreground text-xs">{HOME_RIVER_NOTE}</p>
+                    )}
                   </div>
                   {editable ? (
-                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                       <select
                         aria-label={feature.title}
                         value={selected}
@@ -341,14 +354,15 @@ function ThisDeviceSection({ home, level }: { home: HomeVm; level: HeadingLevel 
                           variant="ghost"
                           size="sm"
                           aria-label={`Reset ${feature.title}`}
-                          onClick={() =>
+                          onClick={({ currentTarget }) => {
+                            toItsList(currentTarget);
                             void applyChoice({
                               kind: "feature",
                               feature: feature.id,
                               scope,
                               stage: null,
-                            })
-                          }
+                            });
+                          }}
                           className={phone ? "min-h-11" : "min-h-8"}
                         >
                           Reset
@@ -434,15 +448,15 @@ function ChoiceNotice({
 /** A part of Home under its heading. */
 export function HomeGroup({
   heading,
-  level = 2,
+  onMap = false,
   children,
 }: {
   heading: string;
-  level?: HeadingLevel;
+  onMap?: boolean;
   children: ReactNode;
 }) {
   const id = useId();
-  const Heading = level === 2 ? "h2" : "h4";
+  const Heading = onMap ? "h4" : "h2";
   return (
     <section aria-labelledby={id} className="flex flex-col gap-3">
       <Heading id={id} className="font-heading font-semibold text-sm">

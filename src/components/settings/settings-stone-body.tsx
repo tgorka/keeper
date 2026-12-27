@@ -146,7 +146,7 @@ function HomeChoicesBody() {
   if (home === null || home.organisation === null) return null;
   return (
     <div data-settings-stone-category={HOME_CHOICES} className={BODY_CLASS}>
-      <HomeChoices home={home} level={4} />
+      <HomeChoices home={home} onMap />
     </div>
   );
 }
