@@ -415,6 +415,27 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
       const requestedVm = vmRef.current;
       const requestedLoading = loadingRef.current;
       const requestedLoadedKey = loadedKeyRef.current;
+      const declined = (reason: string): false => {
+        console.info(`keeper: not saving ${source.label} — ${reason}`);
+        return false;
+      };
+      // Static call-time guards: return before touching any generation queue or recovery state so
+      // a declined save while switching/reloading files can never settle the previous file's draft.
+      if (source.unreachable !== null) {
+        return declined(source.unreachable.reason);
+      }
+      // While another file opens, the buffer still holds the text of the one before.
+      if (requestedVm === null || requestedLoading || requestedLoadedKey !== draftKey) {
+        return declined("it has not finished opening.");
+      }
+      if (requestedVm.binary) {
+        return declined("its bytes are not text, so there is nothing an editor could write back.");
+      }
+      if (requestedVm.oversize) {
+        return declined(
+          `it is ${requestedVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
+        );
+      }
       let queue = saveQueuesRef.current.get(mine);
       if (queue === undefined) {
         queue = { tail: null, count: 0 };
@@ -431,29 +452,8 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
 
       const runSave = async (): Promise<boolean> => {
         try {
-          const declined = (reason: string): false => {
-            console.info(`keeper: not saving ${source.label} — ${reason}`);
-            return false;
-          };
           if (generation.current !== mine) {
             return false;
-          }
-          if (source.unreachable !== null) {
-            return declined(source.unreachable.reason);
-          }
-          // While another file opens, the buffer still holds the text of the one before.
-          if (requestedVm === null || requestedLoading || requestedLoadedKey !== draftKey) {
-            return declined("it has not finished opening.");
-          }
-          if (requestedVm.binary) {
-            return declined(
-              "its bytes are not text, so there is nothing an editor could write back.",
-            );
-          }
-          if (requestedVm.oversize) {
-            return declined(
-              `it is ${requestedVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
-            );
           }
           if (requestedText === persistedRef.current && !again) {
             return declined("nothing changed.");
@@ -491,7 +491,12 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           }
         } finally {
           myQueue.count = Math.max(0, myQueue.count - 1);
-          if (generation.current === mine) {
+          if (
+            generation.current === mine &&
+            !loadingRef.current &&
+            loadedKeyRef.current === draftKey &&
+            heldRef.current === requestedHeld
+          ) {
             dirtyRef.current =
               contentRef.current !== persistedRef.current ||
               (myQueue.count > 0 && editVersion.current > 0);

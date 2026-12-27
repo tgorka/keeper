@@ -987,4 +987,63 @@ describe("useTextFile, reloading", () => {
     const allTexts = untold().flatMap((u) => u.texts);
     expect(allTexts).toEqual([]);
   });
+
+  it("does not let a declined save while switching files settle the previous file's undone draft", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let finishReadFile2: (vm: TextFileVm) => void = () => {};
+    syncReadText.mockResolvedValueOnce(opened("A")).mockImplementationOnce(
+      () =>
+        new Promise<TextFileVm>((resolve) => {
+          finishReadFile2 = resolve;
+        }),
+    );
+    let resolveSaveB = () => {};
+    syncWriteEntry.mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveSaveB = done;
+        }),
+    );
+
+    const hook = renderHook(({ subpath }) => useTextFile({ profileId: "p1", subpath }), {
+      initialProps: { subpath: "first.txt" },
+    });
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+
+    // 1. Open file A, start save B (v1), undo back to A (v2) while B is still pending.
+    act(() => hook.result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = hook.result.current.save();
+    });
+    await waitFor(() => expect(syncWriteEntry).toHaveBeenCalledWith("p1", "first.txt", "B"));
+    act(() => hook.result.current.setContent("A"));
+
+    // 2. Switch to another file and call save() while it is still loading (`loading` / mismatched `loadedKey`).
+    hook.rerender({ subpath: "second.txt" });
+    expect(hook.result.current.loading).toBe(true);
+    await act(async () => {
+      expect(await hook.result.current.save()).toBe(false);
+    });
+    expect(declines().join()).toContain("not saving second.txt — it has not finished opening.");
+
+    // 3. Pending save B resolves late -> previous file's undone A (v2) MUST still be in recovery!
+    await act(async () => {
+      resolveSaveB();
+      expect(await saveB).toBe(true);
+    });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "A", version: 2 })],
+      },
+    ]);
+
+    await act(async () => {
+      finishReadFile2(opened("second base"));
+    });
+    hook.unmount();
+  });
 });
