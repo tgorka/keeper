@@ -137,6 +137,17 @@ pub fn held_strict(
     actor: &str,
 ) -> std::io::Result<Vec<String>> {
     let dir = server_dir(data_dir, server);
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "server directory is a symbolic link",
+            ));
+        }
+        Ok(_) => {}
+    }
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

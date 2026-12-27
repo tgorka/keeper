@@ -3001,5 +3001,257 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "symlinked omitted database directory must still retain its stale marker"
         );
         hq2.shutdown().await;
+
+        // 36. Round-21 Finding #1 (deferred recovery MUST NOT destroy a
+        //     continuously listed domain's legitimate offline waiting saves!):
+        //     Extend scenario #34: Ana has BOTH a legitimate offline save on
+        //     `own` (continuously listed!) AND a stale save on `crew` (omitted
+        //     during blind window). After restart with `server_dir` restored
+        //     and `crew/` `chmod 000`, `own` opens (`always_listed`), then
+        //     Discovery #3 fails `held_strict` (due to `crew/`), switches to
+        //     `Unreadable`, and defers `own` WITHOUT deleting `own`'s waiting
+        //     card! Once `crew/` is restored (`chmod 0700`), Discovery #4
+        //     drains `crew`'s stale card (ZERO publish) AND reopens `own` and
+        //     publishes `own`'s legitimate offline card!
+        let both_delegated = vec![
+            delegated("own", Personal, &[CARD_KEY]),
+            delegated("crew", Group, &[CARD_KEY]),
+            entry("makidrive", General),
+        ];
+        let without_crew_delegated = vec![both_delegated[0].clone(), both_delegated[2].clone()];
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(both_delegated.clone())).await;
+        until("own and crew link", || {
+            linked(&hq, "own") && linked(&hq, "crew")
+        })
+        .await;
+        lock(&server.open)["own"].set_online(false);
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/own-card.toml", CARD)
+                .expect("ana legitimate own save")
+                .state,
+            State::Waiting
+        );
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana stale crew save")
+                .state,
+            State::Waiting
+        );
+        let own_card = databases::settings_waiting(&world.data_dir(), &address, "own", "ana")
+            .join("drive-card.toml.json");
+        let crew_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        hq.shutdown().await;
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let pre_departure_domains =
+            std::fs::read(&domains_path).expect("read pre-departure domains.json");
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(described(&both_delegated)))
+            .await
+            .expect("discovery #1 while corrupt");
+        std::fs::write(&domains_path, &pre_departure_domains).expect("repair domains.json");
+        let sdir = databases::server_dir(&world.data_dir(), &address);
+        std::fs::set_permissions(&sdir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 server_dir");
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew_delegated)))
+            .await
+            .expect("discovery #2 records blind window omitting crew");
+        hq2.shutdown().await;
+        std::fs::set_permissions(&sdir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 server_dir");
+        let crew_dir = sdir.join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 crew dir");
+        server.online.store(false, Ordering::SeqCst);
+        let hq3 = device(&world, &server, None).await;
+        assert!(
+            hq3.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "own"),
+            "precondition: continuously listed `own` reopens after restart"
+        );
+        // Discovery #3 lists all domains while `crew/` is still inaccessible:
+        // `held_strict` fails -> defers `own` WITHOUT deleting `own`'s waiting card!
+        hq3.apply_discovery(generation(&hq3), Ok(described(&both_delegated)))
+            .await
+            .expect("discovery #3 defers while crew/ is inaccessible");
+        assert!(
+            own_card.exists(),
+            "deferring continuously listed `own` during recovery MUST preserve its legitimate offline waiting card!"
+        );
+        // Restore `crew/` and run Discovery #4: `crew`'s stale card drains
+        // (ZERO publish) while `own`'s legitimate card publishes!
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        lock(&server.open)["own"].set_online(true);
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq3.apply_discovery(generation(&hq3), Ok(described(&both_delegated)))
+            .await
+            .expect("discovery #4 recovers cleanly");
+        until("own publishes legitimate card and crew links", || {
+            linked(&hq3, "own")
+                && linked(&hq3, "crew")
+                && server.card("own").is_some_and(|(text, _)| text == CARD)
+        })
+        .await;
+        assert!(!crew_card.exists(), "crew's stale card drained on recovery");
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "crew's stale card must NEVER publish (INV-2)"
+        );
+        hq3.shutdown().await;
+
+        // 37. Round-21 Finding #2 (ordinary `Loaded` path with narrower
+        //     `authorization.json` + readable metadata + inaccessible `crew/`
+        //     at restart): `held_or_unreadable` on the `Loaded` path MUST
+        //     detect omitted uninspectable `crew/`, mark `(crew, ana)` in
+        //     `waiting-stale.json`, and drain its stale card once `crew/` is
+        //     restored and rejoined (ZERO publish)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        hq.shutdown().await;
+        // Narrow `authorization.json` to omit `crew` (like scenario #13), keep
+        // readable metadata (`domains.json` + empty `waiting-stale.json`), and
+        // make `crew/` inaccessible at restart!
+        Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew)
+            .save(&world.data_dir(), &address)
+            .expect("save narrower auth");
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 crew dir");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        // Discovery #1 omits `crew` on the ordinary `Loaded` path:
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("loaded-path discovery omitting inaccessible crew");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "ordinary Loaded discovery must mark omitted uninspectable crew/ in waiting-stale.json"
+        );
+        // Restore `crew/` and rejoin: stale card drains, ZERO publish!
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("rejoin crew after Loaded-path uninspectable departure");
+        until("crew links cleanly", || linked(&hq2, "crew")).await;
+        assert!(
+            !ana_card.exists(),
+            "stale waiting card drained on rejoin after Loaded-path uninspectable departure"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish (INV-2)"
+        );
+        hq2.shutdown().await;
+
+        // 38. Round-21 Finding #3 (`held_strict` MUST refuse a symlinked
+        //     `server_dir` so neither `apply_discovery` nor `pair_redeem` can
+        //     resolve/clear a persisted `BlindWindow` against an unrelated
+        //     empty directory!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        hq.shutdown().await;
+        let mut ws = databases::WaitingStale::default();
+        ws.record_blind_window(
+            "ana",
+            &["own".to_owned(), "makidrive".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        ws.save(&world.data_dir(), &address)
+            .expect("seed blind window");
+        let sdir = databases::server_dir(&world.data_dir(), &address);
+        let parked_sdir = world.data_dir().join("parked-server-dir");
+        let empty_target = tempfile::tempdir().expect("empty decoy server dir");
+        std::fs::rename(&sdir, &parked_sdir).expect("park real server_dir");
+        symlink(empty_target.path(), &sdir).expect("symlink server_dir -> empty decoy");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        // Discovery against symlinked `server_dir` MUST NOT clear `BlindWindow`!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery fails closed on symlinked server_dir");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .blind_window("ana")
+                .is_some(),
+            "apply_discovery must NOT clear persisted BlindWindow through a symlinked server_dir"
+        );
+        // Pairing against symlinked `server_dir` MUST ALSO fail closed!
+        *lock(&world.routes.redeem_discovery) = Some(described(&hers()));
+        server.online.store(true, Ordering::SeqCst);
+        assert!(
+            hq2.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "pair_redeem must fail closed when resolving BlindWindow against a symlinked server_dir"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .blind_window("ana")
+                .is_some(),
+            "refused pair_redeem must preserve BlindWindow"
+        );
+        hq2.shutdown().await;
+        // Restore real `server_dir`: recovery now drains `ana_card` with ZERO publish!
+        std::fs::remove_file(&sdir).expect("remove symlink");
+        std::fs::rename(&parked_sdir, &sdir).expect("restore real server_dir");
+        lock(&server.open)["crew"].set_online(true);
+        let hq3 = device(&world, &server, Some(hers())).await;
+        until("crew links cleanly after real server_dir restored", || {
+            linked(&hq3, "crew")
+        })
+        .await;
+        assert!(
+            !ana_card.exists(),
+            "stale card drained once real server_dir restored"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale card must NEVER publish after symlinked server_dir attack (INV-2)"
+        );
+        hq3.shutdown().await;
     }
 }

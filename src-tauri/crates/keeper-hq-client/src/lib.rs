@@ -1557,7 +1557,12 @@ impl Hq {
                 std::collections::BTreeSet::new();
             let mut recovered_pending_stale = false;
             let mut clear_blind_window = false;
+            let mut recorded_new_blind_window = false;
             let mut recovered_held: Option<Vec<String>> = None;
+            let mut uninspectable_omitted: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut extra_held_omitted: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             // If `waiting-stale.json` or `domains.json` was previously
             // unreadable, re-check BOTH metadata files AND a fallible inventory
             // of disk-held copies (`held_strict`) on a successful discovery
@@ -1646,6 +1651,42 @@ impl Hq {
                                     };
                                 }
                             }
+                        } else {
+                            // Even on the ordinary `Loaded` path (with no prior
+                            // blind window), inspect disk-held & uninspectable
+                            // database directories so an inaccessible `<db>`
+                            // omitted under narrower authorization (not in
+                            // `inner.dbs` or `authorization.open`) or a newly
+                            // inaccessible/symlinked `server_dir` still records
+                            // a durable stale marker / blind window (INV-2).
+                            match databases::held_or_unreadable(
+                                &data_dir,
+                                &server,
+                                &pairing.actor_id,
+                            ) {
+                                Ok(inv) => {
+                                    for name in inv.uninspectable {
+                                        if !answer_found_set.contains(&name) {
+                                            uninspectable_omitted.insert(name);
+                                        }
+                                    }
+                                    for name in inv.held {
+                                        if !answer_found_set.contains(&name)
+                                            && !inner.dbs.iter().any(|db| db.name == name)
+                                            && !inner.domains.is_kept(&name)
+                                        {
+                                            extra_held_omitted.insert(name);
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if ws.record_blind_window(&pairing.actor_id, &answer_found_set)
+                                    {
+                                        recorded_new_blind_window = true;
+                                    }
+                                    inner.waiting_stale = WaitingStaleState::Loaded(ws);
+                                }
+                            }
                         }
                     }
                 }
@@ -1697,6 +1738,8 @@ impl Hq {
                                 .iter()
                                 .flat_map(|held| held.iter().map(String::as_str)),
                         )
+                        .chain(uninspectable_omitted.iter().map(String::as_str))
+                        .chain(extra_held_omitted.iter().map(String::as_str))
                         .filter(|name| !found_set.contains(*name))
                         .map(str::to_owned)
                         .collect();
@@ -1789,6 +1832,8 @@ impl Hq {
                     stale_state,
                     recovered_pending_stale,
                     clear_blind_window,
+                    recorded_new_blind_window,
+                    uninspectable_omitted,
                 )
             })
         };
@@ -1803,6 +1848,8 @@ impl Hq {
             stale_state,
             recovered_pending_stale,
             clear_blind_window,
+            recorded_new_blind_window,
+            uninspectable_omitted,
         )) = decided
         else {
             self.publish();
@@ -2058,6 +2105,7 @@ impl Hq {
                     let stale_saved = if candidate_stale != base_stale
                         || recovered_pending_stale
                         || clear_blind_window
+                        || recorded_new_blind_window
                     {
                         keep_waiting_stale(&candidate_stale, &data_dir, &server).await
                     } else {
@@ -2142,7 +2190,10 @@ impl Hq {
                             return Ok(());
                         }
                         inner.waiting_stale = WaitingStaleState::Loaded(candidate_stale.clone());
-                        if !stale_saved && (!departing_names.is_empty() || recovered_pending_stale)
+                        if !stale_saved
+                            && (!departing_names.is_empty()
+                                || recovered_pending_stale
+                                || recorded_new_blind_window)
                         {
                             let task = self.keep_waiting_stale_later(
                                 generation,
@@ -2204,7 +2255,7 @@ impl Hq {
             Answer::Listed(&authorization.open)
         };
         // What changes, decided under the lock; done outside it.
-        let (reopen, retired, leaving, mut next_retry) = {
+        let (reopen, retired, leaving, deferred_retire, mut next_retry) = {
             let inner = lock(&self.inner);
             let held: Vec<String> = inner.dbs.iter().map(|db| db.name.clone()).collect();
             let mut reopen: Vec<(String, bool)> = Vec::new();
@@ -2212,12 +2263,21 @@ impl Hq {
             // A left domain's replica. What it holds unsent is read only once
             // its owner has stopped: until then it still accepts writes.
             let mut leaving: Vec<(String, Arc<dyn Replica>)> = Vec::new();
+            // Still listed by the server, only deferred while recovery/metadata
+            // is unresolved: retire its live replica without destructive
+            // departure cleanup so its legitimate offline saves stay intact.
+            let mut deferred_retire: Vec<String> = Vec::new();
             let mut next_retry: Option<Duration> = None;
             for (name, fate) in keeper_accounts::plan(&held, answer) {
                 let current = inner.dbs.iter().position(|db| db.name == name);
                 if fate == Fate::Leave {
                     if let Some(at) = current {
-                        leaving.push((name, Arc::clone(&inner.dbs[at].replica)));
+                        if found_set.contains(&name) {
+                            retired.push(Arc::clone(&inner.dbs[at].replica));
+                            deferred_retire.push(name);
+                        } else {
+                            leaving.push((name, Arc::clone(&inner.dbs[at].replica)));
+                        }
                     }
                     continue;
                 }
@@ -2254,7 +2314,7 @@ impl Hq {
                 }
                 reopen.push((name, link));
             }
-            (reopen, retired, leaving, next_retry)
+            (reopen, retired, leaving, deferred_retire, next_retry)
         };
         let before_leaving = retired.len();
         let stopped = retire(Retired {
@@ -2374,6 +2434,15 @@ impl Hq {
                 .collect(),
             _ => Vec::new(),
         };
+        if !deferred_retire.is_empty() {
+            let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return Ok(());
+            }
+            for name in &deferred_retire {
+                inner.dbs.retain(|db| db.name != *name);
+            }
+        }
         if !left.is_empty() {
             let left_at = sessions::now_ms();
             let mut inner = lock(&self.inner);
@@ -2396,40 +2465,39 @@ impl Hq {
         let mut crashed_domains_changed = false;
         let mut drop_results: Vec<(String, bool, bool)> = Vec::new();
         for name in &crashed_omitted {
-            let (drop_ok, replica_exists) =
-                if databases::is_real_database_dir(&data_dir, &server, name) {
-                    let state_dir =
-                        databases::files_state(&data_dir, &server, name, &pairing.actor_id);
-                    let index =
-                        databases::search_index(&data_dir, &server, name, &pairing.actor_id);
-                    let (server_name, domain) = (server.as_str().to_owned(), name.clone());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let index_gone = databases::remove_search_index(&index);
-                        let _ = keeper_files::local::leave(
-                            &keeper_files::Layout::under(&state_dir),
-                            &server_name,
-                            &domain,
-                        );
-                        let _ = index_gone;
-                    })
-                    .await;
-                    let drop_ok = self.drop_waiting_settings(
+            let (drop_ok, replica_exists) = if !uninspectable_omitted.contains(name)
+                && databases::is_real_database_dir(&data_dir, &server, name)
+            {
+                let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
+                let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
+                let (server_name, domain) = (server.as_str().to_owned(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let index_gone = databases::remove_search_index(&index);
+                    let _ = keeper_files::local::leave(
+                        &keeper_files::Layout::under(&state_dir),
+                        &server_name,
+                        &domain,
+                    );
+                    let _ = index_gone;
+                })
+                .await;
+                let drop_ok = self.drop_waiting_settings(
+                    &data_dir,
+                    &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
+                );
+                let replica_exists = !matches!(
+                    std::fs::symlink_metadata(databases::replica(
                         &data_dir,
-                        &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
-                    );
-                    let replica_exists = !matches!(
-                        std::fs::symlink_metadata(databases::replica(
-                            &data_dir,
-                            &server,
-                            name,
-                            &pairing.actor_id,
-                        )),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                    );
-                    (drop_ok, replica_exists)
-                } else {
-                    (false, true)
-                };
+                        &server,
+                        name,
+                        &pairing.actor_id,
+                    )),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                (drop_ok, replica_exists)
+            } else {
+                (false, true)
+            };
             if replica_exists {
                 let left_at = sessions::now_ms();
                 let mut inner = lock(&self.inner);
