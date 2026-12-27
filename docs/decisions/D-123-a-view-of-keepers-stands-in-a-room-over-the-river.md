@@ -52,8 +52,9 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   Settings has a capability-gated Navigation action in the palette via module `ActionContribution`s (`open-river` from `keeper-graph`;
   `open-home`, `open-agents`, `open-sync`, `open-files`, `open-notes` [`⌘6`/`Alt+6`], `open-keeperbook`, `open-graph`, `open-settings`
   from `keeper-app-api`), filtered by `ACTION_VIEW` against hidden views and dispatched through `actions.ts`; on macOS the native menu
-  bar filters hidden views (omitting `Open Home` for personal users) and refreshes when `registry_changes` moves so `Open River` and
-  organisation `Open Home` appear once domains bind.
+  bar filters hidden views (omitting `Open Home` for personal users) and refreshes from both `core.registry_changes()` and the live
+  `HomeVm` stream (`hq_ipc::follow_home` in embedded mode, `relay::run("home")` in daemon mode) so `Open River`, organisation `Open Home`,
+  and feature visibility changes (`keeper/features.toml` or personal Home toggles) stay live.
 - **Ask stays beside the stone where free water fits.** When `roomAskWater` finds at least `OF_A_CONVERSATION.bank` (210 px) of free water
   between channels to the right of a room's rock (capped at 418 px), the folded Ask bar and unfolded conversation stand there
   (`data-room-ask`), clearing the room's drawn face by at least 6 px (`about` is `null` while a room stands so hidden map nodes never

@@ -172,6 +172,7 @@ function openPathTarget(
       open: true,
     };
     switchViewKeepingDrafts("files", () => {
+      if (token !== pendingApplyToken) return;
       commitActive();
       filesTargetStore.getState().show(place);
     });
@@ -220,6 +221,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
       river: mountedRiver()?.snapshot() ?? null,
     };
     const commitActive = () => {
+      if (token !== pendingApplyToken) return;
       set({
         active: event,
         waiting: null,
@@ -235,7 +237,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
   },
 
   goBack() {
-    pendingApplyToken += 1;
+    const token = ++pendingApplyToken;
     const { returnTo } = get();
     if (returnTo === null) {
       set({ active: null, waiting: null });
@@ -245,6 +247,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     const riverSnap = returnTo.river;
     const filesSnap = returnTo.filesTarget;
     switchViewKeepingDrafts(targetView, () => {
+      if (token !== pendingApplyToken) return;
       set({
         active: null,
         waiting: null,

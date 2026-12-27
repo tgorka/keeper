@@ -345,4 +345,88 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       unregRiver();
     }
   });
+
+  it("ignores stale onCommit callbacks when dismissActive or a superseding apply lands while holdViewDoor is pending (R4)", () => {
+    const riverSnap = { focus: "folder-gamma" };
+    const restored: unknown[] = [];
+    const unregRiver = registerRiverShowHost({
+      snapshot: () => riverSnap,
+      restore: (snap) => restored.push(snap),
+    });
+
+    const pending: Array<() => void> = [];
+    const releaseDoor = holdViewDoor((go) => {
+      pending.push(go);
+    });
+
+    try {
+      // (a) dismissActive() while apply(node) and apply(direct path) are waiting on holdViewDoor.
+      primaryViewStore.setState({ view: "notes" });
+      agentShowStore.getState().apply(nodeEvent({ seq: 10, node: "n-10" }));
+      agentShowStore.getState().dismissActive();
+      // Even if the stale door callback resolves later, it must NOT resurrect active/returnTo.
+      pending.shift()?.();
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(agentShowStore.getState().returnTo).toBeNull();
+
+      primaryViewStore.setState({ view: "notes" });
+      agentShowStore.getState().apply({
+        seq: 11,
+        server: "https://hq.example",
+        domain: "alpha",
+        by: "cli",
+        bringForward: true,
+        kind: "path",
+        path: "docs/stale.md",
+        drive: "notes",
+        folder: "docs",
+        entryId: "e-stale",
+      });
+      agentShowStore.getState().dismissActive();
+      pending.shift()?.();
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(filesTargetStore.getState().target).toBeNull();
+
+      // (b) A second apply() supersedes an in-flight apply() before approval.
+      primaryViewStore.setState({ view: "notes" });
+      agentShowStore.getState().apply(nodeEvent({ seq: 12, node: "n-first" }));
+      const firstCommit = pending.shift();
+      agentShowStore.getState().apply(nodeEvent({ seq: 13, node: "n-second" }));
+      const secondCommit = pending.shift();
+      // Even if the superseded callback runs first, token mismatch skips it; second wins cleanly.
+      firstCommit?.();
+      expect(agentShowStore.getState().active).toBeNull();
+      secondCommit?.();
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 13, node: "n-second" });
+      expect(agentShowStore.getState().returnTo?.view).toBe("notes");
+
+      // (c1) dismissActive() supersedes an in-flight goBack(): stale goBack commit cannot restore riverSnap.
+      primaryViewStore.setState({ view: "files" });
+      agentShowStore.getState().goBack();
+      const staleBackCommit = pending.shift();
+      agentShowStore.getState().dismissActive();
+      staleBackCommit?.();
+      expect(restored).toEqual([]);
+
+      // (c2) A new apply() supersedes an in-flight goBack(): stale goBack commit cannot clobber the new active show.
+      primaryViewStore.setState({ view: "notes" });
+      agentShowStore.setState({
+        active: nodeEvent({ seq: 14, node: "n-14" }),
+        returnTo: { view: "files", filesTarget: null, river: riverSnap },
+      });
+      agentShowStore.getState().goBack();
+      const supersededBack = pending.shift();
+      agentShowStore.getState().apply(nodeEvent({ seq: 15, node: "n-15" }));
+      const newerShow = pending.shift();
+      supersededBack?.();
+      expect(restored).toEqual([]);
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 14 });
+      newerShow?.();
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 15, node: "n-15" });
+      expect(restored).toEqual([]);
+    } finally {
+      releaseDoor();
+      unregRiver();
+    }
+  });
 });

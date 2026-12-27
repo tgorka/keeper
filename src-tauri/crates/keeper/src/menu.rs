@@ -36,9 +36,10 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 /// its payload. `keeper://kebab-case` per the epic event-naming convention.
 pub const MENU_ACTION_EVENT: &str = "keeper://menu-action";
 
-/// Views hidden before `app.home` answers, or outside an organisation (INV-3):
-/// mirrors `HOME_HIDDEN` in `src/lib/stores/hidden-views.ts` so personal macOS
-/// users never see a dead `Open Home` item in the native Navigation submenu.
+/// Views hidden before the live [`HomeVm`] stream answers, or outside an
+/// organisation (INV-3): mirrors `HOME_HIDDEN` in `src/lib/stores/hidden-views.ts`
+/// so personal macOS users never see a dead `Open Home` item in the native
+/// Navigation submenu.
 pub(crate) fn default_hidden_views() -> Vec<String> {
     vec!["home".to_owned()]
 }
@@ -114,19 +115,34 @@ pub(crate) fn section_action_ids(sections: &[MenuSectionVm]) -> Vec<String> {
         .collect()
 }
 
-/// Extract `hiddenViews` from an `app.home` JSON answer, falling back to [`default_hidden_views`].
-pub(crate) fn parse_hidden_views(answer: &serde_json::Value) -> Vec<String> {
-    answer
-        .get("hiddenViews")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(default_hidden_views)
+/// Project `hidden_views` from a live [`keeper_settings::home::HomeVm`] snapshot.
+pub(crate) fn hidden_views_of(home: &keeper_settings::home::HomeVm) -> Vec<String> {
+    home.hidden_views.clone()
+}
+
+/// Decode a daemon-mode relayed `"home"` stream item as [`keeper_settings::home::HomeVm`]
+/// and project its `hidden_views`. Returns `None` on an unreadable payload so callers keep
+/// the last known hidden list.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn decode_relayed_hidden_views(value: serde_json::Value) -> Option<Vec<String>> {
+    serde_json::from_value::<keeper_settings::home::HomeVm>(value)
+        .ok()
+        .map(|home| hidden_views_of(&home))
+}
+
+/// Publish `next` onto `tx` only when `hidden_views` actually changed.
+pub(crate) fn publish_hidden_views(
+    tx: &tokio::sync::watch::Sender<Vec<String>>,
+    next: Vec<String>,
+) -> bool {
+    tx.send_if_modified(|current| {
+        if *current == next {
+            false
+        } else {
+            *current = next;
+            true
+        }
+    })
 }
 
 /// Build the label a generated menu item shows: `"Open Inbox  ⌘1"` when the item has
@@ -258,57 +274,146 @@ pub fn build_menu_with_hidden<R: Runtime>(
     Ok(menu)
 }
 
-/// Keep the macOS native menu bar in lockstep with the live runtime and this
-/// device's home (E01-REQ-10, UX-DR15, INV-3): once domains bind (adding
-/// `keeper-graph`'s `open-river`) or `app.home` changes which views are hidden,
-/// rebuild and reinstall the menu — only when the projected action list changed.
-#[cfg(all(desktop, not(target_os = "linux")))]
+/// Debounce window folding bursts of domain rebinds and Home updates into one menu rebuild.
+const MENU_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Drive menu updates from `registry_changes` and live `hidden_views` until both
+/// channels close, folding bursts over `settle` before invoking `refresh(&hidden)`.
+async fn drive_menu_updates(
+    mut registry_changes: tokio::sync::watch::Receiver<u64>,
+    mut hidden_views: tokio::sync::watch::Receiver<Vec<String>>,
+    settle: std::time::Duration,
+    mut refresh: impl FnMut(&[String]),
+) {
+    // Catch bindings or Home snapshots that landed before this watcher subscribed.
+    let initial_registry = *registry_changes.borrow_and_update();
+    if initial_registry > 0 || hidden_views.has_changed().unwrap_or(false) {
+        let hidden = hidden_views.borrow_and_update().clone();
+        refresh(&hidden);
+    }
+    let mut registry_open = true;
+    let mut home_open = true;
+    loop {
+        if !registry_open && !home_open {
+            return;
+        }
+        tokio::select! {
+            res = registry_changes.changed(), if registry_open => {
+                if res.is_err() {
+                    registry_open = false;
+                    continue;
+                }
+            }
+            res = hidden_views.changed(), if home_open => {
+                if res.is_err() {
+                    home_open = false;
+                    continue;
+                }
+            }
+        }
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
+        let _ = *registry_changes.borrow_and_update();
+        let hidden = hidden_views.borrow_and_update().clone();
+        refresh(&hidden);
+    }
+}
+
+/// Follow `keeperd`'s `"home"` stream over the daemon pair, publishing each
+/// [`keeper_settings::home::HomeVm`]'s `hidden_views` onto `hidden_tx`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn follow_daemon_hidden_views(hidden_tx: tokio::sync::watch::Sender<Vec<String>>) {
+    loop {
+        let tx = hidden_tx.clone();
+        let followed = crate::relay::run("home", serde_json::json!({}), move |item| {
+            if tx.is_closed() {
+                return false;
+            }
+            match decode_relayed_hidden_views(item) {
+                Some(hidden) => {
+                    publish_hidden_views(&tx, hidden);
+                }
+                None => {
+                    tracing::warn!(
+                        target: "keeper::menu",
+                        "could not read home snapshot from keeper's background service for native menu bar"
+                    );
+                }
+            }
+            true
+        })
+        .await;
+        match followed {
+            Ok(()) => return,
+            Err(error) => {
+                if hidden_tx.is_closed()
+                    || crate::shell_mode::channel().is_none_or(|channel| channel.is_closed())
+                {
+                    return;
+                }
+                tracing::debug!(
+                    target: "keeper::menu",
+                    message = %error.message,
+                    "native menu bar home stream ended; retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+/// Feed `hidden_tx` from the live [`keeper_settings::home::HomeVm`] stream:
+/// `keeperd`'s `"home"` relay in daemon mode, or `hq_ipc::follow_home` in embedded mode.
+async fn follow_hidden_views(hidden_tx: tokio::sync::watch::Sender<Vec<String>>) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        follow_daemon_hidden_views(hidden_tx).await;
+        return;
+    }
+
+    crate::hq_ipc::follow_home(|home| {
+        if hidden_tx.is_closed() {
+            return false;
+        }
+        publish_hidden_views(&hidden_tx, hidden_views_of(home));
+        true
+    })
+    .await;
+}
+
+/// Keep the native menu bar in lockstep with the live runtime and this device's
+/// live [`keeper_settings::home::HomeVm`] stream (E01-REQ-10, UX-DR15, INV-3):
+/// once domains bind (adding `keeper-graph`'s `open-river`) or Home updates
+/// `hidden_views` (organisation status, `keeper/features.toml`, personal Home
+/// toggles), rebuild and reinstall the menu — only when the projected action
+/// list actually changed.
 pub fn watch_menu(app: AppHandle) {
     let Some(core) = crate::shell_registry::started_core() else {
         return;
     };
     let mut last_ids = section_action_ids(&menu_sections(&app, &default_hidden_views()));
-    let mut changes = core.registry_changes();
-    tauri::async_runtime::spawn(async move {
-        let mut refresh = |hidden: Vec<String>| {
-            let next_ids = section_action_ids(&menu_sections(&app, &hidden));
+    let changes = core.registry_changes();
+    let (hidden_tx, hidden_rx) = tokio::sync::watch::channel(default_hidden_views());
+    tauri::async_runtime::spawn(follow_hidden_views(hidden_tx));
+    tauri::async_runtime::spawn(drive_menu_updates(
+        changes,
+        hidden_rx,
+        MENU_SETTLE,
+        move |hidden| {
+            let next_ids = section_action_ids(&menu_sections(&app, hidden));
             if next_ids == last_ids {
                 return;
             }
-            match build_menu_with_hidden(&app, &hidden) {
+            match build_menu_with_hidden(&app, hidden) {
                 Ok(updated) => match app.set_menu(updated) {
                     Ok(_) => last_ids = next_ids,
                     Err(error) => tracing::warn!(%error, "failed to update native menu bar"),
                 },
                 Err(error) => tracing::warn!(%error, "failed to rebuild native menu bar"),
             }
-        };
-
-        let read_hidden = || async {
-            match core
-                .local()
-                .call("app.home", serde_json::Value::Object(Default::default()))
-                .await
-            {
-                Ok(answer) => parse_hidden_views(&answer),
-                Err(_) => default_hidden_views(),
-            }
-        };
-
-        // Catch bindings that landed before this watcher subscribed.
-        if *changes.borrow_and_update() > 0 {
-            refresh(read_hidden().await);
-        }
-        loop {
-            if changes.changed().await.is_err() {
-                return;
-            }
-            // Fold bursts of rebinds into one rebuild, mirroring `shell_registry`.
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let _ = *changes.borrow_and_update();
-            refresh(read_hidden().await);
-        }
-    });
+        },
+    ));
 }
 
 /// The contributed actions whose condition holds on this build now (story
@@ -415,18 +520,183 @@ mod tests {
     }
 
     #[test]
-    fn parse_hidden_views_reads_camel_case_field_and_falls_back_to_home_hidden() {
+    fn home_vm_projection_and_relayed_decode_match_personal_and_org_hidden_views() {
+        use keeper_settings::home::HomeVm;
+
+        // Personal user: `built_in()` hides `home` so `open-home` stays out of Navigation.
+        let personal = keeper_hq_client::home::built_in();
+        assert_eq!(hidden_views_of(&personal), vec!["home".to_owned()]);
+        let personal_json = serde_json::to_value(&personal).expect("serialize personal HomeVm");
         assert_eq!(
-            parse_hidden_views(&serde_json::json!({ "hiddenViews": [] })),
-            Vec::<String>::new()
+            decode_relayed_hidden_views(personal_json),
+            Some(vec!["home".to_owned()])
         );
+
+        // Organisation device with Home visible: `hidden_views` is empty.
+        let org = HomeVm {
+            organisation: Some("Acme".to_owned()),
+            hidden_views: Vec::new(),
+            ..personal.clone()
+        };
+        assert_eq!(hidden_views_of(&org), Vec::<String>::new());
+        let org_json = serde_json::to_value(&org).expect("serialize org HomeVm");
+        assert_eq!(decode_relayed_hidden_views(org_json), Some(Vec::new()));
+
+        // Organisation device hiding Notes and River.
+        let restricted = HomeVm {
+            organisation: Some("Acme".to_owned()),
+            hidden_views: vec!["notes".to_owned(), "journey".to_owned()],
+            ..personal
+        };
+        let restricted_json =
+            serde_json::to_value(&restricted).expect("serialize restricted HomeVm");
         assert_eq!(
-            parse_hidden_views(&serde_json::json!({ "hiddenViews": ["notes", "journey"] })),
-            vec!["notes".to_owned(), "journey".to_owned()]
+            decode_relayed_hidden_views(restricted_json),
+            Some(vec!["notes".to_owned(), "journey".to_owned()])
         );
-        assert_eq!(
-            parse_hidden_views(&serde_json::json!({})),
-            default_hidden_views()
-        );
+
+        // Unreadable relay payload returns None so the watcher keeps the last known list.
+        assert_eq!(decode_relayed_hidden_views(serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn drive_menu_updates_rebuilds_on_graph_bind_and_live_home_vm_changes() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use keeper_settings::home::HomeVm;
+
+        let (registry_tx, registry_rx) = tokio::sync::watch::channel(0u64);
+        let (hidden_tx, hidden_rx) = tokio::sync::watch::channel(default_hidden_views());
+
+        // Simulated module state: starts with `app` actions only, then `graph` binds `open-river`.
+        let graph_bound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let graph_bound_read = Arc::clone(&graph_bound);
+        let rebuilds: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rebuilds_write = Arc::clone(&rebuilds);
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+
+        let project = move |hidden: &[String]| {
+            let mut extras = vec![
+                nav_action("open-home", "Open Home"),
+                nav_action("open-notes", "Open Notes"),
+                nav_action("open-settings", "Open Settings"),
+            ];
+            if graph_bound_read.load(std::sync::atomic::Ordering::SeqCst) {
+                extras.push(nav_action("open-river", "Open River"));
+            }
+            section_action_ids(&filter_sections(
+                registry_sections(false, true, false, false, &extras),
+                hidden,
+            ))
+        };
+
+        let mut last_ids = project(&default_hidden_views());
+        assert!(!last_ids.contains(&"open-home".to_owned()));
+        assert!(!last_ids.contains(&"open-river".to_owned()));
+        assert!(last_ids.contains(&"open-notes".to_owned()));
+
+        let driver = tokio::spawn(drive_menu_updates(
+            registry_rx,
+            hidden_rx,
+            Duration::ZERO,
+            move |hidden| {
+                let next_ids = project(hidden);
+                if next_ids == last_ids {
+                    return;
+                }
+                last_ids = next_ids.clone();
+                rebuilds_write.lock().expect("lock").push(next_ids.clone());
+                let _ = notify_tx.send(next_ids);
+            },
+        ));
+
+        // 1. Personal `HomeVm` matches boot default `["home"]`: no spurious rebuild.
+        let personal = keeper_hq_client::home::built_in();
+        assert!(!publish_hidden_views(
+            &hidden_tx,
+            hidden_views_of(&personal)
+        ));
+
+        // 2. Domain binds `keeper-graph`: `open-river` joins Navigation while `open-home` stays hidden.
+        graph_bound.store(true, std::sync::atomic::Ordering::SeqCst);
+        registry_tx.send_replace(1);
+        let after_bind = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("bind rebuild")
+            .expect("open");
+        assert!(after_bind.contains(&"open-river".to_owned()));
+        assert!(!after_bind.contains(&"open-home".to_owned()));
+
+        // 3. Organisation `HomeVm` streams with empty `hidden_views`: `open-home` joins Navigation.
+        let org = HomeVm {
+            organisation: Some("Acme".to_owned()),
+            hidden_views: Vec::new(),
+            ..personal.clone()
+        };
+        assert!(publish_hidden_views(&hidden_tx, hidden_views_of(&org)));
+        let after_org = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("org rebuild")
+            .expect("open");
+        assert!(after_org.contains(&"open-home".to_owned()));
+        assert!(after_org.contains(&"open-river".to_owned()));
+
+        // 4. `keeper/features.toml` / personal toggle hides `notes` and `journey`: both leave Navigation.
+        let restricted = HomeVm {
+            organisation: Some("Acme".to_owned()),
+            hidden_views: vec!["notes".to_owned(), "journey".to_owned()],
+            ..personal.clone()
+        };
+        assert!(publish_hidden_views(
+            &hidden_tx,
+            hidden_views_of(&restricted)
+        ));
+        let after_hide = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("hide rebuild")
+            .expect("open");
+        assert!(!after_hide.contains(&"open-notes".to_owned()));
+        assert!(!after_hide.contains(&"open-river".to_owned()));
+        assert!(after_hide.contains(&"open-home".to_owned()));
+
+        // 5. Re-enabling `journey` restores `open-river`; duplicate snapshot causes zero extra rebuilds.
+        let notes_only_hidden = HomeVm {
+            organisation: Some("Acme".to_owned()),
+            hidden_views: vec!["notes".to_owned()],
+            ..personal
+        };
+        assert!(publish_hidden_views(
+            &hidden_tx,
+            hidden_views_of(&notes_only_hidden)
+        ));
+        let after_unhide = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("unhide rebuild")
+            .expect("open");
+        assert!(after_unhide.contains(&"open-river".to_owned()));
+        assert!(!after_unhide.contains(&"open-notes".to_owned()));
+        assert!(!publish_hidden_views(
+            &hidden_tx,
+            hidden_views_of(&notes_only_hidden)
+        ));
+
+        // 6. Dropping `hidden_tx` keeps `registry_changes` live; unbinding `graph` removes `open-river`.
+        drop(hidden_tx);
+        graph_bound.store(false, std::sync::atomic::Ordering::SeqCst);
+        registry_tx.send_replace(2);
+        let after_unbind = tokio::time::timeout(Duration::from_secs(2), notify_rx.recv())
+            .await
+            .expect("unbind rebuild after home channel closed")
+            .expect("open");
+        assert!(!after_unbind.contains(&"open-river".to_owned()));
+
+        // Dropping both channels exits cleanly.
+        drop(registry_tx);
+        tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver exits")
+            .expect("no panic");
+        assert_eq!(rebuilds.lock().expect("lock").len(), 5);
     }
 }

@@ -332,8 +332,10 @@ function Standing({
   );
   useEffect(() => {
     if (id === null) return;
-    return holdViewDoor((go, view) => {
-      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
+    return holdViewDoor((go, view, hasCommit) => {
+      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more —
+      // unless the newer call carries its own `onCommit` (e.g. a superseding `window.show`, `goBack`, or `openOnRiver`), which
+      // supersedes any pending `toMap` step instead of being dropped as plain.
       const toMap = view === RIVER_VIEW;
       const trigger =
         toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -341,7 +343,7 @@ function Standing({
         go();
         if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
-      pass(out, { toMap, plain: toMap });
+      pass(out, { toMap, plain: toMap && !hasCommit });
     });
   }, [id, pass, focusOpener]);
 

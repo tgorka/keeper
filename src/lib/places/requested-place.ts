@@ -62,7 +62,7 @@ function isRiverPresent(): boolean {
   ).some((entry) => entry.id === RIVER_VIEW);
 }
 
-function landOnRiver(): boolean {
+function landOnRiver(placeId: string): boolean {
   if (hiddenViews().includes(RIVER_VIEW)) {
     clearPendingRiver();
     return false;
@@ -76,12 +76,11 @@ function landOnRiver(): boolean {
     return false;
   }
   clearPendingRiver();
-  if (primaryViewStore.getState().view !== RIVER_VIEW) {
-    if (hasViewDoor()) {
-      primaryViewStore.getState().setView(RIVER_VIEW);
-    } else {
-      leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW));
-    }
+  const commit = () => requestRiverPlace(placeId);
+  if (primaryViewStore.getState().view === RIVER_VIEW || hasViewDoor()) {
+    primaryViewStore.getState().setView(RIVER_VIEW, commit);
+  } else {
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW, commit));
   }
   return true;
 }
@@ -94,8 +93,7 @@ export const openCompanionConversations = (): boolean => openOnRiver(COMPANION_P
  * waiting for the river view to join the registry (or if the river is unavailable/hidden).
  */
 export function openOnRiver(placeId: string): boolean {
-  requestRiverPlace(placeId);
-  if (landOnRiver()) {
+  if (landOnRiver(placeId)) {
     return true;
   }
   if (hiddenViews().includes(RIVER_VIEW)) {
@@ -105,6 +103,8 @@ export function openOnRiver(placeId: string): boolean {
   if (caps.hydrated && isReducedCapabilityPlatform(caps)) {
     return false;
   }
+  // River is not in the registry yet: park the request for hydration and land once it joins.
+  requestRiverPlace(placeId);
   clearPendingRiver();
   const initialView = primaryViewStore.getState().view;
   const check = () => {
@@ -112,7 +112,7 @@ export function openOnRiver(placeId: string): boolean {
       clearPendingRiver();
       return;
     }
-    void landOnRiver();
+    void landOnRiver(placeId);
   };
   const offRegistry = shellRegistryStore.subscribe(check);
   const offCaps = capabilitiesStore.subscribe(check);

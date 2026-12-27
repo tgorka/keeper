@@ -421,6 +421,58 @@ describe("leaving", () => {
     expect(view()).toBe("inbox");
   });
 
+  it("lets a superseding setView(RIVER_VIEW, onCommit) replace an earlier pending toMap step while keeping bare setView(RIVER_VIEW) plain (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const commits: string[] = [];
+    // 1. First onCommit targeting the map (e.g. window.show #1).
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("first")),
+    );
+    // 2. Superseding onCommit targeting the map (e.g. window.show #2 or goBack) replaces #1.
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("second")),
+    );
+    // 3. A bare setView(RIVER_VIEW) without onCommit stays plain and does NOT displace #2.
+    act(() => primaryViewStore.getState().setView("journey" as PrimaryView));
+    expect(commits).toEqual([]);
+
+    await act(async () => answer(true));
+    expect(view()).toBe("journey");
+    expect(commits).toEqual(["second"]);
+  });
+
+  it("skips onCommit if leaveHiddenView synchronously reverts a target view hidden while holdViewDoor was pending (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const committed = vi.fn();
+    act(() => primaryViewStore.getState().setView("inbox", committed));
+    // Home hides "inbox" before the standing room approves leaving.
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox"] })));
+    await act(async () => answer(true));
+    // `leaveHiddenView` synchronously reverted the switch back to "sync", so `onCommit` never ran.
+    expect(view()).toBe("sync");
+    expect(committed).not.toHaveBeenCalled();
+  });
+
   it("defers opener focus until held Escape or Enter is released, and respects intervening focus", async () => {
     render(<AppShell />);
     go("journey");
