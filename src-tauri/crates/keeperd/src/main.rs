@@ -381,7 +381,9 @@ mod desktop {
             }
             Err(error) => {
                 let file = match &error {
-                    keeper_vault::VaultError::OtherVersion { file } => *file,
+                    keeper_vault::VaultError::OtherVersion { file }
+                    | keeper_vault::VaultError::Unreadable { file, .. }
+                    | keeper_vault::VaultError::NotKept { file, .. } => *file,
                     keeper_vault::VaultError::Recovery(
                         keeper_vault::Recovery::EnvelopeMissing
                         | keeper_vault::Recovery::EnvelopeDamaged

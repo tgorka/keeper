@@ -1221,6 +1221,16 @@ async fn partial_restore_with_non_core_encrypted_stores_starts_in_recovery() {
         ("a2ui/a2ui.db", &[0x5a; 8192]),
         ("archive.db", &[0x5a; 8192]),
         ("hq/servers/s/d/ana.sqlite", &[0x5a; 8192]),
+        ("hq/servers/s/cache/ana.sqlite", &[0x5a; 8192]),
+        ("hq/servers/s/window/ana.sqlite", &[0x5a; 8192]),
+        (
+            "hq/servers/s/d/drive.files/live-drafts/x.kseal",
+            b"KSEA\x01draft-payload",
+        ),
+        (
+            "hq/servers/s/d/drive.files/plans/x.kseal",
+            b"KSEA\x01plan-payload",
+        ),
         ("companion/told.kseal", b"KSEA\x01encrypted-payload"),
     ];
     for (rel, bytes) in cases {
@@ -1586,6 +1596,49 @@ async fn accounts_domains_uses_authoritative_daemon_status_for_corrupt_or_rolled
     assert_eq!(code, Some(6), "online accounts domains: {raw}");
     assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
     assert_eq!(daemon.terminate().code(), Some(0));
+
+    // I2 / INV-2: an unprotected offline directory whose path exceeds Unix
+    // `sun_path` (104/108 bytes) still succeeds for `accounts domains` instead
+    // of failing with exit 3 (`path_too_long`).
+    let long_dir = home
+        .root
+        .path()
+        .join("segment-aaaaaaaaaaaaaaaaaaaa")
+        .join("segment-bbbbbbbbbbbbbbbbbbbb")
+        .join("segment-cccccccccccccccccccc")
+        .join("segment-dddddddddddddddddddd")
+        .join("segment-eeeeeeeeeeeeeeeeeeee");
+    assert!(
+        keeper_wire_api::socket_path(&long_dir).as_os_str().len() > 110,
+        "test path must exceed Unix sun_path"
+    );
+    let server = keeper_ports::server::ServerUrl::parse("https://hq.example.org")
+        .unwrap()
+        .unwrap();
+    let domains_file = keeper_hq_client::databases::domains_file(&long_dir, &server);
+    std::fs::create_dir_all(domains_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &domains_file,
+        json!({
+            "state": "current",
+            "readAtMs": 1,
+            "left": [],
+            "domains": [{"name": "own", "displayName": "own", "kind": "personal", "members": null}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let long_str = long_dir.to_str().unwrap();
+    let (code, doc, raw) = home.cli_json(&[
+        "accounts",
+        "domains",
+        "--data-dir",
+        long_str,
+        "--url",
+        "https://hq.example.org",
+    ]);
+    assert_eq!(code, Some(0), "long-path offline accounts domains: {raw}");
+    assert_eq!(doc["state"], json!("current"), "{raw}");
 }
 
 /// M3: edge cases — `.new`-only stays `Never`, `.previous`-only is `Recovery`,
@@ -1636,15 +1689,22 @@ async fn edge_cases_new_only_previous_only_unreadable_and_missing_wire_dir() {
         assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
     }
 
-    // 3. Unreadable (`000`) envelope file -> Recovery (restored on cleanup).
-    {
+    // 3. Unreadable (`000`) envelope or latch file -> Recovery with safe
+    //    `file="envelope"` / `file="latch"` diagnostic (M2, restored on cleanup).
+    for (is_latch, expected_file) in [(false, "envelope"), (true, "latch")] {
         let home = Home::new();
         create_real_vault(&home.data(), false);
         plant_encrypted_core_stores(&home.data());
-        let env_file = keeper_paths::protection::envelope_folder(&home.data()).join("envelope");
-        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let target_file = if is_latch {
+            keeper_paths::protection::latch_folder(&home.data())
+                .unwrap()
+                .join("latch")
+        } else {
+            keeper_paths::protection::envelope_folder(&home.data()).join("envelope")
+        };
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Only run when the test process cannot read 000 files (non-root).
-        if std::fs::read(&env_file).is_err() {
+        if std::fs::read(&target_file).is_err() {
             let mut daemon = Keeperd::wait_ready(&home, &["--service"], None);
             let client = Client::connect(&home.data(), "unreadable-test")
                 .await
@@ -1654,9 +1714,18 @@ async fn edge_cases_new_only_previous_only_unreadable_and_missing_wire_dir() {
             let (code, doc, raw) = home.cli_json(&["app", "version"]);
             assert_eq!(code, Some(6), "{raw}");
             assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
+            let lines = daemon.lines();
             assert_eq!(daemon.terminate().code(), Some(0));
+            let quoted = format!("file=\"{expected_file}\"");
+            let bare = format!("file={expected_file}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&quoted) || l.contains(&bare)),
+                "unreadable {expected_file} diagnostic must name {expected_file} (M2): {lines:?}"
+            );
         }
-        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     // 4. Missing `wire/` directory on a protected data dir -> locked, binds wire.sock,

@@ -36,10 +36,10 @@ const UNCERTAIN: &str =
     "keeper went away before it acknowledged this. It is not known whether the \
      proposal arrived: do not send it again, and tell the person to look at what waits for them.";
 
-pub(super) fn serve(runtime: &Runtime, data_dir: &Path) -> u8 {
+pub(super) fn serve(runtime: &Runtime, data_dir: &Path, client: Option<Client>) -> u8 {
     let session = Session {
         data_dir,
-        client: None,
+        client,
         anew: false,
     };
     match session.run(runtime, io::stdin().lock(), io::stdout().lock()) {
@@ -208,6 +208,7 @@ impl Session<'_> {
             "tools/list" => {
                 let tools = match self.call("kce.tools", json!({})).await {
                     Outcome::Answered(tools) if tools.is_array() => tools,
+                    Outcome::Closed(sentence) => return Some(error(id, -32603, &sentence)),
                     _ => return Some(error(id, -32603, UNAVAILABLE)),
                 };
                 let mut list = json!({});
@@ -525,10 +526,12 @@ mod tests {
     }
 
     /// I1: when a connected listener stands locked or in recovery, `mcp --context`
-    /// reports keeper's fixed locked/recovery sentence instead of swallowing it
-    /// into generic `"Context unavailable"`.
+    /// reports keeper's fixed locked/recovery sentence on both `tools/list` and
+    /// `tools/call` instead of swallowing it into generic `"Context unavailable"`,
+    /// and works cleanly with explicit `0700` wire permissions under any umask.
     #[tokio::test]
     async fn reports_locked_and_recovery_instead_of_swallowing_to_unavailable() {
+        use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         use tokio::net::UnixListener;
 
@@ -540,8 +543,12 @@ mod tests {
                 .prefix("kce-lock")
                 .tempdir_in("/tmp")
                 .expect("dir");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod root 0700");
             let wire = dir.path().join("wire");
             std::fs::create_dir_all(&wire).expect("wire");
+            std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod wire 0700");
             let sock = wire.join("wire.sock");
             let listener = UnixListener::bind(&sock).expect("bind");
             let expected =
@@ -566,6 +573,8 @@ mod tests {
                     .write_all(format!("{hello}\n").as_bytes())
                     .await
                     .expect("write hello");
+                // Hold the connection open until the client finishes both requests.
+                let _ = reader.read_line(&mut buf).await;
             };
             let client = async {
                 let mut session = Session {
@@ -573,18 +582,34 @@ mod tests {
                     client: None,
                     anew: false,
                 };
-                let request = json!({
+                // 1. `tools/list` must report keeper's locked/recovery sentence.
+                let list_req = json!({
                     "jsonrpc": "2.0",
                     "id": 1,
+                    "method": "tools/list",
+                    "params": {}
+                });
+                let list_reply = session.respond(&line(&list_req)).await.expect("response");
+                assert_eq!(list_reply["error"]["code"], json!(-32603), "{list_reply}");
+                assert_eq!(
+                    list_reply["error"]["message"],
+                    json!(expected),
+                    "{list_reply}"
+                );
+
+                // 2. `tools/call` must also report keeper's locked/recovery sentence.
+                let call_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
                     "method": "tools/call",
                     "params": {"name": "context_map", "arguments": {}}
                 });
-                let reply = session.respond(&line(&request)).await.expect("response");
-                assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+                let call_reply = session.respond(&line(&call_req)).await.expect("response");
+                assert_eq!(call_reply["result"]["isError"], json!(true), "{call_reply}");
                 assert_eq!(
-                    reply["result"]["content"][0]["text"],
+                    call_reply["result"]["content"][0]["text"],
                     json!(expected),
-                    "{reply}"
+                    "{call_reply}"
                 );
             };
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -593,5 +618,81 @@ mod tests {
             .await
             .expect("finished");
         }
+    }
+
+    /// I1: handing a pre-connected `Client` from startup probing to `kce::Session`
+    /// reuses that single connection instead of closing and reconnecting.
+    #[tokio::test]
+    async fn reuses_probed_client_without_reconnecting() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("kce-reuse")
+            .tempdir_in("/tmp")
+            .expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod root 0700");
+        let wire = dir.path().join("wire");
+        std::fs::create_dir_all(&wire).expect("wire");
+        std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod wire 0700");
+        let listener = UnixListener::bind(wire.join("wire.sock")).expect("bind");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut buf = String::new();
+            let _ = reader.read_line(&mut buf).await.expect("hello");
+            let hello = json!({
+                "type": "hello",
+                "wire": keeper_wire_api::WIRE_V1,
+                "app_version": "0.14.4",
+                "catalogue_digest": "d",
+                "max_line_bytes": keeper_wire_api::MAX_LINE_BYTES,
+                "max_in_flight": 64,
+            });
+            write
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .expect("write hello");
+            buf.clear();
+            let _ = reader.read_line(&mut buf).await.expect("call");
+            let frame: Value = serde_json::from_str(&buf).expect("json");
+            let reply = json!({
+                "type": "reply",
+                "call_id": frame["call_id"],
+                "output": [{"name": "context_map"}],
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write reply");
+        });
+
+        let probed = Client::connect(dir.path(), "keeper-cli mcp --context")
+            .await
+            .expect("connect");
+        let mut session = Session {
+            data_dir: dir.path(),
+            client: Some(probed),
+            anew: false,
+        };
+        let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+        let reply = session.respond(&line(&list_req)).await.expect("response");
+        assert_eq!(reply["result"]["tools"], json!([{"name": "context_map"}]));
+        server.await.expect("server");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "must reuse single connection"
+        );
     }
 }

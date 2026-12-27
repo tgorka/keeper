@@ -346,25 +346,35 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
-            // I2: if a daemon listens on `state`, its `ServerHello.state` is
-            // authoritative (`keeperd` links `keeper-vault` and catches corrupt
-            // or rolled-back envelopes); otherwise fall back to offline
-            // inspection while keeping `keeper-cli` strictly vault-free.
-            match modes::dial(state).await {
-                modes::Dialled::Connected(client) => {
-                    if let Some(refusal) = modes::Refusal::protection_from_hello(
-                        client.server_hello().state.as_deref(),
-                    ) {
+            // I2 / INV-2: if a daemon socket exists on `state`, query its
+            // authoritative `ServerHello.state` (`keeperd` links `keeper-vault`
+            // and catches corrupt or rolled-back envelopes). When no socket
+            // stands (including paths exceeding `sun_path` or dirs without
+            // `wire/`), stay strictly offline and check protection without
+            // linking `keeper-vault`.
+            let checked_online = if keeper_wire_api::socket_path(state).exists() {
+                match modes::dial(state).await {
+                    modes::Dialled::Connected(client) => {
+                        if let Some(refusal) = modes::Refusal::protection_from_hello(
+                            client.server_hello().state.as_deref(),
+                        ) {
+                            client.close().await;
+                            return refusal.print(printer);
+                        }
                         client.close().await;
+                        true
+                    }
+                    modes::Dialled::Refused(refusal) if refusal.is_protection() => {
                         return refusal.print(printer);
                     }
-                    client.close().await;
+                    modes::Dialled::Absent | modes::Dialled::Refused(_) => false,
                 }
-                modes::Dialled::Refused(refusal) => return refusal.print(printer),
-                modes::Dialled::Absent => {
-                    if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
-                        return refusal.print(printer);
-                    }
+            } else {
+                false
+            };
+            if !checked_online {
+                if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
+                    return refusal.print(printer);
                 }
             }
             return local(state, args, printer).await;

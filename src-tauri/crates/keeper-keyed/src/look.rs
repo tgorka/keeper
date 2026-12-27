@@ -215,16 +215,22 @@ fn is_sealed_name(name: &str) -> bool {
 
 /// Inspects known store roots under `dir` for any surviving encrypted SQLite
 /// database or `.kseal` sealed file (AD-9, vault format §48 row 2, INV-6),
-/// without following symlinks and without walking WebView/user-body folders.
+/// resolving a symlink alias on `dir` itself (matching `keeper-paths::protection::real`)
+/// while never following symlinks for entries inside `dir` and without walking
+/// WebView/user-body folders.
 fn scan_stores(dir: &Path) -> Standing {
-    match std::fs::symlink_metadata(dir) {
+    let root = match keeper_paths::protection::real(dir) {
+        Ok(root) => root,
+        Err(_) => return Standing::Unknown,
+    };
+    match std::fs::symlink_metadata(&root) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => return Standing::Unknown,
         Err(error) if error.kind() == ErrorKind::NotFound => return Standing::Nothing,
         Err(_) => return Standing::Unknown,
     }
     let mut unknown = false;
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(&root) else {
         return Standing::Unknown;
     };
     for entry in entries {
@@ -252,19 +258,20 @@ fn scan_stores(dir: &Path) -> Standing {
         }
     }
     // Known subtrees holding Close::Database and Close::Sealed stores.
-    let subtrees: &[(&str, usize, bool)] = &[
-        ("wire", 1, true),
-        ("a2ui", 1, true),
-        ("hq", 5, true),
-        ("accounts", 4, true),
-        ("agents", 4, true),
-        ("companion", 3, false),
-        ("unsaved-files", 3, false),
-        ("unfinished-recordings", 3, false),
-        ("device-source", 3, false),
+    // Depth for `hq/` covers `hq/servers/<server>/<domain>/<actor>.files/{live-drafts,plans}/*.kseal`.
+    let subtrees: &[(&str, usize, bool, SubtreeKind)] = &[
+        ("wire", 1, true, SubtreeKind::Plain),
+        ("a2ui", 1, true, SubtreeKind::Plain),
+        ("hq", 8, true, SubtreeKind::Hq),
+        ("accounts", 4, true, SubtreeKind::Plain),
+        ("agents", 4, true, SubtreeKind::Plain),
+        ("companion", 3, false, SubtreeKind::Companion),
+        ("unsaved-files", 3, false, SubtreeKind::Plain),
+        ("unfinished-recordings", 3, false, SubtreeKind::Plain),
+        ("device-source", 3, false, SubtreeKind::DeviceSource),
     ];
-    for &(sub, max_depth, check_dbs) in subtrees {
-        match scan_subtree(&dir.join(sub), max_depth, check_dbs) {
+    for &(sub, max_depth, check_dbs, kind) in subtrees {
+        match scan_subtree(&root.join(sub), max_depth, check_dbs, kind, true) {
             Standing::Nothing => {}
             Standing::Something => return Standing::Something,
             Standing::Unknown => unknown = true,
@@ -277,7 +284,44 @@ fn scan_stores(dir: &Path) -> Standing {
     }
 }
 
-fn scan_subtree(dir: &Path, depth_left: usize, check_dbs: bool) -> Standing {
+#[derive(Clone, Copy)]
+enum SubtreeKind {
+    Plain,
+    /// `hq/`: skip `cache` only directly inside a `*.files` parent; skip `*.projection` and `*.days`.
+    Hq,
+    /// `companion/`: skip top-level `window/` (WebView) only.
+    Companion,
+    /// `device-source/`: skip top-level `program/` (external bodies) only.
+    DeviceSource,
+}
+
+fn should_skip_subdir(parent: &Path, name: &str, kind: SubtreeKind, at_top: bool) -> bool {
+    match kind {
+        SubtreeKind::Plain => false,
+        SubtreeKind::Companion => at_top && name == "window",
+        SubtreeKind::DeviceSource => at_top && name == "program",
+        SubtreeKind::Hq => {
+            if name.ends_with(".projection") || name.ends_with(".days") {
+                return true;
+            }
+            // Only skip `hq/servers/<server>/<domain>/<actor>.files/cache/`,
+            // never a domain named `cache`, `window`, or `program`.
+            name == "cache"
+                && parent
+                    .file_name()
+                    .and_then(|parent| parent.to_str())
+                    .is_some_and(|parent| parent.ends_with(".files"))
+        }
+    }
+}
+
+fn scan_subtree(
+    dir: &Path,
+    depth_left: usize,
+    check_dbs: bool,
+    kind: SubtreeKind,
+    at_top: bool,
+) -> Standing {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_dir() => {}
         Ok(_) => return Standing::Unknown,
@@ -313,18 +357,12 @@ fn scan_subtree(dir: &Path, depth_left: usize, check_dbs: bool) -> Standing {
             continue;
         }
         if depth_left > 1 {
-            // Skip body caches, browser webviews, and rebuildable projections.
-            if name == "cache"
-                || name == "window"
-                || name == "program"
-                || name.ends_with(".projection")
-                || name.ends_with(".days")
-            {
+            if should_skip_subdir(dir, name, kind, at_top) {
                 continue;
             }
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_dir() => {
-                    match scan_subtree(&path, depth_left - 1, check_dbs) {
+                    match scan_subtree(&path, depth_left - 1, check_dbs, kind, false) {
                         Standing::Nothing => {}
                         Standing::Something => return Standing::Something,
                         Standing::Unknown => unknown = true,
@@ -503,6 +541,34 @@ mod tests {
                 &[0x5a; 64],
                 ProtectionStanding::Recovery,
             ),
+            // B2: domain names `cache`, `window`, `program` under `hq/servers/<server>/`
+            // must never be excluded by non-store folder skips.
+            (
+                "hq/servers/s/cache/ana.sqlite",
+                &[0x5a; 64],
+                ProtectionStanding::Recovery,
+            ),
+            (
+                "hq/servers/s/window/ana.sqlite",
+                &[0x5a; 64],
+                ProtectionStanding::Recovery,
+            ),
+            (
+                "hq/servers/s/program/ana.sqlite",
+                &[0x5a; 64],
+                ProtectionStanding::Recovery,
+            ),
+            // B2: deep `.kseal` stores declared in `manifest.rs` under `*.files/`.
+            (
+                "hq/servers/s/d/drive.files/live-drafts/x.kseal",
+                b"KSEA\x01draft",
+                ProtectionStanding::Recovery,
+            ),
+            (
+                "hq/servers/s/d/drive.files/plans/x.kseal",
+                b"KSEA\x01plan",
+                ProtectionStanding::Recovery,
+            ),
             (
                 "accounts/one/sdk/matrix-sdk-crypto.sqlite3",
                 &[0x5a; 64],
@@ -649,5 +715,36 @@ mod tests {
                 ProtectionStanding::Locked
             );
         }
+    }
+
+    /// INV-2: a symlink alias pointing to an unprotected data directory root is
+    /// resolved once (matching `keeper-paths::protection::real`) and returns
+    /// `Never`, while a symlinked database inside that directory still fails
+    /// closed as `Recovery`.
+    #[cfg(unix)]
+    #[test]
+    fn root_symlink_alias_on_plain_install_is_never_while_inner_symlink_is_recovery() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_data = dir.path().join("real-data");
+        std::fs::create_dir_all(real_data.join("a2ui")).expect("mkdir");
+        let mut plain = Vec::from(PLAIN);
+        plain.extend_from_slice(&[0_u8; 32]);
+        std::fs::write(real_data.join("keeper.db"), &plain).expect("plain keeper.db");
+        std::fs::write(real_data.join("a2ui/a2ui.db"), &plain).expect("plain a2ui.db");
+
+        let alias = dir.path().join("alias-data");
+        symlink(&real_data, &alias).expect("root symlink");
+        let device = Device::new(&alias, &["keeper.db"]).with_store_scan();
+        assert_eq!(inspect(&device), ProtectionStanding::Never);
+        assert_eq!(Standing::of(&device), Standing::Nothing);
+
+        // Symlinked DB *inside* the aliased root still fails closed.
+        let outside = dir.path().join("outside.db");
+        std::fs::write(&outside, &plain).expect("outside db");
+        symlink(&outside, real_data.join("archive.db")).expect("inner symlink");
+        assert_eq!(inspect(&device), ProtectionStanding::Recovery);
+        assert_eq!(Standing::of(&device), Standing::Unknown);
     }
 }
