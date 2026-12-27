@@ -38,6 +38,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
+import { useHqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
@@ -45,6 +46,11 @@ import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
 const LazyAccountSetupSheet = lazy(() =>
   import("@/components/account/account-setup-sheet").then((module) => ({
     default: module.AccountSetupSheet,
+  })),
+);
+const LazyHqPairOfferDialog = lazy(() =>
+  import("@/components/settings/hq-pair-offer-dialog").then((module) => ({
+    default: module.HqPairOfferDialog,
   })),
 );
 const LazyKeeperAccountDialog = lazy(() =>
@@ -169,7 +175,7 @@ function App() {
   // `keeper://setup` link, and ask for an unforced sync whenever keeper comes
   // back into focus — Rust runs no timer, so focus is the cadence.
   useAccountMirror();
-  // A scanned agents-server pairing QR: open Settings on its confirmation.
+  // A scanned agents-server pairing QR: open the confirmation dialog over whatever is on screen.
   const pairingAsked = useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
   useKeeperLink();
@@ -183,6 +189,7 @@ function App() {
   const reducedPlatform = useIsReducedCapabilityPlatform();
   const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
   const accountEntryOpen = useAccountStore((s) => s.entryOpen);
+  const pairOfferOpen = useHqPairOfferStore((s) => s.open);
   useEffect(hostReaders, []);
   const readersQuestionOpen = useStore(readersStore, (s) => s.question !== null);
   // First-run wizard (Story 6.8). `active` takes precedence over the `hasAccount`
@@ -384,6 +391,13 @@ function App() {
       {setupLinkOpen && (
         <Suspense fallback={null}>
           <LazyAccountSetupSheet />
+        </Suspense>
+      )}
+      {/* A scanned agents-server pairing QR confirmation (E01-REQ-12), above the content gate so
+          pairing works over the River, a failed map, a room, Settings, login or first-run setup. */}
+      {pairOfferOpen && (
+        <Suspense fallback={null}>
+          <LazyHqPairOfferDialog />
         </Suspense>
       )}
       {accountEntryOpen && (

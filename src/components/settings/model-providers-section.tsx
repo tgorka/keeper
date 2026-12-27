@@ -1,7 +1,7 @@
 /**
- * Settings › Model providers: the endpoints notes search asks for its
- * embeddings — added, tested, edited and removed here (Story 61.4, FR-379;
- * Story 108.3a, UX-DR-E108-4).
+ * Settings › Model providers: saved model server endpoints — added, tested,
+ * edited and removed here (Story 61.4, FR-379; Story 108.3a, UX-DR-E108-4).
+ * Notes currently runs lexical search only and does not contact these endpoints.
  *
  * # One form, two modes (AD-C7)
  *
@@ -76,7 +76,7 @@ export const MODEL_PROVIDERS_SECTION_TITLE = "Model providers";
 
 /** The standing explanation, shown whatever is configured. */
 export const MODEL_PROVIDERS_SECTION_NOTE =
-  "Notes search asks one of these for the meaning of your notes. keeper ships no endpoint of its own: add the address of a model server you run, and its key is stored in this machine's keychain — never in a row and never on a screen.";
+  "Saved endpoints for model servers you run. Notes currently searches by words only and does not send notes or search queries to any provider here; keeper only contacts a listed provider when you press Test. keeper ships no endpoint of its own, and any key is stored in this machine's keychain — never in a row and never on a screen.";
 
 /** The verbs. */
 export const PROVIDERS_ADD_LABEL = "Add a provider";
@@ -121,7 +121,7 @@ export const PROVIDERS_ACCOUNT_SOURCE_FAILED_PREFIX =
 
 /** What a row whose secret went missing says. This one IS a fault. */
 export const PROVIDERS_SECRET_MISSING_CAPTION =
-  "The key for this provider is gone from the keychain. Add it again before notes search asks it.";
+  "The key for this provider is gone from the keychain. Add it again before testing this provider.";
 
 /** The empty state. */
 export const PROVIDERS_SECTION_EMPTY = "No provider yet.";
@@ -171,13 +171,13 @@ export function providerProbeSentence(probe: ProviderProbeVm): string {
 }
 
 /**
- * What a removal confirmation says: the provider and its key go, and notes
- * search stops asking it for meaning until another is chosen.
+ * What a removal confirmation says: the provider and its key go, while notes
+ * search continues searching by words only.
  */
 export function providerRemovalSentence(name: string | null): string {
   return name === null
     ? ""
-    : `${name} is removed, along with the key stored for it. If notes search uses it, search falls back to words until you choose another model.`;
+    : `${name} is removed, along with the key stored for it. Notes search continues searching by words only.`;
 }
 
 /** The Model providers settings section. */

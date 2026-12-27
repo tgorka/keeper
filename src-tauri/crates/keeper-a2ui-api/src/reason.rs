@@ -1,6 +1,7 @@
 //! The a2ui module's refusal reasons (`OpError::reason`), each `a2ui_`
 //! prefixed, with the code it is refused with. `keeper-a2ui` refuses with
-//! these and `syncular/a2ui.vectors.json` names only these.
+//! these, and `syncular/a2ui.vectors.json` and `a2ui-saved.vectors.json` name
+//! only these.
 
 /// `NOT_FOUND`: no such surface, or a caller that is not the person named
 /// it with a missing or wrong owner token; the two answer the same bytes
@@ -73,12 +74,50 @@ pub const SLOT: &str = "a2ui_slot";
 /// replica could carry.
 pub const JSON_DEPTH: &str = "a2ui_json_depth";
 
+/// `RESOURCE_EXHAUSTED`: a saved state's file over `a2uiKeptFileMaxBytes`.
+pub const SAVED_BYTES: &str = "a2ui_saved_bytes";
+/// `INVALID_ARGUMENT`: a text that is no saved state: not JSON, or a member
+/// that is missing or of another shape; or a kept state that could not be read
+/// when it was kept and cannot be now.
+pub const SAVED_DAMAGED: &str = "a2ui_saved_damaged";
+/// `INVALID_ARGUMENT`: a saved state from a newer keeper: a higher format, a
+/// member this one does not know, or a catalog later than this one's.
+pub const SAVED_NEWER: &str = "a2ui_saved_newer";
+/// `INVALID_ARGUMENT`: an action on a surface restored from a saved state,
+/// which no agent listens to.
+pub const RESTORED: &str = "a2ui_restored";
+
+/// `INVALID_ARGUMENT`: a check, a restore or a removal that names nothing, or more
+/// than one: a file's text or a kept state's id; or one of the three a removal
+/// takes.
+pub const SAVED_SOURCE: &str = "a2ui_saved_source";
+/// `NOT_FOUND`: no kept state has this id, or it is kept no more; and no panel
+/// that was left where it lies.
+pub const UNKNOWN_KEPT: &str = "a2ui_unknown_kept";
+/// `INVALID_ARGUMENT`: a saved state of one panel for the place of another.
+pub const OTHER_PANEL: &str = "a2ui_other_panel";
+/// `CONFLICT`: an agent changes a panel whose earlier state the person restored,
+/// and has not read that yet: what it sends was thought for the other state.
+pub const RESTORED_SINCE: &str = "a2ui_restored_since";
+
+/// `INVALID_ARGUMENT`: a tag for a saved state's file that is none by the drives'
+/// policy or has more levels than theirs, or more than `a2uiKeptFileMaxTags`.
+pub const TAGS: &str = "a2ui_tags";
+/// `RESOURCE_EXHAUSTED`: the present state is too large to be kept, so nothing
+/// takes its place: there would be no undo.
+pub const KEPT_BYTES: &str = "a2ui_kept_bytes";
+/// `CONFLICT`: under this id lies a panel that could neither be read nor kept
+/// elsewhere. It stays until it can be.
+pub const RESERVED: &str = "a2ui_reserved";
+
 /// `NOT_FOUND`, as `keeper_runtime_api::ErrorCode::as_str` spells it.
 pub const NOT_FOUND: &str = "NOT_FOUND";
 /// `INVALID_ARGUMENT`.
 pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 /// `RESOURCE_EXHAUSTED`.
 pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
+/// `CONFLICT`.
+pub const CONFLICT: &str = "CONFLICT";
 
 /// Every reason with the code it is refused with.
 pub const ALL: &[(&str, &str)] = &[
@@ -106,6 +145,17 @@ pub const ALL: &[(&str, &str)] = &[
     (CODEC, INVALID_ARGUMENT),
     (JSON_DEPTH, RESOURCE_EXHAUSTED),
     (SLOT, INVALID_ARGUMENT),
+    (SAVED_BYTES, RESOURCE_EXHAUSTED),
+    (SAVED_DAMAGED, INVALID_ARGUMENT),
+    (SAVED_NEWER, INVALID_ARGUMENT),
+    (RESTORED, INVALID_ARGUMENT),
+    (SAVED_SOURCE, INVALID_ARGUMENT),
+    (UNKNOWN_KEPT, NOT_FOUND),
+    (OTHER_PANEL, INVALID_ARGUMENT),
+    (RESTORED_SINCE, CONFLICT),
+    (TAGS, INVALID_ARGUMENT),
+    (KEPT_BYTES, RESOURCE_EXHAUSTED),
+    (RESERVED, CONFLICT),
 ];
 
 /// The code `reason` is refused with, when it is one of the module's.
@@ -144,5 +194,6 @@ mod tests {
         assert_eq!(NOT_FOUND, ErrorCode::NotFound.as_str());
         assert_eq!(INVALID_ARGUMENT, ErrorCode::InvalidArgument.as_str());
         assert_eq!(RESOURCE_EXHAUSTED, ErrorCode::ResourceExhausted.as_str());
+        assert_eq!(CONFLICT, ErrorCode::Conflict.as_str());
     }
 }

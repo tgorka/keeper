@@ -29,6 +29,7 @@ import {
 import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
+import { riverFailureStore } from "@/lib/room/river-state";
 import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -69,8 +70,10 @@ vi.mock("@/lib/contributions/journey-shell", () => ({
     map.rooms = rooms ?? null;
     if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: report ready once per mock mount, matching JourneyView's RiverReady
     useEffect(() => {
       map.mounts += 1;
+      onFailed(false);
     }, []);
     useLayoutEffect(() => room?.door.place(FACE), [room]);
     return (
@@ -140,6 +143,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearMocks();
+  riverFailureStore.getState().setFailed(false);
   clearWindowPlace();
   homeStore.getState().reset();
   resetPanelsStoreForTest();
@@ -647,13 +651,25 @@ describe("leaving", () => {
 describe("without a map", () => {
   it("draws the view as ever once the map failed, and tries the map again from the River", async () => {
     await opened();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     await act(async () => map.failed?.(true));
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     expect(roomBox()).toBeNull();
     expect(screen.queryByRole("region", { name: "River" })).toBeNull();
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(kept).toEqual(["the words"]);
     go("journey");
     expect(screen.getByRole("region", { name: "River" })).toBeInTheDocument();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     go("sync");
     await inRoom();
   });
@@ -661,6 +677,10 @@ describe("without a map", () => {
   it("draws every view as ever where this device's home hides the River", () => {
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })));
     render(<AppShell />);
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     go("sync");
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();

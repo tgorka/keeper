@@ -56,6 +56,15 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub slot: Option<String>,
+    /// `true` on a batch that carries the definition of a surface the person
+    /// restored from a saved state (D-125): no agent listens to it, and
+    /// `a2ui.action_emit` refuses it, so its buttons rest. Omitted otherwise;
+    /// on a `/state`-only batch a renderer keeps what it last saw. Left out of
+    /// the operation's schema, as `newer_catalog` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "catalogue", schemars(skip))]
+    #[ts(optional)]
+    pub restored: Option<bool>,
 }
 
 /// The A2UI protocol version every message names.
@@ -228,6 +237,7 @@ mod tests {
             ],
             newer_catalog: None,
             slot: None,
+            restored: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -269,6 +279,7 @@ mod tests {
             )],
             newer_catalog: None,
             slot: None,
+            restored: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert!(wire.get("title").is_none());
@@ -297,6 +308,7 @@ mod tests {
             ],
             newer_catalog: Some(true),
             slot: None,
+            restored: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(
@@ -347,6 +359,7 @@ mod tests {
             )],
             newer_catalog: None,
             slot: Some("graph/journey-finder-agent/v1".to_owned()),
+            restored: None,
         };
         let wire = serde_json::to_value(&batch).expect("json");
         assert_eq!(wire["slot"], json!("graph/journey-finder-agent/v1"));
@@ -362,6 +375,36 @@ mod tests {
         assert!(serde_json::to_value(&unslotted)
             .expect("json")
             .get("slot")
+            .is_none());
+    }
+
+    /// D-125: a restored surface's batch says so on the batch alone, and any
+    /// other serializes no key for it.
+    #[test]
+    fn a_restored_mark_rides_on_the_batch_only() {
+        let batch = A2uiBatchVm {
+            surface_id: "again".to_owned(),
+            title: None,
+            revision: 1,
+            messages: vec![A2uiMessage::create_surface("again", crate::CATALOG_ID)],
+            newer_catalog: None,
+            slot: None,
+            restored: Some(true),
+        };
+        let wire = serde_json::to_value(&batch).expect("json");
+        assert_eq!(wire["restored"], json!(true));
+        assert!(!wire["messages"].to_string().contains("restored"));
+        assert_eq!(
+            serde_json::from_value::<A2uiBatchVm>(wire).expect("round trip"),
+            batch
+        );
+        let drawn = A2uiBatchVm {
+            restored: None,
+            ..batch
+        };
+        assert!(serde_json::to_value(&drawn)
+            .expect("json")
+            .get("restored")
             .is_none());
     }
 }

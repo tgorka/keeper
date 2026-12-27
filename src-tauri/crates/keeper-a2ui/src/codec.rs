@@ -105,6 +105,48 @@ fn list_index(segment: &str, len: usize, allow_end: bool) -> Result<usize, PortE
     }
 }
 
+/// Convert a JSON scalar into a [`LoroValue`] without silent loss of precision:
+/// integers past `i64::MAX` (`u64` only) cannot be stored in Loro as integers
+/// and are refused rather than coerced to an imprecise `f64`.
+fn scalar_value(value: &Value) -> Result<LoroValue, PortError> {
+    match value {
+        Value::Null => Ok(LoroValue::Null),
+        Value::Bool(b) => Ok(LoroValue::Bool(*b)),
+        Value::String(s) => Ok(LoroValue::String(s.clone().into())),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(LoroValue::I64(i))
+            } else if n.is_u64() {
+                Err(codec_error(
+                    "an integer past i64::MAX cannot be stored without loss",
+                ))
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                Ok(LoroValue::Double(f))
+            } else {
+                Err(codec_error("a number that cannot be stored"))
+            }
+        }
+        Value::Array(_) | Value::Object(_) => Err(codec_error("expected a scalar value")),
+    }
+}
+
+/// Validate every scalar in `root` recursively before mutating a [`LoroDoc`],
+/// so a refused write never clears or partially modifies the document.
+fn validate_value(root: &Value) -> Result<(), PortError> {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+            Value::Number(_) => {
+                let _ = scalar_value(value)?;
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(fields) => stack.extend(fields.values()),
+        }
+    }
+    Ok(())
+}
+
 /// Write `value` into the map `map` at `key`, objects and arrays as
 /// containers.
 fn put_in_map(map: &LoroMap, key: &str, value: &Value) -> Result<(), PortError> {
@@ -121,9 +163,7 @@ fn put_in_map(map: &LoroMap, key: &str, value: &Value) -> Result<(), PortError> 
                 .map_err(codec_error)?;
             fill_list(&child, items)
         }
-        scalar => map
-            .insert(key, LoroValue::from(scalar.clone()))
-            .map_err(codec_error),
+        scalar => map.insert(key, scalar_value(scalar)?).map_err(codec_error),
     }
 }
 
@@ -143,7 +183,7 @@ fn put_in_list(list: &LoroList, index: usize, value: &Value) -> Result<(), PortE
             fill_list(&child, items)
         }
         scalar => list
-            .insert(index, LoroValue::from(scalar.clone()))
+            .insert(index, scalar_value(scalar)?)
             .map_err(codec_error),
     }
 }
@@ -220,6 +260,7 @@ impl LoroCodec {
         if root != STATE_ROOT {
             return Err(codec_error("a pointer outside /state"));
         }
+        validate_value(value)?;
         let Some((last, _)) = path.split_last() else {
             // `/state` itself: an object replaces every key.
             let Value::Object(fields) = value else {
@@ -290,7 +331,9 @@ impl StateCodec for LoroCodec {
     /// on any refusal.
     fn set(&self, doc: &mut LoroDoc, pointer: &str, value: &Value) -> Result<(), PortError> {
         let outcome = Self::set_inner(doc, pointer, value);
-        doc.commit();
+        if outcome.is_ok() {
+            doc.commit();
+        }
         outcome
     }
 
@@ -506,5 +549,76 @@ mod tests {
         assert_eq!(state(&fork), json!({"a": 1, "b": 2}));
         LoroCodec.import(&mut receiver, &first).expect("import");
         assert_eq!(state(&receiver), json!({"a": 1, "b": 2}));
+    }
+
+    #[test]
+    fn integers_past_i64_max_are_refused_by_codec() {
+        let mut d = doc(1);
+        let too_big: Value = serde_json::from_str("9223372036854775809").expect("u64");
+        assert!(matches!(
+            set(&mut d, "/state/big", too_big),
+            Err(PortError::Codec(_))
+        ));
+        assert_eq!(state(&d), json!({}));
+        // Boundaries that Loro represents losslessly still work.
+        set(&mut d, "/state/max", json!(i64::MAX)).expect("i64::MAX");
+        set(&mut d, "/state/min", json!(i64::MIN)).expect("i64::MIN");
+        set(&mut d, "/state/neg_zero", json!(-0.0)).expect("-0.0");
+        assert_eq!(state(&d)["max"], json!(i64::MAX));
+        assert_eq!(state(&d)["min"], json!(i64::MIN));
+    }
+
+    /// LOW 2: a refused write (e.g. an unrepresentable integer anywhere inside
+    /// the replacement value) validates before mutating or clearing the
+    /// `LoroDoc`, leaving a populated document completely unchanged.
+    #[test]
+    fn refused_writes_never_mutate_or_clear_a_populated_document() {
+        let mut d = doc(1);
+        let initial = json!({
+            "keep": 1,
+            "list": [10, 20],
+            "nested": {"x": "hi"},
+        });
+        set(&mut d, "/state", initial.clone()).expect("initial");
+        let before_version = LoroCodec.version(&d).expect("version");
+        let too_big: Value = serde_json::from_str("9223372036854775809").expect("u64");
+
+        for (label, pointer, value) in [
+            (
+                "whole /state replacement",
+                "/state",
+                json!({"ok": 1, "bad": too_big.clone()}),
+            ),
+            (
+                "new intermediate path",
+                "/state/brand_new/deep",
+                json!({"ok": 2, "bad": too_big.clone()}),
+            ),
+            (
+                "list element replacement",
+                "/state/list/0",
+                json!([1, too_big.clone()]),
+            ),
+            (
+                "nested map replacement",
+                "/state/nested",
+                json!({"ok": 3, "bad": too_big}),
+            ),
+        ] {
+            assert!(
+                matches!(set(&mut d, pointer, value), Err(PortError::Codec(_))),
+                "{label}: must be refused"
+            );
+            assert_eq!(
+                LoroCodec.version(&d).expect("version"),
+                before_version,
+                "{label}: oplog must remain unchanged"
+            );
+            assert_eq!(
+                state(&d),
+                initial,
+                "{label}: document contents must remain unchanged"
+            );
+        }
     }
 }
