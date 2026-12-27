@@ -43,8 +43,11 @@ export interface LocatedRiverNode {
 }
 
 export interface RequestRiverNodeOptions {
-  /** A file is opened over the stone it lies on, and not only picked there. */
-  open?: boolean;
+  /**
+   * A file is opened over the stone it lies on, and not only picked there. As a function it is asked
+   * before the map moves and again before the file opens: `false`, and neither happens any more.
+   */
+  open?: boolean | (() => boolean);
   /** Runs instead of the map's own refusal where it does not know the node, or not on this device. */
   onMissing?: () => void;
   /** Runs once the River actually arrives on the target node (`located !== null` and matching `seq`). */
@@ -77,9 +80,15 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
 let pendingNodeMeta: (RequestRiverNodeOptions & { seq: number }) | null = null;
-/** How often the person moved on the map in this window: its walk's ticket, while there is one. */
-let turnOf: (() => number) | null = null;
-export const mapTurn = (): number => turnOf?.() ?? 0;
+/** What the walk of the map in this window tells and is told: the ticket every step takes anew. */
+export interface MapTurns {
+  ticket(): number;
+  press(): number;
+}
+let turns: { readonly current: MapTurns } | null = null;
+
+/** How often the person moved on the map in this window, while there is one. */
+export const mapTurn = (): number => turns?.current.ticket() ?? 0;
 
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
@@ -122,10 +131,11 @@ function forgetRequest(): void {
   );
 }
 
-/** What was asked of the river and has not come is not wanted any more. */
+/** What was asked of the river is not wanted any more, also where the map is on its way with it. */
 export function forgetRiverRequests(): void {
   forgetRequest();
   forgetNodeRequest();
+  turns?.current.press();
 }
 
 function forgetNodeRequest(): void {
@@ -373,22 +383,22 @@ export function useRequestedNode(
   goNodeLink: (
     link: string,
     onMissing?: () => void,
-    open?: boolean,
+    open?: RequestRiverNodeOptions["open"],
   ) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
-  turn: (() => number) | null = null,
+  walk: { readonly current: MapTurns } | null = null,
 ): void {
   const goNodeRef = useRef(goNodeLink);
   goNodeRef.current = goNodeLink;
 
   useEffect(() => {
-    if (detached || turn === null) return;
-    turnOf = turn;
+    if (detached || walk === null) return;
+    turns = walk;
     return () => {
-      if (turnOf === turn) turnOf = null;
+      if (turns === walk) turns = null;
     };
-  }, [detached, turn]);
+  }, [detached, walk]);
 
   useEffect(() => {
     if (detached || landing === null) return;
@@ -408,7 +418,7 @@ export function useRequestedNode(
           if (requestedNodeStore.getState().seq === seq) missing();
         });
       const going = meta?.open
-        ? goNodeRef.current(link, onMissing, true)
+        ? goNodeRef.current(link, onMissing, meta.open)
         : onMissing === undefined
           ? goNodeRef.current(link)
           : goNodeRef.current(link, onMissing);
@@ -456,5 +466,5 @@ export function resetRequestedPlaceForTest(): void {
   inFlightNodeSeq = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
   requestedNodeStore.setState({ link: null, seq: 0 });
-  turnOf = null;
+  turns = null;
 }

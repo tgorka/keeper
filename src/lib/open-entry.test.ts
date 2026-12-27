@@ -160,12 +160,9 @@ describe("openEntry", () => {
   it("moves nobody who took another step on the map while the folder was read", async () => {
     let turn = 1;
     const { unmount } = renderHook(() =>
-      useRequestedNode(
-        async () => LOCATED,
-        false,
-        undefined,
-        () => turn,
-      ),
+      useRequestedNode(async () => LOCATED, false, undefined, {
+        current: { ticket: () => turn, press: () => ++turn },
+      }),
     );
     primaryViewStore.setState({ view: RIVER_VIEW });
     const left = openEntry(AT);

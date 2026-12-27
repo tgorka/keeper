@@ -140,8 +140,10 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `window.show`, such a row whose node was not known) comes through `src/lib/open-entry.ts`. It takes the node from the listing of the
   folder (`graph_node_of_entry` answers on macOS alone) and asks the river for it with `open`: the map goes to the folder and the file
   opens over it, one step of Back above it; a folder is gone to. The lookup takes its time, so it moves nobody who took another step,
-  asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign. A file that is open
-  already is left as it is, and one that is open in its place is asked whether it may go. Files has the entry as before without a healthy
+  asked for something else or left the view meanwhile (`stillHere`); an agent's show then waits with its sign, also for a person who
+  begins to write before the file is there, and a newer show stops one that is still on its way. A file that is open already is left as
+  it is, and one that is open in its place is asked whether it may go. So is the file an agent showed when the person goes back from it:
+  before the view changes, where the question can be seen, and the way back stays until the file lets them go. Files has the entry as before without a healthy
   desktop River, for an entry with no active node, where the map does not know the node yet (`onMissing`), for whoever is in Files
   already, and for `Open in Files`. Files itself opens no second editor of a file that is open on the stone (`Room.leadToOpen`).
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,

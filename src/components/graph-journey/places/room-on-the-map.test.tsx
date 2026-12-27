@@ -6,7 +6,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { resetCoreClientForTest } from "@/lib/core";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
+import { agentShowStore, resetAgentShowForTest } from "@/lib/links/agent-show";
 import { agentShown, type WindowShowEvent } from "@/lib/links/agent-show-river";
 import { openProposedTexts, openSetting } from "@/lib/open-setting";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
@@ -42,12 +44,14 @@ import {
 import { RIVER_DRIVES, RIVER_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import type { LeafViewerProps } from "../leaf-viewer";
-import { FEATURE_STONE } from "../pressed";
+import { FEATURE_STONE, OPEN_FILE } from "../pressed";
 import RiverView, { resetFollowedLinksForTest } from "../river-view";
 import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
-beforeAll(() => FEATURE_STONE.load());
+vi.mock("@/lib/files-list-all", () => ({ filesReadonlyListAll: vi.fn() }));
+
+beforeAll(() => Promise.all([FEATURE_STONE.load(), OPEN_FILE.load()]));
 
 const linux = platformStore.getState().desktop;
 beforeEach(() => {
@@ -1594,6 +1598,69 @@ describe("room visits in Back and Forward", () => {
       resetProposedTextsStoneForTest();
       settingsStoneStore.getState().reset();
       settingsUiStore.getState().clearReveal();
+    }
+  });
+});
+
+describe("an agent's file over a room (E03-REQ-01)", () => {
+  it("leads back to the room and the river of before, once the file lets the person go", async () => {
+    resetRequestedPlaceForTest();
+    resetAgentShowForTest();
+    let may = false;
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ node, frame }) => {
+      useEffect(() => {
+        frame?.viewer.say({ canLeave: async () => may });
+      }, [frame]);
+      return <p>{`The file ${node.id}`}</p>;
+    };
+    vi.mocked(filesReadonlyListAll).mockResolvedValue({
+      path: "notes",
+      entries: [{ id: "e-1", path: "notes/a.md", node: { id: "f-notes-0", lifecycle: "active" } }],
+    } as never);
+    const h = renderGroundHarness({ bindViewDoor: true, shellMore: { LeafViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    // As the shell does it: a view that is set is the room over the river.
+    const off = primaryViewStore.subscribe(({ view }, was) => {
+      if (view !== was.view && view !== RIVER_VIEW) h.openView(view as RoomView);
+    });
+    const file = () => screen.queryByText("The file f-notes-0");
+    try {
+      act(() => primaryViewStore.setState({ view: "notes" }));
+      await screen.findByRole("region", { name: "Notes" });
+      act(() => {
+        agentShowStore.getState().receive({
+          seq: 1,
+          server: RIVER_DRIVES[0].server,
+          domain: RIVER_DRIVES[0].domain,
+          by: "mcp",
+          bringForward: true,
+          kind: "path",
+          path: "notes/a.md",
+          drive: "main",
+          folder: "notes",
+          entryId: "e-1",
+        });
+      });
+      await waitFor(() => expect(file()).not.toBeNull());
+      expect(screen.queryByRole("region", { name: "Notes" })).toBeNull();
+      await waitFor(() => expect(agentShowStore.getState().active).toMatchObject({ seq: 1 }));
+
+      // It holds something: it is asked where it can be seen, and nothing has moved.
+      await act(async () => agentShowStore.getState().goBack());
+      expect(file()).not.toBeNull();
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 1 });
+
+      may = true;
+      await act(async () => agentShowStore.getState().goBack());
+      await screen.findByRole("region", { name: "Notes" });
+      expect(file()).toBeNull();
+      expect(agentShowStore.getState()).toMatchObject({ active: null, returnTo: null });
+      await waitFor(() => expect(river()).toHaveTextContent("All drives"));
+    } finally {
+      off();
+      resetAgentShowForTest();
+      resetRequestedPlaceForTest();
     }
   });
 });

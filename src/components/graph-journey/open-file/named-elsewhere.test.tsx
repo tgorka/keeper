@@ -9,7 +9,11 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { mountedRiver } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
-import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import {
+  landOnRiverNodeNow,
+  mapTurn,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { back, goTo, rig, settle, shellWith } from "@/test/river-map-rig";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
@@ -130,28 +134,27 @@ it("is asked before the way back from an agent's show, unless it was open before
   const before = mountedRiver()?.snapshot();
   ask("f-notes-0");
   await shown("f-notes-0");
-  const went = vi.fn();
-  const same = mountedRiver()?.snapshot();
-  await act(async () => mountedRiver()?.restore(same, went));
-  await settle();
-  expect(went).toHaveBeenCalledOnce();
+  const go = vi.fn();
+  const back = (snap: unknown) => act(async () => mountedRiver()?.leave(snap, go));
+  await back(mountedRiver()?.snapshot());
+  expect(go).toHaveBeenCalledOnce();
   expect(mayGo).not.toHaveBeenCalled();
   expect(leaf()).toHaveTextContent("f-notes-0");
 
   mayGo.mockResolvedValue(false);
-  await act(async () => mountedRiver()?.restore(before, went));
+  await back(before);
   await settle();
   expect(mayGo).toHaveBeenCalledOnce();
-  expect(went).toHaveBeenCalledOnce();
+  expect(go).toHaveBeenCalledOnce();
   expect(leaf()).toHaveTextContent("f-notes-0");
 
   mayGo.mockResolvedValue(true);
-  await act(async () => mountedRiver()?.restore(before, went));
+  await back(before);
+  await waitFor(() => expect(go).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(leaf()).toBeNull());
-  expect(went).toHaveBeenCalledTimes(2);
 });
 
-it("does not go back once something else was shown while the file thought", async () => {
+it("does not lead back once something else was shown while the file thought", async () => {
   await opened();
   const before = mountedRiver()?.snapshot();
   ask("f-notes-0");
@@ -162,11 +165,41 @@ it("does not go back once something else was shown while the file thought", asyn
       answer = resolve;
     }),
   );
-  const went = vi.fn();
-  await act(async () => mountedRiver()?.restore(before, went));
+  const go = vi.fn();
+  await act(async () => mountedRiver()?.leave(before, go));
   await waitFor(() => expect(mayGo).toHaveBeenCalledOnce());
   ask("f-notes-1");
   await act(async () => answer(true));
   await shown("f-notes-1");
-  expect(went).not.toHaveBeenCalled();
+  expect(go).not.toHaveBeenCalled();
+});
+
+it("counts the person's own steps, so that what is looked up slowly moves nobody", async () => {
+  await opened();
+  const turn = mapTurn();
+  goTo("Settings");
+  await screen.findByRole("heading", { name: "Settings" });
+  expect(mapTurn()).not.toBe(turn);
+});
+
+it("opens nothing for whoever asked, once they may not be moved", async () => {
+  await opened();
+  const may = vi.fn(() => false);
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-0"), { open: may });
+  });
+  await waitFor(() => expect(may).toHaveBeenCalled());
+  await settle();
+  expect(leaf()).toBeNull();
+  expect(screen.getByRole("heading", { name: "Messages" })).toBeInTheDocument();
+
+  // Asked again before the file opens: they are at its folder by then, and there it ends.
+  may.mockReset().mockReturnValueOnce(true).mockReturnValue(false);
+  act(() => {
+    landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-0"), { open: may });
+  });
+  await screen.findByRole("list", { name: "Notes entries" });
+  await waitFor(() => expect(may).toHaveBeenCalledTimes(2));
+  await settle();
+  expect(leaf()).toBeNull();
 });

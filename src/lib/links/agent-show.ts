@@ -156,6 +156,19 @@ function switchViewKeepingDrafts(view: PrimaryView, onCommit?: () => void): void
 /** Monotonic token invalidating in-flight `findInDrives` lookups superseded by a newer apply/Back/dismiss. */
 let pendingApplyToken = 0;
 
+/** A file an agent showed is on its way over the map. */
+let coming = false;
+
+/** The file of an earlier show is not wanted any more; what the person asked for goes on. */
+function giveUpComing(): void {
+  if (coming) forgetRiverRequests();
+  coming = false;
+}
+
+/** What waits already, where it came after `event`: the one that is late does not take its place. */
+const newer = (waiting: WindowShowEvent | null, event: WindowShowEvent): WindowShowEvent | null =>
+  waiting !== null && waiting.seq > event.seq ? waiting : null;
+
 function openPathTarget(
   event: Extract<WindowShowEvent, { kind: "path" }>,
   commitActive: () => void,
@@ -169,16 +182,24 @@ function openPathTarget(
       : null;
   const still = stillHere();
   const typing = isUserTyping();
+  // It takes a while to find the file and to go there: whoever begins to write meanwhile is asked first.
+  const may = () => {
+    if (token !== pendingApplyToken) return false;
+    if (!isUserTyping() || typing) return true;
+    wait();
+    return false;
+  };
   /** It was asked for itself: a file opens, as one a link leads to does. */
   const show = ({ node, ...target }: EntryPlace) => {
     if (token !== pendingApplyToken) return;
-    // Its folder was read meanwhile: whoever went on, or began to write, is asked first.
-    if (!still() || (isUserTyping() && !typing)) {
+    if (!still()) {
       wait();
       return;
     }
+    if (!may()) return;
     const files = canShowView("files");
     const inFiles = () => {
+      coming = false;
       if (token !== pendingApplyToken || !files) return;
       switchViewKeepingDrafts("files", () => {
         if (token !== pendingApplyToken) return;
@@ -186,7 +207,12 @@ function openPathTarget(
         filesTargetStore.getState().show({ ...target, open: true });
       });
     };
-    if (!openOnItsStone({ ...target, node }, files ? inFiles : undefined, commitActive)) inFiles();
+    const shown = () => {
+      coming = false;
+      commitActive();
+    };
+    coming = openOnItsStone({ ...target, node }, files ? inFiles : undefined, shown, may);
+    if (!coming) inFiles();
   };
   if (known !== null && !canLandOnRiverNow()) {
     show({ ...known, node: null });
@@ -223,8 +249,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
 
   apply(event) {
     const token = ++pendingApplyToken;
-    // The file of an earlier show may still be on its way.
-    forgetRiverRequests();
+    giveUpComing();
     const state = get();
     // Keep the person's ORIGINAL place from before the first agent show in a row.
     const returnTo: AgentShowReturnTo = state.returnTo ?? {
@@ -234,15 +259,17 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     };
     const commitActive = () => {
       if (token !== pendingApplyToken) return;
-      set({
+      set(({ waiting }) => ({
         active: event,
-        waiting: null,
+        waiting: newer(waiting, event),
         returnTo,
         pendingRiverRestore: null,
-      });
+      }));
     };
     if (event.kind === "path") {
-      openPathTarget(event, commitActive, token, () => set({ waiting: event }));
+      openPathTarget(event, commitActive, token, () =>
+        set(({ waiting }) => ({ waiting: newer(waiting, event) ?? event })),
+      );
     } else if (canShowView(RIVER_VIEW)) {
       switchViewKeepingDrafts(RIVER_VIEW, commitActive);
     } else if (!hasViewDoor() && mountedRiver() !== null) {
@@ -252,34 +279,34 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
 
   goBack() {
     const token = ++pendingApplyToken;
-    forgetRiverRequests();
+    giveUpComing();
     const { returnTo } = get();
     if (returnTo === null) {
       set({ active: null, waiting: null });
       return;
     }
-    const targetView = returnTo.view;
-    const riverSnap = returnTo.river;
-    const filesSnap = returnTo.filesTarget;
-    switchViewKeepingDrafts(targetView, () => {
+    const { view: targetView, river: riverSnap, filesTarget: filesSnap } = returnTo;
+    const go = () => {
       if (token !== pendingApplyToken) return;
-      const host = mountedRiver();
-      // Kept until the river goes: whoever stays with the file can still go back later.
-      const went = () => {
+      switchViewKeepingDrafts(targetView, () => {
         if (token !== pendingApplyToken) return;
+        const host = mountedRiver();
         set({
           active: null,
           waiting: null,
           returnTo: null,
           pendingRiverRestore: host === null ? riverSnap : null,
         });
-      };
-      if (targetView === "files" && filesSnap !== null) {
-        filesTargetStore.getState().show(filesSnap);
-      }
-      if (host !== null && riverSnap !== null) host.restore(riverSnap, went);
-      else went();
-    });
+        if (targetView === "files" && filesSnap !== null) {
+          filesTargetStore.getState().show(filesSnap);
+        }
+        if (riverSnap !== null) host?.restore(riverSnap);
+      });
+    };
+    // The file the agent showed is asked while it can be seen, before a room comes over it.
+    const host = primaryViewStore.getState().view === RIVER_VIEW ? mountedRiver() : null;
+    if (host !== null && riverSnap !== null) host.leave(riverSnap, go);
+    else go();
   },
 
   dismissWaiting() {
@@ -309,6 +336,7 @@ providePendingRiverRestore(() => agentShowStore.getState().takePendingRiverResto
 /** Reset store state between tests. */
 export function resetAgentShowForTest(): void {
   pendingApplyToken += 1;
+  coming = false;
   agentShowStore.setState({
     waiting: null,
     active: null,

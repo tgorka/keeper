@@ -80,6 +80,7 @@ import { openSetting } from "@/lib/open-setting";
 import { giveFocusBack } from "@/lib/places/question-focus";
 import {
   type LocatedRiverNode,
+  type RequestRiverNodeOptions,
   useRequestedNode,
   useRequestedPlace,
 } from "@/lib/places/requested-place";
@@ -2740,7 +2741,7 @@ export default function RiverView({
   const followNodeLink = async (
     link: string,
     onMissing?: () => void,
-    open?: boolean,
+    open?: RequestRiverNodeOptions["open"],
   ): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
@@ -2757,7 +2758,8 @@ export default function RiverView({
     }
     const { node, path } = state.hit;
     // An address outside keeper is opened by a press alone, and here nobody pressed it.
-    const opens = open === true && node.kind !== "Collection" && node.source === undefined;
+    const may = () => typeof open !== "function" || open();
+    const opens = Boolean(open) && node.kind !== "Collection" && node.source === undefined;
     // Open before them already: there is nothing to leave for it.
     const leaf = openShown.current;
     if (
@@ -2770,6 +2772,7 @@ export default function RiverView({
     }
     return new Promise<LocatedRiverNode | null>((done) => {
       const resolve = (located: LocatedRiverNode | null) => {
+        if (located !== null && opens && !may()) return done(null);
         if (located !== null && opens) {
           // What stands over the map, as a room's chat, would lie over the file.
           setOpened(null);
@@ -2780,7 +2783,7 @@ export default function RiverView({
       file.leave(
         () => {
           const liveFrame = frameRef.current;
-          if (liveFrame === null || asked !== walk.ticket()) {
+          if (liveFrame === null || asked !== walk.ticket() || !may()) {
             resolve(null);
             return;
           }
@@ -2818,7 +2821,11 @@ export default function RiverView({
       );
     });
   };
-  const goNodeLink = async (link: string, onMissing?: () => void, open?: boolean) => {
+  const goNodeLink = async (
+    link: string,
+    onMissing?: () => void,
+    open?: RequestRiverNodeOptions["open"],
+  ) => {
     const located = await followNodeLink(link, onMissing, open);
     // A room that was left for it gave the focus to nobody, for where it led would have it.
     if (located === null && document.activeElement === document.body) {
@@ -2892,7 +2899,7 @@ export default function RiverView({
     });
   };
   useRequestedPlace(places.byId, goPlace, detached, frame && room === null ? walk.landing : null);
-  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null, walk.ticket);
+  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null, walkedRef);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -3453,28 +3460,28 @@ export default function RiverView({
   agentShowRef.current = agentShow;
   useEffect(() => {
     if (detached) return;
-    const restore = (raw: unknown, went?: () => void) => {
+    /** The very file they had open before stays as it is, with what they wrote in it. */
+    const stays = (snap: AgentRiverSnap): boolean => {
+      const { openLeaf: open } = agentShowRef.current;
+      return open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
+    };
+    const leave = (raw: unknown, go: () => void) => {
+      if (stays(raw as AgentRiverSnap)) return go();
+      const asked = press();
+      leaveRawFile(() => {
+        // Asked for something else while the file thought: that stands now.
+        if (asked === ticket()) go();
+      });
+    };
+    const restore = (raw: unknown) => {
       const snap = raw as AgentRiverSnap | null;
       if (snap === null) return;
-      // A file that is on its way is not wanted any more, and one that is open says whether it may go.
-      const asked = press();
-      const { openLeaf: open } = agentShowRef.current;
-      // The very file they had open before stays as it is, with what they wrote in it.
-      const stays =
-        open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
-      const go = () => {
-        // Asked for something else while the file thought: that stands now.
-        if (asked !== ticket()) return;
-        const cur = agentShowRef.current;
-        if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
-        else cur.endSearch();
-        if (!stays) putFile(snap.openLeaf);
-        setSelection(snap.selection);
-        void cur.revisit(snap.request, snap.bankOffset);
-        went?.();
-      };
-      if (stays) go();
-      else leaveRawFile(go);
+      const cur = agentShowRef.current;
+      if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
+      else cur.endSearch();
+      if (!stays(snap)) putFile(snap.openLeaf);
+      setSelection(snap.selection);
+      void cur.revisit(snap.request, snap.bankOffset);
     };
     const unregister = registerRiverShowHost({
       snapshot: (): AgentRiverSnap => {
@@ -3487,6 +3494,7 @@ export default function RiverView({
           openLeaf: cur.openLeaf,
         };
       },
+      leave,
       restore,
     });
     const pending = takePendingRiverRestore();
@@ -3502,7 +3510,6 @@ export default function RiverView({
     };
     const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>, fromRoom: boolean) => {
       const cur = agentShowRef.current;
-      press();
       putFile(null);
       if (active.kind === "node") {
         setSelection(null);

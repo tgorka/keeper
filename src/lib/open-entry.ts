@@ -53,15 +53,17 @@ export function asking(): () => boolean {
 /**
  * Ask the river for `place`. `false`: it cannot, and nothing was asked. `shown` runs once the river
  * stands there, `inFiles` where the map turns out not to know the node; without it the map says so.
+ * `may` is asked on the way, before anything moves.
  */
 export function openOnItsStone(
   place: EntryPlace,
   inFiles: (() => void) | undefined,
   shown?: () => void,
+  may?: () => boolean,
 ): boolean {
   if (place.node === null || primaryViewStore.getState().view === "files") return false;
   return landOnRiverNodeNow(nodeLink(place.domain, place.node), {
-    open: true,
+    open: may ?? true,
     onArrive: shown,
     onMissing: inFiles,
   });

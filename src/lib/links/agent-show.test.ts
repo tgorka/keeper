@@ -125,9 +125,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
         snapshots.push(currentRiver);
         return currentRiver;
       },
-      restore: (snap, went) => {
+      leave: (_, go) => go(),
+      restore: (snap) => {
         restored.push(snap);
-        went?.();
       },
     });
 
@@ -210,9 +210,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unreg = registerRiverShowHost({
       snapshot: () => "where they were",
-      restore: (snap, went) => {
+      leave: (_, go) => go(),
+      restore: (snap) => {
         restored.push(snap);
-        went?.();
       },
     });
     const goNode = vi.fn(async () => ({
@@ -241,7 +241,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       expect(goNode).toHaveBeenCalledExactlyOnceWith(
         "keeper://d/alpha/node/n-1",
         expect.any(Function),
-        true,
+        expect.any(Function),
       );
       expect(agentShowStore.getState().active).toMatchObject({ seq: 1, kind: "path" });
       expect(filesTargetStore.getState().target).toBeNull();
@@ -297,26 +297,76 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       expect(requestedNodeStore.getState().link).toBeNull();
     });
 
-    it("keeps the way back for a person whose file may not go", async () => {
+    it("asks the file before the view changes, and keeps the way back when it may not go", () => {
       let may = false;
+      const seen: string[] = [];
       const unreg = registerRiverShowHost({
         snapshot: () => "where they were",
-        restore: (_, went) => void (may && went?.()),
+        leave: (_, go) => {
+          seen.push(primaryViewStore.getState().view);
+          if (may) go();
+        },
+        restore: () => {},
       });
       try {
-        primaryViewStore.setState({ view: RIVER_VIEW });
         agentShowStore.getState().receive(nodeEvent({ seq: 1 }));
+        expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
         agentShowStore.getState().goBack();
+        expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
         expect(agentShowStore.getState()).toMatchObject({
           active: { seq: 1 },
-          returnTo: { river: "where they were" },
+          returnTo: { view: "notes", river: "where they were" },
         });
         may = true;
         agentShowStore.getState().goBack();
+        expect(seen).toEqual([RIVER_VIEW, RIVER_VIEW]);
+        expect(primaryViewStore.getState().view).toBe("notes");
         expect(agentShowStore.getState()).toMatchObject({ active: null, returnTo: null });
       } finally {
         unreg();
       }
+    });
+
+    it("gives way to a newer show, on the map too, and never takes the place of one that waits", async () => {
+      const walk = { ticket: () => turn, press: () => ++turn };
+      let turn = 1;
+      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
+      const { unmount } = renderHook(() =>
+        useRequestedNode(goNode, false, undefined, { current: walk }),
+      );
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      const may = goNode.mock.calls[0][2];
+      expect(may).toBeTypeOf("function");
+      expect((may as () => boolean)()).toBe(true);
+
+      // The first is on its way over the map: the second stops it, and is shown itself.
+      const next = slowFolder();
+      agentShowStore.getState().receive(knownPath(2));
+      expect(turn).toBe(2);
+      expect((may as () => boolean)()).toBe(false);
+
+      // While its folder is read a third comes that may only wait, and the person begins to write.
+      agentShowStore.getState().receive({ ...knownPath(3), bringForward: false });
+      document.body.appendChild(document.createElement("textarea")).focus();
+      await next();
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 3 } });
+      expect(goNode).toHaveBeenCalledOnce();
+      unmount();
+    });
+
+    it("lets a person write who begins to on the way over the map", async () => {
+      const goNode = vi.fn<Parameters<typeof useRequestedNode>[0]>(() => new Promise(() => {}));
+      const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      const may = goNode.mock.calls[0][2] as () => boolean;
+      document.body.appendChild(document.createElement("textarea")).focus();
+      expect(may()).toBe(false);
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 1 } });
+      unmount();
     });
 
     it("does not come after Back", async () => {
@@ -381,9 +431,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const doorCalls: PrimaryView[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
-      restore: (snap, went) => {
+      leave: (_, go) => go(),
+      restore: (snap) => {
         restored.push(snap);
-        went?.();
       },
     });
     const releaseDoor = holdViewDoor((go, view) => {
@@ -442,9 +492,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
-      restore: (snap, went) => {
+      leave: (_, go) => go(),
+      restore: (snap) => {
         restored.push(snap);
-        went?.();
       },
     });
 
@@ -526,9 +576,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     const restored: unknown[] = [];
     const unregRiver = registerRiverShowHost({
       snapshot: () => riverSnap,
-      restore: (snap, went) => {
+      leave: (_, go) => go(),
+      restore: (snap) => {
         restored.push(snap);
-        went?.();
       },
     });
 
