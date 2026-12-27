@@ -1163,16 +1163,17 @@ impl Files {
                     &mut |_| {},
                 ) {
                     Ok(stage) => {
-                        let swapped = match std::fs::symlink_metadata(body) {
+                        let post_meta = std::fs::symlink_metadata(body);
+                        let swapped = match &post_meta {
                             Ok(meta) => {
                                 meta.file_type().is_symlink()
                                     || !meta.is_file()
                                     || pending.source_id.is_some_and(|exp| {
                                         let now_dev =
-                                            crate::local::held::dev_of_metadata(body, &meta);
+                                            crate::local::held::dev_of_metadata(body, meta);
                                         let now_ino =
                                             keeper_folder::stability::FileSample::from_metadata(
-                                                &meta,
+                                                meta,
                                             )
                                             .inode;
                                         (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
@@ -1180,13 +1181,20 @@ impl Files {
                                     })
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                            Err(error) => return Err(FilesError::storage("put", &error)),
+                            Err(_) => false,
                         };
                         if stage.upload.content_id != pending.content_id || swapped {
                             self.queue.settle(&pending.request_id, None)?;
                             crate::queue::Queue::release_handoff(&handoff)?;
                             report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                             return Ok(report);
+                        }
+                        if let Err(error) = post_meta {
+                            // Post-stage source verification failed with an I/O error (e.g.
+                            // PermissionDenied): drop the unverified handoff receipt so the next
+                            // flush must re-verify the source rather than promoting it blindly.
+                            crate::queue::Queue::release_handoff(&handoff)?;
+                            return Err(FilesError::storage("put", &error));
                         }
                         report.bytes_sent += stage.upload.bytes_sent;
                         report.parts_sent += stage.upload.parts_sent;

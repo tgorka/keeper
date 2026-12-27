@@ -3650,6 +3650,65 @@ fn exdev_staging_cleanup_dir_sync_and_conservative_replay_keep_journal() {
         matches!((r_sub_idx, r_marker_idx), (Some(s), Some(m)) if s < m),
         "EXDEV replay must fsync parent directory before removing journal: {replay_syncs:?}"
     );
+
+    // (d) On Unix, EXDEV remote delete must fail closed BEFORE isolating the file if `dir.id()`
+    // reports dev == 0 (unknown volume device id).
+    let mut h3 = Here::new(false);
+    let (_sub3, c_id) = h3.file_in("sub", "c.md", WHOLE);
+    h3.passes(2);
+    delete_on_server(&h3.world, &c_id);
+    let marker3 = h3.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    let sub3_path = h3.path("sub");
+    let sub3_real = sub3_path.canonicalize().unwrap_or(sub3_path.clone());
+    let sub3_match = sub3_path.clone();
+    let sub3_real_match = sub3_real.clone();
+    crate::local::held::DEV_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some(Box::new(move |p: &Path| {
+            let p_real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            (p == sub3_match || p_real == sub3_real_match).then_some(0)
+        }));
+    });
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker3.clone()));
+    h3.passes(2);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    crate::local::held::DEV_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+    assert_eq!(
+        h3.read("sub/c.md").as_deref(),
+        Some(WHOLE),
+        "EXDEV delete with dev == 0 must fail closed before isolating file"
+    );
+    let isolated_on_zero: Vec<_> = fs::read_dir(&sub3_path)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper.rm."))
+        .collect();
+    assert!(
+        isolated_on_zero.is_empty(),
+        "no .keeper.rm.* file may be created without non-zero local_dev: {isolated_on_zero:?}"
+    );
+
+    // (e) Legacy EXDEV journal without `local_dev` must be retained on Unix when `.keeper.rm.*`
+    // returns ENOENT (ambiguous between completed delete and unmounted empty mountpoint).
+    let legacy_id = ulid::Ulid::new();
+    let legacy_journal = marker3.join(format!("deleted.{legacy_id}.json"));
+    let legacy_json = serde_json::json!({
+        "entry_id": c_id,
+        "drive": DRIVE,
+        "generation": h3.dev.files.local.folder_generation(DRIVE).unwrap().unwrap(),
+        "path": "sub/c.md",
+        "content_id": cid(WHOLE),
+        "size": WHOLE.len(),
+        "mtime_ns": "0",
+        "inode": 1,
+        "local_aside": format!(".keeper.rm.{legacy_id}.tmp"),
+    });
+    fs::write(&legacy_journal, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    h3.passes(2);
+    assert!(
+        legacy_journal.exists(),
+        "legacy EXDEV journal without local_dev must be retained on ENOENT on Unix"
+    );
 }
 
 #[cfg(unix)]
@@ -3861,7 +3920,6 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
     .unwrap()
     .with_receipt_wait(Duration::from_millis(500));
     let flush_res = files_put.flush();
-    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         !armed_put.load(Ordering::SeqCst),
         "stage_put hook must have fired"
@@ -3871,6 +3929,27 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         "PermissionDenied from post-stage_put symlink_metadata must fail closed: {flush_res:?}"
     );
     assert_eq!(live_with(&h.world, q_body), 0);
+
+    // A second flush while the source directory is STILL locked must NOT promote the
+    // unverified staged handoff receipt without re-verifying the source.
+    let second_flush_res = files_put.flush();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(second_flush_res, Err(crate::FilesError::Storage(_))),
+        "second flush while source stays unreadable must not promote unverified handoff: {second_flush_res:?}"
+    );
+    assert_eq!(
+        live_with(&h.world, q_body),
+        0,
+        "unverified handoff must not have been committed on second flush"
+    );
+
+    // Once permissions are restored, a subsequent flush re-verifies the source and commits
+    // cleanly without wedging the queue.
+    let third_flush = files_put.flush().expect("flush after unlock");
+    assert_eq!(third_flush.len(), 1);
+    assert_eq!(third_flush[0].outcome, crate::PutOutcome::Accepted);
+    assert_eq!(live_with(&h.world, q_body), 1);
 
     // (c) Post-upload_proposal symlink_metadata PermissionDenied in review.rs::operation must fail
     // closed rather than returning WireOp.

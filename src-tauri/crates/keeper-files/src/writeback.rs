@@ -2715,10 +2715,17 @@ impl Files {
             // inside `dir` on the same volume, keep the journal until either
             // durable unlink or successful put-back, and replay it on restart.
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+                let local_dev = dir.id().ok().map(|(dev, _)| dev).filter(|&dev| dev != 0);
+                #[cfg(unix)]
+                if local_dev.is_none() {
+                    forget();
+                    tracing::warn!("files: exdev delete refused without known directory device id");
+                    return false;
+                }
                 let local_aside_name = format!(".keeper.rm.{id}.tmp");
                 let mut exdev_note = AsideNote::of(seen, generation);
                 exdev_note.local_aside = Some(local_aside_name.clone());
-                exdev_note.local_dev = dir.id().ok().map(|(dev, _)| dev).filter(|&dev| dev != 0);
+                exdev_note.local_dev = local_dev;
                 // Stage outside the `deleted.` prefix so an interrupted replace
                 // is never mistaken for a user payload file moved aside.
                 let part_name = format!("journal.{id}.tmp");
@@ -2975,14 +2982,18 @@ impl Files {
                         // retain the journal until the directory is reachable again.
                         continue;
                     };
-                    if let Some(expected_dev) = note.local_dev {
-                        match local_dir.id() {
-                            Ok((now_dev, _)) if now_dev == expected_dev => {}
+                    let volume_confirmed = match note.local_dev {
+                        Some(expected_dev) => match local_dir.id() {
+                            Ok((now_dev, _)) if now_dev == expected_dev => true,
                             // Different volume device id (unmounted mountpoint) or stat failure:
                             // retain the journal until the original volume returns.
                             _ => continue,
-                        }
-                    }
+                        },
+                        // Legacy EXDEV journal without a recorded device id: on Unix an empty
+                        // unmounted mountpoint is indistinguishable from ENOENT, so keep the
+                        // journal on ENOENT while still resolving the file if present.
+                        None => cfg!(not(unix)),
+                    };
                     let local_aside = OsStr::new(&local_name);
                     let moved = match local_dir.file(local_aside) {
                         Ok(found) => Some(found.map(|(_, sample)| sample)),
@@ -2991,7 +3002,7 @@ impl Files {
                     };
                     match moved {
                         None => {
-                            if local_dir.sync().is_err() {
+                            if !volume_confirmed || local_dir.sync().is_err() {
                                 continue;
                             }
                             true

@@ -1276,12 +1276,14 @@ fn s1196_f5_a_shared_left_out_folder_is_made_private_before_use() {
 
 /// Renames from `dev`'s folder into its state cross devices from here on,
 /// as under a unit that mounts the two apart (makistack's `ReadWritePaths`).
+#[cfg(unix)]
 fn state_apart(dev: &Device) {
     let state = dev._state.path().to_path_buf();
     crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(state));
 }
 
 /// Nothing of keeper's is in the served folder's `.keeper-sync/left-out`.
+#[cfg(unix)]
 fn nothing_left_in(folder: &Path) {
     assert!(
         !folder.join(".keeper-sync/left-out").exists(),
@@ -1290,6 +1292,7 @@ fn nothing_left_in(folder: &Path) {
 }
 
 /// Every name in `left`.
+#[cfg(unix)]
 fn names_in(left: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(left)
         .expect("left-out")
