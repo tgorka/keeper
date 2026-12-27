@@ -109,10 +109,12 @@ export interface IntakeState {
     answer(): Promise<string | null>;
     followGoogle(): Promise<string | null>;
     connectGoogle(): null;
-    stop(): void;
+    stop(): Promise<string | null>;
     cancel(): void;
   };
 }
+
+const STOP_LOST = "The stop did not arrive, so it goes on. Press it again.";
 
 function makeRunId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
@@ -235,10 +237,7 @@ export function intakeFace(
           label: "Stop after this file",
           icon: "stop",
           off: ask.stopping ? "It stops after this file." : null,
-          run: () => {
-            acts.stop();
-            return null;
-          },
+          run: acts.stop,
         },
       ],
       rows: [],
@@ -820,10 +819,15 @@ export function useInboxIntake(
               : available.find(({ at }) => at.domain === domain);
           if (target === undefined) return "Choose a drive.";
           const { takenBack } = begin();
+          let sent = false;
           try {
             const added = await addAddressToInbox(coreClient(), target.at, cur.address, cur.title, {
               drive: target.inbox.drive,
-              takenBack,
+              // Asked right before it goes, and at no other moment.
+              takenBack() {
+                sent = !takenBack();
+                return !sent;
+              },
             });
             if (added === null) return null;
             readAgain(target.at);
@@ -835,8 +839,9 @@ export function useInboxIntake(
             return added.notice ?? null;
           } catch (raw: unknown) {
             logFailure("places.inbox.addAddress")(raw);
-            if (takenBack()) return null;
-            return syncErrorMessage(raw, "keeper could not add this address to the inbox.");
+            const why = syncErrorMessage(raw, "keeper could not add this address to the inbox.");
+            if (!takenBack()) return why;
+            return sent ? `It had already been sent when you cancelled. ${why}` : null;
           }
         }
         return null;
@@ -918,17 +923,20 @@ export function useInboxIntake(
         if (opened) put(null);
         return null;
       },
-      stop() {
+      async stop() {
         const id = activeRunId.current;
         const cur = askRef.current;
         if (cur?.kind === "running") put({ ...cur, stopping: true });
-        if (id !== null) {
-          filesUploadCancel(id).catch((raw: unknown) => {
-            logFailure("places.inbox.uploadCancel")(raw);
-            // It goes on: it can be asked again.
-            const now = askRef.current;
-            if (now?.kind === "running" && now.runId === id) put({ ...now, stopping: false });
-          });
+        if (id === null) return null;
+        try {
+          await filesUploadCancel(id);
+          return null;
+        } catch (raw: unknown) {
+          logFailure("places.inbox.uploadCancel")(raw);
+          const now = askRef.current;
+          if (now?.kind !== "running" || now.runId !== id) return null;
+          put({ ...now, stopping: false });
+          return STOP_LOST;
         }
       },
       cancel() {

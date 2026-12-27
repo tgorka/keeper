@@ -302,7 +302,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           return null;
         } catch (raw: unknown) {
           const msg = errorSentence(raw, "Could not send your answer.");
-          setMode((prev) => (prev.kind === "answer" ? { ...prev, error: msg } : prev));
+          if (turn.current === mine) {
+            setMode((prev) => (prev.kind === "answer" ? { ...prev, error: msg } : prev));
+          }
           return msg;
         }
       },
@@ -366,7 +368,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
             return said;
           } catch (raw: unknown) {
             const msg = errorSentence(raw, "Could not start the workflow.");
-            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            if (turn.current === mine) {
+              setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            }
             return msg;
           }
         }
@@ -424,7 +428,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           });
           if (answer.outcome === "refused") {
             const msg = answer.sentence || "The server refused this workflow run.";
-            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            if (turn.current === mine) {
+              setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+            }
             return msg;
           }
           clearStartDraft(target);
@@ -433,7 +439,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
           return said;
         } catch (raw: unknown) {
           const msg = errorSentence(raw, "Could not start the workflow.");
-          setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+          if (turn.current === mine) {
+            setMode((prev) => (prev.kind === "start" ? { ...prev, error: msg } : prev));
+          }
           return msg;
         }
       },

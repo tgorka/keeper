@@ -557,7 +557,11 @@ describe("taking an upload into the inbox back", () => {
     mocks.uploadCancel.mockRejectedValue(new Error("no"));
     mocks.uploadRun.mockReturnValue(later<typeof RUN>().promise);
     await shown([ALPHA]);
-    await press("stop-upload");
+    let said: unknown;
+    await act(async () => {
+      said = await face()?.acts[0].run();
+    });
+    expect(said).toBe("The stop did not arrive, so it goes on. Press it again.");
     expect(face()?.lead).toBe(PLAN.summary);
     expect(face()?.acts[0].off).toBeNull();
   });

@@ -844,12 +844,15 @@ export function JourneyActionDialog({
                 onClick={() => {
                   stopRef.current = true;
                   setStopping(true);
+                  setError(null);
                   if (runIdRef.current !== null) {
                     filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
                       logFailure("river.uploadCancel")(raw);
                       // It goes on: it can be asked again.
+                      if (!busyRef.current) return;
                       stopRef.current = false;
                       setStopping((was) => (was === null ? null : false));
+                      setError("The stop did not arrive, so it goes on. Press it again.");
                     });
                   }
                 }}

@@ -57,6 +57,8 @@ function makeRunId(): string {
   ).join("");
 }
 
+const STOP_LOST = "The stop did not arrive, so it goes on. Press it again.";
+
 /** What came of files sent as bytes: added, waiting for review, and not sent or refused. */
 function addedSummary(items: readonly CreatedItem[], refused: number): string {
   if (items.length === 0) return "Nothing was added to the inbox.";
@@ -98,6 +100,7 @@ export function InboxDropDialog({
   );
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [stopLost, setStopLost] = useState(false);
   const stopRef = useRef(false);
   const runIdRef = useRef<string | null>(null);
   const aliveRef = useRef(true);
@@ -561,6 +564,11 @@ export function InboxDropDialog({
                         ? state.progress.sentence
                         : `${state.progress.sentence} (${pct}%)`}
                   </p>
+                  {stopLost && (
+                    <p className="journey-action-error" role="alert">
+                      {STOP_LOST}
+                    </p>
+                  )}
                 </div>
                 <footer className="journey-action-foot">
                   <button
@@ -570,12 +578,15 @@ export function InboxDropDialog({
                     onClick={() => {
                       stopRef.current = true;
                       setStopping(true);
+                      setStopLost(false);
                       if (runIdRef.current !== null) {
                         filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
                           logFailure("river.uploadCancel")(raw);
                           // It goes on: it can be asked again.
                           stopRef.current = false;
-                          if (aliveRef.current) setStopping(false);
+                          if (!aliveRef.current) return;
+                          setStopping(false);
+                          setStopLost(true);
                         });
                       }
                     }}

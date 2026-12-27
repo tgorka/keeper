@@ -3,7 +3,7 @@
  * the place it is meant for, `Put it there now`, and files added from the map. What each does on the
  * drive is `drive-actions.test.ts`'s.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
@@ -275,6 +275,41 @@ describe("an address added where a place is in several drives (E07-REQ-16)", () 
     expect(uploadRun).toHaveBeenCalledTimes(1);
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("says that a stop did not arrive, and lets it be pressed again", async () => {
+    vi.mocked(inboxDropActions.resolveInboxDestination).mockResolvedValue({
+      folder: { entryId: "e-new", drive: "main", path: "inbox/new" },
+      meantFor: "notes",
+      waits: true,
+    });
+    render(
+      <JourneyActionDialog
+        request={{ kind: "add-files", parentId: "notes", parentTitle: "Notes" }}
+        client={client}
+        domain={DOMAIN}
+        filesShell={{
+          rename: vi.fn(),
+          deletePlan: vi.fn(),
+          delete: vi.fn(),
+          pickSources: async () => ["/tmp/a.txt", "/tmp/b.txt"],
+          uploadPlan: async () => ({ refusal: null }) as never,
+          uploadRun: () => new Promise(() => {}),
+          uploadCancel: () => Promise.reject(new Error("no")),
+        }}
+        onClose={vi.fn()}
+        onComplete={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    await screen.findByText("2 items selected");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    const stop = await screen.findByRole("button", { name: "Stop after this file" });
+    // The run has its number once the upload began.
+    await act(async () => {});
+    fireEvent.click(stop);
+    expect(await screen.findByText(/^The stop did not arrive/)).toBeDefined();
+    expect((stop as HTMLButtonElement).disabled).toBe(false);
   });
 
   it.each(["while keeper looks at them", "while they go"])("can be stopped %s", async (when) => {

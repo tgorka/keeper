@@ -48,6 +48,8 @@ export interface NewRecordingState extends Pick<RecordingsHere, "setup" | "folde
     ask(drive?: string | null): string | null;
     change(part: Partial<RecordingAsk>): void;
     cancel(): void;
+    /** The question goes, as one runs now: nobody took it back. */
+    close(): void;
     start(): Promise<string | null>;
   };
 }
@@ -219,6 +221,7 @@ function asking(
     ],
     choices,
     cancel: state.do.cancel,
+    close: state.do.close,
     acts: [
       {
         id: "start",
@@ -330,6 +333,7 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
         turn.current += 1;
         put(null);
       },
+      close: () => put(null),
       async start() {
         turn.current += 1;
         const mine = turn.current;

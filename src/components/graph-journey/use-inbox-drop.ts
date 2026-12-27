@@ -60,8 +60,7 @@ const hoverElOf = (el: Element | null, a: UseInboxDropArgs) =>
     ? (a.viewRef.current.querySelector('[data-place-stone="inbox"]') ?? a.viewRef.current)
     : null);
 
-const STILL_ADDING =
-  "keeper is still adding what came before. Finish that first, then drop or paste this again.";
+const ONE_AT_A_TIME = "Answer or close what is open first, then drop or paste this again.";
 
 export function useInboxDrop(args: UseInboxDropArgs) {
   const [request, setRequest] = useState<InboxDropRequest | null>(null);
@@ -85,7 +84,7 @@ export function useInboxDrop(args: UseInboxDropArgs) {
     (el: Element | null, payload: RawPayload) => {
       const a = ref.current;
       // One question at a time: another would take the place of this one, and its answer.
-      if (asked.current !== null) return a.onRefuse(STILL_ADDING);
+      if (asked.current !== null) return a.onRefuse(ONE_AT_A_TIME);
       const hit = hitDropTarget(el, {
         stones: a.stones,
         placeHereId: a.placeHere?.id ?? null,
