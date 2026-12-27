@@ -1220,18 +1220,31 @@ impl Reader {
         let Some((generation, place)) = self.enter(&call_id, Kind::Command, place) else {
             return;
         };
-        // The deadline, decided by whoever comes first.
-        let conn = Arc::clone(&self.conn);
+        // The deadline, decided by whoever comes first. Holds only a `Weak`
+        // handle so a completed command or closing connection is never retained
+        // until the 120s deadline elapses, and aborts as soon as the command
+        // task finishes or is dropped.
+        struct AbortOnDrop(AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let timer_conn = Arc::downgrade(&self.conn);
         let id = call_id.clone();
-        tokio::spawn(async move {
+        let timer = tokio::spawn(async move {
             tokio::time::sleep(deadline).await;
-            conn.decide_with(&id, Some(generation), |entry| {
-                reply_frame(&id, Err(deadline_error(&id, entry.started)))
-            });
+            if let Some(conn) = timer_conn.upgrade() {
+                conn.decide_with(&id, Some(generation), |entry| {
+                    reply_frame(&id, Err(deadline_error(&id, entry.started)))
+                });
+            }
         });
+        let timer_guard = AbortOnDrop(timer.abort_handle());
         let conn = Arc::clone(&self.conn);
         let id = call_id.clone();
         let task = tokio::spawn(async move {
+            let _timer = timer_guard;
             // The task's share of the place: a started command keeps it
             // until its handler has returned.
             let _place = place;

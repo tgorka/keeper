@@ -5,6 +5,7 @@ import { LoginScreen } from "@/components/auth/login-screen";
 import { KeptText } from "@/components/kept-text";
 import { AppShell } from "@/components/layout/app-shell";
 import { AppToaster } from "@/components/layout/app-toaster";
+import { LockGate } from "@/components/lock/lock-gate";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
 import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
@@ -30,7 +31,14 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
-import { encryptionPosture, firstRunSetupDone, telemetryStudyStop } from "@/lib/ipc/client";
+import {
+  encryptionPosture,
+  firstRunSetupDone,
+  listenWindowLockChanged,
+  lockStateGet,
+  telemetryStudyStop,
+  type WindowLockStateVm,
+} from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
@@ -85,7 +93,77 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
  */
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
+declare global {
+  interface Window {
+    /** Written synchronously by `ipc::platform_plugin` before the bundle runs. */
+    __KEEPER_WINDOW_LOCKED__?: boolean;
+  }
+}
+
+function initialWindowLockState(): WindowLockStateVm {
+  const locked = typeof window !== "undefined" && window.__KEEPER_WINDOW_LOCKED__ === true;
+  return {
+    locked,
+    reason: locked ? "started_locked" : null,
+    unlockAvailable: false,
+  };
+}
+
+/**
+ * Root application gate (Story 2.5, `E02-REQ-26`): when Rust boots the window
+ * locked (`window.__KEEPER_WINDOW_LOCKED__ === true`), `<LockGate />` mounts on
+ * frame 0 and `UnlockedApp` never mounts — zero app stores, hooks, or IPC
+ * commands fire behind the lock.
+ */
 function App() {
+  const [lockState, setLockState] = useState<WindowLockStateVm>(initialWindowLockState);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    if (lockState.locked) {
+      void lockStateGet()
+        .then((next) => {
+          if (active) setLockState(next);
+        })
+        .catch(() => {
+          // Stay locked on read failure (fail closed).
+          if (active) {
+            setLockState((prev) => ({ ...prev, locked: true }));
+          }
+        });
+    }
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void listenWindowLockChanged((next) => {
+        if (active) setLockState(next);
+      })
+        .then((stop) => {
+          if (active) unlisten = stop;
+          else stop();
+        })
+        .catch(logFailure("app.windowLockListen"));
+    }
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [lockState.locked]);
+
+  if (lockState.locked) {
+    return (
+      <LockGate
+        state={lockState}
+        onUnlocked={() =>
+          setLockState({ locked: false, reason: null, unlockAvailable: lockState.unlockAvailable })
+        }
+      />
+    );
+  }
+
+  return <UnlockedApp />;
+}
+
+function UnlockedApp() {
   useCloseReport();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.

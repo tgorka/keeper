@@ -76,6 +76,21 @@ impl SealedPort {
         self.0.unlock(vault)
     }
 
+    /// Take the five purpose sealing keys directly (for processes like
+    /// `keeperd` and `keeper`'s window that receive derived keys from
+    /// `keeper-key` and never hold `Vault` / `K`).
+    ///
+    /// Rejects with [`NotUnlocked::Keys`] unless all five port purposes
+    /// (`Queue`, `Plan`, `Draft`, `Settings`, `State`) are present once each
+    /// and share one identical root header.
+    ///
+    /// # Errors
+    ///
+    /// [`NotUnlocked`]: the port stays as it was.
+    pub fn unlock_keys(&self, keys: [SealingKey; 5]) -> Result<(), NotUnlocked> {
+        self.0.unlock_keys(keys)
+    }
+
     /// Every call from now on is answered with [`Closed::Locked`], and so is a
     /// change that waits for its turn. Calls that are under way go on to their
     /// end, and with the last of them the keys are wiped. This waits for that,
@@ -132,6 +147,37 @@ impl Keys {
             key(Purpose::Settings)?,
             key(Purpose::State)?,
         ]))
+    }
+
+    fn from_parts(keys: [SealingKey; 5]) -> Result<Self, NotUnlocked> {
+        const EXPECTED: [keeper_vault::Purpose; 5] = [
+            keeper_vault::Purpose::Queue,
+            keeper_vault::Purpose::Plan,
+            keeper_vault::Purpose::Draft,
+            keeper_vault::Purpose::Settings,
+            keeper_vault::Purpose::State,
+        ];
+        let header = *keys[0].header();
+        let mut seen = [false; 5];
+        for key in &keys {
+            if *key.header() != header {
+                return Err(NotUnlocked::Keys);
+            }
+            let Some(slot) = EXPECTED
+                .iter()
+                .position(|purpose| *purpose == key.purpose())
+            else {
+                return Err(NotUnlocked::Keys);
+            };
+            if seen[slot] {
+                return Err(NotUnlocked::Keys);
+            }
+            seen[slot] = true;
+        }
+        if !seen.into_iter().all(|present| present) {
+            return Err(NotUnlocked::Keys);
+        }
+        Ok(Self(keys))
     }
 
     fn for_place(&self, place: &Place<'_>) -> Option<&SealingKey> {
@@ -233,6 +279,15 @@ impl<F: Folders> Side<F> {
 
     fn unlock(&self, vault: &Vault) -> Result<(), NotUnlocked> {
         let keys = Keys::of(vault).map_err(|_| NotUnlocked::Keys)?;
+        self.install_keys(keys)
+    }
+
+    fn unlock_keys(&self, keys: [SealingKey; 5]) -> Result<(), NotUnlocked> {
+        let keys = Keys::from_parts(keys)?;
+        self.install_keys(keys)
+    }
+
+    fn install_keys(&self, keys: Keys) -> Result<(), NotUnlocked> {
         let mut state = held(&self.state);
         match state.stage {
             Stage::Open(_) => Err(NotUnlocked::Open),

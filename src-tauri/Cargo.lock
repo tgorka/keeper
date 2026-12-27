@@ -4254,6 +4254,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-hq-client",
  "keeper-jobs",
+ "keeper-key",
  "keeper-keyed",
  "keeper-link-api",
  "keeper-logfile",
@@ -4269,11 +4270,13 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sealed",
  "keeper-sessions",
  "keeper-settings",
  "keeper-settings-api",
  "keeper-telemetry",
  "keeper-testkit",
+ "keeper-vault",
  "keeper-wire-api",
  "keyring",
  "libc",
@@ -4320,6 +4323,7 @@ dependencies = [
  "url",
  "wry",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -4761,6 +4765,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "ulid 1.2.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5709,6 +5714,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sealed",
  "keeper-search",
  "keeper-sessions",
  "keeper-testkit",
@@ -5717,6 +5723,7 @@ dependencies = [
  "keeper-wire-api",
  "matrix-sdk",
  "rusqlite",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.118",
@@ -5730,6 +5737,8 @@ dependencies = [
  "url",
  "uuid",
  "x11rb",
+ "zbus",
+ "zeroize",
 ]
 
 [[package]]

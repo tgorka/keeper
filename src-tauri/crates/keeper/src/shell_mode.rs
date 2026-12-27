@@ -54,6 +54,30 @@ static PAIR: Mutex<Option<OwnedFd>> = Mutex::new(None);
 /// The channel to `keeperd`, once attached.
 static CHANNEL: OnceLock<Arc<ShellChannel>> = OnceLock::new();
 
+/// Derived-key handles held by a protected `Mode::Shell` window so they are
+/// wiped immediately when `keeperd`'s pair closes or the window exits.
+static PROTECTION_HANDLES: OnceLock<(keeper_keyed::Keyed, Arc<keeper_sealed::SealedPort>)> =
+    OnceLock::new();
+
+/// Record the unlocked `keeper-keyed` and `keeper-sealed` handles for this
+/// protected shell process so [`wipe_protection_keys`] locks both on exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn store_protection_handles(
+    keyed: keeper_keyed::Keyed,
+    sealed: Arc<keeper_sealed::SealedPort>,
+) {
+    let _ = PROTECTION_HANDLES.set((keyed, sealed));
+}
+
+/// Wipe derived database and sealing keys held by this shell process
+/// (idempotent; no-op in `Never` mode).
+pub(crate) fn wipe_protection_keys() {
+    if let Some((keyed, sealed)) = PROTECTION_HANDLES.get() {
+        let _ = sealed.lock(Duration::from_secs(5));
+        keyed.lock();
+    }
+}
+
 /// Set once the attach has settled (attached or refused).
 static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
@@ -421,10 +445,12 @@ pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
         match attached {
             Ok(channel) => {
                 channel.closed().await;
+                wipe_protection_keys();
                 // Said in the log by the stop itself, once its deadline stands.
                 crate::quitting::by_system(&app, "the background service stopped");
             }
             Err(AttachRefusal::Digest { ours, theirs }) => {
+                wipe_protection_keys();
                 tracing::warn!(target: "keeper::shell", %ours, %theirs, "keeper's background service runs a different version of keeper; the window does not attach");
                 crate::launch::offer_restart(
                     &app,
@@ -434,6 +460,7 @@ pub(crate) fn attach(app: AppHandle, data_dir: PathBuf) {
                 );
             }
             Err(error) => {
+                wipe_protection_keys();
                 crate::quitting::by_system(
                     &app,
                     "the background service does not take this window",

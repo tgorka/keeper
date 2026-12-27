@@ -41,6 +41,8 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 mod key_keeper;
 mod notify;
+#[cfg(target_os = "linux")]
+mod unlock_host;
 
 /// Stopped by a signal.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -325,12 +327,97 @@ mod desktop {
 
     /// Validates both envelope and latch (if present) through `keeper-vault`
     /// without a key and without writing a byte (vault format §48, §73, §75).
-    fn verify_vault_unopened(dir: &Path) -> LockedState {
-        #[cfg(target_os = "linux")]
-        let platform = keeper_vault::Platform::Linux;
-        #[cfg(target_os = "macos")]
-        let platform = keeper_vault::Platform::MacOs;
+    #[cfg(target_os = "linux")]
+    fn inspect_unopened(dir: &Path) -> (LockedState, keeper_key::UnlockDiag) {
+        use keeper_key::UnlockDiag;
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan();
+        match keeper_keyed::inspect(&device) {
+            keeper_keyed::ProtectionStanding::Never
+            | keeper_keyed::ProtectionStanding::Recovery => {
+                // Distinguish missing envelope from unreadable/symlinked folder.
+                let env_path = keeper_paths::protection::envelope_folder(dir).join("envelope");
+                let diag = match std::fs::symlink_metadata(&env_path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        UnlockDiag::EnvelopeMissing
+                    }
+                    _ => UnlockDiag::EnvelopeDamaged,
+                };
+                return (LockedState::Recovery, diag);
+            }
+            keeper_keyed::ProtectionStanding::Locked => {}
+        }
 
+        let env_path = keeper_paths::protection::envelope_folder(dir);
+        let envelopes = match ReadOnlyFolder::open(&env_path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::warn!(
+                    file = "envelope",
+                    %error,
+                    "protection envelope folder cannot be read; recovery needed"
+                );
+                return (LockedState::Recovery, UnlockDiag::EnvelopeDamaged);
+            }
+        };
+        let latch_path = match keeper_paths::protection::latch_folder(dir) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(
+                    file = "latch",
+                    %error,
+                    "protection latch location cannot be resolved; recovery needed"
+                );
+                return (LockedState::Recovery, UnlockDiag::LatchDiffers);
+            }
+        };
+        let latches = match ReadOnlyFolder::open(&latch_path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::warn!(
+                    file = "latch",
+                    %error,
+                    "protection latch folder cannot be read; recovery needed"
+                );
+                return (LockedState::Recovery, UnlockDiag::LatchDiffers);
+            }
+        };
+        let protection = keeper_vault::Protection::new(
+            keeper_vault::Platform::Linux,
+            keeper_vault::Folders { envelopes, latches },
+        );
+        match protection.check_unopened(true) {
+            Ok(keeper_vault::Standing::Protected) => (LockedState::Locked, UnlockDiag::Ready),
+            Ok(keeper_vault::Standing::Recovery | keeper_vault::Standing::Never) => {
+                tracing::warn!(
+                    file = "envelope",
+                    "protection envelope is absent while protection stands; recovery needed"
+                );
+                (LockedState::Recovery, UnlockDiag::EnvelopeMissing)
+            }
+            Err(error) => {
+                let file = match &error {
+                    keeper_vault::VaultError::OtherVersion { file }
+                    | keeper_vault::VaultError::Unreadable { file, .. }
+                    | keeper_vault::VaultError::NotKept { file, .. } => *file,
+                    keeper_vault::VaultError::Recovery(
+                        keeper_vault::Recovery::EnvelopeMissing
+                        | keeper_vault::Recovery::EnvelopeDamaged
+                        | keeper_vault::Recovery::EnvelopeOlder,
+                    ) => "envelope",
+                    keeper_vault::VaultError::Recovery(keeper_vault::Recovery::LatchDiffers) => {
+                        "latch"
+                    }
+                    _ => "unknown",
+                };
+                tracing::warn!(file, %error, "protection check requires recovery");
+                (LockedState::Recovery, UnlockDiag::from_vault_error(&error))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn verify_vault_unopened(dir: &Path) -> LockedState {
+        let platform = keeper_vault::Platform::MacOs;
         let env_path = keeper_paths::protection::envelope_folder(dir);
         let envelopes = match ReadOnlyFolder::open(&env_path) {
             Ok(folder) => folder,
@@ -367,9 +454,6 @@ mod desktop {
         };
         let protection =
             keeper_vault::Protection::new(platform, keeper_vault::Folders { envelopes, latches });
-        // `encrypted_store_found: true`: `keeper-keyed` already confirmed
-        // protection stands here, so any race that drops the envelope never
-        // degrades to `Never`.
         match protection.check_unopened(true) {
             Ok(keeper_vault::Standing::Protected) => LockedState::Locked,
             Ok(keeper_vault::Standing::Recovery | keeper_vault::Standing::Never) => {
@@ -380,52 +464,103 @@ mod desktop {
                 LockedState::Recovery
             }
             Err(error) => {
-                let file = match &error {
-                    keeper_vault::VaultError::OtherVersion { file }
-                    | keeper_vault::VaultError::Unreadable { file, .. }
-                    | keeper_vault::VaultError::NotKept { file, .. } => *file,
-                    keeper_vault::VaultError::Recovery(
-                        keeper_vault::Recovery::EnvelopeMissing
-                        | keeper_vault::Recovery::EnvelopeDamaged
-                        | keeper_vault::Recovery::EnvelopeOlder,
-                    ) => "envelope",
-                    keeper_vault::VaultError::Recovery(keeper_vault::Recovery::LatchDiffers) => {
-                        "latch"
-                    }
-                    _ => "unknown",
-                };
-                tracing::warn!(file, %error, "protection check requires recovery");
+                tracing::warn!(%error, "protection check requires recovery");
                 LockedState::Recovery
             }
         }
     }
 
+    /// Leave no dumps (`AD-17`): always sets `RLIMIT_CORE = 0`, and sets
+    /// `PR_SET_DUMPABLE = 0` unless debug-only `KEEPER_TEST_DUMPABLE=1` is set
+    /// for `/proc/<pid>/fd` inspection tests.
+    #[cfg(target_os = "linux")]
+    fn harden_protected_process() -> Result<(), u8> {
+        #[cfg(debug_assertions)]
+        let keep_dumpable =
+            std::env::var_os("KEEPER_TEST_DUMPABLE").is_some_and(|value| value == "1");
+        #[cfg(not(debug_assertions))]
+        let keep_dumpable = false;
+
+        if keep_dumpable {
+            let none = rustix::process::Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            };
+            if let Err(error) = rustix::process::setrlimit(rustix::process::Resource::Core, none) {
+                tracing::error!(%error, "keeperd could not set RLIMIT_CORE=0");
+                return Err(EXIT_FAILURE);
+            }
+            return Ok(());
+        }
+        if let Err(error) = keeper_key::leave_no_dumps() {
+            tracing::error!(%error, "keeperd could not disable core dumps and ptrace");
+            return Err(EXIT_FAILURE);
+        }
+        Ok(())
+    }
+
+    enum ProtectionBoot {
+        Never,
+        Closed {
+            state: LockedState,
+            #[cfg(target_os = "linux")]
+            keyed: keeper_keyed::Keyed,
+            #[cfg(target_os = "linux")]
+            sealed: Arc<keeper_sealed::SealedPort>,
+        },
+    }
+
     /// Whether anything of protection stands in `dir` (D-118), asked before a
-    /// database opens. Returns `None` when unprotected (`INV-2`), else the
-    /// closed state (`Locked` or `Recovery`) for the small locked service.
-    fn tell(untold: keeper_keyed::Untold, dir: &Path) -> Result<Option<LockedState>, u8> {
+    /// database opens. Installs `keeper-ports::sealed`'s side once per process:
+    /// plain on `Never` (`INV-2`), locked [`keeper_sealed::SealedPort`] on
+    /// `Closed`.
+    fn tell(untold: keeper_keyed::Untold, dir: &Path) -> Result<ProtectionBoot, u8> {
         let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan();
-        let standing = match untold.without_a_key(std::slice::from_ref(&device)) {
-            Ok(standing) => standing,
+        if keeper_keyed::inspect(&device) == keeper_keyed::ProtectionStanding::Never {
+            if let Err(error) = untold.never_protected() {
+                tracing::error!("{error}");
+                return Err(EXIT_FAILURE);
+            }
+            keeper_ports::sealed::install_plain();
+            return Ok(ProtectionBoot::Never);
+        }
+
+        #[cfg(target_os = "linux")]
+        harden_protected_process()?;
+
+        let keyed = match untold.locked(&device) {
+            Ok(keyed) => keyed,
             Err(error) => {
                 tracing::error!("{error}");
                 return Err(EXIT_FAILURE);
             }
         };
-        if standing == keeper_keyed::Standing::Nothing {
-            return Ok(None);
-        }
-        let state = match keeper_keyed::inspect(&device) {
-            // `without_a_key` already saw something/unknown; fail closed.
-            keeper_keyed::ProtectionStanding::Never
-            | keeper_keyed::ProtectionStanding::Recovery => LockedState::Recovery,
-            keeper_keyed::ProtectionStanding::Locked => verify_vault_unopened(dir),
+        let sealed = Arc::new(keeper_sealed::SealedPort::locked());
+        keeper_ports::sealed::install_side(
+            Arc::clone(&sealed) as Arc<dyn keeper_ports::sealed::SmallFiles>
+        );
+
+        #[cfg(target_os = "linux")]
+        let state = inspect_unopened(dir).0;
+        #[cfg(not(target_os = "linux"))]
+        let state = {
+            let _ = (&keyed, &sealed);
+            match keeper_keyed::inspect(&device) {
+                keeper_keyed::ProtectionStanding::Locked => verify_vault_unopened(dir),
+                _ => LockedState::Recovery,
+            }
         };
         tracing::warn!(
             state = state.as_str(),
             "keeper's data on this device is closed"
         );
-        Ok(Some(state))
+        Ok(ProtectionBoot::Closed {
+            state,
+            #[cfg(target_os = "linux")]
+            keyed,
+            #[cfg(target_os = "linux")]
+            sealed,
+        })
     }
 
     pub(super) fn run() -> u8 {
@@ -451,8 +586,8 @@ mod desktop {
             Ok(lock) => Arc::new(lock),
             Err(code) => return code,
         };
-        let locked = match tell(untold, &dir) {
-            Ok(locked) => locked,
+        let boot = match tell(untold, &dir) {
+            Ok(boot) => boot,
             Err(code) => return code,
         };
         let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -465,9 +600,24 @@ mod desktop {
                 return EXIT_FAILURE;
             }
         };
-        let (code, held) = match locked {
-            Some(state) => runtime.block_on(serve_closed(lock, state, notifier.as_ref())),
-            None => runtime.block_on(serve(lock, service, notifier.as_ref())),
+        let (code, held) = match boot {
+            ProtectionBoot::Never => runtime.block_on(serve(lock, service, notifier.as_ref())),
+            #[cfg(target_os = "linux")]
+            ProtectionBoot::Closed {
+                state,
+                keyed,
+                sealed,
+            } => runtime.block_on(serve_protected(
+                lock,
+                state,
+                keyed,
+                sealed,
+                notifier.as_ref(),
+            )),
+            #[cfg(not(target_os = "linux"))]
+            ProtectionBoot::Closed { state } => {
+                runtime.block_on(serve_closed(lock, state, notifier.as_ref()))
+            }
         };
         let lock_kept = held.as_ref().is_some_and(|stopped| stopped.lock_kept);
         let ended = finish(runtime);
@@ -484,10 +634,595 @@ mod desktop {
         code
     }
 
+    /// Fetch the database key and all five sealing keys over `line` and pack
+    /// them into a validated [`keeper_key::WindowKeysBundle`].
+    #[cfg(target_os = "linux")]
+    async fn fetch_window_keys_bundle(
+        line: &keeper_key::Line,
+        starts_locked: bool,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, keeper_runtime_api::OpError> {
+        use keeper_vault::KeyName;
+        let unavailable = || keeper_daemon::shell::device_locked();
+        let db = line
+            .key(KeyName::Database)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut sealing = Vec::with_capacity(keeper_key::SEALED_PURPOSES.len());
+        for purpose in keeper_key::SEALED_PURPOSES {
+            let key = line
+                .key(KeyName::Sealing(purpose))
+                .await
+                .map_err(|_| unavailable())?;
+            sealing.push(key);
+        }
+        let sealing: [keeper_vault::SingleKey; 5] =
+            sealing.try_into().map_err(|_| unavailable())?;
+        let bundle = keeper_key::WindowKeysBundle::new(starts_locked, db, sealing)
+            .map_err(|_| unavailable())?;
+        Ok(bundle.encode())
+    }
+
+    /// Fetch SQLCipher key and 5 sealing keys for `keeperd` itself.
+    #[cfg(target_os = "linux")]
+    async fn fetch_daemon_keys(
+        line: &keeper_key::Line,
+    ) -> Result<(keeper_keyed::Key, [keeper_vault::SealingKey; 5]), String> {
+        use keeper_vault::KeyName;
+        let db_single = line
+            .key(KeyName::Database)
+            .await
+            .map_err(|e| format!("database key: {e}"))?;
+        let db_key = db_single
+            .database()
+            .ok_or_else(|| "unexpected key kind for Database".to_owned())?;
+        let sql_key = keeper_keyed::Key::raw(db_key.raw())
+            .map_err(|e| format!("database key format: {e}"))?;
+        let mut sealing = Vec::with_capacity(keeper_key::SEALED_PURPOSES.len());
+        for purpose in keeper_key::SEALED_PURPOSES {
+            let single = line
+                .key(KeyName::Sealing(purpose))
+                .await
+                .map_err(|e| format!("sealing key {purpose:?}: {e}"))?;
+            let key = single
+                .sealing()
+                .ok_or_else(|| format!("unexpected key kind for {purpose:?}"))?;
+            sealing.push(key);
+        }
+        let sealing: [keeper_vault::SealingKey; 5] = sealing
+            .try_into()
+            .map_err(|_| "missing sealing keys".to_owned())?;
+        Ok((sql_key, sealing))
+    }
+
+    /// Atomic rollback when `keeperd` fails to open stores after `keeper-key`
+    /// entered `State::Open`: asks `keeper-key` to lock, settles and closes
+    /// immediately (no stores were opened), and waits for confirmed
+    /// `State::Locked` (or `Lost::Locked`). Returns `Ok(())` ONLY on confirmed
+    /// lock; returns `Err(())` if rollback could not be confirmed (fatal).
+    #[cfg(target_os = "linux")]
+    async fn rollback_keeper_key(line: &keeper_key::Line) -> Result<(), ()> {
+        use keeper_key::{Lost, Seen, State};
+        let mut seen = line.seen();
+        let _ = line.lock_by_hand().await;
+        let _ = line.settled().await;
+        let _ = line.closed().await;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(50),
+            seen.wait_for(|state| matches!(state, Seen::State(State::Locked) | Seen::Ended(_))),
+        )
+        .await;
+        match waited {
+            Ok(Ok(state)) => match *state {
+                Seen::State(State::Locked) | Seen::Ended(Lost::Locked) => Ok(()),
+                Seen::Ended(Lost::Line) => {
+                    tracing::error!(
+                        target: "keeper::daemon",
+                        "keeper-key line ended before confirming State::Locked during rollback"
+                    );
+                    Err(())
+                }
+                _ => Err(()),
+            },
+            _ => {
+                tracing::error!(
+                    target: "keeper::daemon",
+                    "timed out waiting for keeper-key to confirm State::Locked during rollback"
+                );
+                Err(())
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TrackedLine {
+        line: Arc<keeper_key::Line>,
+        /// `true` ONLY when this specific connection observed `State::Locked`
+        /// (closed) at connect time; `false` when it connected to an
+        /// already-open `keeper-key` (e.g. `keeperd` restart or reconnect).
+        started_closed: bool,
+        locked_epoch: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn track_line(
+        connected: keeper_key::Line,
+        unlock_host: &crate::unlock_host::UnlockHost,
+    ) -> TrackedLine {
+        use keeper_key::{Seen, State};
+        let started_closed = !matches!(
+            *connected.seen().borrow(),
+            Seen::State(State::Open { .. } | State::Closing { .. })
+        );
+        let locked_epoch = if started_closed {
+            unlock_host.begin_locked_epoch()
+        } else {
+            unlock_host.current_epoch()
+        };
+        TrackedLine {
+            line: Arc::new(connected),
+            started_closed,
+            locked_epoch,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_line_opens(line: Option<&TrackedLine>) -> Result<(), keeper_key::Lost> {
+        match line {
+            Some(tracked) => tracked.line.opens().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Full Linux protected lifecycle (`E02-REQ-14..17`, `E02-REQ-23..26`,
+    /// `AD-12`, `AD-13`): serves [`LockedHeadless`] while closed, launches the
+    /// standalone unlock window on `open_window`, transitions atomically into
+    /// open [`Headless`] once `keeper-key` opens and `keeper-keyed` proves the
+    /// key on core stores (rolling back to confirmed `State::Locked` on any
+    /// store failure), and returns to [`LockedHeadless`] on lock or `keeper-key`
+    /// disconnect.
+    #[cfg(target_os = "linux")]
+    async fn serve_protected(
+        lock: Arc<DataLock>,
+        initial_state: LockedState,
+        keyed: keeper_keyed::Keyed,
+        sealed: Arc<keeper_sealed::SealedPort>,
+        notifier: Option<&crate::notify::Notifier>,
+    ) -> (u8, Option<keeper_daemon::Stopped>) {
+        use keeper_key::{Line, Lost, Reason, Seen, State, UnlockDiag};
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            tracing::error!("keeperd could not install its signal handlers");
+            return (EXIT_FAILURE, None);
+        };
+
+        let data_dir = lock.data_dir().to_path_buf();
+        let key_socket = keeper_wire_api::place::key_socket_path(&data_dir);
+        let build = option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned();
+        let (retry_tx, mut retry_rx) =
+            tokio::sync::mpsc::channel::<crate::unlock_host::RetryLineMsg>(8);
+        let inspect: crate::unlock_host::DiagInspector =
+            Arc::new(|dir: &Path| inspect_unopened(dir));
+        let unlock_host = crate::unlock_host::UnlockHost::new(
+            data_dir.clone(),
+            Arc::clone(&inspect),
+            retry_tx.clone(),
+        );
+
+        let mut held_lock = Some(lock);
+        let mut locked_state = initial_state;
+        let mut notified_ready = false;
+        let mut line: Option<TrackedLine> = if locked_state == LockedState::Locked {
+            Line::connect(&key_socket, &build)
+                .await
+                .ok()
+                .map(|connected| track_line(connected, &unlock_host))
+        } else {
+            None
+        };
+        let mut reconnect_once = false;
+
+        let notify_status = |notified_ready: &mut bool, status: &str| {
+            if let Some(notifier) = notifier {
+                if !*notified_ready {
+                    *notified_ready = true;
+                    notifier.notify(&format!("READY=1\nSTATUS={status}"));
+                } else {
+                    notifier.notify(&format!("STATUS={status}"));
+                }
+            }
+        };
+
+        loop {
+            // Fast path: if the already-connected `Line` started Open/Closing
+            // (e.g. `keeperd` restarted while `keeper-key` kept `K`), skip
+            // starting `LockedHeadless` and attempt to open directly.
+            let initial_already_open = line.as_ref().is_some_and(|t| !t.started_closed);
+
+            let mut locked_headless = if initial_already_open {
+                None
+            } else {
+                let Some(lock) = held_lock.take() else {
+                    return (EXIT_FAILURE, None);
+                };
+                match LockedHeadless::start_with_open_window(
+                    lock,
+                    locked_state,
+                    Some(unlock_host.open_window_handler()),
+                ) {
+                    Ok(headless) => {
+                        notify_status(&mut notified_ready, locked_state.as_str());
+                        Some(headless)
+                    }
+                    Err(error) => {
+                        tracing::error!("{error}");
+                        return (EXIT_FAILURE, None);
+                    }
+                }
+            };
+
+            // Wait while locked until `keeper-key` opens or a signal stops us.
+            // `started_closed` is read from the ACTUAL connected `Line` (never
+            // snapshotted before a retry/delayed `Line::connect`), so a
+            // reconnect to an already-open `keeper-key` can never grant
+            // `fresh_unlock = true`.
+            let opened: TrackedLine = if initial_already_open {
+                match line.take() {
+                    Some(active) => active,
+                    None => continue,
+                }
+            } else {
+                loop {
+                    let reconnect_delay = async {
+                        if reconnect_once && line.is_none() && locked_state == LockedState::Locked {
+                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = interrupt.recv() => {
+                            if let Some(notifier) = notifier {
+                                notifier.notify("STOPPING=1");
+                            }
+                            unlock_host.close_all().await;
+                            let stopped = match locked_headless.take() {
+                                Some(headless) => Some(headless.stop_reporting().await),
+                                None => None,
+                            };
+                            return (EXIT_OK, stopped);
+                        }
+                        _ = terminate.recv() => {
+                            if let Some(notifier) = notifier {
+                                notifier.notify("STOPPING=1");
+                            }
+                            unlock_host.close_all().await;
+                            let stopped = match locked_headless.take() {
+                                Some(headless) => Some(headless.stop_reporting().await),
+                                None => None,
+                            };
+                            return (EXIT_OK, stopped);
+                        }
+                        Some(ack) = retry_rx.recv() => {
+                            if line.is_none() {
+                                let (state_now, _) = inspect(&data_dir);
+                                locked_state = state_now;
+                                if locked_state == LockedState::Locked {
+                                    if let Ok(connected) = Line::connect(&key_socket, &build).await {
+                                        line = Some(track_line(connected, &unlock_host));
+                                        reconnect_once = false;
+                                    }
+                                }
+                            }
+                            let ready_closed = line.as_ref().is_some_and(|tracked| {
+                                tracked.started_closed
+                                    && matches!(
+                                        *tracked.line.seen().borrow(),
+                                        Seen::State(State::Locked)
+                                    )
+                            });
+                            let _ = ack.send(ready_closed);
+                        }
+                        () = reconnect_delay => {
+                            reconnect_once = false;
+                            if line.is_none() {
+                                if let Ok(connected) = Line::connect(&key_socket, &build).await {
+                                    line = Some(track_line(connected, &unlock_host));
+                                }
+                            }
+                        }
+                        outcome = wait_line_opens(line.as_ref()) => {
+                            match outcome {
+                                Ok(()) => {
+                                    if let Some(active) = line.take() {
+                                        break active;
+                                    }
+                                }
+                                Err(Lost::Locked | Lost::Line) => {
+                                    line = None;
+                                    reconnect_once = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let TrackedLine {
+                line: opened_line,
+                started_closed: from_locked_transition,
+                locked_epoch,
+            } = opened;
+
+            // Transition Locked -> Open: fetch derived keys, prove on core DBs,
+            // unlock SealedPort. On ANY failure, roll back atomically to
+            // confirmed `State::Locked` BEFORE reporting `StoreDamaged` (and
+            // never report `StoreDamaged` if rollback itself failed).
+            let unlocked_stores = match fetch_daemon_keys(&opened_line).await {
+                Ok((sql_key, sealing_keys)) => {
+                    match keyed.unlock(sql_key, keeper_keyed::Core::MustBeThere) {
+                        Ok(()) => match sealed.unlock_keys(sealing_keys) {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                keyed.lock();
+                                Err(format!("sealed port unlock: {error}"))
+                            }
+                        },
+                        Err(error) => Err(format!("database key proof failed: {error}")),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+
+            if let Err(reason) = unlocked_stores {
+                tracing::error!(
+                    target: "keeper::daemon",
+                    reason,
+                    "stores failed to open after keeper-key opened; rolling back to State::Locked"
+                );
+                match rollback_keeper_key(&opened_line).await {
+                    Ok(()) => {
+                        unlock_host.send_failed(UnlockDiag::StoreDamaged).await;
+                    }
+                    Err(()) => {
+                        if let Some(notifier) = notifier {
+                            notifier.notify("STOPPING=1");
+                        }
+                        unlock_host
+                            .send_failed(UnlockDiag::ServiceUnavailable)
+                            .await;
+                        unlock_host.close_all().await;
+                        let stopped = match locked_headless.take() {
+                            Some(headless) => Some(headless.stop_reporting().await),
+                            None => None,
+                        };
+                        return (EXIT_FAILURE, stopped);
+                    }
+                }
+                drop(opened_line);
+                // `keeper-key` exits with Renew (75) after locking so systemd
+                // restarts it fresh; schedule one delayed reconnect and resume
+                // serving LockedHeadless.
+                line = None;
+                reconnect_once = true;
+                if let Some(headless) = locked_headless.take() {
+                    let stopped = headless.stop_reporting().await;
+                    if stopped.lock_kept {
+                        return (EXIT_FAILURE, Some(stopped));
+                    }
+                    held_lock = Some(stopped.lock);
+                }
+                continue;
+            }
+
+            // Consume any verified fresh-unlock continuation token BEFORE
+            // binding the open `wire.sock` (still under `LockedHeadless`), so
+            // `KeyAccepted` is bound to this exact transition epoch.
+            let fresh_link = if from_locked_transition {
+                unlock_host.take_triggered_if_accepted(locked_epoch).await
+            } else {
+                unlock_host.close_all().await;
+                None
+            };
+
+            // Drain LockedHeadless to reclaim `Arc<DataLock>` before opening
+            // the full `Headless` service on the same socket and lock.
+            let data_lock = if let Some(headless) = locked_headless.take() {
+                let stopped = headless.stop_reporting().await;
+                if stopped.lock_kept {
+                    let _ = sealed.lock(std::time::Duration::from_secs(5));
+                    keyed.lock();
+                    if rollback_keeper_key(&opened_line).await.is_ok() {
+                        unlock_host.send_failed(UnlockDiag::StoreDamaged).await;
+                    } else {
+                        unlock_host
+                            .send_failed(UnlockDiag::ServiceUnavailable)
+                            .await;
+                        unlock_host.close_all().await;
+                    }
+                    return (EXIT_FAILURE, Some(stopped));
+                }
+                stopped.lock
+            } else {
+                match held_lock.take() {
+                    Some(lock) => lock,
+                    None => {
+                        let _ = sealed.lock(std::time::Duration::from_secs(5));
+                        keyed.lock();
+                        if rollback_keeper_key(&opened_line).await.is_ok() {
+                            unlock_host.send_failed(UnlockDiag::StoreDamaged).await;
+                        } else {
+                            unlock_host
+                                .send_failed(UnlockDiag::ServiceUnavailable)
+                                .await;
+                            unlock_host.close_all().await;
+                        }
+                        return (EXIT_FAILURE, None);
+                    }
+                }
+            };
+
+            let key_line = Arc::clone(&opened_line);
+            let window_keys: keeper_daemon::WindowKeySource =
+                Arc::new(move |fresh_unlock: bool| {
+                    let key_line = Arc::clone(&key_line);
+                    // `fresh_unlock == false` => `starts_locked = true` (E02-REQ-26).
+                    Box::pin(
+                        async move { fetch_window_keys_bundle(&key_line, !fresh_unlock).await },
+                    )
+                });
+
+            install_layers();
+            let hq = DaemonHq::open(&data_dir);
+            let headless =
+                match Headless::start_protected(data_lock, build.clone(), Some(hq), window_keys) {
+                    Ok(headless) => headless,
+                    Err(error) => {
+                        tracing::error!(
+                            target: "keeper::daemon",
+                            %error,
+                            "open keeperd failed to start; rolling back to State::Locked"
+                        );
+                        let _ = sealed.lock(std::time::Duration::from_secs(5));
+                        keyed.lock();
+                        if rollback_keeper_key(&opened_line).await.is_ok() {
+                            unlock_host.send_failed(UnlockDiag::StoreDamaged).await;
+                        } else {
+                            unlock_host
+                                .send_failed(UnlockDiag::ServiceUnavailable)
+                                .await;
+                            unlock_host.close_all().await;
+                        }
+                        return (EXIT_FAILURE, None);
+                    }
+                };
+
+            let status_word = if headless.store().switched_on() {
+                "catalogue"
+            } else {
+                "launcher"
+            };
+            notify_status(&mut notified_ready, status_word);
+
+            // Spawn the fresh-unlocked continuation window ONLY when `fresh_link`
+            // was explicitly confirmed by the active unlock child for this locked
+            // transition, and send `Opened` ONLY when `open_window_fresh`
+            // actually spawned it (never on error or coalesced concurrent start).
+            if let Some(link) = fresh_link {
+                match headless.open_window_fresh(link).await {
+                    Ok(()) => {
+                        unlock_host.send_opened().await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "keeper::daemon",
+                            reason = %error.reason,
+                            "keeperd could not spawn the fresh-unlocked window"
+                        );
+                        unlock_host
+                            .send_failed(UnlockDiag::ServiceUnavailable)
+                            .await;
+                        // Close the unlock child cleanly so no orphaned `unlock_mode`
+                        // remains alive after `keeperd` enters `Open` (where `retry_rx`
+                        // is no longer polled).
+                        unlock_host.close_all().await;
+                    }
+                }
+            } else {
+                // Opened externally / no fresh continuation — close any standing
+                // unlock window cleanly without emitting a misleading error.
+                unlock_host.close_all().await;
+            }
+
+            // Serve Open until a signal stops `keeperd` (preserving `K` in
+            // `keeper-key`) OR `keeper-key` transitions to `Shutting`/`Locked`/disconnect.
+            let mut seen = opened_line.seen();
+            let mut settled_sent = false;
+            enum OpenEnd {
+                Signal,
+                Shutting,
+                Gone,
+            }
+            let end = loop {
+                {
+                    let current = *seen.borrow();
+                    match current {
+                        Seen::State(State::Shutting { .. }) => break OpenEnd::Shutting,
+                        Seen::State(State::Locked) | Seen::Ended(_) => break OpenEnd::Gone,
+                        Seen::State(State::Closing { reason, .. })
+                            if reason != Reason::Deadline && !settled_sent =>
+                        {
+                            settled_sent = true;
+                            let _ = opened_line.settled().await;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::select! {
+                    _ = interrupt.recv() => break OpenEnd::Signal,
+                    _ = terminate.recv() => break OpenEnd::Signal,
+                    changed = seen.changed() => {
+                        if changed.is_err() {
+                            break OpenEnd::Gone;
+                        }
+                    }
+                }
+            };
+
+            match end {
+                OpenEnd::Signal => {
+                    if let Some(notifier) = notifier {
+                        notifier.notify("STOPPING=1");
+                    }
+                    tracing::info!(target: "keeper::daemon", "protected keeperd is stopping");
+                    let stopped = headless.stop_reporting().await;
+                    let _ = sealed.lock(std::time::Duration::from_secs(5));
+                    keyed.lock();
+                    return (EXIT_OK, Some(stopped));
+                }
+                OpenEnd::Shutting | OpenEnd::Gone => {
+                    tracing::info!(
+                        target: "keeper::daemon",
+                        "keeper-key is locking or disconnected; closing stores and returning to Locked"
+                    );
+                    let stopped = headless.stop_reporting().await;
+                    let _ = sealed.lock(std::time::Duration::from_secs(5));
+                    keyed.lock();
+                    if matches!(end, OpenEnd::Shutting) {
+                        let _ = opened_line.closed().await;
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            seen.wait_for(|state| {
+                                matches!(state, Seen::State(State::Locked) | Seen::Ended(_))
+                            }),
+                        )
+                        .await;
+                    }
+                    drop(opened_line);
+                    if stopped.lock_kept {
+                        tracing::error!(
+                            target: "keeper::daemon",
+                            "open keeperd could not release its lock cleanly during lock transition"
+                        );
+                        return (EXIT_FAILURE, Some(stopped));
+                    }
+                    held_lock = Some(stopped.lock);
+                    locked_state = inspect(&data_dir).0;
+                    line = None;
+                    reconnect_once = true;
+                }
+            }
+        }
+    }
+
     /// Serve the small locked service until a signal: holds `keeper.lock`,
     /// binds `wire.sock` answering only `open_window` and `"locked"` /
     /// `"recovery"`, and opens zero databases or network connections
     /// (D-118, AD-13, E02-REQ-16, INV-6).
+    #[cfg(not(target_os = "linux"))]
     async fn serve_closed(
         lock: Arc<DataLock>,
         state: LockedState,

@@ -721,3 +721,63 @@ fn no_capability_reaches_the_companion_window() {
     }
     assert!(files >= 6, "{files}");
 }
+
+/// E02-REQ-26: when the window lock gate is closed, ONLY `LOCKED_COMMANDS`
+/// (`lock_state_get`, `lock_window_unlock`) are admitted on `main`, and EVERY
+/// other registered command on `main` and EVERY command on every non-main
+/// window is refused with `WINDOW_LOCKED`.
+#[test]
+fn locked_window_refuses_every_command_except_lock_gate_on_main() {
+    let all = registered();
+    for &cmd in LOCKED_COMMANDS {
+        assert!(all.iter().any(|n| n == cmd), "{cmd} is registered");
+        assert!(admits_when_locked("main", cmd), "main {cmd}");
+        for label in [
+            "journey-0123456789abcdef",
+            "messages",
+            "quick-capture",
+            "voice",
+            "print-a1",
+            "unlock",
+            "companion",
+        ] {
+            assert!(!admits_when_locked(label, cmd), "{label} {cmd}");
+        }
+    }
+    for name in all
+        .iter()
+        .filter(|n| !LOCKED_COMMANDS.contains(&n.as_str()))
+    {
+        assert!(
+            !admits_when_locked("main", name),
+            "main {name} refused while locked"
+        );
+        assert!(
+            !admits_when_locked("journey-0123456789abcdef", name),
+            "journey {name} refused while locked"
+        );
+    }
+    let refused = serde_json::to_value(WINDOW_LOCKED).expect("json");
+    assert_eq!(refused["code"], "REFUSED");
+    assert_eq!(refused["reason"], "window_locked");
+
+    // Exercise the live `check_gate` lock check (`window_lock::is_locked()` -> M5).
+    struct ResetLock;
+    impl Drop for ResetLock {
+        fn drop(&mut self) {
+            crate::window_lock::set_locked(false, None);
+        }
+    }
+    let _reset = ResetLock;
+    crate::window_lock::set_locked(
+        true,
+        Some(crate::window_lock::WindowLockReason::StartedLocked),
+    );
+    assert!(check_gate("main", "lock_state_get").is_ok());
+    assert!(check_gate("main", "lock_window_unlock").is_ok());
+    let err = check_gate("main", "app_ping").expect_err("app_ping must be refused while locked");
+    assert_eq!(err.reason, "window_locked");
+    let err = check_gate("journey-0123456789abcdef", "lock_state_get")
+        .expect_err("non-main window must be refused while locked");
+    assert_eq!(err.reason, "window_locked");
+}

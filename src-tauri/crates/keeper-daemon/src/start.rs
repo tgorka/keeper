@@ -25,13 +25,28 @@
 //! `docs/constraints-and-limitations.md` (`command-fds` 0.3.4): this is the
 //! one spawn path of the shell, and its closure calls only `fcntl`.
 
+use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::PathBuf;
 
 use command_fds::CommandFdExt as _;
+use zeroize::Zeroizing;
 
 /// The variable naming the shell's end of the pair.
 pub const SHELL_FD_VAR: &str = "KEEPER_SHELL_FD";
+
+/// The variable naming the read end of the one-shot key-bundle pipe handed to
+/// `Mode::Shell` on a protected device (`E02-REQ-25`, `E02-REQ-26`).
+pub const SHELL_KEY_FD_VAR: &str = "KEEPER_SHELL_KEY_FD";
+
+/// The variable naming the unlock window's end of its JSON-lines control
+/// socket pair with `keeperd` (carries zero key material).
+pub const UNLOCK_CTRL_FD_VAR: &str = "KEEPER_UNLOCK_CTRL_FD";
+
+/// The variable naming the lent `keeper-key` connection descriptor handed to
+/// the unlock window (`AD-12`: `keeperd` connects and lends the fd; `K` travels
+/// directly from the unlock window to `keeper-key`).
+pub const UNLOCK_KEY_FD_VAR: &str = "KEEPER_UNLOCK_KEY_FD";
 
 /// How keeperd's unit has glibc keep freed memory. Measured for keeperd alone,
 /// so the window it starts has none of them.
@@ -55,6 +70,17 @@ pub struct Started {
     /// `keeperd`'s end of the pair.
     pub stream: tokio::net::UnixStream,
     /// Whether the parent's copy of the shell's end was still close-on-exec
+    /// after the spawn (`None`: it could not be read).
+    pub parent_cloexec: Option<bool>,
+}
+
+/// What starting the standalone unlock window handed back.
+pub struct StartedUnlock {
+    /// The unlock window's process, for its reaper.
+    pub child: tokio::process::Child,
+    /// `keeperd`'s end of the control socket pair (JSON lines, zero secrets).
+    pub ctrl: tokio::net::UnixStream,
+    /// Whether the parent's copy of the control end was still close-on-exec
     /// after the spawn (`None`: it could not be read).
     pub parent_cloexec: Option<bool>,
 }
@@ -109,27 +135,31 @@ impl ShellStarter {
     /// runtime. `Err`: the pair could not be made, or the shell could not
     /// be executed (nothing was written on the pair).
     pub fn start(&self) -> std::io::Result<Started> {
+        self.start_with_key_bytes(None)
+    }
+
+    /// Start the shell with the pair's other end and, on a protected device,
+    /// the read end of a one-shot close-on-exec pipe holding the opaque
+    /// encoded derived-key bundle (`E02-REQ-25`, `E02-REQ-26`).
+    pub fn start_with_key_bytes(
+        &self,
+        key_bytes: Option<Zeroizing<Vec<u8>>>,
+    ) -> std::io::Result<Started> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         let theirs = OwnedFd::from(theirs);
         let fd = theirs.as_raw_fd();
-        let mut command = tokio::process::Command::new(&self.exe);
-        command
-            .args(&self.args)
-            .env(SHELL_FD_VAR, fd.to_string())
-            // keeperd's own readiness channel when a systemd unit runs it
-            // (`Type=notify`, E03 S1): the window never speaks for keeperd.
-            .env_remove("NOTIFY_SOCKET")
-            .kill_on_drop(false);
-        for ours in ALLOCATOR_VARS {
-            command.env_remove(ours);
+        let mut env_vars = vec![(SHELL_FD_VAR, fd.to_string())];
+        let mut fds = vec![theirs];
+        if let Some(bytes) = key_bytes {
+            let (reader, mut writer) = std::io::pipe()?;
+            writer.write_all(&bytes)?;
+            drop(writer);
+            drop(bytes);
+            let key_fd = OwnedFd::from(reader);
+            env_vars.push((SHELL_KEY_FD_VAR, key_fd.as_raw_fd().to_string()));
+            fds.push(key_fd);
         }
-        command.preserved_fds(vec![theirs]);
-        let child = command.spawn()?;
-        // The parent's copy, still owned by `command`, read back (never
-        // assumed), then closed with it: `keeperd` keeps no copy, so the
-        // pair ends when the shell exits.
-        let parent_cloexec = cloexec_of(fd);
-        drop(command);
+        let (child, parent_cloexec) = self.spawn_with_fds(&env_vars, fds)?;
         let ours_cloexec = rustix::io::fcntl_getfd(&ours)
             .ok()
             .map(|flags| flags.contains(rustix::io::FdFlags::CLOEXEC));
@@ -149,6 +179,73 @@ impl ShellStarter {
             stream,
             parent_cloexec,
         })
+    }
+
+    /// Start the standalone unlock window (`unlock_mode`) with its JSON-lines
+    /// control socket pair and an optional lent connection to `keeper-key`.
+    pub fn start_unlock(&self, key_fd: Option<OwnedFd>) -> std::io::Result<StartedUnlock> {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        let theirs = OwnedFd::from(theirs);
+        let ctrl_fd = theirs.as_raw_fd();
+        let mut env_vars = vec![(UNLOCK_CTRL_FD_VAR, ctrl_fd.to_string())];
+        let mut fds = vec![theirs];
+        if let Some(kfd) = key_fd {
+            rustix::io::fcntl_setfd(&kfd, rustix::io::FdFlags::CLOEXEC)
+                .map_err(std::io::Error::from)?;
+            env_vars.push((UNLOCK_KEY_FD_VAR, kfd.as_raw_fd().to_string()));
+            fds.push(kfd);
+        }
+        let (child, parent_cloexec) = self.spawn_with_fds(&env_vars, fds)?;
+        tracing::info!(
+            target: "keeper::daemon",
+            unlock_pid = child.id(),
+            fd = ctrl_fd,
+            parent_cloexec = ?parent_cloexec,
+            exe = %self.exe.display(),
+            "keeperd started keeper's unlock window"
+        );
+        ours.set_nonblocking(true)?;
+        let ctrl = tokio::net::UnixStream::from_std(ours)?;
+        Ok(StartedUnlock {
+            child,
+            ctrl,
+            parent_cloexec,
+        })
+    }
+
+    /// The single fork-to-exec spawn path in `keeperd` and `keeper-daemon`.
+    fn spawn_with_fds(
+        &self,
+        env_vars: &[(&str, String)],
+        fds: Vec<OwnedFd>,
+    ) -> std::io::Result<(tokio::process::Child, Option<bool>)> {
+        let first_fd = fds.first().map(|fd| fd.as_raw_fd());
+        let mut command = tokio::process::Command::new(&self.exe);
+        command
+            .args(&self.args)
+            // keeperd's own readiness channel when a systemd unit runs it
+            // (`Type=notify`, E03 S1): the window never speaks for keeperd.
+            .env_remove("NOTIFY_SOCKET")
+            // Strip any stale FD variables from the parent environment before
+            // installing only the variables for this spawn.
+            .env_remove(SHELL_FD_VAR)
+            .env_remove(SHELL_KEY_FD_VAR)
+            .env_remove(UNLOCK_CTRL_FD_VAR)
+            .env_remove(UNLOCK_KEY_FD_VAR)
+            .kill_on_drop(false);
+        for ours in ALLOCATOR_VARS {
+            command.env_remove(ours);
+        }
+        for (name, value) in env_vars {
+            command.env(name, value);
+        }
+        command.preserved_fds(fds);
+        let child = command.spawn()?;
+        // The parent's copy, still owned by `command`, read back (never
+        // assumed), then closed with it: `keeperd` keeps no copy.
+        let parent_cloexec = first_fd.and_then(cloexec_of);
+        drop(command);
+        Ok((child, parent_cloexec))
     }
 }
 
@@ -320,5 +417,47 @@ mod tests {
         )
         .await;
         assert!(matches!(ended, Ok(Ok(_))), "the pair ends with the shell");
+    }
+
+    /// `start_with_key_bytes` passes the encoded key bundle over a close-on-exec
+    /// pipe at `KEEPER_SHELL_KEY_FD` and closes the parent's write end so the
+    /// child sees EOF immediately after the exact payload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_with_key_bytes_delivers_pipe_payload_and_closes_write_end() {
+        let script = r#"test -p "/dev/fd/$KEEPER_SHELL_KEY_FD" || exit 8; cat <&"$KEEPER_SHELL_KEY_FD" >&"$KEEPER_SHELL_FD""#;
+        let starter = ShellStarter::command("bash", &["-c", script]);
+        let payload = Zeroizing::new(b"opaque-bundle-payload".to_vec());
+        let mut started = starter
+            .start_with_key_bytes(Some(payload))
+            .expect("the shell starts with key pipe");
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), started.stream.read_to_end(&mut got))
+            .await
+            .expect("child responds")
+            .unwrap();
+        assert_eq!(got, b"opaque-bundle-payload");
+        let status = started.child.wait().await.unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    /// `start_unlock` delivers the control pair and optional lent key fd without
+    /// setting `KEEPER_SHELL_FD`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_unlock_delivers_ctrl_and_optional_key_fd() {
+        let (_key_peer, key_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let script = r#"test -z "${KEEPER_SHELL_FD-}" || exit 7; test -S "/dev/fd/$KEEPER_UNLOCK_CTRL_FD" || exit 8; test -S "/dev/fd/$KEEPER_UNLOCK_KEY_FD" || exit 9; echo "unlock-ok" >&"$KEEPER_UNLOCK_CTRL_FD""#;
+        let starter = ShellStarter::command("bash", &["-c", script]);
+        let mut started = starter
+            .start_unlock(Some(OwnedFd::from(key_end)))
+            .expect("unlock starts");
+        let mut lines = BufReader::new(started.ctrl).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("unlock writes")
+            .unwrap()
+            .expect("line");
+        assert_eq!(line, "unlock-ok");
+        let status = started.child.wait().await.unwrap();
+        assert!(status.success(), "{status}");
     }
 }

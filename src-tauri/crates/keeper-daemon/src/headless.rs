@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use keeper_daemon_api::{DaemonMode, HeldDomain, HostState};
 use keeper_ports::companion::CompanionServer;
-use keeper_runtime::{LocalDispatcher, Runtime, StartError, WireDispatcher};
+use keeper_runtime::{LocalDispatcher, Runtime, StartError, WeakLocalDispatcher, WireDispatcher};
 use keeper_runtime_api::{
     BoxFuture, Contributions, DomainRef, Facts, Listener, Module, OpError, OpenProposals,
     OperationSpec, ProposalMade, Reply, WireHost, WirePolicy,
@@ -39,6 +39,7 @@ use keeper_wire::{Dispatch, Hooks, Launcher, Limits, LockState, ServeError, Serv
 use keeper_wire_api::DataLock;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::bound::DaemonBound;
 use crate::daemon_hq::DaemonHq;
@@ -51,7 +52,7 @@ use crate::settings::{HostView, Manifests, StateSource, WireModule};
 use crate::shell::{window_cooling_down, window_unstarted, AttachError, ShellLink};
 use crate::state::{StateError, StateStore};
 use crate::window::{Subscriptions, WindowHost, WindowModule};
-use crate::{store, A2uiSlot, Core, Start, StateSlot};
+use crate::{store, Core};
 
 /// The doors `keeperd` serves while the wire is on.
 pub const DOORS: &str = "cli,mcp";
@@ -191,6 +192,16 @@ impl LockedState {
 /// Optional `open_window` handler for [`LockedHeadless`] (seam for Story 2.5's
 /// standalone unlock window; defaults to answering `locked` or `recovery`).
 pub type LockedOpenWindow = Arc<dyn Fn(Option<String>) -> BoxFuture<'static, Reply> + Send + Sync>;
+
+/// Supplies the encoded derived-key bundle (`WindowKeysBundle`) for each
+/// `keeper` window spawned by a protected `keeperd` (`E02-REQ-25`, `E02-REQ-26`).
+///
+/// The `bool` argument is `fresh_unlock`: `false` for every ordinary
+/// `open_window` or `window.show` (so the window opens behind the lock screen),
+/// and `true` ONLY for the single explicit [`Headless::open_window_fresh`]
+/// continuation right after `unlock_mode` verified `P`/`R`.
+pub type WindowKeySource =
+    Arc<dyn Fn(bool) -> BoxFuture<'static, Result<Zeroizing<Vec<u8>>, OpError>> + Send + Sync>;
 
 struct LockedLauncher {
     version: String,
@@ -513,6 +524,8 @@ fn clear_start(
 /// What `open_window` needs to start keeper's window and serve its pair.
 struct Starts {
     starter: Option<ShellStarter>,
+    /// Optional derived-key bundle supplier on a protected device.
+    window_keys: Option<WindowKeySource>,
     /// How long a started window has to attach ([`START_WITHIN`]).
     within: Duration,
     local: Arc<dyn Dispatch>,
@@ -563,21 +576,24 @@ impl Launcher for DaemonLauncher {
                 shell.open_window(link).await?;
                 return Ok(serde_json::json!({"window": "focused"}));
             }
-            start_window(&starts, &shell, link, None)?;
+            // Ordinary `open_window` always passes `fresh_unlock = false` so a
+            // protected window starts locked (`E02-REQ-26`).
+            start_window(&starts, &shell, link, None, false).await?;
             Ok(serde_json::json!({"window": "started"}))
         })
     }
 }
 
 /// Start keeper's window once, unless a start is in progress (then keep the
-/// newest link or `window.show` event for it). `Err`: no starter, the start
-/// failed, or the last one failed and its cooldown has not passed
-/// ([`Starting::failed`]).
-fn start_window(
+/// newest link or `window.show` event for it). `Err`: no starter, the key
+/// bundle could not be obtained, the start failed, or the last one failed and
+/// its cooldown has not passed ([`Starting::failed`]).
+async fn start_window(
     starts: &Arc<Starts>,
     shell: &ShellLink,
     link: Option<String>,
     show: Option<keeper_daemon_api::WindowShowEvent>,
+    fresh_unlock: bool,
 ) -> Result<(), OpError> {
     let Some(starter) = starts.starter.clone() else {
         return Err(window_unstarted());
@@ -588,6 +604,9 @@ fn start_window(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if starting.active {
+            if fresh_unlock {
+                return Err(window_unstarted());
+            }
             if link.is_some() {
                 starting.link = link;
             }
@@ -608,7 +627,18 @@ fn start_window(
         starting: Arc::clone(&starts.starting),
         finished: false,
     };
-    let started = match spawn(&starter, &starts.windows) {
+    let key_bytes = match &starts.window_keys {
+        Some(source) => match source(fresh_unlock).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                guard.finish(false);
+                tracing::warn!(target: "keeper::daemon", reason = %error.reason, "keeper's window keys could not be fetched");
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let started = match spawn(&starter, &starts.windows, key_bytes) {
         Ok(started) => started,
         Err(error) => {
             guard.finish(false);
@@ -661,8 +691,12 @@ fn installed_starter() -> Option<ShellStarter> {
 
 /// Start the shell and hand back `keeperd`'s end of its pair; its process is
 /// reaped in a task, kept in `windows`.
-fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStream> {
-    let started = starter.start()?;
+fn spawn(
+    starter: &ShellStarter,
+    windows: &Windows,
+    key_bytes: Option<Zeroizing<Vec<u8>>>,
+) -> std::io::Result<UnixStream> {
+    let started = starter.start_with_key_bytes(key_bytes)?;
     let reaper = crate::start::reap(started.child);
     let mut windows = windows.lock().unwrap_or_else(PoisonError::into_inner);
     windows.retain(|reaper| !reaper.is_finished());
@@ -684,10 +718,11 @@ pub fn companion_binding_free(operation: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn modules(
     store: &Arc<StateStore>,
-    a2ui: A2uiSlot,
+    a2ui_store: Arc<OnceLock<Arc<keeper_a2ui::Store>>>,
+    a2ui_failed: Arc<AtomicBool>,
     link: &ShellLink,
     inner: &Arc<Core>,
-    local: &Arc<OnceLock<LocalDispatcher>>,
+    local: &Arc<OnceLock<WeakLocalDispatcher>>,
     manifests: Option<Manifests>,
     view: HostView,
     window: WindowModule,
@@ -718,7 +753,9 @@ fn modules(
             )
             .with_view(view),
         ),
-        crate::desktop::a2ui_module(a2ui),
+        Arc::new(
+            keeper_a2ui::A2uiModule::opening_shared(a2ui_store).with_shared_failure(a2ui_failed),
+        ),
         // Story E05 S2 (D-1): the window's Hq-backed features, the person's
         // over the pair alone (every operation `decide` or `secret`).
         Arc::new(window),
@@ -804,8 +841,11 @@ fn domain_stores(data_dir: &Path, hq: &keeper_hq_client::Hq) -> Vec<String> {
 }
 
 /// The data directory's one A2UI store, `keeperd`'s, and what runs it.
+/// Held via ref-counted `Arc`s (never `Box::leak`) so returning to
+/// `LockedHeadless` in the same process drops `a2ui.db` and closes its FD.
 struct A2uiOwned {
-    slot: A2uiSlot,
+    store: Arc<OnceLock<Arc<keeper_a2ui::Store>>>,
+    failed: Arc<AtomicBool>,
     /// Set once a sync backend runs (agent panels sync, E05-REQ-11).
     synced: Arc<AtomicBool>,
     /// The opening's task, then the backend's run loop, stopped at
@@ -886,15 +926,7 @@ const UPLOAD_STOP_WAIT: Duration = Duration::from_secs(10);
 /// sent by the next start's catch-up.
 const A2UI_FLUSH: Duration = Duration::from_secs(2);
 
-/// A slot of its own for this `keeperd`: leaked, as the app's static one.
-fn a2ui_slot() -> A2uiSlot {
-    A2uiSlot {
-        store: Box::leak(Box::new(OnceLock::new())),
-        failed: Box::leak(Box::new(AtomicBool::new(false))),
-    }
-}
-
-/// Open the A2UI store into `owned.slot` (KD/AD-11): at once, local only,
+/// Open the A2UI store into `owned.store` (KD/AD-11): at once, local only,
 /// with no `a2ui.sync_target` set (`Err` fails the start); with one set, in
 /// the background, through the target's domain once keeperd's `Hq` links it
 /// within [`crate::a2ui_sync::LINK_WAIT`], else local only with one warning
@@ -910,7 +942,7 @@ fn open_a2ui(
         store::opened(A2UI_DB);
         let composed = keeper_a2ui::compose(data_dir, Arc::new(keeper_a2ui::SystemClock), None)
             .map_err(|error| HeadlessError::A2ui(error.to_string()))?;
-        let _ = owned.slot.store.set(composed.store);
+        let _ = owned.store.set(composed.store);
         return Ok(());
     }
     let (dir, state, running) = (data_dir.to_path_buf(), Arc::clone(store), Arc::clone(owned));
@@ -960,17 +992,17 @@ fn open_a2ui(
             Ok(Some(Ok(composed))) => composed,
             Ok(None) => return,
             Ok(Some(Err(error))) => {
-                running.slot.failed.store(true, Ordering::Release);
+                running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store did not open; agents cannot draw surfaces");
                 return;
             }
             Err(error) => {
-                running.slot.failed.store(true, Ordering::Release);
+                running.failed.store(true, Ordering::Release);
                 tracing::error!(target: "keeper::daemon", %error, "a2ui: the surfaces store's opening did not finish");
                 return;
             }
         };
-        let _ = running.slot.store.set(composed.store);
+        let _ = running.store.set(composed.store);
         let Some(backend) = composed.sync else {
             return;
         };
@@ -1006,6 +1038,8 @@ struct Owned {
     /// The person's own companion server (CO/AD-3): none, unless `keeperd`'s
     /// own start or a test names one.
     companion: Option<Arc<dyn CompanionServer>>,
+    /// Derived-key bundle supplier for spawned windows on a protected device.
+    window_keys: Option<WindowKeySource>,
 }
 
 impl Owned {
@@ -1014,6 +1048,7 @@ impl Owned {
             require_mode: true,
             hq,
             companion: None,
+            window_keys: None,
         }
     }
 
@@ -1022,11 +1057,17 @@ impl Owned {
             require_mode: false,
             hq,
             companion: None,
+            window_keys: None,
         }
     }
 
     fn with_companion(mut self, companion: Option<Arc<dyn CompanionServer>>) -> Self {
         self.companion = companion;
+        self
+    }
+
+    fn with_window_keys(mut self, window_keys: Option<WindowKeySource>) -> Self {
+        self.window_keys = window_keys;
         self
     }
 }
@@ -1039,6 +1080,7 @@ pub struct Headless {
     local: LocalDispatcher,
     wire: WireDispatcher,
     link: ShellLink,
+    starts: Arc<Starts>,
     store: Arc<StateStore>,
     a2ui: Arc<A2uiOwned>,
     /// The modules bound over keeperd's `Hq` (story E05 S1).
@@ -1051,6 +1093,8 @@ pub struct Headless {
     subscriptions: Arc<Subscriptions>,
     /// What the window's commands run over (its uploads among them).
     window_host: Arc<WindowHost>,
+    /// `window.show` host whose delivery closure is cleared on stop.
+    show_host: Arc<crate::window::ShowHost>,
     /// Ends the inner core's binding and the stores' log.
     inner_quit: watch::Sender<bool>,
     /// The inner core's binding, the listed domains' follower and the
@@ -1256,6 +1300,41 @@ impl Headless {
         )
     }
 
+    /// [`Self::start_service`] for a protected installation once `keeper-key`
+    /// has opened and `keeperd` has unlocked `keeper-keyed` and `keeper-sealed`:
+    /// supplies `window_keys` to every spawned window (`E02-REQ-25`, `E02-REQ-26`).
+    pub fn start_protected(
+        lock: Arc<DataLock>,
+        build: String,
+        hq: Option<DaemonHq>,
+        window_keys: WindowKeySource,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            build,
+            Limits::default(),
+            installed_starter(),
+            START_WITHIN,
+            Manifests::this_install(),
+            Owned::service(hq)
+                .with_companion(crate::companion::this_install())
+                .with_window_keys(Some(window_keys)),
+        )
+    }
+
+    /// Directly spawn (or focus) keeper's window as the immediate continuation
+    /// of a fresh `P`/`R` unlock (`fresh_unlock = true`).
+    ///
+    /// This flag is NEVER stored on [`Headless`] or [`Starts`]: only this one
+    /// call passes `fresh_unlock = true`, so any subsequent `open_window` or
+    /// `window.show` spawns a window with `starts_locked = true` (`E02-REQ-26`).
+    pub async fn open_window_fresh(&self, link: Option<String>) -> Result<(), OpError> {
+        if self.link.attached() {
+            return Err(window_unstarted());
+        }
+        start_window(&self.starts, &self.link, link, None, true).await
+    }
+
     fn start_inner(
         lock: Arc<DataLock>,
         build: String,
@@ -1269,6 +1348,7 @@ impl Headless {
             require_mode,
             hq,
             companion,
+            window_keys,
         } = owned;
         let data_dir = lock.data_dir().to_path_buf();
         if keeper_keyed::is_dir_shut(&data_dir) {
@@ -1310,25 +1390,22 @@ impl Headless {
         // module (over keeperd's store) is listed and never reached: the
         // switch, the policy and the reach list read keeperd's `state.db`
         // with no second path.
-        let state_slot: &'static OnceLock<Arc<StateStore>> = Box::leak(Box::new(OnceLock::new()));
-        let _ = state_slot.set(Arc::clone(&store));
         let inner = Arc::new(
-            Core::start(Start {
-                build: build.clone(),
-                reserved_actions: Vec::new(),
-                a2ui: None,
-                state: Some(StateSlot {
-                    store: state_slot,
-                    host: HostState::Daemon,
-                }),
+            Core::start_with_open_state(
+                build.clone(),
+                Vec::new(),
+                Arc::clone(&store),
+                HostState::Daemon,
                 companion,
-            })
+            )
             .map_err(HeadlessError::Start)?,
         );
         // KD/AD-11, E05-REQ-11: the one A2UI store, synced through keeperd's
-        // own replica of the target's domain when one is set.
+        // own replica of the target's domain when one is set. Owned by `Headless`
+        // (no `Box::leak`) so returning to `LockedHeadless` drops `a2ui.db`.
         let a2ui = Arc::new(A2uiOwned {
-            slot: a2ui_slot(),
+            store: Arc::new(OnceLock::new()),
+            failed: Arc::new(AtomicBool::new(false)),
             synced: Arc::new(AtomicBool::new(false)),
             task: Mutex::new(None),
             backend: Mutex::new(None),
@@ -1377,7 +1454,8 @@ impl Headless {
         };
         let composed = modules(
             &store,
-            a2ui.slot,
+            Arc::clone(&a2ui.store),
+            Arc::clone(&a2ui.failed),
             &link,
             &inner,
             &local_slot,
@@ -1387,7 +1465,7 @@ impl Headless {
             hq.as_ref().map(DaemonHq::hq),
         )?;
         let (runtime, local) = Runtime::build(info, composed).map_err(HeadlessError::Start)?;
-        let _ = local_slot.set(local.clone());
+        let _ = local_slot.set(local.downgrade());
         let channel: Arc<dyn Dispatch> =
             Arc::new(LocalChannel::new(local.clone(), version.clone(), digest));
         let host: Arc<dyn WireHost> = Arc::new(DaemonHost::new(
@@ -1401,6 +1479,7 @@ impl Headless {
         let windows: Windows = Arc::default();
         let starts = Arc::new(Starts {
             starter,
+            window_keys,
             within: start_within,
             local: Arc::clone(&channel),
             limits: limits.clone(),
@@ -1410,16 +1489,18 @@ impl Headless {
         });
         {
             let show_shell = link.clone();
-            let show_starts = Arc::clone(&starts);
+            let show_starts = Arc::downgrade(&starts);
             show_host.set_deliver(Some(Arc::new(move |event| {
                 let shell = show_shell.clone();
-                let starts = Arc::clone(&show_starts);
+                let starts = show_starts.upgrade();
                 Box::pin(async move {
                     if shell.attached() {
                         return shell.window_show(&event).await;
                     }
-                    if event.bring_forward && starts.starter.is_some() {
-                        return start_window(&starts, &shell, None, Some(event));
+                    if let Some(starts) = starts {
+                        if event.bring_forward && starts.starter.is_some() {
+                            return start_window(&starts, &shell, None, Some(event), false).await;
+                        }
                     }
                     Err(crate::shell::window_closed())
                 })
@@ -1429,7 +1510,7 @@ impl Headless {
             store: Arc::clone(&store),
             link: link.clone(),
             version,
-            starts,
+            starts: Arc::clone(&starts),
         });
         // The first read of the switch before the socket is bound: its first
         // connection meets the state the setting says, and so does the
@@ -1553,6 +1634,7 @@ impl Headless {
             local,
             wire,
             link,
+            starts,
             store,
             a2ui,
             inner,
@@ -1560,6 +1642,7 @@ impl Headless {
             drives,
             subscriptions,
             window_host,
+            show_host,
             inner_quit,
             inner_tasks,
             channel,
@@ -1619,7 +1702,7 @@ impl Headless {
     /// The data directory's one A2UI store (KD/AD-11), once it opened.
     #[must_use]
     pub fn a2ui(&self) -> Option<Arc<keeper_a2ui::Store>> {
-        self.a2ui.slot.store.get().cloned()
+        self.a2ui.store.get().cloned()
     }
 
     /// The inner core over keeperd's `Hq` (story E05 S1).
@@ -1688,7 +1771,7 @@ impl Headless {
             lock,
             quit,
             pair_quit,
-            follow,
+            mut follow,
             inner,
             inner_quit,
             inner_tasks,
@@ -1699,11 +1782,20 @@ impl Headless {
             windows,
             subscriptions,
             window_host,
+            show_host,
+            runtime,
+            local,
+            wire,
+            starts,
+            store,
+            channel,
             ..
         } = self;
         quit.send_replace(true);
         let front = within(FRONT_WITHIN);
-        let _ = tokio::time::timeout_at(front, follow).await;
+        if tokio::time::timeout_at(front, &mut follow).await.is_err() {
+            follow.abort();
+        }
         let drained = tokio::time::timeout_at(front, server.drain()).await.is_ok();
         if drained {
             tracing::info!(target: "keeper::daemon", "keeper's socket drained");
@@ -1737,6 +1829,20 @@ impl Headless {
             panels_run || drivers_run || replicas_run
         };
         let (stores_run, ()) = tokio::join!(stores, windows_exit(deadline, &windows));
+        // Explicitly release every store-bearing handle before handing the lock
+        // back so relocking within the same `keeperd` process closes all SQLite FDs.
+        show_host.set_deliver(None);
+        drop(starts);
+        drop(local);
+        drop(wire);
+        drop(channel);
+        drop(runtime);
+        drop(window_host);
+        drop(link);
+        drop(subscriptions);
+        drop(show_host);
+        drop(a2ui);
+        drop(store);
         let keep_lock = stores_run || !drained;
         if keep_lock {
             std::mem::forget(Arc::clone(&lock));

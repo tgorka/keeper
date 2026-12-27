@@ -112,6 +112,41 @@ impl StateSlot {
     }
 }
 
+/// Internal handle to `wire/state.db`: either a static lazy slot (embedded app)
+/// or an owned `Arc<StateStore>` (`keeperd`'s stoppable `Headless` instance,
+/// which must drop its SQLite handle cleanly on relock without `Box::leak`).
+#[derive(Clone)]
+pub(crate) enum StateHandle {
+    Slot(StateSlot),
+    Open {
+        store: Arc<StateStore>,
+        host: HostState,
+    },
+}
+
+impl StateHandle {
+    pub(crate) fn get(&self) -> Option<Arc<StateStore>> {
+        match self {
+            Self::Slot(slot) => slot.get(),
+            Self::Open { store, .. } => Some(Arc::clone(store)),
+        }
+    }
+
+    pub(crate) const fn host(&self) -> HostState {
+        match self {
+            Self::Slot(slot) => slot.host,
+            Self::Open { host, .. } => *host,
+        }
+    }
+
+    pub(crate) fn source(&self) -> StateSource {
+        match self {
+            Self::Slot(slot) => StateSource::Later(slot.store),
+            Self::Open { store, .. } => StateSource::Open(Arc::clone(store)),
+        }
+    }
+}
+
 /// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open,
 /// not retryable once its opening has failed.
 pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
@@ -123,7 +158,7 @@ pub(crate) fn a2ui_module(slot: A2uiSlot) -> Arc<dyn Module> {
 /// composition's dispatcher is handed.
 pub(crate) fn extra_modules(
     a2ui: Option<A2uiSlot>,
-    state: Option<StateSlot>,
+    state: Option<&StateHandle>,
     companion: &CompanionHost,
     messages: &MessagesHost,
     show: &Arc<crate::window::ShowHost>,
@@ -139,8 +174,8 @@ pub(crate) fn extra_modules(
     // The embedded app writes `wire.web`'s manifests itself (its Settings
     // commands), so this module touches none.
     extra.push(Arc::new(WireModule::new(
-        StateSource::Later(state.store),
-        state.host,
+        state.source(),
+        state.host(),
         Arc::clone(&local),
         None,
     )));
@@ -151,39 +186,53 @@ pub(crate) fn extra_modules(
     (
         extra,
         Box::new(move |dispatcher: &LocalDispatcher| {
-            let _ = local.set(dispatcher.clone());
+            let _ = local.set(dispatcher.downgrade());
         }),
     )
 }
 
-/// Whether the switch is on: `wire.enabled` in `wire/state.db`, or a debug
-/// build's override. Off while the slot is empty (the lock is not held).
+/// Whether the switch is on for `state` (`wire.enabled` in `wire/state.db`, or
+/// a debug build's override). Off while empty.
 #[must_use]
-pub(crate) fn switched_on(state: Option<StateSlot>) -> bool {
+pub(crate) fn switched_on_handle(state: Option<&StateHandle>) -> bool {
     state
-        .and_then(StateSlot::get)
+        .and_then(StateHandle::get)
         .map_or_else(keeper_wire::debug_override, |store| store.switched_on())
 }
 
-/// This device's wire policy, read from `wire/state.db` at every call
-/// (MA/AD-5 step 1) under [`Listener::App`]; closed while the slot is
-/// empty.
+/// Whether the switch is on: `wire.enabled` in `wire/state.db`, or a debug
+/// build's override. Off while the slot is empty (the lock is not held).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
-pub(crate) fn policy(state: Option<StateSlot>) -> WirePolicy {
-    state.and_then(StateSlot::get).map_or_else(
+pub(crate) fn switched_on(state: Option<StateSlot>) -> bool {
+    let handle = state.map(StateHandle::Slot);
+    switched_on_handle(handle.as_ref())
+}
+
+/// This device's wire policy for `state`, read from `wire/state.db` at every
+/// call under [`Listener::App`]; closed while empty.
+#[must_use]
+pub(crate) fn policy_handle(state: Option<&StateHandle>) -> WirePolicy {
+    state.and_then(StateHandle::get).map_or_else(
         || WirePolicy::closed(Listener::App),
         |store| store.policy_for(Listener::App),
     )
 }
 
-/// The vaults a wire caller reaches now: the ticked ones (`wire.vaults`)
-/// `vaults` holds, in the tick's order. The ticks are `wire/state.db`'s when
-/// this process hosts the core (none while the slot is empty), or, in keeper's
-/// window attached to `keeperd` (no slot), `keeperd`'s as the window last
-/// read them over its pair (`relayed`, [`Core::set_ticked_vaults`]).
+/// This device's wire policy, read from `wire/state.db` at every call
+/// (MA/AD-5 step 1) under [`Listener::App`]; closed while the slot is
+/// empty.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
-pub(crate) fn reached_vaults(
-    state: Option<StateSlot>,
+pub(crate) fn policy(state: Option<StateSlot>) -> WirePolicy {
+    let handle = state.map(StateHandle::Slot);
+    policy_handle(handle.as_ref())
+}
+
+/// The vaults a wire caller reaches now for `state`.
+#[must_use]
+pub(crate) fn reached_vaults_handle(
+    state: Option<&StateHandle>,
     relayed: &RwLock<Vec<String>>,
     vaults: &dyn NotesVaults,
 ) -> Vec<String> {
@@ -199,6 +248,22 @@ pub(crate) fn reached_vaults(
     };
     let held = vaults.vaults();
     ticked.into_iter().filter(|id| held.contains(id)).collect()
+}
+
+/// The vaults a wire caller reaches now: the ticked ones (`wire.vaults`)
+/// `vaults` holds, in the tick's order. The ticks are `wire/state.db`'s when
+/// this process hosts the core (none while the slot is empty), or, in keeper's
+/// window attached to `keeperd` (no slot), `keeperd`'s as the window last
+/// read them over its pair (`relayed`, [`Core::set_ticked_vaults`]).
+#[cfg_attr(not(test), allow(dead_code))]
+#[must_use]
+pub(crate) fn reached_vaults(
+    state: Option<StateSlot>,
+    relayed: &RwLock<Vec<String>>,
+    vaults: &dyn NotesVaults,
+) -> Vec<String> {
+    let handle = state.map(StateHandle::Slot);
+    reached_vaults_handle(handle.as_ref(), relayed, vaults)
 }
 
 /// A composition over this device's domains: the runtime, its local
@@ -385,7 +450,7 @@ pub fn domain_kinds(data_dir: &Path) -> keeper_graph::written::DomainKinds {
 fn bind(
     data_dir: &Path,
     shell: &Arc<dyn Shell>,
-    slot: Option<StateSlot>,
+    slot: Option<&StateHandle>,
     relayed: &Arc<RwLock<Vec<String>>>,
     search: Arc<dyn keeper_graph_api::SearchIndex>,
     live: &Arc<keeper_files::module::LiveRegistry>,
@@ -452,7 +517,10 @@ fn bind(
     let host_vaults = Arc::clone(&vaults);
     let host = Arc::new(
         GraphWireHost::new(
-            move || policy(slot),
+            {
+                let slot = slot.cloned();
+                move || policy_handle(slot.as_ref())
+            },
             held,
             move |d: &DomainRef| keeper_accounts::listable_now(&kept_dir, &d.server, &d.domain),
             data_dir.to_path_buf(),
@@ -464,7 +532,8 @@ fn bind(
         })
         .with_vaults({
             let relayed = Arc::clone(relayed);
-            move || reached_vaults(slot, &relayed, host_vaults.as_ref())
+            let slot = slot.cloned();
+            move || reached_vaults_handle(slot.as_ref(), &relayed, host_vaults.as_ref())
         }),
     );
     let (info, graph) = graph_searching(
@@ -496,7 +565,8 @@ fn bind(
     // The tokens of the person's own domain, with no word of T3 Code's while the
     // companion is off (D-87).
     let tokens = hq.as_ref().map(|hq| {
-        let t3_is_on = move || crate::companion::companion_on(slot);
+        let slot = slot.cloned();
+        let t3_is_on = move || crate::companion::companion_on(slot.as_ref());
         keeper_core_adapter::tokens::part(Arc::clone(hq), server.clone(), t3_is_on)
     });
     // That the person's devices sent logs into their own domain, and never a line of one (D-94).
@@ -528,7 +598,8 @@ fn bind(
     let reach_vaults = Arc::clone(&vaults);
     let reach: keeper_core_adapter::notes::Reach = Arc::new({
         let relayed = Arc::clone(relayed);
-        move || reached_vaults(slot, &relayed, reach_vaults.as_ref())
+        let slot = slot.cloned();
+        move || reached_vaults_handle(slot.as_ref(), &relayed, reach_vaults.as_ref())
     });
     let notes = keeper_core_adapter::notes::NotesModule::new(vaults, reach);
     let domains = Domains {
@@ -584,7 +655,7 @@ impl Core {
         let (mut info, domains, host) = bind(
             data_dir,
             shell,
-            self.state,
+            self.state.as_ref(),
             &self.ticked_vaults,
             Arc::clone(&self.search) as Arc<dyn keeper_graph_api::SearchIndex>,
             &self.live_files,
@@ -594,7 +665,7 @@ impl Core {
         let graph_edits = domains.graph.sender();
         let (extra, wired) = extra_modules(
             self.a2ui,
-            self.state,
+            self.state.as_ref(),
             &self.companion,
             &self.messages,
             &self.show,
@@ -625,8 +696,12 @@ impl Core {
     /// held while composing; bindings are serialised by their own lock.
     pub fn bind_if_changed(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<bool, String> {
         let bound = self.bind_once(data_dir, &**shell, || self.bind_all(data_dir, shell))?;
-        if bound && switched_on(self.state) {
-            follow_listed(data_dir, shell, &policy(self.state).listed());
+        if bound && switched_on_handle(self.state.as_ref()) {
+            follow_listed(
+                data_dir,
+                shell,
+                &policy_handle(self.state.as_ref()).listed(),
+            );
         }
         Ok(bound)
     }
@@ -723,22 +798,29 @@ impl Core {
         shell: Arc<dyn Shell>,
         quit: watch::Receiver<bool>,
     ) {
-        let state = self.state;
+        let state = self.state.clone();
         {
             let ports = Arc::clone(&shell);
             self.show
                 .set_deliver(Some(Arc::new(move |event| ports.show_in_window(event))));
         }
         let opens = self.show.opens();
-        let window = shell
-            .window()
-            .map(|window| Arc::new(WhileOn { window, state }) as Arc<dyn Launcher>);
+        let window = shell.window().map(|window| {
+            Arc::new(WhileOn {
+                window,
+                state: state.clone(),
+            }) as Arc<dyn Launcher>
+        });
         keeper_wire::follow_switch_with_opens(
             lock,
-            move || switched_on(state),
+            move || switched_on_handle(state.as_ref()),
             move || {
                 if !self.bind_if_changed(&data_dir, &shell)? {
-                    follow_listed(&data_dir, &shell, &policy(self.state).listed());
+                    follow_listed(
+                        &data_dir,
+                        &shell,
+                        &policy_handle(self.state.as_ref()).listed(),
+                    );
                 }
                 Ok(Arc::new(LiveDispatch(Arc::clone(&self))) as Arc<dyn Dispatch>)
             },
@@ -755,7 +837,7 @@ impl Core {
 /// switch-off and the poll that stops the socket opens nothing.
 struct WhileOn {
     window: Arc<dyn Launcher>,
-    state: Option<StateSlot>,
+    state: Option<StateHandle>,
 }
 
 impl Launcher for WhileOn {
@@ -768,9 +850,9 @@ impl Launcher for WhileOn {
     }
 
     fn switch(&self) -> Option<u64> {
-        match self.state.and_then(StateSlot::get) {
+        match self.state.as_ref().and_then(StateHandle::get) {
             Some(store) => store.switch(),
-            None => switched_on(self.state).then_some(0),
+            None => switched_on_handle(self.state.as_ref()).then_some(0),
         }
     }
 

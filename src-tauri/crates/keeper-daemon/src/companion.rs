@@ -26,8 +26,8 @@ use keeper_runtime_api::Module;
 use rusqlite::{params, OptionalExtension as _, Row};
 
 use crate::desktop::Shell;
+use crate::desktop::StateHandle;
 use crate::state::StateStore;
-use crate::StateSlot;
 
 /// The person's companion server as this install finds it, or `None` where
 /// keeper has no provider for it. Reads this process's environment and
@@ -52,11 +52,14 @@ impl CompanionHost {
     /// The module over `server`, its switch and memory in `state`'s store. A
     /// process with no store of its own (keeper's window attached to
     /// `keeperd`) has the switch off for good.
-    pub(crate) fn new(state: Option<StateSlot>, server: Option<Arc<dyn CompanionServer>>) -> Self {
+    pub(crate) fn new(
+        state: Option<StateHandle>,
+        server: Option<Arc<dyn CompanionServer>>,
+    ) -> Self {
         let drives = Arc::new(HqDrives::default());
         let companion = Companion::new(Lent {
             server,
-            switch: Arc::new(StateSwitch(state)),
+            switch: Arc::new(StateSwitch(state.clone())),
             redactor: Arc::new(KeeperRedactor),
             clock: Arc::new(SystemClock),
             history: Arc::new(StateHistory(state)),
@@ -128,15 +131,15 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// `companion.enabled` in `wire/state.db`, read at every call: off while the
 /// slot is empty (the lock is not held) or this process has none (CO/AD-2).
-struct StateSwitch(Option<StateSlot>);
+struct StateSwitch(Option<StateHandle>);
 
 impl Switch for StateSwitch {
     fn on(&self) -> bool {
-        companion_on(self.0)
+        companion_on(self.0.as_ref())
     }
 
     fn changed(&self) -> BoxFuture<'static, ()> {
-        let Some(slot) = self.0 else {
+        let Some(slot) = self.0.clone() else {
             return Box::pin(std::future::pending());
         };
         let Some(store) = slot.get() else {
@@ -156,15 +159,15 @@ impl Switch for StateSwitch {
 }
 
 #[must_use]
-pub(crate) fn companion_on(state: Option<StateSlot>) -> bool {
+pub(crate) fn companion_on(state: Option<&StateHandle>) -> bool {
     state
-        .and_then(StateSlot::get)
+        .and_then(StateHandle::get)
         .is_some_and(|store| store.companion_on())
 }
 
 /// History's memory in `wire/state.db`, beside the switch: what is kept is
 /// this device's, and no file or home document says it (CO/AD-13).
-struct StateHistory(Option<StateSlot>);
+struct StateHistory(Option<StateHandle>);
 
 /// The tables of [`StateHistory`].
 const TABLES: &str = "
@@ -238,7 +241,8 @@ fn project_of(scope: &ConsentScope) -> Result<&str, StoreError> {
 impl StateHistory {
     fn store(&self) -> Result<Arc<StateStore>, StoreError> {
         self.0
-            .and_then(StateSlot::get)
+            .as_ref()
+            .and_then(StateHandle::get)
             .ok_or_else(|| StoreError("keeper does not hold this data directory yet".to_owned()))
     }
 

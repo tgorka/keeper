@@ -22,7 +22,7 @@ use super::*;
 use crate::daemon_hq::DaemonHq;
 use crate::ports::DaemonPorts;
 use crate::shell::ShellLink;
-use crate::{Core, HostState, Start};
+use crate::{Core, HostState, Start, StateSlot};
 
 const ENV: &str = "env-1";
 
@@ -72,7 +72,7 @@ fn history_remembers_across_restarts() {
     let project = || ConsentScope::Project("p1".to_owned());
     {
         let slot = slot();
-        let history = StateHistory(Some(slot));
+        let history = StateHistory(Some(StateHandle::Slot(slot)));
         assert!(history.consents(ENV).is_err(), "not held yet, not empty");
         let (store, _lock) = fill(slot, dir.path());
         let changes = store.changes();
@@ -106,7 +106,7 @@ fn history_remembers_across_restarts() {
     // The next start: the lock was let go, and the store is opened again.
     let again = slot();
     let (_store, _lock) = fill(again, dir.path());
-    let history = StateHistory(Some(again));
+    let history = StateHistory(Some(StateHandle::Slot(again)));
     assert_eq!(history.consents(ENV).unwrap().len(), 2);
     assert_eq!(history.homes().unwrap(), [ENV, "env-2"]);
     assert_eq!(
@@ -162,7 +162,7 @@ fn a_chosen_project_is_named_in_an_earlier_keepers_store_too() {
     {
         let slot = slot();
         let (_store, _lock) = fill(slot, dir.path());
-        let history = StateHistory(Some(slot));
+        let history = StateHistory(Some(StateHandle::Slot(slot)));
         assert_eq!(history.consents(ENV).unwrap(), [one(), all()]);
         history.name_project(ENV, "mcp:1", "Harbor plan").unwrap();
         history.name_project(ENV, "gone", "Nobody's").unwrap();
@@ -175,7 +175,7 @@ fn a_chosen_project_is_named_in_an_earlier_keepers_store_too() {
     // Opened again, the table is as it is; and a new yes says its own name.
     let slot = slot();
     let (_store, _lock) = fill(slot, dir.path());
-    let history = StateHistory(Some(slot));
+    let history = StateHistory(Some(StateHandle::Slot(slot)));
     assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor plan"));
     history.set_consent(ENV, &named("Harbor")).unwrap();
     assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor"));
@@ -197,7 +197,7 @@ fn a_choice_that_does_not_read_is_no_consent() {
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
-    let history = StateHistory(Some(slot));
+    let history = StateHistory(Some(StateHandle::Slot(slot)));
     let all = choice(ConsentScope::All, &["ana"]);
     for spoil in [
         "UPDATE companion_consents SET since_ms = -1",
@@ -225,7 +225,7 @@ fn a_choice_that_does_not_read_is_no_consent() {
 async fn the_switch_is_read_from_the_state_store() {
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
-    let switch = StateSwitch(Some(slot));
+    let switch = StateSwitch(Some(StateHandle::Slot(slot)));
     assert!(!StateSwitch(None).on(), "no store of its own");
     assert!(!switch.on(), "not open yet");
     keeper_core::registry::set_setting(dir.path(), "companion.enabled", "1").expect("keeper.db");
@@ -410,7 +410,7 @@ async fn a_saved_conversation_is_clean_and_reads_as_keepers_own() {
             sessions: Some("60-sessions".to_owned()),
         }]);
         drives.keep(hq, "60-sessions");
-        let memory = StateHistory(Some(slot));
+        let memory = StateHistory(Some(StateHandle::Slot(slot)));
         memory
             .set_consent(
                 keeper_testkit::companion::ENVIRONMENT,

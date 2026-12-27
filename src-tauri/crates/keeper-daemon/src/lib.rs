@@ -127,7 +127,7 @@ pub use desktop::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use headless::{
     Headless, HeadlessError, LockedHeadless, LockedOpenWindow, LockedState, ShellStarter, Stopped,
-    STOP_WITHIN,
+    WindowKeySource, STOP_WITHIN,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_daemon_api::HostState;
@@ -334,7 +334,7 @@ pub struct Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     a2ui: Option<A2uiSlot>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    state: Option<StateSlot>,
+    state: Option<desktop::StateHandle>,
     /// The companion module's one state, the same for every binding.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     companion: companion::CompanionHost,
@@ -382,45 +382,98 @@ impl Core {
     /// not open.
     pub fn start(start: Start) -> Result<Self, StartError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let companion = companion::CompanionHost::new(start.state, start.companion);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let messages = messages::MessagesHost::new(start.state);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            Self::start_desktop(
+                start.build,
+                start.reserved_actions,
+                start.a2ui,
+                start.state.map(desktop::StateHandle::Slot),
+                start.companion,
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let app = keeper_runtime::app_module();
+            let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
+            let (runtime, local) = Runtime::build(
+                info(
+                    start.build.clone(),
+                    Vec::new(),
+                    start.reserved_actions.clone(),
+                ),
+                modules(app, None, extra),
+            )?;
+            wired(&local);
+            let host = Arc::new(LiveHost::closed());
+            Ok(Self {
+                build: start.build,
+                reserved_actions: start.reserved_actions,
+                live: RwLock::new(Live {
+                    wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
+                    runtime,
+                    local,
+                    host: Arc::new(ClosedHost(Listener::App)),
+                }),
+                host,
+                compositions: AtomicU64::new(1),
+                bound_to: std::sync::Mutex::new(None),
+                live_files: Arc::default(),
+                settled: tokio::sync::watch::channel(false).0,
+                binding: std::sync::Mutex::new(()),
+                nudged: tokio::sync::Notify::new(),
+                registry: tokio::sync::watch::channel(0).0,
+            })
+        }
+    }
+
+    /// Compose the desktop core over an already-open [`state::StateStore`]
+    /// without leaking a static `OnceLock` (`keeperd`'s stoppable `Headless`).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn start_with_open_state(
+        build: String,
+        reserved_actions: Vec<String>,
+        store: Arc<state::StateStore>,
+        host: HostState,
+        companion: Option<Arc<dyn keeper_ports::companion::CompanionServer>>,
+    ) -> Result<Self, StartError> {
+        Self::start_desktop(
+            build,
+            reserved_actions,
+            None,
+            Some(desktop::StateHandle::Open { store, host }),
+            companion,
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn start_desktop(
+        build: String,
+        reserved_actions: Vec<String>,
+        a2ui: Option<A2uiSlot>,
+        state: Option<desktop::StateHandle>,
+        companion_server: Option<Arc<dyn keeper_ports::companion::CompanionServer>>,
+    ) -> Result<Self, StartError> {
+        let companion = companion::CompanionHost::new(state.clone(), companion_server);
+        let messages = messages::MessagesHost::new(state.clone());
         let show = Arc::new(window::ShowHost::new(
             keeper_wire::WindowOpens::default(),
             None,
         ));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let (extra, wired) =
-            desktop::extra_modules(start.a2ui, start.state, &companion, &messages, &show);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+            desktop::extra_modules(a2ui, state.as_ref(), &companion, &messages, &show);
         let app = desktop::app_module(None);
-        // A phone's `app.home` is unavailable.
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let app = keeper_runtime::app_module();
-        // A phone composes none of them.
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
         let (runtime, local) = Runtime::build(
-            info(
-                start.build.clone(),
-                Vec::new(),
-                start.reserved_actions.clone(),
-            ),
+            info(build.clone(), Vec::new(), reserved_actions.clone()),
             modules(app, None, extra),
         )?;
         wired(&local);
         let host = Arc::new(LiveHost::closed());
         Ok(Self {
-            build: start.build,
-            reserved_actions: start.reserved_actions,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            a2ui: start.a2ui,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            state: start.state,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            build,
+            reserved_actions,
+            a2ui,
+            state,
             companion,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             messages,
             live: RwLock::new(Live {
                 wire: runtime.wire_dispatcher(Arc::clone(&host) as Arc<dyn WireHost>),
@@ -435,12 +488,9 @@ impl Core {
             settled: tokio::sync::watch::channel(false).0,
             binding: std::sync::Mutex::new(()),
             nudged: tokio::sync::Notify::new(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
             registry: tokio::sync::watch::channel(0).0,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             search: Arc::default(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             show,
         })
     }
@@ -458,7 +508,7 @@ impl Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[must_use]
     pub fn state_ready(&self) -> bool {
-        self.state.is_none_or(|slot| slot.get().is_some())
+        self.state.as_ref().is_none_or(|slot| slot.get().is_some())
     }
 
     /// The live runtime's local dispatcher: the person's door to its
