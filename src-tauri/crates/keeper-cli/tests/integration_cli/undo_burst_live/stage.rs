@@ -234,7 +234,7 @@ impl Device {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(BIN);
+        let mut command = crate::own_home::alone(Command::new(BIN));
         command
             .args(["files", "--state"])
             .arg(self.state.path())

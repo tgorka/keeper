@@ -59,7 +59,7 @@ struct McpDoor {
 
 impl McpDoor {
     async fn start(state: &Path) -> Self {
-        let mut child = tokio::process::Command::new(BIN)
+        let mut child = crate::own_home::alone(tokio::process::Command::new(BIN))
             .args(["mcp", "--state"])
             .arg(state)
             .stdin(Stdio::piped())
@@ -443,7 +443,7 @@ async fn the_mcp_door_with_no_listener_says_keeper_is_not_running() {
 }
 
 fn cli(args: &[&str], state: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(args).arg("--state").arg(state);
     cmd.env_remove("KEEPER_GRAPH_TOKEN");
     cmd

@@ -99,7 +99,7 @@ fn seeded_state(name: &str) -> PathBuf {
 
 /// `keeper-cli [--json] graph … cypher <arguments>`: what it prints.
 fn cypher(state: &Path, json: bool, arguments: &[&str]) -> (String, Option<i32>) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut command = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     if json {
         command.arg("--json");
     }

@@ -1876,6 +1876,29 @@ fn read_local_schema_version(conn: &Connection, requested: i32) -> Result<Option
     Ok(Some(version))
 }
 
+/// keeper: a sqlite image as a read-only database in memory. A database in
+/// memory cannot have a log, so a valid WAL image (format bytes 18 and 19 both
+/// in {1, 2}) is normalised to legacy rollback format (1, 1), as SQLite's own
+/// manual asks for. Any other format bytes are passed through untouched so
+/// SQLite applies its own format checks verbatim.
+fn image_in_memory(bytes: &[u8]) -> rusqlite::Result<Connection> {
+    use std::io::Read as _;
+    let mut img = Connection::open_in_memory()?;
+    let (head, rest) = bytes.split_at(bytes.len().min(18));
+    let (formats, rest) = rest.split_at(rest.len().min(2));
+    let normalized = match formats {
+        [1 | 2, 1 | 2] => &[1_u8, 1_u8][..],
+        other => other,
+    };
+    img.deserialize_read_exact(
+        rusqlite::MAIN_DB,
+        head.chain(normalized).chain(rest),
+        bytes.len(),
+        true,
+    )?;
+    Ok(img)
+}
+
 /// Open a replica file. On a browser worker the file must recover a hot
 /// journal before any statement reads it: `wasm_vfs` replaces the installed
 /// OPFS VFS's reserved lock callback before the connection opens its file. A
@@ -3199,7 +3222,14 @@ impl SyncClient {
                 .query_row("PRAGMA page_count", [], |row| row.get(0))?;
             let page_size: i64 = self
                 .conn
-                .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+                // keeper: SQLCipher answers for a closed replica, and in text.
+                .query_row("PRAGMA page_size", [], |row| match row.get_ref(0)? {
+                    ValueRef::Text(said) => std::str::from_utf8(said)
+                        .ok()
+                        .and_then(|said| said.parse().ok())
+                        .ok_or(rusqlite::Error::InvalidQuery),
+                    _ => row.get(0),
+                })?;
             // One cached aggregate, since the FFI host recomputes diagnostics
             // after every command; every invocation still reads current storage.
             let (outbox_bytes, outcome_entries, outcome_bytes): (i64, i64, i64) = self
@@ -11076,9 +11106,9 @@ impl SyncClient {
     /// against the descriptor, validate column names/order against the
     /// generated schema, run the §5.6 first-page clear when fresh, then
     /// replace-or-upsert every image row with its `_syncular_version`.
-    /// Mechanics: the image lands in a temp file read through a second
-    /// rusqlite connection, equivalent to ATTACH + INSERT…SELECT.
-    /// Each image chunk commits its writes and revision before readers continue.
+    /// keeper: always deserialize the already-in-memory `bytes` directly in
+    /// memory (`image_in_memory`) rather than staging a plaintext temp file on
+    /// disk, eliminating any fail-open path on pragma/codec status errors.
     #[allow(clippy::too_many_arguments)]
     fn apply_sqlite_segment(
         &mut self,
@@ -11105,46 +11135,23 @@ impl SyncClient {
             return Err(invalid("table has encrypted columns"));
         }
 
-        // The image lands beside the replica so it shares the replica's
-        // directory permissions and volume; an in-memory replica has no
-        // directory and uses the system temp dir. The file is owner-only.
-        let directory = self
-            .previous_version_replica_path()
-            .and_then(|replica| std::path::Path::new(&replica).parent().map(Into::into))
-            .unwrap_or_else(std::env::temp_dir);
-        let path = directory.join(format!(".syncular-image-{}.tmp", uuid::Uuid::new_v4()));
-        let outcome = (|| {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            std::io::Write::write_all(
-                &mut options
-                    .open(&path)
-                    .map_err(|_| invalid("image temp file write failed"))?,
-                bytes,
-            )
-            .map_err(|_| invalid("image temp file write failed"))?;
-            let img = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
+        // keeper: unconditionally keep bootstrap images in memory so a
+        // plaintext copy never reaches disk, even if SQLCipher is in an error
+        // state or protection status cannot be queried.
+        let img = image_in_memory(bytes)
             .map_err(|_| invalid("bytes do not open as a SQLite database"))?;
-            self.apply_sqlite_image(
-                &img,
-                table,
-                first_page,
-                effective,
-                unit_id,
-                segment_id,
-                resumed,
-                row_count,
-                as_of_commit_seq,
-                scope_digest,
-            )
-        })();
-        let _ = std::fs::remove_file(&path);
-        outcome
+        self.apply_sqlite_image(
+            &img,
+            table,
+            first_page,
+            effective,
+            unit_id,
+            segment_id,
+            resumed,
+            row_count,
+            as_of_commit_seq,
+            scope_digest,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

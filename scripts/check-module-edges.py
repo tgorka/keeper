@@ -279,7 +279,9 @@ BOUNDARY_RULES: dict[str, RuleSpec] = {
             forbidden=(
                 r"keyring|linux-keyutils|tray-icon|"
                 r"tauri-plugin-(global-shortcut|autostart|updater|process)|"
-                r"security-framework(-sys)?|objc2[a-z0-9-]*|ort|ort-sys|openssl-sys|"
+                # keeper's TLS is rustls on every target. `openssl-sys` is SQLCipher's library
+                # alone (D-118); what would put OpenSSL under a connection stays out.
+                r"security-framework(-sys)?|objc2[a-z0-9-]*|ort|ort-sys|openssl|native-tls|"
                 r"gtk|glib-sys|webkit2gtk[a-z0-9-]*|gstreamer(-sys)?|keeper-nse|"
                 r"keeper-graph-query|keeper-cli|graphqlite|keeper-wire|keeper-wire-api|"
                 r"tonic|rmcp|keeper-a2ui|keeper-a2ui-api|keeper-companion|"
