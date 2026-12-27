@@ -13,6 +13,12 @@ export type ThreadsPageVm = {
  */
 revision: number, 
 /**
+ * Monotonic revision of local drive bindings, held domains, and file
+ * visibility observed by this daemon. Rises only on drive/domain/file
+ * visibility changes, never on ordinary conversation churn.
+ */
+drivesRevision?: number, 
+/**
  * The companion server's environment id: lets keeper tell a saved
  * conversation of this machine's T3 from another machine's even when this
  * shelf is empty.

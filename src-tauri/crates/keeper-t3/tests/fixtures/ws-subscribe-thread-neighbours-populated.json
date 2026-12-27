@@ -1,0 +1,653 @@
+{
+  "kind": "snapshot",
+  "snapshotSequence": 41,
+  "projection": {
+    "thread": {
+      "createdBy": "user",
+      "creationSource": "web",
+      "id": "00000000-0000-4000-8000-000000000033",
+      "projectId": "00000000-0000-4000-8000-000000000001",
+      "title": "Demo neighbours capture",
+      "providerInstanceId": "stub",
+      "modelSelection": {
+        "instanceId": "stub",
+        "model": "stub-model"
+      },
+      "runtimeMode": "full-access",
+      "interactionMode": "default",
+      "branch": "t3/10f3b59a",
+      "worktreePath": "/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d",
+      "linkedPullRequest": null,
+      "pullRequests": [
+        {
+          "host": "github.com",
+          "repository": "example-org/demo-repo",
+          "number": 42,
+          "url": "https://github.com/example-org/demo-repo/pull/42",
+          "source": "manual",
+          "linkedAt": "2026-12-26T23:37:35.768Z",
+          "snapshot": null,
+          "stack": null
+        },
+        {
+          "host": "github.com",
+          "repository": "example-org/demo-repo",
+          "number": 99,
+          "url": "https://github.com/example-org/demo-repo/pull/99",
+          "source": "stack-dismissed",
+          "linkedAt": "2026-12-26T23:37:35.814Z",
+          "snapshot": null,
+          "stack": null
+        }
+      ],
+      "activeProviderThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+      "lineage": {
+        "parentThreadId": null,
+        "relationshipToParent": null,
+        "rootThreadId": "00000000-0000-4000-8000-000000000033"
+      },
+      "forkedFrom": null,
+      "createdAt": "2026-12-26T23:37:34.393Z",
+      "updatedAt": "2026-12-26T23:37:35.814Z",
+      "archivedAt": null,
+      "settledOverride": null,
+      "settledAt": null,
+      "snoozedUntil": null,
+      "snoozedAt": null,
+      "lastVisitedAt": "2026-12-26T23:37:34.396Z",
+      "deletedAt": null
+    },
+    "runs": [
+      {
+        "id": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "ordinal": 1,
+        "providerInstanceId": "stub",
+        "modelSelection": {
+          "instanceId": "stub",
+          "model": "stub-model"
+        },
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "userMessageId": "message:thread:00000000-0000-4000-8000-000000000033:ordinal:1:20000000-0000-4000-8000-000000000001",
+        "rootNodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "activeAttemptId": "run-attempt:dmDLUjWHu4jjeAKXP0-_Mu:1",
+        "status": "completed",
+        "queuePosition": null,
+        "requestedAt": "2026-12-26T23:37:34.404Z",
+        "startedAt": "2026-12-26T23:37:35.033Z",
+        "completedAt": "2026-12-26T23:37:35.277Z",
+        "checkpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:1",
+        "contextHandoffId": null,
+        "workspacePreparation": {
+          "type": "worktree",
+          "baseRef": "main"
+        }
+      }
+    ],
+    "attempts": [
+      {
+        "id": "run-attempt:dmDLUjWHu4jjeAKXP0-_Mu:1",
+        "nativeThreadId": "stub-session-1-1",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "attemptOrdinal": 1,
+        "rootNodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "providerInstanceId": "stub",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": null,
+        "reason": "initial",
+        "status": "completed",
+        "startedAt": "2026-12-26T23:37:35.033Z",
+        "completedAt": "2026-12-26T23:37:35.277Z",
+        "startedModes": {
+          "runtimeMode": "full-access",
+          "interactionMode": "default"
+        }
+      }
+    ],
+    "nodes": [
+      {
+        "id": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "parentNodeId": null,
+        "rootNodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "kind": "root_turn",
+        "status": "completed",
+        "countsForRun": true,
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "runtimeRequestId": null,
+        "checkpointScopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+        "startedAt": "2026-12-26T23:37:35.033Z",
+        "completedAt": "2026-12-26T23:37:35.277Z"
+      },
+      {
+        "id": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "parentNodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "rootNodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "kind": "assistant_message",
+        "status": "completed",
+        "countsForRun": false,
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1",
+        "nativeItemRef": {
+          "driver": "acpRegistry",
+          "nativeId": "stub-session-1-1:turn:1:assistant:0",
+          "strength": "weak"
+        },
+        "runtimeRequestId": null,
+        "checkpointScopeId": null,
+        "startedAt": "2026-12-26T23:37:35.196Z",
+        "completedAt": "2026-12-26T23:37:35.200Z"
+      }
+    ],
+    "subagents": [],
+    "providerSessions": [
+      {
+        "id": "provider-session:provider-instance:stub:thread:00000000-0000-4000-8000-000000000033:20000000-0000-4000-8000-000000000002",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "status": "ready",
+        "cwd": "/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d",
+        "model": "stub-model",
+        "capabilities": {
+          "sessions": {
+            "supportsMultipleProviderThreadsPerSession": false,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": false,
+            "pendingRequestsSurviveRestart": false
+          },
+          "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": false,
+            "canRollbackThread": true,
+            "canForkThread": false,
+            "canForkFromTurn": false,
+            "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true
+          },
+          "turns": {
+            "exposesNativeTurnId": false,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": false,
+            "supportsActiveSteering": false,
+            "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+          },
+          "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": true,
+            "streamsPlanText": false,
+            "emitsMessageCompleted": true
+          },
+          "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": true,
+            "supportsDynamicToolCallbacks": false
+          },
+          "approvals": {
+            "supportsCommandApproval": true,
+            "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true,
+            "supportsApplyPatchApproval": false,
+            "approvalsHaveNativeRequestIds": false,
+            "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": false
+          },
+          "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true,
+            "planDeltasHaveItemIds": false
+          },
+          "subagents": {
+            "supportsSubagents": false,
+            "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": false,
+            "canWaitForSubagents": false,
+            "canCloseSubagents": false,
+            "canForkSubagentThread": false
+          },
+          "context": {
+            "acceptsSystemContext": false,
+            "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+          },
+          "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": false,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": false
+          },
+          "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "weak",
+            "nativeItemIds": "weak",
+            "nativeRequestIds": "weak"
+          },
+          "runtimePolicy": {
+            "enforcement": "client-boundary"
+          }
+        },
+        "extensionStatuses": [],
+        "createdAt": "2026-12-26T23:37:35.004Z",
+        "updatedAt": "2026-12-26T23:37:35.004Z",
+        "lastError": null
+      }
+    ],
+    "providerThreads": [
+      {
+        "id": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "driver": "acpRegistry",
+        "providerInstanceId": "stub",
+        "providerSessionId": "provider-session:provider-instance:stub:thread:00000000-0000-4000-8000-000000000033:20000000-0000-4000-8000-000000000002",
+        "appThreadId": "00000000-0000-4000-8000-000000000033",
+        "ownerNodeId": null,
+        "nativeThreadRef": {
+          "driver": "acpRegistry",
+          "nativeId": "stub-session-1-1",
+          "strength": "strong"
+        },
+        "nativeConversationHeadRef": null,
+        "status": "idle",
+        "firstRunOrdinal": 1,
+        "lastRunOrdinal": 1,
+        "handoffIds": [],
+        "forkedFrom": null,
+        "pendingBackgroundTasks": [],
+        "contextUsage": null,
+        "nativeMetadata": {
+          "itemIdentityVersion": 2
+        },
+        "goal": null,
+        "createdAt": "2026-12-26T23:37:34.404Z",
+        "updatedAt": "2026-12-26T23:37:35.277Z"
+      }
+    ],
+    "providerTurns": [
+      {
+        "id": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "runAttemptId": "run-attempt:dmDLUjWHu4jjeAKXP0-_Mu:1",
+        "nativeTurnRef": {
+          "driver": "acpRegistry",
+          "nativeId": "stub-session-1-1:turn:1",
+          "strength": "weak"
+        },
+        "ordinal": 1,
+        "status": "completed",
+        "startedAt": "2026-12-26T23:37:35.173Z",
+        "completedAt": "2026-12-26T23:37:35.200Z",
+        "turnTokenUsage": {
+          "usageScope": "main_agent",
+          "hasSubagents": false,
+          "usageStatus": "unavailable"
+        }
+      }
+    ],
+    "runtimeRequests": [],
+    "messages": [
+      {
+        "createdBy": "user",
+        "creationSource": "web",
+        "id": "message:thread:00000000-0000-4000-8000-000000000033:ordinal:1:20000000-0000-4000-8000-000000000001",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "role": "user",
+        "text": "About \"Plan note\" (keeper://d/work/node/01JNOTE0000000000000000001): EDIT src/app.ts",
+        "attachments": [],
+        "streaming": false,
+        "createdAt": "2026-12-26T23:37:34.404Z",
+        "updatedAt": "2026-12-26T23:37:34.404Z"
+      },
+      {
+        "createdBy": "agent",
+        "creationSource": "provider",
+        "id": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "role": "assistant",
+        "text": "Updated src/app.ts.",
+        "attachments": [],
+        "streaming": false,
+        "createdAt": "2026-12-26T23:37:35.196Z",
+        "updatedAt": "2026-12-26T23:37:35.200Z"
+      }
+    ],
+    "plans": [],
+    "turnItems": [
+      {
+        "id": "turn-item:message:message%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1%3A20000000-0000-4000-8000-000000000001",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 1000001,
+        "status": "completed",
+        "title": null,
+        "startedAt": "2026-12-26T23:37:34.404Z",
+        "completedAt": "2026-12-26T23:37:34.404Z",
+        "updatedAt": "2026-12-26T23:37:34.404Z",
+        "createdBy": "user",
+        "creationSource": "web",
+        "type": "user_message",
+        "messageId": "message:thread:00000000-0000-4000-8000-000000000033:ordinal:1:20000000-0000-4000-8000-000000000001",
+        "inputIntent": "turn_start",
+        "text": "About \"Plan note\" (keeper://d/work/node/01JNOTE0000000000000000001): EDIT src/app.ts",
+        "attachments": []
+      },
+      {
+        "id": "turn-item:provider:acpRegistry:native-item:workspace-preparation%3Arun%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 1000002,
+        "status": "completed",
+        "title": "Workspace ready",
+        "startedAt": "2026-12-26T23:37:34.404Z",
+        "completedAt": "2026-12-26T23:37:34.857Z",
+        "updatedAt": "2026-12-26T23:37:34.857Z",
+        "type": "command_execution",
+        "input": "Preparing workspace",
+        "outputOmitted": true,
+        "exitCode": 0
+      },
+      {
+        "id": "turn-item:run:run%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1:signal:branch-rename",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": null,
+        "providerThreadId": null,
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 1000003,
+        "status": "completed",
+        "title": "Branch not renamed",
+        "startedAt": "2026-12-26T23:37:34.791Z",
+        "completedAt": "2026-12-26T23:37:34.791Z",
+        "updatedAt": "2026-12-26T23:37:34.791Z",
+        "type": "system_notice",
+        "message": "Could not rename the worktree branch, so it stays t3/10f3b59a. Text generation failed in generateBranchName: No text generation provider is available. Enable a provider that can generate text in Settings → Providers."
+      },
+      {
+        "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1",
+        "nativeItemRef": {
+          "driver": "acpRegistry",
+          "nativeId": "stub-session-1-1:turn:1:assistant:0",
+          "strength": "weak"
+        },
+        "parentItemId": null,
+        "ordinal": 1000004,
+        "status": "completed",
+        "title": null,
+        "startedAt": "2026-12-26T23:37:35.196Z",
+        "completedAt": "2026-12-26T23:37:35.200Z",
+        "updatedAt": "2026-12-26T23:37:35.200Z",
+        "type": "assistant_message",
+        "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "text": "Updated src/app.ts.",
+        "streaming": false
+      },
+      {
+        "id": "turn-item:provider:acpRegistry:native-item:checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope%253Athread%253A00000000-0000-4000-8000-000000000033%253Aname%253Aroot%3Aname%3A1",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "providerTurnId": null,
+        "nativeItemRef": null,
+        "parentItemId": null,
+        "ordinal": 1000005,
+        "status": "completed",
+        "title": null,
+        "startedAt": "2026-12-26T23:37:35.385Z",
+        "completedAt": "2026-12-26T23:37:35.385Z",
+        "updatedAt": "2026-12-26T23:37:35.385Z",
+        "type": "checkpoint",
+        "checkpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:1",
+        "scopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+        "files": [
+          {
+            "path": "src/app.ts",
+            "kind": "modified",
+            "additions": 2,
+            "deletions": 0
+          }
+        ]
+      }
+    ],
+    "checkpointScopes": [
+      {
+        "id": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "parentScopeId": null,
+        "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+        "kind": "root_run",
+        "ordinalWithinParent": 0,
+        "advancesAppRunCount": true,
+        "cwd": "/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d",
+        "createdAt": "2026-12-26T23:37:34.857Z"
+      }
+    ],
+    "checkpoints": [
+      {
+        "id": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:0",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "scopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+        "runId": null,
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "parentCheckpointId": null,
+        "ordinalWithinScope": 0,
+        "appRunOrdinal": null,
+        "ref": "refs/t3/orchestration-v2/checkpoints/NTFkYzVkYmY3Nzg5Zjc2MzFhOTc5NmY0Yzc2MGZmNGI/ordinal/0",
+        "status": "ready",
+        "files": [],
+        "capturedAt": "2026-12-26T23:37:34.404Z"
+      },
+      {
+        "id": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:1",
+        "threadId": "00000000-0000-4000-8000-000000000033",
+        "scopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+        "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+        "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+        "parentCheckpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:0",
+        "ordinalWithinScope": 1,
+        "appRunOrdinal": 1,
+        "ref": "refs/t3/orchestration-v2/checkpoints/NTFkYzVkYmY3Nzg5Zjc2MzFhOTc5NmY0Yzc2MGZmNGI/ordinal/1",
+        "status": "ready",
+        "files": [
+          {
+            "path": "src/app.ts",
+            "kind": "modified",
+            "additions": 2,
+            "deletions": 0
+          }
+        ],
+        "capturedAt": "2026-12-26T23:37:35.385Z"
+      }
+    ],
+    "contextHandoffs": [],
+    "contextTransfers": [],
+    "visibleTurnItems": [
+      {
+        "position": 0,
+        "visibility": "local",
+        "sourceThreadId": "00000000-0000-4000-8000-000000000033",
+        "sourceItemId": "turn-item:message:message%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1%3A20000000-0000-4000-8000-000000000001",
+        "item": {
+          "id": "turn-item:message:message%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1%3A20000000-0000-4000-8000-000000000001",
+          "threadId": "00000000-0000-4000-8000-000000000033",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+          "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+          "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000001,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-26T23:37:34.404Z",
+          "completedAt": "2026-12-26T23:37:34.404Z",
+          "updatedAt": "2026-12-26T23:37:34.404Z",
+          "createdBy": "user",
+          "creationSource": "web",
+          "type": "user_message",
+          "messageId": "message:thread:00000000-0000-4000-8000-000000000033:ordinal:1:20000000-0000-4000-8000-000000000001",
+          "inputIntent": "turn_start",
+          "text": "About \"Plan note\" (keeper://d/work/node/01JNOTE0000000000000000001): EDIT src/app.ts",
+          "attachments": []
+        }
+      },
+      {
+        "position": 1,
+        "visibility": "local",
+        "sourceThreadId": "00000000-0000-4000-8000-000000000033",
+        "sourceItemId": "turn-item:provider:acpRegistry:native-item:workspace-preparation%3Arun%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1",
+        "item": {
+          "id": "turn-item:provider:acpRegistry:native-item:workspace-preparation%3Arun%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1",
+          "threadId": "00000000-0000-4000-8000-000000000033",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+          "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+          "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000002,
+          "status": "completed",
+          "title": "Workspace ready",
+          "startedAt": "2026-12-26T23:37:34.404Z",
+          "completedAt": "2026-12-26T23:37:34.857Z",
+          "updatedAt": "2026-12-26T23:37:34.857Z",
+          "type": "command_execution",
+          "input": "Preparing workspace",
+          "outputOmitted": true,
+          "exitCode": 0
+        }
+      },
+      {
+        "position": 2,
+        "visibility": "local",
+        "sourceThreadId": "00000000-0000-4000-8000-000000000033",
+        "sourceItemId": "turn-item:run:run%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1:signal:branch-rename",
+        "item": {
+          "id": "turn-item:run:run%3Athread%3A00000000-0000-4000-8000-000000000033%3Aordinal%3A1:signal:branch-rename",
+          "threadId": "00000000-0000-4000-8000-000000000033",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+          "nodeId": null,
+          "providerThreadId": null,
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000003,
+          "status": "completed",
+          "title": "Branch not renamed",
+          "startedAt": "2026-12-26T23:37:34.791Z",
+          "completedAt": "2026-12-26T23:37:34.791Z",
+          "updatedAt": "2026-12-26T23:37:34.791Z",
+          "type": "system_notice",
+          "message": "Could not rename the worktree branch, so it stays t3/10f3b59a. Text generation failed in generateBranchName: No text generation provider is available. Enable a provider that can generate text in Settings → Providers."
+        }
+      },
+      {
+        "position": 3,
+        "visibility": "local",
+        "sourceThreadId": "00000000-0000-4000-8000-000000000033",
+        "sourceItemId": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+        "item": {
+          "id": "turn-item:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+          "threadId": "00000000-0000-4000-8000-000000000033",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+          "nodeId": "node:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+          "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+          "providerTurnId": "provider-turn:provider:acpRegistry:native-turn:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1",
+          "nativeItemRef": {
+            "driver": "acpRegistry",
+            "nativeId": "stub-session-1-1:turn:1:assistant:0",
+            "strength": "weak"
+          },
+          "parentItemId": null,
+          "ordinal": 1000004,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-26T23:37:35.196Z",
+          "completedAt": "2026-12-26T23:37:35.200Z",
+          "updatedAt": "2026-12-26T23:37:35.200Z",
+          "type": "assistant_message",
+          "messageId": "message:provider:acpRegistry:native-item:provider-instance%3Astub%3Astub-session-1-1%3Aturn%3A1%3Aassistant%3A0",
+          "text": "Updated src/app.ts.",
+          "streaming": false
+        }
+      },
+      {
+        "position": 4,
+        "visibility": "local",
+        "sourceThreadId": "00000000-0000-4000-8000-000000000033",
+        "sourceItemId": "turn-item:provider:acpRegistry:native-item:checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope%253Athread%253A00000000-0000-4000-8000-000000000033%253Aname%253Aroot%3Aname%3A1",
+        "item": {
+          "id": "turn-item:provider:acpRegistry:native-item:checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope%253Athread%253A00000000-0000-4000-8000-000000000033%253Aname%253Aroot%3Aname%3A1",
+          "threadId": "00000000-0000-4000-8000-000000000033",
+          "runId": "run:thread:00000000-0000-4000-8000-000000000033:ordinal:1",
+          "nodeId": "node:run:dmDLUjWHu4jjeAKXP0-_Mu",
+          "providerThreadId": "provider-thread:fi8Vw-MEBx7enHnfTZeZEF",
+          "providerTurnId": null,
+          "nativeItemRef": null,
+          "parentItemId": null,
+          "ordinal": 1000005,
+          "status": "completed",
+          "title": null,
+          "startedAt": "2026-12-26T23:37:35.385Z",
+          "completedAt": "2026-12-26T23:37:35.385Z",
+          "updatedAt": "2026-12-26T23:37:35.385Z",
+          "type": "checkpoint",
+          "checkpointId": "checkpoint:scope:checkpoint-scope%3Athread%3A00000000-0000-4000-8000-000000000033%3Aname%3Aroot:name:1",
+          "scopeId": "checkpoint-scope:thread:00000000-0000-4000-8000-000000000033:name:root",
+          "files": [
+            {
+              "path": "src/app.ts",
+              "kind": "modified",
+              "additions": 2,
+              "deletions": 0
+            }
+          ]
+        }
+      }
+    ],
+    "updatedAt": "2026-12-26T23:37:35.814Z"
+  }
+}

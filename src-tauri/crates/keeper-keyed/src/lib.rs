@@ -73,7 +73,7 @@ pub use keeper_paths::protection::{LATCH, PROTECTION};
 pub use key::{Key, NotAKey};
 pub use look::{inspect, ProtectionStanding, Standing, PROTECTION_FILES};
 pub use refusal::{refusal, Why};
-pub use told::{begin, is_dir_shut, is_protected, Core, Failed, Keyed, Untold};
+pub use told::{begin, generation, is_dir_shut, is_protected, Core, Failed, Keyed, Untold};
 
 pub use keeper_paths::sqlite::JUST_MADE;
 

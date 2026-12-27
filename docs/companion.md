@@ -53,8 +53,17 @@ pictures you had not sent; a dictation or a download that is going on ends.
 - **Ways in:** Companion in the menu, a conversation on the Companion stone, its flag, `/nixi` in the bar, the pinned conversation, and
   the menu of a saved conversation's node. A row's, a node's and the pinned button's menu (right click) also offer the other places. What
   you named last is what a plain press does next.
-- **Around the stone** stands what the conversation belongs to: the file it is saved in, the session it works in, and that session's
-  people. `n links` lists them all in T3 Code's place. A conversation of another machine has them only when keeper lists it (below).
+- **Around the stone** stands what the conversation connects to: the file it is saved in, files recorded in completed checkpoints on
+  this computer, explicit GitHub pull requests, notes and people you sent as `keeper://d/…` links, and the project's sessions and
+  their people. `n links` lists them all in T3 Code's place.
+- **How those links are found, and their limits:** while you stand on the stone, keeper joins one local snapshot from T3 Code to
+  drives already held and readable on this computer, in memory alone. Nothing is written to a drive or a graph, no agent answer or
+  tool diff is scanned, and repositories outside your drives are left out. Pressing a pull request hides T3 Code and shows the full
+  `https://github.com/…` address with **Cancel** focused first before opening your browser. Inspection is bounded (at most the latest
+  512 visible items, 128 checkpoints, 24 changed files, 12 named notes or people, and 8 pull requests); when a bound, omitted history,
+  a busy cooldown or an unread drive leaves something unchecked, the stone says `Some links could not be checked.` without hiding T3
+  Code. A conversation of another machine shows only its project's sessions and people when keeper lists it (below); keeper never
+  reads a remote transcript.
 - **On the stone T3 Code is narrower than on its own.** Its list, and its diff, files and terminal, lie over the chat there. Read, answer
   and steer on the stone; review in full screen.
 - **After keeper was closed** Companion opens the conversation that stood there last; or a new one, when that one is gone or

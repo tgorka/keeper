@@ -7,14 +7,15 @@ use std::future::Future;
 use std::sync::Arc;
 
 use keeper_companion_api::{
-    CompanionNoInput, KeepInput, NeedsInput, NextInput, OrganizeInput, OtherMachinesInput,
-    SaveInput, SendInput, StopInput, ThreadsInput, TranscribeInput, TranscriptInput, WindowInput,
-    WindowSignInInput, WorkflowAnswerInput, WorkflowCancelInput, WorkflowStartInput,
-    WorkflowsInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, LINK_EXPIRED, LINK_NOT_PAIRED,
-    LINK_REFUSED, LINK_TOO_OLD, MODULE, NEEDS, NEXT, OPERATIONS, ORGANIZE, OTHER_MACHINE,
-    OTHER_MACHINES, PEER_UNREACHABLE, SAVE, SEND, SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS,
-    STOP, THREADS, TRANSCRIBE, TRANSCRIPT, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS,
-    WORKFLOW_ANSWER, WORKFLOW_CANCEL, WORKFLOW_START,
+    CompanionNoInput, KeepInput, NeedsInput, NeighboursInput, NextInput, OrganizeInput,
+    OtherMachinesInput, SaveInput, SendInput, StopInput, ThreadsInput, TranscribeInput,
+    TranscriptInput, WindowInput, WindowSignInInput, WorkflowAnswerInput, WorkflowCancelInput,
+    WorkflowStartInput, WorkflowsInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, LINK_EXPIRED,
+    LINK_NOT_PAIRED, LINK_REFUSED, LINK_TOO_OLD, MODULE, NEEDS, NEIGHBOURS, NEIGHBOURS_BUSY, NEXT,
+    OPERATIONS, ORGANIZE, OTHER_MACHINE, OTHER_MACHINES, PEER_UNREACHABLE, SAVE, SEND,
+    SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS, TRANSCRIBE, TRANSCRIPT,
+    UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER, WORKFLOW_CANCEL,
+    WORKFLOW_START,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -23,8 +24,8 @@ use keeper_runtime_api::{
 use serde::Serialize;
 
 use crate::{
-    connect, history, index, machines, organize, send, settings, speech, status, transcript,
-    window, workflows, Companion, Fault,
+    connect, history, index, machines, neighbours, organize, send, settings, speech, status,
+    transcript, window, workflows, Companion, Fault,
 };
 
 /// The companion module over the one state its composition root keeps: each
@@ -87,6 +88,11 @@ pub fn op_error(fault: Fault) -> OpError {
             ErrorCode::Refused,
             OTHER_MACHINE,
             "This conversation is on another machine, so keeper changes nothing in it. Open it and do that there.",
+        ),
+        Fault::Busy => OpError::new(
+            ErrorCode::Refused,
+            NEIGHBOURS_BUSY,
+            "The companion is busy checking links; try again in a moment.",
         ),
         Fault::Speech { kind, sentence } => {
             let code = match kind {
@@ -265,5 +271,12 @@ impl Module for CompanionModule {
             index::needs(&c, input).await
         });
         bindings.secret(NEEDS, move |_: CallContext<Secret>, input| waiting(input));
+
+        let linked_neighbours = run(&self.companion, |c, input: NeighboursInput| async move {
+            neighbours::neighbours(&c, input).await
+        });
+        bindings.secret(NEIGHBOURS, move |_: CallContext<Secret>, input| {
+            linked_neighbours(input)
+        });
     }
 }
