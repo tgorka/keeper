@@ -1229,17 +1229,17 @@ export class Stage {
     this.pasteBy(loose, () => [20 * times, 40 * times]);
   }
 
-  /** Puts copies from another page where one looks, and selects them. */
-  pasteHere(loose: readonly LooseElement[]): void {
-    this.pasteBy(loose, (box) => [0, this.view.y + 80 / this.view.scale - box.y0]);
+  /** Puts copies from another page where one looks, and selects them; whether the page took them. */
+  pasteHere(loose: readonly LooseElement[]): boolean {
+    return this.pasteBy(loose, (box) => [0, this.view.y + 80 / this.view.scale - box.y0]);
   }
 
   private pasteBy(
     loose: readonly LooseElement[],
     step: (box: Box) => readonly [number, number],
-  ): void {
+  ): boolean {
     if (loose.length === 0 || !this.input.writable || this.held) {
-      return;
+      return false;
     }
     const height = this.measure();
     let box = EMPTY_BOX;
@@ -1260,6 +1260,7 @@ export class Stage {
       this.select(put.elements.map((e) => e.id));
       this.input.onTouch?.(put.elements[0].id);
     }
+    return put !== null;
   }
 
   // --- drawing --------------------------------------------------------------------------------------------

@@ -503,7 +503,7 @@ function OpenPage(props: KeeperbookPageProps) {
     [model, session, root, tools, touch, tell, writable],
   );
 
-  /** Copies from another page whose pictures are on their way. */
+  /** Pictures, and copies from another page, that are on their way here. */
   const [coming, setComing] = useState(0);
   const onComing = useCallback(
     (all: Promise<boolean>) => {
@@ -511,13 +511,13 @@ function OpenPage(props: KeeperbookPageProps) {
       const ended = () => {
         if (here.current) setComing((n) => n - 1);
       };
-      busyWith(all).then(ended, ended);
+      busyWith(all, (came) => came).then(ended, ended);
     },
     [busyWith],
   );
 
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
-  const unkept = state.notice === "device_failed" || pending.length > 0 || coming > 0;
+  const unkept = state.notice === "device_failed" || coming > 0;
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);
@@ -533,11 +533,11 @@ function OpenPage(props: KeeperbookPageProps) {
       if (isTyping(target) && event.clipboardData?.getData("text/plain")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      void busyWith(addPicture(file, null));
+      onComing(addPicture(file, null));
     };
     window.addEventListener("paste", onPaste, true);
     return () => window.removeEventListener("paste", onPaste, true);
-  }, [isMine, addPicture, busyWith]);
+  }, [isMine, addPicture, onComing]);
 
   // --- menus and tools -------------------------------------------------------------------------------------------
 
@@ -1203,7 +1203,7 @@ function OpenPage(props: KeeperbookPageProps) {
             event.preventDefault();
             event.stopPropagation();
             if (file !== undefined)
-              void busyWith(addPicture(file, { x: event.clientX, y: event.clientY }));
+              onComing(addPicture(file, { x: event.clientX, y: event.clientY }));
           }}
         >
           {header && (
@@ -1462,7 +1462,7 @@ function OpenPage(props: KeeperbookPageProps) {
             onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = "";
-              if (file !== undefined) void busyWith(addPicture(file, null));
+              if (file !== undefined) onComing(addPicture(file, null));
             }}
           />
 
@@ -1519,7 +1519,10 @@ function OpenPage(props: KeeperbookPageProps) {
                   title={doc.meta.title}
                   present={() => model.doc.meta.title}
                   onDone={closeMenu}
-                  onRename={(title, over) => busyWith(rename(title, over))}
+                  // Its answer is the newer name somebody else gave it: then this one was not taken.
+                  onRename={(title, over) =>
+                    busyWith(rename(title, over), (newer) => newer === null)
+                  }
                 />
               )}
               {menu === "more" && (

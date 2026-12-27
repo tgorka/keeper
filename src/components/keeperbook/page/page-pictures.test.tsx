@@ -134,6 +134,15 @@ describe("pictures", () => {
     expect(onHolds).toHaveBeenLastCalledWith(null);
   });
 
+  it("tells its host so from the moment it is given, before anybody knows how large it is", async () => {
+    URL.revokeObjectURL = vi.fn();
+    const onHolds = vi.fn();
+    open([], { onHolds });
+    // It is never decoded here.
+    fireEvent.paste(document.body, { clipboardData: { files: [PNG], getData: () => "" } });
+    expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: true }));
+  });
+
   it("adds nothing to a page that was closed while the picture was stored", async () => {
     URL.revokeObjectURL = vi.fn();
     opened(100, 50);

@@ -17,7 +17,7 @@ export type Unkept = "failed" | "saving" | "lost";
 
 const WHY: Readonly<Record<Unkept, string>> = {
   failed: "Couldn’t save on this device. What you wrote last is only on this page.",
-  lost: "What you added last did not come onto this page.",
+  lost: "Your last change did not come onto this page.",
   saving: "This page is still being saved. What you wrote last may be only on this page.",
 };
 

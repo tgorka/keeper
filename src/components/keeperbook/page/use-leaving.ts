@@ -17,10 +17,10 @@ export interface Leaving {
   /** The person leaves all the same: the question goes, and what was to happen is the answer. */
   goAnyway(): (() => void | Promise<void>) | null;
   /**
-   * Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. One that fails, or
-   * answers `false`, came to nothing.
+   * Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. `came` tells from its
+   * answer whether it came to something; what fails did not.
    */
-  busyWith<T>(work: Promise<T>): Promise<T>;
+  busyWith<T>(work: Promise<T>, came: (answer: T) => boolean): Promise<T>;
   /** Ends the text at once and waits for that work, not for ever; whether it ended, and all of it came to something. Asks nobody. */
   putDown(): Promise<boolean>;
   /**
@@ -65,13 +65,13 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   const latest = useRef(endText);
   latest.current = endText;
 
-  const busyWith = useCallback(<T>(one: Promise<T>): Promise<T> => {
+  const busyWith = useCallback(<T>(one: Promise<T>, came: (answer: T) => boolean): Promise<T> => {
     const lost = () => {
       counts.current.lost += 1;
       workLost();
     };
-    const ended = one.then((came) => {
-      if (came === false) lost();
+    const ended = one.then((answer) => {
+      if (!came(answer)) lost();
     }, lost);
     work.current.add(ended);
     counts.current.begun += 1;

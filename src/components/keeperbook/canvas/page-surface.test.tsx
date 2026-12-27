@@ -1701,6 +1701,22 @@ describe("copies between pages", () => {
     expect(came).toBe(all);
   });
 
+  it("tell the page so when it does not take them", async () => {
+    await copied(
+      clipboardOf("me|hq|alpha", {
+        "assets/one.png": new Blob(["1"]),
+        "assets/gone.png": new Blob(["2"]),
+      }),
+    );
+    const onComing = vi.fn((_all: Promise<boolean>) => {});
+    const model = new MemoryModel();
+    mount(model, {}, { clipboard: clipboardOf("me|hq|alpha"), onComing });
+    vi.spyOn(model, "apply").mockReturnValue([]);
+    await clip("paste");
+    expect(await onComing.mock.calls[0][0]).toBe(false);
+    expect(model.doc.elements.size).toBe(0);
+  });
+
   it("do not wait for ever behind one that failed", async () => {
     await copied(clipboardOf("me|hq|alpha", { "assets/one.png": new Blob(["1"]) }));
     const onSay = vi.fn(() => {

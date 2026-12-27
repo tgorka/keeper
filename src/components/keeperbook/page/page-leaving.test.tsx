@@ -311,7 +311,9 @@ describe("leaving a page", () => {
     expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: true }));
     press("Shelf");
     await act(async () => comes.end(false));
-    expect(await screen.findByRole("alertdialog")).toHaveTextContent("did not come onto this page");
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+      "last change did not come onto this page",
+    );
     expect(onClose).not.toHaveBeenCalled();
     expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: false }));
     fireEvent.click(screen.getByRole("button", { name: "Stay" }));
@@ -491,14 +493,19 @@ describe("what changes between a decision and its writing", () => {
     const field = screen.getByRole("textbox", { name: "Name" });
     fireEvent.change(field, { target: { value: "Mine" } });
     press("Done");
+    const kept = finishAll();
     rename(session, "Third");
     await act(async () => answer.end("Third"));
+    // The name that was given is nowhere but in this field.
+    expect(await kept).toBe(false);
     expect(await screen.findByText("Somebody else named it: Third")).toBeVisible();
     // Who writes the file writes the title: the page writes nothing after it.
     expect(session.model.doc.meta.title).toBe("Third");
     onRename.mockResolvedValue(null);
     press("Replace it");
+    const replaced = finishAll();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await replaced).toBe(true);
     expect(onRename.mock.calls).toEqual([
       ["Mine", "North ridge"],
       ["Mine", "Third"],
