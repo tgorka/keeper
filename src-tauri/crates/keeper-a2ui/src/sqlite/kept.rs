@@ -299,8 +299,8 @@ fn opt_int(row: &Row<'_>, column: usize) -> Option<i64> {
     }
 }
 
-fn opt_nonneg_u64(row: &Row<'_>, column: usize) -> Option<u64> {
-    opt_int(row, column).and_then(|n| u64::try_from(n).ok())
+fn opt_u64(row: &Row<'_>, column: usize) -> Option<u64> {
+    opt_int(row, column).map(from_sql)
 }
 
 fn opt_blob(row: &Row<'_>, column: usize) -> Option<Vec<u8>> {
@@ -310,28 +310,39 @@ fn opt_blob(row: &Row<'_>, column: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// Minimal structural check for a retained `definition` JSON object in [`trim`]:
-/// readable UTF-8, valid JSON numbers, and a JSON object carrying `catalog_id`
-/// and `components` without allocating component trees.
-#[derive(serde::Deserialize)]
-struct KeptDefinitionShape {
-    #[serde(rename = "catalog_id")]
-    _catalog_id: String,
-    #[serde(rename = "components")]
-    _components: Vec<serde::de::IgnoredAny>,
-}
-
+/// Validate a retained `definition` JSON column in [`trim`] using the exact
+/// [`crate::store::parse_kept_definition`] deserializer that `state_check`
+/// uses (rejecting unpaired Unicode surrogates, excessive JSON nesting,
+/// non-object components, numeric `slot`, unknown fields, and non-lossless
+/// numbers) plus catalog, `slot`, `catalog_digest`, size, and depth bounds.
 fn definition_intact(text: &str) -> bool {
-    !text.is_empty()
-        && crate::store::raw_json_numbers_supported(text)
-        && serde_json::from_str::<KeptDefinitionShape>(text).is_ok()
+    let Some(definition) = crate::store::parse_kept_definition(text) else {
+        return false;
+    };
+    let known_catalog = definition.catalog_id == keeper_a2ui_api::CATALOG_ID
+        || definition.catalog_id == keeper_a2ui_api::GRAPH_CATALOG_ID
+        || crate::validate::newer_catalog_id(&definition.catalog_id);
+    u64::try_from(text.len()).unwrap_or(u64::MAX) <= LIMITS.batch_max_bytes
+        && known_catalog
+        && definition
+            .catalog_digest
+            .as_deref()
+            .is_none_or(|digest| crate::validate::catalog_digest(digest).is_ok())
+        && definition
+            .slot
+            .as_deref()
+            .is_none_or(|slot| crate::validate::slot_id(slot).is_ok())
+        && crate::validate::component_count(&definition.components).is_ok()
+        && definition.components.iter().all(|component| {
+            crate::validate::json_depth(component, crate::validate::COMPONENT_DEPTH).is_ok()
+        })
 }
 
+/// Validate a retained JSON `/state` column in [`trim`] through the shared
+/// lossless parser [`crate::store::parse_kept_json_state`] used by
+/// `state_check` and `surface_restore`.
 fn json_state_intact(text: &str) -> bool {
-    !text.is_empty()
-        && text.trim_start().starts_with('{')
-        && crate::store::raw_json_numbers_supported(text)
-        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    crate::store::parse_kept_json_state(text).is_some()
 }
 
 /// Recorded raw-blob inventory and digest for a `raw = 1` kept row.
@@ -481,11 +492,7 @@ pub(super) fn whole(
              FROM kept_content WHERE seq = ?1",
             [seq],
             |row| {
-                let undo_target = match (
-                    opt_nonneg_u64(row, 5),
-                    opt_nonneg_u64(row, 6),
-                    opt_nonneg_u64(row, 7),
-                ) {
+                let undo_target = match (opt_u64(row, 5), opt_u64(row, 6), opt_u64(row, 7)) {
                     (Some(epoch), Some(definition_rev), Some(revision)) => Some(UndoTarget {
                         epoch,
                         definition_rev,

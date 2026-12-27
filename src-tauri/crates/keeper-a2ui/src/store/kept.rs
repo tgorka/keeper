@@ -18,10 +18,12 @@ use keeper_a2ui_api::{
     StoredSurface, SurfaceRow, LIMITS,
 };
 use loro::LoroDoc;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::saved::{keys_in_order, new_panel_id, raw_json_numbers_supported, Reading};
-use super::{check_definition, Caller, Definition, Inner, Live, Store};
+use super::saved::{
+    keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, Reading,
+};
+use super::{check_definition, Caller, Inner, Live, Store};
 use crate::codec::LoroCodec;
 use crate::error::{A2uiError, Code};
 use crate::validate;
@@ -98,19 +100,14 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     if kept.title_lost {
         lost.push(SavedPart::Title);
     }
-    let definition = kept
-        .definition
-        .filter(|text| raw_json_numbers_supported(text))
-        .and_then(|text| serde_json::from_str::<Definition>(&text).ok());
+    let definition = kept.definition.as_deref().and_then(parse_kept_definition);
     if definition.is_none() {
         lost.push(SavedPart::Definition);
     }
     let state = if kept.state_lost {
         None
     } else if let Some(text) = kept.state {
-        raw_json_numbers_supported(&text)
-            .then(|| serde_json::from_str::<Map<String, Value>>(&text).ok())
-            .flatten()
+        parse_kept_json_state(&text)
     } else if !kept.row.raw {
         None
     } else {

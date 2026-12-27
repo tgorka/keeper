@@ -46,7 +46,7 @@ mod saved;
 
 use kept::{last_state, noted};
 use saved::new_panel_id;
-pub(crate) use saved::raw_json_numbers_supported;
+pub(crate) use saved::{parse_kept_definition, parse_kept_json_state};
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).
@@ -73,13 +73,13 @@ pub enum Caller {
 /// when it has none, so an unslotted row stays readable by earlier keepers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Definition {
-    catalog_id: String,
-    components: Vec<Map<String, Value>>,
+pub(crate) struct Definition {
+    pub(crate) catalog_id: String,
+    pub(crate) components: Vec<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    catalog_digest: Option<String>,
+    pub(crate) catalog_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    slot: Option<String>,
+    pub(crate) slot: Option<String>,
 }
 
 /// The digest a definition validated under `catalog` records: the
@@ -446,9 +446,10 @@ pub struct Store {
     peer: PeerId,
     /// `a2uiKeptMaxBytes`, as one state may have it; a test gives less.
     keeps_at_most: AtomicU64,
-    /// Non-zero while a prior disk rewrite failed (e.g. a concurrent reader held
-    /// the database open); carries a monotonic generation so a concurrent new
-    /// failure is never clobbered by a racing retry completion.
+    /// Packed `(generation << 1) | pending_bit`: bit 0 is set while a prior
+    /// disk rewrite failed (e.g. a concurrent reader held the database open);
+    /// the upper 63-bit generation strictly advances on every failure and never
+    /// resets on clear, preventing ABA races between concurrent retries.
     erasure_pending: AtomicU64,
     inner: RwLock<Inner>,
     /// Locked only while `inner` is (lock order: `inner`, then this).
@@ -897,7 +898,7 @@ impl Store {
             clock,
             peer,
             keeps_at_most: AtomicU64::new(LIMITS.kept_max_bytes),
-            erasure_pending: AtomicU64::new(u64::from(erasure_pending)),
+            erasure_pending: AtomicU64::new(if erasure_pending { (1 << 1) | 1 } else { 0 }),
             inner: RwLock::new(inner),
             subscribers: Mutex::new(Vec::new()),
         })
@@ -917,26 +918,32 @@ impl Store {
         allow(dead_code, reason = "used by module.rs under the `module` feature")
     )]
     pub(crate) fn has_erasure_pending(&self) -> bool {
-        self.erasure_pending.load(Ordering::Acquire) != 0
+        (self.erasure_pending.load(Ordering::Acquire) & 1) != 0
     }
 
-    /// Record that physical erasure is pending, bumping the generation so an
-    /// in-flight retry that started before this failure cannot clear it.
+    /// Record that physical erasure is pending, strictly advancing the packed
+    /// 63-bit generation and setting bit 0 so no in-flight retry that observed
+    /// an earlier generation can clear this failure.
     pub(super) fn mark_erasure_pending(&self) {
         let _ = self
             .erasure_pending
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(if cur == u64::MAX { 1 } else { cur + 1 })
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | 1)
             });
     }
 
-    /// Clear `erasure_pending` only if no newer failure bumped the generation
-    /// past `seen`.
-    pub(super) fn clear_erasure_pending(&self, seen: u64) {
-        if seen != 0 {
-            let _ =
-                self.erasure_pending
-                    .compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire);
+    /// Clear only the pending bit if the packed `(generation << 1) | 1` state
+    /// is still `observed`; keeping the generation intact ensures no future
+    /// failure can ever reuse `observed` (preventing ABA races).
+    pub(super) fn clear_erasure_pending(&self, observed: u64) {
+        if (observed & 1) != 0 {
+            let _ = self.erasure_pending.compare_exchange(
+                observed,
+                observed & !1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -944,13 +951,14 @@ impl Store {
     /// the database; cheap no-op (one atomic load, zero DB locks) when none is
     /// pending.
     pub(crate) fn retry_erasure(&self) {
-        let seen = self.erasure_pending.load(Ordering::Acquire);
-        if seen == 0 {
+        let observed = self.erasure_pending.load(Ordering::Acquire);
+        if (observed & 1) == 0 {
             return;
         }
         match self.backend.wipe(self.clock.now_ms()) {
-            Ok(()) => self.clear_erasure_pending(seen),
+            Ok(()) => self.clear_erasure_pending(observed),
             Err(error) => {
+                self.mark_erasure_pending();
                 tracing::warn!(%error, "a2ui: the file is rewritten later, kept states were removed");
             }
         }
@@ -2757,5 +2765,59 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(sha256_hex(&token), token);
+    }
+
+    /// MEDIUM 2 (R4): packed `(generation << 1) | pending_bit` state never
+    /// resets its generation on clear, defeating the 5-step ABA race where a
+    /// stale retry tries to clear a newer failure, and wraps cleanly at
+    /// `u64::MAX`.
+    #[test]
+    fn erasure_pending_packed_generation_prevents_aba_and_wraps_cleanly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = Arc::new(crate::clock::SystemClock);
+        let store = Store::open_local(dir.path(), clock).expect("open");
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 0);
+
+        // Initial failure marks gen 1 (value = (1 << 1) | 1 = 3).
+        store.mark_erasure_pending();
+        let retry_a_observed = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(retry_a_observed, (1 << 1) | 1);
+        assert!(store.has_erasure_pending());
+
+        // Retry B observes gen 1 and clears ONLY the pending bit -> (1 << 1) = 2.
+        let retry_b_observed = store.erasure_pending.load(Ordering::Acquire);
+        store.clear_erasure_pending(retry_b_observed);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 1 << 1);
+
+        // New failure advances to gen 2 -> (2 << 1) | 1 = 5 (never reuses 3).
+        store.mark_erasure_pending();
+        let gen2 = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(gen2, (2 << 1) | 1);
+        assert!(store.has_erasure_pending());
+
+        // Stale Retry A wakes up and attempts to clear gen 1 -> CAS fails!
+        store.clear_erasure_pending(retry_a_observed);
+        assert!(
+            store.has_erasure_pending(),
+            "stale retry from gen 1 must not clear gen 2 failure"
+        );
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), gen2);
+
+        // Subsequent retry clears gen 2 -> (2 << 1) = 4.
+        store.clear_erasure_pending(gen2);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 2 << 1);
+
+        // Generation wraps cleanly at u64::MAX without losing the pending bit.
+        store.erasure_pending.store(u64::MAX, Ordering::Release);
+        store.mark_erasure_pending();
+        let wrapped = store.erasure_pending.load(Ordering::Acquire);
+        assert_eq!(wrapped, 1);
+        assert!(store.has_erasure_pending());
+        store.clear_erasure_pending(wrapped);
+        assert!(!store.has_erasure_pending());
+        assert_eq!(store.erasure_pending.load(Ordering::Acquire), 0);
     }
 }

@@ -166,7 +166,7 @@ fn sealed(mut panel: SavedPanel) -> Result<String, A2uiError> {
 ///
 /// String literals (`\"`, `\\`, `\uXXXX`, etc.) are skipped so digits inside
 /// strings are ignored.
-pub(crate) fn raw_json_numbers_supported(text: &str) -> bool {
+fn raw_json_numbers_supported(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -397,6 +397,35 @@ fn lossless_saved_map(map: &Map<String, Value>) -> Result<(), A2uiError> {
         lossless_saved_value(value)?;
     }
     Ok(())
+}
+
+/// Parse a retained `definition` JSON column through the real [`Definition`]
+/// deserializer (`deny_unknown_fields`, object components, optional string
+/// `catalog_digest` and `slot`, full UTF-16 surrogate decoding, and
+/// `serde_json`'s recursion limit) after checking lossless RFC 8259 numeric
+/// literals. Shared by [`super::kept::saved_of`] and `sqlite::kept::trim` so
+/// retention validation and `state_check` never diverge.
+pub(crate) fn parse_kept_definition(text: &str) -> Option<Definition> {
+    (!text.is_empty() && raw_json_numbers_supported(text))
+        .then(|| serde_json::from_str::<Definition>(text).ok())
+        .flatten()
+}
+
+/// Parse and validate a retained JSON `/state` column through the exact
+/// lossless rules `state_check` and `surface_restore` enforce: non-empty,
+/// lossless RFC 8259 numeric literals, full `serde_json::from_str::<Map<String, Value>>`
+/// deserialization (rejecting unpaired Unicode surrogates and nesting past
+/// `serde_json`'s recursion limit), and recursive [`lossless_saved_map`]
+/// validation (rejecting `null` object members and non-lossless numbers).
+/// Shared by [`super::kept::saved_of`] and `sqlite::kept::trim` so retention
+/// validation and `state_check` never diverge.
+pub(crate) fn parse_kept_json_state(text: &str) -> Option<Map<String, Value>> {
+    if text.is_empty() || !raw_json_numbers_supported(text) {
+        return None;
+    }
+    let state = serde_json::from_str::<Map<String, Value>>(text).ok()?;
+    lossless_saved_map(&state).ok()?;
+    Some(state)
 }
 
 /// Exact value equality, distinguishing integer vs float and `-0.0` vs `+0.0`.

@@ -3804,3 +3804,475 @@ fn older_v7_db_without_raw_integrity_columns_upgrades_and_reads_safely() {
         Some(reason::SAVED_DAMAGED)
     );
 }
+
+/// MEDIUM 1 (R4): `trim` uses the real `Definition` deserializer and shared
+/// lossless `/state` validator, so all 5 damaged-JSON shapes refused by
+/// `state_check` (unpaired Unicode surrogate, excessive JSON nesting,
+/// non-object component, numeric `slot`, and `null` object member in `/state`)
+/// are demoted and evicted before valid history.
+#[test]
+fn damaged_json_all_five_cases_evicted_before_valid_history() {
+    let deep_def = format!(
+        r#"{{"catalog_id":"keeper:a2ui/v1","components":[{{"id":"root","component":"Text","text":{0}"x"{1}}}]}}"#,
+        "[".repeat(140),
+        "]".repeat(140)
+    );
+    let deep_state = format!(r#"{{"n":{0}1{1}}}"#, "[".repeat(140), "]".repeat(140));
+    let cases: [(&str, &str, String); 8] = [
+        (
+            "unpaired surrogate in definition",
+            "definition",
+            r#"{"catalog_id":"keeper:a2ui/v1","components":[{"id":"root","component":"Text","text":"\uD800"}]}"#
+                .to_owned(),
+        ),
+        (
+            "unpaired surrogate in state",
+            "state",
+            r#"{"n":"\uD800"}"#.to_owned(),
+        ),
+        ("excessive JSON nesting in definition", "definition", deep_def),
+        ("excessive JSON nesting in state", "state", deep_state),
+        (
+            "non-object component in definition.components",
+            "definition",
+            r#"{"catalog_id":"keeper:a2ui/v1","components":[123]}"#.to_owned(),
+        ),
+        (
+            "numeric slot in definition",
+            "definition",
+            r#"{"catalog_id":"keeper:a2ui/v1","components":[{"id":"root","component":"Text","text":"ok"}],"slot":42}"#
+                .to_owned(),
+        ),
+        (
+            "top-level null object member in state",
+            "state",
+            r#"{"n":10,"broken":null}"#.to_owned(),
+        ),
+        (
+            "nested null object member in state",
+            "state",
+            r#"{"n":10,"nested":{"broken":null}}"#.to_owned(),
+        ),
+    ];
+
+    for (label, column, payload) in cases {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"n": 0}));
+        for n in 1..=10_i64 {
+            store
+                .state_patch(
+                    Caller::Person,
+                    set("orders", None, "/state", json!({"n": n})),
+                )
+                .expect("replace");
+        }
+        let before = kept(&store);
+        assert_eq!(before.len(), 10, "{label}");
+        let damaged_id = before[0].kept_id.clone();
+        let valid_ids: Vec<String> = before[1..].iter().map(|k| k.kept_id.clone()).collect();
+        assert_eq!(valid_ids.len(), 9, "{label}");
+
+        // Corrupt the 10th (newest) retained state.
+        let sql = format!(
+            "UPDATE kept_content SET {column} = ?1 WHERE seq = (SELECT MAX(seq) FROM kept)"
+        );
+        db(dir.path())
+            .execute(&sql, rusqlite::params![payload])
+            .expect(label);
+
+        // Confirm `state_check` refuses the damaged entry before the 11th keep.
+        let damaged_check = check(&store, &damaged_id);
+        assert!(
+            !damaged_check.drawable,
+            "{label}: damaged 10th entry must be refused by state_check"
+        );
+        assert_eq!(
+            damaged_check.reason.as_deref(),
+            Some(reason::SAVED_DAMAGED),
+            "{label}"
+        );
+
+        // Keep an 11th valid state -> the damaged 10th entry must be evicted first,
+        // leaving all 9 earlier valid states + the new 11th valid state intact.
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state", json!({"n": 11})),
+            )
+            .expect("11th valid state");
+
+        let after = kept(&store);
+        let after_ids: Vec<&str> = after.iter().map(|k| k.kept_id.as_str()).collect();
+        assert_eq!(after.len(), 10, "{label}");
+        assert!(
+            !after_ids.contains(&damaged_id.as_str()),
+            "{label}: damaged entry must be evicted before valid history"
+        );
+        for valid_id in &valid_ids {
+            assert!(
+                after_ids.contains(&valid_id.as_str()),
+                "{label}: valid state {valid_id} must survive"
+            );
+        }
+        for item in &after {
+            let checked = check(&store, &item.kept_id);
+            assert!(
+                checked.drawable,
+                "{label}: every surviving retained state must be drawable"
+            );
+        }
+    }
+}
+
+/// MEDIUM 2 (R4): deterministic multi-threaded reproduction of the exact 5-step
+/// ABA sequence on `erasure_pending`:
+/// 1. Failure 1 marks gen 1.
+/// 2. Retry A observes gen 1, finishes SQLite wipe, and pauses before clearing.
+/// 3. Retry B completes and clears gen 1.
+/// 4. New failure marks gen 2 (leaving secret B plaintext on disk).
+/// 5. Retry A wakes up and attempts to clear gen 1 -> `erasure_pending` MUST
+///    remain `true`, and a subsequent retry completes the physical wipe.
+#[test]
+fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_a2ui_api::{
+        Change, Floors, KeptRow, KeptWhole, PortError, RemoteCallback, StateBackend, StoredSurface,
+    };
+
+    const MARKER_A: &str = "ASTRA-R4-ABA-SECRET-A-9101";
+    const MARKER_B: &str = "ASTRA-R4-ABA-SECRET-B-9202";
+
+    #[derive(Clone, Copy)]
+    enum WipeStep {
+        PassThrough,
+        Fail,
+        WipeThenWaitForRelease,
+    }
+
+    struct WipeControl {
+        state: Mutex<WipeControlState>,
+        cvar: Condvar,
+    }
+
+    struct WipeControlState {
+        steps: VecDeque<WipeStep>,
+        retry_a_wiped: bool,
+        release_retry_a: bool,
+    }
+
+    struct ScriptedWipeBackend {
+        inner: crate::LocalSqliteBackend,
+        control: Arc<WipeControl>,
+    }
+
+    impl StateBackend for ScriptedWipeBackend {
+        fn peer_id(&self) -> Result<PeerId, PortError> {
+            self.inner.peer_id()
+        }
+        fn load(&self) -> Result<Vec<StoredSurface>, PortError> {
+            self.inner.load()
+        }
+        fn surface(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError> {
+            self.inner.surface(surface_id)
+        }
+        fn floors(&self) -> Result<Floors, PortError> {
+            self.inner.floors()
+        }
+        fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+            self.inner.kept(now_ms)
+        }
+        fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+            self.inner.kept_whole(kept_id, now_ms)
+        }
+        fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+            self.inner.remove_kept(kept_id)
+        }
+        fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+            self.inner.remove_kept_of(panel_id)
+        }
+        fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+            let step = {
+                let mut guard = self.control.state.lock().expect("lock");
+                guard.steps.pop_front().unwrap_or(WipeStep::PassThrough)
+            };
+            match step {
+                WipeStep::PassThrough => self.inner.wipe(now_ms),
+                WipeStep::Fail => Err(PortError::Storage("simulated busy reader".to_owned())),
+                WipeStep::WipeThenWaitForRelease => {
+                    self.inner.wipe(now_ms)?;
+                    let mut guard = self.control.state.lock().expect("lock");
+                    guard.retry_a_wiped = true;
+                    self.control.cvar.notify_all();
+                    while !guard.release_retry_a {
+                        guard = self.control.cvar.wait(guard).expect("wait");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        fn set_aside(&self, surface_ids: &[String]) {
+            self.inner.set_aside(surface_ids);
+        }
+        fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
+            self.inner.commit(changes)
+        }
+        fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
+            self.inner.commit_arrival(changes)
+        }
+        fn on_remote(&self, callback: RemoteCallback) {
+            self.inner.on_remote(callback);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let control = Arc::new(WipeControl {
+        state: Mutex::new(WipeControlState {
+            // Opening wipe passes through cleanly.
+            steps: VecDeque::from([WipeStep::PassThrough]),
+            retry_a_wiped: false,
+            release_retry_a: false,
+        }),
+        cvar: Condvar::new(),
+    });
+    let inner = crate::LocalSqliteBackend::open(dir.path()).expect("sqlite");
+    let backend = Box::new(ScriptedWipeBackend {
+        inner,
+        control: Arc::clone(&control),
+    });
+    let store = Arc::new(Store::open(backend, clock).expect("open"));
+    assert!(!store.has_erasure_pending());
+
+    // Create two kept states carrying distinct on-disk markers.
+    for (id, marker) in [("secret_a", MARKER_A), ("secret_b", MARKER_B)] {
+        let token = draw(&store, id, json!({"title": "init"}));
+        let many: Vec<String> = (0..200).map(|n| format!("{marker}-{n}")).collect();
+        store
+            .state_patch(Caller::Person, set(id, None, "/state/many", json!(many)))
+            .expect("patch");
+        dismiss(&store, id);
+        store
+            .surface_delete(Caller::Agent, surface(id, Some(&token)))
+            .expect("delete");
+    }
+    let list = kept(&store);
+    let kept_a = list
+        .iter()
+        .find(|k| k.surface_id == "secret_a")
+        .expect("secret_a")
+        .kept_id
+        .clone();
+    let kept_b = list
+        .iter()
+        .find(|k| k.surface_id == "secret_b")
+        .expect("secret_b")
+        .kept_id
+        .clone();
+    assert_ne!(on_disk_all(dir.path(), MARKER_B), [false; 3]);
+
+    // Step 1: Failure 1 marks gen 1 via `kept_remove(kept_a)`.
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.steps.push_back(WipeStep::Fail);
+    }
+    let removed_a = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: Some(kept_a),
+            ..KeptRemoveInput::default()
+        })
+        .expect("remove a");
+    assert!(removed_a.erasure_pending);
+    assert!(store.has_erasure_pending());
+
+    // Step 2: Retry A observes gen 1, finishes SQLite wipe, and pauses before
+    // returning `Ok(())` to `clear_erasure_pending`.
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.steps.push_back(WipeStep::WipeThenWaitForRelease);
+    }
+    let store_a = Arc::clone(&store);
+    let retry_a = std::thread::spawn(move || store_a.retry_erasure());
+    {
+        let mut guard = control.state.lock().expect("lock");
+        while !guard.retry_a_wiped {
+            guard = control.cvar.wait(guard).expect("wait retry A");
+        }
+    }
+
+    // Step 3: Retry B completes and clears gen 1.
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.steps.push_back(WipeStep::PassThrough);
+    }
+    store.retry_erasure();
+    assert!(!store.has_erasure_pending(), "Retry B cleared gen 1");
+
+    // Step 4: New failure marks gen 2 while removing `kept_b` (leaving MARKER_B
+    // on disk and `kept_wipe_owed` set in SQLite).
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.steps.push_back(WipeStep::Fail);
+    }
+    let removed_b = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: Some(kept_b),
+            ..KeptRemoveInput::default()
+        })
+        .expect("remove b");
+    assert!(removed_b.erasure_pending);
+    assert!(store.has_erasure_pending(), "gen 2 failure marked pending");
+
+    // Step 5: Release Retry A so it attempts `clear_erasure_pending(gen 1)`.
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.release_retry_a = true;
+        control.cvar.notify_all();
+    }
+    retry_a.join().expect("retry A thread");
+
+    assert!(
+        store.has_erasure_pending(),
+        "ABA race: stale Retry A from gen 1 must NOT clear gen 2 failure"
+    );
+
+    // Subsequent retry completes the physical wipe and removes MARKER_B from disk.
+    {
+        let mut guard = control.state.lock().expect("lock");
+        guard.steps.push_back(WipeStep::PassThrough);
+    }
+    store.retry_erasure();
+    assert!(!store.has_erasure_pending());
+    let owed: bool = db(dir.path())
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'kept_wipe_owed')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("meta");
+    assert!(!owed, "durable wipe marker cleared after gen 2 retry");
+    assert_eq!(
+        on_disk_all(dir.path(), MARKER_B),
+        [false; 3],
+        "zero plaintext bytes of secret B left on disk"
+    );
+}
+
+/// LOW 3 (R4): starting a live panel at `revision = i64::MAX as u64` with 2
+/// counter transitions left, restoring in place persists `i64::MIN` in both
+/// `surface.revision` and `kept_content.undo_revision`; after reopening `Store`,
+/// `undo_revision` decodes bit-preservingly via `from_sql`, both
+/// `state_check.here` and `kept_list.here` still include the surface, and
+/// immediate terminal Undo succeeds.
+#[test]
+fn terminal_undo_persists_across_reopen_at_i64_max_revision_boundary() {
+    const DEF_REV_TWO_LEFT: i64 = 9_007_199_254_740_989;
+    const EPOCH_TWO_LEFT: i64 = 9_007_199_251_595_264;
+    let boundary_rev = u64::try_from(i64::MAX).expect("i64::MAX fits u64");
+
+    for (label, sql) in [
+        (
+            "definition_rev two left at revision i64::MAX",
+            format!(
+                "UPDATE surface SET definition_rev = {DEF_REV_TWO_LEFT}, revision = {} \
+                 WHERE surface_id = 'orders'",
+                i64::MAX
+            ),
+        ),
+        (
+            "epoch two left at revision i64::MAX",
+            format!(
+                "UPDATE surface SET epoch = {EPOCH_TWO_LEFT}, revision = {} \
+                 WHERE surface_id = 'orders'",
+                i64::MAX
+            ),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = open(dir.path(), &clock);
+        draw(&store, "orders", json!({"title": "saved"}));
+        let saved_text = export(&store, "orders");
+        store
+            .state_patch(
+                Caller::Person,
+                set("orders", None, "/state/title", json!("live_now")),
+            )
+            .expect("patch");
+        drop(store);
+
+        db(dir.path()).execute(&sql, []).expect(label);
+        let store = open(dir.path(), &clock);
+
+        let restored = restore_text(&store, &saved_text, Some("orders")).expect("restore in place");
+        assert_eq!(restored.revision, boundary_rev + 1, "{label}");
+        let undo_id = restored.undo.expect("undo id");
+
+        // Confirm both `surface.revision` and `kept_content.undo_revision` sit at
+        // SQLite `i64::MIN` (the bit-preserving representation of `i64::MAX + 1`).
+        let conn = db(dir.path());
+        let stored_surface_rev: i64 = conn
+            .query_row(
+                "SELECT revision FROM surface WHERE surface_id = 'orders'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("surface revision");
+        let stored_undo_rev: i64 = conn
+            .query_row(
+                "SELECT c.undo_revision FROM kept k \
+                 JOIN kept_content c ON c.seq = k.seq WHERE k.kept_id = ?1",
+                [&undo_id],
+                |r| r.get(0),
+            )
+            .expect("undo revision");
+        assert_eq!(stored_surface_rev, i64::MIN, "{label}");
+        assert_eq!(stored_undo_rev, i64::MIN, "{label}");
+        drop(conn);
+
+        // Reopen `Store` from disk: persisted `undo_revision = i64::MIN` must
+        // decode back to `i64::MAX as u64 + 1` matching `SurfaceRow.revision`.
+        drop(store);
+        let store = open(dir.path(), &clock);
+
+        let checked = check(&store, &undo_id);
+        assert!(checked.drawable, "{label}");
+        assert_eq!(
+            checked.here,
+            vec!["orders".to_owned()],
+            "{label}: state_check.here must still include orders after reopen"
+        );
+        let listed = kept(&store);
+        assert_eq!(listed.len(), 1, "{label}");
+        assert_eq!(listed[0].kept_id, undo_id, "{label}");
+        assert_eq!(
+            listed[0].here,
+            vec!["orders".to_owned()],
+            "{label}: kept_list.here must still include orders after reopen"
+        );
+
+        let undone = restore(&store, &undo_id, Some("orders"))
+            .expect("immediate terminal undo must succeed after reopen");
+        assert_eq!(undone.revision, boundary_rev + 2, "{label}");
+        assert_eq!(
+            undone.undo, None,
+            "{label}: at counter ceiling, undo omitted"
+        );
+        assert_eq!(
+            state(&store, "orders"),
+            json!({"title": "live_now"}),
+            "{label}"
+        );
+        // Displaced live state ("saved") is preserved transactionally in `kept`.
+        let preserved = kept(&store);
+        assert_eq!(preserved.len(), 1, "{label}");
+        assert_eq!(
+            kept_state(&store, &preserved[0].kept_id),
+            json!({"title": "saved"}),
+            "{label}"
+        );
+    }
+}
