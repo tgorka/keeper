@@ -4665,6 +4665,63 @@ export function createA2uiMirror(
     return { entry, applied, catalogUnknown };
   };
 
+  /**
+   * An action, or the read before it, sent at `sentAt` was refused as unavailable (locked). Hide the
+   * draft at once where nothing newer was confirmed. Otherwise the order is not known, and one more
+   * read decides: a newer read that is on its way may have run before the lock, so its reply alone
+   * does not clear the refusal.
+   */
+  const onActionUnavailable = (
+    surfaceId: string,
+    state: TypedState,
+    { sentAt, sameGen, sameSession }: { sentAt: number; sameGen: boolean; sameSession: boolean },
+  ) => {
+    if (sameGen && state.lastConfirmedObservationSeq <= sentAt) {
+      cancelHydration(state);
+      quarantineDraft(surfaceId, state);
+      revalidateSiblings(surfaceId, true);
+    } else if (
+      state.activeHydration !== null &&
+      state.activeHydration.requestSeq > state.lastConfirmedObservationSeq
+    ) {
+      state.activeHydration.recheckAfterResolve = true;
+    } else if ((sameGen || sameSession) && state.turn !== undefined) {
+      hydrateTyped(surfaceId, false);
+    }
+  };
+
+  /** Whether an opening's full snapshot is another document than the entry held at its revision. */
+  const openingReplaces = (batch: A2uiBatchVm, entry: A2uiSurfaceEntry): boolean => {
+    const next = applyMessages(batch, null, false).entry;
+    const same = (a: unknown, b: unknown): boolean => {
+      if (Array.isArray(a) || Array.isArray(b)) {
+        return (
+          Array.isArray(a) &&
+          Array.isArray(b) &&
+          a.length === b.length &&
+          a.every((item, index) => same(item, b[index]))
+        );
+      }
+      if (isRecord(a) && isRecord(b)) {
+        const keys = Object.keys(a);
+        return (
+          keys.length === Object.keys(b).length &&
+          keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]))
+        );
+      }
+      return Object.is(a, b);
+    };
+    return (
+      next === null ||
+      (next.title !== null && next.title !== entry.title) ||
+      next.catalogId !== entry.catalogId ||
+      next.catalogKnown !== entry.catalogKnown ||
+      next.slot !== entry.slot ||
+      !same(next.components, entry.components) ||
+      !same(next.state, entry.state)
+    );
+  };
+
   /** Applies a batch whose revision follows the entry's (or creates one); refusals are recorded. */
   const commit = (
     batch: A2uiBatchVm,
@@ -5047,8 +5104,8 @@ export function createA2uiMirror(
         if (
           hasCreate &&
           prevTurn !== undefined &&
-          batchTurn !== undefined &&
-          batchTurn !== prevTurn
+          batchTurn !== prevTurn &&
+          openingReplaces(batch, entry)
         ) {
           // Equal-revision recreated watch opening for a different owner (R1018): detach the old
           // surface and commit the replacement snapshot so updated components (including new
@@ -5622,22 +5679,11 @@ export function createA2uiMirror(
               expectedTurn !== undefined &&
               actionTypedState.turn === expectedTurn &&
               actionTypedState.turnSessionId === actionTurnSessionId;
-            if (
-              sameGen &&
-              actionTypedState.lastConfirmedObservationSeq <= dispatchedObservationSeq
-            ) {
-              cancelHydration(actionTypedState);
-              quarantineDraft(surfaceId, actionTypedState);
-              revalidateSiblings(surfaceId, true);
-            } else if (
-              (sameGen || sameSession) &&
-              actionTypedState.turn !== undefined &&
-              (actionTypedState.activeHydration === null ||
-                actionTypedState.activeHydration.requestSeq <=
-                  actionTypedState.lastConfirmedObservationSeq)
-            ) {
-              hydrateTyped(surfaceId, false);
-            }
+            onActionUnavailable(surfaceId, actionTypedState, {
+              sentAt: dispatchedObservationSeq,
+              sameGen,
+              sameSession,
+            });
           }
           if (isLockedError(error)) {
             return;
@@ -5830,19 +5876,11 @@ export function createA2uiMirror(
             const sameSession =
               actionTypedState.turn === expectedTurn &&
               actionTypedState.turnSessionId === actionTurnSessionId;
-            if (sameGen && actionTypedState.lastConfirmedObservationSeq <= preflightSeq) {
-              cancelHydration(actionTypedState);
-              quarantineDraft(surfaceId, actionTypedState);
-              revalidateSiblings(surfaceId, true);
-            } else if (
-              (sameGen || sameSession) &&
-              actionTypedState.turn !== undefined &&
-              (actionTypedState.activeHydration === null ||
-                actionTypedState.activeHydration.requestSeq <=
-                  actionTypedState.lastConfirmedObservationSeq)
-            ) {
-              hydrateTyped(surfaceId, false);
-            }
+            onActionUnavailable(surfaceId, actionTypedState, {
+              sentAt: preflightSeq,
+              sameGen,
+              sameSession,
+            });
           }
           if (!isLockedError(error) && !isUnknownSurfaceError(error)) {
             recordError(surfaceId, "ACTION_FAILED", "a2ui.typed_get failed before action");
