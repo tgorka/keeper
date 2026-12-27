@@ -30,7 +30,8 @@ const SILENT = new Set(
 const SAFE_LINK = /^(?:https?:\/\/|mailto:|keeper:\/\/)/i;
 const MAX_DEPTH = 24;
 
-const TOKEN = /<!--|<\/?([a-zA-Z][a-zA-Z0-9]*)((?:"[^"]*"|'[^']*'|[^"'<>])*)>/g;
+/** The name of a tag is all of its letters: without that said, a long one without an end is tried at each length. */
+const TOKEN = /<!--|<\/?([a-zA-Z][a-zA-Z0-9]*)(?![a-zA-Z0-9])((?:"[^"]*"|'[^']*'|[^"'<>])*)>/g;
 const ENTITY = /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([a-zA-Z][a-zA-Z\d]{1,31}));/g;
 const NAMED_ENTITY = /(&[a-zA-Z][a-zA-Z\d]{1,31};)/;
 const NAMED: ReadonlyMap<string, string> = new Map([
@@ -95,11 +96,26 @@ export function sanitizeHtml(html: string): string {
   let out = "";
   /** Open tags; `""` for one that was dropped and whose end has to be dropped as well. */
   const open: { readonly name: string; readonly written: string }[] = [];
+  /** How many of each name are open, and how many lists and entries: nobody looks for one where there is none. */
+  const names = new Map<string, number>();
+  let lists = 0;
+  const isList = (written: string) => LISTS.has(written) || written === "li";
+  const count = (tag: (typeof open)[number], by: 1 | -1) => {
+    names.set(tag.name, (names.get(tag.name) ?? 0) + by);
+    if (isList(tag.written)) lists += by;
+  };
+  const push = (name: string, written: string) => {
+    const tag = { name, written };
+    open.push(tag);
+    count(tag, 1);
+  };
   const isOpen = (name: string) => open.some((tag) => tag.written === name);
   const closeTo = (index: number) => {
     while (open.length > index) {
       const tag = open.pop();
-      if (tag !== undefined && tag.written !== "") out += `</${tag.written}>`;
+      if (tag === undefined) return;
+      count(tag, -1);
+      if (tag.written !== "") out += `</${tag.written}>`;
     }
   };
   let silent: string | null = null;
@@ -156,6 +172,7 @@ export function sanitizeHtml(html: string): string {
     }
     if (!INLINE.has(name) && !LISTS.has(name) && name !== "li") continue;
     if (ending) {
+      if ((names.get(name) ?? 0) === 0) continue;
       let index = open.length - 1;
       while (index >= 0 && open[index].name !== name) index -= 1;
       if (index >= 0) closeTo(index);
@@ -164,13 +181,13 @@ export function sanitizeHtml(html: string): string {
     if (breakBefore && out !== "" && INLINE.has(name)) out += "<br>";
     breakBefore = false;
     if (name === "li") {
+      if (lists === 0) continue;
       let list = open.length - 1;
-      while (list >= 0 && !LISTS.has(open[list].written) && open[list].written !== "li") list -= 1;
-      if (list < 0) continue;
+      while (!isList(open[list].written)) list -= 1;
       closeTo(open[list].written === "li" ? list : list + 1);
       const done = attribute(token[2], "class") === "done";
       out += done ? '<li class="done">' : "<li>";
-      open.push({ name, written: name });
+      push(name, name);
       continue;
     }
     let written = open.length >= MAX_DEPTH || (INLINE.has(name) && isOpen(name)) ? "" : name;
@@ -183,7 +200,7 @@ export function sanitizeHtml(html: string): string {
       tag = '<ul class="todo">';
     }
     if (written !== "") out += tag;
-    open.push({ name, written });
+    push(name, written);
   }
   text(html.slice(at));
   closeTo(0);
@@ -198,7 +215,10 @@ export function htmlTokens(html: string): string[] {
 /** The words of a box as plain text; breaks and list items on lines of their own. */
 export function plainWords(html: string): string {
   return decodeText(html.replace(/<(?:br|\/?ul|\/?ol|li)\b[^<>]*>/g, "\n").replace(/<[^<>]*>/g, ""))
-    .replace(/[ \t\u00a0]*\n\s*/g, "\n")
+    .replace(/([ \t\u00a0]+)(\n\s*)?|\n\s*/g, (all, blanks, line) =>
+      // Blanks that no line ends behind are taken at once and stay, or each would look for that end.
+      blanks !== undefined && line === undefined ? all : "\n",
+    )
     .trim();
 }
 

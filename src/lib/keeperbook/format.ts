@@ -207,13 +207,63 @@ function lineEnd(text: string): number {
   return text.endsWith("\n") ? text.length - 1 : text.length;
 }
 
+/** A line while it is read from its first letter to its last. */
+interface Reading {
+  readonly text: string;
+  /** Without its line break. */
+  readonly end: number;
+  /** Where each search last began, and what it found. */
+  readonly searches: Map<RegExp, { readonly from: number; readonly found: RegExpExecArray | null }>;
+  /** Letters that may still be looked through for elements that turn out to be none, see {@link tooFar}. */
+  left: number;
+  /** One was not looked for any more, which the page tells: it may have been somebody's work. */
+  refused: boolean;
+}
+
+/** What `pattern` finds at or behind `from`. From anywhere between that and an earlier beginning it would find the same. */
+function ahead(line: Reading, pattern: RegExp, from: number): RegExpExecArray | null {
+  const last = line.searches.get(pattern);
+  if (
+    last !== undefined &&
+    from >= last.from &&
+    (last.found === null || from <= last.found.index)
+  ) {
+    return last.found;
+  }
+  pattern.lastIndex = from;
+  const found = pattern.exec(line.text);
+  line.searches.set(pattern, { from, found });
+  return found;
+}
+
+/** As often a whole line may be looked through in vain. */
+const MAX_IN_VAIN = 20;
+/** So near an element is always looked for: a line no longer than this is read to its last letter. */
+const NEAR = 2_000;
+
+/**
+ * Beginnings of elements without an end or a content, thousands of them on one line, would each be looked for in all that
+ * follows. A merge comes nowhere near that; what a hostile line has beyond it is told as not shown.
+ */
+function tooFar(line: Reading, letters: number): boolean {
+  const refused = line.left < 0 && letters > NEAR;
+  line.refused ||= refused;
+  return refused;
+}
+
 /** The slow way: finds every whole element and what is left of torn ones, wherever they stand. */
 function readMixedLine(text: string): Line {
   if (/^\s*$/.test(text)) return { text, tokens: [], unread: false, remnants: [] };
   if (/^\s*<(?:style|!doctype|html|\/html|head|\/head|meta|\/?body)\b/i.test(text)) {
     return { text, tokens: [], unread: false, remnants: [] };
   }
-  const end = lineEnd(text);
+  const line: Reading = {
+    text,
+    end: lineEnd(text),
+    searches: new Map(),
+    left: MAX_IN_VAIN * text.length,
+    refused: false,
+  };
   const tokens: LineToken[] = [];
   const remnants: Range[] = [];
   let read = 0;
@@ -221,7 +271,7 @@ function readMixedLine(text: string): Line {
   START.lastIndex = 0;
   for (let start = START.exec(text); start !== null; start = START.exec(text)) {
     const behind = START.lastIndex;
-    const token = readToken(text, start, end);
+    const token = readToken(line, start);
     if (token !== null) {
       const from = Math.max(read, token.from);
       if (looseIn(text, read, from, remnants)) unread = true;
@@ -231,14 +281,22 @@ function readMixedLine(text: string): Line {
     START.lastIndex = Math.max(read, behind);
   }
   if (looseIn(text, read, text.length, remnants)) unread = true;
-  return { text, tokens, unread, remnants };
+  return { text, tokens, unread: unread || line.refused, remnants };
 }
 
 /** A tag or the beginning of one, or a comment. */
 const TAG_PIECE = /<!--[\s\S]*?(?:-->|$)|<\/?([a-zA-Z][a-zA-Z0-9]*)[^<>]*>?/g;
-/** Only what keeper itself writes behind the id of a box, and in the form it writes it. */
+/**
+ * Only what keeper itself writes behind the id of a box, and in the form it writes it; or blanks with nothing of it behind
+ * them, taken at once so that they are not looked through again from each one. See {@link remnantsOf}.
+ */
 const REMNANT =
-  /\s*(?:class="[a-z0-9 -]*"|data-r="\d*"|id="[\w.-]*"|style="(?:(?:left|top|width|height):-?[\d.]*px;?)*")/g;
+  /\s*(class="[a-z0-9 -]*"|data-r="\d*"|id="[\w.-]*"|style="(?:(?:left|top|width|height):-?[\d.]*px;?)*")|\s+/g;
+
+/** Every attribute that lost its tag, with the blanks before it. */
+function remnantsOf(text: string): RegExpExecArray[] {
+  return [...text.matchAll(REMNANT)].filter((m) => m[1] !== undefined);
+}
 const WORD_TAG = /^(?:b|i|u|s|mark|code|a|br|ul|ol|li)$/i;
 
 /**
@@ -253,9 +311,10 @@ function looseIn(text: string, from: number, to: number, remnants: Range[]): boo
   let at = 0;
   const between = (end: number) => {
     const piece = rest.slice(at, end);
-    for (const m of piece.matchAll(REMNANT)) {
+    for (const m of remnantsOf(piece)) {
       remnants.push([from + at + m.index, from + at + m.index + m[0].length]);
     }
+    // Blanks go as well: only letters are asked for.
     words += piece.replace(REMNANT, "");
   };
   for (const m of rest.matchAll(TAG_PIECE)) {
@@ -275,7 +334,7 @@ export function looseTokens(text: string): string[] {
     if (i % 2 === 1) return [part];
     const out: string[] = [];
     let at = 0;
-    for (const m of part.matchAll(REMNANT)) {
+    for (const m of remnantsOf(part)) {
       for (const token of htmlTokens(part.slice(at, m.index))) out.push(token);
       out.push(m[0]);
       at = m.index + m[0].length;
@@ -284,21 +343,16 @@ export function looseTokens(text: string): string[] {
   });
 }
 
-function readToken(text: string, start: RegExpExecArray, end: number): LineToken | null {
+function readToken(line: Reading, start: RegExpExecArray): LineToken | null {
+  const { text, end } = line;
   const [whole, id, kind, , band] = start;
   const from = start.index;
-  if (/^<(?:svg|div|img|section)\s/.test(whole)) return readForeign(text, from, whole, end);
+  if (/^<(?:svg|div|img|section)\s/.test(whole)) return readForeign(line, from, whole);
   if (id !== undefined) {
     // `width:400px" class=` in loose letters: that is the end of a style, not an id.
     if (/[:;.=]/.test(text[from - 1] ?? "")) return null;
-    return readElement(
-      text,
-      withBeginning(text, from, TAGS[kind as keyof typeof TAGS]),
-      id,
-      kind,
-      from,
-      end,
-    );
+    const begins = withBeginning(text, from, TAGS[kind as keyof typeof TAGS]);
+    return readElement(line, begins, id, kind, from);
   }
   if (band !== undefined) {
     const at = from + whole.length - band.length - 2;
@@ -321,12 +375,7 @@ function readToken(text: string, start: RegExpExecArray, end: number): LineToken
  * A tag as somebody else wrote it (another program, a formatter, a person): any order of attributes, any quotes, and
  * attributes keeper does not know. keeper writes one order only, see `writeElement`.
  */
-function readForeign(
-  text: string,
-  from: number,
-  whole: string,
-  end: number,
-): Found | Husk | Mark | null {
+function readForeign(line: Reading, from: number, whole: string): Found | Husk | Mark | null {
   const name = /^<([a-z]+)/.exec(whole)?.[1] ?? "";
   const values = foreignAttributes(whole);
   const id = values.get("id") ?? "";
@@ -340,9 +389,9 @@ function readForeign(
   // From here on as if keeper had written it: what counts first in the class.
   values.set("class", [kind, ...classes.filter((it) => it !== kind && it !== "")].join(" "));
   const tag = tagOf(values, [values], to, true);
-  if (kind === "s") return readStroke(text, from, to, id, tag, end);
+  if (kind === "s") return readStroke(line, from, to, id, tag);
   if (kind === "i") return foundImage(tag, id, from);
-  return foundText(text, tag, id, from, [from + 1 + name.length, to - 1], true, end);
+  return foundText(line, tag, id, from, [from + 1 + name.length, to - 1], true);
 }
 
 function foreignAttributes(tag: string): Map<string, string> {
@@ -357,46 +406,45 @@ function foreignAttributes(tag: string): Map<string, string> {
 }
 
 function readElement(
-  text: string,
+  line: Reading,
   from: number,
   id: string,
   kind: string,
   at: number,
-  end: number,
 ): Found | Husk | null {
-  const tag = readTag(text, at + id.length + 1, end);
+  const { text } = line;
+  const tag = readTag(line, at + id.length + 1);
   if (kind === "i") return foundImage(tag, id, from);
   if (kind !== "s") {
     const behind = tag.whole ? text.lastIndexOf(">", tag.to) : tag.to;
-    return foundText(text, tag, id, from, [at + id.length + 1, behind], false, end);
+    return foundText(line, tag, id, from, [at + id.length + 1, behind], false);
   }
-  return readStroke(text, from, at, id, tag, end);
+  return readStroke(line, from, at, id, tag);
 }
 
 /** A stroke: up to its own end, or, when that is lost, up to the next element. */
-function readStroke(
-  text: string,
-  from: number,
-  at: number,
-  id: string,
-  tag: Tag,
-  end: number,
-): Found | null {
-  const next = nextStart(text, tag.to, end);
-  const close = /<\/svg\s*>/.exec(text.slice(tag.to, next));
-  const to = close === null ? next : tag.to + close.index + close[0].length;
+function readStroke(line: Reading, from: number, at: number, id: string, tag: Tag): Found | null {
+  const { text } = line;
+  const next = nextStart(line, tag.to);
+  const close = ahead(line, STROKE_END, tag.to);
+  const closes = close === null ? next + 1 : close.index + close[0].length;
+  const to = closes <= next ? closes : next;
+  if (tooFar(line, to - tag.to)) return null;
   const inside = text.slice(tag.whole ? tag.to : at, to);
   const foreign = /<path\s[^<>]*>/.exec(inside);
   const values = foreign === null ? new Map<string, string>() : foreignAttributes(foreign[0]);
   const path = values.get("d") ?? /\bd="(m[^"<>]*)/.exec(inside)?.[1];
   // Only relative lines are a stroke of keeper's; anything else would be drawn wrong, so it is left as it is.
-  if (path === undefined || /[^mlh\d\s,-]/.test(path)) return null;
+  if (path === undefined || /[^mlh\d\s,-]/.test(path)) {
+    line.left -= inside.length;
+    return null;
+  }
   const style = tag.get("style");
   const width =
     values.get("stroke-width") ??
     /\bstroke-width\s*:\s*(\d{1,4})/.exec(values.get("style") ?? "")?.[1] ??
     /\bstroke-width="(\d{1,4})/.exec(inside)?.[1];
-  return foundStroke(
+  const stroke = foundStroke(
     tag.get("class").slice(1),
     id,
     tag.get("data-r"),
@@ -409,15 +457,21 @@ function readStroke(
     from,
     to,
   );
+  if (stroke === null) line.left -= inside.length;
+  return stroke;
 }
 
-function nextStart(text: string, from: number, end: number): number {
-  const next = new RegExp(
-    `${ID}(?:\\.[a-z0-9]{1,16})?" class="[stuiv][ "]|<?\\/section|<section\\b|<\\/main`,
-    "g",
-  );
-  next.lastIndex = from;
-  const found = next.exec(text);
+const STROKE_END = /<\/svg\s*>/g;
+const BOX_END = /<\/div>/g;
+const NEXT = new RegExp(
+  `${ID}(?:\\.[a-z0-9]{1,16})?" class="[stuiv][ "]|<?\\/section|<section\\b|<\\/main`,
+  "g",
+);
+
+/** Where the next element or band begins at or behind `from`, or the end of the line. */
+function nextStart(line: Reading, from: number): number {
+  const { text, end } = line;
+  const found = ahead(line, NEXT, from);
   if (found === null || found.index >= end) return end;
   return /^[</]/.test(found[0])
     ? found.index
@@ -442,7 +496,8 @@ interface Tag {
 const MAX_ATTRIBUTES = 200;
 
 /** Attributes of a tag. Of two with one name the first counts, as in a browser. */
-function readTag(text: string, from: number, end: number): Tag {
+function readTag(line: Reading, from: number): Tag {
+  const { text } = line;
   const values = new Map<string, string>();
   const sets: Map<string, string>[] = [];
   const add = (name: string, value: string) => {
@@ -466,10 +521,13 @@ function readTag(text: string, from: number, end: number): Tag {
   } else {
     // Torn: take every attribute that can still be told apart before the tag's end or the next element. No search in
     // here goes further than that, or a hostile line would be read again from each of its beginnings.
-    const next = nextStart(text, to, end);
+    const next = nextStart(line, to);
     const stop = text.slice(to, next).search(/[<>]/);
     const last = stop < 0 ? next : to + stop;
-    for (const m of text.slice(to, last).matchAll(/([a-z][a-z-]*)="([^"<>]*)"?/g)) add(m[1], m[2]);
+    // A name without a value is taken as a whole too, or it would be tried again from each of its letters.
+    for (const m of text.slice(to, last).matchAll(/([a-z][a-z-]*)(?:="([^"<>]*)"?)?/g)) {
+      if (m[2] !== undefined) add(m[1], m[2]);
+    }
     to = stop >= 0 && text[last] === ">" ? last + 1 : last;
   }
   return tagOf(values, sets, to, whole);
@@ -663,23 +721,27 @@ function boxOf(
 }
 
 function foundText(
-  text: string,
+  line: Reading,
   tag: Tag,
   lineId: string,
   from: number,
   attributes: Range,
   foreign: boolean,
-  end: number,
 ): Found | Husk | null {
+  const { text } = line;
   const [id] = lineId.split(".");
-  const next = nextStart(text, tag.to, end);
-  const close = text.slice(tag.to, next).indexOf("</div>");
-  const closed = close >= 0;
-  const stop = closed ? tag.to + close : next;
+  const next = nextStart(line, tag.to);
+  const close = ahead(line, BOX_END, tag.to);
+  const closed = close !== null && close.index + 6 <= next;
+  const stop = closed ? close.index : next;
+  if (tooFar(line, stop - tag.to)) return null;
   const to = closed ? stop + 6 : stop;
   const words: Range[] = stop > tag.to ? [[tag.to, stop]] : [];
   const html = sanitizeHtml(text.slice(tag.to, stop));
-  if (!closed && html === "") return null;
+  if (!closed && html === "") {
+    line.left -= stop - tag.to;
+    return null;
+  }
   // Two people who changed the look at once leave two sets of attributes behind one id. If one of them moved the box
   // away, it is gone from here; otherwise the higher revision counts, then the first, as in a browser.
   const looks = tag.sets();
@@ -958,7 +1020,9 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
       } else if (token.t === "husk") {
         if (token.html !== "") {
           husks ??= new Map();
-          husks.set(token.id, [...(husks.get(token.id) ?? []), { token, home: band }]);
+          const known = husks.get(token.id);
+          if (known === undefined) husks.set(token.id, [{ token, home: band }]);
+          else known.push({ token, home: band });
         }
       } else if (token.t === "title") {
         title ??= token.value;
