@@ -180,24 +180,69 @@ pub fn held_strict(
     Ok(names)
 }
 
+/// Conservative inventory returned by [`held_or_unreadable`]: separates real
+/// directories confirmed to hold files for the actor from uninspectable or
+/// symlinked database directories so callers can retain stale markers without
+/// running destructive cleanup through symlinks or unreadable folders.
+#[derive(Debug, Default)]
+pub struct HeldInventory {
+    pub held: Vec<String>,
+    pub uninspectable: Vec<String>,
+}
+
+/// Whether both `server_dir` and `server_dir/<database>` are real,
+/// non-symlinked directories (checked via `symlink_metadata`, never following
+/// links) so destructive cleanup (`remove_search_index`, `local::leave`,
+/// `drop_waiting_settings`) never traverses a symlinked database directory.
+#[must_use]
+pub fn is_real_database_dir(data_dir: &Path, server: &ServerUrl, database: &str) -> bool {
+    let sdir = server_dir(data_dir, server);
+    let Ok(smeta) = std::fs::symlink_metadata(&sdir) else {
+        return false;
+    };
+    if smeta.file_type().is_symlink() || !smeta.is_dir() {
+        return false;
+    }
+    let db_dir = sdir.join(database);
+    let Ok(dmeta) = std::fs::symlink_metadata(&db_dir) else {
+        return false;
+    };
+    !dmeta.file_type().is_symlink() && dmeta.is_dir()
+}
+
 /// Best-effort conservative inventory while metadata or a database directory is
-/// unreadable: returns every database under `server` that holds a replica or
-/// waiting directory for `actor` OR whose directory cannot be inspected (so an
-/// inaccessible `<db>` directory omitted by discovery is still marked stale
-/// rather than silently skipped). Fails (`Err`) only if `server_dir` itself
-/// cannot be read.
+/// unreadable: separates real database directories holding a replica or waiting
+/// directory for `actor` (`held`) from symlinked or uninspectable `<db>`
+/// directories (`uninspectable`), so callers retain stale markers for
+/// `uninspectable` names while deferring destructive cleanup. Fails (`Err`)
+/// only if `server_dir` itself cannot be read or is a symbolic link.
 pub fn held_or_unreadable(
     data_dir: &Path,
     server: &ServerUrl,
     actor: &str,
-) -> std::io::Result<Vec<String>> {
+) -> std::io::Result<HeldInventory> {
     let dir = server_dir(data_dir, server);
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HeldInventory::default());
+        }
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "server directory is a symbolic link",
+            ));
+        }
+        Ok(_) => {}
+    }
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HeldInventory::default());
+        }
         Err(error) => return Err(error),
     };
-    let mut names = Vec::new();
+    let mut inv = HeldInventory::default();
     for entry in entries {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -209,35 +254,37 @@ pub fn held_or_unreadable(
         let db_meta = match std::fs::symlink_metadata(entry.path()) {
             Ok(meta) => meta,
             Err(_) => {
-                names.push(name);
+                inv.uninspectable.push(name);
                 continue;
             }
         };
         if db_meta.file_type().is_symlink() {
-            names.push(name);
+            inv.uninspectable.push(name);
             continue;
         }
         if !db_meta.is_dir() {
             continue;
         }
-        let replica_present_or_err =
-            match std::fs::metadata(replica(data_dir, server, &name, actor)) {
-                Ok(meta) => meta.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            };
-        let waiting_present_or_err =
+        let replica_state = match std::fs::metadata(replica(data_dir, server, &name, actor)) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        let waiting_state =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
             };
-        if replica_present_or_err || waiting_present_or_err {
-            names.push(name);
+        match (replica_state, waiting_state) {
+            (Err(_), _) | (_, Err(_)) => inv.uninspectable.push(name),
+            (Ok(true), _) | (_, Ok(true)) => inv.held.push(name),
+            (Ok(false), Ok(false)) => {}
         }
     }
-    names.sort();
-    Ok(names)
+    inv.held.sort();
+    inv.uninspectable.sort();
+    Ok(inv)
 }
 
 /// One database's graph intent queue for `actor`, beside its replica (the
@@ -424,16 +471,30 @@ pub struct StaleWaiting {
     pub actor_id: String,
 }
 
+/// Durable record of a discovery window answered while `server_dir` itself
+/// could not be read: any disk-held domain for `actor_id` absent from
+/// `always_listed` was omitted during the blind window and must be treated as
+/// stale until inspected and drained (INV-2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindWindow {
+    pub actor_id: String,
+    pub always_listed: std::collections::BTreeSet<String>,
+}
+
 /// Durable per-server set of `(database, actor_id)` pairs with pending
-/// departure cleanup (`hq/servers/<server>/waiting-stale.json`). Kept
-/// independent of `authorization.json` so `Authorization::forget` on failed
-/// narrowing/removal NEVER erases cleanup markers and failed `authorization.json`
-/// writes NEVER drop pending departure markers (INV-2).
+/// departure cleanup (`hq/servers/<server>.waiting-stale.json`). Stored
+/// beside `server_dir` (never inside it) so even when `server_dir` itself is
+/// temporarily inaccessible (`chmod 000`), blind-window omissions persist
+/// across restarts, and kept independent of `authorization.json` so
+/// `Authorization::forget` never erases cleanup markers (INV-2).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitingStale {
     #[serde(default)]
     pub entries: Vec<StaleWaiting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blind_windows: Vec<BlindWindow>,
 }
 
 /// What the server last said about this device: whether it was removed,
@@ -470,28 +531,54 @@ fn sync_server_dir(_data_dir: &Path, _server: &ServerUrl) -> std::io::Result<()>
     Ok(())
 }
 
+/// Put on the disk what was renamed or removed in `hq/servers/`.
+#[cfg(unix)]
+fn sync_servers_dir(data_dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(root(data_dir).join("servers"))?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_servers_dir(_data_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn authorization_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("authorization.json")
 }
 
-fn waiting_stale_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
-    server_dir(data_dir, server).join("waiting-stale.json")
+/// Path to `server`'s durable stale-waiting marker file, stored beside
+/// `server_dir` under `hq/servers/` so an inaccessible `server_dir` does not
+/// block persisting blind-window omissions across restarts.
+pub fn waiting_stale_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
+    root(data_dir)
+        .join("servers")
+        .join(format!("{}.waiting-stale.json", server.dir_name()))
 }
 
 impl WaitingStale {
     /// Whether `(database, actor_id)` still has stale departure waiting
-    /// settings that must be drained before opening or publishing (INV-2).
+    /// settings (explicitly marked OR omitted during an unresolved blind
+    /// discovery window) that must be drained before opening or publishing
+    /// (INV-2).
     #[must_use]
     pub fn is_stale(&self, database: &str, actor_id: &str) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.database == database && entry.actor_id == actor_id)
+            || self
+                .blind_windows
+                .iter()
+                .any(|w| w.actor_id == actor_id && !w.always_listed.contains(database))
     }
 
     /// Record `(database, actor_id)` as needing stale waiting-settings cleanup.
     /// Returns `true` if newly added.
     pub fn mark(&mut self, database: &str, actor_id: &str) -> bool {
-        if self.is_stale(database, actor_id) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.database == database && entry.actor_id == actor_id)
+        {
             return false;
         }
         self.entries.push(StaleWaiting {
@@ -511,6 +598,47 @@ impl WaitingStale {
         self.entries.len() != before
     }
 
+    /// The unresolved blind discovery window for `actor_id`, if any.
+    #[must_use]
+    pub fn blind_window(&self, actor_id: &str) -> Option<&std::collections::BTreeSet<String>> {
+        self.blind_windows
+            .iter()
+            .find(|w| w.actor_id == actor_id)
+            .map(|w| &w.always_listed)
+    }
+
+    /// Record or narrow the unresolved blind discovery window for `actor_id`
+    /// (intersecting with `listed`). Returns `true` if modified.
+    pub fn record_blind_window(
+        &mut self,
+        actor_id: &str,
+        listed: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if let Some(existing) = self
+            .blind_windows
+            .iter_mut()
+            .find(|w| w.actor_id == actor_id)
+        {
+            let before = existing.always_listed.len();
+            existing.always_listed.retain(|name| listed.contains(name));
+            return existing.always_listed.len() != before;
+        }
+        self.blind_windows.push(BlindWindow {
+            actor_id: actor_id.to_owned(),
+            always_listed: listed.clone(),
+        });
+        self.blind_windows.sort();
+        true
+    }
+
+    /// Remove the resolved blind discovery window for `actor_id`. Returns
+    /// `true` if one existed.
+    pub fn clear_blind_window(&mut self, actor_id: &str) -> bool {
+        let before = self.blind_windows.len();
+        self.blind_windows.retain(|w| w.actor_id != actor_id);
+        self.blind_windows.len() != before
+    }
+
     /// Load `waiting-stale.json` for `server`. Absent file is `Ok(default)`;
     /// unreadable or corrupt JSON fails closed (`Err`) so stale markers are
     /// never silently dropped.
@@ -526,12 +654,13 @@ impl WaitingStale {
         }
     }
 
-    /// Persist `waiting-stale.json` atomically. Never removes an existing
-    /// file on failure.
+    /// Persist `waiting-stale.json` atomically beside `server_dir`. Never
+    /// removes an existing file on failure.
     pub fn save(&self, data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
         use std::io::Write as _;
+        let servers_root = root(data_dir).join("servers");
+        std::fs::create_dir_all(&servers_root)?;
         let path = waiting_stale_file(data_dir, server);
-        std::fs::create_dir_all(server_dir(data_dir, server))?;
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let staged = path.with_extension("json.new");
         let written = std::fs::File::create(&staged)
@@ -541,7 +670,17 @@ impl WaitingStale {
             let _ = std::fs::remove_file(&staged);
         }
         written?;
-        sync_server_dir(data_dir, server)
+        sync_servers_dir(data_dir)
+    }
+
+    /// Remove `server`'s stale-waiting file after the server has been
+    /// explicitly forgotten (`Hq::forget`) and its directory tree removed.
+    pub fn forget(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+        match std::fs::remove_file(waiting_stale_file(data_dir, server)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(()) => sync_servers_dir(data_dir),
+        }
     }
 }
 

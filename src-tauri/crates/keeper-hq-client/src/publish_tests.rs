@@ -1367,7 +1367,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             .expect("restore 0600");
 
         let stale_staged =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
         std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
         for attempt in 1..=2 {
             hq.apply_discovery(generation(&hq), Ok(described(&hers())))
@@ -1766,7 +1766,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         std::fs::set_permissions(&waiting_file, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
         let stale_staged =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
         std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
             .await
@@ -1857,8 +1857,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         .expect("seed stale card");
         std::fs::set_permissions(&stale_card, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000 stale card");
-        let stale_path =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json");
+        let stale_path = databases::waiting_stale_file(&world.data_dir(), &address);
         std::fs::write(&stale_path, b"{corrupt").expect("corrupt waiting-stale.json");
         let hq = device(&world, &server, None).await;
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
@@ -2136,7 +2135,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
         let stale_staged =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
         std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
             .await
@@ -2223,7 +2222,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
         let stale_staged =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
         std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
             .await
@@ -2679,8 +2678,7 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
         let ana_card = ana_waiting.join("drive-card.toml.json");
         hq.shutdown().await;
-        let stale_path =
-            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json");
+        let stale_path = databases::waiting_stale_file(&world.data_dir(), &address);
         std::fs::write(&stale_path, b"{corrupt").expect("corrupt waiting-stale.json");
         server.online.store(false, Ordering::SeqCst);
         let hq2 = device(&world, &server, None).await;
@@ -2870,5 +2868,138 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "mid-departure reconnect before async persistence must NEVER publish stale waiting card (INV-2)"
         );
         hq.shutdown().await;
+
+        // 34. Round-20 Finding #1 (blind discovery omissions when `server_dir`
+        //     itself is `chmod 000` MUST persist into `hq/servers/<server>.waiting-stale.json`
+        //     beside `server_dir` and survive shutdown + restore + restart so
+        //     Ana's stale card NEVER publishes on rejoin!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        hq.shutdown().await;
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let pre_departure_domains =
+            std::fs::read(&domains_path).expect("read pre-departure domains.json");
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        // Discovery #1 lists `crew` while `domains.json` is corrupt -> clears `authorization.open`.
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery #1 while corrupt clears authorization.open");
+        // Repair `domains.json` WITHOUT a kept marker, then make `server_dir`
+        // itself inaccessible (`chmod 000`)!
+        std::fs::write(&domains_path, &pre_departure_domains)
+            .expect("repair pre-departure domains.json");
+        let sdir = databases::server_dir(&world.data_dir(), &address);
+        std::fs::set_permissions(&sdir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 server_dir");
+        // Discovery #2 omits `crew` while `server_dir` is completely inaccessible:
+        // must persist blind window into `hq/servers/<server>.waiting-stale.json`!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("discovery #2 with inaccessible server_dir records blind window");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("sibling waiting-stale.json readable outside server_dir")
+                .is_stale("crew", "ana"),
+            "blind discovery window must persist beside server_dir and mark omitted crew as stale"
+        );
+        // Shut down, restore `chmod 0700` on `server_dir`, and RESTART!
+        hq2.shutdown().await;
+        std::fs::set_permissions(&sdir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 server_dir");
+        server.online.store(false, Ordering::SeqCst);
+        let hq3 = device(&world, &server, None).await;
+        assert!(
+            !hq3.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "restart with persisted blind window must NOT open omitted crew"
+        );
+        // Discovery #3 re-lists `crew`: must expand blind window, drain stale
+        // card, clear blind window, and publish ZERO cards!
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq3.apply_discovery(generation(&hq3), Ok(described(&hers())))
+            .await
+            .expect("discovery #3 expands blind window and drains crew");
+        until("crew links cleanly after blind-window recovery", || {
+            linked(&hq3, "crew")
+        })
+        .await;
+        assert!(
+            !ana_card.exists(),
+            "stale waiting card drained across restart via persisted blind window"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish after inaccessible-server_dir departure + restart (INV-2)"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .blind_window("ana")
+                .is_none(),
+            "resolved blind window cleared once drained and persisted"
+        );
+        hq3.shutdown().await;
+
+        // 35. Round-20 Finding #3 (uninspectable / symlinked `<db>` directory
+        //     omitted during unreadable recovery MUST retain its stale marker
+        //     WITHOUT running destructive cleanup — `remove_search_index` or
+        //     `local::leave` — through the symlink!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        hq.shutdown().await;
+        let outside_db = tempfile::tempdir().expect("outside db target");
+        let outside_search = outside_db.path().join("ana.search");
+        let outside_cache_dir = outside_db.path().join("ana.files").join("cache");
+        std::fs::create_dir_all(&outside_cache_dir).expect("mkdir outside cache");
+        let outside_sentinel = outside_cache_dir.join("sentinel");
+        std::fs::write(&outside_search, b"keep search").expect("seed outside search");
+        std::fs::write(&outside_sentinel, b"keep cache").expect("seed outside cache");
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::remove_dir_all(&crew_dir).expect("remove real crew dir");
+        symlink(outside_db.path(), &crew_dir).expect("symlink crew -> outside_db");
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("discovery omitting symlinked crew defers destructive cleanup");
+        assert!(
+            outside_search.exists(),
+            "symlinked database directory must NOT have its target's search index removed"
+        );
+        assert!(
+            outside_sentinel.exists(),
+            "symlinked database directory must NOT have its target's files state deleted by local::leave"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("waiting-stale.json readable")
+                .is_stale("crew", "ana"),
+            "symlinked omitted database directory must still retain its stale marker"
+        );
+        hq2.shutdown().await;
     }
 }
