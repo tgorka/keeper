@@ -12,7 +12,14 @@
  */
 import { toast } from "sonner";
 import { editCounts, followEdits } from "@/lib/close-edits";
-import { draftsWritten, writeAllNow } from "@/lib/draft-writes";
+import {
+  chatDraftRevision,
+  draftsWritten,
+  failedChatDrafts,
+  followFailedChatDrafts,
+  hasActiveChatWrites,
+  writeAllNow,
+} from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import {
   journeyClose,
@@ -25,16 +32,21 @@ import {
 } from "@/lib/ipc/client";
 import type { ClaimedTextVm } from "@/lib/ipc/gen/ClaimedTextVm";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
+import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
+import type { ReportEditsVm } from "@/lib/ipc/gen/ReportEditsVm";
+import { hasNewMountedEdits, mountedDraftSnapshot, rescueAllKeptDrafts } from "@/lib/kept-drafts";
 import {
   heard,
+  heardConfirmed,
   keptTextsStore,
   lookAtTexts,
   setOffers,
   type Turn,
   turnNow,
   UNKNOWN,
+  type Untold,
   untold,
 } from "@/lib/kept-texts";
 
@@ -99,6 +111,31 @@ export function startCloseReport(): CloseReport {
   let latest: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let again: ReturnType<typeof setTimeout> | undefined;
+  /** Active-turn kept-text failures, merged with active-turn chat draft failures for the alert banner. */
+  let textFailedDrafts: FailedDraftVm[] = [];
+  let textFailureFallback: unknown = null;
+
+  const syncFailureBanner = () => {
+    if (stopped) return;
+    const activeTurn = turnNow();
+    const combined = dedupFailedDrafts([...textFailedDrafts, ...failedChatDrafts(activeTurn)]);
+    if (combined.length === 0 && textFailureFallback === null) {
+      clearFailure();
+      return;
+    }
+    notKept(combined, textFailureFallback);
+  };
+
+  const resetActiveTurnFailures = () => {
+    textFailedDrafts = [];
+    textFailureFallback = null;
+    // Always dismiss the named infinite-duration Sonner toast on turn switch even when
+    // `setOffers` already cleared `keptTextsStore.failure` / `failedDrafts`.
+    clearFailure(true);
+    syncFailureBanner();
+  };
+
+  const unfollowChatFailures = followFailedChatDrafts(syncFailureBanner);
 
   /** This page's number with Rust; `null` until it is known. What waits on the disk is another question. */
   let page: number | null = null;
@@ -149,6 +186,7 @@ export function startCloseReport(): CloseReport {
     if (stopped || asked !== answers || answer.turn < turnNow()) return;
     const before = keptTextsStore.getState().turn;
     setOffers(answer);
+    if (before !== answer.turn) resetActiveTurnFailures();
     if (answer.strangers) strangers();
     else toast.dismiss(STRANGERS_TOAST);
     clearTimeout(again);
@@ -199,8 +237,9 @@ export function startCloseReport(): CloseReport {
     nextAnswer();
     // Kick off old-turn writers synchronously BEFORE bumping editors so each captures its snapshot.
     const flushing = writeAllNow().then(draftsWritten);
-    // Synchronously switch turn, bump editors key, clear offers/drafts and run turnIsOver().
+    // Synchronously switch turn, bump editors key, clear offers/drafts/failures and run turnIsOver().
     setOffers({ turn, texts: [], resetEditors: true });
+    resetActiveTurnFailures();
     // Flush old-turn untold work and new-turn counts in the background.
     tellSoon();
     void (async () => {
@@ -221,35 +260,116 @@ export function startCloseReport(): CloseReport {
       turnTo(said.turn);
       return await look();
     }
+    const reason = said.kind === "locking" ? "lock" : "quit";
     numbered(said);
-    // Bound the ENTIRE shutdown (writers + every turn's snapshot send) by ONE shared deadline
-    // inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow()` first invokes every registered
-    // writer synchronously up to its first `await`, so dirty notes and recording notes rescue
-    // synchronously BEFORE `firstFlush` snapshots `untold()` — a hung save never blocks submission!
+    // Synchronously snapshot every mounted dirty `useKeptDraft` editor (sessions, graph nodes,
+    // recording notes, embedded files) before dispatching the flush so none stay page-only.
+    rescueAllKeptDrafts();
+    let beforeSnap = mountedDraftSnapshot();
+    // Bound the ENTIRE shutdown/lock flush (writers + every turn's snapshot send) by ONE shared
+    // deadline inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow(reason)` first invokes
+    // every registered writer synchronously up to its first `await`, so dirty notes and recording
+    // notes rescue synchronously BEFORE `flushTexts` snapshots `untold()`.
     const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
     const remainingMs = () => Math.max(0, deadline - Date.now());
-    const writing = writeAllNow().then(draftsWritten);
-    const boundedWriting =
-      remainingMs() <= 0
+    const runBoundedWriting = () => {
+      const writing = writeAllNow(reason).then(() => draftsWritten());
+      beforeChatRev = chatDraftRevision();
+      return remainingMs() <= 0
         ? Promise.resolve(false)
         : inTime(writing, remainingMs()).then(
             (ok) => ok,
             () => false,
           );
+    };
+    let beforeChatRev = chatDraftRevision();
+    const boundedWriting = runBoundedWriting();
+    const confirmedIds = new Set<string>();
+    const failedById = new Map<string, { turn: Turn; item: FailedDraftVm }>();
     const flushTexts = () =>
-      sendSnapshotBy(said.page, deadline).catch((error) => {
+      sendSnapshotBy(said.page, deadline, confirmedIds, failedById).catch((error) => {
         logFailure("closeReport.tell")(error);
         return false;
       });
-    const [draftsOk, flushedBefore] = await Promise.all([boundedWriting, flushTexts()]);
-    const flushedAfter =
-      untold().length === 0
-        ? flushedBefore
-        : remainingMs() > 0
-          ? (await flushTexts()) && flushedBefore
-          : false;
-    const all = draftsOk && flushedAfter && untold().length === 0;
-    await windowEditsTold(said.page, said.token, all);
+    const [firstDraftsOk, flushedFirst] = await Promise.all([boundedWriting, flushTexts()]);
+    let draftsOk = firstDraftsOk;
+    let flushed = flushedFirst;
+    // Re-check both mounted `useKeptDraft` editors AND queued/debounced chat writers after
+    // async IPC so any edit typed while IPC was in flight is flushed before confirming `all = true`.
+    while (remainingMs() > 0) {
+      const afterSnap = mountedDraftSnapshot();
+      const mountedChanged = hasNewMountedEdits(beforeSnap, afterSnap);
+      if (mountedChanged) {
+        rescueAllKeptDrafts();
+        beforeSnap = afterSnap;
+      }
+      const chatChanged = chatDraftRevision() !== beforeChatRev || hasActiveChatWrites();
+      if (chatChanged && remainingMs() > 0) {
+        draftsOk = (await runBoundedWriting()) && draftsOk;
+      }
+      const hasUntold = untold().length > 0;
+      if (!mountedChanged && !chatChanged && (!flushed || !hasUntold)) break;
+      if (hasUntold && remainingMs() > 0) {
+        flushed = (await flushTexts()) && flushed;
+        if (!flushed) break;
+      }
+      if (!draftsOk && !mountedChanged && !hasUntold) break;
+    }
+    const finalSnap = mountedDraftSnapshot();
+    const missedEdit = hasNewMountedEdits(beforeSnap, finalSnap);
+    if (missedEdit) rescueAllKeptDrafts();
+    const missedChat = chatDraftRevision() !== beforeChatRev || hasActiveChatWrites();
+
+    const activeTurn = turnNow();
+    const failedMap = new Map<string, FailedDraftVm>();
+    for (const [id, entry] of failedById) {
+      // Only active-turn failures surface to the caller / UI so previous-turn titles never leak.
+      if (
+        entry.turn === activeTurn &&
+        untold().some((of) => of.turn === activeTurn && of.texts.some((t) => t.id === id))
+      ) {
+        failedMap.set(id, entry.item);
+      }
+    }
+    for (const of of untold()) {
+      if (of.turn !== activeTurn) continue;
+      for (const text of of.texts) {
+        if (!failedMap.has(text.id)) {
+          failedMap.set(text.id, {
+            id: text.id,
+            name: text.name,
+            reason: "the disk did not confirm saving it",
+          });
+        }
+      }
+    }
+    for (const chat of failedChatDrafts(activeTurn)) {
+      failedMap.set(chat.id, chat);
+    }
+    const failedList = [...failedMap.values()];
+    for (const item of failedList) confirmedIds.delete(item.id);
+    const confirmedList = [...confirmedIds];
+    const all =
+      draftsOk &&
+      flushed &&
+      !missedEdit &&
+      !missedChat &&
+      untold().length === 0 &&
+      failedList.length === 0;
+    if (failedList.length > 0) {
+      await windowEditsTold(
+        said.page,
+        said.token,
+        all,
+        confirmedList.length > 0 ? confirmedList : undefined,
+        failedList,
+        activeTurn,
+      );
+    } else if (confirmedList.length > 0) {
+      await windowEditsTold(said.page, said.token, all, confirmedList, undefined);
+    } else {
+      await windowEditsTold(said.page, said.token, all);
+    }
   };
 
   /** What was not taken is told once more: soon, and then now and again. */
@@ -259,7 +379,84 @@ export function startCloseReport(): CloseReport {
     if (!stopped) retry = setTimeout(tellSoon, failures === 1 ? AGAIN_MS : AGAIN_LATER_MS);
   };
 
-  const sendSnapshotBy = async (currentPage: number, deadline: number): Promise<boolean> => {
+  const applyAnswer = (
+    of: Untold,
+    answer: ReportEditsVm | undefined,
+  ): {
+    ok: boolean;
+    confirmedIds: string[];
+    failed: FailedDraftVm[];
+    removalError: string | null;
+  } => {
+    if (answer === undefined) {
+      heard(of);
+      return {
+        ok: true,
+        confirmedIds: of.texts.map((text) => text.id),
+        failed: [],
+        removalError: null,
+      };
+    }
+    const confirmed = new Set(answer.confirmedIds);
+    const removalsOk = answer.removalError === null;
+    heardConfirmed(of, confirmed, removalsOk);
+    const failed: FailedDraftVm[] = [...answer.failed];
+    const failedIds = new Set(failed.map((item) => item.id));
+    for (const text of of.texts) {
+      if (!confirmed.has(text.id) && !failedIds.has(text.id)) {
+        failed.push({
+          id: text.id,
+          name: text.name,
+          reason: "the disk did not confirm saving it",
+        });
+      }
+    }
+    return {
+      ok: failed.length === 0 && removalsOk,
+      confirmedIds: [...confirmed],
+      failed,
+      removalError: answer.removalError,
+    };
+  };
+
+  const updateActiveTurnFailures = (
+    failedByTurn: readonly { turn: Turn; item: FailedDraftVm }[],
+    errorsByTurn: readonly { turn: Turn; error: unknown }[],
+    seenTurns: ReadonlySet<Turn>,
+  ) => {
+    // Re-check `turnNow()` at the exact moment of publishing so a slow multi-turn report that
+    // spanned a turn switch can never publish an earlier turn's titles into the new turn.
+    const activeTurn = turnNow();
+    const activeFailed = failedByTurn
+      .filter((entry) => entry.turn === activeTurn)
+      .map((entry) => entry.item);
+    const activeError = errorsByTurn.find((entry) => entry.turn === activeTurn)?.error ?? null;
+    const sawActiveTurn = seenTurns.has(activeTurn);
+    const hasActiveUntold = untold().some(
+      (of) =>
+        of.turn === activeTurn &&
+        (of.texts.length > 0 || of.ended.length > 0 || of.refused.length > 0),
+    );
+    if (activeFailed.length > 0 || activeError !== null) {
+      textFailedDrafts = dedupFailedDrafts(activeFailed);
+      textFailureFallback = activeError;
+      syncFailureBanner();
+    } else if (
+      !hasActiveUntold &&
+      (sawActiveTurn || textFailedDrafts.length > 0 || textFailureFallback !== null)
+    ) {
+      textFailedDrafts = [];
+      textFailureFallback = null;
+      syncFailureBanner();
+    }
+  };
+
+  const sendSnapshotBy = async (
+    currentPage: number,
+    deadline: number,
+    confirmedOut?: Set<string>,
+    failedOut?: Map<string, { turn: Turn; item: FailedDraftVm }>,
+  ): Promise<boolean> => {
     lookAtTexts();
     const counts = countsNow();
     const { turn } = counts;
@@ -271,8 +468,11 @@ export function startCloseReport(): CloseReport {
     const remaining = deadline - Date.now();
     if (remaining <= 0) return false;
     // Dispatch every turn's snapshot in parallel under the single shared deadline so a hung reply
-    // for the active turn never starves an earlier turn's flush during shutdown.
+    // for the active turn never starves an earlier turn's flush during shutdown or lock.
     told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
+    const failedByTurn: { turn: Turn; item: FailedDraftVm }[] = [];
+    const errorsByTurn: { turn: Turn; error: unknown }[] = [];
+    const seenTurns = new Set<Turn>();
     const settled = await Promise.allSettled(
       told.map(async (of) => {
         seq += 1;
@@ -280,28 +480,48 @@ export function startCloseReport(): CloseReport {
         // Rust goes by the counts of the present turn alone.
         const report = { page: currentPage, seq: mySeq, ...counts, ...of };
         const anything = of.texts.length + of.ended.length + of.refused.length > 0;
+        let answer: ReportEditsVm | undefined;
         try {
-          await inTime(windowReportEdits(report), remaining);
+          answer = await inTime(windowReportEdits(report), remaining);
         } catch (error) {
           logFailure("closeReport.report")(error);
-          if (anything) notKept(error);
+          if (anything && of.turn === turnNow()) {
+            seenTurns.add(of.turn);
+            errorsByTurn.push({ turn: of.turn, error });
+            const failed = failedFromError(of.texts, error);
+            for (const item of failed) {
+              failedByTurn.push({ turn: of.turn, item });
+              failedOut?.set(item.id, { turn: of.turn, item });
+            }
+          }
           return false;
         }
+        const isActive = of.turn === turnNow();
+        if (isActive) seenTurns.add(of.turn);
         if (of.turn === turn && mySeq >= lastSeq) {
           lastSeq = mySeq;
           last = counts;
         }
-        heard(of);
+        const applied = applyAnswer(of, answer);
+        if (isActive) {
+          for (const id of applied.confirmedIds) confirmedOut?.add(id);
+          if (!applied.ok) {
+            for (const item of applied.failed) {
+              failedByTurn.push({ turn: of.turn, item });
+              failedOut?.set(item.id, { turn: of.turn, item });
+            }
+            if (applied.removalError !== null) {
+              errorsByTurn.push({ turn: of.turn, error: { message: applied.removalError } });
+            }
+          }
+        }
         // They may be of whoever is here again, and are to be offered as they are now.
-        if (of.turn !== turn && of.texts.length > 0) lookLater(0);
-        return true;
+        if (of.turn !== turnNow() && of.texts.length > 0) lookLater(0);
+        return applied.ok;
       }),
     );
     const isAll = settled.every((result) => result.status === "fulfilled" && result.value);
-    if (isAll && keptTextsStore.getState().failure !== null) {
-      keptTextsStore.setState({ failure: null });
-      toast.dismiss(KEPT_TOAST);
-    }
+    updateActiveTurnFailures(failedByTurn, errorsByTurn, seenTurns);
     return isAll;
   };
 
@@ -317,31 +537,53 @@ export function startCloseReport(): CloseReport {
     }
     told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
     let isAll = true;
+    const failedByTurn: { turn: Turn; item: FailedDraftVm }[] = [];
+    const errorsByTurn: { turn: Turn; error: unknown }[] = [];
+    const seenTurns = new Set<Turn>();
     for (const of of told) {
       seq += 1;
       const mySeq = seq;
       const report = { page: currentPage, seq: mySeq, ...counts, ...of };
       const anything = of.texts.length + of.ended.length + of.refused.length > 0;
+      let answer: ReportEditsVm | undefined;
       try {
-        await inTime(windowReportEdits(report), ANSWERED_WITHIN_MS);
+        answer = await inTime(windowReportEdits(report), ANSWERED_WITHIN_MS);
       } catch (error) {
         logFailure("closeReport.report")(error);
-        if (anything) notKept(error);
+        if (anything && of.turn === turnNow()) {
+          seenTurns.add(of.turn);
+          errorsByTurn.push({ turn: of.turn, error });
+          for (const item of failedFromError(of.texts, error)) {
+            failedByTurn.push({ turn: of.turn, item });
+          }
+        }
         isAll = false;
         continue;
       }
+      const isActive = of.turn === turnNow();
+      if (isActive) seenTurns.add(of.turn);
       if (of.turn === turn && mySeq >= lastSeq) {
         lastSeq = mySeq;
         last = counts;
       }
-      heard(of);
-      if (of.turn !== turn && of.texts.length > 0) lookLater(0);
+      const applied = applyAnswer(of, answer);
+      if (!applied.ok) {
+        if (isActive) {
+          for (const item of applied.failed) {
+            failedByTurn.push({ turn: of.turn, item });
+          }
+          if (applied.removalError !== null) {
+            errorsByTurn.push({ turn: of.turn, error: { message: applied.removalError } });
+          }
+        }
+        isAll = false;
+      }
+      if (of.turn !== turnNow() && of.texts.length > 0) lookLater(0);
     }
-    if (isAll && told.length > 0 && keptTextsStore.getState().failure !== null) {
-      keptTextsStore.setState({ failure: null });
-      toast.dismiss(KEPT_TOAST);
+    updateActiveTurnFailures(failedByTurn, errorsByTurn, seenTurns);
+    if (!isAll) {
+      return tellAgain();
     }
-    if (!isAll) return tellAgain();
     failures = 0;
   };
 
@@ -446,16 +688,67 @@ export function startCloseReport(): CloseReport {
       stopped = true;
       for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
       unfollow();
+      unfollowChatFailures();
     },
   };
 }
 
-/** While there is a disk that takes nothing, the person can still save, or copy the text. */
-function notKept(error: unknown) {
+function errorSentence(error: unknown): string {
   const said = typeof error === "object" && error !== null && "message" in error && error.message;
-  const failure = typeof said === "string" ? said : "keeper cannot keep your unsaved text.";
-  if (keptTextsStore.getState().failure === failure) return;
-  keptTextsStore.setState({ failure });
+  return typeof said === "string" && said.length > 0
+    ? said
+    : "keeper cannot keep your unsaved text.";
+}
+
+function failedFromError(texts: readonly KeptTextVm[], error: unknown): FailedDraftVm[] {
+  const reason = errorSentence(error);
+  return texts.map((text) => ({ id: text.id, name: text.name, reason }));
+}
+
+function dedupFailedDrafts(items: readonly FailedDraftVm[]): FailedDraftVm[] {
+  const byId = new Map<string, FailedDraftVm>();
+  for (const item of items) byId.set(item.id, item);
+  return [...byId.values()];
+}
+
+function formatFailure(failed: readonly FailedDraftVm[], fallback: unknown): string {
+  if (failed.length === 1) {
+    const reason = failed[0].reason.replace(/\.+$/, "");
+    return `keeper could not save your draft "${failed[0].name}": ${reason}. Copy your text before closing.`;
+  }
+  if (failed.length > 1) {
+    const names = failed.map((item) => `"${item.name}"`).join(", ");
+    const reason = failed[0].reason.replace(/\.+$/, "");
+    return `keeper could not save drafts (${names}): ${reason}. Copy your text before closing.`;
+  }
+  return errorSentence(fallback);
+}
+
+function clearFailure(force = false) {
+  const { failure, failedDrafts } = keptTextsStore.getState();
+  if (force || failure !== null || failedDrafts.length > 0) {
+    if (failure !== null || failedDrafts.length > 0) {
+      keptTextsStore.setState({ failure: null, failedDrafts: [] });
+    }
+    toast.dismiss(KEPT_TOAST);
+  }
+}
+
+/** While there is a disk that takes nothing, the person sees the exact failed draft name(s) and can still copy the text. */
+function notKept(failed: readonly FailedDraftVm[], fallback: unknown) {
+  const deduped = dedupFailedDrafts(failed);
+  const failure = formatFailure(deduped, fallback);
+  const prev = keptTextsStore.getState();
+  const sameDrafts =
+    prev.failedDrafts.length === deduped.length &&
+    prev.failedDrafts.every(
+      (item, index) =>
+        item.id === deduped[index]?.id &&
+        item.name === deduped[index]?.name &&
+        item.reason === deduped[index]?.reason,
+    );
+  if (prev.failure === failure && sameDrafts) return;
+  keptTextsStore.setState({ failure, failedDrafts: deduped });
   toast.error(failure, { id: KEPT_TOAST, duration: Number.POSITIVE_INFINITY });
 }
 

@@ -94,6 +94,19 @@ impl Run {
         ended: Vec<TextEndVm>,
         loose: &[String],
     ) -> Result<(bool, std::io::Result<()>), NeverGiven> {
+        let report = self.says_detailed(page, turn, texts, ended, loose)?;
+        let err = report.write.first_error().map_or(Ok(()), Err);
+        Ok((report.offered_changed, err))
+    }
+
+    fn says_detailed(
+        &mut self,
+        page: Page,
+        turn: Turn,
+        texts: Vec<KeptTextVm>,
+        ended: Vec<TextEndVm>,
+        loose: &[String],
+    ) -> Result<TakeReport, NeverGiven> {
         self.kept.follow(&self.turns);
         let proof = self.turns.proof_of(turn)?.clone();
         Ok(self
@@ -1489,6 +1502,272 @@ fn symlinked_folder_after_cached_lock_is_rejected_for_write_remove_and_remember(
         "remove must reject symlinked folder"
     );
     assert!(decoy.exists());
+}
+
+/// E01-REQ-24: A partial write failure confirms every draft that succeeded and names
+/// the exact failed draft(s) while keeping them in memory and retrying on the next save.
+#[test]
+fn partial_write_failure_confirms_good_drafts_and_names_failed_draft() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    let turn = run.turn();
+    // Block writing `stuck.json` with a directory in its place while `ok.json` can write.
+    let folder = dir.join(FOLDER);
+    make(&folder).expect("folder");
+    let blocked = folder.join(format!("{}-stuck.json", authors::tag(by(ANA).as_deref())));
+    std::fs::create_dir(&blocked).expect("block stuck");
+
+    let mut good = text("ok", 1, "saved cleanly");
+    good.name = "Good Note.md".to_owned();
+    let mut bad = text("stuck", 1, "still in memory");
+    bad.name = "Unsaved Draft.md".to_owned();
+
+    let report = run
+        .says_detailed(1, turn, vec![good.clone(), bad.clone()], vec![], &[])
+        .expect("turn exists");
+    assert_eq!(report.write.confirmed_ids, vec!["ok".to_owned()]);
+    assert_eq!(report.write.failed_writes.len(), 1);
+    assert_eq!(report.write.failed_writes[0].id, "stuck");
+    assert_eq!(report.write.failed_writes[0].name, "Unsaved Draft.md");
+    // Good draft is on disk; failed draft stays in memory (`asked`) until retried.
+    // Check `ok`'s file directly while `stuck.json` is still a directory obstacle.
+    let ok_stored: Stored =
+        serde_json::from_slice(&std::fs::read(file(&dir, "ok")).expect("ok file"))
+            .expect("valid ok json");
+    assert_eq!(ok_stored.text.text, "saved cleanly");
+    assert!(blocked.is_dir());
+    assert_eq!(run.asked().len(), 2);
+
+    // Once space/target is clear, retrying confirms the previously failed draft.
+    std::fs::remove_dir(&blocked).expect("unblock");
+    let retry = run
+        .says_detailed(1, turn, vec![good, bad], vec![], &[])
+        .expect("turn exists");
+    assert!(retry.write.failed_writes.is_empty());
+    assert!(retry.write.confirmed_ids.contains(&"ok".to_owned()));
+    assert!(retry.write.confirmed_ids.contains(&"stuck".to_owned()));
+    assert_eq!(words_on_disk(&dir), ["saved cleanly", "still in memory"]);
+}
+
+/// Bloker 3 (E01-REQ-22): If a kept text file is corrupted or gets a `.KSEAL` companion AFTER
+/// startup (when `self.read` is already true), the next write preserves that file byte-for-byte
+/// and saves the new version beside it under a fresh ULID, and ending a draft NEVER unlinks a
+/// corrupted or `.KSEAL`-companioned file.
+#[test]
+fn post_startup_damaged_or_sealed_kept_text_survives_next_write_and_end() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    let turn = run.turn();
+
+    // Case 1: In-session corruption between v1 and v2 -> damaged file preserved, v2 saved beside.
+    run.types(1, text("a", 1, "first version"));
+    let orig_a = file(&dir, "a");
+    let damaged_bytes = b"{\"owner\":null,\"text\":\"corrupted mid-session".to_vec();
+    std::fs::write(&orig_a, &damaged_bytes).expect("corrupt a");
+
+    let rep = run
+        .says_detailed(1, turn, vec![text("a", 2, "second version")], vec![], &[])
+        .expect("turn");
+    assert!(rep.write.failed_writes.is_empty());
+    assert_eq!(rep.write.confirmed_ids, vec!["a".to_owned()]);
+    assert_eq!(
+        std::fs::read(&orig_a).expect("damaged a preserved byte-for-byte"),
+        damaged_bytes
+    );
+    // New version sits beside it in another `.json` file.
+    let saved_files: Vec<_> = std::fs::read_dir(dir.join(FOLDER))
+        .expect("folder")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some(TEXT) && *p != orig_a)
+        .collect();
+    assert_eq!(saved_files.len(), 1);
+    let stored: Stored =
+        serde_json::from_slice(&std::fs::read(&saved_files[0]).expect("read beside"))
+            .expect("valid json beside");
+    assert_eq!(stored.text.text, "second version");
+
+    // Case 2: `.KSEAL` companion appears after startup -> ending `b` refuses to unlink it!
+    run.types(1, text("b", 1, "sealed later"));
+    let orig_b = file(&dir, "b");
+    let orig_b_bytes = std::fs::read(&orig_b).expect("b bytes");
+    let sealed_b = PathBuf::from(format!("{}.KSEAL", orig_b.display()));
+    std::fs::write(&sealed_b, b"sealed-b-bytes").expect("write .KSEAL");
+    let end_rep = run
+        .says_detailed(1, turn, vec![], vec![end("b", 1)], &[])
+        .expect("turn");
+    assert!(
+        !end_rep.write.failed_removals.is_empty(),
+        "removing a file with .KSEAL companion must fail closed"
+    );
+    assert_eq!(
+        std::fs::read(&orig_b).expect("b preserved byte-for-byte"),
+        orig_b_bytes
+    );
+    assert_eq!(
+        std::fs::read(&sealed_b).expect(".KSEAL preserved"),
+        b"sealed-b-bytes"
+    );
+}
+
+/// Bloker 4: `take()` filters confirmed ids, failed writes, and failed removals strictly to the
+/// calling `(author, id, writer)` so another author's or earlier turn's failing drafts (even with
+/// colliding ids) NEVER leak into a later turn's report.
+#[test]
+fn take_never_leaks_other_authors_or_turns_failed_or_confirmed_drafts() {
+    let (_home, dir) = place();
+    let mut run = Run::of(&dir, ANA);
+    let ana_turn = run.turn();
+    let folder = dir.join(FOLDER);
+    make(&folder).expect("folder");
+
+    // Block Ana's `"shared"` id so it stays behind with Ana's private draft name.
+    let ana_blocked = folder.join(format!("{}-shared.json", authors::tag(by(ANA).as_deref())));
+    std::fs::create_dir(&ana_blocked).expect("block ana");
+    let mut ana_draft = text("shared", 1, "ana private words");
+    ana_draft.name = "Ana Private Draft".to_owned();
+    let ana_rep = run
+        .says_detailed(1, ana_turn, vec![ana_draft], vec![], &[])
+        .expect("ana turn");
+    assert_eq!(ana_rep.write.failed_writes.len(), 1);
+    assert_eq!(ana_rep.write.failed_writes[0].name, "Ana Private Draft");
+
+    // Bo signs in (new turn) and writes under the colliding id `"shared"`.
+    run.works(who(BO, 1));
+    let bo_turn = run.turn();
+    let mut bo_draft = text("shared", 1, "bo words");
+    bo_draft.name = "Bo Own Draft".to_owned();
+    let bo_rep = run
+        .says_detailed(2, bo_turn, vec![bo_draft.clone()], vec![], &[])
+        .expect("bo turn");
+    assert_eq!(bo_rep.write.confirmed_ids, vec!["shared".to_owned()]);
+    assert!(
+        bo_rep.write.failed_writes.is_empty(),
+        "Bo must never see Ana's failed draft name or id"
+    );
+    assert!(bo_rep.write.failed_removals.is_empty());
+
+    // Even when Ana's directory obstacle clears during Bo's next call, Bo's report still only
+    // reflects Bo's own `(author, id, writer)`!
+    std::fs::remove_dir(&ana_blocked).expect("unblock ana");
+    let bo_rep2 = run
+        .says_detailed(2, bo_turn, vec![], vec![], &[])
+        .expect("bo turn");
+    assert!(bo_rep2.write.confirmed_ids.is_empty());
+    assert!(bo_rep2.write.failed_writes.is_empty());
+}
+
+/// Pre-1.8 sealed seam (Q4=A): A `.kseal` or `.KSEAL` file in `unsaved-files/` is never
+/// renamed to `.unread`, never overwritten, and new typing under the same id is written
+/// beside it under a fresh ULID while `authors::remember` refuses to touch a sealed
+/// `last-here.kseal`.
+#[test]
+fn sealed_kseal_drafts_and_last_here_are_preserved_untouched() {
+    for ending in [keeper_ports::sealed::SEALED_ENDING, ".KSEAL"] {
+        let (_home, dir) = place();
+        let folder = dir.join(FOLDER);
+        make(&folder).expect("folder");
+        let stem_a = format!("{}-a", authors::tag(by(ANA).as_deref()));
+        let sealed_draft = folder.join(format!("{stem_a}.json{ending}"));
+        let sealed_bytes = b"sealed-draft-bytes";
+        std::fs::write(&sealed_draft, sealed_bytes).expect("write sealed draft");
+
+        let mut run = Run::of(&dir, ANA);
+        assert!(
+            run.kept.read(&dir).is_err(),
+            "reading folder with {ending} must report unread"
+        );
+        assert_eq!(
+            std::fs::read(&sealed_draft).expect("sealed file untouched"),
+            sealed_bytes,
+            "sealed file must never be renamed to .unread or overwritten"
+        );
+
+        // Typing a new draft with the same local id `a` saves beside the sealed file!
+        let report = run
+            .says_detailed(
+                1,
+                run.turn(),
+                vec![text("a", 1, "new words beside")],
+                vec![],
+                &[],
+            )
+            .expect("turn exists");
+        assert!(report.write.failed_writes.is_empty());
+        assert_eq!(report.write.confirmed_ids, vec!["a".to_owned()]);
+        assert_eq!(
+            std::fs::read(&sealed_draft).expect("sealed file still untouched"),
+            sealed_bytes
+        );
+        assert_eq!(words_on_disk(&dir), ["new words beside"]);
+
+        // Sealed `last-here` in any case fails closed on `remember` and `remembered`.
+        let sealed_last = folder.join(format!("last-here{ending}"));
+        std::fs::write(&sealed_last, b"sealed-last-here").expect("write sealed last-here");
+        assert!(
+            authors::remember(&folder, &who(ANA, 2)).is_err(),
+            "remember must refuse when last-here{ending} exists"
+        );
+        assert_eq!(authors::remembered(&folder), None);
+        assert_eq!(
+            std::fs::read(&sealed_last).expect("sealed last-here untouched"),
+            b"sealed-last-here"
+        );
+    }
+}
+
+/// R2 Uwaga #1 & #2: (a) A directory obstacle already present before startup stays `Blocked`
+/// (never added to `unread` and never redirected beside); (b) mixed write + end when folder
+/// ownership fails reports BOTH `failed_writes` AND `failed_removals` without suppressing removals.
+#[test]
+fn pre_existing_dir_obstacle_stays_blocked_and_mixed_own_failure_reports_removals() {
+    let (_home, dir) = place();
+    let folder = dir.join(FOLDER);
+    make(&folder).expect("folder");
+
+    // Pre-existing directory obstacle at `<ana>-stuck.json` BEFORE `Run::of` scans the folder.
+    let obstacle = folder.join(format!("{}-stuck.json", authors::tag(by(ANA).as_deref())));
+    std::fs::create_dir(&obstacle).expect("dir obstacle");
+
+    let mut run = Run::of(&dir, ANA);
+    assert!(
+        run.kept.read(&dir).is_err(),
+        "initial read reports the obstacle"
+    );
+    let rep = run
+        .says_detailed(
+            1,
+            run.turn(),
+            vec![text("stuck", 1, "cannot write over dir")],
+            vec![],
+            &[],
+        )
+        .expect("turn exists");
+    assert!(
+        rep.write.confirmed_ids.is_empty(),
+        "pre-existing directory obstacle must stay Blocked, never redirected beside"
+    );
+    assert_eq!(rep.write.failed_writes.len(), 1);
+    assert_eq!(rep.write.failed_writes[0].id, "stuck");
+
+    // Mixed write + end when `own(dir)` fails must report BOTH `failed_writes` and `failed_removals`.
+    let (_home2, dir2) = place();
+    std::fs::write(dir2.join(FOLDER), b"file-blocks-folder").expect("block folder");
+    let mut run2 = Run::of(&dir2, ANA);
+    let mixed = run2
+        .says_detailed(
+            1,
+            run2.turn(),
+            vec![text("w1", 1, "words")],
+            vec![end("e1", 1)],
+            &[],
+        )
+        .expect("turn exists");
+    assert_eq!(mixed.write.failed_writes.len(), 1);
+    assert!(
+        !mixed.write.failed_removals.is_empty(),
+        "failed_removals must not be suppressed when failed_writes is also non-empty"
+    );
 }
 
 fn restart(run: &mut Run, pages: &mut [Editors], numbers: &mut Page, dir: &Path) {
