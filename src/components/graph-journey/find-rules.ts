@@ -124,6 +124,80 @@ export function withTag(tags: string[], raw: string): Added {
   return added(tags, tag, "tags");
 }
 
+/** A tag input parsed into canonical text and whether a leading `-`, `!` or `−` negates it. */
+export function parseTagInput(raw: string): { tag: string; exclude: boolean } | null {
+  const trimmed = raw.trim();
+  const exclude = /^[-!−]/.test(trimmed);
+  const body = exclude ? trimmed.slice(1) : trimmed;
+  const tag = normaliseTag(body);
+  return tag === null ? null : { tag, exclude };
+}
+
+/** Included and excluded tag lists held together by a stone filter or search bar. */
+export interface TagLists {
+  tags: string[];
+  excludedTags: string[];
+}
+
+export interface TagsAdded extends TagLists {
+  notice: string | null;
+}
+
+/**
+ * Add `raw` to `current`'s included or excluded tags. A leading `-`, `!` or `−` (or `forceExclude`)
+ * adds it as excluded; moving a tag to the opposite polarity removes it from the other list.
+ */
+export function addTagFilter(current: TagLists, raw: string, forceExclude?: boolean): TagsAdded {
+  const parsed =
+    forceExclude === undefined
+      ? parseTagInput(raw)
+      : (() => {
+          const tag = normaliseTag(raw);
+          return tag === null ? null : { tag, exclude: forceExclude };
+        })();
+  if (parsed === null) return { ...current, notice: `“${raw.trim()}” is not a tag.` };
+  const { tag, exclude } = parsed;
+  if (exclude) {
+    const next = added(current.excludedTags, tag, "excluded tags");
+    if (next.notice !== null) return { ...current, notice: next.notice };
+    const tags = current.tags.includes(tag) ? current.tags.filter((t) => t !== tag) : current.tags;
+    return { tags, excludedTags: next.list, notice: null };
+  }
+  const next = added(current.tags, tag, "tags");
+  if (next.notice !== null) return { ...current, notice: next.notice };
+  const excludedTags = current.excludedTags.includes(tag)
+    ? current.excludedTags.filter((t) => t !== tag)
+    : current.excludedTags;
+  return { tags: next.list, excludedTags, notice: null };
+}
+
+/** Switch `tag` between included and excluded, checking `MAX_FILTERS` on the destination list. */
+export function toggleTagFilter(current: TagLists, tag: string, fromExcluded: boolean): TagsAdded {
+  if (fromExcluded) {
+    const next = added(current.tags, tag, "tags");
+    if (next.notice !== null) return { ...current, notice: next.notice };
+    return {
+      tags: next.list,
+      excludedTags: current.excludedTags.filter((t) => t !== tag),
+      notice: null,
+    };
+  }
+  const next = added(current.excludedTags, tag, "excluded tags");
+  if (next.notice !== null) return { ...current, notice: next.notice };
+  return {
+    tags: current.tags.filter((t) => t !== tag),
+    excludedTags: next.list,
+    notice: null,
+  };
+}
+
+/** Remove `tag` from the included or excluded tag list. */
+export function removeTagFilter(current: TagLists, tag: string, fromExcluded: boolean): TagLists {
+  return fromExcluded
+    ? { tags: current.tags, excludedTags: current.excludedTags.filter((t) => t !== tag) }
+    : { tags: current.tags.filter((t) => t !== tag), excludedTags: current.excludedTags };
+}
+
 /**
  * What {@link withProperty} is with `raw`'s key whole: `status` is `okf:status` where the drives
  * have that, as a query reads it. `called` asks them; what is no pair, or is whole, asks nothing.

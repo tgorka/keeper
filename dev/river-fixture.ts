@@ -1572,6 +1572,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   }
   for (const [pointer, list] of [
     ["/tags", input.tags],
+    ["/excluded_tags", input.excluded_tags],
     ["/priorities", input.priorities],
     ["/incoming", input.incoming],
     ["/outgoing", input.outgoing],
@@ -1580,6 +1581,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     if ((list?.length ?? 0) > MAX_FILTERS) invalid(pointer, `at most ${MAX_FILTERS}`);
   }
   const tags = (input.tags ?? []).map((tag) => normaliseTag(tag) ?? invalid("/tags", "not a tag"));
+  const excludedTags = (input.excluded_tags ?? []).map(
+    (tag) => normaliseTag(tag) ?? invalid("/excluded_tags", "not a tag"),
+  );
   const properties = (input.properties ?? []).map((pair) => {
     const parsed = parsePropertyFilter(pair);
     return parsed.ok ? parsed : invalid("/properties", "key=value");
@@ -1594,6 +1598,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const hasFilters =
     input.kind != null ||
     tags.length > 0 ||
+    excludedTags.length > 0 ||
     (input.priorities?.length ?? 0) > 0 ||
     (input.incoming?.length ?? 0) > 0 ||
     (input.outgoing?.length ?? 0) > 0 ||
@@ -1621,6 +1626,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
     if (text !== null && !matches(node, text)) return false;
     if (input.kind != null && nodeVm(node).kind !== input.kind) return false;
     if (tags.some((tag) => !carries(node, tag))) return false;
+    if (excludedTags.some((tag) => carries(node, tag))) return false;
     if ((input.priorities ?? []).length > 0 && !input.priorities?.includes(band(node))) {
       return false;
     }

@@ -306,6 +306,11 @@ pub struct Find {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "tag"))]
     pub tags: Vec<String>,
+    /// Only nodes that carry none of these tags, nor a tag below them. One
+    /// `--exclude-tag` per tag.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "exclude-tag"))]
+    pub excluded_tags: Vec<String>,
     /// Only nodes in one of these priority bands. One `--priority` per band.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "priority"))]
@@ -383,6 +388,11 @@ pub struct Search {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "tag"))]
     pub tags: Vec<String>,
+    /// Exclude nodes that carry any of these tags, or a tag below them. One
+    /// `--exclude-tag` per tag.
+    #[serde(default)]
+    #[schemars(extend("x-cli-flag" = "exclude-tag"))]
+    pub excluded_tags: Vec<String>,
     /// Only nodes in one of these priority bands. One `--priority` per band.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "priority"))]

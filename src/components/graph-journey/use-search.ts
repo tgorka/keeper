@@ -217,8 +217,18 @@ export interface SearchState extends Search {
 /** `question` as it is asked: a query has no words, kinds or tags of the bar's to be narrowed by. */
 export function askable(question: SearchQuestion): SearchQuestion {
   const text = question.text.trim();
-  if (question.how !== "cypher") return { ...question, text };
-  return { ...question, text, kind: null, priorities: [], tags: [], properties: [] };
+  if (question.how !== "cypher") {
+    return { ...question, text, excludedTags: question.excludedTags ?? [] };
+  }
+  return {
+    ...question,
+    text,
+    kind: null,
+    priorities: [],
+    tags: [],
+    excludedTags: [],
+    properties: [],
+  };
 }
 
 /** Whether a filter set on the bar narrows `question`. */
@@ -229,6 +239,7 @@ export function narrowedBy(question: SearchQuestion): boolean {
     question.kind !== null ||
     question.priorities.length > 0 ||
     question.tags.length > 0 ||
+    (question.excludedTags?.length ?? 0) > 0 ||
     question.properties.length > 0
   );
 }
@@ -298,6 +309,7 @@ async function askWords(
       kind: question.kind,
       priorities: question.priorities,
       tags: question.tags,
+      excludedTags: question.excludedTags ?? [],
       properties: question.properties,
       limit: SEARCH_PAGE,
       after,

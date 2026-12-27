@@ -164,7 +164,7 @@ import {
   useKeptSearches,
 } from "./places/kept-search";
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
-import { type Located, linksOf } from "./places/links";
+import { linksOf } from "./places/links";
 import { askingFirst, PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import { PinnedLine } from "./places/pinned-line";
 import { flagOf, type Here, pinKey } from "./places/pins";
@@ -2685,10 +2685,15 @@ export default function RiverView({
    * Navigate to a node of the map once any open file has approved leaving. A drive that is hidden comes
    * back with it, also where the stone stood on already is the one it lies on.
    */
-  const navigateToNode = ({ hit, drive }: Located, through: string | null = null) => {
+  const navigateToNode = (
+    { hit, drive }: { hit: FinderHit; drive?: DomainVm },
+    through: string | null = null,
+  ) => {
     const liveFrame = frameRef.current;
     if (liveFrame === null) return;
-    if (shownHiddenRef.current.includes(driveKey(drive))) river.toggleDrive(drive);
+    if (drive !== undefined && shownHiddenRef.current.includes(driveKey(drive))) {
+      river.toggleDrive(drive);
+    }
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
     const there = isStone(atlasRef.current, liveFrame.focus, to);
@@ -4952,7 +4957,7 @@ export default function RiverView({
                       connections: { offset: 0 },
                     });
                   }}
-                  onVisit={goNode}
+                  onVisit={(hit) => goNode({ hit })}
                   onPosition={(connections) =>
                     selection && setSelection({ ...selection, connections })
                   }
