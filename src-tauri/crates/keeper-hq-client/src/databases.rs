@@ -301,12 +301,27 @@ pub fn domains_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("domains.json")
 }
 
+/// The view kept for `server`, distinguishing absent (`Ok(default)`) from
+/// unreadable or corrupt JSON (`Err`) so security-critical paths fail closed
+/// instead of silently discarding fallback departure markers.
+pub fn load_domains_strict(
+    data_dir: &Path,
+    server: &ServerUrl,
+) -> std::io::Result<keeper_accounts::DomainsVm> {
+    let path = domains_file(data_dir, server);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(keeper_accounts::DomainsVm::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The view kept for `server`; nothing kept (or unreadable) is an empty one.
 pub fn load_domains(data_dir: &Path, server: &ServerUrl) -> keeper_accounts::DomainsVm {
-    std::fs::read(domains_file(data_dir, server))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    load_domains_strict(data_dir, server).unwrap_or_default()
 }
 
 pub fn save_domains(

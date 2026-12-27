@@ -2166,5 +2166,181 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "Ana's fallback-only stale doc must NEVER publish after unknown-prev-actor switch (INV-2)"
         );
         hq2.shutdown().await;
+
+        // 27. Round-15 Blocker #1 (ambiguous `prev_actor == None` with BOTH
+        //     Ana AND Bob holding files in `crew/`): `pair_redeem` as Bob
+        //     MUST refuse without deleting Bob's legitimate waiting doc,
+        //     without erasing Ana's fallback `domains.left`, and without
+        //     installing Bob's credential!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let stale_staged =
+            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json.new");
+        std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("ana departs crew with fallback-only domains.left");
+        hq.shutdown().await;
+        std::fs::remove_dir(&stale_staged).expect("unblock waiting-stale.json.new");
+        // Seed Bob's legitimate waiting doc beside Ana's held files AND wipe keychain!
+        let bob_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "bob");
+        std::fs::create_dir_all(&bob_waiting).expect("mkdir bob waiting");
+        let bob_card = bob_waiting.join("drive-card.toml.json");
+        std::fs::write(
+            &bob_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":0}"#,
+        )
+        .expect("seed bob waiting doc");
+        world
+            .platform
+            .keychain_delete(&keychain_key(&address))
+            .expect("wipe keychain");
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&hers())
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery.clone());
+        let hq2 = device(&world, &server, None).await;
+        server.online.store(true, Ordering::SeqCst);
+        assert!(
+            hq2.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "ambiguous prev_actor == None with multiple held actors must refuse cleanly"
+        );
+        assert!(
+            bob_card.exists(),
+            "ambiguous ownership MUST preserve Bob's legitimate offline waiting doc"
+        );
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "ambiguous ownership MUST preserve fallback domains.left marker"
+        );
+        assert!(
+            world
+                .platform
+                .keychain_get(&keychain_key(&address))
+                .expect("keychain ok")
+                .is_none(),
+            "refused ambiguous pairing must not install Bob's credential"
+        );
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        hq2.shutdown().await;
+
+        // 28. Round-15 Blocker #2 (corrupt/unreadable `domains.json` fails
+        //     closed on BOTH `reopen()` and real `pair_redeem`, without
+        //     overwriting the corrupt file):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        std::fs::create_dir_all(domains_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq = device(&world, &server, None).await;
+        assert!(
+            hq.status().borrow().databases.is_empty(),
+            "reopen() must fail closed and open zero held replicas when domains.json is corrupt"
+        );
+        assert_eq!(
+            std::fs::read(&domains_path).expect("still on disk"),
+            b"{corrupt domains",
+            "publish() must never overwrite corrupt domains.json with an empty fallback"
+        );
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&hers())
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery);
+        server.online.store(true, Ordering::SeqCst);
+        assert!(
+            hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "pair_redeem must fail closed when domains.json is corrupt"
+        );
+        assert_eq!(
+            std::fs::read(&domains_path).expect("still intact"),
+            b"{corrupt domains",
+            "failed pair_redeem must not erase corrupt domains.json"
+        );
+        hq.shutdown().await;
+
+        // 29. Round-15 Blocker #3 (`keychain_set` failure during actor switch
+        //     through real `pair_redeem` rolls back `domains.json`,
+        //     `inner.domains`, and `inner.generation` so Ana stays
+        //     operationally intact!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("ana departs crew");
+        let ana_gen = generation(&hq);
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&hers())
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery);
+        world
+            .platform
+            .fail_keychain_set
+            .store(true, Ordering::SeqCst);
+        assert!(
+            hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "pair_redeem must return Err when keychain_set fails"
+        );
+        world
+            .platform
+            .fail_keychain_set
+            .store(false, Ordering::SeqCst);
+        assert_eq!(
+            generation(&hq),
+            ana_gen,
+            "failed keychain_set must roll back Ana's generation"
+        );
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "failed keychain_set must roll back Ana's in-memory domains view"
+        );
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "failed keychain_set must restore Ana's domains.json on disk"
+        );
+        // Verify Ana's restored generation still accepts discovery updates!
+        hq.apply_discovery(ana_gen, Ok(described(&without_crew)))
+            .await
+            .expect("Ana's session remains operationally healthy after rollback");
+        assert!(linked(&hq, "own"), "Ana's own domain remains linked");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        hq.shutdown().await;
     }
 }

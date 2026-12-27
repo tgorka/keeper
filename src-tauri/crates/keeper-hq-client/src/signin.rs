@@ -1017,21 +1017,11 @@ impl Hq {
             host: known_host(sent_host),
             enrolled_host,
         };
-        let prev_actor = self.read_pairing(server)?.map(|p| p.actor_id);
         let mut authorization = Authorization::listed(
             enrolled.discovery.databases.clone(),
             &enrolled.discovery.entries,
         );
-        self.drain_rejoining_before_auth_save(
-            &data_dir,
-            server,
-            &record.actor_id,
-            prev_actor.as_deref(),
-            &mut authorization,
-        )?;
-        let stored = serde_json::to_string(&record).map_err(json_sentence)?;
-        self.platform.keychain_set(&key, &stored)?;
-        authorization.save(&data_dir, server)?;
+        self.commit_pairing_and_auth(&data_dir, server, &record, &mut authorization)?;
         tracing::info!(
             adopted = enrolled.adopted,
             databases = enrolled.discovery.databases.len(),

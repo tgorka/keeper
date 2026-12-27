@@ -1135,7 +1135,7 @@ impl Hq {
         }
         let (authorization, domains, waiting_stale) = match (&holding, &pairing) {
             (Some(holding), Some(_)) => {
-                let stale = match databases::WaitingStale::load(&data_dir, holding) {
+                let mut stale = match databases::WaitingStale::load(&data_dir, holding) {
                     Ok(ws) => WaitingStaleState::Loaded(ws),
                     Err(error) => {
                         tracing::warn!(
@@ -1145,11 +1145,18 @@ impl Hq {
                         WaitingStaleState::Unreadable(std::collections::BTreeSet::new())
                     }
                 };
-                (
-                    Authorization::load(&data_dir, holding),
-                    databases::load_domains(&data_dir, holding),
-                    stale,
-                )
+                let domains = match databases::load_domains_strict(&data_dir, holding) {
+                    Ok(domains) => domains,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "domains.json could not be read; failing closed on held replicas"
+                        );
+                        stale = WaitingStaleState::Unreadable(std::collections::BTreeSet::new());
+                        DomainsVm::default()
+                    }
+                };
+                (Authorization::load(&data_dir, holding), domains, stale)
             }
             _ => (
                 Authorization::default(),
@@ -1495,14 +1502,23 @@ impl Hq {
             let mut found_set: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut recovered_pending_stale = false;
-            // If `waiting-stale.json` was previously unreadable, re-check it
-            // now so recovery does not require a restart, merging any
-            // departures observed while unreadable before opening anything.
+            // If `waiting-stale.json` or `domains.json` was previously
+            // unreadable, re-check BOTH now so recovery does not require a
+            // restart, merging any departures observed while unreadable and
+            // restoring any `kept` entries from `domains.json` before opening.
             if let WaitingStaleState::Unreadable(ref pending) = inner.waiting_stale {
-                if let Ok(mut ws) = databases::WaitingStale::load(&data_dir, &server) {
+                if let (Ok(mut ws), Ok(disk_domains)) = (
+                    databases::WaitingStale::load(&data_dir, &server),
+                    databases::load_domains_strict(&data_dir, &server),
+                ) {
                     for entry in pending {
                         if ws.mark(&entry.database, &entry.actor_id) {
                             recovered_pending_stale = true;
+                        }
+                    }
+                    for left in disk_domains.left {
+                        if left.kept && !inner.domains.left.iter().any(|l| l.name == left.name) {
+                            inner.domains.left.insert(0, left);
                         }
                     }
                     inner.waiting_stale = WaitingStaleState::Loaded(ws);
@@ -2587,7 +2603,7 @@ impl Hq {
         expected_generation: Option<u64>,
     ) -> std::io::Result<bool> {
         let mut kept = lock(&self.domains_kept);
-        let view = {
+        let (view, unreadable) = {
             let inner = lock(&self.inner);
             if expected_generation.is_some_and(|gen| inner.generation != gen) {
                 return Ok(false);
@@ -2595,8 +2611,16 @@ impl Hq {
             if inner.server.as_ref() != Some(server) || inner.pairing.is_none() {
                 return Ok(false);
             }
-            inner.domains.clone()
+            (
+                inner.domains.clone(),
+                matches!(inner.waiting_stale, WaitingStaleState::Unreadable(_)),
+            )
         };
+        if unreadable && databases::load_domains_strict(data_dir, server).is_err() {
+            // Never overwrite a corrupt/unreadable `domains.json` with an empty
+            // fallback view.
+            return Ok(false);
+        }
         if kept.as_ref() == Some(&view) {
             return Ok(true);
         }
@@ -2722,22 +2746,11 @@ impl Hq {
             host: known_host(&host),
             enrolled_host: known_host(&host),
         };
-        let prev_actor = self.read_pairing(&server)?.map(|p| p.actor_id);
         let mut authorization = Authorization::listed(
             redeemed.discovery.databases.clone(),
             &redeemed.discovery.entries,
         );
-        self.drain_rejoining_before_auth_save(
-            &data_dir,
-            &server,
-            &record.actor_id,
-            prev_actor.as_deref(),
-            &mut authorization,
-        )?;
-        let stored = serde_json::to_string(&record).map_err(sentence)?;
-        self.platform
-            .keychain_set(&keychain_key(&server), &stored)?;
-        authorization.save(&data_dir, &server)?;
+        self.commit_pairing_and_auth(&data_dir, &server, &record, &mut authorization)?;
         keeper_core::registry::set_agents_server_url(&data_dir, Some(&server))?;
         {
             let mut inner = lock(&self.inner);
@@ -3096,17 +3109,76 @@ impl Hq {
             .any(|db| db.name == database && Arc::ptr_eq(&db.replica, replica))
     }
 
+    /// Atomic transition shared by `redeem` and `signin::keep_enrolled`
+    /// (called with `self.lifecycle` held): validates previous pairing without
+    /// swallowing keychain errors, drains/migrates stale waiting markers and
+    /// fences actor-switch `domains.json` resets, then writes the keychain
+    /// credential and `authorization.json`. If either `keychain_set` or
+    /// `authorization.save` fails after an actor-switch reset, rolls back both
+    /// `domains.json` and the previous actor's live `inner.domains` /
+    /// `inner.generation` (and keychain on `authorization.save` failure) so the
+    /// previous pairing stays operationally intact.
+    pub(crate) fn commit_pairing_and_auth(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        record: &Pairing,
+        authorization: &mut Authorization,
+    ) -> Result<(), HqError> {
+        let key = keychain_key(server);
+        let prev_raw = self.platform.keychain_get(&key)?;
+        let prev_actor = match &prev_raw {
+            Some(stored) => Some(
+                serde_json::from_str::<Pairing>(stored)
+                    .map_err(sentence)?
+                    .actor_id,
+            ),
+            None => None,
+        };
+        let reset = self.drain_rejoining_before_auth_save(
+            data_dir,
+            server,
+            &record.actor_id,
+            prev_actor.as_deref(),
+            authorization,
+        )?;
+        let stored = serde_json::to_string(record).map_err(sentence)?;
+        if let Err(error) = self.platform.keychain_set(&key, &stored) {
+            if let Some(reset) = reset {
+                reset.rollback(self, data_dir, server);
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = authorization.save(data_dir, server) {
+            match &prev_raw {
+                Some(raw) => {
+                    let _ = self.platform.keychain_set(&key, raw);
+                }
+                None => {
+                    let _ = self.platform.keychain_delete(&key);
+                }
+            }
+            if let Some(reset) = reset {
+                reset.rollback(self, data_dir, server);
+            }
+            return Err(error.into());
+        }
+        if let Some(reset) = reset {
+            reset.commit(self, server);
+        }
+        Ok(())
+    }
+
     /// INV-2 guard shared by re-pairing (`pair_with_code`) and re-enrollment
     /// (`signin::enroll`): runs BEFORE installing the new credential or
-    /// overwriting `authorization.json`, so any migration or reset failure
-    /// leaves the previous actor's pairing intact and recoverable. Drains stale
-    /// `settings_waiting` files for `(database, actor_id)` in `waiting-stale.json`
-    /// (plus `domains.left` when `prev_actor == Some(actor_id)`). On actor
-    /// switch (or unknown `prev_actor == None` with kept fallback markers),
-    /// migrates kept `domains.left` markers into `waiting-stale.json`, fences
-    /// previous-generation publishers (`no_answer`/`publish`) by bumping
-    /// `inner.generation` and resetting `inner.domains` under `domains_kept`,
-    /// and resets `domains.json` atomically before returning `Ok(())`.
+    /// overwriting `authorization.json`. Fails closed on corrupt/unreadable
+    /// `waiting-stale.json` or `domains.json`, and refuses ambiguous
+    /// `prev_actor == None` kept fallback markers (`held_actors.len() != 1`)
+    /// without deleting any actor's legitimate waiting documents or erasing
+    /// `domains.json`. On actor switch, fences previous-generation publishers
+    /// (`no_answer`/`publish`) and returns a rollback token so post-reset
+    /// `keychain_set`/`authorization.save` failures restore the previous actor
+    /// completely.
     pub(crate) fn drain_rejoining_before_auth_save(
         &self,
         data_dir: &std::path::Path,
@@ -3114,7 +3186,7 @@ impl Hq {
         actor_id: &str,
         prev_actor: Option<&str>,
         authorization: &mut Authorization,
-    ) -> Result<(), HqError> {
+    ) -> Result<Option<ActorSwitchReset>, HqError> {
         let disk_stale = match databases::WaitingStale::load(data_dir, server) {
             Ok(ws) => ws,
             Err(error) => {
@@ -3128,7 +3200,7 @@ impl Hq {
                     )));
                 }
                 authorization.open.clear();
-                return Ok(());
+                return Ok(None);
             }
         };
         let (same_server, mem_state) = {
@@ -3149,7 +3221,7 @@ impl Hq {
                     ));
                 }
                 authorization.open.clear();
-                return Ok(());
+                return Ok(None);
             }
             Some(WaitingStaleState::Loaded(mem_ws)) => {
                 for entry in mem_ws.entries {
@@ -3158,7 +3230,12 @@ impl Hq {
             }
             None => {}
         }
-        let mut prev_domains = databases::load_domains(data_dir, server);
+        let mut prev_domains =
+            databases::load_domains_strict(data_dir, server).map_err(|error| {
+                HqError::Sentence(format!(
+                    "keeper could not read saved domain state before pairing: {error}"
+                ))
+            })?;
         let same_actor = prev_actor == Some(actor_id);
         if !same_actor {
             for left in &prev_domains.left {
@@ -3171,17 +3248,24 @@ impl Hq {
                     merged.mark(&left.name, other_actor);
                 } else {
                     // Unknown previous actor (e.g., keychain cleared externally):
-                    // preserve fallback markers for every actor holding a replica
-                    // or waiting directory for this domain on disk, failing closed
-                    // on read errors rather than erasing `domains.json`.
+                    // migrate ONLY when on-disk ownership is unambiguous
+                    // (exactly one actor holds files for this domain). If
+                    // multiple actors (or none) exist on disk, ownership is
+                    // ambiguous: fail closed without deleting any actor's
+                    // waiting documents or erasing `domains.json`.
                     let actors = databases::held_actors(data_dir, server, &left.name)
                         .map_err(|error| {
                             HqError::Sentence(format!(
                                 "keeper could not inspect held copies before switching accounts: {error}"
                             ))
                         })?;
-                    for held_actor in actors {
-                        merged.mark(&left.name, &held_actor);
+                    if actors.len() == 1 {
+                        merged.mark(&left.name, &actors[0]);
+                    } else {
+                        return Err(HqError::Sentence(format!(
+                            "keeper could not determine which account owns kept departed drive `{}` before pairing; resolve or forget this server first.",
+                            left.name
+                        )));
                     }
                 }
             }
@@ -3241,11 +3325,13 @@ impl Hq {
                 }
             }
         }
+        let mut reset_guard = None;
         if !same_actor && (!prev_domains.left.is_empty() || !prev_domains.domains.is_empty()) {
             // Switching actors on the same server: require both migrated
             // `waiting-stale.json` AND fenced `domains.json` reset to succeed
-            // BEFORE installing the new credential, rolling back on failure so
-            // the previous actor stays intact and retryable.
+            // BEFORE installing the new credential. Keep the pre-reset snapshot
+            // so a subsequent `keychain_set` or `authorization.save` failure
+            // restores the previous actor completely.
             if !stale_persisted {
                 return Err(HqError::Sentence(
                     "keeper could not save departure cleanup state before switching accounts."
@@ -3254,7 +3340,7 @@ impl Hq {
             }
             let mut kept_guard = lock(&self.domains_kept);
             let reset = DomainsVm::default();
-            let rollback = if same_server {
+            let prev_mem_and_gen = if same_server {
                 let mut inner = lock(&self.inner);
                 if inner.server.as_ref() == Some(server) {
                     let prev_mem = std::mem::replace(&mut inner.domains, reset.clone());
@@ -3268,7 +3354,7 @@ impl Hq {
                 None
             };
             if let Err(error) = databases::save_domains(data_dir, server, &reset) {
-                if let Some((prev_mem, prev_gen)) = rollback {
+                if let Some((prev_mem, prev_gen)) = prev_mem_and_gen {
                     let mut inner = lock(&self.inner);
                     if inner.server.as_ref() == Some(server) {
                         inner.domains = prev_mem;
@@ -3281,13 +3367,12 @@ impl Hq {
             }
             if same_server {
                 *kept_guard = Some(reset);
-                let mut inner = lock(&self.inner);
-                if inner.server.as_ref() == Some(server) {
-                    if let Some((_, abort)) = inner.discovery_wait.take() {
-                        abort.abort();
-                    }
-                }
             }
+            reset_guard = Some(ActorSwitchReset {
+                prev_disk_domains: prev_domains,
+                prev_mem_and_gen,
+                same_server,
+            });
         } else if same_actor && !cleared.is_empty() {
             let had_left = prev_domains
                 .left
@@ -3317,7 +3402,49 @@ impl Hq {
         if !deferred.is_empty() {
             authorization.open.retain(|open| !deferred.contains(open));
         }
-        Ok(())
+        Ok(reset_guard)
+    }
+}
+
+/// Rollback/commit handle for a fenced actor-switch `domains.json` reset so
+/// failures in subsequent `keychain_set` or `authorization.save` leave the
+/// previous actor's live state, generation, and `domains.json` intact.
+pub(crate) struct ActorSwitchReset {
+    prev_disk_domains: DomainsVm,
+    prev_mem_and_gen: Option<(DomainsVm, u64)>,
+    same_server: bool,
+}
+
+impl ActorSwitchReset {
+    fn commit(self, hq: &Hq, server: &ServerUrl) {
+        if self.same_server {
+            let mut inner = lock(&hq.inner);
+            if inner.server.as_ref() == Some(server) {
+                if let Some((_, abort)) = inner.discovery_wait.take() {
+                    abort.abort();
+                }
+            }
+        }
+    }
+
+    fn rollback(self, hq: &Hq, data_dir: &std::path::Path, server: &ServerUrl) {
+        let mut kept_guard = lock(&hq.domains_kept);
+        let restored_disk =
+            databases::save_domains(data_dir, server, &self.prev_disk_domains).is_ok();
+        if let Some((prev_mem, prev_gen)) = self.prev_mem_and_gen {
+            let mut inner = lock(&hq.inner);
+            if inner.server.as_ref() == Some(server) {
+                inner.domains = prev_mem;
+                inner.generation = prev_gen;
+                if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
+                    let wait = hq.rediscovery();
+                    hq.schedule_discovery(&mut inner, wait);
+                }
+            }
+        }
+        if self.same_server {
+            *kept_guard = restored_disk.then_some(self.prev_disk_domains);
+        }
     }
 }
 
