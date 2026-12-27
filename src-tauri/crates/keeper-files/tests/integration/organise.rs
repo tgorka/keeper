@@ -526,7 +526,8 @@ fn a_waiting_put_that_spells_the_name_another_way_keeps_its_copy() {
     write(&inbox, "Z\u{f3}\u{142}.txt", b"same");
     let said = inbox.join("Z\u{f3}\u{142}.txt").display().to_string();
     world.store.set_reachable(false);
-    assert_eq!(upload(&dev, &picked, &[said.clone()]).waiting, 1);
+    let run = upload(&dev, &picked, std::slice::from_ref(&said));
+    assert_eq!(run.waiting, 1);
     world.store.set_reachable(true);
     fs::rename(said, inbox.join("Zo\u{301}\u{142}.txt")).expect("rename");
     assert_eq!(settled(&dev, &picked, &[]), ["Zo\u{301}\u{142}.txt"]);
