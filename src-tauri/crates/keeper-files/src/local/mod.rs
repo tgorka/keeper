@@ -3086,7 +3086,11 @@ impl Files {
         let mode_sentence = (read_setting(row.release_setting.as_deref())
             == ReleaseGate::Unreadable)
             .then(|| Declined::Unreadable.sentence().to_owned());
-        let (materialized, materialized_bytes, pinned) = self.local.drive_card_stats(drive)?;
+        let (materialized, materialized_bytes, pinned) = if self.lesser {
+            self.visible_drive_card_stats(drive)?
+        } else {
+            self.local.drive_card_stats(drive)?
+        };
         let error = self
             .local
             .left()?
@@ -3105,6 +3109,268 @@ impl Files {
             write_back: None,
             held: self.held_files(drive)?,
         })
+    }
+
+    /// Compute `(materialized, materialized_bytes, pinned)` strictly over entries
+    /// visible through this restricted view, failing closed on hidden, unknown,
+    /// unreadable, symlinked, or locally tagged private files.
+    fn visible_drive_card_stats(&self, drive: &str) -> Result<(u32, u64, u32), FilesError> {
+        let mut mat_count: u32 = 0;
+        let mut mat_bytes: u64 = 0;
+        let mut visible_mat_ids = HashSet::new();
+        let mut all_mat_complete = HashSet::new();
+        for row in self.local.rows(drive)? {
+            if row.fetch_tmp.is_some() {
+                continue;
+            }
+            all_mat_complete.insert(row.entry_id.clone());
+            let Some(entry) = self.entry(&row.entry_id)? else {
+                continue;
+            };
+            if !self.source.replica.lets_out(&serde_json::json!({
+                "drive": drive,
+                "entry_id": row.entry_id,
+                "content_id": row.content_id,
+            })) {
+                continue;
+            }
+            let Ok((entry_drive, path)) = self.path_of(&entry) else {
+                continue;
+            };
+            if entry_drive != drive
+                || !self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+            {
+                continue;
+            }
+            let size = row.size_bytes.unwrap_or(0);
+            if keeper_private::can_hold_a_tag(&entry.name)
+                && !self.local_disk_is_open(drive, &path, size)?
+            {
+                continue;
+            }
+            mat_count = mat_count.saturating_add(1);
+            mat_bytes = mat_bytes.saturating_add(size);
+            visible_mat_ids.insert(row.entry_id);
+        }
+
+        let mut pin_count: u32 = 0;
+        for entry_id in self.local.pins(drive)? {
+            if all_mat_complete.contains(&entry_id) {
+                if visible_mat_ids.contains(&entry_id) {
+                    pin_count = pin_count.saturating_add(1);
+                }
+                continue;
+            }
+            let Some(entry) = self.entry(&entry_id)? else {
+                continue;
+            };
+            let Ok((entry_drive, path)) = self.path_of(&entry) else {
+                continue;
+            };
+            if entry_drive != drive
+                || !self.source.replica.lets_out(&serde_json::json!({
+                    "drive": drive,
+                    "entry_id": entry_id,
+                    "path": path,
+                    "content_id": entry.content_id,
+                }))
+            {
+                continue;
+            }
+            if entry.kind == Kind::File
+                && keeper_private::can_hold_a_tag(&entry.name)
+                && !self.local_disk_if_present_is_open(drive, &path)?
+            {
+                continue;
+            }
+            pin_count = pin_count.saturating_add(1);
+        }
+        Ok((mat_count, mat_bytes, pin_count))
+    }
+
+    /// Filter a [`RoundReport`] to only entries, paths, and refusals visible
+    /// through this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
+    pub fn filter_round_report(&self, report: RoundReport) -> Result<RoundReport, FilesError> {
+        if !self.lesser {
+            return Ok(report);
+        }
+        let mut pins = Vec::with_capacity(report.pins.len());
+        for pinned in report.pins {
+            if let Some(filtered) = self.filter_pinned(pinned)? {
+                pins.push(filtered);
+            }
+        }
+        let mut edge = Vec::with_capacity(report.edge.len());
+        for rel in report.edge {
+            edge.push(self.filter_drive_release(rel)?);
+        }
+        let mut scheduled = Vec::with_capacity(report.scheduled.len());
+        for rel in report.scheduled {
+            scheduled.push(self.filter_drive_release(rel)?);
+        }
+        Ok(RoundReport {
+            pins,
+            edge,
+            scheduled,
+        })
+    }
+
+    /// Filter a [`Pinned`] report to only items visible through this view;
+    /// returns `Ok(None)` when the pinned entry itself is hidden.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
+    pub fn filter_pinned(&self, mut pinned: Pinned) -> Result<Option<Pinned>, FilesError> {
+        if !self.lesser {
+            return Ok(Some(pinned));
+        }
+        let drive = pinned.entry.entry.drive.clone();
+        if !self.source.replica.lets_out(&serde_json::json!({
+            "drive": drive,
+            "entry_id": pinned.entry.entry.id,
+            "path": pinned.entry.path,
+            "content_id": pinned.entry.entry.content_id,
+        })) {
+            return Ok(None);
+        }
+        if pinned.entry.entry.kind == Kind::File
+            && !self.local_disk_if_present_is_open(&drive, &pinned.entry.path)?
+        {
+            return Ok(None);
+        }
+        let mut arrived = Vec::with_capacity(pinned.arrived.len());
+        for path in pinned.arrived {
+            if self.round_path_visible(&drive, &path, true)? {
+                arrived.push(path);
+            }
+        }
+        let mut failed = Vec::with_capacity(pinned.failed.len());
+        for (path, reason) in pinned.failed {
+            if self.round_path_visible(&drive, &path, false)?
+                && self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "sentence": reason }))
+            {
+                failed.push((path, reason));
+            }
+        }
+        let mut left_out = Vec::with_capacity(pinned.left_out.len());
+        for path in pinned.left_out {
+            if self.round_path_visible(&drive, &path, false)? {
+                left_out.push(path);
+            }
+        }
+        let mut refused = Vec::with_capacity(pinned.refused.len());
+        for item in pinned.refused {
+            if self.local_refusal_is_visible(&drive, &item)? {
+                refused.push(item);
+            }
+        }
+        pinned.arrived = arrived;
+        pinned.failed = failed;
+        pinned.left_out = left_out;
+        pinned.refused = refused;
+        Ok(Some(pinned))
+    }
+
+    /// Filter a [`DriveRelease`] report to only paths and refusals visible
+    /// through this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] when local folder bindings cannot be read.
+    pub fn filter_drive_release(
+        &self,
+        mut release: DriveRelease,
+    ) -> Result<DriveRelease, FilesError> {
+        if !self.lesser {
+            return Ok(release);
+        }
+        let drive = release.drive.clone();
+        let mut released = Vec::with_capacity(release.released.len());
+        for path in release.released {
+            if self.round_path_visible(&drive, &path, false)? {
+                released.push(path);
+            }
+        }
+        let mut refused = Vec::with_capacity(release.refused.len());
+        for item in release.refused {
+            if self.local_refusal_is_visible(&drive, &item)? {
+                refused.push(item);
+            }
+        }
+        if let Some(sentence) = &release.sentence {
+            if !self
+                .source
+                .replica
+                .lets_out(&serde_json::json!({ "sentence": sentence }))
+            {
+                release.sentence = None;
+            }
+        }
+        release.released = released;
+        release.refused = refused;
+        Ok(release)
+    }
+
+    fn round_path_visible(
+        &self,
+        drive: &str,
+        path: &str,
+        require_disk: bool,
+    ) -> Result<bool, FilesError> {
+        if !self
+            .source
+            .replica
+            .lets_out(&serde_json::json!({ "drive": drive, "path": path }))
+        {
+            return Ok(false);
+        }
+        if require_disk {
+            self.local_disk_is_open(drive, path, 0)
+        } else {
+            self.local_disk_if_present_is_open(drive, path)
+        }
+    }
+
+    fn local_refusal_is_visible(
+        &self,
+        drive: &str,
+        refusal: &LocalRefusal,
+    ) -> Result<bool, FilesError> {
+        let Ok(value) = serde_json::to_value(refusal) else {
+            return Ok(false);
+        };
+        if !self.source.replica.lets_out(&value) {
+            return Ok(false);
+        }
+        let path = match refusal {
+            LocalRefusal::AlreadyVirtual { path }
+            | LocalRefusal::Modified { path }
+            | LocalRefusal::ToCheck { path }
+            | LocalRefusal::Pinned { path, .. }
+            | LocalRefusal::UnprovenOnRemote { path }
+            | LocalRefusal::Open { path }
+            | LocalRefusal::OpenUnknown { path }
+            | LocalRefusal::NoSpace { path, .. }
+            | LocalRefusal::OverBudget { path, .. } => Some(path.as_str()),
+            LocalRefusal::Looking { .. }
+            | LocalRefusal::NoFolder { .. }
+            | LocalRefusal::Left { .. } => None,
+        };
+        match path {
+            Some(path) => self.round_path_visible(drive, path, false),
+            None => Ok(true),
+        }
     }
 
     /// Total bytes of fetched, not-pinned files this device currently holds for

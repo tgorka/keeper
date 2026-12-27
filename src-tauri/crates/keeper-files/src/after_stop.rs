@@ -1981,10 +1981,11 @@ impl Files {
         self.source.replica.lets_out(&Value::Object(place))
     }
 
-    /// Whether a held local file on disk is open under the shared tag rule.
-    /// Non-taggable filenames are open; taggable files are read through the
-    /// bound directory handle without following links and judged fail-closed.
-    fn local_disk_is_open(
+    /// Whether a held or materialized local file on disk is open under the
+    /// shared tag rule. Non-taggable filenames are open; taggable files are
+    /// read through the bound directory handle without following links and
+    /// judged fail-closed on any missing file, symlink, or read error.
+    pub(crate) fn local_disk_is_open(
         &self,
         drive: &str,
         path: &str,
@@ -2005,7 +2006,7 @@ impl Files {
             return Ok(false);
         };
         let Ok(Some((dir, _, sample))) = sample_at(&bound.dir, path) else {
-            return Ok(size_hint == 0);
+            return Ok(false);
         };
         if sample.size > max_bytes {
             return Ok(false);
@@ -2016,30 +2017,122 @@ impl Files {
         Ok(keeper_private::judge_bytes(name, &bytes))
     }
 
+    /// Whether a file at `path` inside `drive`'s bound folder is open when
+    /// present on disk. Returns `Ok(true)` only when no entry exists at `path`
+    /// (caller must still check manifest visibility) or when the regular file
+    /// reads cleanly and passes [`keeper_private::judge_bytes`]; fails closed
+    /// on any symlink, non-regular entry, unbound folder, or read error.
+    pub(crate) fn local_disk_if_present_is_open(
+        &self,
+        drive: &str,
+        path: &str,
+    ) -> Result<bool, FilesError> {
+        let name = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
+        if !keeper_private::can_hold_a_tag(name) {
+            return Ok(true);
+        }
+        let Some(folder) = self.local.folder_binding(drive)?.folder else {
+            return Ok(true);
+        };
+        let Ok(bound) = self.bound_folder(drive, &folder)? else {
+            return Ok(false);
+        };
+        let (parents, leaf_name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = match bound
+            .dir
+            .descend(parents.split('/').filter(|part| !part.is_empty()), false)
+        {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        let target_path = dir.path().join(leaf_name);
+        match std::fs::symlink_metadata(&target_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(_) => Ok(false),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Ok(false),
+            Ok(meta) => {
+                let max_bytes = keeper_private::max_bytes_for(name);
+                if meta.len() > max_bytes {
+                    return Ok(false);
+                }
+                let Ok(bytes) = dir.read_small(OsStr::new(leaf_name), max_bytes.saturating_add(1))
+                else {
+                    return Ok(false);
+                };
+                Ok(keeper_private::judge_bytes(name, &bytes))
+            }
+        }
+    }
+
+    /// Read bounded bytes of a regular file at `rel` inside `drive`'s bound
+    /// folder without following links, verifying optional `(dev, inode)` when
+    /// provided.
+    pub(crate) fn local_disk_bytes_in_drive(
+        &self,
+        drive: &str,
+        rel: &str,
+        max_bytes: u64,
+        expected_source: Option<crate::queue::SourceIdentity>,
+    ) -> Option<Vec<u8>> {
+        let folder = self.local.folder_binding(drive).ok()?.folder?;
+        let bound = self.bound_folder(drive, &folder).ok()?.ok()?;
+        let (dir, dev, sample) = sample_at(&bound.dir, rel).ok()??;
+        if let Some(exp) = expected_source {
+            if (exp.dev != 0 && dev != 0 && dev != exp.dev)
+                || (exp.inode != 0 && sample.inode != exp.inode)
+            {
+                return None;
+            }
+        }
+        if sample.size > max_bytes {
+            return None;
+        }
+        let bytes = dir
+            .read_small(leaf(rel), max_bytes.saturating_add(1))
+            .ok()?;
+        if u64::try_from(bytes.len()).ok()? > max_bytes {
+            return None;
+        }
+        Some(bytes)
+    }
+
     /// Whether a held entry may be shown or chosen through a restricted view.
     fn hold_is_visible(&self, hold: &Hold) -> Result<bool, FilesError> {
         if !self.lesser {
             return Ok(true);
         }
-        // `HeldWhy::Unread` stores `ctime_ns` in `content_id`, not a content digest.
-        let include_content = hold.why != HeldWhy::Unread;
-        if !self.seen_is_visible(&hold.file, include_content) {
+        if hold.why == HeldWhy::Unread {
+            return Ok(false);
+        }
+        if !self.seen_is_visible(&hold.file, true) {
             return Ok(false);
         }
         match hold.why {
-            HeldWhy::Differs | HeldWhy::Stray | HeldWhy::Loose | HeldWhy::Copy => {
+            HeldWhy::Differs | HeldWhy::Stray | HeldWhy::Loose => {
                 self.local_disk_is_open(&hold.file.drive, &hold.file.path, hold.file.size)
             }
-            HeldWhy::Unread => {
-                let name = hold
-                    .file
-                    .path
-                    .rsplit_once('/')
-                    .map_or(hold.file.path.as_str(), |(_, leaf)| leaf);
-                Ok(!hold.file.entry_id.is_empty() && !keeper_private::can_hold_a_tag(name))
+            HeldWhy::Copy => {
+                if !self.lies_there(hold)? {
+                    return Ok(false);
+                }
+                self.local_disk_is_open(&hold.file.drive, &hold.file.path, hold.file.size)
             }
-            HeldWhy::Missing | HeldWhy::Back | HeldWhy::Folder => Ok(true),
+            HeldWhy::Back => self.local_disk_if_present_is_open(&hold.file.drive, &hold.file.path),
+            HeldWhy::Missing | HeldWhy::Folder => Ok(true),
+            HeldWhy::Unread => Ok(false),
         }
+    }
+
+    /// Whether an `unsure` row may be counted in `looking` through a restricted view.
+    fn unsure_is_visible(&self, seen: &Seen) -> Result<bool, FilesError> {
+        if !self.lesser {
+            return Ok(true);
+        }
+        if !self.seen_is_visible(seen, true) {
+            return Ok(false);
+        }
+        self.local_disk_is_open(&seen.drive, &seen.path, seen.size)
     }
 
     /// Refuse a named held-file path when a restricted view hides the path or a
@@ -2074,12 +2167,6 @@ impl Files {
     /// What is held of `drive`, for its card; `None` where nothing is.
     pub fn held_files(&self, drive: &str) -> Result<Option<HeldVm>, FilesError> {
         let (mut holds, looking) = (self.local.holds(drive)?, self.looking(drive)?);
-        for hold in &mut holds {
-            // Theirs is safe, and only the drive's version is still to come.
-            if hold.why == HeldWhy::Copy && !self.lies_there(hold)? {
-                hold.why = HeldWhy::Missing;
-            }
-        }
         if self.lesser {
             let mut visible = Vec::with_capacity(holds.len());
             for hold in holds {
@@ -2088,6 +2175,12 @@ impl Files {
                 }
             }
             holds = visible;
+        }
+        for hold in &mut holds {
+            // Theirs is safe, and only the drive's version is still to come.
+            if hold.why == HeldWhy::Copy && !self.lies_there(hold)? {
+                hold.why = HeldWhy::Missing;
+            }
         }
         if holds.is_empty() && looking.is_none() {
             return Ok(None);
@@ -2154,10 +2247,13 @@ impl Files {
         };
         let unsure = self.local.unsure(drive)?;
         let left_count = if self.lesser {
-            unsure
-                .iter()
-                .filter(|seen| self.seen_is_visible(seen, true))
-                .count()
+            let mut count = 0usize;
+            for seen in &unsure {
+                if self.unsure_is_visible(seen)? {
+                    count += 1;
+                }
+            }
+            count
         } else {
             unsure.len()
         };

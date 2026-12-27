@@ -1145,10 +1145,13 @@ fn call_read_flushing(
             };
             match maintenance.flush() {
                 Ok(reports) => {
-                    let told = reports
+                    let told: Vec<Value> = reports
                         .iter()
-                        .filter(|report| visible_ids.contains(&report.request_id));
-                    (told.map(put_answer).collect::<Vec<_>>(), None)
+                        .filter(|report| visible_ids.contains(&report.request_id))
+                        .map(put_answer)
+                        .filter(|answer| !view.lesser || view.source.replica.lets_out(answer))
+                        .collect();
+                    (told, None)
                 }
                 Err(e) => {
                     let error = failure_answer(&e);
@@ -6350,8 +6353,11 @@ mod tests {
             }
         };
 
-        // Bind folder, materialize both files into it (via local cache), and queue a visible put.
-        {
+        // Bind folder, materialize both files into it (via local cache), and queue both a new
+        // local-only `.md` carrying `#private` (with an ordinary filename, no manifest row) and
+        // a visible queued `.md`.
+        let staged_priv = state.path().join("local-secret.md");
+        let (priv_req_id, priv_entry_id, priv_content_id, vis_req_id) = {
             let files = Files::new(server_url, wrapped_source.clone(), None, &layout)
                 .expect("files")
                 .without_passes();
@@ -6380,9 +6386,22 @@ mod tests {
                 )
                 .expect("materialize pub");
 
+            std::fs::write(&staged_priv, b"ordinary filename with #private content\n")
+                .expect("write local private queued");
+            let priv_put = files
+                .put(
+                    &staged_priv,
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "local-secret.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("queue local private put");
+
             let staged_new = state.path().join("queued.md");
             std::fs::write(&staged_new, b"new visible edit\n").expect("write queued");
-            files
+            let vis_put = files
                 .put(
                     &staged_new,
                     &Target::Path {
@@ -6400,7 +6419,13 @@ mod tests {
                 files.local.row(&secret_id).expect("mat").is_some(),
                 "secret.md must have materialized row before stop"
             );
-        }
+            (
+                priv_put.request_id,
+                priv_put.entry_id,
+                priv_put.content_id,
+                vis_put.request_id,
+            )
+        };
 
         // Simulate an unclean stop so the next LocalStore::open populates `unsure` + `unwalked`.
         {
@@ -6438,7 +6463,7 @@ mod tests {
         let (_runtime, local) =
             Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
 
-        // Trigger an indirect CLI read (`files.ls`) with a visible queued put pending.
+        // Trigger an indirect CLI read (`files.ls`) while the locally-private queued put is first.
         let reply = local
             .relayed(
                 Relayed::Wire(WireDoor::Cli),
@@ -6460,6 +6485,45 @@ mod tests {
         assert!(
             !listed_names.contains(&"secret.md"),
             "private file must stay hidden from files.ls: {listed_names:?}"
+        );
+        let flushed_text = reply["flushed"].to_string();
+        assert!(
+            !flushed_text.contains(&priv_req_id)
+                && !flushed_text.contains(&priv_entry_id)
+                && !flushed_text.contains(&priv_content_id),
+            "locally-private queued .md must not appear in reply.flushed: {reply}"
+        );
+
+        // Remove the locally-private queued source so the next flush drops it as SourceGone
+        // (must still stay omitted from `flushed`) and advances to report the visible queued put.
+        std::fs::remove_file(&staged_priv).expect("remove local private source");
+        let reply2 = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls second");
+        let flushed2_ids: Vec<&str> = reply2["flushed"]
+            .as_array()
+            .expect("flushed2")
+            .iter()
+            .filter_map(|item| item["request_id"].as_str())
+            .collect();
+        assert!(
+            flushed2_ids.contains(&vis_req_id.as_str()),
+            "visible queued put must appear in reply2.flushed: {reply2}"
+        );
+        let flushed2_text = reply2["flushed"].to_string();
+        assert!(
+            !flushed2_text.contains(&priv_req_id)
+                && !flushed2_text.contains(&priv_entry_id)
+                && !flushed2_text.contains(&priv_content_id),
+            "dropped locally-private queued .md must not appear in reply2.flushed: {reply2}"
         );
 
         // Verify hidden `secret.md`'s local recovery rows (`seen` and `materialized`) were NOT

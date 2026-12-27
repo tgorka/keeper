@@ -4267,3 +4267,176 @@ fn private_holds_filtered_before_counts_token_truncation_and_choose() {
         "bulk choose must not remove loose-private file"
     );
 }
+
+#[test]
+fn private_edge_holds_and_looking_fail_closed_behind_door() {
+    use std::collections::HashMap;
+
+    struct MapTexts(HashMap<String, Vec<u8>>);
+    impl keeper_private::Texts for MapTexts {
+        fn here(&self, _: keeper_private::At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+        fn fetch(
+            &self,
+            _: keeper_private::At<'_>,
+            content: &str,
+            _: u64,
+            _: u64,
+        ) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+    }
+
+    // Part 1: 0-byte stray .md removed or symlinked, Copy hold with failed identity/sample,
+    // and HeldWhy::Unread on a non-taggable filename must all be hidden and refused behind a door.
+    let mut h = Here::pinned(false);
+    let mut texts: HashMap<String, Vec<u8>> = HashMap::new();
+
+    let vis_bytes = b"visible original\n".to_vec();
+    texts.insert(cid(&vis_bytes), vis_bytes.clone());
+    h.world.file("z-vis-open.md", &vis_bytes);
+
+    let copy_bad_bytes = b"copy bad original\n".to_vec();
+    texts.insert(cid(&copy_bad_bytes), copy_bad_bytes.clone());
+    let copy_bad_id = h.world.file("z-copy-bad.md", &copy_bad_bytes);
+
+    let copy_gone_bytes = b"copy gone original\n".to_vec();
+    texts.insert(cid(&copy_gone_bytes), copy_gone_bytes.clone());
+    let copy_gone_id = h.world.file("z-copy-gone.md", &copy_gone_bytes);
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
+    let png_id = h.world.file("photo.png", &png_bytes);
+
+    h.passes(2);
+
+    // Modify files before simulated stop so post-stop look holds them.
+    fs::write(h.path("z-vis-open.md"), b"visible changed\n").unwrap();
+    fs::write(h.path("z-copy-bad.md"), b"copy bad changed\n").unwrap();
+    fs::write(h.path("z-copy-gone.md"), b"copy gone changed\n").unwrap();
+    fs::write(h.path("z-empty-removed.md"), b"").unwrap();
+    fs::write(h.path("z-empty-symlink.md"), b"").unwrap();
+    h.stop();
+    h.passes(4);
+
+    // Move z-copy-bad.md and z-copy-gone.md to HeldWhy::Copy (without running a round that
+    // sends them yet), then break their on-disk identity / remove the file.
+    h.dev
+        .files
+        .choose_held(DRIVE, Some("z-copy-bad.md"), HeldChoice::Theirs, None)
+        .unwrap();
+    h.dev
+        .files
+        .choose_held(DRIVE, Some("z-copy-gone.md"), HeldChoice::Theirs, None)
+        .unwrap();
+    fs::write(
+        h.path("z-copy-bad.md"),
+        b"---\ntags: [private]\n---\nnow private\n",
+    )
+    .unwrap();
+    fs::remove_file(h.path("z-copy-gone.md")).unwrap();
+
+    // Remove the 0-byte stray .md and replace the second 0-byte stray .md with a symlink.
+    fs::remove_file(h.path("z-empty-removed.md")).unwrap();
+    #[cfg(unix)]
+    {
+        fs::remove_file(h.path("z-empty-symlink.md")).unwrap();
+        std::os::unix::fs::symlink(h.path("z-vis-open.md"), h.path("z-empty-symlink.md")).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(h.path("z-empty-symlink.md")).unwrap();
+    }
+
+    // Seed a HeldWhy::Unread row for the known non-taggable filename `photo.png`.
+    h.sql(&format!(
+        "INSERT OR REPLACE INTO held \
+         (server, domain, drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed) \
+         VALUES ('http://stand-in', '{DOMAIN}', '{DRIVE}', 'photo.png', '{png_id}', '\"unread\"', '12345', 16, '1', '1', NULL)"
+    ));
+    let _ = (copy_bad_id, copy_gone_id);
+
+    let door = keeper_private::Door::new(None, Arc::new(MapTexts(texts.clone())));
+    let limited = h.opened().without_passes().behind(&door);
+
+    let held = limited.held_files(DRIVE).unwrap().expect("visible held");
+    assert_eq!(
+        held.to_check, 1,
+        "only z-vis-open.md should be counted in to_check: {held:?}"
+    );
+    assert_eq!(
+        held.coming, 0,
+        "Copy holds with failed identity/sample must not be counted in coming: {held:?}"
+    );
+    assert_eq!(
+        held.missing, 0,
+        "Copy holds with failed identity/sample must not be reclassified to missing: {held:?}"
+    );
+    assert_eq!(
+        held.unread, 0,
+        "HeldWhy::Unread must be excluded behind a door even for non-taggable filenames: {held:?}"
+    );
+    let shown: Vec<&str> = held.lines.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(shown, vec!["z-vis-open.md"], "unexpected lines: {held:?}");
+
+    for hidden_path in [
+        "z-empty-removed.md",
+        "z-empty-symlink.md",
+        "z-copy-bad.md",
+        "z-copy-gone.md",
+        "photo.png",
+    ] {
+        let res = limited.choose_held(DRIVE, Some(hidden_path), HeldChoice::Theirs, None);
+        assert!(
+            matches!(res, Err(crate::FilesError::Private)),
+            "named choose_held on {hidden_path} must refuse with Private, got {res:?}"
+        );
+    }
+
+    // Part 2: Formerly public .md now tagged private solely on disk must be excluded from
+    // `looking` (`unsure` count) behind a door.
+    let mut h2 = Here::pinned(false);
+    let mut texts2: HashMap<String, Vec<u8>> = HashMap::new();
+    let open_a = b"still public content\n".to_vec();
+    let open_b = b"formerly public content\n".to_vec();
+    texts2.insert(cid(&open_a), open_a.clone());
+    texts2.insert(cid(&open_b), open_b.clone());
+    h2.world.file("pub-still-open.md", &open_a);
+    h2.world.file("pub-now-priv.md", &open_b);
+    h2.passes(2);
+
+    // Overwrite `pub-now-priv.md` with private content solely on disk before the stop.
+    fs::write(
+        h2.path("pub-now-priv.md"),
+        b"---\ntags: [private]\n---\nprivate only on disk\n",
+    )
+    .unwrap();
+    h2.stop();
+
+    // Before passes run, both files sit in `unsure`.
+    let raw_looking = h2
+        .dev
+        .files
+        .held_files(DRIVE)
+        .unwrap()
+        .expect("raw looking")
+        .looking
+        .expect("raw looking text");
+    assert!(
+        raw_looking.contains("2 files are left."),
+        "unfiltered looking should see both unsure files: {raw_looking}"
+    );
+
+    let door2 = keeper_private::Door::new(None, Arc::new(MapTexts(texts2)));
+    let limited2 = h2.opened().without_passes().behind(&door2);
+    let limited_looking = limited2
+        .held_files(DRIVE)
+        .unwrap()
+        .expect("limited looking")
+        .looking
+        .expect("limited looking text");
+    assert!(
+        limited_looking.contains("1 file is left."),
+        "formerly public .md tagged private on disk must not be counted in looking: {limited_looking}"
+    );
+}

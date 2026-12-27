@@ -462,6 +462,8 @@ pub struct Files {
     passless: bool,
     /// This is for whoever is not the person ([`Files::behind`]).
     lesser: bool,
+    /// The door attached by [`Files::behind`] or [`Files::view_behind`].
+    door: Option<keeper_private::Door>,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -533,6 +535,7 @@ impl Files {
             logs_hidden: false,
             passless: false,
             lesser: false,
+            door: None,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -615,6 +618,7 @@ impl Files {
     pub fn behind(mut self, door: &keeper_private::Door) -> Self {
         self.source = door.source(&self.at.server, &self.source);
         self.lesser = true;
+        self.door = Some(door.clone());
         self
     }
 
@@ -642,6 +646,7 @@ impl Files {
             logs_hidden: self.logs_hidden,
             passless: self.passless,
             lesser: true,
+            door: Some(door.clone()),
             #[cfg(test)]
             seam: writeback::Seam::default(),
         }
@@ -689,12 +694,117 @@ impl Files {
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
         let mut pending = self.queue.load()?;
         if self.lesser {
-            pending.retain(|put| {
-                let place = serde_json::to_value(put).unwrap_or_default();
-                self.source.replica.lets_out(&place)
-            });
+            pending.retain(|put| self.pending_is_visible(put));
         }
         Ok(pending)
+    }
+
+    /// Whether a queued put may be surfaced through a restricted view.
+    ///
+    /// Checks replica metadata visibility and, for taggable filenames, verifies
+    /// the actual queued bytes (without following symbolic links) fail-closed
+    /// when the content is not yet known open under the shared tag rule.
+    pub(crate) fn pending_is_visible(&self, put: &queue::Pending) -> bool {
+        if !self.lesser {
+            return true;
+        }
+        let Ok(place) = serde_json::to_value(put) else {
+            return false;
+        };
+        if !self.source.replica.lets_out(&place) {
+            return false;
+        }
+        let (parent_id, name) = put.place();
+        if let Ok(Some(parent)) = self.entry(parent_id) {
+            if let Ok((drive, parent_path)) = self.path_of(&parent) {
+                let full_path = if parent_path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+                if !self
+                    .source
+                    .replica
+                    .lets_out(&serde_json::json!({ "drive": drive, "path": full_path }))
+                {
+                    return false;
+                }
+            }
+        }
+        if !keeper_private::can_hold_a_tag(name) {
+            return self
+                .door
+                .as_ref()
+                .is_none_or(|door| !door.is_content_known_private(&put.content_id));
+        }
+        let max_bytes = keeper_private::max_bytes_for(name);
+        if put.size > max_bytes {
+            return false;
+        }
+        match &put.body {
+            Some(queue::PendingBody::Source(source_path)) => self.source_bytes_are_open(
+                &put.drive,
+                source_path,
+                name,
+                &put.content_id,
+                max_bytes,
+                put.source_id,
+            ),
+            Some(queue::PendingBody::Placement { .. }) | None => {
+                if self
+                    .door
+                    .as_ref()
+                    .is_some_and(|door| door.is_content_open(name, &put.content_id, Some(put.size)))
+                {
+                    return true;
+                }
+                let Ok(cached) = self.cache.path(&put.content_id) else {
+                    return false;
+                };
+                self.source_bytes_are_open(
+                    &put.drive,
+                    &cached,
+                    name,
+                    &put.content_id,
+                    max_bytes,
+                    None,
+                )
+            }
+        }
+    }
+
+    fn source_bytes_are_open(
+        &self,
+        drive: &str,
+        source_path: &Path,
+        name: &str,
+        content_id: &str,
+        max_bytes: u64,
+        expected_source: Option<queue::SourceIdentity>,
+    ) -> bool {
+        use sha2::{Digest as _, Sha256};
+
+        let bytes = if let Some(rel) = self
+            .local
+            .folder_binding(drive)
+            .ok()
+            .and_then(|binding| binding.folder)
+            .and_then(|folder| {
+                source_path
+                    .strip_prefix(&folder)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned)
+            }) {
+            self.local_disk_bytes_in_drive(drive, &rel, max_bytes, expected_source)
+        } else {
+            read_regular_no_follow(source_path, max_bytes, expected_source)
+        };
+        let Some(bytes) = bytes else {
+            return false;
+        };
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        digest == content_id && keeper_private::judge_bytes(name, &bytes)
     }
 
     /// Subscribe each drive the head names (its `files_drive` value); the
@@ -761,4 +871,88 @@ impl Files {
     fn client_scope(&self) -> String {
         client_scope(&self.source.actor, &self.source.client)
     }
+}
+
+/// Read at most `limit` bytes from a regular file at `path` without following a
+/// final symbolic link, checking optional `(dev, inode)` when provided.
+#[cfg(unix)]
+fn read_regular_no_follow(
+    path: &Path,
+    limit: u64,
+    expected_source: Option<queue::SourceIdentity>,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    use rustix::fs::{open, Mode, OFlags};
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if let Some(exp) = expected_source {
+        let now_dev = crate::local::held::dev_of_metadata(path, &meta);
+        let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+        if (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
+            || (exp.inode != 0 && now_ino != exp.inode)
+        {
+            return None;
+        }
+    }
+    if meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > limit {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_regular_no_follow(
+    path: &Path,
+    limit: u64,
+    expected_source: Option<queue::SourceIdentity>,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if let Some(exp) = expected_source {
+        let now_dev = crate::local::held::dev_of_metadata(path, &meta);
+        let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+        if (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
+            || (exp.inode != 0 && now_ino != exp.inode)
+        {
+            return None;
+        }
+    }
+    if meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).ok()? > limit {
+        return None;
+    }
+    Some(bytes)
 }

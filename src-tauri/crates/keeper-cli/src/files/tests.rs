@@ -4026,3 +4026,330 @@ fn cli_check_and_release_mode_gate_private_holds_and_filter_summaries() {
         .expect("count stray");
     assert_eq!(stray_still, 1, "stray-private hold must stay untouched");
 }
+
+#[test]
+fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
+    use sha2::{Digest as _, Sha256};
+
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let token_file = state.path().join("tok");
+    fs::write(&token_file, "test-token\n").expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    let server_url = "http://127.0.0.1:1";
+    let args = Args {
+        state: state.path().to_path_buf(),
+        url: server_url.to_owned(),
+        database: DOMAIN.to_owned(),
+        actor: "a".to_owned(),
+        client: "a.c".to_owned(),
+        opening: Opening::with_file(token_file, Duration::from_millis(50)),
+    };
+    let layout = Layout::under(&args.state);
+
+    seed_replica(state.path(), DOMAIN, "a.c");
+    let drive_root = "01J0000000000000000000R00T";
+    let drive_key = format!("{DOMAIN}/main");
+    let cid = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+
+    let p0_bytes = b"---\ntags: [private]\n---\nprivate zero\n".to_vec();
+    let p1_bytes = b"---\ntags: [private]\n---\nprivate one remote only\n".to_vec();
+    let unread_bytes = b"unread manifest bytes never cached\n".to_vec();
+    let turned_bytes = b"was public in manifest\n".to_vec();
+    let vis0_bytes = b"visible zero ok\n".to_vec(); // 16 bytes
+    let vis1_bytes = b"visible one remote only\n".to_vec();
+
+    let entries = vec![
+        (
+            "01J00000000000000000000P00",
+            "p-000.md",
+            cid(&p0_bytes),
+            p0_bytes.clone(),
+            true,
+        ),
+        (
+            "01J00000000000000000000P01",
+            "p-001.md",
+            cid(&p1_bytes),
+            p1_bytes.clone(),
+            true,
+        ),
+        (
+            "01J0000000000000000000000U",
+            "p-unread.md",
+            cid(&unread_bytes),
+            unread_bytes.clone(),
+            false,
+        ),
+        (
+            "01J00000000000000000000T00",
+            "z-turned-priv.md",
+            cid(&turned_bytes),
+            turned_bytes.clone(),
+            true,
+        ),
+        (
+            "01J00000000000000000000V00",
+            "z-vis-0.md",
+            cid(&vis0_bytes),
+            vis0_bytes.clone(),
+            true,
+        ),
+        (
+            "01J00000000000000000000V01",
+            "z-vis-1.md",
+            cid(&vis1_bytes),
+            vis1_bytes.clone(),
+            false,
+        ),
+    ];
+
+    {
+        let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
+            .expect("open replica sqlite");
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', 'a.c', 1)",
+            rusqlite::params![
+                DOMAIN,
+                json!([{"name": "main", "root_id": drive_root}]).to_string()
+            ],
+        )
+        .expect("seed files_head");
+        conn.execute(
+            "INSERT INTO files_entries
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, ?3, ?1, 'main', 'main', 'dir', NULL, NULL, NULL, NULL, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', 'a.c', 1)",
+            rusqlite::params![drive_root, DOMAIN, drive_key],
+        )
+        .expect("seed root");
+        for (id, name, content_id, bytes, _) in &entries {
+            conn.execute(
+                "INSERT INTO files_entries
+                 (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'file', ?7, ?8, 'text/markdown', 1000, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', 'a.c', 1)",
+                rusqlite::params![
+                    id,
+                    DOMAIN,
+                    drive_key,
+                    drive_root,
+                    name,
+                    name.to_ascii_lowercase(),
+                    content_id,
+                    bytes.len() as i64
+                ],
+            )
+            .expect("seed entry");
+        }
+    }
+
+    // Stage cache for entries that should be judged into private.db; keep p-unread.md uncached
+    // (stays unread), and stage z-vis-1.md into cache too ONLY after judging? No — stage z-vis-1.md
+    // so keeper-private judges it open, then remove z-vis-1.md and p-001.md from cache so
+    // `on_round()` fails offline trying to fetch them and emits them into `round.pins[..].failed`.
+    let cache = keeper_files::cache::Cache::open(&layout.cache_dir).expect("cache");
+    for (_, _, content_id, bytes, stage) in &entries {
+        if *stage {
+            fs::write(cache.path(content_id).expect("cache path"), bytes).expect("stage cache");
+        }
+    }
+    fs::write(
+        cache.path(&cid(&vis1_bytes)).expect("vis1 cache"),
+        &vis1_bytes,
+    )
+    .expect("stage vis1");
+
+    // Materialize local disk files for p-000.md, p-unread.md, z-turned-priv.md, z-vis-0.md.
+    fs::write(folder.path().join("p-000.md"), &p0_bytes).expect("write p0");
+    fs::write(folder.path().join("p-unread.md"), b"local unread bytes\n").expect("write unread");
+    fs::write(folder.path().join("z-turned-priv.md"), &turned_bytes).expect("write turned");
+    fs::write(folder.path().join("z-vis-0.md"), &vis0_bytes).expect("write vis0");
+
+    let bound = super::run(
+        &args,
+        &Command::Folder {
+            drive: "main".to_owned(),
+            folder: folder.path().to_path_buf(),
+        },
+    );
+    assert_eq!(bound["ok"], json!(true), "{bound}");
+
+    // Warm `private.db` judgments via a read-only ReleaseMode pass while p-001 and z-vis-1 are
+    // cached, then remove p-001 and z-vis-1 from the cache so `on_round()` cannot materialize them
+    // offline and records them in `round.pins`.
+    let warmed = super::run(
+        &args,
+        &Command::ReleaseMode {
+            drive: "main".to_owned(),
+            mode: None,
+            slot: None,
+            ttl_ms: None,
+        },
+    );
+    assert_eq!(warmed["ok"], json!(true), "{warmed}");
+    let _ = fs::remove_file(cache.path(&cid(&p1_bytes)).expect("p1 path"));
+    let _ = fs::remove_file(cache.path(&cid(&vis1_bytes)).expect("vis1 path"));
+
+    // Now tag `z-turned-priv.md` as private solely on disk.
+    fs::write(
+        folder.path().join("z-turned-priv.md"),
+        b"---\ntags: [private]\n---\nnow private on disk\n",
+    )
+    .expect("overwrite turned private");
+
+    // Seed materialized + pins rows in files.sqlite covering private, unread, turned-private, and
+    // visible entries.
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open files.sqlite");
+        for (id, _, content_id, bytes, _) in [
+            &entries[0], // p-000.md
+            &entries[2], // p-unread.md
+            &entries[3], // z-turned-priv.md
+            &entries[4], // z-vis-0.md (16 bytes)
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO materialized
+                 (server, domain, entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, size_bytes, fetch_tmp, fetch_done)
+                 VALUES (?1, ?2, ?3, 'main', ?4, '1', 1000, 1000, 1000, 0, 1, NULL, ?5, NULL, NULL)",
+                rusqlite::params![server_url, DOMAIN, id, content_id, bytes.len() as i64],
+            )
+            .expect("insert materialized");
+        }
+        // Pin all 6 entries individually (including p-001.md and z-vis-1.md which lack local
+        // bytes so `on_round()` tries to fetch them and reports them in `round.pins`).
+        for (id, _, _, _, _) in &entries {
+            conn.execute(
+                "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms)
+                 VALUES (?1, ?2, ?3, 'main', 1000)",
+                rusqlite::params![server_url, DOMAIN, id],
+            )
+            .expect("insert pin");
+        }
+    }
+
+    // Enqueue two offline puts directly via Files::put: first a local-only `.md` carrying `#private`
+    // with an ordinary filename (no manifest entry), then a visible `.md`.
+    let staged_priv = state.path().join("queued-local-priv.md");
+    let staged_vis = state.path().join("queued-local-vis.md");
+    fs::write(&staged_priv, b"ordinary name #private body\n").expect("write queued priv");
+    fs::write(&staged_vis, b"ordinary visible queued body\n").expect("write queued vis");
+    let (priv_req_id, priv_entry_id, priv_cid, vis_req_id) = {
+        let source = super::open(&args, "test-token", &[]).expect("open source");
+        let files = super::files_over(server_url, &source, None, &layout, &args.state, None)
+            .expect("files_over");
+        let p = files
+            .put(
+                &staged_priv,
+                &Target::Path {
+                    drive: "main".to_owned(),
+                    path: "queued-local-priv.md".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("queue priv");
+        let v = files
+            .put(
+                &staged_vis,
+                &Target::Path {
+                    drive: "main".to_owned(),
+                    path: "queued-local-vis.md".to_owned(),
+                },
+                &mut |_| {},
+            )
+            .expect("queue vis");
+        source.replica.close();
+        source.replica.join();
+        (p.request_id, p.entry_id, p.content_id, v.request_id)
+    };
+
+    // 1. ReleaseMode must filter `card` stats (`materialized`, `materializedBytes`, `pinned`)
+    // AND filter `flushed` so private/unread/turned-private items never leak.
+    let rm = super::run(
+        &args,
+        &Command::ReleaseMode {
+            drive: "main".to_owned(),
+            mode: None,
+            slot: None,
+            ttl_ms: None,
+        },
+    );
+    assert_eq!(rm["ok"], json!(true), "{rm}");
+    assert_eq!(
+        rm["card"]["materialized"],
+        json!(1),
+        "only visible materialized file (z-vis-0.md) may be counted: {rm}"
+    );
+    assert_eq!(
+        rm["card"]["materializedBytes"],
+        json!(vis0_bytes.len()),
+        "only visible materialized bytes may be summed: {rm}"
+    );
+    assert_eq!(
+        rm["card"]["pinned"],
+        json!(2),
+        "only visible pins (z-vis-0.md and z-vis-1.md) may be counted: {rm}"
+    );
+    let rm_flushed = rm["flushed"].to_string();
+    assert!(
+        !rm_flushed.contains(&priv_req_id)
+            && !rm_flushed.contains(&priv_entry_id)
+            && !rm_flushed.contains(&priv_cid),
+        "ReleaseMode flushed must not leak locally-private queued put: {rm}"
+    );
+
+    // 2. Remove the locally-private queued source so the next flush drops it as SourceGone and
+    // proceeds to report the visible queued put; run `Check` so `on_round()` also runs.
+    fs::remove_file(&staged_priv).expect("remove queued priv source");
+    let chk = super::run(
+        &args,
+        &Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: None,
+        },
+    );
+    assert_eq!(chk["ok"], json!(true), "{chk}");
+    let chk_flushed_ids: Vec<&str> = chk["flushed"]
+        .as_array()
+        .expect("flushed array")
+        .iter()
+        .filter_map(|item| item["request_id"].as_str())
+        .collect();
+    assert!(
+        chk_flushed_ids.contains(&vis_req_id.as_str()),
+        "visible queued put must appear in Check flushed: {chk}"
+    );
+    let chk_flushed_text = chk["flushed"].to_string();
+    assert!(
+        !chk_flushed_text.contains(&priv_req_id)
+            && !chk_flushed_text.contains(&priv_entry_id)
+            && !chk_flushed_text.contains(&priv_cid),
+        "Check flushed must not leak dropped locally-private queued put: {chk}"
+    );
+
+    let round_text = chk["round"].to_string();
+    for forbidden in [
+        "p-000.md",
+        "p-001.md",
+        "p-unread.md",
+        "z-turned-priv.md",
+        "01J00000000000000000000P00",
+        "01J00000000000000000000P01",
+        "01J0000000000000000000000U",
+        "01J00000000000000000000T00",
+    ] {
+        assert!(
+            !round_text.contains(forbidden),
+            "Check round leaked {forbidden}: {chk}"
+        );
+    }
+    assert!(
+        round_text.contains("z-vis-1.md"),
+        "visible pin failure z-vis-1.md should remain in Check round: {chk}"
+    );
+}
