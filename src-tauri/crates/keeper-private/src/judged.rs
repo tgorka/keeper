@@ -568,12 +568,37 @@ pub(crate) fn content_id(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+fn install_busy_handler(file: &mut Connection) -> rusqlite::Result<()> {
+    let timeout = std::time::Duration::from_secs(2);
+    let step = std::time::Duration::from_millis(10);
+    let mut until: Option<std::time::Instant> = None;
+    file.busy_handler(Some(move |tries: i32| {
+        if crate::cancel::is_over() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let end = if tries == 0 {
+            let end = now + timeout;
+            until = Some(end);
+            end
+        } else {
+            until.unwrap_or(now)
+        };
+        if now >= end {
+            return false;
+        }
+        let sleep_for = end.saturating_duration_since(now).min(step);
+        std::thread::sleep(sleep_for);
+        !crate::cancel::is_over()
+    }))
+}
+
 fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), OpenError> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let file = Connection::open(path)?;
-    file.busy_timeout(std::time::Duration::from_secs(2))?;
+    let mut file = Connection::open(path)?;
+    install_busy_handler(&mut file)?;
     file.pragma_update(None, "journal_mode", "WAL")?;
     file.pragma_update(None, "synchronous", "NORMAL")?;
     file.execute_batch(SCHEMA)?;

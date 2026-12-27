@@ -264,6 +264,32 @@ impl Drop for LocalStore {
     }
 }
 
+/// Install a deadline-aware SQLite busy handler bounded by [`BUSY_TIMEOUT`]:
+/// sleeps in [`BUSY_AGAIN`] slices and stops immediately when an active search
+/// deadline expires instead of blocking inside SQLite's default busy sleep.
+pub(crate) fn install_busy_handler(conn: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let mut until: Option<std::time::Instant> = None;
+    conn.busy_handler(Some(move |tries: i32| {
+        if keeper_private::deadline_over() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let end = if tries == 0 {
+            let end = now + BUSY_TIMEOUT;
+            until = Some(end);
+            end
+        } else {
+            until.unwrap_or(now)
+        };
+        if now >= end {
+            return false;
+        }
+        let sleep_for = end.saturating_duration_since(now).min(BUSY_AGAIN);
+        std::thread::sleep(sleep_for);
+        !keeper_private::deadline_over()
+    }))
+}
+
 impl LocalStore {
     /// Open (creating the parent directory and the schema) the store at `path`.
     ///
@@ -300,17 +326,27 @@ impl LocalStore {
                 "search_too_long".to_owned(),
             ))
         };
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
+        install_busy_handler(&mut conn).map_err(db_err)?;
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
-        conn.execute_batch("PRAGMA synchronous = NORMAL;")
-            .map_err(db_err)?;
+        if let Err(error) = conn.execute_batch("PRAGMA synchronous = NORMAL;") {
+            return Err(if keeper_private::deadline_over() {
+                too_long()
+            } else {
+                db_err(error)
+            });
+        }
         if keeper_private::deadline_over() {
             return Err(too_long());
         }
-        conn.execute_batch("PRAGMA cache_size = -16384;")
-            .map_err(db_err)?;
+        if let Err(error) = conn.execute_batch("PRAGMA cache_size = -16384;") {
+            return Err(if keeper_private::deadline_over() {
+                too_long()
+            } else {
+                db_err(error)
+            });
+        }
         // Turning a new store to WAL answers busy at once while another opener
         // looks at it: SQLite does not wait there, whatever its timeout. Two
         // parts of keeper open a domain's files as it starts, so wait here.
@@ -3740,14 +3776,22 @@ mod tests {
         while !entering.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(80));
         off.store(true, Ordering::SeqCst);
-        writer.execute_batch("ROLLBACK;").expect("release lock");
 
+        // Join BEFORE releasing the exclusive writer lock: proves the busy
+        // handler aborts promptly instead of waiting out the 5s BUSY_TIMEOUT.
         let err = handle
             .join()
             .expect("joined")
             .expect_err("cancelled open under schema lock must fail");
+        let elapsed = started.elapsed();
+        writer.execute_batch("ROLLBACK;").expect("release lock");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cancelled SQLite lock wait must abort promptly, took {elapsed:?}"
+        );
         assert!(
             matches!(
                 err,

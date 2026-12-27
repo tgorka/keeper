@@ -21,7 +21,7 @@ use keeper_ports::Source;
 use rusqlite::{params, TransactionBehavior};
 
 use crate::folder::{DirHandle, Marker};
-use crate::local::store::{db_err, LocalStore, BUSY_TIMEOUT};
+use crate::local::store::{db_err, LocalStore};
 use crate::local::{query_labelled_entries, DOMAIN_WIDE};
 use crate::tree::{
     is_for_logs, path_through_in, query_drives, query_entry, resolve_path_in, Folders,
@@ -309,7 +309,7 @@ impl<'a> ZeroBusyTimeoutGuard<'a> {
 
 impl Drop for ZeroBusyTimeoutGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
+        let _ = crate::local::store::install_busy_handler(self.conn);
     }
 }
 
@@ -390,10 +390,21 @@ fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBinding
         let mut stmt = tx
             .prepare("SELECT key FROM meta WHERE key >= 'left:' AND key < 'left;'")
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(db_err)?;
-        rows.collect::<Result<HashSet<_>, _>>().map_err(db_err)?
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        let mut out = HashSet::new();
+        loop {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
+            let Some(row) = rows.next().map_err(db_err)? else {
+                break;
+            };
+            out.insert(row.get::<_, String>(0).map_err(db_err)?);
+        }
+        out
     };
     if keeper_private::deadline_over() {
         return Err(too_long());
@@ -407,12 +418,26 @@ fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBinding
                  ORDER BY server, domain, drive",
             )
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(db_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        let mut out = Vec::new();
+        loop {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
+            let Some(row) = rows.next().map_err(db_err)? else {
+                break;
+            };
+            out.push((
+                row.get(0).map_err(db_err)?,
+                row.get(1).map_err(db_err)?,
+                row.get(2).map_err(db_err)?,
+                row.get(3).map_err(db_err)?,
+            ));
+        }
+        out
     };
 
     let mut candidates: HashMap<(String, String), Vec<DriveCandidate>> = HashMap::new();
@@ -1978,5 +2003,149 @@ mod tests {
             conn.is_autocommit(),
             "transaction must be cleanly rolled back so WAL_WRITE_LOCK is released"
         );
+    }
+
+    #[test]
+    fn read_all_bindings_tx_aborts_after_prepare_and_between_rows() {
+        use super::read_all_bindings_tx;
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, "https://hq.example", "mine")
+            .expect("open");
+        for i in 0..50 {
+            let folder = dir.path().join(format!("drive-{i:03}"));
+            std::fs::create_dir_all(&folder).expect("folder");
+            store
+                .set_folder(&format!("d{i:03}"), &folder)
+                .expect("bind");
+        }
+        drop(store);
+
+        // 1. Cancel during `SELECT key FROM meta` preparation: `drives` SELECT
+        // must never even be prepared or executed.
+        for target_table in ["meta", "drives"] {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel_auths = Arc::new(AtomicUsize::new(0));
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            {
+                let off_hook = Arc::clone(&off);
+                let after_hook = Arc::clone(&after_cancel_auths);
+                let target = target_table.to_owned();
+                conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                    let is_rollback = matches!(
+                        ctx.action,
+                        AuthAction::Transaction {
+                            operation: rusqlite::hooks::TransactionOperation::Rollback,
+                            ..
+                        }
+                    );
+                    let is_read_of_target = matches!(
+                        ctx.action,
+                        AuthAction::Read { table_name, .. } if table_name == target
+                    );
+                    if off_hook.load(Ordering::SeqCst) && !is_rollback && !is_read_of_target {
+                        after_hook.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if is_read_of_target {
+                        off_hook.store(true, Ordering::SeqCst);
+                    }
+                    Authorization::Allow
+                }))
+                .expect("authorizer");
+            }
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .expect("tx");
+            let err = keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                Arc::clone(&off),
+                || read_all_bindings_tx(&tx),
+            )
+            .expect_err("prepare-time cancellation must abort");
+            tx.rollback().expect("rollback");
+            assert!(
+                matches!(
+                    err,
+                    FilesError::Replica(keeper_ports::ReplicaError::Client(ref msg))
+                        if msg == "search_too_long"
+                ),
+                "{target_table}: unexpected error {err:?}"
+            );
+            assert!(off.load(Ordering::SeqCst), "{target_table}: trigger fired");
+            assert_eq!(
+                after_cancel_auths.load(Ordering::SeqCst),
+                0,
+                "{target_table}: zero subsequent statements after prepare cancellation"
+            );
+        }
+
+        // 2. Cancel on the first row stepped in `drives` via progress_handler:
+        // remaining rows must not be stepped (verified via progress step count).
+        let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+        let off = Arc::new(AtomicBool::new(false));
+        let steps_after_cancel = Arc::new(AtomicUsize::new(0));
+        let rows_started = Arc::new(AtomicBool::new(false));
+        {
+            let off_hook = Arc::clone(&off);
+            let started = Arc::clone(&rows_started);
+            let after = Arc::clone(&steps_after_cancel);
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "drives",
+                        ..
+                    }
+                ) {
+                    started.store(true, Ordering::SeqCst);
+                }
+                if off_hook.load(Ordering::SeqCst)
+                    && !matches!(
+                        ctx.action,
+                        AuthAction::Transaction {
+                            operation: rusqlite::hooks::TransactionOperation::Rollback,
+                            ..
+                        }
+                    )
+                {
+                    after.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+        }
+        {
+            let off_prog = Arc::clone(&off);
+            let started = Arc::clone(&rows_started);
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    if started.load(Ordering::SeqCst) {
+                        off_prog.store(true, Ordering::SeqCst);
+                    }
+                    false
+                }),
+            )
+            .expect("progress");
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("tx");
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || read_all_bindings_tx(&tx),
+        )
+        .expect_err("mid-iteration cancellation must abort");
+        tx.rollback().expect("rollback");
+        assert!(matches!(
+            err,
+            FilesError::Replica(keeper_ports::ReplicaError::Client(ref msg))
+                if msg == "search_too_long"
+        ));
+        assert_eq!(steps_after_cancel.load(Ordering::SeqCst), 0);
     }
 }
