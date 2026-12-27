@@ -40,7 +40,7 @@ import {
 } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
 import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 import { insideFake } from "../../../dev/companion-inside-fixture";
 import { Ground, VIEW_THINKS_MS } from "./ground";

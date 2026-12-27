@@ -376,14 +376,14 @@ describe("the Settings feed", () => {
   it("resets stale category and focus when an active category disappears from capabilities", async () => {
     render(<SettingsPlace />);
     act(() => {
-      settingsStoneStore.getState().openSection("notes", "notes-search");
+      settingsStoneStore.getState().openSection("recording", "recording");
     });
-    expect(place()?.face.crumb).toBe("Notes");
+    expect(place()?.face.crumb).toBe("Recordings");
 
-    // Disable notes capability so the Notes category disappears.
+    // Disable recording and transcription capabilities so the Recordings category disappears.
     act(() => {
       capabilitiesStore.setState({
-        capabilities: { ...ALL, notes: false },
+        capabilities: { ...ALL, recording: false, transcription: false },
         hydrated: true,
       });
     });

@@ -43,6 +43,7 @@ import {
   riverFrame,
   riverLeafText,
   riverViewNode,
+  TEAM_IDS,
 } from "../../../dev/river-fixture";
 import { FACE_FILTER } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
@@ -385,21 +386,23 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     primaryViewStore.setState({ view: RIVER_VIEW });
     try {
       render(<RiverView shell={shell} />);
-      await waitFor(() => expect(screen.getByText("All drives")).toBeInTheDocument());
+      await screen.findByRole("list", { name: "All drives entries" });
 
       // Hide the second drive via its drive toggle pill.
-      const toggle = screen.getByRole("button", { name: new RegExp(secondDrive.domain, "i") });
+      const toggle = within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
+        name: secondDrive.domain,
+      });
       fireEvent.click(toggle);
       await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
 
       // Request proposed texts on a folder in the hidden second drive: River uncovers it and opens inline review.
-      const targetId = RIVER_IDS.notes;
+      const targetId = TEAM_IDS.wiki;
       openProposedTexts({
         server: secondDrive.server,
         domain: secondDrive.domain,
         folder: targetId,
         link: `keeper://d/${secondDrive.domain}/node/${targetId}`,
-        title: "Notes",
+        title: "Wiki",
       });
       expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
         `Review ${targetId} (${secondDrive.domain})`,
@@ -418,9 +421,9 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       openProposedTexts({
         server: secondDrive.server,
         domain: secondDrive.domain,
-        folder: RIVER_IDS.journal,
-        link: `keeper://d/${secondDrive.domain}/node/${RIVER_IDS.journal}`,
-        title: "Journal",
+        folder: TEAM_IDS.sessions,
+        link: `keeper://d/${secondDrive.domain}/node/${TEAM_IDS.sessions}`,
+        title: "Session records",
       });
       await screen.findByRole("alert");
       expect(proposedTextsStoneStore.getState().openFolder).toBeNull();

@@ -36,7 +36,6 @@ import "./places/places.css";
 import "./places/keep-search.css";
 import { MoreHorizontal, Sun } from "lucide-react";
 import {
-  type ComponentType,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
@@ -58,7 +57,6 @@ import {
   type ViewPairing,
 } from "@/components/context-view/share-selection";
 import type { PagePress } from "@/components/keeperbook/river/river-parts";
-import { underDialog } from "@/lib/chord";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -191,6 +189,7 @@ import {
   CONVERSATION_CHAT_DIALOG,
   came,
   FEATURE_STONE,
+  FOLDER_TEXTS_PANEL,
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
   OPEN_FILE,
@@ -225,7 +224,7 @@ import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { useBarRoom } from "./search-room";
-import type { FolderTextsStoneProps, JourneyShell } from "./shell-port";
+import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
 import type { TalkHostProps, TalkState } from "./talk/talk-host";
@@ -284,116 +283,6 @@ function Landscape({ id }: { id: LandscapeId }) {
 
 function openDriveSettings() {
   openSetting("sync");
-}
-
-const FOLDER_TEXTS_CACHE = new WeakMap<
-  NonNullable<JourneyShell["folderTexts"]>,
-  ComponentType<FolderTextsStoneProps>
->();
-
-/** Lazy inline proposed-texts panel rendered inside a folder stone's face (E02-REQ-06). */
-function FolderTextsPanel({
-  load,
-  at,
-  onClose,
-  onChanged,
-}: FolderTextsStoneProps & { load: NonNullable<JourneyShell["folderTexts"]> }) {
-  const [loaded, setLoaded] = useState<{
-    loader: NonNullable<JourneyShell["folderTexts"]>;
-    Component: ComponentType<FolderTextsStoneProps>;
-  } | null>(() => {
-    const cached = FOLDER_TEXTS_CACHE.get(load);
-    return cached === undefined ? null : { loader: load, Component: cached };
-  });
-  const [failedLoader, setFailedLoader] = useState<NonNullable<JourneyShell["folderTexts"]> | null>(
-    null,
-  );
-  const failed = failedLoader === load;
-  const ready = loaded !== null && loaded.loader === load;
-  const backRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (ready) return;
-    void failed;
-    const id = requestAnimationFrame(() => backRef.current?.focus());
-    return () => cancelAnimationFrame(id);
-  }, [ready, failed]);
-
-  useEffect(() => {
-    if (ready) return;
-    const cached = FOLDER_TEXTS_CACHE.get(load);
-    if (cached !== undefined) {
-      setLoaded({ loader: load, Component: cached });
-      setFailedLoader((prev) => (prev === load ? null : prev));
-      return;
-    }
-    if (failed) return;
-    let live = true;
-    load().then(
-      (Component) => {
-        FOLDER_TEXTS_CACHE.set(load, Component);
-        if (live) {
-          setLoaded({ loader: load, Component });
-          setFailedLoader((prev) => (prev === load ? null : prev));
-        }
-      },
-      (raw: unknown) => {
-        logFailure("river.folderTexts")(raw);
-        if (live) setFailedLoader(() => load);
-      },
-    );
-    return () => {
-      live = false;
-    };
-  }, [load, ready, failed]);
-
-  if (ready) {
-    const Panel = loaded.Component;
-    return <Panel at={at} onClose={onClose} onChanged={onChanged} />;
-  }
-  return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: Escape closes loading/error fallback cleanly.
-    <div
-      className="folder-texts-stone"
-      data-folder-texts-stone=""
-      onKeyDown={(event) => {
-        if (
-          event.key === "Escape" &&
-          !event.defaultPrevented &&
-          !event.repeat &&
-          !event.nativeEvent.isComposing &&
-          !underDialog()
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
-        }
-      }}
-    >
-      <div className="folder-texts-head">
-        <button
-          ref={backRef}
-          type="button"
-          className="place-stone-act place-stone-act-quiet place-stone-back"
-          onClick={onClose}
-        >
-          <span className="place-stone-act-label">Back to folder</span>
-        </button>
-      </div>
-      <div className="place-stone-body-state">
-        <p className="place-stone-empty" role="status">
-          {failed ? "This could not be loaded." : "Opening proposed texts…"}
-        </p>
-        {failed && (
-          <div className="place-stone-acts">
-            <button type="button" className="place-stone-act" onClick={() => setFailedLoader(null)}>
-              Try again
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
 }
 
 /**
@@ -3247,6 +3136,10 @@ export default function RiverView({
       focusAfter.current = stoneButton(frame.focus);
     }
   };
+  const FolderTextsHost = usePressed(FOLDER_TEXTS_PANEL, activeTexts !== null, {
+    close: closeActiveTexts,
+    refuse: setRefusal,
+  });
   useEffect(() => {
     if (detached || shell?.folderTexts === undefined) return;
     if (openProposedFolder !== null && activeTexts === null) {
@@ -5134,8 +5027,10 @@ export default function RiverView({
                     </>
                   }
                   review={
-                    activeTexts !== null && shell?.folderTexts !== undefined ? (
-                      <FolderTextsPanel
+                    activeTexts !== null &&
+                    shell?.folderTexts !== undefined &&
+                    FolderTextsHost !== null ? (
+                      <FolderTextsHost
                         key={`${activeTexts.server}\0${activeTexts.domain}\0${activeTexts.folder}`}
                         load={shell.folderTexts}
                         at={activeTexts}
