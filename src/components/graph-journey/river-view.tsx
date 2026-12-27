@@ -281,6 +281,17 @@ function Landscape({ id }: { id: LandscapeId }) {
   );
 }
 
+/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
+function isStone(map: Atlas | null, focus: string, to: string): boolean {
+  if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
+  const folders = map.foldersOf(focus);
+  return map
+    .placesOf(to)
+    .some((one) =>
+      folders.some(({ drive, id }) => id === one.id && driveKey(drive) === driveKey(one.drive)),
+    );
+}
+
 function openDriveSettings() {
   openSetting("sync");
 }
@@ -2676,7 +2687,7 @@ export default function RiverView({
     if (liveFrame === null) return;
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-    const there = sameFocus(liveFrame.focus, to);
+    const there = isStone(atlasRef.current, liveFrame.focus, to);
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
     const onIt =
       !selection?.connections &&
@@ -2724,7 +2735,7 @@ export default function RiverView({
       return;
     }
     if (frame === null) return;
-    const here = sameFocus(frame.focus, waiting.targetId);
+    const here = isStone(atlasRef.current, frame.focus, waiting.targetId);
     const visible = !shown.hidden.includes(waiting.driveKey);
     if (here && visible && onPlace === null && !standing) {
       awaitingNodeArrival.current = null;
@@ -2748,7 +2759,7 @@ export default function RiverView({
     },
     [],
   );
-  const goNodeLink = async (link: string): Promise<LocatedRiverNode | null> => {
+  const followNodeLink = async (link: string): Promise<LocatedRiverNode | null> => {
     const previous = awaitingNodeArrival.current;
     if (previous !== null) {
       awaitingNodeArrival.current = null;
@@ -2775,7 +2786,7 @@ export default function RiverView({
           if (hiddenBefore) river.toggleDrive(drive);
           const folder = hit.node.kind === "Collection";
           const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-          const there = sameFocus(liveFrame.focus, to);
+          const there = isStone(atlasRef.current, liveFrame.focus, to);
           const rawPlace = atlasRef.current
             ?.placesOf(hit.node.id)
             .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
@@ -2801,6 +2812,14 @@ export default function RiverView({
         () => resolve(null),
       );
     });
+  };
+  const goNodeLink = async (link: string): Promise<LocatedRiverNode | null> => {
+    const located = await followNodeLink(link);
+    // A room that was left for it gave the focus to nobody, for where it led would have it.
+    if (located === null && document.activeElement === document.body) {
+      viewRef.current?.querySelector<HTMLElement>(RIVER_HOME)?.focus({ preventScroll: true });
+    }
+    return located;
   };
   /** The file itself, as its own press opens it, over the stone of a feature it is a row of. */
   const goFile = async (link: string, through: string | null) => {
@@ -4265,8 +4284,8 @@ export default function RiverView({
     river.retry();
   };
   /** Read the map, its lists and the inspector again after a change. */
-  const refresh = () => {
-    river.retry();
+  const refresh = (here?: boolean) => {
+    river.retry(here);
     finder.refresh();
     inspector.current?.retry();
   };
@@ -4744,7 +4763,7 @@ export default function RiverView({
             state={topics}
             client={client}
             onState={setTopics}
-            onChanged={refresh}
+            onChanged={() => refresh()}
             onRefused={setRefusal}
           />
         )}
@@ -4884,7 +4903,7 @@ export default function RiverView({
                       ? "None of the drives' maps is on this device."
                       : `${mapName ?? "This drive"} is not on this device.`
                   }
-                  onRetry={mapName === null ? undefined : river.retry}
+                  onRetry={mapName === null ? undefined : () => river.retry()}
                   settings={!detached}
                 />
               )}
@@ -5037,7 +5056,8 @@ export default function RiverView({
                         load={shell.folderTexts}
                         at={activeTexts}
                         onClose={closeActiveTexts}
-                        onChanged={refresh}
+                        several={(atlas?.drives.length ?? 0) > 1}
+                        onChanged={() => refresh(true)}
                       />
                     ) : null
                   }
@@ -5295,7 +5315,7 @@ export default function RiverView({
             connectionsShell={shell?.connections}
             onRefuse={(sentence) => setRefusal(sentence)}
             onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
-            onDone={refresh}
+            onDone={() => refresh()}
           />
         )}
         {opened !== null && NodeOpen !== null && (

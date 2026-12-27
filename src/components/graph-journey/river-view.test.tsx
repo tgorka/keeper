@@ -37,6 +37,8 @@ import {
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import {
   findNodes,
+  HOME_DOMAIN,
+  HOME_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   RIVER_IDS,
@@ -479,6 +481,86 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
         title: "Journal",
       });
       expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(RIVER_IDS.journal);
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  /** The texts of a folder as one line, with what the panel is told. */
+  const texts: JourneyShell = {
+    ...desktopJourneyShell,
+    folderTexts: async () => (props) => (
+      <div data-testid="fake-folder-texts">
+        {`${props.at.folder}${props.several ? ` in ${props.at.domain}` : ""}`}
+        <button type="button" onClick={props.onChanged}>
+          Approve
+        </button>
+      </div>
+    ),
+  };
+  const lead = (drive: DomainVm, folder: string) =>
+    openProposedTexts({
+      ...drive,
+      folder,
+      link: `keeper://d/${drive.domain}/node/${folder}`,
+      title: folder,
+    });
+
+  it("opens the texts of a drive's own folder, which the map folds into its root", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient([RIVER_DOMAIN, HOME_DOMAIN]);
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await screen.findByRole("list", { name: "All drives entries" });
+      lead(HOME_DOMAIN, HOME_IDS.folder);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `${HOME_IDS.folder} in ${HOME_DOMAIN.domain}`,
+      );
+      expect(crumbs()).toEqual(["All drives"]);
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("reads the folder it stands on again after a decision, not where it last failed to go", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      await opened(fake, texts);
+      fake.fail = STORAGE_FAILED;
+      fireEvent.click(button(RIVER_IDS.notes));
+      await screen.findByRole("alert");
+      fake.fail = null;
+      lead(RIVER_DOMAIN, RIVER_IDS.root);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(RIVER_IDS.root);
+      const asked = fake.rivers.length;
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(fake.rivers.length).toBeGreaterThan(asked));
+      expect(last(fake.rivers)?.focus ?? RIVER_IDS.root).toBe(RIVER_IDS.root);
+      await waitFor(() => expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river"));
+      expect(screen.getByTestId("fake-folder-texts")).toBeInTheDocument();
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("gives the stone the focus when a lead finds nothing and nobody has it", async () => {
+    resetRequestedPlaceForTest();
+    fakeClient();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={texts} />);
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+      (document.activeElement as HTMLElement | null)?.blur();
+      lead(HOME_DOMAIN, HOME_IDS.folder);
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+      await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
+      expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
     } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();

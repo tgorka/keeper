@@ -151,7 +151,7 @@ describe("FolderTextsStone (E02-REQ-06)", () => {
     const onClose = vi.fn();
     const onChanged = vi.fn();
 
-    render(<FolderTextsStone at={AT} onClose={onClose} onChanged={onChanged} />);
+    render(<FolderTextsStone at={AT} several={false} onClose={onClose} onChanged={onChanged} />);
 
     const region = screen.getByRole("region", { name: "Proposed texts" });
     expect(region).toHaveClass("dark", "room-river", "place-stone-surface", "folder-texts-stone");
@@ -199,7 +199,7 @@ describe("FolderTextsStone (E02-REQ-06)", () => {
     render(
       <div>
         <button type="button">Outside control</button>
-        <FolderTextsStone at={AT} onClose={onClose} onChanged={vi.fn()} />
+        <FolderTextsStone at={AT} several={false} onClose={onClose} onChanged={vi.fn()} />
       </div>,
     );
     await screen.findByRole("list", { name: "Texts of study" });
@@ -247,14 +247,52 @@ describe("FolderTextsStone (E02-REQ-06)", () => {
     const { rerender } = render(<FolderTexts at={AT} />);
     expect(await screen.findByRole("list", { name: "Texts of study" })).toBeInTheDocument();
 
-    // Switching to another folder resets the prior list immediately and shows TEXTS_NONE when empty.
+    // The other folder's texts are on their way: nothing of the first can be decided meanwhile.
+    let come = () => {};
+    const slow = new Promise<void>((resolve) => {
+      come = resolve;
+    });
+    const answer = vi.mocked(proposedTexts).getMockImplementation();
+    vi.mocked(proposedTexts).mockImplementationOnce(async (at) => {
+      await slow;
+      return (answer as NonNullable<typeof answer>)(at);
+    });
     rerender(
       <FolderTexts
         at={{ server: AT.server, domain: AT.domain, folder: "m-empty", title: "empty" }}
       />,
     );
-    expect(await screen.findByText(TEXTS_NONE)).toBeInTheDocument();
     expect(screen.queryByRole("list", { name: "Texts of study" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
+    await act(async () => come());
+    expect(await screen.findByText(TEXTS_NONE)).toBeInTheDocument();
+  });
+
+  it("says whose texts these are where the map holds several drives", async () => {
+    answerWith([studyFixture()]);
+    const props = { at: AT, onClose: vi.fn(), onChanged: vi.fn() };
+    const { rerender } = render(<FolderTextsStone {...props} several />);
+    expect(
+      screen.getByRole("region", { name: `Proposed texts in ${AT.domain}` }),
+    ).toBeInTheDocument();
+    rerender(<FolderTextsStone {...props} several={false} />);
+    expect(screen.getByRole("region", { name: "Proposed texts" })).toBeInTheDocument();
+    await screen.findByRole("list", { name: "Texts of study" });
+  });
+
+  it("takes the focus from nobody who began to write elsewhere while it came", async () => {
+    answerWith([studyFixture()]);
+    const search = document.createElement("input");
+    document.body.append(search);
+    try {
+      search.focus();
+      render(<FolderTextsStone at={AT} several={false} onClose={vi.fn()} onChanged={vi.fn()} />);
+      await screen.findByRole("list", { name: "Texts of study" });
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+      expect(search).toHaveFocus();
+    } finally {
+      search.remove();
+    }
   });
 });
 

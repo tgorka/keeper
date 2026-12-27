@@ -88,10 +88,17 @@ export function openProposedTexts({
   link,
   title,
 }: ProposedTextsLead): boolean {
+  const inSettings = () =>
+    viewIsThere("settings") && goToView("settings", () => askForTexts(folder));
   const resolvedLink = link ?? (domain === undefined ? null : nodeLink(domain, folder));
   if (resolvedLink !== null) {
     const landed = landOnRiverNodeNow(resolvedLink, {
       onArrive: (located) => {
+        // A link names no server: of two with a drive of one name it may have found the other's.
+        if (server !== undefined && located.server !== server) {
+          inSettings();
+          return;
+        }
         openFolderTexts({
           server: server ?? located.server,
           domain: domain ?? located.domain,
@@ -104,10 +111,5 @@ export function openProposedTexts({
       return true;
     }
   }
-  if (!viewIsThere("settings")) {
-    return false;
-  }
-  return goToView("settings", () => {
-    askForTexts(folder);
-  });
+  return inSettings();
 }

@@ -188,7 +188,8 @@ export interface River extends RiverState {
   stay(): void;
   /** How many stones the right bank draws: flags beside it may leave room for fewer than a page. */
   setBankShown(count: number): void;
-  retry(): void;
+  /** `here`: what is shown, and not what was asked last, which may be a journey that failed. */
+  retry(here?: boolean): void;
 }
 
 export type Revisited = "landed" | "gone" | "failed";
@@ -771,16 +772,19 @@ export function useRiver(start?: RiverFocus, queries = true): River {
     setBankShown: useCallback((count) => {
       bankShown.current = count;
     }, []),
-    retry: useCallback(() => {
-      const now = latest.current;
-      if (now.atlas === null || now.absent !== null) {
-        loadDomains();
-        return;
-      }
-      now.atlas.forget();
-      // A watch that failed or was refused (the graph not here yet) is open again after Retry.
-      setWatchEpoch((n) => n + 1);
-      void load(now.atlas, now.asked, true);
-    }, [load, loadDomains]),
+    retry: useCallback(
+      (here = false) => {
+        const now = latest.current;
+        if (now.atlas === null || now.absent !== null) {
+          loadDomains();
+          return;
+        }
+        now.atlas.forget();
+        // A watch that failed or was refused (the graph not here yet) is open again after Retry.
+        setWatchEpoch((n) => n + 1);
+        void load(now.atlas, here ? now.shown : now.asked, true);
+      },
+      [load, loadDomains],
+    ),
   };
 }

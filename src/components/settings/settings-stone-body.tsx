@@ -33,6 +33,7 @@ import { usePlatformStore } from "@/lib/stores/platform";
 import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { useUpdateStore } from "@/lib/stores/update";
+import { typesElsewhere } from "@/lib/typing";
 import { cn } from "@/lib/utils";
 
 const NOTE_KINDS: readonly { kind: DeviceNoteKind; title: string }[] = [
@@ -235,8 +236,9 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
   // `view.focusRiver("place")` in `use-walk.ts` and `PlaceStone`'s subhead focus cannot steal
   // focus back; clears only matching `focusSeq` once landed so StrictMode double-effects and
   // delayed `LateSettingsPlace` / async section hydration survive intact (all-in-river E02-REQ-05).
-  // Bounded by a 3 s timeout and cancelled immediately on user pointer/keyboard input so an empty
-  // section or permanently disabled target never leaks the observer or hijacks focus/scroll.
+  // Bounded by a 3 s timeout and given up at the person's first press or key, wherever that is, so an
+  // empty section or a disabled target never keeps the observer, and nobody who has begun to write in
+  // the search bar meanwhile is taken out of it.
   useEffect(() => {
     const root = containerRef.current;
     if (focusSection === null || root === null || !stoneIds.includes(focusSection)) {
@@ -283,8 +285,8 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       }
       clearTimeout(timer);
       observer.disconnect();
-      root.removeEventListener("pointerdown", abort, true);
-      root.removeEventListener("keydown", abort, true);
+      window.removeEventListener("pointerdown", abort, true);
+      window.removeEventListener("keydown", onKey, true);
     };
 
     const abort = () => {
@@ -293,8 +295,17 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       settingsStoneStore.getState().clearFocus(seq);
     };
 
+    /** A key held down since before the landing is the press that led here. */
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.repeat) abort();
+    };
+
     const tryLand = (): boolean => {
       if (cancelled) return false;
+      if (typesElsewhere(root)) {
+        abort();
+        return false;
+      }
       const sectionEl = root.querySelector<HTMLElement>(
         `[data-settings-section="${CSS.escape(focusSection)}"]`,
       );
@@ -331,8 +342,8 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       schedule();
     });
     const timer = setTimeout(abort, 3_000);
-    root.addEventListener("pointerdown", abort, true);
-    root.addEventListener("keydown", abort, true);
+    window.addEventListener("pointerdown", abort, true);
+    window.addEventListener("keydown", onKey, true);
     observer.observe(root, {
       childList: true,
       subtree: true,

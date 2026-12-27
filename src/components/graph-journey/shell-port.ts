@@ -117,6 +117,8 @@ export interface ConversationChatProps {
 
 export interface FolderTextsStoneProps {
   at: { server: string; domain: string; folder: string; title: string };
+  /** The map holds several drives: the panel says whose texts these are. */
+  several: boolean;
   onClose(): void;
   onChanged(): void;
 }
