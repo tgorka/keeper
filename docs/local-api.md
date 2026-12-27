@@ -412,7 +412,9 @@ starts beside it.
   gets a new one, so nothing an earlier connection left is met again. `companion.disconnect` ends the window, waits until
   its process and the browser engine's are known to be over, and removes it; what could not be removed is the error
   `window_data_left`, and it is tried again when keeper starts and when a window opens. The window's size and place are in
-  `companion/window.json`.
+  `companion/window.json`. In the web data itself the file `last` names the conversation that stood in the window last, by its
+  environment's id and its own: opened as it was by a keeper that runs again, the window begins there, with its first load.
+  A page of `/linked/…` is not noted.
 - **Saving a file.** It arrives in the window's own web data first; then the window asks where it goes, in the desktop's own
   dialog, and moves it there. One that did not arrive whole or could not be written is said, and nothing of it stays.
 - **What it leaves nobody.** Neither it nor the browser engine's processes leave a core dump, and on Linux no other
@@ -423,7 +425,7 @@ starts beside it.
   dialog; then it loads the place the person was at.
 - **Its look** is keeper's: a document-start script stores a `keeper` theme, made from `src/index.css`'s tokens in
   light and dark (`src/companion-theme/`), among the person's own themes in that window's storage and picks it,
-  following the system's appearance. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
+  following the system's appearance: once, and again when keeper's theme changed. In between the theme is the person's to choose there. It replaces only what it wrote: a `keeper` theme the person edited there stays, and
   so does a list it cannot read. The same script folds T3 Code's list of threads once, where that window's storage says
   nothing of it yet: the window's 1200 pixels then hold the chat and its docked details, which T3 Code draws unfolded
   and folds for each conversation by itself. keeper writes nothing into T3 Code's home and changes nothing of any other
@@ -976,6 +978,20 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.
+  An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
+  `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
+  person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
+  `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
+  and retries until both succeed) are the person's alone, in keeper's window: to every door they are unknown operations.
+  A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
+  (`a2uiKeptTtlMs`), for the person alone.
+  A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.
+  When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
+  `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
+  polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it
+  shows; after a restart of keeper you may have to poll once more
+  ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
   Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
   listed under Not defended below.
 

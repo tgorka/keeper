@@ -5,7 +5,12 @@
  * carrying a caller-chosen idempotency `commandId` so a retry after a dropped
  * connection sends at most once.
  */
-export type SendInput = { threadId: string, text: string, 
+export type SendInput = { threadId: string, 
+/**
+ * The environment that holds the conversation: another than this device's
+ * own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+ */
+environmentId?: string, text: string, 
 /**
  * Idempotency id for this send (UUID); retries reuse the same value.
  */

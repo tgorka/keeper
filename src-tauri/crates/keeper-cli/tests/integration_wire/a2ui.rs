@@ -59,7 +59,7 @@ struct McpDoor {
 
 impl McpDoor {
     async fn start(state: &Path) -> Self {
-        let mut child = tokio::process::Command::new(BIN)
+        let mut child = crate::own_home::alone(tokio::process::Command::new(BIN))
             .args(["mcp", "--state"])
             .arg(state)
             .stdin(Stdio::piped())
@@ -154,7 +154,21 @@ async fn the_wire_reaches_the_store_under_its_rule() {
             )
             .await
             .expect_err("decide");
-        assert_eq!(bytes(emit), bytes(unknown), "{door:?}");
+        assert_eq!(bytes(emit), bytes(unknown.clone()), "{door:?}");
+        // D-125: nor is there a check of a saved state, a restore, or anything
+        // keeper kept by itself.
+        for operation in [
+            "a2ui.state_check",
+            "a2ui.surface_restore",
+            "a2ui.kept_list",
+            "a2ui.kept_remove",
+        ] {
+            let refused = client
+                .call(operation, json!({"text": "{}"}), through(door, "r1"))
+                .await
+                .expect_err("decide");
+            assert_eq!(bytes(refused), bytes(unknown.clone()), "{operation}");
+        }
     }
 
     // REQ-10: one call_id answers one token; another input conflicts.
@@ -314,12 +328,21 @@ async fn the_mcp_door_says_what_present_does() {
         "a2ui.state_patch",
         "a2ui.state_get",
         "a2ui.state_snapshot",
+        "a2ui.state_export",
         "a2ui.action_poll",
     ] {
         assert!(ids.contains(&id), "{id} in {ids:?}");
     }
     assert!(!ids.contains(&"a2ui.state_watch"), "no stream: {ids:?}");
-    assert!(!ids.contains(&"a2ui.action_emit"), "no decide: {ids:?}");
+    for decide in [
+        "a2ui.action_emit",
+        "a2ui.state_check",
+        "a2ui.surface_restore",
+        "a2ui.kept_list",
+        "a2ui.kept_remove",
+    ] {
+        assert!(!ids.contains(&decide), "no decide: {ids:?}");
+    }
     for line in &lines {
         if line["effect"] == "present" {
             assert_eq!(line["note"], PRESENT_NOTE, "{line}");
@@ -370,7 +393,12 @@ async fn the_mcp_door_says_what_present_does() {
         .as_str()
         .expect("a token")
         .to_owned();
-    for operation in ["a2ui.state_get", "a2ui.state_snapshot", "a2ui.action_poll"] {
+    for operation in [
+        "a2ui.state_get",
+        "a2ui.state_snapshot",
+        "a2ui.state_export",
+        "a2ui.action_poll",
+    ] {
         let read = door
             .call(
                 "call_operation",
@@ -443,7 +471,7 @@ async fn the_mcp_door_with_no_listener_says_keeper_is_not_running() {
 }
 
 fn cli(args: &[&str], state: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(args).arg("--state").arg(state);
     cmd.env_remove("KEEPER_GRAPH_TOKEN");
     cmd
@@ -485,7 +513,8 @@ async fn the_thin_client_draws_and_follows() {
     let listening = Listening::start(dir.path(), &store, true);
 
     // Every wire-reachable a2ui operation is listed and is a verb; the
-    // person's `action_emit` (decide) is neither.
+    // person's own (`action_emit`, `state_check`, `surface_restore`,
+    // `kept_list`, `kept_remove`: decide) are neither.
     let (code, out) = run(cli(&["--json", "describe", "a2ui"], dir.path())).await;
     assert_eq!(code, Some(0), "{out}");
     let mut listed: Vec<String> = last_json(&out)["operations"]
@@ -499,6 +528,7 @@ async fn the_thin_client_draws_and_follows() {
         listed,
         [
             "a2ui.action_poll",
+            "a2ui.state_export",
             "a2ui.state_get",
             "a2ui.state_patch",
             "a2ui.state_snapshot",
@@ -512,8 +542,10 @@ async fn the_thin_client_draws_and_follows() {
         let (code, out) = run(cli(&["a2ui", &verb, "--help"], dir.path())).await;
         assert_eq!(code, Some(0), "{verb}: {out}");
     }
-    let (code, _) = run(cli(&["a2ui", "action-emit", "--help"], dir.path())).await;
-    assert_ne!(code, Some(0), "action_emit is no thin-client verb");
+    for verb in ["action-emit", "state-check", "surface-restore"] {
+        let (code, _) = run(cli(&["a2ui", verb, "--help"], dir.path())).await;
+        assert_ne!(code, Some(0), "{verb} is no thin-client verb");
+    }
 
     let (code, out) = run(cli(
         &[
@@ -689,7 +721,7 @@ async fn b3_describe_every_operation_with_a2ui_composed() {
         .map(|l| l["id"].as_str().unwrap().to_owned())
         .collect();
     assert!(structured(&found).get("next_cursor").is_none(), "{ids:?}");
-    assert_eq!(ids.iter().filter(|id| id.starts_with("a2ui.")).count(), 6);
+    assert_eq!(ids.iter().filter(|id| id.starts_with("a2ui.")).count(), 7);
     for id in &ids {
         let described = door
             .call("describe_operation", json!({"operation": id}))

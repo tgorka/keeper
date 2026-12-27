@@ -28,6 +28,20 @@ export function onQuiet(listener: () => void): () => void {
   return () => void listeners.delete(listener);
 }
 
+/** Does `run` now, or once as soon as quiet is over. Called before that, the answer takes it back. */
+export function afterQuiet(run: () => void): () => void {
+  if (!isQuiet()) {
+    run();
+    return () => {};
+  }
+  const off = onQuiet(() => {
+    if (isQuiet()) return;
+    off();
+    run();
+  });
+  return off;
+}
+
 export const useQuiet = (): boolean => useSyncExternalStore(onQuiet, isQuiet);
 
 /**

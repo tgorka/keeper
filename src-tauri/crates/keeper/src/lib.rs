@@ -460,6 +460,33 @@ pub fn run() {
     run_with(Mode::Launch);
 }
 
+/// Whether anything of protection stands in the data directory (D-118). keeper
+/// has no key yet: what is closed stays closed, and nothing is made anew. Built
+/// with another SQLite, or where the directory cannot be read, keeper does not
+/// start.
+pub(crate) fn tell_how_the_data_stands(
+    untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
+    data_dir: Option<std::path::PathBuf>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const CORE: &[&str] = keeper_daemon::state::CORE;
+    // A phone has no socket and no store beside it.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    const CORE: &[&str] = &["keeper.db"];
+    // Without a data directory no store of keeper's opens at all.
+    let device = data_dir.map(|dir| keeper_keyed::Device::new(dir, CORE));
+    let Err(error) = untold.and_then(|untold| untold.without_a_key(device.as_slice())) else {
+        return;
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        launch::say(|| tracing::error!("{error}"));
+        std::process::exit(1);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    panic!("{error}");
+}
+
 /// How this process was started (story E02 S3, KD/AD-7).
 pub enum Mode {
     /// From a launcher, the Dock or a link: the launcher path decides
@@ -556,6 +583,10 @@ fn hosting(mode: Mode) -> Hosted {
 /// [`run`], for a process `main` started as `mode`.
 pub fn run_with(mode: Mode) {
     refuse_lfs_filter_invocation();
+    // No database file opens until `tell_how_the_data_stands` (D-118). A phone
+    // begins and tells in `AppState::new`, which decides its data directory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let untold = keeper_keyed::begin();
     let context = tauri::generate_context!();
     // The data directory's lock, before anything opens the data (story 123.3,
     // A-2, SR-4): before `ipc::AppState::new` opens `archive.db` and the
@@ -572,7 +603,12 @@ pub fn run_with(mode: Mode) {
     // install's directory exists, private, before the launcher asks for its
     // locks.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    wire::prepare_data_dir();
+    {
+        wire::prepare_data_dir();
+        // Before the launcher reads `wire/state.db`, and before `AppState`.
+        let data_dir = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform).ok();
+        tell_how_the_data_stands(untold, data_dir);
+    }
     // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
     // answers, never takes `keeper.lock`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

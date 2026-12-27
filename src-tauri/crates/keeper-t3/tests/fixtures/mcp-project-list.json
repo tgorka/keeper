@@ -1,0 +1,67 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      "authorization": "Bearer fake-list-token-one",
+      "mcp-session-id": "fake-mcp-session",
+      "mcp-protocol-version": "2025-06-18"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {
+        "name": "t3_project_list",
+        "arguments": {
+          "environmentId": "30000000-0000-4000-8000-00000000000b",
+          "limit": 100
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"projects\":[{\"id\":\"30000000-0000-4000-8000-000000000003\",\"title\":\"Garden\",\"workspaceRoot\":\"/srv/birch/work/garden\",\"repositoryIdentity\":null,\"faviconPath\":null,\"projectIcon\":null,\"defaultModelSelection\":null,\"defaultThreadEnvMode\":null,\"autoPull\":false,\"scripts\":[],\"trackedFolders\":[],\"pinnedAt\":null,\"archivedAt\":null,\"createdAt\":\"2026-12-26T12:36:14.111Z\",\"updatedAt\":\"2026-12-26T12:36:14.111Z\",\"deletedAt\":null}],\"nextCursor\":null}"
+          }
+        ],
+        "structuredContent": {
+          "projects": [
+            {
+              "id": "30000000-0000-4000-8000-000000000003",
+              "title": "Garden",
+              "workspaceRoot": "/srv/birch/work/garden",
+              "repositoryIdentity": null,
+              "faviconPath": null,
+              "projectIcon": null,
+              "defaultModelSelection": null,
+              "defaultThreadEnvMode": null,
+              "autoPull": false,
+              "scripts": [],
+              "trackedFolders": [],
+              "pinnedAt": null,
+              "archivedAt": null,
+              "createdAt": "2026-12-26T12:36:14.111Z",
+              "updatedAt": "2026-12-26T12:36:14.111Z",
+              "deletedAt": null
+            }
+          ],
+          "nextCursor": null
+        },
+        "isError": false
+      }
+    }
+  }
+}

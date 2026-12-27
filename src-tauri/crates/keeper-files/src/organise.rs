@@ -21,6 +21,7 @@ use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::{Entry, Kind};
 use keeper_files_api::wire::WireOp;
 use keeper_files_api::CHANGE_LIMIT;
+use keeper_ports::{ReplicaError, CREDENTIAL_REFUSED};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
@@ -86,6 +87,19 @@ pub fn sentence(error: &FilesError) -> String {
         FilesError::Marked(why) => why.clone(),
         FilesError::NotAFolder(_) => "That is a file, not a folder.".to_owned(),
         FilesError::NotAFile(_) => "That is a folder, not a file.".to_owned(),
+        // A code the contract has no refusal for: the server's own rules turned the change down.
+        // It says nothing to a person, so it goes to the log and they get the plain fact.
+        FilesError::Replica(
+            ReplicaError::Rejected { code, .. }
+            | ReplicaError::Remote {
+                code,
+                retryable: false,
+                ..
+            },
+        ) if code != CREDENTIAL_REFUSED => {
+            tracing::warn!(%code, "files: the server refused a change with a code keeper has no words for");
+            "The server refused this change.".to_owned()
+        }
         other => other.to_string(),
     }
 }
@@ -1615,8 +1629,51 @@ impl Files {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{free_name, put_said, run_summary, size_text, source_path, UploadOutcomeKind};
-    use crate::PutOutcome;
+    use keeper_files_api::refusal::Code;
+    use keeper_ports::{ReplicaError, CREDENTIAL_REFUSED};
+
+    use super::{
+        free_name, put_said, run_summary, sentence, size_text, source_path, UploadOutcomeKind,
+    };
+    use crate::{FilesError, PutOutcome};
+
+    #[test]
+    fn a_refusal_keeper_has_no_words_for_is_told_in_plain_ones() {
+        let code = "hq.v1.author_actor".to_owned();
+        let message = code.clone();
+        for error in [
+            ReplicaError::Rejected {
+                code: code.clone(),
+                message: message.clone(),
+            },
+            ReplicaError::Remote {
+                code,
+                message,
+                retryable: false,
+            },
+        ] {
+            assert_eq!(
+                sentence(&FilesError::Replica(error)),
+                "The server refused this change."
+            );
+        }
+        // What the contract has a refusal for keeps its own sentence.
+        let forbidden = FilesError::Refused {
+            code: Code::Forbidden,
+            detail: None,
+        };
+        assert_eq!(sentence(&forbidden), "You may not change this drive.");
+        // A sign-in the server does not take is no refusal of the change.
+        let signed_out = ReplicaError::Remote {
+            code: CREDENTIAL_REFUSED.to_owned(),
+            message: "sign in again".to_owned(),
+            retryable: false,
+        };
+        assert_eq!(
+            sentence(&FilesError::Replica(signed_out)),
+            format!("{CREDENTIAL_REFUSED}: sign in again")
+        );
+    }
 
     #[test]
     fn a_put_sent_without_its_answer_is_not_counted_as_waiting_for_the_network() {

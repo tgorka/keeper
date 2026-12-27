@@ -175,8 +175,14 @@ pub fn rank(drive: &Drive, question: &SearchQuestion) -> Result<SearchRanking, T
         }
         Ok(ranked)
     });
+    let ranked = ranked?;
+    if !drive.keep {
+        // What the last question met is over, and no writer says so.
+        drive.well();
+        index.problem = None;
+    }
     Ok(SearchRanking {
-        ranked: ranked?,
+        ranked,
         index,
         late,
     })

@@ -448,6 +448,7 @@ async fn companion_operations_other_than_keep_do_not_wait_for_binding() {
         "companion.organize",
         "companion.connect",
         "companion.disconnect",
+        "companion.other_machines",
         "companion.save",
         "companion.settings",
         "companion.transcript",
@@ -1237,6 +1238,11 @@ mod daemon_mode {
             // A decide of the agent surfaces' module, and a real `present`.
             ("a2ui.action_emit", false),
             ("a2ui.surface_upsert", false),
+            // Saved and kept states of a panel are the main window's alone.
+            ("a2ui.state_check", false),
+            ("a2ui.surface_restore", false),
+            ("a2ui.kept_list", false),
+            ("a2ui.kept_remove", false),
             ("graph.annotate", false),
             // The person's own work on the drive's files there, and where a
             // file is; none of the files module's other reads or writes.
@@ -1277,6 +1283,7 @@ mod daemon_mode {
             ("companion.disconnect", false),
             ("companion.keep", false),
             ("companion.settings", false),
+            ("companion.other_machines", false),
             ("companion.window", false),
             ("companion.window_sign_in", false),
             ("companion.needs", false),
@@ -1311,6 +1318,9 @@ mod daemon_mode {
         assert_eq!(effect_of("graph.edit"), Some(Effect::Write));
         assert_eq!(effect_of("a2ui.action_emit"), Some(Effect::Decide));
         assert_eq!(effect_of("a2ui.surface_upsert"), Some(Effect::Present));
+        assert_eq!(effect_of("a2ui.surface_restore"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.kept_list"), Some(Effect::Decide));
+        assert_eq!(effect_of("a2ui.kept_remove"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.status"), Some(Effect::Read));
         assert_eq!(effect_of("companion.threads"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.save"), Some(Effect::Decide));

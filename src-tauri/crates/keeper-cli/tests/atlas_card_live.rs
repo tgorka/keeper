@@ -18,6 +18,7 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Value};
 
 mod mcp_common;
+mod own_home;
 mod reaped;
 mod standin;
 use mcp_common::*;

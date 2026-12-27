@@ -4,7 +4,7 @@ use keeper_settings_api::search::SearchDoc;
 use rusqlite::Connection;
 
 use super::*;
-use crate::store::{self, Trouble};
+use crate::store::Trouble;
 use crate::write::{self, Took};
 
 const GO_ON: &dyn Fn() -> Result<(), Trouble> = &|| Ok(());
@@ -41,11 +41,10 @@ fn a_text_that_takes_too_long_is_put_aside_and_tried_after_the_others() {
     let world = World::new();
     world.file(10, ROOT, "a.html", "<p>Zwrot kaucji.</p>");
     world.file(11, ROOT, "b.md", "# Umowa\n\nZwrot kaucji.");
-    let file = world.index_file();
     let found = |indexes: Indexes| Asked(Arc::new(indexes)).words("kaucji").len();
 
     let indexes = opened(&world, Duration::ZERO);
-    let mut db = store::open(&file).expect("the file");
+    let mut db = world.opened();
     assert_eq!(read_all(&indexes, &mut db), 2);
     let progress = indexes.drives[0].progress();
     assert_eq!((progress.due, progress.held, progress.missing), (0, 0, 2));
@@ -84,7 +83,7 @@ fn a_text_that_takes_too_long_is_put_aside_and_tried_after_the_others() {
 fn one_that_was_only_unlucky_is_read_the_second_time() {
     let world = World::new();
     world.file(10, ROOT, "a.md", "# Umowa\n\nZwrot kaucji.");
-    let mut db = store::open(&world.index_file()).expect("the file");
+    let mut db = world.opened();
     read_all(&opened(&world, Duration::ZERO), &mut db);
     let indexes = opened(&world, write::TOO_LONG);
     write::slow(&indexes.drives[0], &mut db, GO_ON).expect("a try");

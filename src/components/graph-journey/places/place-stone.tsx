@@ -24,7 +24,15 @@ import {
 import { toast } from "sonner";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { DRAWN_FACE, LEAST_VIEW, STONE_BAR_PX, stoneRoom } from "@/lib/places/stone-room";
+import {
+  DRAWN_FACE,
+  OF_A_CONVERSATION,
+  ofAView,
+  roomAskWater,
+  STONE_BAR_PX,
+  type StoneNeeds,
+  stoneRoom,
+} from "@/lib/places/stone-room";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
@@ -54,6 +62,7 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 export { historyRows } from "./history-rows";
 export { searchesFace, settingsFace } from "./own-faces";
 export { pinsFace } from "./pins-stone";
+export { standRoom } from "./room-stone";
 
 interface FromPlace {
   onTarget(target: PlaceTarget): void;
@@ -745,21 +754,71 @@ export function wide(
   { face }: Pick<PlaceVm, "face">,
 ): WritingLayout | null {
   if (layout === null || face.draw === undefined) return layout;
-  const made = WIDE.get(layout) ?? widened(layout, size);
-  WIDE.set(layout, made);
-  return made;
+  return widened(layout, size, OF_A_CONVERSATION);
 }
 
-/** One for each layout, which is another one with each size: the map asks at every drawing. */
-const WIDE = new WeakMap<WritingLayout, WritingLayout>();
+/**
+ * The same rock for a view of keeper's own that asks for `width` (and optional `height` floor and
+ * preferred face width `prefer`, D-123). The bank is folded away under it, so what stands there
+ * keeps the room it had. The layout comes back as it was where the map has no such stone.
+ */
+export const forRoom = (
+  layout: WritingLayout | null,
+  size: { width: number; height: number },
+  width: number,
+  height?: number,
+  prefer?: number,
+): WritingLayout | null => layout && widened(layout, size, ofAView(width, height, prefer));
 
-function widened(layout: WritingLayout, size: { width: number; height: number }): WritingLayout {
-  const { river, side, parent, house } = layout;
-  const room = stoneRoom(size, house.left + LIGHT_PX);
+/**
+ * One for each layout and what needs the room: a layout is another one with each size, and the map asks at every drawing. What
+ * needs it is a part of the key, or a view would have a conversation's rock.
+ */
+const WIDE = new WeakMap<WritingLayout, Map<string, WritingLayout>>();
+
+function widened(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  needs: StoneNeeds,
+): WritingLayout {
+  const made = WIDE.get(layout) ?? new Map<string, WritingLayout>();
+  WIDE.set(layout, made);
+  const key = [needs.width, needs.prefer ?? "", needs.height, needs.map, needs.bank].join();
+  const known = made.get(key) ?? widen(layout, size, needs);
+  made.set(key, known);
+  return known;
+}
+
+function widen(
+  layout: WritingLayout,
+  size: { width: number; height: number },
+  needs: StoneNeeds,
+): WritingLayout {
+  const { river, side, ask, parent, house } = layout;
+  const room = stoneRoom(size, house.left + LIGHT_PX, needs);
   // An Inspector takes of the height too.
-  const low = river.height * DRAWN_FACE.height < LEAST_VIEW.height + STONE_BAR_PX;
+  const low = river.height * DRAWN_FACE.height < needs.height + STONE_BAR_PX;
   if (room === null || low) return layout;
   const { left, width, channel, bank } = room;
+  if (needs.bank === 0) {
+    const water = roomAskWater(size.width, room);
+    if (water === null) {
+      return { ...layout, river: { ...river, left, width }, askBeside: false };
+    }
+    const askWidth = Math.min(310, water.width * 0.9);
+    return {
+      ...layout,
+      river: { ...river, left, width },
+      side: { ...side, left: water.left, width: water.width },
+      ask: {
+        left: water.left + (water.width - askWidth) / 2,
+        top: river.top + river.height - 64,
+        width: askWidth,
+        height: ask.height,
+      },
+      askBeside: true,
+    };
+  }
   const back = Math.min(255, left - 12);
   return {
     ...layout,

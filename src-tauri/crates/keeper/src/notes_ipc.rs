@@ -47,7 +47,7 @@ use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::index::{IndexEntry, IndexSnapshot, TagTerms};
 use keeper_notes::live_editor::{self, split_note, LiveEditor, SaveBase};
 use keeper_notes::node_facts::MadeNote;
-use keeper_notes::search_index::{self, MatchWhy, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::search_index::{self, MatchWhy, SearchIndex, SearchIndexError, SEARCH_DB_FILE};
 use keeper_notes::template_update::{
     self, TemplateUpdateAppliedVm, TemplateUpdateApplyReq, TemplateUpdateOfferVm,
     TemplateUpdateResultVm,
@@ -247,14 +247,6 @@ static SUBSCRIPTIONS: LazyLock<Mutex<HashMap<String, Subscription>>> =
 /// the default window until the first `notes_list` arrives, then follows it.
 static LAST_QUERY: LazyLock<Mutex<HashMap<String, Arc<NoteQueryReq>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-struct QueryEmbedding {
-    model: registry::EmbeddingModel,
-    text: String,
-    vector: Vec<f32>,
-}
-
-static LAST_EMBEDDING: LazyLock<Mutex<Option<QueryEmbedding>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Where the caret goes the first time a freshly created note is opened.
 ///
@@ -746,21 +738,6 @@ fn space_matches(
     !req.space_terms || lenses.iter().any(|lens| lens.admits(entry, body, now_ms))
 }
 
-fn meaning_notice(state: Option<&NoteSearchStateVm>, configured: bool) -> Option<String> {
-    match state {
-        Some(state) if state.phase == "refused" => Some(format!(
-            "Meaning is unavailable — {} Searching words only.",
-            state.sentence
-        )),
-        Some(state) if state.phase == "meaning" => None,
-        _ if configured => Some(
-            "Meaning is unavailable — meaning search is still indexing. Searching words only."
-                .to_owned(),
-        ),
-        _ => None,
-    }
-}
-
 /// Case-fold for the two note-picking searches: the wikilink completion prefix
 /// and Story 45.13's "which note should these files go into". Cheap on purpose
 /// — a prefix is matched on every keystroke against every entry, and a picker's
@@ -793,7 +770,6 @@ async fn project_list(
     req: &NoteQueryReq,
     lenses: &[&SpaceLens],
     whole: bool,
-    embedding: &mut Option<EmbeddingAnswer>,
 ) -> Result<NoteListVm, IpcError> {
     let snapshot = notes_vault::snapshot(&vault.id)
         .ok_or_else(|| notes_error(NotesError::VaultUnknown(vault.id.clone())))?;
@@ -809,57 +785,20 @@ async fn project_list(
     let mut public_req = req.clone();
     public_req.include_private = true;
     let tags = TagTerms::new(&req.tags);
-    let search_state = notes_vault::search_state(&vault.id);
-    let ready = search_state
-        .as_ref()
-        .is_some_and(|state| state.phase == "meaning");
-    let (vector, mut notice) = if text.is_empty() {
-        (None, None)
-    } else if !ready {
-        let configured = platform
-            .data_dir()
-            .ok()
-            .and_then(|dir| registry::get_embedding_model(&dir).ok())
-            .flatten()
-            .is_some();
-        (None, meaning_notice(search_state.as_ref(), configured))
-    } else {
-        if embedding.is_none() {
-            *embedding = Some(query_embedding(platform, &text).await);
-        }
-        match embedding.as_ref() {
-            Some(Ok(vector)) => (vector.as_ref(), None),
-            Some(Err(reason)) => (
-                None,
-                Some(format!(
-                    "Meaning is unavailable — {reason}. Searching words only."
-                )),
-            ),
-            None => (None, None),
-        }
-    };
-    let search = if text.is_empty()
-        || notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing")
-    {
-        None
-    } else {
-        SearchIndex::open_read_only(&vault.keeper_dir().join(SEARCH_DB_FILE)).ok()
+    // Notes meaning search is off: never read provider settings/credentials,
+    // never embed search queries, and never query stored vectors.
+    let mut notice = None;
+    let mut unread = None;
+    let search = match text.is_empty() {
+        true => None,
+        false => search_reader(vault, &mut unread),
     };
     let scores = search.as_ref().and_then(|index| {
-        let lexical = index.query(&text, search_index::LEXICAL_POOL).ok()?;
-        let vector = vector.and_then(|(model, vector)| {
-            match index.cosine_top_k(model, vector, search_index::VECTOR_POOL) {
-                Ok(scores) => Some(scores),
-                Err(_) => {
-                    notice = Some("Meaning is unavailable — the search index could not be read. Searching words only.".to_owned());
-                    None
-                }
-            }
-        });
-        Some(match vector {
-            Some(vector) => search_index::fuse(&lexical, &vector),
-            None => search_index::lexical_only(&lexical),
-        })
+        let lexical = index
+            .query(&text, search_index::LEXICAL_POOL)
+            .map_err(|error| not_read(&mut unread, &error))
+            .ok()?;
+        Some(search_index::lexical_only(&lexical))
     });
 
     // A space is the query DSL; everything else is the chip filter. A space also
@@ -869,7 +808,10 @@ async fn project_list(
     // left where it was. A union of spaces (AD-306) admits what any of them
     // admits, is ordered by the first, and caps per space below.
     let union = req.spaces.len() > 1;
-    let tests = lens_tests(vault, &snapshot, lenses, union);
+    let tests = lens_tests(vault, &snapshot, lenses, union, &mut unread);
+    if let Some(why) = unread {
+        notice = Some(why.to_owned());
+    }
     let now_ms = notes_vault::local_now_ms();
     // A union with a capped space caps each space on its own below, so the one
     // pass that tests the lenses records which of them admitted each entry —
@@ -1124,68 +1066,6 @@ fn report_selection(vault: &Vault, selection: counts::Selection, space: &str) {
             tracing::info!(vault = %vault.id, "notes: {message}");
         }
     }
-}
-
-type EmbeddingAnswer = Result<Option<(String, Vec<f32>)>, &'static str>;
-
-async fn query_embedding(
-    platform: &dyn keeper_core::platform::Platform,
-    query: &str,
-) -> EmbeddingAnswer {
-    use keeper_core::providers::embed;
-    let dir = platform
-        .data_dir()
-        .map_err(|_| "the settings could not be read")?;
-    let Some(model) =
-        registry::get_embedding_model(&dir).map_err(|_| "the model settings could not be read")?
-    else {
-        return Ok(None);
-    };
-    {
-        let cached = LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.model == model && cached.text == query)
-        {
-            return Ok(Some((model.model, cached.vector.clone())));
-        }
-    }
-    let endpoint = notes_vault::embedding_endpoint(platform, &model.provider)
-        .await
-        .map_err(|_| "the provider is unavailable")?;
-    let client = notes_vault::embedding_client().map_err(|_| "the provider is unavailable")?;
-    let inputs = vec![format!("{}{query}", embed::query_prefix(&model.model))];
-    let vectors = tokio::time::timeout(
-        Duration::from_secs(1),
-        embed::embed(
-            client,
-            &endpoint,
-            embed::EmbedRequest {
-                model: &model.model,
-                inputs,
-            },
-        ),
-    )
-    .await
-    .map_err(|_| "the model did not answer within 1 s")?
-    .map_err(|_| "the provider refused")?;
-    if registry::get_embedding_model(&dir)
-        .map_err(|_| "the model settings could not be read")?
-        .as_ref()
-        != Some(&model)
-    {
-        return Err("the model changed");
-    }
-    let vector = vectors
-        .into_iter()
-        .next()
-        .ok_or("the provider returned no embedding")?;
-    *LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(QueryEmbedding {
-        model: model.clone(),
-        text: query.to_owned(),
-        vector: vector.clone(),
-    });
-    Ok(Some((model.model, vector)))
 }
 
 /// A lazy body provider for the one predicate that needs bytes.
@@ -1585,8 +1465,15 @@ enum PromptWords {
 }
 
 impl PromptWords {
-    fn read(text: &str, index: Option<&SearchIndex>) -> Self {
-        match index.and_then(|index| index.query(text, search_index::LEXICAL_POOL).ok()) {
+    /// `unread` says why where the index is there and could not answer.
+    fn read(text: &str, index: Option<&SearchIndex>, unread: &mut Unread) -> Self {
+        let hits = index.and_then(|index| {
+            index
+                .query(text, search_index::LEXICAL_POOL)
+                .map_err(|error| not_read(unread, &error))
+                .ok()
+        });
+        match hits {
             Some(hits) => Self::Ids(hits.into_iter().map(|hit| hit.note_id).collect()),
             None => Self::Text(text.trim().to_owned()),
         }
@@ -1617,21 +1504,56 @@ impl LensTest {
     }
 }
 
+/// What a list says whose words were looked for in the titles alone, because the
+/// index that has the rest could not be read.
+const UNREAD: &str = "The search index could not be read, so what the notes say was not searched — rebuild the index.";
+
+/// The same where another only had it for the moment: it is as good as it was.
+const BUSY: &str =
+    "The search index is busy, so what the notes say was not searched — try again in a moment.";
+
+/// Why an index did not answer, for the person who asked: [`UNREAD`] or
+/// [`BUSY`].
+type Unread = Option<&'static str>;
+
+fn not_read(unread: &mut Unread, error: &SearchIndexError) {
+    match error {
+        SearchIndexError::Busy(_) => {
+            unread.get_or_insert(BUSY);
+        }
+        _ => *unread = Some(UNREAD),
+    }
+}
+
+/// The vault's search index to ask, once it is filled; `unread` says why where it
+/// is there and does not open.
+fn search_reader(vault: &Vault, unread: &mut Unread) -> Option<SearchIndex> {
+    if notes_vault::search_state(&vault.id).is_none_or(|state| state.phase == "indexing") {
+        return None;
+    }
+    let file = vault.keeper_dir().join(SEARCH_DB_FILE);
+    SearchIndex::open_read_only(&file)
+        .map_err(|error| {
+            if file.exists() {
+                not_read(unread, &error);
+            }
+        })
+        .ok()
+}
+
 fn lens_tests(
     vault: &Vault,
     snapshot: &IndexSnapshot,
     lenses: &[&SpaceLens],
     union: bool,
+    unread: &mut Unread,
 ) -> Vec<LensTest> {
     let prompted = lenses
         .iter()
         .any(|lens| union_prompt(lens, union).is_some());
-    let index = if prompted
-        && notes_vault::search_state(&vault.id).is_some_and(|state| state.phase != "indexing")
-    {
-        SearchIndex::open_read_only(&vault.keeper_dir().join(SEARCH_DB_FILE)).ok()
-    } else {
-        None
+    let index = match prompted {
+        true => search_reader(vault, unread),
+        false => None,
     };
     lenses
         .iter()
@@ -1642,7 +1564,8 @@ fn lens_tests(
                 query::bind_index(&mut query, snapshot);
                 query
             }),
-            words: union_prompt(lens, union).map(|text| PromptWords::read(text, index.as_ref())),
+            words: union_prompt(lens, union)
+                .map(|text| PromptWords::read(text, index.as_ref(), unread)),
         })
         .collect()
 }
@@ -1830,11 +1753,9 @@ pub fn notes_embedding_model_set(
     Ok(())
 }
 
-/// The embedding model changed: what the last query embedded with is stale,
-/// and every vault's index re-embeds. Also what a sync calls when it writes
-/// the model another device chose (Epic 84).
+/// The embedding model changed: clear any stored vectors. Saved-model settings
+/// remain writable, while Notes meaning search stays off.
 pub(crate) fn embedding_model_applied() {
-    *LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     notes_vault::embedding_model_changed();
 }
 
@@ -1881,7 +1802,6 @@ pub(crate) async fn project_vaults(
     let members = scope_members(req);
     let mut scope = merge::DriveScope::new(&members, home_of);
     let drives = req.search_drives(&vault.id);
-    let mut embedding = None;
     if let ([drive], true) = (drives.as_slice(), req.vault_ids.is_empty()) {
         let lenses = scope
             .for_drive(drive, member_lens)
@@ -1893,7 +1813,7 @@ pub(crate) async fn project_vaults(
             other = vault_of(drive)?;
             &other
         };
-        return project_list(platform, target, req, &lenses, false, &mut embedding).await;
+        return project_list(platform, target, req, &lenses, false).await;
     }
     let mut pages = Vec::new();
     let mut totals = Vec::new();
@@ -1909,13 +1829,9 @@ pub(crate) async fn project_vaults(
     for id in ids {
         let result = match vault_of(id) {
             Ok(target) => match scope.for_drive(id, member_lens) {
-                Ok(lenses) => {
-                    project_list(platform, &target, &inner, &lenses, true, &mut embedding)
-                        .await
-                        .map_err(|error| {
-                            format!("Drive {id} could not be listed: {}", error.message)
-                        })
-                }
+                Ok(lenses) => project_list(platform, &target, &inner, &lenses, true)
+                    .await
+                    .map_err(|error| format!("Drive {id} could not be listed: {}", error.message)),
                 Err((space, error)) => Err(unreadable_member(&target.name, space, error)),
             },
             Err(error) => Err(format!("Drive {id} could not be listed: {}", error.message)),
@@ -1934,7 +1850,15 @@ pub(crate) async fn project_vaults(
         matched = matched.saturating_add(answer.matched);
         hidden = hidden.saturating_add(answer.hidden);
         private = private.saturating_add(answer.private);
-        notice = notice.or(answer.notice);
+        notice = match (notice, answer.notice) {
+            // Whatever another drive had to say, this is said too, once.
+            (Some(said), Some(also))
+                if [UNREAD, BUSY].contains(&also.as_str()) && !said.contains(&also) =>
+            {
+                Some(format!("{said} {also}"))
+            }
+            (said, also) => said.or(also),
+        };
         if let Some(snapshot) = notes_vault::snapshot(id) {
             snapshots.insert(id.to_owned(), snapshot);
         }
@@ -7900,6 +7824,21 @@ mod tests {
         }
     }
 
+    /// Only an index that is not merely busy is one to rebuild.
+    #[test]
+    fn a_busy_index_is_not_one_to_rebuild() {
+        let busy = SearchIndexError::Busy(String::new());
+        let damaged = SearchIndexError::Damaged(String::new());
+        let mut why = None;
+        not_read(&mut why, &busy);
+        assert_eq!(why, Some(BUSY));
+        assert!(!BUSY.contains("rebuild"));
+        for error in [&damaged, &busy] {
+            not_read(&mut why, error);
+            assert_eq!(why, Some(UNREAD));
+        }
+    }
+
     /// A vault rooted at a real scratch directory, following `notes_vault`'s
     /// convention — `tempfile` is not a dependency of this crate.
     fn test_vault(tag: &str) -> Vault {
@@ -7991,23 +7930,6 @@ mod tests {
             "# Inbox\n"
         );
         std::fs::remove_dir_all(&vault.root).ok();
-    }
-
-    #[test]
-    fn refused_meaning_reports_the_provider_remedy_not_indexing() {
-        let state = NoteSearchStateVm {
-            vault_id: "v".into(),
-            phase: "refused".into(),
-            indexed: 0,
-            total: 0,
-            embedded: 0,
-            embeddable: 0,
-            model: "model".into(),
-            sentence: "Choose a reachable provider.".into(),
-        };
-        let notice = meaning_notice(Some(&state), true).expect("notice");
-        assert!(notice.contains(&state.sentence));
-        assert!(!notice.contains("still indexing"));
     }
 
     #[tokio::test]

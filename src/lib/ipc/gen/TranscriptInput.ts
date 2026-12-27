@@ -5,6 +5,11 @@
  */
 export type TranscriptInput = { threadId: string, 
 /**
+ * The environment that holds the conversation: another than this device's
+ * own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+ */
+environmentId?: string, 
+/**
  * When omitted, returns the full current transcript snapshot. When set,
  * waits for live protocol updates past this sequence (long poll).
  */

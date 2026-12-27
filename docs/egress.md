@@ -22,7 +22,7 @@ and it is enforced in two ways:
 | --- | --- | --- |
 | Each account's **Matrix homeserver** (e.g. `https://matrix.example.org`) | One entry per distinct homeserver you are signed into (duplicates collapse to one) | All Matrix protocol traffic — sync, sending, media, key backup, verification. |
 | **`api.beeper.com`** | Only when at least one account is a Beeper account (by provider tag **or** by homeserver host `matrix.beeper.com`) | Beeper's unofficial email-code login and account service. Appears exactly once. |
-| Each configured **model provider's host** (e.g. `localhost`, `127.0.0.1`, `gw.example.org`) | One entry per distinct provider *host* across Settings › Notes › *Model providers* (duplicates collapse to one), labelled *Notes search provider*; absent entirely when no provider is configured, which is how keeper ships | Embeddings for notes search, the model list its picker reads, and *Test*, against the Hermes, Ollama or OpenAI-compatible (`openai`) endpoint you typed. Only the **host** is shown — never the `/v1` path, a profile prefix, or a credential. See the provider chapter below, and `egress::remote_host`. |
+| Each configured **model provider's host** (e.g. `localhost`, `127.0.0.1`, `gw.example.org`) | One entry per distinct provider *host* across Settings › Notes › *Model providers* (duplicates collapse to one), labelled *Model provider*; absent entirely when no provider is configured, which is how keeper ships | *Test* in Settings › Notes › *Model providers* against the Hermes, Ollama or OpenAI-compatible (`openai`) endpoint you typed. Notes currently runs lexical search only and sends no note text or search queries to any embedding provider. Only the **host** is shown — never the `/v1` path, a profile prefix, or a credential. See the provider chapter below, and `egress::remote_host`. |
 | Each **organisation account destination** (e.g. `id.acme.dev`, `git.acme.dev`) | Only while an account is set up in Settings › Account (`~/.keeper/account.toml`); absent entirely without one, which is how keeper ships. One entry per distinct host the account's descriptor names: its identity provider and any endpoint it overrides, the address the setup link was read from (while keeper still knows it), the settings repository and its `api_base`, and in `oauth` mode the forge's own sign-in | Sign-in, token refresh and sign-out against the identity provider (the refresh also by keeper's background service, while it runs); fetch and push of your own directory in the settings repository; reading the descriptor once when you paste or open a setup link (HTTPS only, no redirects, 64 KiB cap). **This device's log** goes to no repository any more but to your agents server: the newest 512 KB of `keeper.log`, cut at a line, replacing `<device id>.log` in the drive `.keeper-logs` of your own domain, which you and whoever runs the server can read. Before it leaves, every line is scrubbed: your home folder is written as `~`, and URL user names and passwords, credential-named query and fragment parameters (`access_token`, `code`, `client_secret`, …) and `Authorization`, `Bearer` and `Basic` values as `***`. The rest of the log goes as it is — account and Matrix ids, device and microphone names, paths outside your home folder, error text. It goes once a day while **Send this device's log to your account daily** in Settings › About (`diagnostics.log_upload`) is on, which it is unless switched off, and whenever you press **Send log now** there. See `docs/account.md` § *This device's log*. Only the **host** is shown. The identity provider's discovery document may name further hosts (for example a `jwks_uri` on a CDN); those are the provider's choice and are reached only as it names them. See `egress::org_account_egress`. |
 | **`github.com/tgorka/keeper/releases/...`** (the signed-update `latest.json` endpoint) | On a cadence while the app runs (about every 6 hours, starting 2 minutes after launch) while **Update automatically** is on, and on every "Check for updates" click. Off — the switch in Settings → About, or `update.auto = false` in a config file — leaves the click as the only time it is contacted | Signed auto-updates (NFR-12). Downloads are cryptographically verified against keeper's minisign public key before installing. |
 | **`*.githubusercontent.com`** (GitHub's release-asset CDN) | While an update is downloading: either one the user chose to install, or one the background updater found while **Update automatically** is on | GitHub serves release files (the update binary) from its content-delivery network, which the `github.com` release URL redirects to. Disclosed so the egress list is exhaustive, not just the check endpoint. |
@@ -31,7 +31,7 @@ and it is enforced in two ways:
 | **The object store your agents server names** (e.g. `store.example.org:9000`) | Only while this device holds a database whose server named a store for it; one entry per distinct host and port, never a path or a signed query | A presigned `PUT` of a file or attachment this device uploads, after the server granted it, and a presigned `GET` of one it opens, of a note, a plain text or, on a computer, a source file of your drives that this device does not have, by itself and for the search ([search.md](search.md) § *What is searched* and § *Source code*, D-48, D-68), or of a file of the organisation's model set the general domain names (story 121.3). No credential of this device goes with it: the link is the grant, valid at most 15 minutes. |
 | **The push gateway you run** (e.g. `push.example.org`, `push.example.org:8443`) | Only on a phone, only while Settings › Notifications › *Push gateway* (`push.gateway_url`) holds an address keeper registers — `https://`, no user name or password, the push path — which is how keeper does not ship; one entry, the host and the port when the address names one, labelled *Push gateway — the agents server sends it ids for this device* | keeper itself never contacts it. It sends the address to the agents server as this device's push target (the row above, iPhone, `docs/ios.md` § *Push*), and the **agents server** sends it ids only — the database, the session, the kind and the item, never words — which it relays to Apple's push service. The phone reads the item from the agents server with its own token and shows only an approval waiting for you or your own agent's answer (`docs/agents.md` § *A push from the agents server*). keeper registers no pusher with a homeserver: one an older build registered is removed from each account (DW-E108-1). Only the host is shown, never the path. See `egress::push_egress`. |
 | **Your UnifiedPush server** (e.g. `ntfy.example.org`) — Android | Only on Android, only after you confirmed a UnifiedPush distributor in Settings › Notifications and it gave keeper an endpoint (kept as `unifiedpush-endpoint` in the data directory); one entry, the endpoint's host and its port when it names one, labelled with the distributor by name and package — *UnifiedPush server of ntfy (io.heckel.ntfy) — keeper asks it, once per address, whether it is a Matrix push gateway; the agents server sends it ids for this device* | Unlike the iPhone's gateway, **keeper itself contacts it**, once per endpoint: `GET https://<host>/_matrix/push/v1/notify`, no redirects followed, 10 s, answer read up to 16 KiB — asking whether it is a Matrix push gateway (`agents::unifiedpush::discover_gateway`, story 98.4). The agents server's push uses that gateway shape. When it answers so, keeper sends that same address to the agents server as this device's push target, and the **agents server** sends it ids only, which it forwards to the distributor on this device; keeper reads the item from the agents server and shows only an approval waiting for you or your own agent's answer. keeper registers no pusher with a homeserver: one an older build registered is removed from each account (DW-E108-1). The endpoint's path and query are a secret (anyone holding them can post to this device) and are never shown. See `egress::unifiedpush_egress`, `docs/android.md` § *Push*. |
-| **Your own T3 server on this device — loopback only, only while the companion is on** (e.g. `127.0.0.1:3773`) | Only while Settings' companion switch (`companion.enabled`, a device setting no file sets, off by default) is on and keeper speaks to the T3 server it found on this device; one entry, its loopback host and port; absent otherwise, which is how keeper ships. A host other than `127.0.0.1`, `::1` or `localhost` is never contacted as the companion | Your own coding-agent server, found, never started (D-50, CO/AD-1, CO/AD-2): its list of conversations and what the person does to them, keeper's own credential from its command line, and the companion window's sign-in. No redirect and no proxy are followed, and nothing leaves the machine. See `egress::compute_egress`'s `loopback` input. |
+| **Your own T3 server on this device — loopback only, only while the companion is on** (e.g. `127.0.0.1:3773`) | Only while Settings' companion switch (`companion.enabled`, a device setting no file sets, off by default) is on and keeper speaks to the T3 server it found on this device; one entry, its loopback host and port; absent otherwise, which is how keeper ships. A host other than `127.0.0.1`, `::1` or `localhost` is never contacted as the companion | Your own coding-agent server, found, never started (D-50, CO/AD-1, CO/AD-2): its list of conversations and what the person does to them, keeper's own credential from its command line, and the companion window's sign-in. While the person shows the conversations of their other machines (D-124), the same server is also asked at `/mcp`, with a second credential for reading alone, and asks those machines itself over its own links: keeper contacts none of them. No redirect and no proxy are followed, and nothing leaves the machine. See `egress::compute_egress`'s `loopback` input. |
 | **`us.i.posthog.com`** | Only when configured and a relevant local observability category is enabled, or an explicitly started synthetic study is active; all default off | Closed diagnostic/product observations, OTLP diagnostic records/traces, separately consented public remote configuration, or content-isolated synthetic study replay/heatmaps. No raw app log export. See the consent boundary below. |
 
 ### The agents' hosts
@@ -72,9 +72,10 @@ one.
 
 ## A model provider is a destination you typed, disclosed as a host
 
-Notes search asks a model for the meaning of your notes, over the OpenAI-compatible wire, and a
-model lives at an endpoint (Epic 61's providers, kept for notes search when Story 108.3a removed
-the ⌘9 bots). That endpoint **exists only because you typed it**: keeper ships no default
+Settings › Notes › *Model providers* keeps the OpenAI-compatible provider entries from Epic 61
+(kept when Story 108.3a removed the ⌘9 bots). **Notes currently runs lexical (word) search only
+and sends no note text and no search queries to any embedding provider.** Any endpoint listed here
+**exists only because you typed it**: keeper ships no default
 endpoint, no hosted model and no proxy of its own, so a fresh install has no provider row here at
 all, and adding one in Settings › Notes › *Model providers* is the act that creates the
 destination. Removing the provider removes the row on the next open, with no cache to go stale. Like the consent boundary below, this makes the destination explicit:
@@ -83,8 +84,8 @@ provider does not enable observability or approve AI analysis of diagnostics or 
 The provider reasoning is recorded as `docs/decisions.md` D-4.
 
 The row is **derived, never hand-written**. `EgressKind::ModelProvider` is computed by
-`egress::compute_egress` from `providers::store::provider_base_urls`, read from the same store
-notes search reads. It is reduced by `egress::remote_host` so the list shows
+`egress::compute_egress` from `providers::store::provider_base_urls`, read from the local
+model providers store. It is reduced by `egress::remote_host` so the list shows
 `gw.example.org`, not `https://gw.example.org/v1` and not `/p/<profile>/v1`. The base-URL grammar
 in `providers::url` already refuses userinfo and a query string, so a credential cannot legally reach
 this function from a provider row; it is stripped anyway, because Settings → About is a screen
@@ -118,21 +119,25 @@ heard is a local notification posted by the app process with no trigger and no p
 (`crates/keeper/src/voice_notify.rs:198-213`, `UNUserNotificationCenter` in-process; no APNs, no
 token), so no row is added.
 
-Since Epic 76 (AD-264, NFR-67) the notes search index can ask this same endpoint for
-**embeddings** — `POST /v1/embeddings` on the provider a person chose in Settings → Notes
-search, sent from `keeper-core::providers::embed` on the same client with the same host — and it is
-the *only* place a note's text ever leaves the process: one chunk of a note per input, in
-batches of at most 32, and never while no embedding model is chosen. keeper ships no model,
-downloads no weights, and adds no destination (huggingface.co and its kin are refused by D-4 and
-recorded as rejected in `research-notes-search-2026-09-19.md` §5); with no provider row there is
-no embedding, and search is words only. The row above is unchanged and no row is added.
+**Notes embeddings are off.** Notes currently runs lexical search only and never calls
+`POST /v1/embeddings` — neither for background note indexing nor for search queries — even when
+a model provider or embedding model setting is saved. On opening `.keeper/search.db` for
+writing, keeper enables `PRAGMA secure_delete = ON` and attempts to scrub any previously stored
+vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL frames
+(`PRAGMA wal_checkpoint(TRUNCATE)`), persisting pending state and retrying on subsequent
+writable opens and writes whenever `VACUUM` or truncation fails or a concurrent reader holds a
+snapshot. keeper ships no model, downloads no weights, and adds no destination (huggingface.co
+and its kin are refused by D-4 and recorded as rejected in `research-notes-search-2026-09-19.md`
+§5). A configured provider is contacted only when you press *Test* in Settings › Notes › *Model
+providers*.
 
 Since Epic 89 (AD-369, NFR-121) a provider may be of a third kind, `openai`: any
 OpenAI-compatible endpoint, such as a CLIProxyAPI on your own tailnet. It adds **no row of its
 own**. It is a provider row like the other two — the host of the base URL you typed, through the
-same `egress::remote_host`, port and path dropped — and every request it makes goes to that host:
-`GET /v1/models` for *Test* and the model list (the dialect has no health or version route, and
-`/v1/models` is the one route it cannot lack), and `POST /v1/embeddings` for notes search. No path
+same `egress::remote_host`, port and path dropped — and currently makes only `GET /v1/models`
+requests when you press *Test* in Settings › Notes › *Model providers* (the dialect has no
+health or version route, and `/v1/models` is the one route it cannot lack); Notes sends no
+`POST /v1/embeddings` requests. No path
 gains a profile prefix. keeper ships no default for it either (D-4): the endpoint is yours. What
 the gateway does with a request — which upstream it forwards to — is the gateway's
 configuration and not keeper's to disclose; keeper lists where *its* bytes go, and they go to the

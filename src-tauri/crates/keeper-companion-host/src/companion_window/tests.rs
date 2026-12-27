@@ -32,6 +32,10 @@ while read -r line; do
     *LEAVE*) echo '{"is":"external","url":"https://example.com/a"}'
              echo '{"is":"external","url":"file:///etc/passwd"}'
              echo '{"is":"geometry","width":900,"height":700,"place":[1,2],"maximized":false}' ;;
+    *'/env-1/'*) echo '{"is":"at","path":"/env-1/t1"}'
+                 echo '{"is":"drawn"}'; echo '{"is":"raised"}' ;;
+    *DRAFT*) echo '{"is":"at","path":"/draft/d1"}'; echo '{"is":"drawn"}' ;;
+    *BROKE*) echo '{"is":"failed"}' ;;
     *HIDE*) echo '{"is":"geometry","width":920,"height":680,"place":[4,5],"maximized":false}'
             echo '{"is":"hidden"}' ;;
     *CROSSED_HIDE*) read -r line
@@ -559,6 +563,76 @@ async fn a_keeper_started_later_never_meets_old_web_data() {
     until(|| !old.exists()).await;
 }
 
+/// keeper runs again: opened as it was the window begins at the conversation that
+/// stood there last, from its first load. One the page left for a new one, a
+/// place that is named and another connection have nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keeper_started_later_begins_at_the_last_conversation() {
+    let shell = Shell::new(STANDS_IN);
+    let went = || shell.note("told").matches(r#""go""#).count();
+    // The address of the one load it takes.
+    let goes = async |windows: &Windows, path: &str| {
+        let before = went();
+        assert_eq!(open(windows, &shell, ORIGIN, path).await, Ok(true));
+        until(|| went() > before).await;
+        assert_eq!(went(), before + 1, "one load");
+        let told = shell.note("told");
+        let go = told.lines().rfind(|line| line.contains(r#""go""#));
+        go.unwrap_or_default().to_owned()
+    };
+    let again = async |path: &str| goes(&windows(), path).await;
+    let earlier = windows();
+    assert_eq!(open(&earlier, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+    let kept = shell.web_data().join("last");
+    until(|| kept.exists()).await;
+    assert_eq!(
+        std::fs::read_to_string(&kept).expect("kept"),
+        r#"["env-1","t1"]"#
+    );
+    drop(earlier);
+
+    assert!(again("/").await.contains(&format!("{ORIGIN}/env-1/t1")));
+    assert!(
+        again("/env-2/other").await.contains("/env-2/other"),
+        "a named one"
+    );
+
+    // A new conversation stood there: so it is again.
+    let windows = windows();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/DRAFT").await, Ok(true));
+    until(|| !kept.exists()).await;
+    drop(windows);
+    assert!(again("/").await.contains(&format!(r#"{ORIGIN}/""#)));
+
+    // Forgotten with the connection.
+    let windows = self::windows();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+    until(|| kept.exists()).await;
+    windows.disconnected(&shell).await.expect("removed");
+    assert!(!kept.exists());
+    assert!(goes(&windows, "/")
+        .await
+        .contains(&format!(r#"{ORIGIN}/""#)));
+}
+
+/// A page that did not load is loaded anew when the window is opened as it was,
+/// where the person was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_did_not_load_is_loaded_when_opened_again() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    let gone = |path: &str| shell.note("told").matches(path).count();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/BROKE").await, Ok(true));
+    let state = windows.state.lock().await;
+    let mut at = state.open.as_ref().expect("open").at.clone();
+    drop(state);
+    at.wait_for(|at| at.failed).await.expect("it says so");
+    assert_eq!(gone("BROKE"), 1);
+    assert_eq!(open(&windows, &shell, ORIGIN, "/").await, Ok(true));
+    until(|| gone("BROKE") == 2).await;
+    assert_eq!(shell.starts(), 1, "in the same window");
+}
+
 /// A line that is broken, or longer than either side writes, ends the
 /// window: what follows it cannot be trusted. The next one opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -939,4 +1013,212 @@ async fn a_place_chosen_during_the_first_sign_in_does_not_replace_it() {
     let place = pairing::lock(&open.pairing).is_at(&Stands::default());
     assert_eq!(place.path(), "/thread/t1", "it goes there after");
     assert_eq!(shell.sign_in_calls.load(Ordering::SeqCst), 1);
+}
+
+/// When writing or clearing the last-conversation marker fails, the in-memory
+/// marker does not advance: a later report of the same destination tries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_last_conversation_write_or_clear_is_retried() {
+    let shell = Shell::new(STANDS_IN);
+    let web_data = data::make(&shell.data()).expect("made").at(&shell.data());
+    let (mut heard, _ready, said) = listener(None);
+    let (to, _rx) = mpsc::channel(8);
+    let (over_tx, over) = watch::channel(false);
+    let origin = Url::parse(ORIGIN).expect("origin");
+    let pairing = Arc::new(Mutex::new(Pairing::new(origin.clone(), origin)));
+    let board = Board::default();
+    let view = board.turn(
+        &shell,
+        CompanionInsideVm {
+            state: CompanionInsideState::Starting,
+            ..CompanionInsideVm::default()
+        },
+    );
+    let writers = follow(
+        Window {
+            host: shell.clone(),
+            to,
+            at: said.stands.clone(),
+        },
+        pairing,
+        (shell.data(), web_data.clone()),
+        said,
+        over,
+        Some((board.clone(), view)),
+        Arc::new(tokio::sync::Mutex::new(())),
+    );
+
+    // First conversation stored cleanly.
+    heard(FromWindow::At {
+        path: "/env-1/t1".into(),
+    });
+    heard(FromWindow::Drawn {});
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
+
+    // Replacement fails while `web_data` is read-only; the next report of
+    // the same conversation retries once the folder is writable again.
+    let mode = |bits| {
+        std::fs::set_permissions(&web_data, std::fs::Permissions::from_mode(bits)).expect("mode");
+    };
+    mode(0o500);
+    heard(FromWindow::At {
+        path: "/env-1/t2".into(),
+    });
+    until(|| board.vm().thread_id.as_deref() == Some("t2")).await;
+    assert_eq!(data::last(&web_data), Some(("env-1".into(), "t1".into())));
+
+    mode(0o700);
+    heard(FromWindow::At {
+        path: "/env-1/t2".into(),
+    });
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t2".into()))).await;
+
+    // Clearing for a new draft fails while `web_data` is read-only; the next
+    // report of the draft clears it once writable again.
+    mode(0o500);
+    heard(FromWindow::At {
+        path: "/draft/d1".into(),
+    });
+    until(|| board.vm().thread_id.is_none()).await;
+    assert_eq!(data::last(&web_data), Some(("env-1".into(), "t2".into())));
+
+    mode(0o700);
+    heard(FromWindow::At {
+        path: "/draft/d1".into(),
+    });
+    until(|| data::last(&web_data).is_none()).await;
+    over_tx.send_replace(true);
+    for task in writers {
+        task.await.expect("drained");
+    }
+}
+
+/// Stopping a window drains its persistence workers and suppresses any queued
+/// stale write before the next window reads `stood()` or opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_window_drains_and_suppresses_queued_writers_before_reopen() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = Arc::new(windows());
+    assert_eq!(open(&windows, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+    let web_data = shell.web_data();
+    until(|| data::last(&web_data) == Some(("env-1".into(), "t1".into()))).await;
+
+    // Pause window A's writer before it can publish `/draft/d1`, capture the
+    // process-end watch before closing, then open window B on another origin.
+    let hold = Arc::clone(&windows.writes).lock_owned().await;
+    assert_eq!(open(&windows, &shell, ORIGIN, "/DRAFT").await, Ok(true));
+    let (mut at, open_pairing, mut over) = {
+        let state = windows.state.lock().await;
+        let open = state.open.as_ref().expect("open");
+        (
+            open.at.clone(),
+            Arc::clone(&open.pairing),
+            open.process.over(),
+        )
+    };
+    at.wait_for(|at| pairing::lock(&open_pairing).is_at(at).path() == "/draft/d1")
+        .await
+        .expect("saw draft");
+
+    let reopening = tokio::spawn({
+        let windows = Arc::clone(&windows);
+        let shell = shell.clone();
+        async move { open(&windows, &shell, "http://127.0.0.1:3774", "/").await }
+    });
+    // Explicitly wait until window A's process has ended while `now.stop()` drains writers.
+    over.wait_for(|ended| *ended)
+        .await
+        .expect("window A process ended");
+    tokio::task::yield_now().await;
+    assert!(
+        !reopening.is_finished(),
+        "reopen waits for window A's writers to drain"
+    );
+
+    // Releasing the write lock lets A's drained writer exit without overwriting
+    // `last` after close, and lets window B open cleanly.
+    drop(hold);
+    assert_eq!(reopening.await.expect("joined"), Ok(true));
+    assert_eq!(
+        data::last(&web_data),
+        Some(("env-1".into(), "t1".into())),
+        "stale queued write from closed window A did not publish after close"
+    );
+    assert_eq!(shell.starts(), 2);
+}
+
+/// Core-S9: cancelling `Open::stop` while awaiting an in-flight geometry writer
+/// retains its JoinHandle so the retried close still joins it before reopen reads
+/// geometry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_stop_retains_writer_handles_for_retry() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = Arc::new(windows());
+    assert_eq!(open(&windows, &shell, ORIGIN, "/env-1/t1").await, Ok(true));
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let geom = Geometry {
+        width: 910,
+        height: 710,
+        place: Some((7, 8)),
+        maximized: false,
+    };
+    let mut over = {
+        let mut state = windows.state.lock().await;
+        let open = state.open.as_mut().expect("open");
+        let data_dir = shell.data();
+        let writes = Arc::clone(&windows.writes);
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        open.writers.push(tokio::spawn(async move {
+            let _guard = writes.lock().await;
+            started.notify_one();
+            release.notified().await;
+            data::remember(&data_dir, &geom).expect("remember geometry");
+        }));
+        open.process.over()
+    };
+    started.notified().await;
+
+    // Start `stop()`, let the process exit, then cancel `stop()` while it is
+    // awaiting the paused geometry writer.
+    {
+        let mut state = windows.state.lock().await;
+        let open = state.open.as_mut().expect("open");
+        let cancelled = tokio::select! {
+            _ = open.stop() => false,
+            _ = async {
+                over.wait_for(|ended| *ended).await.expect("process ended");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            } => true,
+        };
+        assert!(cancelled, "stop must remain parked on the started writer");
+        assert!(
+            !open.writers.is_empty(),
+            "cancelling stop must retain unjoined writer handles"
+        );
+    }
+
+    // Retry close via reopen on another origin: must still wait for the retained
+    // geometry writer before starting window B and reading geometry.
+    let reopening = tokio::spawn({
+        let windows = Arc::clone(&windows);
+        let shell = shell.clone();
+        async move { open(&windows, &shell, "http://127.0.0.1:3774", "/").await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !reopening.is_finished(),
+        "retried close waits for the retained writer handle"
+    );
+
+    release.notify_one();
+    assert_eq!(reopening.await.expect("joined"), Ok(true));
+    assert_eq!(
+        data::geometry(&shell.data()),
+        Some(geom),
+        "retained geometry writer finished cleanly before reopen"
+    );
+    assert_eq!(shell.starts(), 2);
 }

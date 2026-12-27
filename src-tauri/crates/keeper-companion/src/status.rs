@@ -28,6 +28,9 @@ pub fn reason_of(error: &CompanionError) -> CompanionReason {
         | CompanionError::ThreadNotFound
         | CompanionError::LinkNotPaired
         | CompanionError::PeerUnreachable
+        | CompanionError::LinkExpired
+        | CompanionError::LinkRefused
+        | CompanionError::LinkTooOld
         | CompanionError::Refused(_) => CompanionReason::NotConnected,
         CompanionError::Revoked => CompanionReason::Revoked,
     }

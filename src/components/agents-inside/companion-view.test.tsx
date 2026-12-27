@@ -389,11 +389,11 @@ describe("the lists", () => {
     }
   });
 
-  it("says plainly what keeper does not know of linked machines", async () => {
+  it("says plainly what of a linked machine stands in the list, and what does not", async () => {
     await draw();
     await ready();
     press(screen.getByRole("button", { name: "Machines" }));
-    expect(await screen.findByText(/lists the conversations of this device alone/)).toBeVisible();
+    expect(await screen.findByText(/Its active conversations stand in this list/)).toBeVisible();
   });
 
   it("opens a workflow's run and what it asks, there where it is answered", async () => {

@@ -1,0 +1,41 @@
+/* A view of keeper's stands on the stone (D-123): the rock, its flag, the house with its light, the flags and the top bar stay. What
+ * the stones say goes, with the bank, the stone they came from and the edges. The Ask bar and conversation stay where free water fits
+ * (`data-room-ask`); otherwise they hide too. All of it stays mounted, as it was left. */
+.journey-plane[data-roomed]
+:is(
+  [data-place="river"] > .journey-face,
+  [data-place="parent"],
+  [data-place="right"],
+  [data-place="source"],
+  [data-preview],
+  .journey-edge-layer,
+  .journey-edges,
+  .journey-edge-name,
+  .journey-bank-track,
+  .journey-bank-pager
+),
+.journey-plane[data-roomed]:not([data-room-ask]) :is(.journey-ask, .journey-talk) {
+  visibility: hidden;
+}
+
+/* The ground the view is read on: the rock's shade, feathered into the rock, and under the light's switch that stands beside it. The
+ * face's edges are what `stone-room.ts` counts with. */
+.journey-plane[data-roomed] [data-place="river"] > .journey-face {
+  inset: 12% 10% 10% 13%;
+}
+
+.journey-plane[data-roomed] [data-place="river"] > .journey-face::before {
+  visibility: visible;
+  inset: -8% -7%;
+  border-radius: 10%;
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--river-jade-deep) 24%, black) 89%,
+    transparent
+  );
+  filter: none;
+  mask-image:
+    linear-gradient(90deg, transparent, black 6% 94%, transparent),
+    linear-gradient(0deg, transparent, black 7% 93%, transparent);
+  mask-composite: intersect;
+}
